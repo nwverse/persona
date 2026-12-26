@@ -30,8 +30,8 @@ export default function HubNoticeView({ notice, onNavigate, onStatus, onDismiss 
     }
   }
   // Features that would pause are listed in Settings' confirmation, so an update that has any starts there.
-  async function startOrList(carried?: string): Promise<HubUpdateStatus | null> {
-    const paused = carried === undefined ? [] : await import("../../lib/update-pauses").then((m) => m.pausedByNotice(carried)).catch(() => []);
+  async function startOrList(): Promise<HubUpdateStatus | null> {
+    const paused = await import("../../lib/update-pauses").then((m) => m.pausedByLatest()).catch(() => []);
     if (paused.length === 0) return startHubUpdate(false);
     openSettings();
     return null;
@@ -77,7 +77,7 @@ export default function HubNoticeView({ notice, onNavigate, onStatus, onDismiss 
         <button type="button" data-testid="hub-notice-review" onClick={openSettings} className={action}>{t("lib-hub-update.notice_review")}</button>
       )}
       {notice.kind === "available" && (
-        <button type="button" data-testid="hub-notice-update" onClick={() => void update(startOrList(notice.carried))} className={action}>{t("lib-hub-update.notice_update")}</button>
+        <button type="button" data-testid="hub-notice-update" onClick={() => void update(startOrList())} className={action}>{t("lib-hub-update.notice_update")}</button>
       )}
       {key && (
         <button

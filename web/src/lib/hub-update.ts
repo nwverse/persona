@@ -85,7 +85,8 @@ export interface HubUpdateStatus {
     updated_at?: string;
     branch?: string;
     backup_id?: string;
-    /** The built-in features this release still carries; absent when it does not say (lib/handoff-review.ts). */
+    /** The built-in features this release still carries; absent when it does not say, and from pushed statuses
+     *  (lib/update-pauses.ts). */
     builtin_extensions?: string[];
   };
   state: string;
@@ -147,9 +148,7 @@ export function mergeRedactedHubUpdate(previous: HubUpdateStatus | undefined, up
     hide_update_notice: update.hide_update_notice ?? previous.hide_update_notice,
     upgrade: mergedUpgrade,
     confirm_client_compat: update.confirm_client_compat ?? (sameClientWarning ? previous.confirm_client_compat : undefined),
-    latest: sameCandidate
-      ? { ...latest, notes: previousLatest.notes, ...(previousLatest.builtin_extensions ? { builtin_extensions: previousLatest.builtin_extensions } : {}) }
-      : latest,
+    latest: sameCandidate ? { ...latest, notes: previousLatest.notes } : latest,
     update_url: sameSource ? previous.update_url : undefined,
     update_url_from: sameSource ? previous.update_url_from : undefined,
     development: development && previousDevelopment ? {
@@ -344,8 +343,7 @@ export type HubNotice =
   | { kind: "client_compat_paused"; version: string; build: number; count: number; candidateId?: string }
   | { kind: "client_compat_warning"; version: string; build: number; count: number; candidateId?: string }
   | { kind: "auto_on" }
-  /** `carried`: the built-in features the release has (`latest.builtin_extensions`), comma-separated. */
-  | { kind: "available"; version: string; build: number; carried?: string }
+  | { kind: "available"; version: string; build: number }
   | { kind: "new_image"; version: string };
 
 function clientCompatAffectedCount(upgrade?: HubUpgradeStatus): number {
@@ -404,9 +402,7 @@ export function hubNoticeCandidates(s: HubUpdateStatus | null | undefined): HubN
       out.push({ kind: "client_compat_warning", version: l.version, build: l.build, count, candidateId: s.upgrade?.candidate_id });
     }
     // held: auto-update will not install it by itself either
-    else if (s.can_update && (!s.auto || l.held) && !l.bad) {
-      out.push({ kind: "available", version: l.version, build: l.build, ...(l.builtin_extensions ? { carried: l.builtin_extensions.join(",") } : {}) });
-    }
+    else if (s.can_update && (!s.auto || l.held) && !l.bad) out.push({ kind: "available", version: l.version, build: l.build });
   }
   return out;
 }

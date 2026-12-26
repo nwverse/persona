@@ -1,7 +1,9 @@
 // The built-in features an update would pause (docs/extensions/extensions.md "Built-ins moving to the marketplace"): the hub
 // compares what a newer release carries with what is in use. Small on its own: the sidebar's Update button loads it when
 // pressed, without the marketplace.
+import { api } from "./api";
 import { extRoot } from "./extension-api";
+import type { HubUpdateStatus } from "./hub-update";
 import { BUILTIN_MANAGER } from "./manager-choice";
 import { bindScopedAssistant, ownedAssistant, type ScopedAssistantClient } from "./scoped-assistant-api";
 
@@ -29,6 +31,13 @@ export async function pausedByUpdate(carried: readonly string[] | undefined, cli
   }
 }
 
-/** The same for the sidebar's button. An update replaces the built-in assistant's program, so that is the one asked. */
-export const pausedByNotice = (carried: string): Promise<PausedFeature[]> =>
-  pausedByUpdate(carried.split(","), bindScopedAssistant(ownedAssistant(BUILTIN_MANAGER), { kind: "extension-market", id: "update" }));
+/** The same for the sidebar's button, which knows only the version: the release's own list is read first. An update
+ *  replaces the built-in assistant's program, so that is the one asked. */
+export async function pausedByLatest(): Promise<PausedFeature[]> {
+  try {
+    const { latest } = await api<HubUpdateStatus>("/hub/update", { timeout: PAUSES_WAIT_MS });
+    return await pausedByUpdate(latest?.builtin_extensions, bindScopedAssistant(ownedAssistant(BUILTIN_MANAGER), { kind: "extension-market", id: "update" }));
+  } catch {
+    return [];
+  }
+}
