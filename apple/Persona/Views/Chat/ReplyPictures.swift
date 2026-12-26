@@ -387,6 +387,7 @@ struct WebMarkdownImages: ImageProvider {
 /// for each here, not as a picture in a line (`MathInlineImages`). Its source until it is drawn, and when KaTeX cannot read it.
 struct LoneFormula: View {
     let tex: String
+    @Environment(\.dynamicTypeSize) private var textSize
     @State private var drawn: UIImage?
 
     var body: some View {
@@ -395,8 +396,13 @@ struct LoneFormula: View {
             if let image = drawn ?? MarkdownRenderer.shared.cached(.inlineMath, tex, dark: false, points: points) {
                 ViewThatFits(in: .horizontal) {
                     Text(InlineFormula.lineImage(image, points: points)) // on the line's baseline, as `formulaBaselines` sets it
-                    // Wider than its column it would run over the next one's words.
-                    Image(uiImage: image).renderingMode(.template).resizable().scaledToFit()
+                    // Wider than its column it would run over the next one's words: smaller, and where that is too small to read
+                    // its source, which goes over several lines.
+                    ForEach([0.8, 0.65], id: \.self) { scale in
+                        Image(uiImage: image).renderingMode(.template).resizable()
+                            .frame(width: image.size.width * scale, height: image.size.height * scale)
+                    }
+                    Text(tex).font(Theme.Font.code)
                 }
             } else {
                 Text(tex).font(Theme.Font.code)
@@ -404,7 +410,7 @@ struct LoneFormula: View {
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(tex)
-        .task(id: "\(points) " + tex) { drawn = try? await MarkdownRenderer.shared.image(.inlineMath, tex, dark: false, points: points, cancellable: true) }
+        .task(id: "\(points) \(textSize) " + tex) { drawn = try? await MarkdownRenderer.shared.image(.inlineMath, tex, dark: false, points: points, cancellable: true) }
     }
 }
 

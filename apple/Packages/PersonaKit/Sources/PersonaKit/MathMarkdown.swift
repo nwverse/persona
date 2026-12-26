@@ -17,6 +17,8 @@ public nonisolated enum MathMarkdown {
         /// `within`: its opener stands behind a list or quote marker, and it ends with that item or quote too.
         var fence: (opener: MarkdownFence, within: Bool)?
         var block: (end: String, lines: [String])?
+        /// Display math that stays as written, until `end` or the end of the item it is in.
+        var written: String?
         var blocks = Blocks()
         var inTable = false
         let lines = md.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
@@ -35,11 +37,20 @@ public nonisolated enum MathMarkdown {
             if let f = fence {
                 let inside = f.within ? blocks.inside(line) : t
                 if let inside {
+                    if !f.within { blocks.pass(line) }
                     if f.opener.isClosed(by: inside) { fence = nil }
                     out.append(line)
                     continue
                 }
                 fence = nil
+            }
+            if let end = written {
+                if t.isEmpty || blocks.inside(line) != nil {
+                    if t == end { written = nil }
+                    out.append(line)
+                    continue
+                }
+                written = nil
             }
             let read = blocks.read(line, inTable: inTable)
             if read.kind != .code, let f = MarkdownFence.opening(read.text) {
@@ -56,18 +67,28 @@ public nonisolated enum MathMarkdown {
             inTable = read.kind == .row || read.kind == .paragraph && n + 1 < lines.count && blocks.isHeader(read.text, over: lines[n + 1])
             // Deeper than that it stays as written: its fence would go out of the list item it is in and end the list.
             let mayDisplay = columns(line) < 4
+            if read.text == "$$" || read.text == "\\[", !mayDisplay || t != read.text {
+                written = read.text == "$$" ? "$$" : "\\]"
+                inTable = false
+                out.append(line)
+                continue
+            }
             if mayDisplay, t == "$$" || t == "\\[" {
                 block = (t == "$$" ? "$$" : "\\]", [])
                 blocks.end()
                 inTable = false
                 continue
             }
-            let displayed = mayDisplay ? display(t) : nil
+            let displayed = display(t)
+            if !mayDisplay, displayed != nil, t.hasPrefix("$$") || t.hasPrefix("\\[") {
+                out.append(line)
+                continue
+            }
             if inTable, t.contains("|"), displayed == nil || !t.hasPrefix("$$") && !t.hasPrefix("\\[") {
                 out.append(row(line))
                 continue
             }
-            if let tex = displayed {
+            if mayDisplay, let tex = displayed {
                 out += ["```" + Self.fence, tex, "```"]
                 blocks.end()
                 inTable = false
@@ -249,6 +270,13 @@ public nonisolated enum MathMarkdown {
             inHTML = false
         }
 
+        /// `line` is in a code block: the items it is out of are over for the parser, whatever the writer meant.
+        mutating func pass(_ line: String) {
+            var at = Cursor(line)
+            let kept = at.enter(open)
+            if !at.isBlank, kept < open.count { open.removeLast(open.count - kept) }
+        }
+
         /// What `line` is inside the open quotes and items, nil when it is out of them.
         func inside(_ line: String) -> String? {
             var at = Cursor(line)
@@ -263,8 +291,9 @@ public nonisolated enum MathMarkdown {
         /// A block of HTML that goes on until a blank line: a page's own tags, not one in a line of text.
         private func startsHTML(_ text: String) -> Bool {
             guard text.first == "<" else { return false }
-            let name = text.dropFirst().drop { $0 == "/" }.prefix { $0.isASCII && ($0.isLetter || $0.isNumber) }.lowercased()
-            return Self.htmlBlocks.contains(name)
+            let tag = text.dropFirst().drop { $0 == "/" }, name = tag.prefix { $0.isASCII && ($0.isLetter || $0.isNumber) }, after = tag.dropFirst(name.count)
+            guard Self.htmlBlocks.contains(name.lowercased()) else { return false }
+            return after.isEmpty || " \t>".contains(after.first ?? " ") || after.hasPrefix("/>") // not `<table_name>`
         }
 
         private static let htmlBlocks: Set<String> = [

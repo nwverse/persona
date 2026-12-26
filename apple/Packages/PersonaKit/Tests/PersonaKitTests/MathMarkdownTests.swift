@@ -87,6 +87,9 @@ struct MathMarkdownTests {
         #expect(MathMarkdown.rewrite("- **Energy:**\n    $$E = mc^2$$\n    where $m$ is the mass.") == "- **Energy:**\n    $$E = mc^2$$\n    where \(img("m")) is the mass.")
         #expect(MathMarkdown.rewrite("1.  Step\n\n    $$x$$\n\n    so $y$ holds") == "1.  Step\n\n    $$x$$\n\n    so \(img("y")) holds")
         #expect(MathMarkdown.rewrite("1.  $$\n    x = 1\n    $$\n\nSo $y$ holds.") == "1.  $$\n    x = 1\n    $$\n\nSo \(img("y")) holds.")
+        for whole in ["- $$\n  x = $a$\n  $$\n\nSo", "- a\n    $$\n    x = $a$\n    $$\n\nSo", "- a\n    $$f = \\text{if $x$}$$\n\nSo", "> \\[\n> x\n> \\]\n\nSo"] {
+            #expect(MathMarkdown.rewrite(whole + " $y$ holds.") == whole + " \(img("y")) holds.", "\(whole)")
+        }
         // Less deep it is a fence as before, and the list is over: four columns are code then.
         #expect(MathMarkdown.rewrite("- a\n  $$x$$\n\n    so $y$") == "- a\n```math\nx\n```\n\n    so $y$")
     }
@@ -99,6 +102,10 @@ struct MathMarkdownTests {
             #expect(MathMarkdown.rewrite(code + "\n\nso $z$ holds").hasSuffix("\n\nso \(img("z")) holds"), "after \(code)")
         }
         #expect(MathMarkdown.rewrite("- ```\n  a $x$\nso $z$ holds").hasSuffix("\nso \(img("z")) holds"), "the item ends, and the code with it")
+        // Code written left of its item ends the item for the parser: what follows four columns deep is code then.
+        let left = "1.  Make it:\n\n    ```python\ndef f($a, $b):\n    ```\n\n    where $x$ is it."
+        #expect(MathMarkdown.rewrite(left) == left)
+        #expect(MathMarkdown.rewrite("<table_name> costs $x$") == "<table_name> costs \(img("x"))", "no page's own tag")
         #expect(MathMarkdown.rewrite("Title\n===\n    a $x$") == "Title\n===\n    a $x$", "code under a heading")
     }
 

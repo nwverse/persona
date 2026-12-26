@@ -42,8 +42,9 @@ struct LoneFormulaTests {
     @Test func oneWiderThanItsColumnGetsSmaller() async throws {
         let wide = "a_1 + a_2 + a_3 + a_4 + a_5 + a_6", url = try formula(wide)
         let drawn = try await MarkdownRenderer.shared.image(.inlineMath, wide, dark: false, points: RenderedText.points)
-        let shown = size(WebMarkdownImages().makeImage(url: url).frame(width: 80))
-        #expect(drawn.size.width > 100 && shown.height < drawn.size.height, "\(shown) for a drawing of \(drawn.size)")
+        func height(in width: CGFloat) -> CGFloat { size(WebMarkdownImages().makeImage(url: url).frame(width: width)).height }
+        #expect(abs(height(in: drawn.size.width * 0.85) - drawn.size.height * 0.8) <= 1, "smaller where a little is missing")
+        #expect(height(in: drawn.size.width * 0.3) > drawn.size.height * 1.5, "its source over several lines where it would be too small")
     }
 
     /// Two formula cells make their column as wide as the wider formula.
