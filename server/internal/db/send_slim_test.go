@@ -92,14 +92,14 @@ func TestBeginClientOpAtomicAndNoOrphanOnCancel(t *testing.T) {
 	}
 }
 
-func TestClaimOrphanClientOpRespects15sAgingAndSentMessages(t *testing.T) {
+func TestClaimOrphanClientOpPGClockAndFencingToken(t *testing.T) {
 	d, err := Open(t.Context(), freshDatabase(t), HubSet, WithRolePool(PoolSend, 4))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer d.Close()
 
-	// 1. Fresh (<15s) pending row must NOT be stolen (protects active blue-green peer).
+	// 1. Fresh (<15s on PG server clock) pending row must NOT be stolen (protects active blue-green peer).
 	const freshID = "20000000-0000-0000-0000-000000000001"
 	freshOp, claimed, err := d.BeginClientOp(Send(t.Context()), ClientOp{
 		ID: freshID, DeviceID: "dev-1", Kind: "message",
@@ -108,15 +108,12 @@ func TestClaimOrphanClientOpRespects15sAgingAndSentMessages(t *testing.T) {
 	if err != nil || !claimed {
 		t.Fatalf("BeginClientOp fresh = (%+v, %v, %v)", freshOp, claimed, err)
 	}
-	taken, err := d.ClaimOrphanClientOp(t.Context(), freshID, freshOp.UpdatedAt, time.Now().Add(-15*time.Second))
-	if err != nil {
-		t.Fatalf("ClaimOrphanClientOp fresh: %v", err)
-	}
-	if taken {
-		t.Fatal("ClaimOrphanClientOp stole a fresh (<15s) pending op")
+	if _, taken, err := d.ClaimOrphanClientOp(t.Context(), freshID, freshOp.UpdatedAt, 15*time.Second); err != nil || taken {
+		t.Fatalf("ClaimOrphanClientOp fresh = (taken=%v, err=%v), want (false, nil)", taken, err)
 	}
 
-	// 2. Aged (>15s) orphan with no sent_messages: strictly 1 of 8 concurrent claimers wins.
+	// 2. Aged (>15s on PG server clock) orphan with no sent_messages: strictly 1 of 8 concurrent claimers wins
+	// and receives a new server-assigned updated_at fencing token that blocks stale Finish/Forget.
 	const agedID = "20000000-0000-0000-0000-000000000002"
 	if _, claimed, err := d.BeginClientOp(Send(t.Context()), ClientOp{
 		ID: agedID, DeviceID: "dev-1", Kind: "message",
@@ -131,22 +128,28 @@ func TestClaimOrphanClientOpRespects15sAgingAndSentMessages(t *testing.T) {
 	if err != nil || agedOp == nil {
 		t.Fatalf("ClientOp aged: %+v, %v", agedOp, err)
 	}
+	staleFence := agedOp.UpdatedAt
 	const workers = 8
 	start := make(chan struct{})
 	var winners atomic.Int32
+	var mu sync.Mutex
+	var winnerFence time.Time
 	var wg sync.WaitGroup
 	wg.Add(workers)
 	for range workers {
 		go func() {
 			defer wg.Done()
 			<-start
-			ok, err := d.ClaimOrphanClientOp(t.Context(), agedID, agedOp.UpdatedAt, time.Now().Add(-15*time.Second))
+			nextFence, ok, err := d.ClaimOrphanClientOp(t.Context(), agedID, staleFence, 15*time.Second)
 			if err != nil {
 				t.Errorf("ClaimOrphanClientOp error: %v", err)
 				return
 			}
 			if ok {
 				winners.Add(1)
+				mu.Lock()
+				winnerFence = nextFence
+				mu.Unlock()
 			}
 		}()
 	}
@@ -155,8 +158,66 @@ func TestClaimOrphanClientOpRespects15sAgingAndSentMessages(t *testing.T) {
 	if got := winners.Load(); got != 1 {
 		t.Fatalf("aged orphan takeover winners = %d, want 1", got)
 	}
+	if winnerFence.IsZero() || winnerFence.Equal(staleFence) {
+		t.Fatalf("winner fencing token = %v (stale=%v), want distinct non-zero PG timestamp", winnerFence, staleFence)
+	}
 
-	// 3. Aged (>15s) row that already has a sent_messages record must NEVER be taken over.
+	// Stale original executor holding staleFence cannot overwrite or delete the new owner's row.
+	if applied, err := d.FinishClientOpFenced(Send(t.Context()), agedID, "failed", json.RawMessage(`{"status":502}`), staleFence); err != nil || applied {
+		t.Fatalf("stale FinishClientOpFenced = (%v, %v), want (false, nil)", applied, err)
+	}
+	if applied, err := d.ForgetClientOpFenced(Send(t.Context()), agedID, staleFence); err != nil || applied {
+		t.Fatalf("stale ForgetClientOpFenced = (%v, %v), want (false, nil)", applied, err)
+	}
+	stillPending, err := d.ClientOp(Send(t.Context()), agedID)
+	if err != nil || stillPending == nil || stillPending.State != "pending" {
+		t.Fatalf("row after stale Finish/Forget = (%+v, %v), want state=pending intact", stillPending, err)
+	}
+	// New owner holding winnerFence commits cleanly.
+	if applied, err := d.FinishClientOpFenced(Send(t.Context()), agedID, "done", json.RawMessage(`{"status":200,"body":"e30K"}`), winnerFence); err != nil || !applied {
+		t.Fatalf("winner FinishClientOpFenced = (%v, %v), want (true, nil)", applied, err)
+	}
+
+	// 3. ReopenClientOpFenced returns a fresh fencing token that gates subsequent FinishClientOpFenced.
+	const reopenID = "20000000-0000-0000-0000-000000000004"
+	opR, claimed, err := d.BeginClientOp(Send(t.Context()), ClientOp{
+		ID: reopenID, DeviceID: "dev-1", Kind: "message",
+		Target: json.RawMessage(`{"path":"/send"}`), Digest: "digest-reopen",
+	})
+	if err != nil || !claimed {
+		t.Fatalf("BeginClientOp reopen: claimed=%v err=%v", claimed, err)
+	}
+	if applied, err := d.FinishClientOpFenced(Send(t.Context()), reopenID, "failed", json.RawMessage(`{"status":409,"body":"e30K"}`), opR.UpdatedAt); err != nil || !applied {
+		t.Fatalf("FinishClientOpFenced failed = (%v, %v)", applied, err)
+	}
+	reopenFence, taken, err := d.ReopenClientOpFenced(Send(t.Context()), reopenID, "failed")
+	if err != nil || !taken || reopenFence.IsZero() {
+		t.Fatalf("ReopenClientOpFenced = (%v, %v, %v), want non-zero fence and taken=true", reopenFence, taken, err)
+	}
+	if applied, err := d.FinishClientOpFenced(Send(t.Context()), reopenID, "done", json.RawMessage(`{"status":200}`), opR.UpdatedAt); err != nil || applied {
+		t.Fatalf("old fence after reopen = (%v, %v), want (false, nil)", applied, err)
+	}
+	if applied, err := d.FinishClientOpFenced(Send(t.Context()), reopenID, "done", json.RawMessage(`{"status":200}`), reopenFence); err != nil || !applied {
+		t.Fatalf("reopen fence finish = (%v, %v), want (true, nil)", applied, err)
+	}
+
+	// 4. Blue-green RecoverClientOps compatibility: original executor may still finish a recovered unknown row.
+	const recID = "20000000-0000-0000-0000-000000000005"
+	opRec, claimed, err := d.BeginClientOp(Send(t.Context()), ClientOp{
+		ID: recID, DeviceID: "dev-1", Kind: "message",
+		Target: json.RawMessage(`{"path":"/send"}`), Digest: "digest-rec",
+	})
+	if err != nil || !claimed {
+		t.Fatalf("BeginClientOp rec: claimed=%v err=%v", claimed, err)
+	}
+	if err := d.RecoverClientOps(t.Context()); err != nil {
+		t.Fatalf("RecoverClientOps: %v", err)
+	}
+	if applied, err := d.FinishClientOpFenced(Send(t.Context()), recID, "done", json.RawMessage(`{"status":200}`), opRec.UpdatedAt); err != nil || !applied {
+		t.Fatalf("FinishClientOpFenced after RecoverClientOps = (%v, %v), want (true, nil)", applied, err)
+	}
+
+	// 5. Aged (>15s) row that already has a sent_messages record must NEVER be taken over.
 	const sentID = "20000000-0000-0000-0000-000000000003"
 	if _, claimed, err := d.BeginClientOp(Send(t.Context()), ClientOp{
 		ID: sentID, DeviceID: "dev-1", Kind: "message",
@@ -174,12 +235,8 @@ func TestClaimOrphanClientOpRespects15sAgingAndSentMessages(t *testing.T) {
 	if err != nil || sentOp == nil {
 		t.Fatalf("ClientOp sent: %+v, %v", sentOp, err)
 	}
-	taken, err = d.ClaimOrphanClientOp(t.Context(), sentID, sentOp.UpdatedAt, time.Now().Add(-15*time.Second))
-	if err != nil {
-		t.Fatalf("ClaimOrphanClientOp with sent_messages: %v", err)
-	}
-	if taken {
-		t.Fatal("ClaimOrphanClientOp took over op that already has a sent_messages record")
+	if _, taken, err := d.ClaimOrphanClientOp(t.Context(), sentID, sentOp.UpdatedAt, 15*time.Second); err != nil || taken {
+		t.Fatalf("ClaimOrphanClientOp with sent_messages = (taken=%v, err=%v), want (false, nil)", taken, err)
 	}
 }
 

@@ -33,18 +33,24 @@ import (
 
 const (
 	slimOwnerToken     = "slim-send-owner-token-0001"
+	slimDeviceToken    = "slim-send-device-owner-token-0001"
+	slimDeviceCredID   = "dev-slim-owner-1"
 	slimMgrToken       = "jb_slim_send_mgr_token_0001"
 	slimMachineID      = "box-1"
 	slimSessionID      = "asst-main"
 	slimMeetingSession = "meeting-room-1"
 )
 
-func setSlimHeaders(req *http.Request) {
-	req.Header.Set("Authorization", "Bearer "+slimOwnerToken)
+func setSlimHeadersWithToken(req *http.Request, token string) {
+	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("X-Persona-Client", "cli/dev")
 	req.Header.Set("X-Persona-Client-Protocol", strconv.Itoa(max(1, proto.MinClientProtocol)))
 	req.Header.Set("X-Persona-Min-Hub-Protocol", strconv.Itoa(proto.Protocol))
 	req.Header.Set("X-Persona-App-Build", strconv.Itoa(max(1, proto.MinAppBuild)))
+}
+
+func setSlimHeaders(req *http.Request) {
+	setSlimHeadersWithToken(req, slimOwnerToken)
 }
 
 func sha256Hex(s string) string {
@@ -58,14 +64,18 @@ type recordedSlimSend struct {
 	Text                 string
 	Model                string
 	ContentTaintAttested bool
+	HasAuthority         bool
+	OwnerSubject         string
+	ShareTurnToken       string
 }
 
 type mockSlimAssistantNode struct {
 	mu                   sync.Mutex
 	sends                []recordedSlimSend
+	lastShareTurnToken   string
 	sendParamsDelay      time.Duration
 	sendParamsModel      string
-	sendParamsEntered    chan struct{}
+	sendParamsErr        error
 	nodeDelay            time.Duration
 	nodeErr              error
 	keepUndeliveredErr   error
@@ -86,12 +96,12 @@ func (m *mockSlimAssistantNode) resetRecorded() {
 	m.sends = nil
 }
 
-func (m *mockSlimAssistantNode) setSendParams(delay time.Duration, model string, entered chan struct{}) {
+func (m *mockSlimAssistantNode) setSendParams(delay time.Duration, model string, err error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.sendParamsDelay = delay
 	m.sendParamsModel = model
-	m.sendParamsEntered = entered
+	m.sendParamsErr = err
 }
 
 func (m *mockSlimAssistantNode) setNodeBehavior(delay time.Duration, err error) {
@@ -125,9 +135,7 @@ func (m *mockSlimAssistantNode) connect(t *testing.T, baseURL string) func() {
 		OnRequest: func(rctx context.Context, method string, params json.RawMessage) (any, error) {
 			switch method {
 			case assistantwire.MethodSendParams:
-				var req struct {
-					Params map[string]any `json:"params"`
-				}
+				var req assistantwire.SendParams
 				_ = json.Unmarshal(params, &req)
 				if req.Params == nil {
 					req.Params = map[string]any{}
@@ -135,20 +143,18 @@ func (m *mockSlimAssistantNode) connect(t *testing.T, baseURL string) func() {
 				m.mu.Lock()
 				delay := m.sendParamsDelay
 				model := m.sendParamsModel
-				entered := m.sendParamsEntered
+				spErr := m.sendParamsErr
+				m.lastShareTurnToken = req.ShareTurnToken
 				m.mu.Unlock()
-				if entered != nil {
-					select {
-					case entered <- struct{}{}:
-					default:
-					}
-				}
 				if delay > 0 {
 					select {
 					case <-time.After(delay):
 					case <-rctx.Done():
 						return nil, rctx.Err()
 					}
+				}
+				if spErr != nil {
+					return nil, spErr
 				}
 				if model != "" {
 					req.Params["model"] = model
@@ -188,6 +194,7 @@ func (m *mockSlimAssistantNode) connect(t *testing.T, baseURL string) func() {
 					m.mu.Lock()
 					delay := m.nodeDelay
 					nerr := m.nodeErr
+					turnTok := m.lastShareTurnToken
 					m.mu.Unlock()
 					if delay > 0 {
 						select {
@@ -205,6 +212,10 @@ func (m *mockSlimAssistantNode) connect(t *testing.T, baseURL string) func() {
 					id, _ := body["client_msg_id"].(string)
 					text, _ := body["text"].(string)
 					model, _ := body["model"].(string)
+					ownerSubj := ""
+					if call.Caller != nil {
+						ownerSubj = call.Caller.OwnerSubject
+					}
 					m.mu.Lock()
 					m.sends = append(m.sends, recordedSlimSend{
 						SessionID:            sid,
@@ -212,6 +223,9 @@ func (m *mockSlimAssistantNode) connect(t *testing.T, baseURL string) func() {
 						Text:                 text,
 						Model:                model,
 						ContentTaintAttested: call.ContentTaintAttested,
+						HasAuthority:         call.Authority != nil,
+						OwnerSubject:         ownerSubj,
+						ShareTurnToken:       turnTok,
 					})
 					m.mu.Unlock()
 					return json.RawMessage(`{"ok":true}`), nil
@@ -315,6 +329,35 @@ func seedSlimHubDB(t *testing.T, hubDSN string) {
 	}
 }
 
+func enrollOwnerDeviceToken(t *testing.T, hubDSN string) (ownerSubject string) {
+	t.Helper()
+	store, err := db.Open(t.Context(), hubDSN, db.HubSet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	var issuer string
+	if ok, err := store.Setting(t.Context(), "hub_id", &issuer); err != nil || !ok || issuer == "" {
+		t.Fatalf("read hub_id setting: ok=%v issuer=%q err=%v", ok, issuer, err)
+	}
+	subj, err := store.CreateOwnerSubject(t.Context(), issuer, "Slim Owner", "admin", "slim integration test")
+	if err != nil {
+		t.Fatalf("CreateOwnerSubject: %v", err)
+	}
+	if err := store.CreateDeviceToken(t.Context(), db.DeviceToken{
+		ID:   slimDeviceCredID,
+		Name: "Owner Phone",
+		Role: "full",
+		Kind: "phone",
+	}, sha256Hex(slimDeviceToken)); err != nil {
+		t.Fatalf("CreateDeviceToken: %v", err)
+	}
+	if _, err := store.EnrollOwner(t.Context(), issuer, slimDeviceCredID, subj.Subject, "admin", "enroll", 0); err != nil {
+		t.Fatalf("EnrollOwner: %v", err)
+	}
+	return subj.Subject
+}
+
 func startSlimHub(t *testing.T, home, addr, hubDSN string) (string, func()) {
 	t.Helper()
 	cfgRaw, err := json.Marshal(map[string]any{
@@ -378,7 +421,7 @@ func startSlimHub(t *testing.T, home, addr, hubDSN string) (string, func()) {
 	return baseURL, stop
 }
 
-func postSlimSend(t *testing.T, baseURL, sid, opID string, payload map[string]any, timeout time.Duration) (int, []byte, time.Duration) {
+func postSlimSendWithToken(t *testing.T, baseURL, token, sid, opID string, payload map[string]any, timeout time.Duration) (int, []byte, time.Duration) {
 	t.Helper()
 	raw, err := json.Marshal(payload)
 	if err != nil {
@@ -389,7 +432,7 @@ func postSlimSend(t *testing.T, baseURL, sid, opID string, payload map[string]an
 	if err != nil {
 		t.Fatal(err)
 	}
-	setSlimHeaders(req)
+	setSlimHeadersWithToken(req, token)
 	req.Header.Set("Content-Type", "application/json")
 	if opID != "" {
 		req.Header.Set("X-Persona-Op-Id", opID)
@@ -403,6 +446,11 @@ func postSlimSend(t *testing.T, baseURL, sid, opID string, payload map[string]an
 	body, _ := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
 	return resp.StatusCode, body, elapsed
+}
+
+func postSlimSend(t *testing.T, baseURL, sid, opID string, payload map[string]any, timeout time.Duration) (int, []byte, time.Duration) {
+	t.Helper()
+	return postSlimSendWithToken(t, baseURL, slimOwnerToken, sid, opID, payload, timeout)
 }
 
 func setupSlimHarness(t *testing.T) (baseURL, hubDSN string, mock *mockSlimAssistantNode) {
@@ -421,8 +469,8 @@ func setupSlimHarness(t *testing.T) (baseURL, hubDSN string, mock *mockSlimAssis
 	return baseURL, hubDSN, mock
 }
 
-// Scenario 1: Fresh (<15s) pending row is NOT stolen (blue-green active-peer guard);
-// aged (>15s) orphan pending row is taken over cleanly by 4 concurrent retries in <3s with strictly 1 delivery.
+// Scenario 1: Fresh (<15s on PG clock) pending row is NOT stolen (blue-green active-peer guard);
+// aged (>15s on PG clock) orphan pending row is taken over cleanly by 4 concurrent retries in <3s with strictly 1 delivery.
 func TestSlimSendOrphanTakeoverAnd15sActivePeerGuard(t *testing.T) {
 	baseURL, hubDSN, mock := setupSlimHarness(t)
 	pool, err := pgxpool.New(t.Context(), hubDSN)
@@ -450,7 +498,6 @@ func TestSlimSendOrphanTakeoverAnd15sActivePeerGuard(t *testing.T) {
 	// Sub-case A: Fresh pending row (age 2s < 15s) must NOT be stolen while another peer could still be running it.
 	const freshID = "41000000-0000-0000-0000-000000000001"
 	insertPendingOp(freshID, "active peer in flight", 2)
-	// Use a short 1.2s client timeout to confirm it waits instead of stealing and delivering.
 	raw, _ := json.Marshal(map[string]any{"text": "active peer in flight"})
 	req, _ := http.NewRequest(http.MethodPost, fmt.Sprintf("%s/api/v1/sessions/%s/%s/messages", baseURL, slimMachineID, slimSessionID), bytes.NewReader(raw))
 	setSlimHeaders(req)
@@ -549,136 +596,160 @@ func TestSlimSendSevenRetriesSingleDeliveryUnder3s(t *testing.T) {
 		t.Fatalf("7x retries produced %d deliveries, want strictly 1", len(got))
 	}
 	if !got[0].ContentTaintAttested {
-		t.Fatal("non-degraded assistant send should have ContentTaintAttested=true")
+		t.Fatal("assistant send should have ContentTaintAttested=true")
 	}
 }
 
-// Scenario 3: Saturated background/non-send DB pools (pg_sleep(5)) + 5s slow assistant.send_params:
-// 10 consecutive user messages all return HTTP 200 in <3s, strictly 1 delivery each,
-// degraded sends NEVER set ContentTaintAttested=true, and security/via/meeting-room requests NEVER bypass timeout.
-func TestSlimSendTenConsecutiveUnderSaturatedDBAndSlowSendParams(t *testing.T) {
+// Scenario 3 (P1-1 + P1-3): Saturate Hub's OWN PoolPrimary (2/2) 100% via locked device_tokens +
+// 2 blocked GET /api/v1/auth/tokens requests, verify a 3rd PoolPrimary request times out, and send
+// 10 consecutive owner-device messages carrying OwnerSubject (exercising BeginClientOp,
+// PutShareDelegationTurn, assistant.send_params, ShareRouting, ClaimSend, SettleSend,
+// FinishClientOpFenced, and GET /api/v1/ops/{id}) — every one must complete in <3s on PoolSend.
+func TestSlimSendTenConsecutiveUnderSaturatedHubPoolPrimaryWithOwnerSubject(t *testing.T) {
 	t.Setenv("PERSONA_HUB_DB_MAX_CONNS", "2")
 	t.Setenv("PERSONA_HUB_DB_CONTROL_CONNS", "1")
 	t.Setenv("PERSONA_HUB_DB_SEND_CONNS", "4")
 
 	baseURL, hubDSN, mock := setupSlimHarness(t)
+	ownerSubj := enrollOwnerDeviceToken(t, hubDSN)
 
-	// Open a separate DB handle matching the manager's pool topology and saturate primary/background/control with pg_sleep(5).
-	mgrDB, err := db.Open(
-		t.Context(),
-		hubDSN,
-		db.HubSet,
-		db.WithMaxConns(2),
-		db.WithRolePool(db.PoolBackground, 2),
-		db.WithRolePool(db.PoolControl, 1),
-		db.WithRolePool(db.PoolSend, 4),
-	)
+	// Warm the paired owner device token in devTokens' in-memory cache once before locking device_tokens.
+	warmReq, _ := http.NewRequest(http.MethodGet, baseURL+"/api/v1/sessions", nil)
+	setSlimHeadersWithToken(warmReq, slimDeviceToken)
+	warmResp, err := http.DefaultClient.Do(warmReq)
+	if err != nil {
+		t.Fatalf("warm owner device token: %v", err)
+	}
+	_ = warmResp.Body.Close()
+	if warmResp.StatusCode != http.StatusOK {
+		t.Fatalf("warm owner device token status = %d, want 200", warmResp.StatusCode)
+	}
+
+	// Lock device_tokens from an external PG connection so Hub's own PoolPrimary (max=2) gets 100% occupied
+	// by 2 in-flight GET /api/v1/auth/tokens requests (authenticated with master token).
+	lockPool, err := pgxpool.New(t.Context(), hubDSN)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer mgrDB.Close()
-
-	// Channel-synchronized continuous pg_sleep(5) saturation across primary/background/control while the 10 sends run.
-	satCtx, cancelSat := context.WithCancel(t.Context())
-	defer cancelSat()
-	satPool, err := pgxpool.New(satCtx, hubDSN)
+	defer lockPool.Close()
+	lockTx, err := lockPool.Begin(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer satPool.Close()
-	satReady := make(chan struct{}, 6)
-	var satWG sync.WaitGroup
-	for range 6 {
-		satWG.Add(1)
+	defer func() { _ = lockTx.Rollback(context.Background()) }()
+	if _, err := lockTx.Exec(t.Context(), `LOCK TABLE device_tokens IN ACCESS EXCLUSIVE MODE`); err != nil {
+		t.Fatalf("lock device_tokens: %v", err)
+	}
+
+	blockerCtx, cancelBlockers := context.WithCancel(t.Context())
+	defer cancelBlockers()
+	var blockerWG sync.WaitGroup
+	for range 2 {
+		blockerWG.Add(1)
 		go func() {
-			defer satWG.Done()
-			sent := false
-			for satCtx.Err() == nil {
-				if !sent {
-					satReady <- struct{}{}
-					sent = true
-				}
-				var dummy any
-				_ = satPool.QueryRow(satCtx, `SELECT pg_sleep(5)`).Scan(&dummy)
+			defer blockerWG.Done()
+			req, _ := http.NewRequestWithContext(blockerCtx, http.MethodGet, baseURL+"/api/v1/auth/tokens", nil)
+			setSlimHeaders(req)
+			resp, err := http.DefaultClient.Do(req)
+			if err == nil {
+				_ = resp.Body.Close()
 			}
 		}()
 	}
-	for range 6 {
-		<-satReady
+	// Wait until Hub's 2 PoolPrimary connections are actively waiting on the device_tokens lock in PG.
+	satDeadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(satDeadline) {
+		var waiting int
+		_ = lockPool.QueryRow(t.Context(), `SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND state = 'active'`).Scan(&waiting)
+		if waiting >= 2 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
 	}
-	// Hold Hub's own non-send primary connections busy via concurrent /api/v1/health or DB queries isn't needed to starve PoolSend,
-	// and we also verify PoolSend itself works under continuous pg_sleep(5) background load + 5s slow assistant.send_params.
-	sendParamsEntered := make(chan struct{}, 20)
-	mock.setSendParams(5*time.Second, "should-not-arrive-on-timeout", sendParamsEntered)
 
+	// Prove Hub's PoolPrimary is genuinely 100% saturated right now via a 3rd GET /api/v1/auth/tokens probe.
+	probeCtx, cancelProbe := context.WithTimeout(t.Context(), 300*time.Millisecond)
+	probeReq, _ := http.NewRequestWithContext(probeCtx, http.MethodGet, baseURL+"/api/v1/auth/tokens", nil)
+	setSlimHeaders(probeReq)
+	probeResp, probeErr := http.DefaultClient.Do(probeReq)
+	cancelProbe()
+	if probeErr == nil {
+		_ = probeResp.Body.Close()
+		t.Fatalf("expected Hub PoolPrimary to be 100%% saturated, but 3rd /api/v1/auth/tokens returned %d", probeResp.StatusCode)
+	}
+
+	// Send 10 consecutive owner-device messages (with OwnerSubject) while Hub's PoolPrimary is 100% blocked.
 	var maxLatency time.Duration
+	var lastOpID string
 	for i := 1; i <= 10; i++ {
 		opID := fmt.Sprintf("43000000-0000-0000-0000-%012d", i)
-		text := fmt.Sprintf("consecutive slow-db message #%d", i)
-		status, body, elapsed := postSlimSend(t, baseURL, slimSessionID, opID, map[string]any{"text": text}, 10*time.Second)
-		t.Logf("consecutive send #%02d: status=%d elapsed=%s", i, status, elapsed)
+		lastOpID = opID
+		status, body, elapsed := postSlimSendWithToken(
+			t,
+			baseURL,
+			slimDeviceToken,
+			slimSessionID,
+			opID,
+			map[string]any{"text": fmt.Sprintf("owner send under saturated Hub PoolPrimary #%d", i)},
+			10*time.Second,
+		)
+		t.Logf("owner send #%02d under saturated Hub PoolPrimary: status=%d elapsed=%s", i, status, elapsed)
 		if status != http.StatusOK {
-			t.Fatalf("consecutive send #%d status=%d body=%s, want 200", i, status, string(body))
+			t.Fatalf("owner send #%d status=%d body=%s, want 200", i, status, string(body))
 		}
 		if elapsed >= 3*time.Second {
-			t.Fatalf("consecutive send #%d took %s (>= 3s)", i, elapsed)
+			t.Fatalf("owner send #%d took %s (>= 3s)", i, elapsed)
 		}
 		if elapsed > maxLatency {
 			maxLatency = elapsed
 		}
-		// Deterministically confirm assistant.send_params was invoked and hit the 1500ms timeout bound.
-		select {
-		case <-sendParamsEntered:
-		default:
-			t.Fatalf("consecutive send #%d did not enter assistant.send_params", i)
-		}
 	}
-	t.Logf("10 consecutive degraded sends max latency = %s (all < 3s)", maxLatency)
+	t.Logf("10 consecutive OwnerSubject sends under 100%% saturated Hub PoolPrimary: max=%s (all < 3s)", maxLatency)
+
+	// Confirm GET /api/v1/ops/{id} ALSO succeeds on PoolSend while Hub PoolPrimary is 100% saturated.
+	opStart := time.Now()
+	opReq, _ := http.NewRequest(http.MethodGet, baseURL+"/api/v1/ops/"+lastOpID, nil)
+	setSlimHeadersWithToken(opReq, slimDeviceToken)
+	opClient := &http.Client{Timeout: 3 * time.Second}
+	opResp, err := opClient.Do(opReq)
+	if err != nil {
+		t.Fatalf("GET /api/v1/ops/%s under saturated PoolPrimary: %v", lastOpID, err)
+	}
+	opBody, _ := io.ReadAll(opResp.Body)
+	_ = opResp.Body.Close()
+	if opResp.StatusCode != http.StatusOK || !bytes.Contains(opBody, []byte(`"state":"done"`)) {
+		t.Fatalf("GET /api/v1/ops/%s = (%d, %s), want 200 done", lastOpID, opResp.StatusCode, string(opBody))
+	}
+	t.Logf("GET /api/v1/ops/%s under saturated Hub PoolPrimary completed in %s", lastOpID, time.Since(opStart))
 
 	delivered := mock.recorded()
 	if len(delivered) != 10 {
 		t.Fatalf("delivered count = %d, want strictly 10", len(delivered))
 	}
 	for i, s := range delivered {
-		if s.ContentTaintAttested {
-			t.Fatalf("degraded delivery #%d (%s) had ContentTaintAttested=true; MUST be false on SendParams timeout", i+1, s.ClientMsgID)
+		if s.OwnerSubject != ownerSubj {
+			t.Fatalf("delivery #%d OwnerSubject=%q, want %q", i+1, s.OwnerSubject, ownerSubj)
 		}
-		if s.Model != "" {
-			t.Fatalf("degraded delivery #%d unexpectedly carried manager model %q", i+1, s.Model)
+		if !s.HasAuthority {
+			t.Fatalf("delivery #%d missing Authority (ShareRouting must run via db.Send)", i+1)
+		}
+		if s.ShareTurnToken == "" {
+			t.Fatalf("delivery #%d missing ShareTurnToken (PutShareDelegationTurn must run via db.Send)", i+1)
+		}
+		if !s.ContentTaintAttested {
+			t.Fatalf("delivery #%d expected ContentTaintAttested=true", i+1)
 		}
 	}
 
-	// Verify security/via/meeting-room requests NEVER bypass the 1500ms SendParams timeout.
-	mock.resetRecorded()
-	nonBypassCases := []struct {
-		name    string
-		sid     string
-		payload map[string]any
-	}{
-		{name: "via_siri", sid: slimSessionID, payload: map[string]any{"text": "from siri", "via": "siri"}},
-		{name: "permission_mode", sid: slimSessionID, payload: map[string]any{"text": "switch mode", "permission_mode": "bypassPermissions"}},
-		{name: "approval_reply", sid: slimSessionID, payload: map[string]any{"text": "yes", "approval_reply_to": "ix-1"}},
-		{name: "meeting_room", sid: slimMeetingSession, payload: map[string]any{"text": "guest room msg"}},
-	}
-	for idx, tc := range nonBypassCases {
-		opID := fmt.Sprintf("43100000-0000-0000-0000-%012d", idx+1)
-		status, body, elapsed := postSlimSend(t, baseURL, tc.sid, opID, tc.payload, 10*time.Second)
-		t.Logf("non-bypass %s: status=%d elapsed=%s body=%s", tc.name, status, elapsed, string(body))
-		if status < http.StatusInternalServerError {
-			t.Fatalf("non-bypass case %s returned status %d (body=%s); expected >=500 error, never bypass", tc.name, status, string(body))
-		}
-	}
-	if got := len(mock.recorded()); got != 0 {
-		t.Fatalf("non-bypass timed-out requests reached node %d times; want 0", got)
-	}
-
-	cancelSat()
-	satWG.Wait()
+	cancelBlockers()
+	_ = lockTx.Rollback(t.Context())
+	blockerWG.Wait()
 }
 
-// Scenario 4: Node delivery failure, 409 refusal, and 202 delivered:"later" all return truthful HTTP responses
+// Scenario 4: assistant.send_params failure NEVER skips Manager to blind-send Node;
+// Node delivery failure, 409 refusal, and 202 delivered:"later" all return truthful HTTP responses
 // and NEVER persist fake state="done" / status=200 in client_ops.
-func TestSlimSendFailuresAndKeepUndeliveredStayTruthful(t *testing.T) {
+func TestSlimSendFailuresKeepUndeliveredAndSendParamsErrorsStayTruthful(t *testing.T) {
 	baseURL, hubDSN, mock := setupSlimHarness(t)
 	pool, err := pgxpool.New(t.Context(), hubDSN)
 	if err != nil {
@@ -686,11 +757,24 @@ func TestSlimSendFailuresAndKeepUndeliveredStayTruthful(t *testing.T) {
 	}
 	defer pool.Close()
 
+	// Sub-case 0: assistant.send_params error MUST fail closed (never bypass Manager or reach Node).
+	mock.setSendParams(0, "", &rpc.Error{Code: assistantwire.CodeAssistantOffline, Message: "assistant unavailable"})
+	const spFailID = "44000000-0000-0000-0000-000000000000"
+	status, body, _ := postSlimSend(t, baseURL, slimSessionID, spFailID, map[string]any{"text": "must not skip send_params"}, 10*time.Second)
+	t.Logf("send_params error: status=%d body=%s", status, string(body))
+	if status < http.StatusInternalServerError {
+		t.Fatalf("send_params error returned status %d (body=%s), want >=500", status, string(body))
+	}
+	if got := len(mock.recorded()); got != 0 {
+		t.Fatalf("send_params error bypassed manager and delivered %d times; want 0", got)
+	}
+	mock.setSendParams(0, "", nil)
+
 	// Sub-case A: Node fails with 503-equivalent RPC error while keep_undelivered is unavailable -> real >=500 error, never done/200.
 	mock.setKeepUndelivered(false, nil)
 	mock.setNodeBehavior(0, &rpc.Error{Code: "node_unreachable", Message: "node crashed before typing", Data: json.RawMessage(`{"delivered":"none"}`)})
 	const failID = "44000000-0000-0000-0000-000000000001"
-	status, body, _ := postSlimSend(t, baseURL, slimSessionID, failID, map[string]any{"text": "will fail"}, 10*time.Second)
+	status, body, _ = postSlimSend(t, baseURL, slimSessionID, failID, map[string]any{"text": "will fail"}, 10*time.Second)
 	t.Logf("node failure: status=%d body=%s", status, string(body))
 	if status < http.StatusBadRequest {
 		t.Fatalf("node failure returned status %d, want error >=400", status)

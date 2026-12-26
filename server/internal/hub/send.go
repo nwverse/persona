@@ -257,21 +257,9 @@ func (h *Hub) sendMessage(w http.ResponseWriter, r *http.Request, m *Machine) {
 	writeRaw(w, f.status, f.body)
 }
 
-// syncSendParamsTimeout bounds synchronous assistant.send_params preparation on the user-message hot path.
-const syncSendParamsTimeout = 1500 * time.Millisecond
-
 // stripReservedSendFields removes internal hub/manager/share metadata fields case-insensitively so
 // neither HTTP callers nor direct internal callers can spoof them into downstream Go struct unmarshals.
 func stripReservedSendFields(p map[string]any) { clientop.StripReservedSendFields(p) }
-
-func (h *Hub) canBypassTimedOutSendParams(r *http.Request, s proto.Session, strict, terminal, indirect, fresh, hasTodo bool, p map[string]any) bool {
-	if h.isMember() || strict || terminal || indirect || fresh || hasTodo || answerOnly(r) ||
-		isMeetingRoomCwd(s.Cwd) || s.Origin != "" || s.SourceKind != "" {
-		return false
-	}
-	caller := principalOf(r.Context())
-	return caller.Role == roleFull && caller.Extension == "" && caller.PairHash == "" && clientop.CanBypassTimedOutSendParams(p)
-}
 
 func (h *Hub) sendMessageOnce(w http.ResponseWriter, r *http.Request, m *Machine, p map[string]any) {
 	sid := r.PathValue("sid")
@@ -308,7 +296,6 @@ func (h *Hub) sendMessageOnce(w http.ResponseWriter, r *http.Request, m *Machine
 	if !terminal && !indirect && (isText && strings.TrimSpace(text) != "" || p["images"] != nil) {
 		r = h.captureHumanSubmission(r, text)
 	}
-	canBypassInput := clientop.CanBypassTimedOutSendParams(p)
 	stripReservedSendFields(p)
 	var start freshStart
 	fresh := false
@@ -387,7 +374,6 @@ func (h *Hub) sendMessageOnce(w http.ResponseWriter, r *http.Request, m *Machine
 	}
 	picked := "" // a model picked in the chat's chip that the message runs on (#1644)
 	assistantConv := false
-	sendParamsDegraded := false
 	var asSent map[string]any // the app's message as it came, kept when it cannot go in (keepUndelivered)
 	note := ""                // the main chat runs on another launcher than configured (#4659): told in a delivered send's answer
 	shareTurnDelivered := false
@@ -434,27 +420,18 @@ func (h *Hub) sendMessageOnce(w http.ResponseWriter, r *http.Request, m *Machine
 				}
 			}
 		}
-		sendParamsCtx, cancelSendParams := context.WithTimeout(sendCtx, syncSendParamsTimeout)
 		var err error
-		note, err = h.assistantSend(sendParamsCtx, m, sid, p)
-		cancelSendParams()
-		if err != nil {
+		if note, err = h.assistantSend(sendCtx, m, sid, p); err != nil {
 			// Older owner messages to it are kept undelivered: this one is kept behind them, never sent first.
 			if id, _ := asSent["client_msg_id"].(string); !strict && id != "" && rpcCodeOf(err) == assistantwire.CodeUndeliveredAhead {
 				if status, body, ok := h.keepUndelivered(r.Context(), m, sid, asSent, assistantwire.CodeUndeliveredAhead, ""); ok {
-					h.recordAcceptedProjectReviewInput(r.Context(), r, m.cfg.ID, sid, id, nil, indirect)
+					h.recordAcceptedProjectReviewInput(db.Send(r.Context()), r, m.cfg.ID, sid, id, nil, indirect)
 					writeRaw(w, status, body)
 					return
 				}
 			}
-			if errors.Is(err, context.DeadlineExceeded) && sendParamsCtx.Err() == context.DeadlineExceeded && r.Context().Err() == nil &&
-				canBypassInput && h.canBypassTimedOutSendParams(r, s, strict, terminal, indirect, fresh, todoID != "", p) {
-				sendParamsDegraded = true
-				h.logf("send to %s/%s: assistant.send_params timed out after %s; proceeding without manager params", m.cfg.ID, sid, syncSendParamsTimeout)
-			} else {
-				writeSendAssistantErr(w, r, err)
-				return
-			}
+			writeSendAssistantErr(w, r, err)
+			return
 		}
 		if target, _ := p["owner_approval_handled"].(string); target != "" {
 			// The manager verified and resolved this exact owner-action reply. It is
@@ -490,7 +467,7 @@ func (h *Hub) sendMessageOnce(w http.ResponseWriter, r *http.Request, m *Machine
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), clientop.SendWait(p, row))
 	defer cancel()
-	if assistantConv && !sendParamsDegraded {
+	if assistantConv {
 		ctx = context.WithValue(ctx, contentTaintAttestedKey{}, true)
 	}
 	id, _ := p["client_msg_id"].(string)
@@ -635,7 +612,7 @@ func (h *Hub) sendMessageOnce(w http.ResponseWriter, r *http.Request, m *Machine
 			// A busy or compacting refusal goes back to the app as an error: say why it was not kept (#25317).
 			h.logf("send to %s/%s: %s refusal not kept (strict=%v assistant=%v message=%v)", m.cfg.ID, sid, keepCode, strict, assistantConv, asSent != nil)
 		}
-		if f.status == http.StatusOK && outcome == sendDelivered && !sendParamsDegraded {
+		if f.status == http.StatusOK && outcome == sendDelivered {
 			shareTurnDelivered = true
 		}
 		if h.store != nil {

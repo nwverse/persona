@@ -18,6 +18,7 @@ import (
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/assistant/undeliveredbg"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -202,7 +203,7 @@ func (c *Component) saveUndeliveredLocked() error {
 			delete(c.undelivered.st, id)
 		}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(db.Send(context.Background()), 5*time.Second)
 	defer cancel()
 	return store.PutSetting(ctx, undeliveredKey, c.undelivered.st)
 }
@@ -459,7 +460,7 @@ func (c *Component) undeliveredDropMachine(sid, id string) (string, bool) {
 	b := &c.undelivered
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if !c.LoadLocked(context.Background()) {
+	if !c.LoadLocked(db.Send(context.Background())) {
 		return "", false
 	}
 	q := b.st[sid]
@@ -572,7 +573,7 @@ func (c *Component) Seen(d assistantwire.DeviceSessions) {
 func (c *Component) WakeFor(machine, sid string) {
 	b := &c.undelivered
 	b.mu.Lock()
-	if !c.LoadLocked(context.Background()) {
+	if !c.LoadLocked(db.Send(context.Background())) {
 		b.mu.Unlock()
 		return
 	}

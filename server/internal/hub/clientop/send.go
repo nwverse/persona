@@ -166,50 +166,6 @@ func StripReservedSendFields(p map[string]any) {
 	}
 }
 
-var timedOutSendParamsBlockingFields = []string{
-	"via",
-	"approval_reply_to",
-	"approval_reply_created_at",
-	"owner_approval_handled",
-	"permission_mode",
-	"permission_mode_explicit",
-	"inbox_permission_mode",
-	"share_delegation",
-	"share_authority",
-	"share_mode",
-	"content_taint",
-	"clear_content_taint",
-	"owner_clear",
-	"submission",
-	"caller",
-	"apply_switch",
-	"clear_draft",
-	"todo_id",
-}
-
-// CanBypassTimedOutSendParams reports whether message payload p contains no routing, approval,
-// permission, sharing, taint, switch, draft, or todo field that requires manager validation before
-// falling back past a timed-out synchronous assistant.send_params call.
-func CanBypassTimedOutSendParams(p map[string]any) bool {
-	for k, v := range p {
-		if v == nil {
-			continue
-		}
-		if s, ok := v.(string); ok && strings.TrimSpace(s) == "" {
-			continue
-		}
-		if b, ok := v.(bool); ok && !b {
-			continue
-		}
-		for _, blocked := range timedOutSendParamsBlockingFields {
-			if strings.EqualFold(k, blocked) {
-				return false
-			}
-		}
-	}
-	return true
-}
-
 // RPCCodeOf returns the JSON-RPC error code carried by err, or "" when err is not an *rpc.Error.
 func RPCCodeOf(err error) string {
 	var re *rpc.Error
