@@ -373,3 +373,136 @@ func TestReapprovalDoesNotSeedBoundaryWhileDisabled(t *testing.T) {
 		t.Fatalf("enable boundary = %+v", enabled.Owner)
 	}
 }
+
+func TestAuthorizeOwnedCollectorUpdatesCadenceAndManifestAtomicallyAndPreservesOnFailure(t *testing.T) {
+	ctx := t.Context()
+	c, h, dir := newScriptScheduleHarness(t, "node-1")
+	now := time.Date(2026, 12, 25, 9, 0, 0, 0, time.UTC)
+	c.sched.now = func() time.Time { return now }
+	key := "b/dir"
+	consumer := &ownedArtifactConsumer{}
+	armOwnedCollector(t, c, consumer, key)
+
+	manifestV1 := "Version: v1\nUpdate cadence: every 30m\nDeclared read scope (script-declared, not sandbox-enforced):\n  - schema/module-classification.txt"
+	specV1 := ownedCollectorSpec(dir, `printf '{"version":1,"payload":{"measured":1}}'`, true)
+	specV1.EveryMinutes = 30
+	specV1.Manifest = manifestV1
+	savedV1, err := c.AuthorizeOwnedScript(ctx, "task-workspace", key, specV1)
+	if err != nil {
+		t.Fatalf("authorize v1: %v", err)
+	}
+	if savedV1.EveryMinutes != 30 || savedV1.Repeat != RepeatInterval {
+		t.Fatalf("v1 cadence = %s/%d, want interval/30", savedV1.Repeat, savedV1.EveryMinutes)
+	}
+	if !savedV1.At.Equal(now.Add(30 * time.Minute)) {
+		t.Fatalf("v1 next run = %v, want %v", savedV1.At, now.Add(30*time.Minute))
+	}
+	if savedV1.Script == nil || savedV1.Script.Manifest != manifestV1 {
+		t.Fatalf("v1 manifest not saved: %+v", savedV1.Script)
+	}
+	grantV1 := c.collectorGrant(savedV1)
+	if !grantV1.Approved || grantV1.Manifest != manifestV1 {
+		t.Fatalf("v1 grant = %+v", grantV1)
+	}
+	// Approval card summary and ToolInput both carry full manifest and full script.
+	cardV1 := h.asked[len(h.asked)-1]
+	if !containsAll(cardV1.Summary, manifestV1, specV1.Program.Source) {
+		t.Fatalf("card summary missing manifest or script: %q", cardV1.Summary)
+	}
+	if !containsAll(string(cardV1.ToolInput), "Version: v1", `printf '{\"version\":1`) {
+		t.Fatalf("card tool_input missing manifest or script: %s", cardV1.ToolInput)
+	}
+
+	// Invalid cadence fails before asking owner and leaves v1 untouched.
+	badCadence := specV1
+	badCadence.EveryMinutes = 1 // below minEvery (5)
+	if _, err := c.AuthorizeOwnedScript(ctx, "task-workspace", key, badCadence); err == nil {
+		t.Fatal("accepted cadence below minEvery")
+	}
+	badTooLong := specV1
+	badTooLong.EveryMinutes = MaxEvery + 1
+	if _, err := c.AuthorizeOwnedScript(ctx, "task-workspace", key, badTooLong); err == nil {
+		t.Fatal("accepted cadence above MaxEvery")
+	}
+
+	// Owner denial leaves v1 task, cadence, script, manifest and approval untouched.
+	origAsk := h.askFn
+	no := false
+	h.askFn = func(context.Context, proto.Interaction) (proto.Resolution, error) {
+		return proto.Resolution{Allow: &no}, nil
+	}
+	specV2 := ownedCollectorSpec(dir, `printf '{"version":1,"payload":{"measured":2}}'`, true)
+	specV2.EveryMinutes = 120
+	specV2.Manifest = "Version: v2\nUpdate cadence: every 2h"
+	if _, err := c.AuthorizeOwnedScript(ctx, "task-workspace", key, specV2); !errors.Is(err, errScriptApprovalRequired) {
+		t.Fatalf("denied v2 err = %v, want approval required", err)
+	}
+	afterDeny, ok, err := c.OwnedTask(ctx, "task-workspace", key)
+	if err != nil || !ok {
+		t.Fatalf("reload after deny: %v", err)
+	}
+	if afterDeny.EveryMinutes != 30 || afterDeny.Script.Manifest != manifestV1 ||
+		afterDeny.Script.Approval.Digest != savedV1.Script.Approval.Digest {
+		t.Fatalf("deny mutated original task: %+v", afterDeny)
+	}
+
+	// Timeout / expired card also leaves v1 untouched.
+	h.askFn = func(context.Context, proto.Interaction) (proto.Resolution, error) {
+		c.sched.now = func() time.Time { return now.Add(time.Hour) }
+		yes := true
+		return proto.Resolution{Allow: &yes}, nil
+	}
+	if _, err := c.AuthorizeOwnedScript(ctx, "task-workspace", key, specV2); !errors.Is(err, errScriptApprovalRequired) {
+		t.Fatalf("expired v2 err = %v, want approval required", err)
+	}
+	afterTimeout, _, _ := c.OwnedTask(ctx, "task-workspace", key)
+	if afterTimeout.EveryMinutes != 30 || afterTimeout.Script.Manifest != manifestV1 ||
+		afterTimeout.Script.Approval.Digest != savedV1.Script.Approval.Digest {
+		t.Fatalf("timeout mutated original task: %+v", afterTimeout)
+	}
+
+	// Tampering a single byte of the stored manifest invalidates the grant before node RPC.
+	c.sched.Mu.Lock()
+	for i := range c.sched.Tasks {
+		if c.sched.Tasks[i].ID == savedV1.ID {
+			c.sched.Tasks[i].Script.Manifest = manifestV1 + " "
+		}
+	}
+	c.sched.Mu.Unlock()
+	if _, err := c.RunOwnedManual(ctx, "task-workspace", key, "req-tamper"); !errors.Is(err, errScriptApprovalRequired) {
+		t.Fatalf("tampered manifest ran: %v", err)
+	}
+	if h.rpcCalls.Load() != 0 {
+		t.Fatal("tampered manifest reached node")
+	}
+
+	// Approving v2 atomically applies new cadence, script, manifest and digest.
+	c.sched.now = func() time.Time { return now.Add(2 * time.Hour) }
+	h.askFn = origAsk
+	savedV2, err := c.AuthorizeOwnedScript(ctx, "task-workspace", key, specV2)
+	if err != nil {
+		t.Fatalf("authorize v2: %v", err)
+	}
+	if savedV2.EveryMinutes != 120 || savedV2.Script.Manifest != specV2.Manifest ||
+		savedV2.Script.Approval.Digest == savedV1.Script.Approval.Digest {
+		t.Fatalf("v2 did not apply atomically: %+v", savedV2)
+	}
+}
+
+func containsAll(haystack string, needles ...string) bool {
+	for _, needle := range needles {
+		if !containsString(haystack, needle) {
+			return false
+		}
+	}
+	return true
+}
+
+func containsString(s, sub string) bool {
+	for i := 0; i+len(sub) <= len(s); i++ {
+		if s[i:i+len(sub)] == sub {
+			return true
+		}
+	}
+	return false
+}

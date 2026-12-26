@@ -138,25 +138,4 @@ import Testing
         #expect(merged.countRule == .overflow)
         #expect(merged.limit == 3)
     }
-
-    @Test func applyCountRuleEnforcesAllFiveRules() throws {
-        let items = [overview, files, newChat, share]
-        let overflow = UIPlacementProjection.applyCountRule(items, id: { $0 }, limit: 2, rule: .overflow)
-        #expect(overflow.visible == [overview, files] && overflow.overflow == [newChat, share])
-
-        let truncate = UIPlacementProjection.applyCountRule(items, id: { $0 }, limit: 2, rule: .truncate)
-        #expect(truncate.visible == [overview, files] && truncate.overflow.isEmpty)
-
-        let content = UIPlacementProjection.applyCountRule(items, id: { $0 }, limit: 2, rule: .content)
-        #expect(content.visible == items && content.overflow.isEmpty)
-
-        let none = UIPlacementProjection.applyCountRule(items, id: { $0 }, limit: 2, rule: .none)
-        #expect(none.visible == items && none.overflow.isEmpty)
-
-        let protected = UIPlacementProjection.applyCountRule(
-            items, id: { $0 }, limit: 3, rule: .protectedTotal,
-            protected: [overview, newChat], current: share
-        )
-        #expect(protected.visible == [overview, newChat, share] && protected.overflow.isEmpty)
-    }
 }

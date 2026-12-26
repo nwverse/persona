@@ -13,7 +13,8 @@ import { t } from "../../i18n";
 
 const SentText = lazy(() => import("./SentText"));
 
-/** "Sent to “task”", or "Stopped “task” and sent" when Persona cut in first. */
+/** "Sent to “task”", or "Stopped and sent to “task”" when Persona cut in first. The task comes last: its name is what a
+ *  narrow line cuts off. */
 export function sentTitle(item: FeedItem, title: string): string {
   return item.body?.interrupted === true ? t("assistant-tasks.sent_interrupting", { title }) : t("assistant-tasks.sent_to", { title });
 }
@@ -28,7 +29,7 @@ export function sentPreview(text: string): string {
 }
 
 /** One of Persona's messages to a task's agent in the conversation: a capsule like the answered and review lines, with its
- *  mark (a stop when Persona cut in first), where it went and the first line. A click opens the whole text, selectable,
+ *  mark, where it went and the first line. A click opens the whole text, selectable,
  *  with Copy, and again folds it; the task's name opens the task. */
 export function SentLine({ item, title, onOpenTask }: { item: FeedItem; title: string; onOpenTask?: () => void }) {
   const [open, setOpen] = useState(false);
@@ -38,7 +39,7 @@ export function SentLine({ item, title, onOpenTask }: { item: FeedItem; title: s
   return (
     <div data-testid="sent-line" className={cx("flex max-w-full flex-col self-start bg-field text-[12px] text-ink-2", open ? "w-full rounded-card" : "rounded-full")}>
       <div className="flex min-w-0 items-center gap-1.5 px-3 py-1.5">
-        <Icon name={item.body?.interrupted === true ? "stop" : "send"} size={12} className="shrink-0" />
+        <Icon name="send" size={12} className="shrink-0" />
         {onOpenTask ? (
           <button type="button" onClick={onOpenTask} className="max-w-[45%] shrink-0 truncate text-left hover:text-ink hover:underline">
             {label}
