@@ -2155,7 +2155,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const settledHistory = useRef<{
     el: HTMLDivElement; session: string; scope: string; history: string; replaceEpoch: number; reconcileEpoch: number;
     front: ReturnType<typeof visibleHistoryFront>; items: Item[]; assistantLines: readonly DisplayLine[]; height: number;
-    /** A page of the hub's has been the newest one here, not just a saved copy. */
+    /** A page of the hub's has been the newest one here, not just a saved copy or a fallback page. */
     hub: boolean;
   } | null>(null);
   const restoreReadingAnchor = useCallback((el: HTMLDivElement, viewTop: number, changes?: SizeChange[]) => {
@@ -2747,7 +2747,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     if (!virtualRef.current && (delta || scrollMode.current !== "reading" || !readingAnchor.current?.block)) captureReadingAnchor(el);
     syncCollapseEarlierPill();
     // Away from the top by the reader's own hand, the automatic pages may fill again; the scroll that keeps the
-    // reader's place after an earlier page lands goes past 300 too, and re-armed them forever (#36511).
+    // reader's place after an earlier page lands goes past `EARLIER_REACH` too, and re-armed them forever (#36511).
     const byReader = dragging.current || touchScrolling.current || Date.now() - readerScrolledAt.current < READER_SCROLL_MS;
     if (byReader && el.scrollTop >= EARLIER_REACH && autoEarlierCountRef.current > 0) autoEarlierCountRef.current = 0;
     loadEarlierNearTop(byReader && delta < 0);
