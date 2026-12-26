@@ -8,6 +8,7 @@ import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 import { brotliCopies, earlyCatalogBytes, EARLY_CATALOG_BUDGET, firstScreenBytes, firstScreenOverBudget, firstScreenRoom, fontStartupScript, gzipBytes, IDLE_TIER_BUDGET, idleImports, localeDirs, preloadAfterBase, preloadScript, standalonePages, startupGaps, startupSurplus, stylesheetScript, type PreloadFiles } from "./src/startup-preload";
 import { codeSplitting } from "./src/chunk-groups";
+import { preloadLists } from "./src/preload-lists";
 import { firstScreenCss, FRAMES } from "./src/first-screen-css";
 import { textScale } from "./src/lib/text-scale";
 import { hasSelectors } from "./src/lib/has-selectors";
@@ -243,7 +244,7 @@ function startupPreload(idle: Set<string>): Plugin {
           logger?.warn(`startup-preload: src/i18n/startup-namespaces.json lists ${surplus.length} entries the first screen's code cannot read (their words could load after startup): ${surplus.join(", ")}`);
         }
         if (gaps.length) {
-          throw new Error(`startup-preload: the first screen's code names ${gaps.join(", ")}, which the page reads before the rest of the catalog is in: add them to src/i18n/startup-namespaces.json (a key there takes every key that begins with it, a namespace all of it; list a namespace whole only when the first screen reads most of it)`);
+          throw new Error(`startup-preload: the first screen's code names ${gaps.join(", ")}, which the page reads before the rest of the catalog is in: add them to src/i18n/startup-namespaces.json (a key there takes every key that begins with it, a namespace all of it; list a namespace whole only when the first screen reads most of it), and take out its "!" entry if it has one`);
         }
         const early = new Set(group([...earlyEntryIds].map(find), new Set(first)));
         earlyFiles = [...early];
@@ -340,6 +341,9 @@ const katexFonts: Plugin = {
   },
 };
 
+// The lists of files beside each lazy import, without those the asking chunk has loaded already.
+const lazyPreloads = preloadLists();
+
 // A module id as the bundler writes it: fileURLToPath gives backslashes on Windows, module ids forward slashes (#25293).
 const src = (path: string) => normalizePath(fileURLToPath(new URL(`./src/${path}`, import.meta.url)));
 /** The files of the "modules-standalone" chunk (codeSplitting below); none in the core-only lane, which builds no module. */
@@ -353,7 +357,7 @@ const IDLE_PAGES = new Set<string>();
 export default defineConfig({
   // Under Vitest the catalogs reach the tests' module runner as files it reads (web/i18n-catalogs.ts, the file form).
   plugins: [coreOnly(), testWorkerLimit(), katexFonts, environment.VITEST ? i18nTestCatalogs : i18nCatalogs, pageTokensPlugin, react(), tailwindcss(), adminFallback, showcaseImages, startupPreload(IDLE_PAGES), holdLazyImports, classicWorker, buildStamp, thirdPartyLicenses, browserExtensionAsset(),
-    compatBootstrap(fileURLToPath(new URL("./public/compatibility-bootstrap.js", import.meta.url))), sourceOffsets()],
+    compatBootstrap(fileURLToPath(new URL("./public/compatibility-bootstrap.js", import.meta.url))), lazyPreloads.plugin, sourceOffsets()],
   // Text size (src/lib/text-scale.ts): font sizes become calc(size * var(--text-scale, 1)), after Tailwind wrote them.
   // Group-has selectors in a shape Chrome can narrow (src/lib/has-selectors.ts).
   css: { postcss: { plugins: [textScale(), hasSelectors()] } },
@@ -393,6 +397,7 @@ export default defineConfig({
     target: "es2022",
     sourcemap: false,
     chunkSizeWarningLimit: 900,
+    modulePreload: lazyPreloads.modulePreload,
     rolldownOptions: {
       // The service worker (src/sw.ts) is its own entry at a fixed /sw.js: its scope is the folder it's served from.
       input: { main: "index.html", admin: "admin/index.html", sw: "src/sw.ts", fonts: "src/ui/font-startup.ts", "mermaid-frame": "src/lib/mermaid-render-frame.ts" },
@@ -425,6 +430,10 @@ export default defineConfig({
           mermaid: normalizePath(fileURLToPath(import.meta.resolve("mermaid"))),
           named: {
             "agent-embed": [src("ui/ReplyBlocks.tsx"), src("lib/agent-embed.ts")],
+            // What the picture viewer, the image editor, the file panel's pictures and the enlarged diagram share (#42282):
+            // 2 KB in the chunk that was there for image-fit alone. One more chunk is one more entry in app-first's
+            // preload map; ImageViewer.tsx imports these last, so the map keeps its order as well.
+            "image-fit": [src("lib/image-fit.ts"), src("lib/image-zoom.ts"), src("lib/zoom-gestures.ts")],
             // Co-locate assistant/parts, the route-shared preview atoms and the PanelHeader primitive they reuse
             // so top-level routes do not emit tiny chunks or add preload-map entries to app-first (#28869).
             parts: [

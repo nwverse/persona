@@ -654,8 +654,6 @@ export function tagAttrs(attrs: string): Record<string, string> {
   return a;
 }
 
-
-
 const VIDEO = ["mp4", "m4v", "mov", "webm", "mkv"];
 const AUDIO = ["mp3", "m4a", "aac", "wav", "flac", "ogg", "opus"];
 const DOCS = ["pdf", "docx", "doc", "pptx", "ppt", "xlsx", "xls", "rtf", "csv", "ipynb", "html", "zip", "key", "pages", "numbers"];
@@ -677,15 +675,6 @@ export function replyPaths(text: string): string[] {
   const out: string[] = [];
   for (const m of text.matchAll(re)) if (!out.includes(m[1]) && out.length < 8) out.push(m[1]);
   return out;
-}
-
-/** 1:05, 12:00:03 */
-export function formatDuration(seconds: number): string {
-  const s = Math.max(0, Math.floor(seconds)); // down, as players show it (2.5 s is 0:02)
-  const h = Math.floor(s / 3600);
-  const m = Math.floor((s % 3600) / 60);
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return h ? `${h}:${pad(m)}:${pad(s % 60)}` : `${m}:${pad(s % 60)}`;
 }
 
 // The node's <persona-view-errors> feedback after the assistant's snapshot (its last rich views failed their check):
@@ -1247,12 +1236,6 @@ export function toolLabel(rawName?: string): string {
   return name;
 }
 
-/** The MCP server's name as shown: Persona's own server keeps its old id `persona` (allow lists and hooks match it). */
-export function mcpServerLabel(server: string): string {
-  const s = server.replace(/^plugin_/, "");
-  return isPersonaMcpServer(server) ? "Persona" : s;
-}
-
 /** The server part of mcp__<server>__<tool> ("mcp__<server>" alone for a server-wide request), else null. */
 export function mcpServer(rawName?: string): string | null {
   const name = canonicalMcpToolName(rawName);
@@ -1272,11 +1255,6 @@ export function toolDisplayName(rawName?: string): string {
   if (isPersonaMcpServer(server)) return raw ? `Persona · ${raw.replace(/_/g, " ")}` : "Persona";
   const tool = humanizeTool(raw);
   return tool ? `${mcpServerName(server)} · ${tool}` : mcpServerName(server);
-}
-
-/** The tool a card asks about, for its title: the manager's name for its own tools when it gave one (tool_title). */
-export function cardToolName(ix: { tool_name?: string; tool_title?: string }): string {
-  return ix.tool_title || toolDisplayName(ix.tool_name);
 }
 
 /** Whether a tool is one of Persona's own MCP tools (mcp__persona__agent_read…). */
@@ -1737,6 +1715,11 @@ export function buildBlocks(items: readonly Item[], background = false, wide = f
 
 /** The notice of a switch of the model (Item.model_switch, #26534). */
 export const isModelSwitch = (it: Item): boolean => it.kind === "notice" && typeof it.model_switch === "string";
+
+/** Whether a line is known to draw nothing: a switch of the model or a refusal that a divider or the next reply's label
+ *  says already. The chat gives it no place. */
+export const isSaidOnDivider = (line: ChatLine): boolean =>
+  line.kind === "notice" && line.onDivider === true && (typeof line.item.model_switch === "string" || Boolean(line.item.model_refusal));
 
 /** The transcript's "Interrupted" notice: a line of its own after the exchange it stopped. */
 export function isInterruptNotice(it: Item): boolean {

@@ -1,7 +1,7 @@
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { app, BrowserWindow, ipcMain, nativeTheme, Notification, powerMonitor, shell, Tray } from "electron";
+import { app, BaseWindow, BrowserWindow, ipcMain, dialog, nativeTheme, Notification, powerMonitor, shell, Tray } from "electron";
 import { buildViewportProbeScript, waitForTargetInViewport } from "./e2e-viewport.mjs";
 
 /**
@@ -67,8 +67,63 @@ async function islandDrawn() {
   }
   return seen;
 }
+// Test-only view facades: the production preload and bridge are unchanged.
+const observedHubWindows = new WeakMap();
+function allWindows() {
+  const windows = BrowserWindow.getAllWindows();
+  for (const host of BaseWindow.getAllWindows()) {
+    if (windows.includes(host)) continue;
+    for (const view of host.contentView.children) {
+      const contents = view.webContents;
+      if (!contents || contents.isDestroyed() || !/^https?:/.test(contents.getURL())) continue;
+      let window = observedHubWindows.get(contents);
+      if (!window) {
+        window = new Proxy(host, { get(target, key) {
+          if (key === "webContents") return contents;
+          if (key === "isDestroyed") return () => contents.isDestroyed() || host.isDestroyed();
+          if (key === "isVisible") return () => view.getVisible() && host.isVisible();
+          if (key === "loadURL") return contents.loadURL.bind(contents);
+          const value = Reflect.get(target, key);
+          return typeof value === "function" ? value.bind(target) : value;
+        } });
+        observedHubWindows.set(contents, window);
+      }
+      windows.push(window);
+    }
+  }
+  return windows;
+}
+app.on("web-contents-created", (_event, contents) => {
+  const ipc = contents.ipc;
+  const handle = ipc.handle.bind(ipc);
+  ipc.handle = (channel, handler) => handle(channel, async (...args) => {
+    const result = await handler(...args);
+    if (channel === "desktop:switch-hub") hubSwitchResults.push(result);
+    return result;
+  });
+  const on = ipc.on.bind(ipc);
+  ipc.on = (channel, listener) => on(channel, (event, ...args) => {
+    const result = listener(event, ...args);
+    if (channel === "desktop:presence" || channel === "desktop:notification-permission") recordPresence("ipc-result", { channel, reply: event.returnValue });
+    return result;
+  });
+  contents.on("did-finish-load", () => {
+    if (!headless || !/^https?:/.test(contents.getURL())) return;
+    const window = allWindows().find(w => w.webContents === contents);
+    window?.setBounds({ x: 0, y: 0, width: 1280, height: 840 });
+  });
+  on("desktop:notify", (_event, value) => { if (value && typeof value === "object") notifyRequests.push({ title: value.title, body: value.body, tag: value.tag, route: value.route }); });
+  on("desktop:badge", (_event, value) => { if (win?.webContents === contents) badges.push(value); });
+});
 const notifyRequests = []; // what the renderer asked for over the production IPC
 const badges = []; // every count the renderer sent
+const hubSwitchResults = [];
+const productionHandle = ipcMain.handle.bind(ipcMain);
+ipcMain.handle = (channel, handler) => productionHandle(channel, async (...args) => {
+  const result = await handler(...args);
+  if (channel === "desktop:switch-hub") hubSwitchResults.push(result);
+  return result;
+});
 const localSettings = []; // the shell-owned options window, observed without exposing it to the hub page
 const presenceDiagnostics = [];
 const safeURL = value => {
@@ -303,17 +358,17 @@ async function rootScenario() {
     // Settings v2 GA (#27722) moved DesktopSettings (the data-settings-group="desktop-options"
     // group) from General to the Devices category; bare /settings is General again (#28213).
     await go("/settings?tab=devices");
-    await until("desktop options entry", () => page("!!document.querySelector('[data-settings-group=\"desktop-options\"] button')"));
+    await revealDesktopOptions();
     const before = localSettings.length;
     await waitForTargetInViewport({
       label: "settings entry in the captured viewport",
       probe: ({ scroll }) => page(buildViewportProbeScript({
         targetSelector: '[data-settings-group="desktop-options"]',
-        controlSelector: "button",
+        controlSelector: "[data-row]",
         scroll,
       })),
     });
-    await page("document.querySelector('[data-settings-group=\"desktop-options\"] button').click(); true");
+    await page("document.querySelector('[data-settings-group=\"desktop-options\"] [data-row]').click(); true");
     const options = await until("local options window", () => localSettings[before]);
     options.show();
     await until("visible settled local options", async () => options.isVisible() && options.getBounds().width >= 600 && await options.webContents.executeJavaScript("document.fonts.status === 'loaded' && (document.querySelector('details').open = true)"));
@@ -359,7 +414,8 @@ async function rootScenario() {
     const before = { badge: lastBadge(), notify: notifyRequests.length, shown: shown.length };
     const bump = await hubGet("/mock/bump?what=screen", activeMock);
     const route = `${prefix}/s/${bump.key}`;
-    const request = await until("notification request", () => notifyRequests.slice(before.notify).find(n => n.route === route));
+    const request = await until("notification request", () =>
+      notifyRequests.slice(before.notify).find(n => n.route === `${route}?view=chat`));
     if (!request.title || !request.tag.includes(bump.key)) throw new Error(`unexpected request ${JSON.stringify(request)}`);
     target = await until("Notification.show", () => shown.slice(before.shown).find(n => n.title === request.title));
     await until("badge after the new item", async () => lastBadge() === before.badge + 1 && lastBadge() === await webCount());
@@ -380,8 +436,33 @@ async function rootScenario() {
   await lockWithdraws("unregister");
 }
 
+/** Open the existing action after its settings group is disclosed; the header button only expands the group. */
+async function revealDesktopOptions() {
+  await until("desktop options group", () => page("!!document.querySelector('[data-settings-group=\"desktop-options\"]')"));
+  await page("document.querySelector('[data-settings-group=\"desktop-options\"] [data-group-title] button[aria-expanded=\"false\"]')?.click(); true");
+  await until("desktop options action", () => page("!!document.querySelector('[data-settings-group=\"desktop-options\"] [data-row]')"));
+}
+
 async function hubChangeScenario() {
   await signIn();
+  const originalSession = win.webContents.session;
+  await step("calls and meeting recordings can cancel a bridge switch without closing the window", async () => {
+    const show = dialog.showMessageBoxSync;
+    const prompts = [];
+    dialog.showMessageBoxSync = options => { prompts.push(options); return 1; };
+    try {
+      for (const live of [{ call: { name: "Smoke call", muted: false } }, { recording: { name: "Smoke meeting", paused: false } }]) {
+        await page(`window.personaDesktop.setLive(${JSON.stringify({ ...live, offers: { call: false, meeting: false } })}); true`);
+        const cancelled = await page(`window.personaDesktop.switchHub(${JSON.stringify(otherHub.href)})`);
+        if (cancelled.ok || !cancelled.cancelled || win.isDestroyed()) throw new Error("a cancelled live switch changed the hub window");
+      }
+      if (prompts.length !== 2 || prompts.some(prompt => prompt.defaultId !== 1 || prompt.cancelId !== 1 || !prompt.detail)) throw new Error("live switch confirmation did not default to Cancel");
+      return { callCancelled: true, recordingCancelled: true, windowPreserved: true, prompts: prompts.map(({ message, detail, buttons }) => ({ message, detail, buttons })) };
+    } finally {
+      await page("window.personaDesktop.setLive({offers: {call: false, meeting: false}}); true");
+      dialog.showMessageBoxSync = show;
+    }
+  });
   await step("changing the hub replaces its window, session and IPC authorization together", async () => {
     if (!otherHub || !otherToken) throw new Error("the second synthetic hub is missing");
     // The island on (#7669), with the first hub's agents in it: none of them may stay once that hub's window is gone.
@@ -395,18 +476,18 @@ async function hubChangeScenario() {
     if (typeof replacedLogin.enabled !== "boolean" || (process.platform !== "linux" && !replacedLogin.enabled)) throw new Error(`the login setting did not round-trip before the hub change: ${JSON.stringify(replacedLogin)}`);
     // DesktopSettings lives on the Devices category since the Settings v2 GA (#27722/#28213).
     await go("/settings?tab=devices");
-    await until("desktop options entry for hub change", () => page("!!document.querySelector('[data-settings-group=\"desktop-options\"] button')"));
-    await page("document.querySelector('[data-settings-group=\"desktop-options\"] button').click(); true");
+    await revealDesktopOptions();
+    await page("document.querySelector('[data-settings-group=\"desktop-options\"] [data-row]').click(); true");
     const options = await until("local options for hub change", () => localSettings.at(-1));
     await until("local hub form", async () => !options.isDestroyed() && options.webContents.executeJavaScript("document.querySelector('#hub').value.length > 0 && !!document.querySelector('#connect button')"));
     const previousSession = win.webContents.session.storagePath;
     const saved = options.webContents.executeJavaScript(`(() => { const form = document.querySelector('#connect'); document.querySelector('#hub').value = ${JSON.stringify(otherHub.href)}; form.requestSubmit(); return true; })()`);
     if (!await saved) throw new Error("the local Continue form did not submit");
-    const replacement = await until("a new hub window", () => BrowserWindow.getAllWindows().find(candidate => candidate !== win && candidate !== options && !candidate.isDestroyed() && candidate.webContents.getURL().startsWith(otherHub.href)), 45_000);
+    const replacement = await until("a new hub window", () => allWindows().find(candidate => candidate !== win && candidate !== options && !candidate.isDestroyed() && candidate.webContents.getURL().startsWith(otherHub.href)), 45_000);
     if (!win.isDestroyed()) throw new Error("the old hub window is still alive after the hub changed");
     win = replacement;
     activeMock = otherMock;
-    const liveHubWindows = BrowserWindow.getAllWindows().filter(candidate => candidate !== options && !candidate.isDestroyed() && (candidate.webContents.getURL().startsWith(otherHub.href) || candidate === win));
+    const liveHubWindows = allWindows().filter(candidate => candidate !== options && !candidate.isDestroyed() && (candidate.webContents.getURL().startsWith(otherHub.href) || candidate === win));
     if (liveHubWindows.length !== 1 || liveHubWindows[0] !== win) throw new Error(`hub replacement left ${liveHubWindows.length} eligible hub windows instead of one`);
     const targetURL = win.webContents.getURL();
     const targetSession = win.webContents.session.storagePath;
@@ -448,13 +529,95 @@ async function hubChangeScenario() {
     await until("second hub native notification", () => shown.find(n => n.title === "Second hub notification"));
     return { oldWindowDestroyed: true, permission, presence, nativeNotification: accepted, targetURL, sessionChanged: targetSession !== previousSession, loginItemState, previousHubWithdrawn: original.registered.length === 0, islandRows: { firstHub: firstHubRows, afterChange: 0, secondHub: secondHubRows }, ...(drawn ? { islandDrawn: drawn } : {}) };
   });
+  await step("the production switchHub bridge preserves isolated sign-in sessions on a round trip", async () => {
+    const secondSession = win.webContents.session;
+    const handed = external.length;
+    const switches = [];
+    const identities = new Map([[otherHub.href, win.webContents]]);
+    const loads = new Map();
+    const mark = async () => {
+      const contents = win.webContents;
+      if (loads.has(contents)) return;
+      loads.set(contents, 0);
+      contents.on("did-finish-load", () => loads.set(contents, loads.get(contents) + 1));
+      await page("window.__hubViewMarker = document.createElement('span'); window.__hubViewMarker.id = 'hub-view-retained'; document.body.append(window.__hubViewMarker); sessionStorage.setItem('hub-view-retained', String(performance.timeOrigin)); true");
+    };
+    await mark();
+    for (const [target, mockAddress, expectedSession] of [
+      [hub, mock, originalSession], [otherHub, otherMock, secondSession], [hub, mock, originalSession],
+    ]) {
+      const retired = win;
+      const completed = hubSwitchResults.length;
+      const started = Date.now();
+      const initial = `${target.href}?token=discard#hubs=[]&token=discard&other=discard`;
+      await page(`void window.personaDesktop.switchHub(${JSON.stringify(initial)}).catch(() => {}); true`);
+      await until("the switch transaction committed", () => hubSwitchResults.length > completed, 45_000);
+      if (!hubSwitchResults.at(-1)?.ok) throw new Error(`switchHub failed: ${JSON.stringify(hubSwitchResults.at(-1))}`);
+      win = await until("a foreground Hub view", () => allWindows().find(candidate =>
+        candidate !== retired && !candidate.isDestroyed() && candidate.isVisible() &&
+        candidate.webContents.session === expectedSession && safeURL(candidate.webContents.getURL()).startsWith(target.href)), 45_000);
+      const elapsedMs = Date.now() - started;
+      activeMock = mockAddress;
+      await until("the original sign-in session restored without pairing again", signedIn);
+      if (retired.isDestroyed()) throw new Error("a retained Hub page was destroyed");
+      if (win.webContents.session !== expectedSession) throw new Error("switchHub did not restore the hub's persistent partition");
+      if (identities.has(target.href)) {
+        if (identities.get(target.href) !== win.webContents) throw new Error("a cached Hub got new WebContents");
+        const retained = await page("document.getElementById('hub-view-retained') === window.__hubViewMarker && sessionStorage.getItem('hub-view-retained') === String(performance.timeOrigin)");
+        if (!retained || loads.get(win.webContents) !== 0) throw new Error("cached Hub DOM/session state reloaded");
+        if (elapsedMs >= 1000) throw new Error(`cached switch exceeded one second: ${elapsedMs}`);
+      } else { identities.set(target.href, win.webContents); await mark(); }
+      const remaining = allWindows().filter(candidate => !candidate.isDestroyed() &&
+        [originalSession, secondSession].includes(candidate.webContents.session));
+      if (remaining.length !== 2) throw new Error(`switchHub retained ${remaining.length} Hub views instead of two`);
+      if (external.length !== handed) throw new Error("switchHub opened the system browser");
+      switches.push({ target: target === hub ? "first" : "second", elapsedMs, signedIn: true, sessionRestored: true, previousViewAlive: true, reloads: loads.get(win.webContents) });
+    }
+    if (originalSession === secondSession || originalSession.storagePath === secondSession.storagePath) throw new Error("Hub login partitions overlap");
+    return { switches, externalCalls: external.length - handed, sanitized: true, isolatedPartitions: true };
+  });
+  await step("a failed bridge load restores the previous signed-in hub without saving the failed connection", async () => {
+    const statePath = join(app.getPath("userData"), "desktop-state.json");
+    const previousState = JSON.parse(await readFile(statePath, "utf8"));
+    const failURL = new URL("uncached-failure/", otherHub).href;
+    const show = dialog.showMessageBoxSync;
+    const errors = [];
+    let failed = false;
+    const completed = hubSwitchResults.length;
+    const retired = win;
+    const failNewContents = (_event, contents) => {
+      const load = contents.loadURL.bind(contents);
+      contents.loadURL = (url, ...args) => {
+        if (safeURL(url) === failURL) { failed = true; return Promise.reject(new Error("Synthetic load failure")); }
+        return load(url, ...args);
+      };
+    };
+    app.on("web-contents-created", failNewContents);
+    dialog.showMessageBoxSync = options => { errors.push(options); return 0; };
+    try {
+      await page(`void window.personaDesktop.switchHub(${JSON.stringify(failURL)}).catch(() => {}); true`);
+      await until("failed switch rollback completed", () => hubSwitchResults.length > completed, 45_000);
+      await until("restored hub stays signed in", signedIn);
+      const result = hubSwitchResults.at(-1);
+      if (result?.ok || !result?.error || errors.length !== 1) throw new Error("the failed switch did not explain its rollback");
+      const nextState = JSON.parse(await readFile(statePath, "utf8"));
+      for (const key of ["hub", "hubRoute", "hubRoutes"]) {
+        if (JSON.stringify(previousState[key]) !== JSON.stringify(nextState[key])) throw new Error(`rollback changed saved ${key}`);
+      }
+      if (win !== retired || win.webContents.session !== originalSession || retired.isDestroyed()) throw new Error("rollback disturbed the foreground page or its session");
+      return { failedLoad: failed, signedIn: true, savedConnectionUnchanged: true, errorShown: true };
+    } finally {
+      app.removeListener("web-contents-created", failNewContents);
+      dialog.showMessageBoxSync = show;
+    }
+  });
 }
 
 async function subpathScenario() {
   if (!prefix) throw new Error("the sub-path scenario needs a prefixed hub address");
   await signIn();
   await chatAndAgents();
-  const windows = () => BrowserWindow.getAllWindows().length;
+  const windows = () => allWindows().length;
   const click = (href, target) => page(`(() => { const a = document.createElement("a"); a.href = ${JSON.stringify(href)}; ${target ? 'a.target = "_blank"; a.rel = "noopener";' : ""} document.body.append(a); a.click(); a.remove(); return true; })()`);
   await step("an in-hub link in a new window stays in this window", async () => {
     const count = windows(), handed = external.length;
@@ -487,8 +650,6 @@ async function main(created) {
   win.webContents.on("console-message", event => { if (event.level === "error") consoleErrors.push(String(event.message).slice(0, 300)); });
   await until("first load", () => !win.webContents.isLoading() && win.webContents.getURL().startsWith(hub.href), 45_000);
   // installDesktopIPC clears its channels when it installs; these observers are added after it, beside the real handlers.
-  ipcMain.on("desktop:notify", (_event, value) => { if (value && typeof value === "object") notifyRequests.push({ title: value.title, body: value.body, tag: value.tag, route: value.route }); });
-  ipcMain.on("desktop:badge", (_event, value) => { badges.push(value); });
   // A headless Linux display gives every window 1x1; a real desktop keeps the size the shell restored.
   if (win.getBounds().width < 600) win.setBounds({ x: 0, y: 0, width: 1280, height: 840 });
   if (scenario === "root") await rootScenario();
@@ -529,7 +690,7 @@ async function finish(error) {
 const { NotchIsland } = await import(pathToFileURL(join(import.meta.dirname, "..", "dist", "island.js")).href);
 const setIslandState = NotchIsland.prototype.setState;
 NotchIsland.prototype.setState = function setState(...args) { island = this; return setIslandState.apply(this, args); };
-const created = new Promise(done => app.once("browser-window-created", (_event, window) => done(window)));
+const created = until("the first Hub view attached to its BaseWindow", () => allWindows().find(w => w.webContents.getURL().startsWith(hub.href)), 45_000);
 await import(pathToFileURL(join(import.meta.dirname, "..", "dist", "main.js")).href);
 if (coldLink) app.emit("open-url", { preventDefault() {} }, coldLink);
 main(created).then(() => finish(), error => finish(error));

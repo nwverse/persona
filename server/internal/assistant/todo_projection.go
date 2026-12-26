@@ -152,6 +152,13 @@ func (s *Service) projectTodoReads(ctx context.Context, list []listedTodo, now t
 	manager, lang := s.taskManagerID(), string(i18n.From(ctx).Or(s.lang(ctx)))
 	visitTask := func(i int, view assistantwire.TodoSummary, wait *assistantwire.TodoWait, _ string, blocker assistantwire.TodoBlockerID) {
 		task := taskview.SummaryAt(manager, &facts[i], view, wait, blocker != "", now)
+		if row := &list[i]; row.Supervision != nil && !assistantwire.TaskListFilterClosed.Matches(task.Phase) {
+			scope := row.Supervision.DoneWhen
+			if row.Brief != nil && row.Brief.Criteria != nil {
+				scope = row.Brief.Criteria
+			}
+			task.StoryProgress = records.StoryProgress(row.Supervision.Criteria, scope, row.ReopenedAt)
+		}
 		task.RolePipeline = rolepipeline.ReconciledSummaryIn(p.tasks[i].summary.RolePipeline, view, wait, lang)
 		taskview.ApplyPipelineAttention(&task, task.RolePipeline)
 		task.Wait = taskview.NameBlockedBy(task.Wait, list[i].ActiveBlockers, nil)
@@ -924,7 +931,7 @@ func projectionFacts(t listedTodo, sessions map[[2]string]proto.Session, loc *ti
 		CancelledAt: t.CancelledAt, CancelledReason: t.CancelledReason, DirectCancel: t.directCancel, Quiet: t.Quiet, PRURL: t.PRURL, WaitingKind: t.WaitingKind,
 		Phase: t.Phase, WaitState: t.WaitState, RuntimeAt: t.runtimeAt, ObservedDeploymentWait: t.observedDeploymentWait(),
 		DueAt: t.DueAt, DueDate: t.DueDate, Priority: t.Priority, OwnerRequested: t.OwnerRequested, OwnerPriorityOverride: t.OwnerPriorityOverride, Project: t.Project, Kind: t.Kind, SeenAt: t.SeenAt,
-		PartOf: t.PartOf, After: slices.Clone(t.After), ExternalRun: cloneExternalRun(t.ExternalRun), StateRevision: t.StateRevision, Loc: loc, WaitingOn: t.WaitingOn, LifecycleState: t.LifecycleState, ExpiresAt: t.ExpiresAt, AskTodo: isAskTodo(t.ID)}
+		PartOf: t.PartOf, After: slices.Clone(t.After), ExternalRun: cloneExternalRun(t.ExternalRun), StateRevision: t.StateRevision, Loc: loc, WaitingOn: t.WaitingOn, LifecycleState: t.LifecycleState, Freshness: t.Freshness, ExpiresAt: t.ExpiresAt, AskTodo: isAskTodo(t.ID)}
 	f.RepoGate = repoGateProjection(t.RepoGate)
 	if o := t.Orphaned; o != nil {
 		f.OrphanReason, f.OrphanSince = o.Reason, o.Since
@@ -1000,7 +1007,7 @@ func projectionFacts(t listedTodo, sessions map[[2]string]proto.Session, loc *ti
 		f.Delivery = &projection.Delivery{State: d.State, At: d.At, Owner: d.waitsForOwner(), Gate: d.Gate}
 	}
 	if a := t.Ask; a != nil {
-		f.Ask = &projection.Ask{Outcome: a.Outcome, Verdict: a.Verdict, Recommend: a.Recommend, AskedAt: a.AskedAt,
+		f.Ask = &projection.Ask{SourceCheck: a.SourceCheck, Outcome: a.Outcome, Verdict: a.Verdict, Recommend: a.Recommend, AskedAt: a.AskedAt,
 			Risk: a.Risk, Question: a.Question, Link: a.Link, Links: slices.Clone(a.Links), Default: a.Default, ForBriefing: a.ForBriefing, Delivery: a.Delivery, Chosen: a.Chosen}
 		if !a.Deadline.IsZero() {
 			d := a.Deadline

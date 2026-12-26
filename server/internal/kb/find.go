@@ -121,6 +121,8 @@ func searchable(rel string) bool {
 		return false
 	case len(parts) == 3 && parts[0] == KindProject && parts[2] == "moments-judged.json":
 		return false
+	case len(parts) >= 4 && parts[0] == KindProject && parts[2] == projectLogArchiveDir && !isProjectLogShardRel(slash):
+		return false
 	case len(parts) == 3 && parts[0] == KindTopic && parts[2] == topicPointsFile:
 		return false
 	case len(parts) == 3 && parts[0] == "moments" && parts[1] == "posts" && !strings.HasSuffix(parts[2], ".md"):
@@ -200,6 +202,11 @@ func shown(kind, rel string) bool {
 	case KindChat, KindPerson, KindProject:
 		if rest == "summary.md" || rest == "log.md" || rest == "meta.json" {
 			return true
+		}
+		if kind == KindProject {
+			if shard, ok := strings.CutPrefix(rest, projectLogArchiveDir+"/"); ok {
+				return validProjectLogShardName(shard)
+			}
 		}
 		// Store.Days: the .md files directly in a chat's messages/.
 		day, ok := strings.CutPrefix(rest, "messages/")
@@ -300,6 +307,7 @@ func (e *Engine) FindContextOutcome(ctx context.Context, query string, limit int
 		return nil, "", ""
 	}
 	recording := e.Store.recordingSearchSourceContext(ctx)
+	recording.shared = &e.find
 	ws := words(query)
 	// A file whose text folds to itself (nearly every one) has lines that do too, so they are matched as written
 	// instead of folded one by one: lowercasing works rune by rune, and NFC neither composes nor reorders across a
@@ -707,7 +715,7 @@ func searchFileTier(rel string) int {
 	switch {
 	case strings.HasSuffix(slash, "/summary.md"), strings.HasSuffix(slash, "/minutes.md"), strings.HasSuffix(slash, "/"+recapMarkdown):
 		return base + 0
-	case strings.HasSuffix(slash, "/log.md"):
+	case strings.HasSuffix(slash, "/log.md") || isProjectLogShardRel(slash):
 		return base + 1
 	case strings.HasSuffix(slash, "/meta.json"):
 		return base + 2
@@ -722,7 +730,7 @@ func sortHits(h []Found) []Found {
 		switch {
 		case strings.HasSuffix(f.Path, "/summary.md"), strings.HasSuffix(f.Path, "/minutes.md"), strings.HasSuffix(f.Path, "/"+recapMarkdown):
 			return 0
-		case strings.HasSuffix(f.Path, "/log.md"):
+		case strings.HasSuffix(f.Path, "/log.md") || isProjectLogShardRel(f.Path):
 			return 1
 		case strings.Contains(f.Path, "/messages/"), strings.HasSuffix(f.Path, "/transcript.md"), strings.HasSuffix(f.Path, "/"+photosText), strings.HasSuffix(f.Path, "/"+artifactsText):
 			return 2

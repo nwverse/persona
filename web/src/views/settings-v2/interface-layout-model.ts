@@ -73,6 +73,7 @@ import {
 import { DEFAULT_USAGE_POPOVER, USAGE_POPOVER_REGION } from "../usage-popover-placements";
 import {
   getWorkbenchItem,
+  limitConfigForScope,
   OVERVIEW_PLACEMENT_ID_BY_SECTION,
   WORKBENCH_REGIONS,
   type WorkbenchItemDef,
@@ -729,12 +730,16 @@ export function resolveWorkbenchRegion(
       : selected;
     headerPlacements = { regular: selected, compact };
   }
-  const limit = projectedBucket?.limit ?? (headerPlacements ? undefined : region.limitConfig?.defaultLimit);
+  const effectiveLimitConfig = limitConfigForScope(region, scope);
+  const limit = projectedBucket?.limit ?? (headerPlacements ? undefined : effectiveLimitConfig?.defaultLimit);
   const variant = projectedBucket?.variant ?? region.variants[0]?.id ?? "default";
   const indent = indentChoices ? resolveSidebarConversationIndent(projectedBucket?.indent, indentChoices) : undefined;
 
+  const baseRegion = region.id === CONVERSATION_CHROME_REGION ? { ...region, containerKind: "content_surface" as const } : region;
+  const resolvedRegion = effectiveLimitConfig === baseRegion.limitConfig ? baseRegion : { ...baseRegion, limitConfig: effectiveLimitConfig };
+
   return {
-    region: region.id === CONVERSATION_CHROME_REGION ? { ...region, containerKind: "content_surface" } : region,
+    region: resolvedRegion,
     items,
     limit,
     variant,
@@ -1008,42 +1013,20 @@ function adoptBindings(snapshot: PublicPlacements, regionId: UIPlacementRegionID
 }
 
 /**
- * Make the first numeric limit effective on an untouched region. Several runtime projections keep
- * their bundled fallback while a region has no adopted entries and ignore a limit-only bucket.
- * Adopting just that initial set with the visibility already displayed preserves the shipped UI.
- * Existing limit regions keep their original single-leaf writes, and clearing never adopts.
+ * Emit a single limit leaf write (`set_limit` or `clear_override`) without batch-adopting the region.
+ * Web runtime resolvers apply limit-only buckets directly against the released baseline, so editing a
+ * region's limit never needs to pre-adopt untouched entries.
  */
 export function buildLimitOps(
-  snapshot: PublicPlacements,
   resolved: ResolvedWorkbenchRegion,
   limit: number | "unlimited",
-  scope: UIPlacementScope,
 ): UIPlacementEdit[] {
   const regionId = uIPlacementRegionID(resolved.region.id);
-  const untouched = resolved.limit === undefined && !resolved.items.some((row) => row.source === "live");
-  const pending = limit !== "unlimited" && untouched && resolved.region.limitConfig?.defaultLimit === undefined
-    ? resolved.items.filter((row) => row.source === "adoptable" && !row.item.visibilityLocked)
-    : [];
-  const operations: UIPlacementEdit[] = [];
-  if (pending.length) {
-    const recommended = recommendedEntriesAt(snapshot, regionId, scope);
-    operations.push(adoptBindings(snapshot, regionId, pending.map((row) => uIPlacementID(row.item.id))));
-    // Binding adoption seeds the recommended visibility. Preserve only the rows whose shipped or
-    // runtime-gated presentation intentionally differs, instead of overriding every entry.
-    for (const row of pending) {
-      const recommendedVisibility = recommended.get(row.item.id)?.visibility;
-      if (!recommendedVisibility || recommendedVisibility === row.visibility) continue;
-      operations.push({
-        op: "set_visibility",
-        target: { region_id: regionId, id: uIPlacementID(row.item.id) },
-        visibility: row.visibility,
-      });
-    }
-  }
-  operations.push(limit === "unlimited"
-    ? { op: "clear_override", target: { region_id: regionId }, leaf: "limit" }
-    : { op: "set_limit", target: { region_id: regionId }, limit });
-  return operations;
+  return [
+    limit === "unlimited"
+      ? { op: "clear_override", target: { region_id: regionId }, leaf: "limit" }
+      : { op: "set_limit", target: { region_id: regionId }, limit },
+  ];
 }
 
 /** Build an atomic adoption batch for a newly recommended entry (with optional explicit visibility). */
@@ -1445,6 +1428,8 @@ export function applyOptimisticPlacementEdits(
           const beforeIdx = effBucket.entries.findIndex((e) => e.id === op.before_id);
           if (beforeIdx >= 0) effBucket.entries.splice(beforeIdx, 0, moved!);
           else effBucket.entries.push(moved!);
+          // A following edit's undo goes back to this order, not to the one before it.
+          ensureBucket(overrides, scope, region_id).order = effBucket.entries.map((e) => e.id);
         }
       }
     } else if (op.op === "clear_override") {
@@ -1517,6 +1502,8 @@ export function applyOptimisticPlacementEdits(
     }
   }
 
+  // Intentionally omit `resolved`: optimistic previews do not receive fresh server-resolved buckets,
+  // so consumers fall back to local merge over updated `layout`/`effective` until post-write GET refreshes `resolved`.
   return {
     layout: { ...snapshot.layout, baseline, overrides, ...(timeline ? { timeline } : {}) },
     recommendation: snapshot.recommendation,

@@ -163,6 +163,7 @@ func (s *Service) todoViewsSeen(gen, writes uint64, p todoProjection, ids map[st
 			return assistantwire.TaskSummary{}, false, time.Time{}, nil
 		}
 		t := &p.tasks[i]
+		// A source check can lapse without changing the to-do's phase or section.
 		return t.summary, t.listed || t.own, t.nextChangeAt, &t.fingerprint
 	}, p.historical, func(c projection.Class, fp [32]byte, at time.Time) todoListedClass {
 		return todoListedClass{view: c, task: fp, taskNextChangeAt: at}

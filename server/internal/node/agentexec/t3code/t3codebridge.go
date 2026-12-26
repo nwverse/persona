@@ -273,6 +273,7 @@ type t3codeBridge struct {
 
 	firstMu     sync.Mutex             // one first message to a waiting session at a time (t3codebridge_waiting.go)
 	threadLocks map[string]*sync.Mutex // per-thread lock for sendNow / send / interrupt ordering (t3codebridge_queue.go)
+	nameWG      sync.WaitGroup         // tracks background nameLater goroutines for clean shutdown / tests
 }
 
 // t3codeProject is a project as t3_project_list answers it (the fields the bridge reads).

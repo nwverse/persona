@@ -608,10 +608,17 @@ type AssistantContext struct {
 	Direct bool
 	// ToneCard: the conversation's tone card (RenderToneCard), "" for none. A section of its own under a fixed heading,
 	// so the node's section diff sends it again only when it changes: Claude keeps a resumed conversation's system
-	// prompt until it is compacted, and this makes a saved card apply from the next message. Language is the owner's
-	// (answerLanguage: "" Chinese, "English", "日本語") and names only that heading.
-	ToneCard string
-	Language string
+	// prompt until it is compacted, and this makes a saved card apply from the next message. ToneCardCleared keeps that
+	// same section heading with an explicit retraction notice when a previously configured tone card set has no active
+	// card for this conversation, so removals override frozen opening cards even after a node restart.
+	// DirectionNotes / DirectionNotesCleared carry a direction leader's (or noted conversation's) live direction notes
+	// under a single deduplicated section heading so edits and removals override frozen opening notes even after restart.
+	// Language is the owner's (answerLanguage: "" Chinese, "English", "日本語") and names only those headings.
+	ToneCard              string
+	ToneCardCleared       bool
+	DirectionNotes        string
+	DirectionNotesCleared bool
+	Language              string
 }
 
 // ContextDirection is one current leader as the main conversation is told of it: its conversation id and name.
@@ -819,9 +826,15 @@ func RenderPRFollowupNotice(n PRFollowupNotice) string { return render("assistan
 type RelayRefused struct {
 	Language                       string
 	Tool, ID, Title, Code, Excerpt string
+	Held                           bool // not refused for good: it waits there until what Code names is put right
 }
 
-func RenderRelayRefused(d RelayRefused) string { return render("assistant/relay_refused", d) }
+func RenderRelayRefused(d RelayRefused) string {
+	if d.Held {
+		return render("assistant/relay_held", d)
+	}
+	return render("assistant/relay_refused", d)
+}
 
 // RelayLater is what conversation_send with wake: false kept for a conversation (#11614): it goes in, as a context
 // block, at the start of the next message the hub delivers there for any other reason. Language is the owner's

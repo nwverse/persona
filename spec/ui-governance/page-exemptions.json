@@ -34,6 +34,26 @@
       "client": "harmony",
       "path": "harmony/entry/src/main/ets/components/ProjectsPage.ets",
       "rationale": "Standalone projects page; a leaf business screen that only uses design primitives and core data helpers."
+    },
+    {
+      "client": "apple",
+      "path": "apple/Persona/Views/Settings/AgentPermissionsSettings.swift",
+      "rationale": "Standalone secondary Settings › Permissions page body (permission level selector, approval routing, and plain-language explanation switch). Not a registered slot host, carries no protected shell or conversation symbol, and is opened only from governed Settings and direction menu entry points."
+    },
+    {
+      "client": "apple",
+      "path": "apple/Persona/Views/Settings/ModelLaunchersView.swift",
+      "rationale": "Standalone secondary Settings › Model Providers / Launcher detail page body. Not a registered slot host, carries no protected shell or conversation symbol, and is opened only from governed Settings routes."
+    },
+    {
+      "client": "apple",
+      "path": "apple/Persona/Views/Assistant/AgentFollowUp.swift",
+      "rationale": "Standalone secondary Assistant › Agent Follow-Up settings page body (task startup, orchestration status link, follow-up, digest, and session-naming form rows). Not a registered slot host, carries no protected shell or conversation symbol, and is opened only from governed Settings and Assistant Profile routes."
+    },
+    {
+      "client": "apple",
+      "path": "apple/Persona/Views/Assistant/ParkWatchAutoApprove.swift",
+      "rationale": "Standalone secondary Command Watches approval settings section mounted inside AgentFollowUp. Not a registered slot host and carries no protected shell or conversation symbol."
     }
   ],
   "page_roots": [
@@ -160,16 +180,6 @@
     },
     {
       "client": "web",
-      "root": "web/src/modules/health/",
-      "rationale": "Health dashboard and section pages. Health and HealthWorkspace are registered slot hosts that embed the conversation ChatView surface through useChatSurface and carry the protected ChatView symbol; the module descriptor declares routes, nav item and extension pages and is a shell registrar. These stay carved out permanently while the remaining Health pages and sections are independent.",
-      "exclude": [
-        "web/src/modules/health/Health.tsx",
-        "web/src/modules/health/HealthWorkspace.tsx",
-        "web/src/modules/health/module.ts"
-      ]
-    },
-    {
-      "client": "web",
       "root": "web/src/views/settings-v2/",
       "rationale": "Secondary settings category pages and their helpers. The v2 shell and route entry, NotificationsMessagesCard, the Interface Layout workbench composition shell and preview canvas, the workbench's root-level layout model/catalog/history engine (used only by the excluded workbench and preview, never by a clean category page), protected message/sidebar-named cards, and the fullscreen workbench portal stay carved out and governed. Inside layout-workbench/ the governed exceptions are explicit rather than directory-wide: the whole preview/ directory (sidebar/chat/message preview scenes and hosts), the protected navigation/sidebar-named workbench files (SidebarPagesEditor.tsx, useWorkbenchNavigation.ts and useWorkbenchSidebar.ts), and every host that mounts a document.body portal (ControlFloatBar.tsx, CopyDiffDialog.tsx, OverallAdoptionDialog.tsx, PresetApplyDialog.tsx, RegionAdoptionDialog.tsx, RegionQuickPopover.tsx, UndoToast.tsx and WorkbenchStage.tsx). The remaining workbench files are pure secondary settings editors, feed/inspector/search/toolbar/status panels and read-only formatting or state helpers with no protected name, portal, imperative root, registered slot host or shared conversation symbol, so the settings-v2 root covers them instead of treating them as primary interface hosts. The General category page is a clean secondary settings body after the 6C-1 contract cleanup.",
       "exclude": [
@@ -258,7 +268,8 @@
         "android/feature/settings/src/main/kotlin/persona/feature/settings/SidebarConversationTreeOption.kt",
         "android/feature/settings/src/main/kotlin/persona/feature/settings/SidebarDirectionsOption.kt",
         "android/feature/settings/src/main/kotlin/persona/feature/settings/SidebarPagesSettingsPage.kt",
-        "android/feature/settings/src/main/kotlin/persona/feature/settings/SidebarVisibility.kt"
+        "android/feature/settings/src/main/kotlin/persona/feature/settings/SidebarVisibility.kt",
+        "android/feature/settings/src/main/kotlin/persona/feature/settings/TimelinePlacementSettings.kt"
       ]
     },
     {

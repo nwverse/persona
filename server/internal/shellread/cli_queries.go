@@ -453,7 +453,23 @@ func parseYqFilter(args []string) ([]string, bool) {
 		}
 		break
 	}
-	if i >= len(args) || !strings.HasPrefix(args[i], ".") || isGuardedYqDotfile(args[i]) || !isSafeYqFilterExpr(args[i]) {
+	if i >= len(args) {
+		return nil, false
+	}
+	expr := strings.TrimSpace(args[i])
+	if expr == "" {
+		return nil, false
+	}
+	switch expr[0] {
+	case '.':
+		if isGuardedYqDotfile(expr) {
+			return nil, false
+		}
+	case '[', '{', '(':
+	default:
+		return nil, false
+	}
+	if !isSafeYqFilterExpr(expr) {
 		return nil, false
 	}
 	return args[i+1:], true
@@ -601,10 +617,66 @@ func ContainerQuery(w []string) bool {
 	startIdx := 2
 	switch cmd {
 	case "container":
-		if len(w) < 3 || (w[2] != "ls" && w[2] != "ps") {
+		if len(w) < 3 {
 			return false
 		}
-		cmd, startIdx = "ps", 3
+		switch w[2] {
+		case "ls", "ps":
+			cmd, startIdx = "ps", 3
+		case "diff", "top":
+			return len(w) == 4 && BareName(w[3])
+		default:
+			return false
+		}
+	case "diff", "top":
+		return len(w) == 3 && BareName(w[2])
+	case "context":
+		if len(w) < 3 {
+			return false
+		}
+		switch w[2] {
+		case "show":
+			return len(w) == 3
+		case "ls", "list":
+			formatted := false
+			for i := 3; i < len(w); i++ {
+				switch w[i] {
+				case "-q", "--quiet":
+					continue
+				}
+				if !strings.HasPrefix(w[i], "-") {
+					return false
+				}
+				k, v, ok := optionValue(w, &i)
+				if !ok || k != "--format" || formatted || !validDockerProjection(v) {
+					return false
+				}
+				formatted = true
+			}
+			return true
+		default:
+			return false
+		}
+	case "system":
+		if len(w) < 3 || w[2] != "df" {
+			return false
+		}
+		formatted := false
+		for i := 3; i < len(w); i++ {
+			switch w[i] {
+			case "-v", "--verbose":
+				continue
+			}
+			if !strings.HasPrefix(w[i], "-") {
+				return false
+			}
+			k, v, ok := optionValue(w, &i)
+			if !ok || k != "--format" || formatted || !validDockerProjection(v) {
+				return false
+			}
+			formatted = true
+		}
+		return true
 	case "image":
 		if len(w) < 3 || w[2] != "ls" {
 			return false
@@ -794,6 +866,33 @@ func ContainerQuery(w []string) bool {
 				}
 			}
 			return true
+		case "images":
+			formatted := false
+			for i := subIdx + 1; i < len(w); i++ {
+				switch w[i] {
+				case "-q", "--quiet":
+					continue
+				}
+				if !strings.HasPrefix(w[i], "-") {
+					if !BareName(w[i]) {
+						return false
+					}
+					continue
+				}
+				k, v, ok := optionValue(w, &i)
+				if !ok || k != "--format" || formatted || (v != "table" && v != "json") {
+					return false
+				}
+				formatted = true
+			}
+			return true
+		case "top":
+			for i := subIdx + 1; i < len(w); i++ {
+				if strings.HasPrefix(w[i], "-") || !BareName(w[i]) {
+					return false
+				}
+			}
+			return true
 		default:
 			return false
 		}
@@ -910,10 +1009,15 @@ func ContainerQuery(w []string) bool {
 }
 
 var (
-	kubeSortPathRe   = lazyre.New(`^\.[A-Za-z0-9_.\[\]-]+$`)
-	kubeLabelKeyRe   = lazyre.New(`^[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,251}[A-Za-z0-9])?(?:/[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?)?$`)
-	kubeAPIVersionRe = lazyre.New(`^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?(?:/[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?)?$`)
+	kubeSortPathRe    = lazyre.New(`^\.[A-Za-z0-9_.\[\]-]+$`)
+	kubeLabelKeyRe    = lazyre.New(`^[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,251}[A-Za-z0-9])?(?:/[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?)?$`)
+	kubeAPIVersionRe  = lazyre.New(`^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?(?:/[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?)?$`)
+	kubeContextNameRe = lazyre.New(`^[A-Za-z0-9._:@/+-]{1,256}$`)
 )
+
+func validKubeContext(v string) bool {
+	return kubeContextNameRe.MatchString(v)
+}
 
 func isKubeBoolFlag(arg, flag string) bool {
 	return arg == flag || arg == flag+"=true" || arg == flag+"=false"
@@ -959,9 +1063,24 @@ func KubeQuery(w []string) bool {
 		}
 	}
 	subIdx := 1
+	hasNS, hasContext := false, false
 	for subIdx < len(w) && strings.HasPrefix(w[subIdx], "-") {
 		k, v, ok := optionValue(w, &subIdx)
-		if !ok || (k != "-n" && k != "--namespace") || !BareName(v) {
+		if !ok {
+			return false
+		}
+		switch k {
+		case "-n", "--namespace":
+			if !BareName(v) {
+				return false
+			}
+			hasNS = true
+		case "--context":
+			if !validKubeContext(v) {
+				return false
+			}
+			hasContext = true
+		default:
 			return false
 		}
 		subIdx++
@@ -969,11 +1088,10 @@ func KubeQuery(w []string) bool {
 	if subIdx >= len(w) {
 		return false
 	}
-	hasNS := subIdx > 1
 	sub := w[subIdx]
 	switch sub {
 	case "config":
-		if hasNS || subIdx+1 >= len(w) {
+		if hasNS || hasContext || subIdx+1 >= len(w) {
 			return false
 		}
 		switch w[subIdx+1] {
@@ -999,8 +1117,90 @@ func KubeQuery(w []string) bool {
 		default:
 			return false
 		}
-	case "cluster-info":
-		return !hasNS && len(w) == subIdx+1
+	case "cluster-info", "api-versions":
+		if hasNS {
+			return false
+		}
+		for i := subIdx + 1; i < len(w); i++ {
+			if !strings.HasPrefix(w[i], "-") {
+				return false
+			}
+			k, v, ok := optionValue(w, &i)
+			if !ok || k != "--context" || !validKubeContext(v) {
+				return false
+			}
+		}
+		return true
+	case "auth":
+		if subIdx+1 >= len(w) {
+			return false
+		}
+		switch w[subIdx+1] {
+		case "whoami":
+			if hasNS {
+				return false
+			}
+			for i := subIdx + 2; i < len(w); i++ {
+				if !strings.HasPrefix(w[i], "-") {
+					return false
+				}
+				k, v, ok := optionValue(w, &i)
+				if !ok {
+					return false
+				}
+				switch k {
+				case "--context":
+					if !validKubeContext(v) {
+						return false
+					}
+				case "-o", "--output":
+					if v != "wide" && v != "yaml" && v != "json" {
+						return false
+					}
+				default:
+					return false
+				}
+			}
+			return true
+		case "can-i":
+			listMode := false
+			operands := 0
+			for i := subIdx + 2; i < len(w); i++ {
+				if !strings.HasPrefix(w[i], "-") {
+					operands++
+					continue
+				}
+				switch w[i] {
+				case "-A", "--all-namespaces", "--no-headers", "-q", "--quiet":
+					continue
+				case "--list":
+					listMode = true
+					continue
+				}
+				k, v, ok := optionValue(w, &i)
+				if !ok {
+					return false
+				}
+				switch k {
+				case "-n", "--namespace", "--subresource":
+					if !BareName(v) {
+						return false
+					}
+				case "--context":
+					if !validKubeContext(v) {
+						return false
+					}
+				default:
+					return false
+				}
+			}
+			if listMode {
+				return operands == 0
+			}
+			return operands == 2
+		default:
+			return false
+		}
 	case "rollout":
 		if subIdx+1 >= len(w) || w[subIdx+1] != "history" {
 			return false
@@ -1018,6 +1218,10 @@ func KubeQuery(w []string) bool {
 			switch k {
 			case "-n", "--namespace":
 				if !BareName(v) {
+					return false
+				}
+			case "--context":
+				if !validKubeContext(v) {
 					return false
 				}
 			case "--revision":
@@ -1090,6 +1294,10 @@ func KubeQuery(w []string) bool {
 		switch k {
 		case "-n", "--namespace", "-c", "--container":
 			if !BareName(v) {
+				return false
+			}
+		case "--context":
+			if !validKubeContext(v) {
 				return false
 			}
 		case "--tail":
@@ -1287,6 +1495,33 @@ func validLsofPIDList(s string) bool {
 	return true
 }
 
+var lsofFDSpecRe = lazyre.New(`^[A-Za-z0-9]+(?:-[A-Za-z0-9]+)?$`)
+
+func validLsofFDList(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, part := range strings.Split(s, ",") {
+		if !lsofFDSpecRe.MatchString(part) {
+			return false
+		}
+	}
+	return true
+}
+
+func validLsofFields(s string) bool {
+	if s == "" {
+		return false
+	}
+	const allowed = "acCdDfGeiIkKlLmMnNopgPrRsStTuUzZ0"
+	for i := 0; i < len(s); i++ {
+		if strings.IndexByte(allowed, s[i]) < 0 {
+			return false
+		}
+	}
+	return true
+}
+
 func LsofQuery(w []string) bool {
 	if len(w) < 1 || w[0] != "lsof" {
 		return false
@@ -1299,7 +1534,7 @@ func LsofQuery(w []string) bool {
 		flags := arg[1:]
 		for j := 0; j < len(flags); j++ {
 			switch flags[j] {
-			case 'n', 'P', 'U', 't', 'a', 'w', 'l':
+			case 'n', 'P', 'U', 't', 'a', 'w', 'l', 'R':
 				continue
 			case 'i':
 				rest := flags[j+1:]
@@ -1315,6 +1550,29 @@ func LsofQuery(w []string) bool {
 					continue
 				}
 				// Otherwise `-i` has no inline spec and is followed by more short flags (e.g. `-nPiU`).
+			case 'F':
+				rest := flags[j+1:]
+				if rest == "" {
+					if i+1 < len(w) && validLsofFields(w[i+1]) {
+						i++
+					}
+				} else if !validLsofFields(rest) {
+					return false
+				}
+				j = len(flags)
+			case 'd':
+				val := flags[j+1:]
+				if val == "" {
+					if i+1 >= len(w) {
+						return false
+					}
+					i++
+					val = w[i]
+				}
+				if !validLsofFDList(val) {
+					return false
+				}
+				j = len(flags)
 			case 's':
 				val := flags[j+1:]
 				if val == "" {

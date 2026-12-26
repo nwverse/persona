@@ -484,6 +484,16 @@ func (s *Service) loadTodosLocked(ctx context.Context) error {
 	if err := s.attachObservations(ctx, tmap); err != nil {
 		return err
 	}
+	for _, t := range tmap {
+		if !t.followUpStartFailed() {
+			continue
+		}
+		for _, a := range t.Agents {
+			if a.ReleasedAt == nil && a.DismissedAt == nil && a.StartError == "" {
+				active[[2]string{a.MachineID, a.SessionID}] = t.ID
+			}
+		}
+	}
 
 	if err := s.loadTaskBriefs(ctx); err != nil {
 		return err
@@ -1312,6 +1322,18 @@ func (t Todo) failedStart() bool {
 	return t.DoneAt != nil && t.StartError != "" && !t.Cancelled()
 }
 
+func (t Todo) hasPriorAgentRound() bool {
+	return taskapp.HasPriorAgentRound(len(t.Agents), func(i int) (string, bool, bool) {
+		return t.Agents[i].SessionID, t.Agents[i].DismissedAt != nil, t.Agents[i].StartError != ""
+	})
+}
+func (t Todo) hasPriorNonReviewWorker() bool {
+	return taskapp.HasPriorNonReviewWorker(len(t.Agents), func(i int) (string, bool, bool, bool) {
+		return t.Agents[i].SessionID, t.Agents[i].DismissedAt != nil, t.Agents[i].StartError != "", t.Agents[i].Source == sourceReview
+	})
+}
+func (t Todo) followUpStartFailed() bool { return t.failedStart() && t.hasPriorAgentRound() }
+
 // closedForGood: done (by hand, by the hub's judge or a review) or cancelled, and not a failed start that still waits
 // on the owner. Only such a to-do is refused as "already done" where a failed start is taken up again.
 func (t Todo) closedForGood() bool {
@@ -1339,7 +1361,7 @@ func (s *Service) taskOf(ctx context.Context, mid, sid string) (Todo, bool) {
 		return Todo{}, false
 	}
 	t := s.todos.todos[id]
-	if t == nil || t.Origin == "" || t.DoneAt != nil {
+	if t == nil || t.Origin == "" || t.DoneAt != nil && !t.followUpStartFailed() {
 		return Todo{}, false
 	}
 	return copyTodoLocked(t), true
@@ -2661,7 +2683,7 @@ func (s *Service) failTodoWithPlan(ctx context.Context, planID, id, reason strin
 	var before, after Todo
 	var failKeys [][2]string
 	var closing *larkhost.ThreadEvent
-	var becameFailed, committed bool
+	var becameFailed, priorRound, committed bool
 	var err error
 	_ = s.withTodoWritePlanLock(planID, nil, func() {
 		if t, ok := s.todoNow(id); ok && t.isConcern() {
@@ -2701,13 +2723,19 @@ func (s *Service) failTodoWithPlan(ctx context.Context, planID, id, reason strin
 			return
 		}
 		before = copyTodoLocked(t)
-		becameFailed = t.DoneAt == nil && row.StartError != ""
-		closing = larkhost.ThreadClosing(t.DoneAt == nil, reason, "")
+		priorRound = before.hasPriorAgentRound()
+		becameFailed = t.DoneAt == nil && row.StartError != "" && !priorRound
+		if !priorRound {
+			closing = larkhost.ThreadClosing(t.DoneAt == nil, reason, "")
+		}
 		s.todos.indexTodoLocked(t, false)
 		t.DoneAt, t.StartError, t.UpdatedAt, t.StateRevision = row.DoneAt, row.StartError, row.UpdatedAt, row.StateRevision
 		s.todos.indexTodoLocked(t, true)
 		after = formatOwnedTodo(copyTodoLocked(t))
 		for _, a := range t.Agents {
+			if priorRound && a.StartError == "" {
+				continue
+			}
 			key := [2]string{a.MachineID, a.SessionID}
 			if s.todos.activeBySession[key] == id {
 				failKeys = append(failKeys, key) // its pending wake and work card are withdrawn with the todo
@@ -2731,8 +2759,10 @@ func (s *Service) failTodoWithPlan(ctx context.Context, planID, id, reason strin
 	}
 	s.linksChanged(ctx)
 	s.todosChanged(ctx)
-	s.syncRolePipelineLifecycle(ctx, after, rolepipeline.TaskReviewStartFailed, after.UpdatedAt)
-	s.onTodoWorkspaceReleased(ctx, before, false)
+	if !priorRound {
+		s.syncRolePipelineLifecycle(ctx, after, rolepipeline.TaskReviewStartFailed, after.UpdatedAt)
+		s.onTodoWorkspaceReleased(ctx, before, false)
+	}
 	if becameFailed {
 		s.evaluateTodoAfterDependents(ctx, id)
 		s.evaluateParentCloseoutForChild(ctx, id)

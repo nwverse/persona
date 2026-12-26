@@ -156,6 +156,8 @@ struct ChatView: View {
         var pending: Set<String> = []
         /// Where the failed ones among them were drawn: the line each sat before (`ChatLines.placeFrozen`).
         var failedAt: [String: String] = [:]
+        /// Where failed server-kept undelivered messages were drawn: the line each sat before (`ChatLines.placeFrozenUndelivered`).
+        var undeliveredAt: [String: String] = [:]
     }
     /// The user dragged the list at least once: only then does reaching the top load older pages (a lazy stack may
     /// lay out the top row while settling at the bottom, which used to chain-load history on entry).
@@ -762,6 +764,14 @@ struct ChatView: View {
         // the terminal): the cover goes, and the page showing again takes the bar away (`VoiceCalls.returnTo`).
         .onChange(of: model.voice?.isReturning(to: key) ?? false) { _, back in if back { closeCovers() } }
         .onChange(of: status) { _, st in if !st.isActive { Task { await loadGit() } } }
+        .onChange(of: activeTimelinePolicy?.fingerprint ?? "") { _, _ in
+            guard style == .assistant, !backgroundActivity, store.loadedOnce else { return }
+            let reloadKey = shownKey
+            Task { await model.reload(reloadKey) }
+            if activeTimelinePolicy != nil {
+                TasksStore.shared.refreshTimelineMeta(reloadKey.sessionID, api: model.api(reloadKey.group))
+            }
+        }
         .stackSegment()
     }
 
@@ -1206,7 +1216,10 @@ struct ChatView: View {
                                        engineHistoryKey: engineHistoryKey, engineHistoryVersion: engineHistoryVersion,
                                        askedModel: askedModel, replyModelAgent: replyModelAgent,
                                        activeModelFallback: activeModelFallback,
-                                       backgroundFolds: backgroundFoldStateStem, activePending: activePendingStem)
+                                       backgroundFolds: backgroundFoldStateStem, activePending: activePendingStem,
+                                       timelinePolicyFingerprint: activeTimelinePolicy?.fingerprint ?? "",
+                                       timelineEntriesVersion: store.timelineEntriesVersion,
+                                       feedTimelineEntriesVersion: TasksStore.shared.timelineEntriesVersion(for: shownKey.sessionID))
         let scope = readingScope
         if scratch.linesKey == key, scratch.reading.scope == scope { return scratch.lines }
         var blocks = store.blocks
@@ -1220,6 +1233,8 @@ struct ChatView: View {
         builder.collaborationRoles = key.collaborationRoles
         builder.backgroundFoldStates = store.backgroundFoldStates
         builder.activePending = pendingBackgroundFold
+        builder.timelinePolicy = activeTimelinePolicy
+        builder.timelineEntries = store.timelineEntries
         var seen = model.childIndex.seen
         builder.childPlaces = ChildSessions.places(kids, seen: &seen)
         model.childIndex.seen = seen
@@ -1293,9 +1308,12 @@ struct ChatView: View {
                 // of hiding them as though a full task card still rendered them (#3711).
                 lines = ChatLines.mergeFeed(lines, feed, earliest: feedEarliest, compactBackgroundSources: key.compactBackgroundSources)
                 lines = ChatLines.daySections(ChatLines.quickResults(lines))
-                if foldsBackground {
-                    lines = ChatLines.groupBackgroundActivity(lines, enabled: true, open: openSupervision,
-                                                              openAll: Self.debugOpenSupervision)
+                if foldsBackground || activeTimelinePolicy != nil {
+                    lines = ChatLines.groupBackgroundActivity(lines, enabled: foldsBackground || activeTimelinePolicy != nil,
+                                                              open: openSupervision,
+                                                              openAll: Self.debugOpenSupervision,
+                                                              timelinePolicy: activeTimelinePolicy,
+                                                              timelineEntries: store.timelineEntries + TasksStore.shared.timelineEntries(for: shownKey.sessionID))
                 }
             }
         }
@@ -1336,6 +1354,13 @@ struct ChatView: View {
         ChatLines.foldsBackground(assistant: style == .assistant, conversation: shownKey.sessionID,
                                   main: model.assistantMain?.sessionID, on: model.backgroundFolded(for: shownKey.group),
                                   leaders: Set(model.assistantLeaders))
+    }
+
+    /// Read-only timeline policy when contract §2.3 gates pass; nil outside main/leader chats, in Background Activity
+    /// drawer, or when viewing branch history so existing logic remains untouched.
+    private var activeTimelinePolicy: UIPlacementTimelinePolicy? {
+        guard !backgroundActivity, style == .assistant, !editBranches.viewingHistory else { return nil }
+        return model.timelineFoldPolicy(for: shownKey)
     }
 
     private var latestReplyNeedsAttention: Bool {
@@ -2439,9 +2464,16 @@ struct ChatView: View {
     }
 
     /// Nothing is drawn between the end sentinel and the newest line (`chatRows`): no streamed words, typing line,
-    /// unsent message, error or call captions. Read loosely: anything that might be there counts.
+    /// bottom-anchored unsent message, error or call captions.
     private var newestAlone: Bool {
-        shownPending.isEmpty && (editBranches.viewingHistory || keptUndelivered.isEmpty) && nothingBeforeStackRows
+        if !scratch.stackRows.isEmpty {
+            return ChatLines.isNewestAlone(
+                in: scratch.stackRows,
+                newestLineID: scratch.lines.last?.id,
+                nothingBeforeStackRows: nothingBeforeStackRows
+            )
+        }
+        return shownPending.isEmpty && (editBranches.viewingHistory || keptUndelivered.isEmpty) && nothingBeforeStackRows
     }
 
     /// The stack placed its newest end by estimate (#7382) or mislaid the pending/newest boundary (#22618): the sentinel
@@ -3613,14 +3645,17 @@ struct ChatView: View {
             guard store.hasMore, let first = store.items.first(where: { $0.seq > (store.clearFloorSeq ?? -1) }) else { break }
             store.isLoadingOlder = true
             do {
+                let foldQuery = model.historyFoldQuery(for: key)
                 let page = try await api.items(key, beforeSeq: first.seq, turns: ChatUserNavigation.initialCount,
-                                               foldBackground: model.requestsBackgroundFolds(key))
+                                               foldBackground: foldQuery.foldBackground,
+                                               timelineMeta: foldQuery.timelineMeta, foldClasses: foldQuery.foldClasses)
                 store.isLoadingOlder = false
                 guard jumpRun.generation == generation, !Task.isCancelled, shownKey == key, store.history == history,
                       model.api(key.group)?.config == api.config,
                       page.history == nil || page.history == history else { return }
                 guard let earlier = page.items.first, earlier.seq < first.seq else { break }
                 store.prepend(page.items, hasMore: page.hasMore)
+                store.recordTimelineEntries(page.timelineEntries)
                 loadedOlder = true
             } catch {
                 store.isLoadingOlder = false
@@ -4576,7 +4611,11 @@ struct ChatView: View {
             }
                 ?? ChatLines.placeFailed(lines, activePending, writtenAt: store.writtenAt)
             let kept = editBranches.viewingHistory ? [] : keptUndelivered
-            let stackRows = ChatLines.stackRows(lines: lines, placed: placed, kept: kept,
+            let placedUndelivered = frozen.map { f in
+                ChatLines.placeFrozenUndelivered(lines, kept, at: f.undeliveredAt)
+            }
+                ?? ChatLines.placeUndelivered(lines, kept, writtenAt: store.writtenAt)
+            let stackRows = ChatLines.stackRows(lines: lines, placed: placed, undelivered: placedUndelivered,
                                                leading: transientRows(lines: lines, pending: pending), liveBefore: scratch.liveReplyBefore)
             let beforeNewestID = ChatLines.rowBeforeNewestID(in: stackRows, newestLineID: newestID)
             let _ = {
@@ -5099,11 +5138,14 @@ struct ChatView: View {
             if !holds {
                 frozen = nil
             } else if let last = store.items.last {
-                let failed = ChatLines.placeFailed(currentLines(), store.pending, writtenAt: store.writtenAt).before
+                let current = currentLines()
+                let failed = ChatLines.placeFailed(current, store.pending, writtenAt: store.writtenAt).before
+                let undeliveredFailed = ChatLines.placeUndelivered(current, keptUndelivered, writtenAt: store.writtenAt).before
                 frozen = Frozen(seq: last.seq, part: last.part, live: liveTurnID,
                                 text: drawsLive && liveShown ? store.liveText : "",
                                 minimalReplyProgress: showsMinimalReplyProgress,
-                                pending: Set(store.pending.map(ChatLines.frozenKey)), failedAt: ChatLines.failedLines(failed))
+                                pending: Set(store.pending.map(ChatLines.frozenKey)), failedAt: ChatLines.failedLines(failed),
+                                undeliveredAt: ChatLines.failedUndeliveredLines(undeliveredFailed))
             }
         }
         // Split the long dot-continuation tail into staged expressions (#21353, same split as #2971): a single
@@ -10214,6 +10256,8 @@ struct ChatLine: Identifiable {
     var backgroundSummary: String?
     /// Full-fold category of a collapsed background round (`ChatLines.backgroundCategory`), used by the unified group.
     var backgroundCategory: BackgroundFoldCategory?
+    /// Authoritative timeline class resolved from `timeline_entries`, used for `same_class` grouping without lossy category mapping.
+    var timelineClass: TimelineEntryClass?
     /// The server background fold this child line was expanded from, so inner work folds stay in session memory.
     var backgroundFoldParentID: String?
     var supervisionActivity: SupervisionActivity?
@@ -11708,6 +11752,9 @@ final class ChatScratch {
         var activeModelFallback: ModelRefusal? = nil
         var backgroundFolds: String = ""
         var activePending: String = ""
+        var timelinePolicyFingerprint: String = ""
+        var timelineEntriesVersion: Int = 0
+        var feedTimelineEntriesVersion: Int = 0
     }
     #if canImport(PersonaAgentSwitch)
     /// Next oldest `engine_history` window to load on scroll-up (`EngineTimeline.next`), kept unobserved in scratch.

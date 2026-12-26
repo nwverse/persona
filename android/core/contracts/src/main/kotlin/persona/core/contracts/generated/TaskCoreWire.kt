@@ -350,6 +350,56 @@ object CoreTaskPrioritySerializer : KSerializer<CoreTaskPriority> {
     }
 }
 
+/**
+ * Whether an independent check supports this criterion or it was only reported met. A value this app does not know
+ * decodes to Unknown with the raw value, and encodes back as it came.
+ */
+@Serializable(with = TaskProgressVerificationSerializer::class)
+sealed interface TaskProgressVerification {
+    val raw: String
+
+    data object Verified : TaskProgressVerification { override val raw: String = "verified" }
+    data object Reported : TaskProgressVerification { override val raw: String = "reported" }
+
+    /** A value this app does not know, kept as it came. */
+    data class Unknown(override val raw: String) : TaskProgressVerification
+
+    companion object {
+        val ALL: List<TaskProgressVerification> = listOf(TaskProgressVerification.Verified, TaskProgressVerification.Reported)
+
+        fun of(raw: String): TaskProgressVerification = when (raw) {
+            "verified" -> TaskProgressVerification.Verified
+            "reported" -> TaskProgressVerification.Reported
+            else -> TaskProgressVerification.Unknown(raw)
+        }
+    }
+}
+
+object TaskProgressVerificationSerializer : KSerializer<TaskProgressVerification> {
+    override val descriptor: SerialDescriptor = PrimitiveSerialDescriptor("persona.core.contracts.generated.TaskProgressVerification", PrimitiveKind.STRING)
+
+    override fun deserialize(decoder: Decoder): TaskProgressVerification {
+        val raw = decoder.decodeString()
+        val value = TaskProgressVerification.of(raw)
+        if (value is TaskProgressVerification.Unknown) TaskCoreWireDefects.unknownEnum?.invoke("TaskProgressVerification", raw)
+        return value
+    }
+
+    override fun serialize(encoder: Encoder, value: TaskProgressVerification) {
+        encoder.encodeString(value.raw)
+    }
+}
+
+/**
+ * The latest dated, in-scope criterion met in this round. No raw evidence or author identity is included.
+ */
+@Serializable
+data class TaskStoryProgress(
+    val at: String,
+    val criterion: String,
+    val verification: TaskProgressVerification,
+)
+
 @Serializable
 data class TaskSummary(
     val id: TaskID,
@@ -378,14 +428,23 @@ data class TaskSummary(
     val needs: CoreTaskNeeds? = null,
     /**
      * Server-owned decision freshness group for an open owner decision: current or recheck
-     * (assistantwire.DecisionFreshness). Absent on closed or non-decision rows and from older managers; clients fall
-     * back to their local rule.
+     * (assistantwire.DecisionCheck.DecisionFreshness). Absent on closed or non-decision rows and from older managers;
+     * clients fall back to their local rule.
      */
     val freshness: String? = null,
     /**
-     * Stable reason code behind freshness (needs_recheck_age, source_expired, lifecycle_state, aged).
+     * Stable freshness reason, including source_valid, source_unknown and source_check_due.
      */
     @SerialName("freshness_reason") val freshnessReason: String? = null,
+    /**
+     * When the asking conversation checked the source. Never the sweep or the decision identity.
+     */
+    @SerialName("freshness_checked_at") val freshnessCheckedAt: String? = null,
+    /**
+     * Owner-only progress for an open task, omitted when there is no dated claim or the manager predates Story
+     * progress.
+     */
+    @SerialName("story_progress") val storyProgress: TaskStoryProgress? = null,
     /**
      * The collaboration-role pipeline projection while that Labs switch is on; absent while it is off.
      */
@@ -506,6 +565,25 @@ value class TaskModelName(val raw: String) {
 }
 
 /**
+ * A preset or collaboration role handle by its id (dev, fast, review, ...), as the launch names it. It encodes as the
+ * bare string.
+ */
+@Serializable
+@JvmInline
+value class TaskPresetName(val raw: String) {
+    override fun toString(): String = raw
+}
+
+/**
+ * A reasoning effort level (low, medium, high, ...), as the launch names it. It encodes as the bare string.
+ */
+@Serializable
+@JvmInline
+value class TaskEffortName(val raw: String) {
+    override fun toString(): String = raw
+}
+
+/**
  * Who the plan names for a task no Agent has worked on: `planned_run` of the task on GET /api/v1/tasks/{id}. The
  * launch the manager worked out when it made the plan; placement may still move it. Absent once an Agent works on the
  * task, on a closed task, without a plan, for an extension's token and from older managers.
@@ -521,6 +599,15 @@ data class TaskPlannedRun(
      * Absent when the launch names none.
      */
     val model: TaskModelName? = null,
+    /**
+     * The preset or collaboration role handle resolved for the launch; absent when none is resolved.
+     */
+    val preset: TaskPresetName? = null,
+    /**
+     * The reasoning effort level chosen or configured for the launch; absent when the launch uses its own default or
+     * names none.
+     */
+    val effort: TaskEffortName? = null,
 )
 
 /**

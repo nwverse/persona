@@ -89,8 +89,6 @@ const PlanHandoffs = lazyPage(() => import("./HandoffGroup").then((m) => m.PlanH
 const LoadedTodayCard = lazyPage(() => import("./TodayCard").then((m) => m.TodayCardView));
 import { hasDeferredPlanTasks, type TaskWorkspace } from "../../lib/feed";
 import {} from "../chat/Ultracode";
-export const ParkedTasks = lazyPage(() => import("./ParkedTaskRow").then((m) => m.ParkedTaskRows));
-export const FinishedTasks = lazyPage(() => import("./ParkedTaskRow").then((m) => m.FinishedTaskRows));
 import {} from "../../lib/times";
 import { useStoreRows } from "../../lib/store-rows";
 import { decisionKey, type DecisionCard } from "../../lib/decision-pager";
@@ -100,6 +98,7 @@ import type { WaitReason } from "../../lib/state-labels";
 import { waitOf } from "../../lib/todo-wait-reason";
 import { usePublicUIPlacements } from "../../lib/ui-placements-client";
 import { useCloseOnBack } from "../../lib/back-close";
+import { rowLoading } from "../../ui/row-loading";
 import { NARROW, PHONE, useMedia } from "../../lib/viewport";
 import { projectConversationTaskTray } from "./conversation-task-tray-placements";
 
@@ -251,7 +250,7 @@ export function PlanCard({ plan }: { plan: TaskPlan }) {
   const [editing, setEditing] = useState(false);
   const [ultraChoice, setUltraChoice] = useState<Record<number, boolean>>({});
   const [workspaceChoice, setWorkspaceChoice] = useState<Record<number, TaskWorkspace>>({});
-  return <AssistantCardBoundary kind="plan" id={plan.id}><Suspense fallback={null}>
+  return <AssistantCardBoundary kind="plan" id={plan.id}><Suspense fallback={rowLoading}>
     <AssistantPlanCard
       plan={plan}
       remember={remember}
@@ -296,7 +295,7 @@ export const FeedLineView = memo(function FeedLineView({ item, simplified = fals
     if (item.kind === "plan") {
       const shown = plan ?? itemPlan(item);
       if (!shown) return null;
-      return shown.state === "started" && !hasDeferredPlanTasks(shown) ? <Suspense fallback={null}><PlanHandoffs plan={shown} since={item.at} groupKey={item.id} /></Suspense> : <PlanCard plan={shown} />;
+      return shown.state === "started" && !hasDeferredPlanTasks(shown) ? <Suspense fallback={rowLoading}><PlanHandoffs plan={shown} since={item.at} groupKey={item.id} /></Suspense> : <PlanCard plan={shown} />;
     }
     if (item.kind === "task") return <HandoffFeedRun items={[item]} />;
     if (item.kind === "message" && !cardSent(item) && !cardFiled(item)) return null;
@@ -318,7 +317,7 @@ export const FeedLineView = memo(function FeedLineView({ item, simplified = fals
         <div className="flex flex-col gap-2">
           <div className="flex flex-col items-end gap-1 pl-10">
             <span className="inline-flex items-center gap-1 text-label font-medium text-accent">
-              <Icon name={item.body?.interrupted === true ? "stop" : "send"} size={11} />
+              <Icon name="send" size={11} />
               {item.body?.interrupted === true ? t("assistant-tasks.said_to_interrupting", { title }) : t("assistant-tasks.say_to", { title })}
             </span>
             <div className="rounded-[18px] bg-field px-3.5 py-2 text-card-title">{field(item, "text")}</div>
@@ -330,16 +329,16 @@ export const FeedLineView = memo(function FeedLineView({ item, simplified = fals
     case "today":
       return <TodayCard body={item.body as unknown as TodayBody} conversation={item.conversation} at={item.at} />;
     case "brief":
-      return <Suspense fallback={null}><BriefCard item={item} /></Suspense>;
+      return <Suspense fallback={rowLoading}><BriefCard item={item} /></Suspense>;
     case "message":
       return item.ref && !isLater ? <MessageCard item={item} /> : null;
     case "inbox_suggestion":
-      return item.ref ? <Suspense fallback={null}><LazyHandoffCard item={item} /></Suspense> : null;
+      return item.ref ? <Suspense fallback={rowLoading}><LazyHandoffCard item={item} /></Suspense> : null;
     case "machine_handoff":
-      return <Suspense fallback={null}><LazyMachineHandoffLine item={item} /></Suspense>;
+      return <Suspense fallback={rowLoading}><LazyMachineHandoffLine item={item} /></Suspense>;
     case "urgent_call":
       // an urgent call (docs/assistant/urgent-call.md): its row, loaded with the first one
-      return <Suspense fallback={null}><LazyUrgentCallLine item={item} /></Suspense>;
+      return <Suspense fallback={rowLoading}><LazyUrgentCallLine item={item} /></Suspense>;
     case "notice": {
       const text = feedNotice(item);
       if (!text) return null;
@@ -576,7 +575,7 @@ function todayWaitingAsks(s: State, waiting: { id: string; title: string }[]): s
 function TodayCard({ body, conversation, at }: { body: TodayBody; conversation: string; at?: string }) {
   // one string, so useStore's compare keeps the card still while nothing it shows changes
   const asks = useStore((s) => (body.waiting?.length ? todayWaitingAsks(s, body.waiting).join(ASK_SEP) : ""));
-  return <AssistantCardBoundary kind="today" id={`${conversation}:${body.date}`}><Suspense fallback={null}>
+  return <AssistantCardBoundary kind="today" id={`${conversation}:${body.date}`}><Suspense fallback={rowLoading}>
     <LoadedTodayCard body={body} conversation={conversation} at={at} waitingAsks={asks ? asks.split(ASK_SEP) : []} />
   </Suspense></AssistantCardBoundary>;
 }
@@ -592,7 +591,7 @@ const LazyUrgentCallLine = lazy(() => import("./UrgentCallLine").then((m) => ({ 
 export const draftTasks = { useTodo, useTaskNow, progressOf, TaskMark, openTask };
 
 export function MessageCard({ item }: { item: FeedItem }) {
-  return <Suspense fallback={null}><LazyMessageDraft item={item} tasks={draftTasks} /></Suspense>;
+  return <Suspense fallback={rowLoading}><LazyMessageDraft item={item} tasks={draftTasks} /></Suspense>;
 }
 
 // ── above the composer ──

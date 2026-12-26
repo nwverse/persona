@@ -108,7 +108,7 @@ func ClassifyViews[T any](facts []todoview.Facts, views []assistantwire.TodoSumm
 		} else {
 			deadline = time.Time{}
 		}
-		class := todoview.ClassOf(views[i]).ForPush(f.DecisionLaterUntil, summary.RolePipeline)
+		class := todoview.ClassOf(views[i]).ForPush(f.DecisionLaterUntil, &summary)
 		if whole && historical(i) {
 			cold.Add(f.ID, class)
 			if include {
@@ -117,7 +117,11 @@ func ClassifyViews[T any](facts []todoview.Facts, views []assistantwire.TodoSumm
 			continue
 		}
 		listed[f.ID] = makeRow(class, fp, deadline)
-		if at := views[i].NextChangeAt; !at.IsZero() {
+		at := views[i].NextChangeAt
+		if !deadline.IsZero() && (at.IsZero() || deadline.Before(at)) {
+			at = deadline
+		}
+		if !at.IsZero() {
 			next[f.ID] = at
 		}
 	}

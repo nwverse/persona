@@ -49,12 +49,13 @@ func TestHealthTellReceivedBeforeRestartIsHandled(t *testing.T) {
 	s, f, st := healthTellService(t)
 	tellNodeListsStarts(f)
 	r := tellHealth(t, s, "restart-client", "private restart")
-	// A new service runs the production worker against the same durable rows, without another POST or kick.
+	// A new service runs the Tell worker against the same durable rows, without another POST or kick.
 	resumed := newServiceOn(t, f, st)
+	newClaimedHealthExt(resumed)
 	setSettings(t, resumed, func(v *Settings) { v.MachineID = "server" })
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan struct{})
-	go func() { defer close(done); resumed.Run(ctx) }()
+	go func() { defer close(done); resumed.healthTell().Loop(ctx) }()
 	defer func() {
 		cancel()
 		select {
@@ -101,6 +102,7 @@ func TestHealthTellRestartDoesNotStartTwice(t *testing.T) {
 	// The pointer may have been saved before the terminal row update was lost.
 	s.healthTell().KeepTrainingChat(t.Context(), time.Now().In(s.location(t.Context())).Format("2006-01-02"), SessionRef{MachineID: "server", SessionID: sid}, true)
 	resumed := newServiceOn(t, f, st)
+	newClaimedHealthExt(resumed)
 	setSettings(t, resumed, func(v *Settings) { v.MachineID = "server" })
 	resumed.healthTell().TellRound(t.Context(), st)
 	if got := st.Row(t, r.ID); got.Status != "delivered" || got.SessionID != sid || f.made != 0 || len(f.sentOnce) != 0 || len(f.sentItems[sid]) != 0 {

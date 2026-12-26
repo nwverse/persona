@@ -136,7 +136,7 @@ func TestCategoriesStaleBackgroundTaskRefusalLiveVisibilityAndStopAndSend(t *tes
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := p1.recordBackgroundTasksChanged(rawTasks); err != nil {
+	if _, _, err := p1.recordBackgroundTasksChanged(f.n, rawTasks); err != nil {
 		t.Fatal(err)
 	}
 	p1.mu.Lock()
@@ -281,8 +281,8 @@ func TestSameRoleSupervisionPolicyRevisionDeliversAndRecyclesWhileRealRoleChange
 	p1.tasksObserved = true
 	p1.written = nil
 	p1.mu.Unlock()
-
-	// Real role change (main -> side) MUST still be refused with reason="background_tasks".
+	// Compaction lets the new policy reach the role check despite the frozen opening.
+	f.n.contextCompacted(id)
 	execSide := cliExec().withSupervision(&sidePolicy).withSupervisionRole(&roleSide)
 	if _, err := f.n.assistantSend(ctx, id, cwd, "claude", "role change", nil, "", "", execSide); err == nil {
 		t.Fatal("expected real role change to be refused while background task runs")
@@ -313,7 +313,7 @@ func TestSameRoleSupervisionPolicyRevisionDeliversAndRecyclesWhileRealRoleChange
 	}
 
 	// Once background tasks clear and p1 settles, roundSettled retires p1 so the next send runs on v2.
-	if _, _, err := p1.recordBackgroundTasksChanged(json.RawMessage(`[]`)); err != nil {
+	if _, _, err := p1.recordBackgroundTasksChanged(f.n, json.RawMessage(`[]`)); err != nil {
 		t.Fatal(err)
 	}
 	p1.mu.Lock()

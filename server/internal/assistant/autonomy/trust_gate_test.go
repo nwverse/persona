@@ -711,6 +711,16 @@ func TestEvaluateHubCardAndPhoneWriteMatrix(t *testing.T) {
 		{"home_garage", "phone_home_control", `{"accessory_id":"g1","control":"garage_door"}`, false},
 		{"home_security", "phone_home_control", `{"accessory_id":"s1","control":"security_system"}`, false},
 		{"health_os_permission", "phone_health_request_access", `{}`, false},
+		{"photos_favorite_blocked", "phone_photos_favorite", `{"ids":["p1"],"favorite":true}`, false},
+		{"photos_album_create_blocked", "phone_photos_album_create", `{"title":"Trips"}`, false},
+		{"photos_album_add_blocked", "phone_photos_album_add", `{"album_id":"a1","ids":["p1"]}`, false},
+		{"photos_album_remove_blocked", "phone_photos_album_remove", `{"album_id":"a1","ids":["p1"]}`, false},
+		{"photos_delete_blocked", "phone_photos_delete", `{"ids":["p1"]}`, false},
+		{"photos_review_create_blocked", "phone_photos_review_create", `{"title":"Cleanup","items":["p1"]}`, false},
+		{"photos_future_write_blocked", "phone_photos_cleanup_future", `{}`, false},
+		{"readonly_photos_albums", "phone_photos_albums", `{}`, false},
+		{"readonly_photos_contact_sheet", "phone_photos_contact_sheet", `{"ids":["p1"]}`, false},
+		{"readonly_photos_review_status", "phone_photos_review_status", `{"id":"r1"}`, false},
 		{"readonly_contacts", "phone_contacts_search", `{"query":"Alice"}`, false},
 		{"non_phone_tool", "message_send", `{}`, false},
 	} {
@@ -981,9 +991,25 @@ func TestAutonomyGatesFailClosedHardening(t *testing.T) {
 		{"phone_CLIPBOARD_set", `{"file":"/tmp/id_ed25519"}`},
 		{"phone_HEALTH_request_access", `{}`},
 		{"PHONE_CONTACTS_SEARCH", `{"query":"Alice"}`},
+		{"PHONE_PHOTOS_DELETE", `{"ids":["p1"]}`},
+		{"mcp__persona__phone_photos_favorite", `{"ids":["p1"],"favorite":true}`},
+		{"phone_photos_review_create ", `{"title":"Cleanup"}`},
 	} {
 		if dec := EvaluatePhoneWrite(trustedMain, tc.tool, json.RawMessage(tc.args), privacy(false)); dec.Allowed() {
 			t.Fatalf("EvaluatePhoneWrite(%q) bypassed normalization: %+v", tc.tool, dec)
+		}
+	}
+	for _, ro := range []string{"phone_photos_recent", "phone_photo_get", "phone_photos_albums", "phone_photos_contact_sheet", "phone_photos_review_status"} {
+		if IsPhoneWriteTool(ro) {
+			t.Fatalf("IsPhoneWriteTool(%q) = true, want false for read-only photos tool", ro)
+		}
+	}
+	for _, rw := range []string{"phone_photos_favorite", "phone_photos_album_create", "phone_photos_album_add", "phone_photos_album_remove", "phone_photos_delete", "phone_photos_review_create"} {
+		if !IsPhoneWriteTool(rw) {
+			t.Fatalf("IsPhoneWriteTool(%q) = false, want true", rw)
+		}
+		if dec := EvaluatePhoneWrite(trustedMain, rw, json.RawMessage(`{}`), privacy(false)); dec.Allowed() || dec.Reason() != "phone_photos_write_protected" {
+			t.Fatalf("EvaluatePhoneWrite(%q) = allowed:%v reason:%q, want denied(phone_photos_write_protected)", rw, dec.Allowed(), dec.Reason())
 		}
 	}
 
@@ -1146,6 +1172,9 @@ func TestAutonomousReversibleSettingsUnblockedAndRedlinesPreserved(t *testing.T)
 		{"park_watch_auto_approve_batch", proto.Interaction{Kind: proto.IxPermission, ToolName: settings.ToolName, ToolInput: json.RawMessage(`{"action":"batch","changes":[{"action":"set","key":"assistant.task_lessons","value":true},{"action":"set","key":"assistant.park_watch_auto_approve","value":true}]}`)}, "park_watch_auto_approve_owner_approval_required"},
 		{"outbound_user_confirm_single", proto.Interaction{Kind: proto.IxPermission, ToolName: settings.ToolName, ToolInput: json.RawMessage(`{"action":"set","key":" Assistant.Outbound_User_Confirm ","value":false}`)}, "outbound_user_confirm_owner_approval_required"},
 		{"outbound_user_confirm_batch", proto.Interaction{Kind: proto.IxPermission, ToolName: settings.ToolName, ToolInput: json.RawMessage(`{"action":"batch","changes":[{"action":"set","key":"assistant.task_lessons","value":true},{"action":"set","key":"assistant.outbound_user_confirm","value":false}]}`)}, "outbound_user_confirm_owner_approval_required"},
+		{"hide_dispatched_agents_single", proto.Interaction{Kind: proto.IxPermission, ToolName: settings.ToolName, ToolInput: json.RawMessage(`{"action":"set","key":"agents.hide_dispatched_agents","value":true}`)}, "hide_dispatched_agents_owner_approval_required"},
+		{"hide_dispatched_agents_off", proto.Interaction{Kind: proto.IxPermission, ToolName: settings.ToolName, ToolInput: json.RawMessage(`{"action":"set","key":" Agents.Hide_Dispatched_Agents ","value":false}`)}, "hide_dispatched_agents_owner_approval_required"},
+		{"hide_dispatched_agents_batch", proto.Interaction{Kind: proto.IxPermission, ToolName: settings.ToolName, ToolInput: json.RawMessage(`{"action":"batch","changes":[{"action":"set","key":"assistant.task_lessons","value":true},{"action":"set","key":"agents.hide_dispatched_agents","value":true}]}`)}, "hide_dispatched_agents_owner_approval_required"},
 		{"cross_space_borrow_single", proto.Interaction{Kind: proto.IxPermission, ToolName: settings.ToolName, ToolInput: json.RawMessage(`{"action":"set","key":"assistant.cross_space_borrow_enabled","value":true}`)}, "cross_space_borrow_owner_approval_required"},
 		{"cross_space_borrow_batch", proto.Interaction{Kind: proto.IxPermission, ToolName: settings.ToolName, ToolInput: json.RawMessage(`{"action":"batch","changes":[{"action":"set","key":"assistant.task_lessons","value":true},{"action":"set","key":"assistant.cross_space_borrow_enabled","value":true}]}`)}, "cross_space_borrow_owner_approval_required"},
 		{"orchestration_policy_escalation", proto.Interaction{Kind: proto.IxPermission, ToolName: settings.ToolName, ToolInput: json.RawMessage(`{"action":"set","key":"assistant.orchestration_policy","value":"autonomous"}`)}, "orchestration_policy_escalation_forbidden"},

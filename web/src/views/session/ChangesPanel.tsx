@@ -3,7 +3,8 @@ import { CHANGES_TREE_INDENT, CHANGES_TREE_INDENT_MAX_SHARE, CHANGES_DIFF_MIN, C
 import { TreePaneSplitter, useResizableTreeWidth } from "../../ui/TreePaneSplitter";
 import { errorText } from "../../lib/api";
 import { relativeTo } from "../../lib/comments";
-import { below, toolFile } from "../../lib/files";
+import { toolFile } from "../../lib/files";
+import { below } from "../../lib/file-links";
 import { openPanel, type Panel } from "../../lib/panel";
 import { REVIEW_FEATURE } from "../../lib/session-review";
 import { hubHas, useStore } from "../../lib/store";
@@ -22,7 +23,8 @@ import { useDiffMode } from "../../lib/code-view";
 import { usePublicUIPlacements } from "../../lib/ui-placements-client";
 import { NARROW, useMedia as useViewportMedia } from "../../lib/viewport";
 import { useMedia } from "../../ui/media-query";
-import { DiffBlocks, diffStats, editDiffs } from "../chat/ActionRow";
+import { diffStats, editDiffs } from "../chat/ActionRow";
+import { DiffBlocks } from "../chat/DiffBlocks";
 import { useSharedTranscript } from "../chat/transcript-share";
 import type { Transcript } from "../chat/useTranscript";
 import {

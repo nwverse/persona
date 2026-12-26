@@ -11,7 +11,9 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/convpins"
+	"github.com/nwverse/persona/server/internal/assistant/sceneuse"
 	"github.com/nwverse/persona/server/internal/assistant/sidebar"
+	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -128,7 +130,7 @@ func (s *Service) directionReadSessions(ctx context.Context, cfg Settings, id st
 		return rows, nil
 	}
 	if ext {
-		private = func(sp string) bool { return s.trackPolicy(ctx, sp).HideFromExtensions }
+		private = func(sp string) bool { return s.trackPolicy(ctx, sp).HidesFromExtensions() }
 	}
 	visible := rows[:0]
 	for _, row := range rows {
@@ -424,7 +426,7 @@ func (l *directionLook) sessionRows(ctx context.Context, placed []directionCandi
 			continue
 		}
 		if state == "" {
-			state = triageStateOf(live)
+			state = todoruntime.ShownState(live)
 		}
 		at := c.at.UTC()
 		row := directionSession{MachineID: c.machine, SessionID: c.session, Title: c.title, Source: c.source, At: &at, State: state}
@@ -475,7 +477,7 @@ func (s *Service) toolDirectionGet(ctx context.Context, self string, args json.R
 		return "", errDirectionUnavailable
 	}
 	private := func(space string) bool {
-		return s.privateSupervisor(ctx, space) || s.trackPolicy(ctx, space).DenyMainRead
+		return s.privateSupervisor(ctx, space) || s.trackPolicy(ctx, space).DeniesMainRead()
 	}
 	seat, _ := s.activeSupervisor(ctx, id)
 	if (!known && !s.isLeader(ctx, id)) || s.directionHidden(ctx, id, d, known, private) ||
@@ -515,7 +517,7 @@ func (s *Service) toolDirectionGet(ctx context.Context, self string, args json.R
 			ids = append(ids, t.ID)
 		}
 	}
-	verdicts := s.todoVerdictsFor(ctx, ids, nil, nil, func(p TrackPolicy) bool { return p.DenyMainRead || p.HideFromExtensions })
+	verdicts := s.todoVerdictsFor(ctx, ids, nil, nil, func(p sceneuse.TrackPolicy) bool { return p.DeniesMainRead() || p.HidesFromExtensions() })
 	for _, key := range ids {
 		t := tb.todos[key]
 		if v, ok := verdicts[key]; !ok || v != todoShown {

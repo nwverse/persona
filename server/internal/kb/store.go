@@ -301,9 +301,10 @@ type Store struct {
 	metaMu      sync.Mutex // acquire before mu when both are needed (projectInput reads Log under metaMu)
 	applyMu     sync.Mutex
 
-	recMu      sync.Mutex   // a recording's read-compare-write (the upload, a hand edit, delete, retention)
-	recFilesMu sync.RWMutex // acquire before metaMu for recording snapshots and recovery
-	meetMu     sync.Mutex   // meeting.json's read-modify-write (meeting_keep.go); after recMu, before recFilesMu
+	recMu          sync.Mutex   // a recording's read-compare-write (the upload, a hand edit, delete, retention)
+	journalVersion uint64       // guarded by recFilesMu
+	recFilesMu     sync.RWMutex // acquire before metaMu for recording snapshots and recovery
+	meetMu         sync.Mutex   // meeting.json's read-modify-write (meeting_keep.go); after recMu, before recFilesMu
 	// Two more locks sit between meetMu and recFilesMu and are the recording module's own
 	// (internal/modules/recording/writers, storeState): the live log's (liveMu, a live log's read-modify-write) and,
 	// after it, each hub-mode recording's audio mutex (audioRec.mu); an audio append holds recFilesMu for reading.
@@ -886,22 +887,47 @@ func (s *Store) projectLog(slug string, n int) []string {
 const logChunk = 64 << 10
 
 // scanLog moves a project's timeline into the archive's zone if it must (settleLogLocked), then hands f its "- " lines,
-// newest first, until f returns false. Only as much of the file is read as those lines take; a line f is handed is
-// valid only until f returns. A missing or unreadable timeline has no lines.
+// newest first, across the active log.md tail and any historical archive shards under logs/*.md, until f returns false.
+// Only as much of the timeline is read as those lines take; a line f is handed is valid only until f returns. A missing
+// or unreadable timeline has no lines.
 func (s *Store) scanLog(slug string, f func(line []byte) bool) {
+	if !validProjectSlug(slug) {
+		return
+	}
 	s.lockArchive()
 	_, _ = s.settleLogLocked(slug)
 	s.unlockArchive()
-	file, err := os.Open(s.path(KindProject, slug, "log.md"))
+	stopped := false
+	visit := func(line []byte) bool {
+		if !f(line) {
+			stopped = true
+			return false
+		}
+		return true
+	}
+	if file, info, err := openRegularFileStrict(s.path(KindProject, slug, "log.md")); err == nil {
+		if info.Size() > 0 {
+			_ = scanLogFile(file, info.Size(), visit)
+		}
+		_ = file.Close()
+		if stopped {
+			return
+		}
+	}
+	shards, err := s.projectLogShardPaths(slug)
 	if err != nil {
 		return
 	}
-	defer file.Close()
-	info, err := file.Stat()
-	if err != nil {
-		return
+	for i := len(shards) - 1; i >= 0 && !stopped; i-- {
+		file, info, err := openRegularFileStrict(shards[i])
+		if err != nil {
+			continue
+		}
+		if info.Size() > 0 {
+			_ = scanLogFile(file, info.Size(), visit)
+		}
+		_ = file.Close()
 	}
-	_ = scanLogFile(file, info.Size(), f)
 }
 
 // scanLogFile visits the timeline entries in the first size bytes of the open file, newest first.
