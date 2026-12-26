@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"os"
 	"os/exec"
 	"strings"
 	"time"
@@ -19,6 +20,7 @@ func HeldSockets(ctx context.Context) ([]string, error) {
 	ctx, cancel := context.WithTimeout(ctx, heldWait)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "/usr/sbin/lsof", "-nPw", "-U", "-a", "-c", "herdr", "-Fn")
+	cmd.Env = append(os.Environ(), "LC_ALL=en_US.UTF-8") // without one, as under launchd, it writes é as \xc3\xa9
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()

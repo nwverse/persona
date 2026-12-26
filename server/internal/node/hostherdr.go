@@ -41,7 +41,6 @@ var (
 	_ host.Controller   = (*herdrHost)(nil)
 	_ host.FullClienter = (*herdrHost)(nil)
 	_ host.Worktreer    = (*herdrHost)(nil)
-	_ noServerHost      = (*herdrHost)(nil)
 )
 
 // classicOptions adapts the node's package-level platform capabilities to the

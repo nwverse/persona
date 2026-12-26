@@ -12,7 +12,13 @@ import (
 
 // The test program is herdr.test, so lsof counts it among herdr's processes.
 func TestHeldSockets(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "herdr.sock")
+	t.Setenv("LANG", "") // as a node under launchd has it
+	t.Setenv("LC_ALL", "")
+	dir := filepath.Join(t.TempDir(), "dé 夹") // i18n-ignore: a folder name that is not ASCII
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "herdr.sock")
 	held := func() bool {
 		t.Helper()
 		paths, err := HeldSockets(t.Context())

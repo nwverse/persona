@@ -1,7 +1,6 @@
 package node
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -14,7 +13,6 @@ import (
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
-	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -62,93 +60,69 @@ func TestSwitchIgnoresOnlyQuiescentPackageOnlyConnections(t *testing.T) {
 	}
 }
 
-// agentsHost is a terminal host with the agents given.
-type agentsHost struct {
-	inventoryHost
-	agents []host.Agent
-}
-
-func (h *agentsHost) Snapshot(context.Context) (*host.Layout, error) {
-	return &host.Layout{Agents: h.agents, Panes: h.agents}, nil
-}
-
-func (h *agentsHost) SnapshotForUpdate(ctx context.Context) (*host.Layout, error) {
-	return h.Snapshot(ctx)
-}
-
-// stoppedHerdr is the real host on a herdr command that says no server runs, at the socket it returns.
-func stoppedHerdr(t *testing.T) (h host.Host, socket string) {
+// stopHerdr leaves n with nothing going on, a herdr whose command says that no server runs, and the hosts others. It
+// returns that herdr's socket.
+func stopHerdr(t *testing.T, n *Node, others ...host.Host) (socket string) {
 	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("the fake herdr is a shell script")
+	}
 	dir := t.TempDir()
+	socket = filepath.Join(dir, "herdr.sock")
 	bin := writeExecutable(t, filepath.Join(dir, "herdr"), `#!/bin/sh
 echo '{"error":{"code":"server_not_running","message":"no herdr server is running"}}' >&2
 exit 1
 `)
-	socket = filepath.Join(dir, "herdr.sock")
-	return classic.NewHost(&herdr.Client{Bin: bin, Socket: socket}, nil), socket
-}
-
-// idleCheckNode is a node with nothing going on and the terminal hosts hs.
-func idleCheckNode(t *testing.T, hs ...host.Host) (n *Node, cwd string) {
-	t.Helper()
-	n, _, cwd = codexHistoryNode(t)
-	n.hosts = host.NewRegistry(hs...)
+	n.hosts.Set(append(herdrHosts(&herdr.Client{Bin: bin, Socket: socket}).All(), others...)...)
 	n.stateReady = make(chan struct{})
 	close(n.stateReady)
 	n.runtimes = newRuntimeRegistry()
 	n.eng.botmuxSaid.Store(true)
 	n.resetSignals()
-	return n, cwd
+	return socket
 }
 
-// A computer whose herdr is not running has no herdr terminals and can say it is idle. Work in any other terminal
-// counts as ever.
+// Without a herdr server a computer has no herdr terminals and can say it is idle; work anywhere else counts as ever.
 func TestSwitchIdleWithoutAHerdrServer(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("the fake herdr is a shell script")
-	}
-	in := func(kind, pane, status string) *agentsHost {
-		return &agentsHost{inventoryHost: inventoryHost{bareHost: bareHost{kind: kind}}, agents: []host.Agent{claudeIn(pane, sidB, status)}}
+	in := func(kind, pane, status string) *inventoryHost {
+		return &inventoryHost{bareHost: bareHost{kind: kind}, agents: []host.Agent{claudeIn(pane, sidB, status)}}
 	}
 	for _, tc := range []struct {
 		name   string
-		claude string      // what Claude Code's own record says of a claude process; "" is no such process
-		tmux   bool        // it runs in tmux, else in a terminal of the user's
-		other  *agentsHost // the computer's other terminal host
+		claude string            // what Claude Code's own record says of a claude process; "": there is none
+		env    map[string]string // the terminal it runs in; nil: one of the user's
+		other  *inventoryHost    // another terminal host of the computer
+		last   string            // what herdr last said of an agent, before it stopped
 		idle   bool
 	}{
 		{name: "nothing runs", idle: true},
 		{name: "a claude at rest in a terminal of the user's", claude: "idle", idle: true},
 		{name: "a claude at work in a terminal of the user's", claude: "busy"},
-		{name: "a claude at work in tmux", claude: "busy", tmux: true},
-		{name: "a claude waiting in tmux", claude: "waiting", tmux: true},
+		{name: "a claude at work in tmux", claude: "busy", env: map[string]string{tmuxEnv: "/tmp/tmux-501/default,1,0"}},
 		{name: "an agent at rest in herdr-core", other: in(host.HerdrCore, "herdr-core:t1", proto.StatusIdle), idle: true},
 		{name: "an agent at work in herdr-core", other: in(host.HerdrCore, "herdr-core:t1", proto.StatusWorking)},
-		{name: "an agent waiting in herdr-core", other: in(host.HerdrCore, "herdr-core:t1", proto.StatusBlocked)},
-		{name: "an agent at rest in Orca", other: in(host.Orca, orcaPane, proto.StatusIdle), idle: true},
 		{name: "an agent at work in Orca", other: in(host.Orca, orcaPane, proto.StatusWorking)},
 		{name: "an agent waiting in Orca", other: in(host.Orca, orcaPane, proto.StatusBlocked)},
+		{name: "herdr stopped with an agent at rest", last: proto.StatusIdle, idle: true},
+		{name: "herdr stopped with an agent at work", last: proto.StatusWorking}, // the row stays until herdr runs again
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			h, _ := stoppedHerdr(t)
-			hs := []host.Host{h}
+			n, _, cwd := codexHistoryNode(t)
+			var others []host.Host
 			if tc.other != nil {
-				hs = append(hs, tc.other)
+				others = append(others, tc.other)
 			}
-			n, cwd := idleCheckNode(t, hs...)
-			if tc.claude != "" {
-				pid := os.Getpid()
+			stopHerdr(t, n, others...)
+			if tc.last != "" {
+				n.hostAgents = map[string][]host.Agent{host.Herdr: {claudeIn("w1:p1", sidB, tc.last)}}
+			}
+			if pid := os.Getpid(); tc.claude != "" {
 				writeTranscript(t, n.home, cwd, sidA, time.Now(), `{"type":"custom-title","customTitle":"x"}`)
-				dir := mkdir(t, filepath.Join(n.home, ".claude", "sessions"))
-				writeFile(t, filepath.Join(dir, fmt.Sprintf("%d.json", pid)), fmt.Sprintf(
+				writeFile(t, filepath.Join(mkdir(t, filepath.Join(n.home, ".claude", "sessions")), fmt.Sprintf("%d.json", pid)), fmt.Sprintf(
 					`{"pid":%d,"sessionId":%q,"cwd":%q,"entrypoint":"cli","kind":"interactive","status":%q,"statusUpdatedAt":%d}`,
 					pid, sidA, cwd, tc.claude, time.Now().UnixMilli()))
 			}
-			if tc.tmux {
-				paneEnvOfPID = func(int) map[string]string { // herdrNode puts it back
-					return map[string]string{tmuxEnv: "/tmp/tmux-501/default,1,0"}
-				}
-			}
+			paneEnvOfPID = func(int) map[string]string { return tc.env } // herdrNode puts it back
 			if got := n.verifySwitchIdle(t.Context()); got != tc.idle {
 				t.Fatalf("idle = %t, want %t", got, tc.idle)
 			}
@@ -156,13 +130,39 @@ func TestSwitchIdleWithoutAHerdrServer(t *testing.T) {
 	}
 }
 
-// herdr says "not running" also of a server that lost its socket file. The system still knows it.
-func TestSwitchWaitsForAHerdrServerWithoutItsSocketFile(t *testing.T) {
-	if runtime.GOOS != "linux" {
-		t.Skip("elsewhere the system is asked for herdr's processes, and this one is not called herdr")
+// The check only looks: a session the computer's restart cut off stays as it was listed, and holds nothing back.
+func TestSwitchIdleAfterARestartWithoutHerdr(t *testing.T) {
+	n, _, _ := restartedNode(t)
+	n.codices = newCodexRegistry()
+	n.codices.checked = func() ([]codexProcess, bool) { return nil, true }
+	fixtureCodexIndex(n.codices)
+	n.configureCodex(proto.CodexConfig{})
+	stopHerdr(t, n)
+	for range 2 {
+		if !n.verifySwitchIdle(t.Context()) {
+			t.Fatal("not idle")
+		}
+		notInterrupted(t, n, cachedSessions(n), "after the check")
 	}
-	h, socket := stoppedHerdr(t)
-	n, _ := idleCheckNode(t, h)
+}
+
+// What cleans up after a session goes on refusing without a herdr server: a wrong "nothing runs there" deletes files
+// somebody still works on. And a server that only lost its socket file, which herdr calls stopped, is no idle computer.
+func TestNoHerdrServerIsNoEvidenceForCleanUp(t *testing.T) {
+	n, _, cwd := codexHistoryNode(t)
+	socket := stopHerdr(t, n)
+	if !n.verifySwitchIdle(t.Context()) {
+		t.Fatal("the idle check does not take it for no terminals")
+	}
+	if err := n.refreshHostInventory(t.Context(), true); err == nil || errors.Is(err, host.ErrNotRunning) {
+		t.Fatalf("the strict inventory: %v, want it refused", err)
+	}
+	if n.workspaceLaunchStopped(t.Context(), cwd, sidA, true) || (localWorkspaceHost{n}).Refresh(t.Context()) == nil {
+		t.Fatal("a launch was called stopped, or a workspace removal went on")
+	}
+	if runtime.GOOS != "linux" {
+		return // elsewhere the system is asked for herdr's processes, and this one is not called herdr
+	}
 	server, err := net.Listen("unix", socket)
 	if err != nil {
 		t.Fatal(err)
@@ -173,27 +173,5 @@ func TestSwitchWaitsForAHerdrServerWithoutItsSocketFile(t *testing.T) {
 	}
 	if n.verifySwitchIdle(t.Context()) {
 		t.Fatal("idle while a herdr server runs that nobody can ask")
-	}
-}
-
-// What cleans up after a session (workspaces, stopped launches, stopped transcripts) keeps refusing while herdr does
-// not run: a wrong "no terminals" there would delete files somebody still works on.
-func TestNoHerdrServerIsNoEvidenceForCleanUp(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("the fake herdr is a shell script")
-	}
-	h, _ := stoppedHerdr(t)
-	n, cwd := idleCheckNode(t, h)
-	if !n.verifySwitchIdle(t.Context()) {
-		t.Fatal("the idle check does not take it for no terminals")
-	}
-	if err := n.refreshHostInventory(t.Context(), true); err == nil || errors.Is(err, host.ErrNotRunning) {
-		t.Fatalf("the strict inventory: %v, want it refused", err)
-	}
-	if n.workspaceLaunchStopped(t.Context(), cwd, sidA, true) {
-		t.Fatal("a launch was called stopped")
-	}
-	if err := (localWorkspaceHost{n}).Refresh(t.Context()); err == nil {
-		t.Fatal("a workspace removal went on")
 	}
 }

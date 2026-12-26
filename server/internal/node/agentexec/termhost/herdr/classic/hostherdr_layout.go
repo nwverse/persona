@@ -67,7 +67,7 @@ func (h *Host) SnapshotStrictAll(ctx context.Context) (*host.Layout, error) {
 // are no terminals: herdr says so, or is not installed, and no process holds the socket of one. herdr's word alone is
 // not enough (herdr.HeldSockets). A server that cannot be asked, and a system that cannot tell, are no.
 func (h *Host) NoServer(ctx context.Context, err error) bool {
-	if h.c.Socket == "" || !herdr.SaysNoServer(err) {
+	if !filepath.IsAbs(h.c.Socket) || !herdr.SaysNoServer(err) {
 		return false
 	}
 	read := h.deps.heldSockets

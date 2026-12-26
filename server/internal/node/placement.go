@@ -195,6 +195,7 @@ func (n *Node) refreshHostInventoryWithFailures(ctx context.Context, strict bool
 		agyRaw map[string]string
 		full   bool
 		err    error
+		absent bool // the idle check found that no server of it runs (nodekit.NoServer)
 	}
 	outs := make([]outcome, len(targets))
 	var wg sync.WaitGroup
@@ -205,11 +206,7 @@ func (n *Node) refreshHostInventoryWithFailures(ctx context.Context, strict bool
 			o := &outs[i]
 			o.host, o.kind, o.seq = h, h.Kind(), seq
 			o.agents, o.agyRaw, o.full, o.err = n.lookAtSnapshotWithRaw(ctx, h, epoch, seq, strict, "")
-			// Only the idle check (proof) takes "no server" for "no terminals". What cleans up after a session goes on
-			// refusing: a wrong answer there deletes files.
-			if s, ok := h.(noServerHost); ok && proof != nil && s.NoServer(ctx, o.err) {
-				o.err = host.Mark(o.err, host.ErrNotRunning)
-			}
+			o.absent = proof != nil && nodekit.NoServer(ctx, h, o.err)
 		}(i, h, seqs[i])
 	}
 	wg.Wait()
@@ -230,14 +227,8 @@ func (n *Node) refreshHostInventoryWithFailures(ctx context.Context, strict bool
 			return err
 		}
 		for _, o := range outs {
-			if o.err != nil && !errors.Is(o.err, host.ErrNotRunning) {
-				return fmt.Errorf("incomplete host inventory %s: %w", o.kind, o.err)
-			}
-			if proof != nil && slices.ContainsFunc(o.agents, nodekit.TerminalBlocksSwitch) {
-				return fmt.Errorf("terminal host %s has active or uncertain work", o.kind)
-			}
-			if o.err == nil && !o.full {
-				return fmt.Errorf("incomplete host inventory %s: full snapshot unavailable", o.kind)
+			if err := nodekit.StrictAnswer(o.kind, o.agents, o.full, o.err, proof != nil); err != nil && !o.absent {
+				return err
 			}
 		}
 	}
@@ -268,6 +259,9 @@ func (n *Node) refreshHostInventoryWithFailures(ctx context.Context, strict bool
 				return errors.New("host inventory target set differs from configured hosts")
 			}
 			continue // the host left the registry meanwhile: its answer is not written back (#20028)
+		}
+		if o.absent {
+			continue // the check only looks: the rows, and what they say of a session cut off, stay as they are
 		}
 		if o.err != nil && errors.Is(o.err, host.ErrNotRunning) {
 			if kept := keptDown[o.kind]; len(kept) > 0 {
@@ -339,11 +333,6 @@ type paneStrictSnapshotter interface {
 
 type allStrictSnapshotter interface {
 	SnapshotStrictAll(context.Context) (*host.Layout, error)
-}
-
-// noServerHost tells a host whose server does not run from one that cannot be asked, by the error its snapshot gave.
-type noServerHost interface {
-	NoServer(ctx context.Context, err error) bool
 }
 
 // refreshHostForPaneStrict refreshes host h with a guaranteed fresh (non-cached) snapshot for the server or
