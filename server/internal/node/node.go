@@ -427,8 +427,8 @@ type Node struct {
 	machineFileWriteBeforeVerify func()                // test hook invoked before pre-rename re-verification
 	machineFilePreviewAfterRead  func()                // test hook invoked after preview read before post-read stat verification
 	copyBeforeTreeHook           func()                // test hook invoked in copyOne before copyTree
-	copyEng                      *filelocal.CopyEngine // pinned-root copy engine (filecopy_shell.go), made on first use
-	zipEng                       *filelocal.ZipEngine  // zip archive engine (zip_shell.go), made on first use
+	copyEng                      *filelocal.CopyEngine // pinned-root copy engine (filecopy_shell.go), made by New
+	zipEng                       *filelocal.ZipEngine  // zip archive engine (zip_shell.go), made by New
 
 	// droppedResume: herdr servers (ServerID) found too old to keep a resume command, each warned about once
 	// (herdrresume.go warnDroppedResume).
@@ -617,7 +617,7 @@ type Node struct {
 	// activeAsks value for standalone and test Nodes.
 	activeAsksShared *hooks.ActiveAsks
 	outsideListed    map[string]bool // sessions last listed by claudeSessions (guarded by mu; claudebg.go)
-	outsideListGen   atomic.Uint64   // bumped when outside approval state changes so pollAgents drops stale snapshots
+	outsideListGen   atomic.Uint64   // bumped when outside approval state or the hosts change so a list built before is dropped
 
 	// dialogWait: first messages waiting for the dialog that kept them out to be answered (firstprompt.go).
 	dialogWait sync.WaitGroup
@@ -707,6 +707,7 @@ func New(version string, args ...any) (*Node, error) {
 	// A later hub connection of a resident node starts from the PATH the last New made, without hub.json's directories
 	// (withoutExtraPath): those already lead with these, and the configure that follows puts hub.json's back.
 	extra := []string{filepath.Join(home, ".local/bin"), filepath.Join(home, "bin"), filepath.Join(home, "go/bin"), "/opt/homebrew/bin", "/usr/local/bin", "/usr/local/go/bin"}
+	extra = append(extra, osproc.HarmonyToolDirs(home)...)
 	path, resident := withoutExtraPath(os.Getenv("PATH"))
 	if !resident {
 		path = withDirsBefore(path, extra)
@@ -754,6 +755,7 @@ func New(version string, args ...any) (*Node, error) {
 		codices:             newCodexRegistry(),
 		runtimes:            newRuntimeRegistry(),
 	}
+	n.initFileEngines()
 	n.boot.node, n.boot.host = time.Now().UTC(), sysmon.BootTime()
 	// The screen-share module's per-node media service (live video, Phone Screen, RFB login). The host reads n's mux,
 	// logger, awake hold and screen sessions lazily (n.streams is built when the node starts serving), so it is safe to
@@ -1511,7 +1513,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		Async            bool                          `json:"async"`
 		DeferMCP         bool                          `json:"defer_mcp"` // a supervised agy start links its role before MCP and the first prompt
 		Title            *string                       `json:"title"`
-		TitlePlaceholder bool                          `json:"title_placeholder"` // true when Title is only a local tab placeholder, not an explicit title
+		TitlePlaceholder *bool                         `json:"title_placeholder"` // true: local tab placeholder; false: explicit title; nil: legacy peer
 		PermissionMode   string                        `json:"permission_mode"`
 		EnforceReadonly  bool                          `json:"enforce_readonly"` // hub-resolved readonly capability, independent of the legacy permission mode (Y1)
 		PlanThen         string                        `json:"plan_then"`        // session.start in plan mode: the mode after its plan (planthen.go)
@@ -2061,7 +2063,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		}
 		var opts sendOpts
 		_ = json.Unmarshal(params, &opts)
-		return n.side(ctx, p.SessionID, p.Text, p.Lang, opts.ClientMsgID)
+		return n.side(ctx, p.SessionID, p.Text, p.Lang, opts.ClientMsgID, p.Images)
 	}
 	// A session of a runtime (runtimes.go): the runtime answers every call about it, also for an older session it no
 	// longer lists; one whose runtime is away is refused, never resumed in a terminal as a Claude session. An

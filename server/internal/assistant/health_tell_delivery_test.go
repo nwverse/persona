@@ -49,12 +49,13 @@ func TestHealthTellReceivedBeforeRestartIsHandled(t *testing.T) {
 	s, f, st := healthTellService(t)
 	tellNodeListsStarts(f)
 	r := tellHealth(t, s, "restart-client", "private restart")
-	// A new service runs the production worker against the same durable rows, without another POST or kick.
+	// A new service runs the Tell worker against the same durable rows, without another POST or kick.
 	resumed := newServiceOn(t, f, st)
+	newClaimedHealthExt(resumed)
 	setSettings(t, resumed, func(v *Settings) { v.MachineID = "server" })
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan struct{})
-	go func() { defer close(done); resumed.Run(ctx) }()
+	go func() { defer close(done); resumed.healthTell().Loop(ctx) }()
 	defer func() {
 		cancel()
 		select {

@@ -13,9 +13,9 @@ import (
 )
 
 // TestRuntimeSessionStartExplicitTitleAndPlaceholder verifies through the public assistant service that:
-//  1. task_plan forwards the explicit task title on session.start without title_placeholder;
+//  1. task_plan forwards the explicit task title on session.start with title_placeholder=false;
 //  2. agent_start without a to-do marks title_placeholder=true so runtimes generate their own title;
-//  3. agent_start targeting an existing to-do forwards the to-do's explicit title without title_placeholder;
+//  3. agent_start targeting an existing to-do forwards the to-do's explicit title with title_placeholder=false;
 //  4. when the node returns a SourceRuntime session (such as T3 Code), detached tab naming is skipped and
 //     the runtime-reported title is not masked by InitialTitle.
 func TestRuntimeSessionStartExplicitTitleAndPlaceholder(t *testing.T) {
@@ -109,8 +109,8 @@ func TestRuntimeSessionStartExplicitTitleAndPlaceholder(t *testing.T) {
 	if first["title"] != wantPlanTitle || first["tab_name"] != "persona" {
 		t.Fatalf("task_plan start params = %v, want title=%q tab_name=persona", first, wantPlanTitle)
 	}
-	if _, hasPlaceholder := first["title_placeholder"]; hasPlaceholder {
-		t.Fatalf("task_plan unexpectedly set title_placeholder: %v", first)
+	if first["title_placeholder"] != false {
+		t.Fatalf("task_plan title_placeholder = %v, want false: %v", first["title_placeholder"], first)
 	}
 
 	// 2. Unlinked agent_start marks title_placeholder=true.
@@ -199,8 +199,8 @@ func TestRuntimeSessionStartExplicitTitleAndPlaceholder(t *testing.T) {
 	if startParams[1]["title_placeholder"] != true {
 		t.Fatalf("unlinked agent_start = %v, want title_placeholder=true", startParams[1])
 	}
-	if startParams[2]["title"] != "登录超时排查" || startParams[2]["title_placeholder"] != nil {
-		t.Fatalf("linked agent_start = %v, want explicit todo title without title_placeholder", startParams[2])
+	if startParams[2]["title"] != "登录超时排查" || startParams[2]["title_placeholder"] != false {
+		t.Fatalf("linked agent_start = %v, want explicit todo title with title_placeholder=false", startParams[2])
 	}
 	// Verify InitialTitle ledger was not polluted for runtime sessions.
 	var ledger map[string]any

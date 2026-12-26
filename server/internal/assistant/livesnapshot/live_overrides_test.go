@@ -29,7 +29,7 @@ func TestApplyLiveOverridesDedupAndPostRestartRetraction(t *testing.T) {
 				name += "/standard"
 			}
 			t.Run(name, func(t *testing.T) {
-				render := func(toneBlock, toneOwner string, toneCarries bool, notes string) string {
+				render := func(toneOwner string, toneOwnerCleared, directionsLoaded bool, notes string) string {
 					c := prompts.AssistantContext{
 						Leader:   true,
 						Direct:   direct,
@@ -38,7 +38,7 @@ func TestApplyLiveOverridesDedupAndPostRestartRetraction(t *testing.T) {
 						Snapshot: "- 现在：2026-12-26 17:00",
 					}
 					d := prompts.DirectionNotes{Lang: "en", Name: "Infra", Notes: notes}
-					ApplyLiveOverrides(&c, false, false, toneCarries, toneBlock, toneOwner, true, notes != "", d)
+					ApplyLiveOverrides(&c, false, false, toneOwner, toneOwnerCleared, directionsLoaded, true, notes != "", d)
 					return prompts.RenderAssistantContext(c)
 				}
 
@@ -46,7 +46,7 @@ func TestApplyLiveOverridesDedupAndPostRestartRetraction(t *testing.T) {
 				cardV2 := prompts.RenderToneCard(prompts.ToneCard{Lang: "en", Name: "brief", Rules: "TONE-V2"})
 
 				// 1. Initial turn carries active tone card and active direction notes.
-				s1 := render(cardV1, cardV1, true, "RULE-V1")
+				s1 := render(cardV1, false, true, "RULE-V1")
 				b1, seen, _ := sessionexec.DeliveryBlock(nil, "", s1)
 				if !strings.Contains(b1, "TONE-V1") || !strings.Contains(b1, "RULE-V1") {
 					t.Fatalf("turn 1 missing active overrides:\n%s", b1)
@@ -59,14 +59,14 @@ func TestApplyLiveOverridesDedupAndPostRestartRetraction(t *testing.T) {
 				}
 
 				// 3. Edit both -> next turn delivers updated sections.
-				s2 := render(cardV2, cardV2, true, "RULE-V2")
+				s2 := render(cardV2, false, true, "RULE-V2")
 				b3, seen, _ := sessionexec.DeliveryBlock(seen, "", s2)
 				if !strings.Contains(b3, "TONE-V2") || !strings.Contains(b3, "RULE-V2") {
 					t.Fatalf("edited overrides not delivered:\n%s", b3)
 				}
 
 				// 4. Clear both -> next turn delivers explicit retraction notices under the same headings.
-				s3 := render("", "", true, "")
+				s3 := render("", true, true, "")
 				b4, seen, _ := sessionexec.DeliveryBlock(seen, "", s3)
 				if strings.Contains(b4, "TONE-V2") || strings.Contains(b4, "RULE-V2") {
 					t.Fatalf("cleared snapshot still carried old overrides:\n%s", b4)
@@ -85,6 +85,12 @@ func TestApplyLiveOverridesDedupAndPostRestartRetraction(t *testing.T) {
 				bRestart, _, _ := sessionexec.DeliveryBlock(nil, "", s3)
 				if !strings.Contains(bRestart, lang.toneClear) || !strings.Contains(bRestart, lang.notesClear) {
 					t.Fatalf("post-restart turn missing retraction notices:\n%s", bRestart)
+				}
+
+				// 7. Non-owner / fallback tone (toneOwnerCleared=false) and unloaded directions (directionsLoaded=false) emit no retractions.
+				sUnloaded := render("", false, false, "")
+				if strings.Contains(sUnloaded, lang.toneClear) || strings.Contains(sUnloaded, lang.notesClear) {
+					t.Fatalf("fallback tone or unloaded directions emitted retraction:\n%s", sUnloaded)
 				}
 			})
 		}

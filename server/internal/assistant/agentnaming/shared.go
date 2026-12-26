@@ -26,18 +26,23 @@ func TabNameStart(machine string, c proto.Session, requested, nameFrom string) a
 	}
 }
 
-// SetExplicitStartTitle writes title into params["title"] when non-empty after trimming.
+// SetExplicitStartTitle writes title into params["title"] and marks params["title_placeholder"] = false when non-empty
+// after trimming, so nodes distinguish an explicit title (even one shaped like a short ASCII slug) from an N-1
+// manager's unmarked localTabName placeholder.
 func SetExplicitStartTitle(params map[string]any, title string) {
 	if explicit := strings.TrimSpace(title); explicit != "" {
 		params["title"] = explicit
+		params["title_placeholder"] = false
 	}
 }
 
-// SetStartTitleOrPlaceholder writes explicit title when present, otherwise marks params["title_placeholder"] = true so
-// runtimes (such as T3 Code) drop the local placeholder tab label and generate their own thread title.
+// SetStartTitleOrPlaceholder writes explicit title (with title_placeholder = false) when present, otherwise marks
+// params["title_placeholder"] = true so runtimes (such as T3 Code) drop the local placeholder tab label and generate
+// their own thread title.
 func SetStartTitleOrPlaceholder(params map[string]any, explicit string) {
 	if trimmed := strings.TrimSpace(explicit); trimmed != "" {
 		params["title"] = trimmed
+		params["title_placeholder"] = false
 		return
 	}
 	params["title_placeholder"] = true
