@@ -684,26 +684,30 @@ function ActionRowView({
   );
 }
 
-function PlainDiff({ diffs }: { diffs: Op[][] }) {
-  return <pre className="m-0 font-mono text-xs leading-[1.6] text-ink">{formatUnifiedDiff(diffs)}</pre>;
+function PlainDiff({ diffs, omitted }: { diffs: Op[][]; omitted?: number }) {
+  return <pre className="m-0 py-1 font-mono text-xs leading-[1.6] text-ink">{formatUnifiedDiff(diffs)}{omitted ? `\n${t("chat-actionrow.diff_skipped", { count: omitted })}` : ""}</pre>;
 }
 
 /** An edit's lines: plain ones until the file that draws them is in, and when it cannot be had (offline). */
-function RowDiff({ diffs, omitted }: { diffs: Op[][]; omitted?: number }) {
-  const plain = <PlainDiff diffs={diffs} />;
+function RowDiff(props: { diffs: Op[][]; omitted?: number }) {
+  const plain = <PlainDiff {...props} />;
   return (
     <SlotBoundary id="edit-diff" fallback={plain}>
       <Suspense fallback={plain}>
-        <DiffBlocks diffs={diffs} omitted={omitted} />
+        <DiffBlocks {...props} />
       </Suspense>
     </SlotBoundary>
   );
 }
 
+function PlainOutput({ text }: { text: string }) {
+  return <>{text.replace(CSI, "")}</>;
+}
+
 /** A command's output: one without terminal codes as it is, one with them without its colours until they can be drawn. */
 function RowOutput({ text }: { text: string }) {
   if (!hasAnsi(text)) return <>{text}</>;
-  const plain = text.replace(CSI, "");
+  const plain = <PlainOutput text={text} />;
   return (
     <SlotBoundary id="command-output" fallback={plain}>
       <Suspense fallback={plain}>
