@@ -6,7 +6,10 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import persona.core.contracts.UIPlacementSnapshot
+import persona.core.contracts.generated.UIPlacementBinding
 import persona.core.contracts.generated.UIPlacementBucket
+import persona.core.contracts.generated.UIPlacementCountRule
+import persona.core.contracts.generated.UIPlacementEntry
 import persona.core.contracts.generated.UIPlacementEntryVariantID
 import persona.core.contracts.generated.UIPlacementID
 import persona.core.contracts.generated.UIPlacementLayout
@@ -494,5 +497,174 @@ class UIPlacementResolvedUnadoptedParityTest {
         assertFalse(composer.combinesReferences(moreTools))
         val footer = ChatActionPlacement(withExplicitOrders, form, MessageFooterAction.region)
         assertTrue(footer.separatesCodeRewind())
+    }
+
+    /**
+     * Direct regression test for #42275 P1: real Hub `effective` buckets store final order in `entries` and omit
+     * `order` (`order = null`). User-saved `layout.overrides` order must still apply across composer tools,
+     * message footer/menu, and secondary menus, and produce identical results with and without `resolved`.
+     */
+    @Test
+    fun effectiveWithoutOrderStillAppliesSavedUserOrderAcrossComposerMessageAndSecondaryMenusAndMatchesResolved() {
+        val form = UIPlacementFormFactor.Compact
+        val scope = form.clientScope
+        val androidBinding = UIPlacementBinding(hosts = listOf("android"))
+
+        val composerEntries = listOf(
+            UIPlacementEntry(ComposerTool.Attachments.id, androidBinding, UIPlacementVisibility.Pinned),
+            UIPlacementEntry(ComposerTool.LocalAttachment.id, androidBinding, UIPlacementVisibility.More),
+            UIPlacementEntry(ComposerTool.ReferenceSession.id, androidBinding, UIPlacementVisibility.More),
+            UIPlacementEntry(ComposerTool.ReferenceFile.id, androidBinding, UIPlacementVisibility.More),
+            UIPlacementEntry(ComposerTool.Expand.id, androidBinding, UIPlacementVisibility.Pinned),
+            UIPlacementEntry(ComposerTool.Dictation.id, androidBinding, UIPlacementVisibility.Pinned),
+            UIPlacementEntry(ComposerTool.Model.id, androidBinding, UIPlacementVisibility.Pinned),
+        )
+        val footerEntries = listOf(
+            UIPlacementEntry(MessageFooterAction.Quote.id, androidBinding, UIPlacementVisibility.Pinned),
+            UIPlacementEntry(MessageFooterAction.Copy.id, androidBinding, UIPlacementVisibility.Pinned),
+            UIPlacementEntry(MessageFooterAction.RewindCode.id, androidBinding, UIPlacementVisibility.More),
+            UIPlacementEntry(MessageFooterAction.RewindConversation.id, androidBinding, UIPlacementVisibility.More),
+        )
+        val agentRowEntries = listOf(
+            UIPlacementEntry(SecondaryAction.AgentShare.id, androidBinding, UIPlacementVisibility.More),
+            UIPlacementEntry(SecondaryAction.AgentArchive.id, androidBinding, UIPlacementVisibility.More),
+            UIPlacementEntry(SecondaryAction.AgentDelete.id, androidBinding, UIPlacementVisibility.More),
+        )
+        val boardEntries = listOf(
+            UIPlacementEntry(SecondaryAction.BoardPin.id, androidBinding, UIPlacementVisibility.More),
+            UIPlacementEntry(SecondaryAction.BoardMove.id, androidBinding, UIPlacementVisibility.More),
+        )
+
+        val composerOrder = listOf(
+            ComposerTool.Dictation.id,
+            ComposerTool.Model.id,
+            ComposerTool.ReferenceSession.id,
+            ComposerTool.ReferenceFile.id,
+        )
+        val footerOrder = listOf(
+            MessageFooterAction.Quote.id,
+            MessageFooterAction.Copy.id,
+            MessageFooterAction.RewindCode.id,
+            MessageFooterAction.RewindConversation.id,
+        )
+        val agentRowOrder = listOf(SecondaryAction.AgentArchive.id, SecondaryAction.AgentDelete.id)
+        val boardOrder = listOf(SecondaryAction.BoardPin.id, SecondaryAction.BoardMove.id)
+
+        val baseline = listOf(
+            UIPlacementBucket(scope, ComposerTool.region.id, entries = composerEntries),
+            UIPlacementBucket(scope, MessageFooterAction.region.id, entries = footerEntries),
+            UIPlacementBucket(scope, SecondaryPlacementRegion.AgentRow.region.id, entries = agentRowEntries),
+            UIPlacementBucket(scope, SecondaryPlacementRegion.AgentsBoard.region.id, entries = boardEntries),
+        )
+        val overrides = listOf(
+            UIPlacementBucket(scope, ComposerTool.region.id, order = composerOrder),
+            UIPlacementBucket(scope, MessageFooterAction.region.id, order = footerOrder),
+            UIPlacementBucket(scope, SecondaryPlacementRegion.AgentRow.region.id, order = agentRowOrder),
+            UIPlacementBucket(scope, SecondaryPlacementRegion.AgentsBoard.region.id, order = boardOrder),
+        )
+        // Mirrors Go server `uiplacements.Project`: `effective` carries permuted `entries` and NEVER emits `order`.
+        val effectiveWithoutOrder = listOf(
+            UIPlacementBucket(scope, ComposerTool.region.id, entries = composerEntries, order = null),
+            UIPlacementBucket(scope, MessageFooterAction.region.id, entries = footerEntries, order = null),
+            UIPlacementBucket(scope, SecondaryPlacementRegion.AgentRow.region.id, entries = agentRowEntries, order = null),
+            UIPlacementBucket(scope, SecondaryPlacementRegion.AgentsBoard.region.id, entries = boardEntries, order = null),
+        )
+
+        val withoutResolved = UIPlacementSnapshot(
+            layout = UIPlacementLayout(revision = UIPlacementRevision("r-eff"), baseline = baseline, overrides = overrides),
+            recommendation = UIPlacementRecommendation(digest = "d-eff", baseline = baseline),
+            effective = effectiveWithoutOrder,
+            resolved = null,
+            entryPresentation = true,
+        )
+        val withResolved = withoutResolved.copy(
+            resolved = listOf(
+                UIPlacementResolvedBucket(
+                    scope = scope,
+                    regionId = ComposerTool.region.id,
+                    countRule = UIPlacementCountRule.Overflow,
+                    entries = composerEntries.map {
+                        UIPlacementResolvedEntry(it.id, requireNotNull(it.visibility), source = UIPlacementResolvedSource.Override)
+                    },
+                ),
+                UIPlacementResolvedBucket(
+                    scope = scope,
+                    regionId = MessageFooterAction.region.id,
+                    countRule = UIPlacementCountRule.Overflow,
+                    entries = footerEntries.map {
+                        UIPlacementResolvedEntry(it.id, requireNotNull(it.visibility), source = UIPlacementResolvedSource.Override)
+                    },
+                ),
+                UIPlacementResolvedBucket(
+                    scope = scope,
+                    regionId = SecondaryPlacementRegion.AgentRow.region.id,
+                    countRule = UIPlacementCountRule.Overflow,
+                    entries = agentRowEntries.map {
+                        UIPlacementResolvedEntry(it.id, requireNotNull(it.visibility), source = UIPlacementResolvedSource.Override)
+                    },
+                ),
+                UIPlacementResolvedBucket(
+                    scope = scope,
+                    regionId = SecondaryPlacementRegion.AgentsBoard.region.id,
+                    countRule = UIPlacementCountRule.Overflow,
+                    entries = boardEntries.map {
+                        UIPlacementResolvedEntry(it.id, requireNotNull(it.visibility), source = UIPlacementResolvedSource.Override)
+                    },
+                ),
+            ),
+            resolvedSupported = true,
+        )
+
+        // 1. Composer toolbar & overflow menu honor saved user order.
+        val composerNativePinned = listOf(ComposerTool.Attachments, ComposerTool.Expand, ComposerTool.Model, ComposerTool.Dictation)
+        val composerEff = ChatActionPlacement(withoutResolved, form, ComposerTool.region)
+        val composerRes = ChatActionPlacement(withResolved, form, ComposerTool.region)
+        val expectedComposerPinned = listOf(ComposerTool.Attachments, ComposerTool.Expand, ComposerTool.Dictation, ComposerTool.Model)
+        assertEquals(expectedComposerPinned, composerEff.order(composerNativePinned) { it.id })
+        assertEquals(expectedComposerPinned, composerRes.order(composerNativePinned) { it.id })
+        val composerMoreEff = composerEff.order(ComposerTool.entries.filter { composerEff.choice(it) == UIPlacementVisibility.More }) { it.id }
+        val composerMoreRes = composerRes.order(ComposerTool.entries.filter { composerRes.choice(it) == UIPlacementVisibility.More }) { it.id }
+        val expectedComposerMore = listOf(ComposerTool.LocalAttachment, ComposerTool.ReferenceSession, ComposerTool.ReferenceFile)
+        assertEquals(expectedComposerMore, composerMoreEff)
+        assertEquals(expectedComposerMore, composerMoreRes)
+        assertFalse(composerEff.combinesReferences(composerMoreEff))
+        assertFalse(composerRes.combinesReferences(composerMoreRes))
+
+        // 2. Message footer & menu honor saved user order.
+        val footerNative = listOf(
+            MessageFooterAction.Copy,
+            MessageFooterAction.Quote,
+            MessageFooterAction.RewindConversation,
+            MessageFooterAction.RewindCode,
+        )
+        val footerEff = ChatActionPlacement(withoutResolved, form, MessageFooterAction.region)
+        val footerRes = ChatActionPlacement(withResolved, form, MessageFooterAction.region)
+        val expectedFooter = listOf(
+            MessageFooterAction.Quote,
+            MessageFooterAction.Copy,
+            MessageFooterAction.RewindCode,
+            MessageFooterAction.RewindConversation,
+        )
+        assertEquals(expectedFooter, footerEff.order(footerNative) { it.id })
+        assertEquals(expectedFooter, footerRes.order(footerNative) { it.id })
+        assertTrue(footerEff.separatesCodeRewind())
+        assertTrue(footerRes.separatesCodeRewind())
+
+        // 3. Secondary menus (session menu + workspace board) honor saved user order.
+        val activeSessionMenu = listOf(
+            SecondaryAction.AgentShare to "share",
+            SecondaryAction.AgentDelete to "delete",
+            SecondaryAction.AgentArchive to "archive",
+        )
+        val rowEff = SecondaryPlacement(withoutResolved, form, SecondaryPlacementRegion.AgentRow)
+        val rowRes = SecondaryPlacement(withResolved, form, SecondaryPlacementRegion.AgentRow)
+        assertEquals(listOf("share", "archive", "delete"), rowEff.menu(activeSessionMenu))
+        assertEquals(listOf("share", "archive", "delete"), rowRes.menu(activeSessionMenu))
+
+        val boardBatchBar = listOf(SecondaryAction.BoardMove, SecondaryAction.BoardPin)
+        val boardEff = SecondaryPlacement(withoutResolved, form, SecondaryPlacementRegion.AgentsBoard)
+        val boardRes = SecondaryPlacement(withResolved, form, SecondaryPlacementRegion.AgentsBoard)
+        assertEquals(listOf(SecondaryAction.BoardPin, SecondaryAction.BoardMove), boardEff.order(boardBatchBar))
+        assertEquals(listOf(SecondaryAction.BoardPin, SecondaryAction.BoardMove), boardRes.order(boardBatchBar))
     }
 }

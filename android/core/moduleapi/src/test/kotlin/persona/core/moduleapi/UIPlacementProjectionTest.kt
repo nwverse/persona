@@ -495,9 +495,15 @@ class UIPlacementProjectionTest {
         assertEquals(listOf(voice, links, find), projection.order(listOf(voice, links, find)) { it })
     }
 
-    @Test fun resolvedExplicitOrdersFollowServerOrderForOverlappingLayersAndKeepDisjointLayersAnchored() {
+    @Test fun resolvedAndEffectivePathsApplyExplicitLayoutOrderLayersIdentically() {
         val form = UIPlacementFormFactor.Compact
         val fourth = UIPlacementID("core/conversation.new-action")
+        val boundEntries = listOf(
+            UIPlacementEntry(links, UIPlacementBinding(hosts = listOf("android")), UIPlacementVisibility.Pinned),
+            UIPlacementEntry(find, UIPlacementBinding(hosts = listOf("android")), UIPlacementVisibility.Pinned),
+            UIPlacementEntry(fourth, UIPlacementBinding(hosts = listOf("android")), UIPlacementVisibility.More),
+            UIPlacementEntry(voice, UIPlacementBinding(hosts = listOf("android")), UIPlacementVisibility.More),
+        )
         val resolvedBucket = UIPlacementResolvedBucket(
             scope = form.clientScope,
             regionId = region.id,
@@ -509,43 +515,55 @@ class UIPlacementProjectionTest {
                 UIPlacementResolvedEntry(voice, UIPlacementVisibility.More, source = UIPlacementResolvedSource.Adopted),
             ),
         )
-        val disjoint = UIPlacementSnapshot(
+        val effectiveBucket = UIPlacementBucket(
+            scope = form.clientScope,
+            regionId = region.id,
+            entries = boundEntries,
+            order = null,
+        )
+        val withoutResolved = UIPlacementSnapshot(
             layout = UIPlacementLayout(
                 revision = UIPlacementRevision("r2"),
-                baseline = listOf(UIPlacementBucket(UIPlacementScope("global"), region.id, order = listOf(links, find))),
-                overrides = listOf(UIPlacementBucket(form.clientScope, region.id, order = listOf(fourth, voice))),
+                baseline = listOf(
+                    UIPlacementBucket(UIPlacementScope("global"), region.id, entries = boundEntries, order = listOf(links, find)),
+                ),
+                overrides = listOf(
+                    UIPlacementBucket(form.clientScope, region.id, order = listOf(fourth, voice)),
+                ),
             ),
-            recommendation = UIPlacementRecommendation(digest = "d2"),
-            resolved = listOf(resolvedBucket),
-            resolvedSupported = true,
+            recommendation = UIPlacementRecommendation(
+                digest = "d2",
+                baseline = listOf(UIPlacementBucket(UIPlacementScope("global"), region.id, entries = boundEntries)),
+            ),
+            effective = listOf(effectiveBucket),
+            resolved = null,
         )
-        val disjointProjection = disjoint.project(region, form)
-        assertTrue(disjointProjection.orders(find))
-        assertTrue(disjointProjection.orders(links))
-        assertTrue(disjointProjection.orders(voice))
-        assertTrue(disjointProjection.orders(fourth))
-        // Each disjoint pair permutes only within its own slots; an unranked middle item stays put.
-        val unranked = UIPlacementID("core/conversation.unranked")
-        assertEquals(
-            listOf(links, find, unranked, fourth, voice),
-            disjointProjection.order(listOf(find, links, unranked, voice, fourth)) { it },
-        )
+        val withResolved = withoutResolved.copy(resolved = listOf(resolvedBucket), resolvedSupported = true)
 
-        // Overlapping layers (global [find, links] + client [fourth, find]) unify into one group ordered by resolved.
-        val overlapping = disjoint.copy(
-            layout = disjoint.layout.copy(
+        val unranked = UIPlacementID("core/conversation.unranked")
+        val native = listOf(find, links, unranked, voice, fourth)
+        val effProj = withoutResolved.project(region, form)
+        val resProj = withResolved.project(region, form)
+        assertEquals(listOf(links, find, unranked, fourth, voice), effProj.order(native) { it })
+        assertEquals(effProj.order(native) { it }, resProj.order(native) { it })
+        for (id in listOf(find, links, voice, fourth)) {
+            assertTrue(effProj.orders(id))
+            assertTrue(resProj.orders(id))
+        }
+
+        // Overlapping layers (global [links, find] + client [fourth, find]) fold sequentially on both paths.
+        val overlapWithout = withoutResolved.copy(
+            layout = withoutResolved.layout.copy(
                 overrides = listOf(UIPlacementBucket(form.clientScope, region.id, order = listOf(fourth, find))),
             ),
         )
-        val overlapProjection = overlapping.project(region, form)
-        assertTrue(overlapProjection.orders(find))
-        assertTrue(overlapProjection.orders(links))
-        assertTrue(overlapProjection.orders(fourth))
-        assertFalse(overlapProjection.orders(voice))
-        assertEquals(
-            listOf(links, find, voice, fourth),
-            overlapProjection.order(listOf(fourth, find, voice, links)) { it },
-        )
+        val overlapWith = overlapWithout.copy(resolved = listOf(resolvedBucket), resolvedSupported = true)
+        val overlapInput = listOf(find, voice, links, fourth)
+        val overlapEff = overlapWithout.project(region, form)
+        val overlapRes = overlapWith.project(region, form)
+        assertEquals(overlapEff.order(overlapInput) { it }, overlapRes.order(overlapInput) { it })
+        assertEquals(listOf(links, voice, fourth, find), overlapRes.order(overlapInput) { it })
+        assertFalse(overlapRes.orders(voice))
     }
 
 }

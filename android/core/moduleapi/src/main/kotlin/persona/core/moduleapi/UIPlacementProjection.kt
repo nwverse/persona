@@ -125,10 +125,7 @@ private fun UIPlacementSnapshot.projectFromResolved(
         )
     }
     val explicitOrderIds = entrySources.filterValues { it != UIPlacementResolvedSource.Released }.keys
-    val orders = projectExplicitOrders(
-        rawOrders = explicitOrderLayers(region, form, explicitOrderIds),
-        displayOrder = entries.map { it.id },
-    )
+    val orders = explicitOrderLayers(region, form, explicitOrderIds)
     return UIPlacementProjection(
         entries = entries,
         limit = bucket.limit,
@@ -148,47 +145,8 @@ private fun UIPlacementSnapshot.explicitOrderLayers(
 ): List<List<UIPlacementID>> {
     if (supported.size < 2) return emptyList()
     val layoutLayers = layout.baseline.layers(region, form) + layout.overrides.layers(region, form)
-    val layoutOrders = layoutLayers.mapNotNull { bucket ->
+    return layoutLayers.mapNotNull { bucket ->
         bucket.order?.distinct()?.filter(supported::contains)?.takeIf { it.size > 1 }
-    }
-    if (layoutOrders.isNotEmpty()) return layoutOrders
-    return effective?.firstOrNull { it.scope == form.clientScope && it.regionId == region.id }
-        ?.order?.distinct()?.filter(supported::contains)?.takeIf { it.size > 1 }
-        ?.let(::listOf)
-        .orEmpty()
-}
-
-private fun projectExplicitOrders(
-    rawOrders: List<List<UIPlacementID>>,
-    displayOrder: List<UIPlacementID>,
-): List<List<UIPlacementID>> {
-    if (rawOrders.isEmpty()) return emptyList()
-    data class Group(val members: MutableSet<UIPlacementID>, val layers: MutableList<List<UIPlacementID>>)
-    val groups = mutableListOf<Group>()
-    for (order in rawOrders) {
-        if (order.size < 2) continue
-        val mergedMembers = order.toMutableSet()
-        val priorLayers = mutableListOf<List<UIPlacementID>>()
-        val remaining = mutableListOf<Group>()
-        for (group in groups) {
-            if (order.any { it in group.members }) {
-                mergedMembers.addAll(group.members)
-                priorLayers.addAll(group.layers)
-            } else {
-                remaining.add(group)
-            }
-        }
-        priorLayers.add(order)
-        remaining.add(Group(mergedMembers, priorLayers))
-        groups.clear()
-        groups.addAll(remaining)
-    }
-    return buildList {
-        for (group in groups) {
-            val projected = displayOrder.filter { it in group.members }
-            if (projected.size > 1) add(projected)
-            else addAll(group.layers)
-        }
     }
 }
 
