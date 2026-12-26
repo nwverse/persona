@@ -499,7 +499,7 @@ class AgentsBotsTest {
             cwd = "/home/example/bots/mybot", repoRoot = "/home/example/bots/mybot", spaceId = "sp-bot", lastText = "unique-needle",
             bot = SessionBot("b-mybot", "mybot", home = true))
         val idleHome = Session("laptop", "chat-Release bot", title = "Release bot", state = "idle",
-            cwd = "/home/example/bots/release", repoRoot = "/home/example/bots/release", spaceId = "sp-bot",
+            cwd = "/home/example/site", repoRoot = "/home/example/site", spaceId = "sp-bot",
             bot = SessionBot("b-release", "Release bot", home = true))
         val boxHome = Session("box", "chat-Garden", title = "Garden", state = "working",
             cwd = "/home/example/bots/garden", repoRoot = "/home/example/bots/garden", spaceId = "sp-garden",
@@ -514,7 +514,7 @@ class AgentsBotsTest {
             cwd = "/home/example/site", repoRoot = "/home/example/site", spaceId = "sp-site")
         val ordinaryBox = Session("box", "box-1", title = "Sync assets", state = "idle",
             cwd = "/home/example/assets", repoRoot = "/home/example/assets", spaceId = "sp-assets")
-        val allHubRows = listOf(waitingHome, workingHome, idleHome, boxHome, ordinaryWorking, ordinaryWaiting, ordinaryBg, ordinaryUnread, ordinaryBox)
+        val allHubRows = listOf(ordinaryWorking, ordinaryWaiting, waitingHome, workingHome, idleHome, boxHome, ordinaryBg, ordinaryUnread, ordinaryBox)
         val allMachines = listOf(Machine("laptop", "Laptop", online = true), Machine("box", "Build server", online = true))
 
         fun paneSourceOf(s: Session): String = when {
@@ -614,10 +614,19 @@ class AgentsBotsTest {
             assertEquals("${filter.name}: paged groupCounts stay equal", onAll.groupCounts, page.groupCounts)
         }
 
-        // Per-machine and per-group hub counts subtract bot_homes (and exclude bot-only folders from repoCount).
+        // Per-group and per-machine hub counts subtract bot_homes (and exclude bot-only folders/spaces from repoCount/spaceCount).
         model.filter(AgentQuickFilter.All)
+        model.grouping(AgentGrouping.Repo)
         runCurrent()
-        model.page.value.list.machines.firstOrNull { it.machine.id == "laptop" }?.let { model.countMachine(it) }
+        val siteGroup = model.page.value.list.groups.first { group -> group.rows.any { it.session.repoRoot == "/home/example/site" } }
+        model.countGroup(siteGroup)
+        runCurrent()
+        val countedSite = model.page.value.list.groups.first { it.id == siteGroup.id }
+        assertEquals(4, countedSite.totalCount)
+        assertEquals(0, countedSite.stateCounts?.get(persona.core.contracts.AgentState.Idle))
+
+        val laptopGroup = model.page.value.list.machines.first { it.machine.id == "laptop" }
+        model.countMachine(laptopGroup)
         runCurrent()
         val countedLaptop = model.page.value.list.machines.first { it.machine.id == "laptop" }
         assertEquals(4, countedLaptop.sessionCount)
