@@ -70,7 +70,7 @@ struct AssistantProfilePreferences: View {
                         .disabled(savingRelayReplies)
                         .accessibilityIdentifier("assistant-fold-routine-relays")
                 } footer: {
-                    Text(Self.relayFooter)
+                    Text(AssistantProfileView.relayFooter)
                 }
             }
             if let recent = recentTaskChats {
@@ -164,7 +164,6 @@ struct AssistantProfilePreferences: View {
         })
     }
     private static let relayTitle = String(localized: "Fold Routine Replies from Other Chats")
-    private static let relayFooter = String(localized: "Fold routine replies from other chats into one line in the main chat and skip their completion notifications. Questions and replies marked for you stay visible. Turn this off to use your usual display and notification settings.")
     private static let foldTitle = String(localized: "Fold Background Updates")
     private static let foldFooter = String(localized: "In the main chat and chats that follow tasks, fold updates from other chats, scheduled tasks, and follow-ups into one expandable line. Updates that need your attention stay open. Turn this off to show background updates in full.")
 
