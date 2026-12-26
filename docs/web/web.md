@@ -3977,8 +3977,11 @@ selector; where Persona's earlier rules differ, Cindy's wins, built from Persona
   within its unchanged budget; Tailwind color aliases remain shared. Reduce Motion skips the opening clip entirely,
   avoiding a stale initial compositor frame from a 1 ms morph. New Agent loads the panel on intent through the same lazy overlay boundary as chat pickers; the pill and draft stay
   mounted while it loads, and a failed chunk closes only the panel so opening it again retries.
-  Follow model configuration stays first where supported. Below it are up to three distinct saved setups, favorites
-  first then recent, labeled with launcher and model and preserving their saved effort/speed; a pick is one action.
+  Follow model configuration stays first where supported. Below it are the saved setups, all favorites first and then
+  deduplicated recent setups (up to three rows total in compact quick picks, or all favorites plus up to three recent
+  setups in the dedicated "Recent and favorites" tab, #42269), labeled with launcher and model and preserving their saved
+  effort/speed; a pick is one action. Starring a model row or its flyout persists the filled star from `store.favorites`
+  and toggles removal on repeat clicks.
   Every launcher has a disclosure row in one scrollable list: full name, Agent kind, known default model, model count
   (catalog entries except a provider's Default row, New Agent's or Claude Code's `default` entry, a model's thinking
   levels counted once), Current/configured

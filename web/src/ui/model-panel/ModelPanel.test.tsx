@@ -573,22 +573,71 @@ describe("the model panel", () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
-  it("the star saves a copy of the row's setup once; Favorites lists it, and its star removes it", async () => {
-    await open();
-    const star = () => document.body.querySelector('[data-panel-section="provider"]')!.querySelectorAll<HTMLButtonElement>('button[aria-label="加入收藏"]')[1];
-    act(() => star().click());
-    // the row's star is one way: a second press saves nothing new
-    act(() => star().click());
-    const saved = stored("favorites");
-    expect(saved).toHaveLength(1);
-    expect(saved[0]).toMatchObject({
-      provider: "claude",
-      model: "sonnet",
-    });
-    expect(document.body.querySelector("[data-panel-quick]")?.textContent).toContain("Sonnet 5");
-    act(() => document.body.querySelector<HTMLButtonElement>('[data-panel-quick] button[aria-label="取消收藏"]')!.click());
-    expect(stored("favorites")).toEqual([]);
-    expect(document.body.querySelector("[data-panel-quick]")).toBeNull();
+  it("the star persists on the model row and flyout and toggles favorites on repeat clicks", async () => {
+    vi.useFakeTimers();
+    try {
+      await open();
+      const sonnetRow = () =>
+        [...document.body.querySelectorAll<HTMLElement>('[data-panel-section="provider"] [data-panel-row]')].find(
+          (el) => el.dataset.panelRow === "model:claude\nsonnet",
+        )!;
+      const sonnetStar = () => sonnetRow().querySelector<HTMLButtonElement>('button[aria-label="加入收藏"], button[aria-label="取消收藏"]')!;
+      expect(sonnetStar().getAttribute("aria-label")).toBe("加入收藏");
+      expect(sonnetStar().getAttribute("aria-pressed")).toBe("false");
+      expect(sonnetStar().querySelector("svg.fill-current")).toBeNull();
+
+      act(() => sonnetStar().click());
+      const saved = stored("favorites");
+      expect(saved).toHaveLength(1);
+      expect(saved[0]).toMatchObject({
+        provider: "claude",
+        model: "sonnet",
+      });
+      expect(document.body.querySelector("[data-panel-quick]")?.textContent).toContain("Sonnet 5");
+
+      // Persistent highlight: does not revert after 700ms
+      act(() => {
+        vi.advanceTimersByTime(1500);
+      });
+      expect(sonnetStar().getAttribute("aria-label")).toBe("取消收藏");
+      expect(sonnetStar().getAttribute("aria-pressed")).toBe("true");
+      expect(sonnetStar().querySelector("svg.fill-current")).not.toBeNull();
+
+      // Flyout on a favorited model row also shows filled star and toggles removal while keeping model footer semantics
+      act(() => sonnetRow().querySelector<HTMLButtonElement>("[data-row-customize]")!.click());
+      const flyStar = () => flyout()!.querySelector<HTMLButtonElement>('button[aria-label="加入收藏"], button[aria-label="取消收藏"]')!;
+      expect(flyStar().getAttribute("aria-label")).toBe("取消收藏");
+      expect(flyStar().getAttribute("aria-pressed")).toBe("true");
+      expect(flyStar().querySelector("svg.fill-current")).not.toBeNull();
+      expect(flyout()!.textContent).toContain("推荐配置");
+
+      // Clicking the flyout star removes the favorite immediately
+      act(() => flyStar().click());
+      expect(stored("favorites")).toEqual([]);
+      expect(document.body.querySelector("[data-panel-quick]")).toBeNull();
+      expect(sonnetStar().getAttribute("aria-label")).toBe("加入收藏");
+      expect(sonnetStar().getAttribute("aria-pressed")).toBe("false");
+      expect(flyStar().getAttribute("aria-label")).toBe("加入收藏");
+      expect(flyStar().getAttribute("aria-pressed")).toBe("false");
+
+      // Re-starring from the model row and clicking it again directly removes it
+      act(() => sonnetStar().click());
+      expect(stored("favorites")).toHaveLength(1);
+      expect(sonnetStar().getAttribute("aria-label")).toBe("取消收藏");
+      act(() => sonnetStar().click());
+      expect(stored("favorites")).toEqual([]);
+      expect(sonnetStar().getAttribute("aria-label")).toBe("加入收藏");
+      expect(document.body.querySelector("[data-panel-quick]")).toBeNull();
+
+      // Existing quick-pick favorite row removal continues to work
+      act(() => sonnetStar().click());
+      expect(document.body.querySelector("[data-panel-quick]")?.textContent).toContain("Sonnet 5");
+      act(() => document.body.querySelector<HTMLButtonElement>('[data-panel-quick] button[aria-label="取消收藏"]')!.click());
+      expect(stored("favorites")).toEqual([]);
+      expect(document.body.querySelector("[data-panel-quick]")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("Recent lists the setups applied, most recent first", async () => {
@@ -854,6 +903,25 @@ describe("launcher-first acceptance #10249", () => {
     act(() => quick[0].click());
     await flush();
     expect(onPick).toHaveBeenCalledWith({ provider: "claude", model: "sonnet", effort: "low" });
+  });
+
+  it("keeps all favorites visible in quick picks when more than three are saved", async () => {
+    localStorage.setItem(
+      panelStoreKey("agent", "favorites"),
+      JSON.stringify([
+        { uid: "f1", provider: "claude", model: "opus", effort: "xhigh" },
+        { uid: "f2", provider: "claude", model: "sonnet", effort: "low" },
+        { uid: "f3", provider: "claude", model: "sonnet", effort: "high" },
+        { uid: "f4", provider: "claude", model: "vendor/model-x" },
+      ]),
+    );
+    localStorage.setItem(
+      panelStoreKey("agent", "recent"),
+      JSON.stringify([{ provider: "codex", model: "gpt-5.5" }]),
+    );
+    await open();
+    const quick = [...document.body.querySelectorAll<HTMLElement>("[data-panel-quick] [data-panel-row]")];
+    expect(quick.map((r) => r.dataset.panelRow)).toEqual(["fav:f1", "fav:f2", "fav:f3", "fav:f4"]);
   });
 });
 
