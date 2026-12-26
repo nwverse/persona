@@ -266,6 +266,7 @@ func (p *pgOkrSchedules) AuthorizeCollector(_ context.Context, key string, spec 
 	}
 	cur.Collector = modapi.CollectorGrant{
 		Approved: true, AllowManual: spec.AllowManual, Consumer: pgOkrSlot, Generation: cur.Generation,
+		Manifest: spec.Manifest,
 	}
 	p.tasks[key] = cur
 	return cur, nil
@@ -559,6 +560,24 @@ func (e *pgOkrEnv) setupCycleAndArm() {
 		Series: []okrwire.MetricSeries{{
 			ID: "primary", MetricID: "latency", EnvFingerprint: "linux-amd64", Role: okr.SeriesPrimary, ExpectedCadence: 24 * time.Hour,
 		}},
+		Measurement: &okrwire.MeasurementDefinition{
+			Version:           "pg-v1",
+			ExpectedCadence:   24 * time.Hour,
+			DeclaredReadScope: []string{"testdata/sample.json"},
+			Script: okrwire.MeasurementScript{
+				Interpreter:    "/bin/sh",
+				Source:         "#!/bin/sh\nprintf '{\"version\":1,\"payload\":{}}'\n",
+				Directory:      "/",
+				TimeoutSeconds: 60,
+			},
+			FactSpec: okrwire.FactSpec{
+				Version:      "pg-v1",
+				RowKey:       "item_id",
+				PopulationID: "sample_items",
+				Columns:      []okrwire.FactColumn{{ID: "item_id", Type: okrwire.FactColumnTypeID, Required: true}},
+				Reductions:   []okrwire.MetricReduction{{ID: "latency", Op: okrwire.MetricReductionCount}},
+			},
+		},
 	}
 	if status, body := e.raw(http.MethodPost, "/cycles", cycle); status != http.StatusOK {
 		e.t.Fatalf("cycle status %d body=%v", status, body)

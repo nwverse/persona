@@ -1283,6 +1283,8 @@ nonisolated struct APIClient: Sendable {
         var clearFloorSeq: Int?
         var fromSeq: Int?
         var tailBranches: [BranchSummary]?
+        /// Optional server display metadata returned when `timeline_meta=1` is negotiated.
+        var timelineEntries: [TimelineEntryMeta]?
         /// True when the hub served a degraded fallback snapshot rather than the authoritative transcript tail.
         var fallback: Bool?
         /// A page counted back from the end (no from: it does not continue anything).
@@ -1291,6 +1293,7 @@ nonisolated struct APIClient: Sendable {
             case items, history, fallback
             case fromSeq = "from_seq", clearFloorSeq = "clear_floor_seq"
             case hasMore = "has_more", toSeq = "to_seq", committedToSeq = "committed_to_seq", tailBranches = "tail_branches"
+            case timelineEntries = "timeline_entries"
         }
     }
     struct ScreenResponse: Decodable { var text: String; var status: SessionStatus? }
@@ -1802,12 +1805,16 @@ nonisolated struct APIClient: Sendable {
     /// A page of history going back `turns` whole exchanges (user prompt + answer) before beforeSeq (nil: the latest
     /// page, with no before_seq at all: an empty one reached runtimes as 0, which some refuse).
     /// `foldBackground` asks a newer hub for server-side cross-turn background folds (`fold_background=1`) on list
-    /// reads in the default folded mode; older hubs ignore the parameter. Incremental `after_seq`, range reads and
-    /// export/full-log reads never set it.
+    /// reads in the default folded mode; older hubs ignore the parameter. When an adopted timeline policy is active
+    /// (`foldClasses != nil`), `fold_classes` (or omission when empty) replaces `fold_background=1` and `timeline_meta=1`
+    /// requests authoritative entry metadata. Incremental `after_seq`, range reads and export/full-log reads never set
+    /// either parameter.
     func items(_ k: SessionKey, beforeSeq: Int?, turns: Int = 2, includeBeforeClear: Bool = false,
-               foldBackground: Bool = false) async throws -> ItemsResponse {
+               foldBackground: Bool = false, timelineMeta: Bool = false,
+               foldClasses: String? = nil) async throws -> ItemsResponse {
         var query = ["turns": String(turns), "limit": "80", "lazy_images": "1", "fold_work": "1"]
-        if foldBackground { query["fold_background"] = "1" }
+        UIPlacementTimelineHistoryQuery(timelineMeta: timelineMeta, foldClasses: foldClasses,
+                                        foldBackground: foldBackground).applying(to: &query)
         if let beforeSeq { query["before_seq"] = String(beforeSeq) }
         if includeBeforeClear { query["include_before_clear"] = "1" }
         let data = try await request("GET", sp(k) + "/items", query: query, extraHeaders: itemHeaders)

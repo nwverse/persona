@@ -4,8 +4,6 @@ package node
 
 import (
 	"context"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -54,15 +52,14 @@ sleep 30
 	n.stopAssistant(id)
 }
 
-// A conversation's process read its directory's CLAUDE.md when it started: once the hub writes a new one (new prompts
-// after an upgrade), the next message resumes it in a fresh process; while it is unchanged the process is kept.
-func TestAssistantSendRestartsForNewInstructions(t *testing.T) {
+// A conversation freezes its opening instructions at creation: updating prepared instructions or CLAUDE.md
+// never restarts the open process until context compaction completes, after which it adopts the current version.
+func TestAssistantSendKeepsFrozenInstructionsUntilCompaction(t *testing.T) {
 	fakeClaudeHome(t, "echo '{\"type\":\"system\",\"subtype\":\"init\"}'\nwhile read line; do echo '{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"ok\"}'; done\n")
 	n := codexTestNode(t)
 	withFakeHub(t, n)
 	cwd := t.TempDir()
-	md := filepath.Join(cwd, "CLAUDE.md")
-	if err := os.WriteFile(md, []byte("stacked_bar"), 0o600); err != nil {
+	if err := nodeassistant.WriteAssistantInstructionFiles(cwd, "stacked_bar", "stacked_bar"); err != nil {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
@@ -86,20 +83,21 @@ func TestAssistantSendRestartsForNewInstructions(t *testing.T) {
 	}
 	first := proc()
 	idle(first)
-	if _, err := n.assistantSend(ctx, id, "", "", "again", nil, "", ""); err != nil {
+	if err := nodeassistant.WriteAssistantInstructionFiles(cwd, "ring", "ring"); err != nil {
 		t.Fatal(err)
 	}
-	if proc() != first {
-		t.Fatal("restarted with the same CLAUDE.md")
+	if _, err := n.assistantSend(ctx, id, "", "", "before compaction", nil, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if proc() != first || first.model.FixedInstructions != "stacked_bar" {
+		t.Fatal("restarted or altered frozen instructions before compaction")
 	}
 	idle(first)
-	if err := os.WriteFile(md, []byte("ring"), 0o600); err != nil {
+	n.contextCompacted(id)
+	if _, err := n.assistantSend(ctx, id, "", "", "after compaction", nil, "", ""); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := n.assistantSend(ctx, id, "", "", "today's calories", nil, "", ""); err != nil {
-		t.Fatal(err)
-	}
-	if p := proc(); p == first || p == nil || p.instructions != nodeassistant.InstructionsDigest(cwd) {
-		t.Fatal("kept the process that read the old CLAUDE.md")
+	if p := proc(); p == first || p == nil || p.model.FixedInstructions != "ring" {
+		t.Fatal("did not adopt updated instructions after compaction")
 	}
 }

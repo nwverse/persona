@@ -1344,6 +1344,16 @@ Both the node (`nodeproto.Announced`) and the devices manager (`NodeInfoQuery.Ma
 | New manager and older node (neither capability) | The node omits `session_route_leases_v1` and `session_route_fencing_v1`; the manager leaves multi-instance read-only reasons intact, attaches no `route_lease`, and strips/omits `route` and `route_epoch` on session writes so the older node keeps its local rules. |
 | Older manager and new node | The older manager sends no `route_epoch_prefix`, no `route_epoch`, and (if pre-Step-2) no `route`; the node skips epoch fencing when `route_epoch` is absent and keeps Step-2 or local routing rules (including refusing unrouted ambiguous multi-instance Codex writes as view-only). |
 
+### A notification's first try (#42030)
+
+The devices manager (`NodeInfoQuery.ManagerFeatures`) announces `notify_first_try_v1`: it takes a `notify` with `spool_id` and `spool_live: true` without asking its database, and remembers the id.
+
+| Pair | Behavior |
+| --- | --- |
+| New manager and new node | The first try carries both fields. When its answer is lost, the replay on the next connection is dropped as a repeat. |
+| New manager and older node | The node sends a first try without an id and reports a lost connection to the command, as before. |
+| Older manager and new node | The node sends the very first try without an id, as before, so the manager does not ask its database about it, and every later one with the id, as a replay. If the hub took the first one and its answer was lost, or the manager answered it with an error all the same, the phone can show it twice. |
+
 ### Session list patches (#18637)
 
 Both the node (`nodeproto.Announced`) and the devices manager (`NodeInfoQuery.ManagerFeatures`) announce `session_list_patch_v1`. The devices manager rebuilds a node's `sessions.patch` into the node's `sessions.changed`.

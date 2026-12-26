@@ -671,15 +671,43 @@ func SanitizeAskInteraction(ix proto.Interaction, isAssistantSession bool, sessi
 	return ix
 }
 
+// defaultTabPlaceholder matches unnamed placeholder tab labels (such as "persona", "persona-2", "agent-1", or pure
+// numbers) that older managers may still send in both tab_name and title on session.start.
+var defaultTabPlaceholder = lazyre.New(`^(persona(-\d+)?|\d+|agent-\d+)?$`)
+
+// ExplicitRuntimeTitle returns the caller-supplied title to forward to a runtime on session.start, or "" when no
+// explicit title was given (including when title carries only a placeholder tab label).
+func ExplicitRuntimeTitle(title, tab *string, placeholder bool) string {
+	if placeholder || title == nil {
+		return ""
+	}
+	trimmed := strings.TrimSpace(*title)
+	if trimmed == "" {
+		return ""
+	}
+	if trimmed == strings.TrimSpace(DerefString(tab)) && defaultTabPlaceholder.MatchString(trimmed) {
+		return ""
+	}
+	return trimmed
+}
+
+// DerefString returns *s, or "" when s is nil.
+func DerefString(s *string) string {
+	if s == nil {
+		return ""
+	}
+	return *s
+}
+
 // BuildRuntimeStartParams assembles the generic session.start parameters, omitting empty optional fields.
-func BuildRuntimeStartParams(cwd, prompt, launcher, model, permissionMode, effort, workspaceID, resume,
+func BuildRuntimeStartParams(cwd, prompt, launcher, model, permissionMode, effort, title, workspaceID, resume,
 	sessionID, agentType, clientMsgID string, images []proto.Image,
 	shell, openElsewhere, deferMCP, enforceRO bool,
 ) map[string]any {
 	params := map[string]any{"cwd": cwd, "prompt": prompt}
 	for k, v := range map[string]string{
 		"launcher": launcher, "model": model, "permission_mode": permissionMode,
-		"effort": effort, "workspace_id": workspaceID, "resume": resume,
+		"effort": effort, "title": title, "workspace_id": workspaceID, "resume": resume,
 		"session_id": sessionID, "agent_type": agentType, "client_msg_id": clientMsgID,
 	} {
 		if v != "" {

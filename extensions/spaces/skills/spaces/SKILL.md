@@ -7,7 +7,18 @@ description: 用户的「空间」：用类型、属性和关联管理任何一�
 
 空间里的东西都有类型（比如 目标、任务、书、物品）。每个类型有自己的属性、生命周期、卡片和视图，页面、看板、进度和汇总都从这份结构生成，所以改动结构前要先看清结构。
 
-工具有七个。`schema` 和 `query` 只读；其余会改数据，改之前要和用户说清楚。
+The read-only tools are `schema`, `query`, `trip_report`, `trip_calendar` and `trip_preview`. Explain changes and ask before running a write. Reply in the user's language.
+
+## Travel plans
+
+Use this workflow to plan a trip, check connections, review a budget or packing list, export calendar events or move dates.
+
+1. Find the trip with `schema` and `query` on type `trip`. If several trips match, ask which one. Never treat template samples as real reservations. When starting from scratch, offer the `travel` template without samples and create the trip with `entity_write` after approval.
+2. Read `trip_report` with its `trip_id`. For an existing date-only trip this works without setup. Read `review`, `packing` or `unpacked` as the `section` when needed. Counts and recorded costs cover the whole trip. Use the same section, revision and `next_offset` as `offset` to continue. Start again if the revision changes.
+3. For a timed itinerary explain that enabling it adds optional fields to trip and plan forms in this space, leaves saved records intact and shows the itinerary on the selected trip. Ask about the time zone and desired connection time only if relevant. After confirmation, call `trip_setup` with `trip_id`, the current `revision`, `enabled: true` and `locale` (en, zh-Hans or ja). Optional `trip_zone` uses a name such as Europe/Paris and `connection_min` counts whole minutes. To hide the page later, confirm and send `enabled: false` with a fresh revision. This keeps the data.
+4. Read the updated schema. Link each `plan` or `pack` to the trip by its exact ID. Write a plan with its local `date`, `start_time` and `end_time` in HH:MM. Specify `end_date` when the local date changes and `start_zone` or `end_zone` for different time zones. When the user means a stay can overlap other plans, set `allow_overlap`. Leave missing prices unset. Never guess a zone, overnight arrival, booking status or exchange rate. Ask which occurrence of a repeated time they mean and include the offset, for example `01:30-04:00`.
+5. Use `trip_preview` with `trip_id` and `new_start` before moving dates. Report the old and proposed range, affected and undated counts, conflicts and any invalid times. Page through the proposed plans as needed. Say that only Spaces changes and external reservations stay as they are. If `can_apply` and the owner agrees, pass that exact `preview`, `trip_id` and `new_start` to `trip_shift`. Never retry an uncertain write blindly. Read the trip again. Offer undo with `undo_start` as `new_start` and `undo_preview` as `preview` after permission. A stale preview requires new consent.
+6. On a calendar export request, use `trip_calendar`. Each returned `icalendar` is a separate complete file. Follow `next_offset` with the same `revision` until it is absent and report skipped entries across parts. Share the file only as requested. No external calendar has been updated.
 
 ## 工作顺序
 

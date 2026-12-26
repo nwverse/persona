@@ -11,13 +11,17 @@ import persona.core.contracts.generated.UIPlacementAdoptRecommendation
 import persona.core.contracts.generated.UIPlacementBucket
 import persona.core.contracts.generated.UIPlacementClearOverride
 import persona.core.contracts.generated.UIPlacementConfirmation
+import persona.core.contracts.generated.UIPlacementCountRule
 import persona.core.contracts.generated.UIPlacementEntry
 import persona.core.contracts.generated.UIPlacementEntryChoices
 import persona.core.contracts.generated.UIPlacementEntryVariantID
 import persona.core.contracts.generated.UIPlacementID
+import persona.core.contracts.generated.UIPlacementIndent
 import persona.core.contracts.generated.UIPlacementLeaf
+import persona.core.contracts.generated.UIPlacementMountID
 import persona.core.contracts.generated.UIPlacementMoveBefore
 import persona.core.contracts.generated.UIPlacementRegionID
+import persona.core.contracts.generated.UIPlacementResolvedBucket
 import persona.core.contracts.generated.UIPlacementScope
 import persona.core.contracts.generated.UIPlacementSetEntryVariant
 import persona.core.contracts.generated.UIPlacementSetVisibility
@@ -32,6 +36,7 @@ data class UIPlacementRegion(
     val variants: Set<UIPlacementVariantID> = emptySet(),
     val entryVariants: Map<UIPlacementID, Set<UIPlacementEntryVariantID>> = emptyMap(),
     val nativeVisibility: Map<UIPlacementID, UIPlacementVisibility> = emptyMap(),
+    val mount: UIPlacementMountID? = null,
 )
 
 enum class UIPlacementFormFactor(form: String) {
@@ -49,6 +54,8 @@ data class UIPlacementProjection(
     val variant: UIPlacementVariantID?,
     private val orders: List<List<UIPlacementID>>,
     val entryChoices: Map<UIPlacementID, UIPlacementEntryChoices>,
+    val countRule: UIPlacementCountRule = UIPlacementCountRule.Overflow,
+    val indent: UIPlacementIndent? = null,
 ) {
     fun orders(id: UIPlacementID): Boolean = orders.any { id in it }
 
@@ -59,6 +66,26 @@ data class UIPlacementProjection(
             val sorted = actions.filter { id(it) in rank }.sortedBy { rank[id(it)] }.iterator()
             actions.map { if (id(it) in rank) sorted.next() else it }
         }
+
+    /**
+     * Apply the server-declared [countRule] and [limit] to a host's visible pinned controls within [room].
+     * `none` and `content` never remove controls; `overflow` and `truncate` cap to `minOf(limit, room)`;
+     * `protected_total` treats `0` as unlimited.
+     */
+    fun <T> applyLimit(pinned: List<T>, room: Int): List<T> {
+        val safeRoom = room.coerceAtLeast(0)
+        return when (countRule) {
+            UIPlacementCountRule.None, UIPlacementCountRule.Content -> pinned.take(safeRoom)
+            UIPlacementCountRule.ProtectedTotal -> {
+                val cap = limit?.takeIf { it > 0 }?.let { minOf(it, safeRoom) } ?: safeRoom
+                pinned.take(cap)
+            }
+            UIPlacementCountRule.Overflow, UIPlacementCountRule.Truncate, is UIPlacementCountRule.Unknown -> {
+                val cap = limit?.coerceAtLeast(0)?.let { minOf(it, safeRoom) } ?: safeRoom
+                pinned.take(cap)
+            }
+        }
+    }
 }
 
 /** The chat's own Hub pairing supplies this state. Standalone hosts start with their bundled defaults. */
@@ -68,9 +95,58 @@ fun UIPlacementSnapshot.project(
     region: UIPlacementRegion,
     form: UIPlacementFormFactor,
 ): UIPlacementProjection {
-    val accepted = layout.baseline.layers(region, form) + layout.overrides.layers(region, form)
+    val serverResolved = resolved?.firstOrNull {
+        it.scope == form.clientScope && it.regionId == region.id && it.mount == region.mount
+    }
+    if (serverResolved != null) {
+        return projectFromResolved(serverResolved, region, form)
+    }
+    return mergeReleasedWithEffective(region, form)
+}
+
+private fun UIPlacementSnapshot.projectFromResolved(
+    bucket: UIPlacementResolvedBucket,
+    region: UIPlacementRegion,
+    form: UIPlacementFormFactor,
+): UIPlacementProjection {
+    val entries = bucket.entries.mapNotNull { entry ->
+        if (entry.id !in region.entries || entry.visibility !in UIPlacementVisibility.ALL) return@mapNotNull null
+        UIPlacementEntry(
+            id = entry.id,
+            visibility = entry.visibility,
+            slot = entry.slot,
+            variant = entry.variant,
+        )
+    }
+    val resolvedOrder = entries.map { it.id }.takeIf { it.size > 1 }
+    return UIPlacementProjection(
+        entries = entries,
+        limit = bucket.limit,
+        variant = bucket.variant?.takeIf(region.variants::contains),
+        orders = listOfNotNull(resolvedOrder),
+        entryChoices = entryChoices(region, form),
+        countRule = bucket.countRule,
+        indent = bucket.indent,
+    )
+}
+
+/**
+ * Bounded fallback used only when server `resolved` is absent (older Hub, offline cache, or immediate post-write
+ * preview before the authoritative GET returns). Overlays accepted `effective` (or legacy `layout` layers) onto the
+ * region's shipped released defaults without activating unbound dormant choices.
+ */
+internal fun UIPlacementSnapshot.mergeReleasedWithEffective(
+    region: UIPlacementRegion,
+    form: UIPlacementFormFactor,
+): UIPlacementProjection {
     val available = recommendation.baseline.layers(region, form).flatMap { it.entries.orEmpty() }
         .mapNotNull { entry -> entry.binding?.let { entry.id to it } }.toMap()
+    val effectiveBucket = effective?.firstOrNull { it.scope == form.clientScope && it.regionId == region.id }
+    val accepted = if (effectiveBucket != null) {
+        listOf(effectiveBucket)
+    } else {
+        layout.baseline.layers(region, form) + layout.overrides.layers(region, form)
+    }
 
     val entries = linkedMapOf<UIPlacementID, UIPlacementEntry>()
     for (bucket in accepted) {
@@ -86,23 +162,47 @@ fun UIPlacementSnapshot.project(
     }
     // Apply order after membership so a broad scope can order items supplied by a narrower one.
     for (id in accepted.flatMap { it.order.orEmpty() }) entries.putIfAbsent(id, UIPlacementEntry(id))
-    val visible = entries.values.filter {
+    val adoptedVisible = entries.values.filter {
         it.id in region.entries && it.visibility in UIPlacementVisibility.ALL &&
-            AndroidHost in it.binding?.hosts.orEmpty() && AndroidHost in available[it.id]?.hosts.orEmpty()
+            AndroidHost in it.binding?.hosts.orEmpty() &&
+            (effectiveBucket != null || AndroidHost in available[it.id]?.hosts.orEmpty())
     }
-    val supported = visible.mapTo(hashSetOf()) { it.id }
+    val adoptedById = adoptedVisible.associateBy { it.id }
+    val merged = if (region.nativeVisibility.isEmpty()) {
+        adoptedVisible
+    } else {
+        // Released order is the base: adopted entries permute only within their own positions while unadopted
+        // shipped controls retain their released visibility and position.
+        val adoptedIds = adoptedById.keys
+        val orderedAdopted = accepted.fold(adoptedVisible) { current, bucket ->
+            val order = bucket.order?.distinct()?.filter(adoptedIds::contains)?.takeIf { it.size > 1 }
+                ?: return@fold current
+            val rank = order.withIndex().associate { it.value to it.index }
+            val sorted = current.filter { it.id in rank }.sortedBy { rank[it.id] }.iterator()
+            current.map { if (it.id in rank) sorted.next() else it }
+        }.iterator()
+        val releasedBase = region.entries.mapNotNull { id ->
+            when {
+                id in adoptedById -> orderedAdopted.next()
+                id in region.nativeVisibility -> UIPlacementEntry(id = id, visibility = region.nativeVisibility.getValue(id))
+                else -> null
+            }
+        }
+        releasedBase
+    }
+    val supported = adoptedById.keys
     val orders = accepted.mapNotNull { bucket ->
         bucket.order?.distinct()?.filter(supported::contains)?.takeIf { it.size > 1 }
     }
     val narrowest = accepted.asReversed()
     val projection = UIPlacementProjection(
-        entries = visible,
+        entries = merged,
         limit = narrowest.firstNotNullOfOrNull { it.limit },
         variant = narrowest.firstNotNullOfOrNull { it.variant?.takeIf(region.variants::contains) },
         orders = orders,
         entryChoices = entryChoices(region, form),
     )
-    return projection.copy(entries = projection.order(visible) { it.id })
+    return if (region.nativeVisibility.isEmpty()) projection.copy(entries = projection.order(merged) { it.id }) else projection
 }
 
 private fun UIPlacementSnapshot.entryChoices(region: UIPlacementRegion, form: UIPlacementFormFactor): Map<UIPlacementID, UIPlacementEntryChoices> {

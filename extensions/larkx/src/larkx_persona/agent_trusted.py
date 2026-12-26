@@ -24,7 +24,9 @@ MAX_AGENT_TRUSTED_PREFIXES_PER_RULE = 20
 MIN_TRUSTED_PREFIX_LEN = 2
 MAX_TRUSTED_PREFIX_LEN = 100
 
+AGENT_TRUSTED_WILDCARD_SENDER = "*"
 AGENT_TRUSTED_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]+$")
+AGENT_TRUSTED_SENDER_ID_RE = re.compile(r"^(\*|[A-Za-z0-9_.:-]+)$")
 TRUSTED_RULE_FIELDS = frozenset((
     "sender_id", "scope", "chat_id", "prefixes", "allow_mention", "require_mention", "allow_bot",
 ))
@@ -186,8 +188,16 @@ def normalize_agent_trusted_rules(values, suffix=""):
             raise ValueError(f"agent_trusted_rules[{index}] contains unknown field {unknown[0]!r}")
 
         sender_raw = raw.get("sender_id")
-        if not isinstance(sender_raw, str) or not sender_raw or len(sender_raw) > MAX_AGENT_TRUSTED_ID_LEN or not AGENT_TRUSTED_ID_RE.fullmatch(sender_raw):
-            raise ValueError(f"agent_trusted_rules[{index}].sender_id must be an exact ID without spaces or wildcards")
+        if (
+            not isinstance(sender_raw, str)
+            or not sender_raw
+            or len(sender_raw) > MAX_AGENT_TRUSTED_ID_LEN
+            or not AGENT_TRUSTED_SENDER_ID_RE.fullmatch(sender_raw)
+        ):
+            raise ValueError(
+                f'agent_trusted_rules[{index}].sender_id must be an exact ID or "*" without spaces or other wildcards'
+            )
+        is_wildcard_sender = sender_raw == AGENT_TRUSTED_WILDCARD_SENDER
 
         scope_raw = raw.get("scope")
         if not isinstance(scope_raw, str) or scope_raw not in AGENT_TRUSTED_SCOPES:
@@ -245,6 +255,14 @@ def normalize_agent_trusted_rules(values, suffix=""):
             allow_bot = allow_bot_raw
         else:
             raise ValueError(f"agent_trusted_rules[{index}].allow_bot must be a boolean")
+
+        if is_wildcard_sender:
+            if allow_mention:
+                raise ValueError(f'agent_trusted_rules[{index}] cannot enable allow_mention when sender_id is "*"')
+            if not require_mention:
+                raise ValueError(f'agent_trusted_rules[{index}] must enable require_mention when sender_id is "*"')
+            if allow_bot:
+                raise ValueError(f'agent_trusted_rules[{index}] cannot enable allow_bot when sender_id is "*"')
 
         sig = (
             sender_raw, scope_raw, chat_id, tuple(sorted(norm_prefixes)),

@@ -1000,3 +1000,91 @@ func TestNodeSessionRouterMetadataPersistsAndLatches(t *testing.T) {
 		t.Fatalf("late sequential %s != merged %s", la, lb)
 	}
 }
+
+func TestMergeNodeSessionOpeningFreezeAndOlderPeerCompatibility(t *testing.T) {
+	start := time.Date(2026, 12, 26, 0, 0, 0, 0, time.UTC)
+	rev1 := json.RawMessage(`{"version":1,"revision":1,"fixed_instructions":"v1","supervision_role":"side"}`)
+	rev1Refresh := json.RawMessage(`{"version":1,"revision":1,"fixed_instructions":"v1","supervision_role":"side","needs_refresh":true}`)
+	rev2 := json.RawMessage(`{"version":1,"revision":2,"fixed_instructions":"v2","supervision_role":"side"}`)
+
+	base := func(opening json.RawMessage) NodeSession {
+		return NodeSession{Launcher: "claude", Cwd: "/assistant", StartedAt: start, OpeningFreeze: opening}
+	}
+
+	cases := []struct {
+		name         string
+		older, newer NodeSession
+		want         string
+	}{
+		{
+			name:  "older peer omitting opening_freeze preserves stored record",
+			older: base(rev1),
+			newer: base(nil),
+			want:  string(rev1),
+		},
+		{
+			name:  "first write sets opening_freeze when older is nil",
+			older: base(nil),
+			newer: base(rev1),
+			want:  string(rev1),
+		},
+		{
+			name:  "higher revision wins forward",
+			older: base(rev1Refresh),
+			newer: base(rev2),
+			want:  string(rev2),
+		},
+		{
+			name:  "higher revision wins against stale lower revision",
+			older: base(rev2),
+			newer: base(rev1Refresh),
+			want:  string(rev2),
+		},
+		{
+			name:  "equal revision keeps needs_refresh true from older",
+			older: base(rev1Refresh),
+			newer: base(rev1),
+			want:  string(rev1Refresh),
+		},
+		{
+			name:  "equal revision takes needs_refresh true from newer",
+			older: base(rev1),
+			newer: base(rev1Refresh),
+			want:  string(rev1Refresh),
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dst := tc.older
+			MergeNodeSession(&dst, tc.newer)
+			if string(dst.OpeningFreeze) != tc.want {
+				t.Fatalf("MergeNodeSession OpeningFreeze = %s, want %s", dst.OpeningFreeze, tc.want)
+			}
+		})
+	}
+
+	// Older peer JSON compatibility:
+	// 1) An older node payload without opening_freeze decodes cleanly with OpeningFreeze == nil.
+	var fromOlderNode NodeSession
+	if err := json.Unmarshal([]byte(`{"launcher":"claude","cwd":"/assistant"}`), &fromOlderNode); err != nil {
+		t.Fatalf("unmarshal older node session: %v", err)
+	}
+	if len(fromOlderNode.OpeningFreeze) != 0 {
+		t.Fatalf("older node payload should decode nil OpeningFreeze, got %s", fromOlderNode.OpeningFreeze)
+	}
+	// 2) An older hub/peer struct unaware of opening_freeze ignores the extra field cleanly.
+	raw, err := json.Marshal(base(rev1))
+	if err != nil {
+		t.Fatalf("marshal session with opening_freeze: %v", err)
+	}
+	var olderHub struct {
+		Launcher string `json:"launcher"`
+		Cwd      string `json:"cwd"`
+	}
+	if err := json.Unmarshal(raw, &olderHub); err != nil {
+		t.Fatalf("older hub failed to ignore opening_freeze: %v", err)
+	}
+	if olderHub.Launcher != "claude" || olderHub.Cwd != "/assistant" {
+		t.Fatalf("older hub decoded %+v", olderHub)
+	}
+}
