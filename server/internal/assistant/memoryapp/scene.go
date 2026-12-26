@@ -95,7 +95,7 @@ func (e Entry) domain() string {
 	switch {
 	case e.record.OriginSpace == "health" || slices.Contains(e.record.Categories, "health") || slices.Contains(e.record.Subjects, "track:health"):
 		return "health"
-	case e.record.OriginSpace == "life" || slices.Contains(e.record.Subjects, "track:life") || slices.Contains(e.record.Subjects, "track:portrait"):
+	case slices.Contains(e.record.Subjects, "track:life") || slices.Contains(e.record.Subjects, "track:portrait"):
 		return "life"
 	case slices.Contains(e.record.Subjects, "track:work"):
 		return "work"

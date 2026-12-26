@@ -55,18 +55,20 @@ const (
 // Populated asynchronously from local cache; memory.entries reads only
 // immutable snapshots with zero RPCs.
 type WireSessionPlace struct {
-	Found     bool   `json:"found"`
-	LogicalID string `json:"logical_id,omitempty"`
-	Main      bool   `json:"main,omitempty"`
-	Space     string `json:"space,omitempty"`
-	Project   string `json:"project,omitempty"`
+	Found       bool   `json:"found"`
+	LogicalID   string `json:"logical_id,omitempty"`
+	Main        bool   `json:"main,omitempty"`
+	Space       string `json:"space,omitempty"`
+	SpaceDomain string `json:"space_domain,omitempty"`
+	Project     string `json:"project,omitempty"`
 }
 
-// WireConversationPlace holds the resolved Hub space and project slug for one
+// WireConversationPlace holds the resolved Hub space, space domain, and project slug for one
 // assistant conversation keyed by its bare conversation ID (without "chats/persona-").
 type WireConversationPlace struct {
-	Space   string `json:"space,omitempty"`
-	Project string `json:"project,omitempty"`
+	Space       string `json:"space,omitempty"`
+	SpaceDomain string `json:"space_domain,omitempty"`
+	Project     string `json:"project,omitempty"`
 }
 
 // WirePlaceIndex is an immutable snapshot of deterministic coordinate mappings

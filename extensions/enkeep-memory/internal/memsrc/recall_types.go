@@ -146,6 +146,8 @@ type RecallRequest struct {
 	// NowDay is an optional evaluation day (YYYY-MM-DD) for TTL checks;
 	// wire-invisible like other evaluation hooks.
 	NowDay string `json:"-"`
+	// SpaceDomains supplies Hub-resolved space->domain mappings (wire-invisible).
+	SpaceDomains map[string]string `json:"-"`
 }
 
 // RecallResponse is the unified recall result.

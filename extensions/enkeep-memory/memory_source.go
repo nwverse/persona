@@ -1517,6 +1517,12 @@ func (a *app) memoryPageCtx(ctx context.Context, p memsrc.Params) (memsrc.Result
 			return memsrc.Result{}, memsrc.Counts{}, err
 		}
 	}
+	a.observeSpaceDomain(p.Space, p.Domain)
+	if len(p.SpaceDomains) == 0 {
+		p.SpaceDomains = memsrc.EffectiveSpaceDomains(a.spaceDomainsSnapshot(), p.Space, p.Domain)
+	} else {
+		p.SpaceDomains = memsrc.EffectiveSpaceDomains(p.SpaceDomains, p.Space, p.Domain)
+	}
 	// Order matters: load auditEpoch and memGen before Snapshot() and claims/wire
 	// flags so concurrent Publish/UpdateConfig invalidations strictly outrank
 	// in-flight reads and never allow a stale request to poison any cache.

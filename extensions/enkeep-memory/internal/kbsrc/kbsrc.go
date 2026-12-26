@@ -90,8 +90,11 @@ type Meta struct {
 	Code string `json:"code,omitempty"`
 	// Space is the assistant space the unit was said in ("": the main space): entries from it carry it as their
 	// origin space, with the space's default categories (0.2.0-beta.40).
-	Space  string `json:"space,omitempty"`
-	Origin string `json:"origin,omitempty"`
+	Space string `json:"space,omitempty"`
+	// SpaceDomain is the Hub-resolved memory domain of Space ("work", "life", "health", "general");
+	// empty for main space or older hubs that omit space_domain.
+	SpaceDomain string `json:"space_domain,omitempty"`
+	Origin      string `json:"origin,omitempty"`
 	// Single-file entity fields (docs, meetings, events) and recording provenance/version fields.
 	Title          string    `json:"title,omitempty"`
 	URL            string    `json:"url,omitempty"`

@@ -80,11 +80,12 @@ func (f hubWireSessionPlacesFetcher) FetchSessionPlaces(ctx context.Context, ids
 			continue
 		}
 		out[it.ID] = memsrc.WireSessionPlace{
-			Found:     it.Found,
-			LogicalID: it.LogicalID,
-			Main:      it.Main,
-			Space:     it.Space,
-			Project:   it.Project,
+			Found:       it.Found,
+			LogicalID:   it.LogicalID,
+			Main:        it.Main,
+			Space:       it.Space,
+			SpaceDomain: it.SpaceDomain,
+			Project:     it.Project,
 		}
 	}
 	return out, nil
@@ -288,8 +289,9 @@ func loadWirePlacesSidecarStatusAt(dir string, now time.Time) (*wirePlacesSideca
 				continue
 			}
 			clean.Conversations[k] = memsrc.WireConversationPlace{
-				Space:   v.Space,
-				Project: v.Project,
+				Space:       v.Space,
+				SpaceDomain: v.SpaceDomain,
+				Project:     v.Project,
 			}
 		}
 	}
@@ -300,11 +302,12 @@ func loadWirePlacesSidecarStatusAt(dir string, now time.Time) (*wirePlacesSideca
 				continue
 			}
 			clean.Sessions[k] = memsrc.WireSessionPlace{
-				Found:     v.Found,
-				LogicalID: v.LogicalID,
-				Main:      v.Main,
-				Space:     v.Space,
-				Project:   v.Project,
+				Found:       v.Found,
+				LogicalID:   v.LogicalID,
+				Main:        v.Main,
+				Space:       v.Space,
+				SpaceDomain: v.SpaceDomain,
+				Project:     v.Project,
 			}
 		}
 	}
@@ -472,6 +475,7 @@ func (a *app) openWirePlaces(dir string, st *store.State) {
 	a.wirePlaces.indexGen++
 	gen := a.wirePlaces.indexGen
 	a.wirePlaces.mu.Unlock()
+	a.mergeSpaceDomainsFromSidecar(sc)
 
 	idx := memsrc.BuildWirePlaceIndex(stateProjects, nil, sc.Sessions, sc.Conversations)
 	a.publishWirePlaceIndex(gen, idx)
@@ -959,8 +963,9 @@ func (a *app) executeWirePlacesRefresh(
 				continue
 			}
 			next := memsrc.WireConversationPlace{
-				Space:   cp.Space,
-				Project: cp.Project,
+				Space:       cp.Space,
+				SpaceDomain: cp.SpaceDomain,
+				Project:     cp.Project,
 			}
 			if prev, exists := a.wirePlaces.cache.Conversations[cp.ID]; !exists || prev != next {
 				a.wirePlaces.cache.Conversations[cp.ID] = next
@@ -1010,6 +1015,7 @@ func (a *app) executeWirePlacesRefresh(
 	a.wirePlaces.indexGen++
 	gen = a.wirePlaces.indexGen
 	a.wirePlaces.mu.Unlock()
+	a.mergeSpaceDomainsFromSidecar(snapSidecar)
 
 	if sidecarToSave != nil && !a.readOnly {
 		a.wirePlaces.saveMu.Lock()

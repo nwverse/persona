@@ -115,3 +115,59 @@ func TestRunAddsConversationSpaceAndProject(t *testing.T) {
 		}
 	}
 }
+
+func TestRunAndSessionPlacesEmitSpaceDomain(t *testing.T) {
+	now := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	list := []proto.Session{
+		{SessionID: "conv-main", UpdatedAt: now},
+		{SessionID: "conv-life-unset", UpdatedAt: now},
+		{SessionID: "conv-life-explicit", UpdatedAt: now},
+		{SessionID: "conv-leader", UpdatedAt: now},
+	}
+	domainBySpace := map[string]string{
+		"life-space": "work",
+		"family-hub": "life",
+	}
+	o := pageOptions(now.Add(-time.Hour), time.Time{}, 10, 0)
+	o.main = "conv-main"
+	o = o.Places(func(_ context.Context, _ []string) (map[string]string, map[string]string) {
+		return map[string]string{
+			"conv-main":          "",
+			"conv-life-unset":    "life-space",
+			"conv-life-explicit": "family-hub",
+			"conv-leader":        "",
+		}, map[string]string{"conv-leader": "proj-alpha"}
+	}).SpaceDomain(func(_ context.Context, space string) string {
+		return domainBySpace[space]
+	})
+
+	res := Run(t.Context(), o, list)
+	want := map[string]string{
+		"conv-main":          "",
+		"conv-life-unset":    "work",
+		"conv-life-explicit": "life",
+		"conv-leader":        "",
+	}
+	for _, it := range res.Items {
+		if it.SpaceDomain != want[it.ID] {
+			t.Errorf("Run %s: space_domain = %q, want %q", it.ID, it.SpaceDomain, want[it.ID])
+		}
+	}
+
+	// Next-turn domain change takes effect immediately on subsequent reads.
+	domainBySpace["life-space"] = "life"
+	places, err := o.SessionPlaces(t.Context(), sessionIDs("conv-main", "conv-life-unset", "conv-leader"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantPlaces := map[string]string{
+		"conv-main":       "",
+		"conv-life-unset": "life",
+		"conv-leader":     "",
+	}
+	for _, it := range places.Items {
+		if it.SpaceDomain != wantPlaces[it.ID.String()] {
+			t.Errorf("SessionPlaces %s: space_domain = %q, want %q", it.ID, it.SpaceDomain, wantPlaces[it.ID.String()])
+		}
+	}
+}

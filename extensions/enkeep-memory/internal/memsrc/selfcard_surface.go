@@ -522,6 +522,7 @@ func pageWithSelfCardSurface(ctx context.Context, st *store.State, base *poolBas
 	}
 
 	renderCtx := newPageRenderCtx(base)
+	renderCtx.spaceDomains = EffectiveSpaceDomains(p.SpaceDomains, p.Space, p.Domain)
 	if from == nil || from.S {
 		startStand := 0
 		if from != nil {

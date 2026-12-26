@@ -190,24 +190,34 @@ func deriveWireLayer(st *store.State, e *entry.Entry, x Entry) string {
 // deriveWireDomain maps a curated entry or synthetic wire Entry to the closed
 // 4-value Contract 2 domain vocabulary (work | life | health | general).
 func deriveWireDomain(e *entry.Entry, x Entry) string {
+	return deriveWireDomainWithSpaces(e, x, nil)
+}
+
+func deriveWireDomainWithSpaces(e *entry.Entry, x Entry, spaceDomains map[string]string) string {
 	if e != nil {
-		switch strings.ToLower(strings.TrimSpace(e.Domain)) {
-		case entry.Work:
-			return WireDomainWork
-		case WireDomainHealth:
-			return WireDomainHealth
-		case entry.Life:
-			if hasHealthEntryCategories(e.Categories) || hasHealthCategoryOrSubject(x.Categories, x.Subjects) {
-				return WireDomainHealth
-			}
-			return WireDomainLife
-		}
-		if hasHealthEntryCategories(e.Categories) {
+		if strings.EqualFold(strings.TrimSpace(e.Domain), WireDomainHealth) || hasHealthEntryCategories(e.Categories) {
 			return WireDomainHealth
 		}
 	}
 	if hasHealthCategoryOrSubject(x.Categories, x.Subjects) {
 		return WireDomainHealth
+	}
+	origin := validSpace(x.OriginSpace)
+	if origin == "" && e != nil {
+		origin = validSpace(e.OriginSpace)
+	}
+	if origin != "" {
+		if dom, auth := ResolveSpaceDomain(origin, spaceDomains); auth && dom != "" {
+			return dom
+		}
+	}
+	if e != nil {
+		switch strings.ToLower(strings.TrimSpace(e.Domain)) {
+		case entry.Work:
+			return WireDomainWork
+		case entry.Life:
+			return WireDomainLife
+		}
 	}
 	hasWork, hasLife := false, false
 	for _, s := range x.Subjects {
@@ -362,11 +372,19 @@ func cleanWireTopicToken(raw string) string {
 // SpeakerVerified remains nil by default (omitted on wire) unless explicitly
 // set by a caller or downstream stance layer.
 func enrichContract2WireEntry(st *store.State, x Entry, e *entry.Entry, last string) Entry {
+	return enrichContract2WireEntryWithSpaces(st, x, e, last, nil)
+}
+
+func enrichContract2WireEntryWithSpaces(st *store.State, x Entry, e *entry.Entry, last string, spaceDomains map[string]string) Entry {
 	if x.Layer == "" {
 		x.Layer = deriveWireLayer(st, e, x)
 	}
 	if x.Domain == "" {
-		x.Domain = deriveWireDomain(e, x)
+		x.Domain = deriveWireDomainWithSpaces(e, x, spaceDomains)
+	} else if origin := validSpace(x.OriginSpace); origin != "" && !strings.EqualFold(x.Domain, WireDomainHealth) {
+		if dom, auth := ResolveSpaceDomain(origin, spaceDomains); auth && dom != "" {
+			x.Domain = dom
+		}
 	}
 	if x.Topic == "" {
 		x.Topic = deriveWireTopic(e, x)
@@ -596,6 +614,7 @@ func cheapBaseItemMayMatchScene(st *store.State, ci compactItem, p Params) bool 
 	if !p.HasSceneParams() {
 		return true
 	}
+	spaceDomains := EffectiveSpaceDomains(p.SpaceDomains, p.Space, p.Domain)
 	var e *entry.Entry
 	var x Entry
 	if ci.cx != nil {
@@ -603,8 +622,9 @@ func cheapBaseItemMayMatchScene(st *store.State, ci compactItem, p Params) bool 
 	} else if ci.e != nil {
 		e = ci.e
 		x = Entry{
-			ID:    e.ID,
-			Facet: string(e.Facet),
+			ID:          e.ID,
+			Facet:       string(e.Facet),
+			OriginSpace: validSpace(e.OriginSpace),
 		}
 	} else {
 		return true
@@ -628,7 +648,11 @@ func cheapBaseItemMayMatchScene(st *store.State, ci compactItem, p Params) bool 
 	if wantDom := strings.ToLower(strings.TrimSpace(p.Domain)); wantDom != "" {
 		gotDom := x.Domain
 		if gotDom == "" {
-			gotDom = deriveWireDomain(e, x)
+			gotDom = deriveWireDomainWithSpaces(e, x, spaceDomains)
+		} else if origin := validSpace(x.OriginSpace); origin != "" && !strings.EqualFold(gotDom, WireDomainHealth) {
+			if dom, auth := ResolveSpaceDomain(origin, spaceDomains); auth && dom != "" {
+				gotDom = dom
+			}
 		}
 		switch wantDom {
 		case WireDomainGeneral:

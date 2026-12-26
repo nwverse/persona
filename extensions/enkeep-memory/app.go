@@ -228,6 +228,11 @@ type app struct {
 	// wirePlaces keeps the persisted wire-places-cache.json copy and singleflight
 	// async refresher for WirePlaceIndex snapshots (wire_places_cache.go).
 	wirePlaces wirePlacesState
+	// spaceDomainsMu protects spaceDomains, the Hub-resolved space->domain registry
+	// learned from assistant.conversations, assistant.session_places, and live
+	// memory.entries / memory.recall / memory.tension_brief requests.
+	spaceDomainsMu sync.RWMutex
+	spaceDomains   map[string]string
 	// tensionBrief holds lock-free lazy read-only snapshots and concurrency bounds for memory.tension_brief.
 	tensionBrief tensionBriefState
 	// recallIndex is the bounded value-free hot projection backing memory.recall.

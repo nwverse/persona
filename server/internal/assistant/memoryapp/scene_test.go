@@ -240,12 +240,20 @@ func TestMemoryWorkRequiresEvidenceForLegacyEntries(t *testing.T) {
 		{wire.MemoryEntry{Subjects: []string{"track:life", "project:alpha"}}, false},
 		{wire.MemoryEntry{Domain: "health", Layer: "interaction_rule"}, false},
 		{wire.MemoryEntry{Domain: "life", OriginSpace: "team"}, false},
+		{wire.MemoryEntry{OriginSpace: "life"}, false},
 		{wire.MemoryEntry{Subjects: []string{"project:alpha"}}, true},
 		{wire.MemoryEntry{Subjects: []string{"project:beta"}}, false},
 	} {
 		if s.Includes(Entry{record: tc.row}) != tc.want {
 			t.Fatal(tc)
 		}
+	}
+	lifeSlugWork := NewScene("life", "work", nil, "track")
+	if !lifeSlugWork.Includes(Entry{record: wire.MemoryEntry{OriginSpace: "life"}}) {
+		t.Fatal("work scene for space slug 'life' must include its own entry without guessing domain=life from slug")
+	}
+	if !lifeSlugWork.Includes(Entry{record: wire.MemoryEntry{OriginSpace: "life", Domain: "work"}}) {
+		t.Fatal("work scene for space slug 'life' must include explicit domain=work entry")
 	}
 	for _, tc := range []struct {
 		kind proto.AssistantEntryPlaceKind

@@ -160,12 +160,17 @@ func (a *app) memoryRecall(ctx context.Context, raw json.RawMessage) (any, error
 		return nil, &ext.Error{Code: "invalid", Message: "max_bytes out of range"}
 	}
 
+	a.observeSpaceDomain(req.Space, req.Domain)
+	spaceDomains := memsrc.EffectiveSpaceDomains(a.spaceDomainsSnapshot(), req.Space, req.Domain)
+	req.SpaceDomains = spaceDomains
+	wantSpaceFP := memsrc.SpaceDomainsFingerprint(spaceDomains)
+
 	idx := a.recallIndex.Load()
-	if idx == nil || !idx.IncludesSidecars() {
-		// Lazy bounded build (or one-time upgrade of a startup state-only cache)
-		// from the current published snapshot and read-only sidecars so the
-		// method works consistently before or after the first Publish worker run.
-		if built := a.buildRecallIndexFromSnapshot(); built != nil {
+	if idx == nil || !idx.IncludesSidecars() || idx.SpaceDomainsFP() != wantSpaceFP {
+		// Lazy bounded build (or rebuild when Hub space domains change) from the
+		// current published snapshot and read-only sidecars so domain changes take
+		// effect on the very next turn.
+		if built := a.buildRecallIndexFromSnapshotWithSpaceDomains(spaceDomains); built != nil {
 			idx = built
 			a.recallIndex.Store(idx)
 		}
@@ -186,8 +191,11 @@ func (a *app) memoryRecall(ctx context.Context, raw json.RawMessage) (any, error
 		memGen := a.memCacheGeneration()
 		if snap := a.c.Live.Snapshot(); snap != nil && snap.State != nil {
 			liveIn, stancesGen := a.recallProjectionInputs(a.effectiveState(snap.State))
+			liveIn.SpaceDomains = spaceDomains
 			derived := a.recallDerivedFor(liveIn, stancesGen, memGen)
-			liveExtras, corpusStats = queryLiveRecallCandidatesWithDerived(ctx, liveIn, derived, req, memsrc.DefaultRecallIndexOptions())
+			liveOpts := memsrc.DefaultRecallIndexOptions()
+			liveOpts.SpaceDomains = spaceDomains
+			liveExtras, corpusStats = queryLiveRecallCandidatesWithDerived(ctx, liveIn, derived, req, liveOpts)
 		}
 	}
 
@@ -271,12 +279,13 @@ func (a *app) newRecallFeedback(req memsrc.RecallRequest, resp memsrc.RecallResp
 // RecallProjectionInputs bundles the read-only state and published sidecar
 // snapshots projected into the single unified recall index.
 type RecallProjectionInputs struct {
-	State      *store.State
-	Overview   *overview.State
-	Portrait   *portrait.Portrait
-	Ledger     *ledger.State
-	Stances    []entry.StanceExportView
-	Tombstones []entry.LineageTombstone
+	State        *store.State
+	Overview     *overview.State
+	Portrait     *portrait.Portrait
+	Ledger       *ledger.State
+	Stances      []entry.StanceExportView
+	Tombstones   []entry.LineageTombstone
+	SpaceDomains map[string]string
 }
 
 type recallSnapshotKey struct {
@@ -289,6 +298,7 @@ type recallSnapshotKey struct {
 	stancesGen     uint64
 	memGen         uint64
 	tombstonesHash [32]byte
+	spaceDomainsFP string
 }
 
 type recallSnapshotDerived struct {
@@ -321,7 +331,7 @@ func buildRecallSnapshotDerived(in RecallProjectionInputs, key recallSnapshotKey
 	if len(sidecars) > 0 {
 		sidecarCls = make([]memsrc.RecallPrivacyClass, len(sidecars))
 		for i, s := range sidecars {
-			sidecarCls[i] = memsrc.ClassifyRecallSourcePrivacy(s)
+			sidecarCls[i] = memsrc.ClassifyRecallSourcePrivacyWithSpaceDomains(s, in.SpaceDomains)
 		}
 	}
 	return &recallSnapshotDerived{
@@ -343,6 +353,7 @@ func (a *app) recallDerivedFor(in RecallProjectionInputs, stancesGen, memGen uin
 		stancesGen:     stancesGen,
 		memGen:         memGen,
 		tombstonesHash: tombstonesDigest(in.Tombstones),
+		spaceDomainsFP: memsrc.SpaceDomainsFingerprint(in.SpaceDomains),
 	}
 	if len(in.Stances) > 0 {
 		key.stancesPtr = &in.Stances[0]
@@ -361,8 +372,9 @@ func (a *app) recallDerivedFor(in RecallProjectionInputs, stancesGen, memGen uin
 
 func (a *app) recallProjectionInputs(st *store.State) (RecallProjectionInputs, uint64) {
 	in := RecallProjectionInputs{
-		State:      st,
-		Tombstones: a.sharedRejectedLineages(),
+		State:        st,
+		Tombstones:   a.sharedRejectedLineages(),
+		SpaceDomains: a.spaceDomainsSnapshot(),
 	}
 	if a == nil {
 		return in, 0
@@ -384,6 +396,10 @@ func (a *app) recallProjectionInputs(st *store.State) (RecallProjectionInputs, u
 // buildRecallIndexFromSnapshot projects the current published state and
 // read-only sidecars through the six gates. It never mutates state or cold data.
 func (a *app) buildRecallIndexFromSnapshot() *memsrc.RecallIndex {
+	return a.buildRecallIndexFromSnapshotWithSpaceDomains(a.spaceDomainsSnapshot())
+}
+
+func (a *app) buildRecallIndexFromSnapshotWithSpaceDomains(spaceDomains map[string]string) *memsrc.RecallIndex {
 	if a == nil || a.c == nil || a.c.Live == nil {
 		return nil
 	}
@@ -395,7 +411,9 @@ func (a *app) buildRecallIndexFromSnapshot() *memsrc.RecallIndex {
 	st := a.effectiveState(snap.State)
 	opts := memsrc.DefaultRecallIndexOptions()
 	opts.IncludesSidecars = true
+	opts.SpaceDomains = spaceDomains
 	in, stancesGen := a.recallProjectionInputs(st)
+	in.SpaceDomains = spaceDomains
 	return buildRecallIndexWithDerived(in, a.recallDerivedFor(in, stancesGen, memGen), opts)
 }
 
@@ -406,9 +424,12 @@ func (a *app) rebuildRecallIndexAfterPublish(st *store.State) {
 		return
 	}
 	memGen := a.memCacheGeneration()
+	spaceDomains := a.spaceDomainsSnapshot()
 	opts := memsrc.DefaultRecallIndexOptions()
 	opts.IncludesSidecars = true
+	opts.SpaceDomains = spaceDomains
 	in, stancesGen := a.recallProjectionInputs(st)
+	in.SpaceDomains = spaceDomains
 	idx := buildRecallIndexWithDerived(in, a.recallDerivedFor(in, stancesGen, memGen), opts)
 	if idx != nil {
 		a.recallIndex.Store(idx)
@@ -515,7 +536,7 @@ func buildRecallIndexWithDerived(in RecallProjectionInputs, derived *recallSnaps
 				(e.Inferred || e.ReportedOnly || (e.Part != "" && e.Part != entry.PartFact && e.Part != entry.PartCommitment)) {
 				continue
 			}
-			src := recallSourceFromEntryWithLookup(in.State, e, derived.entityNames, derived.excluded)
+			src := recallSourceFromEntryWithLookup(in.State, e, derived.entityNames, derived.excluded, opts.SpaceDomains)
 			if e.Deleted || e.MergedInto != "" {
 				src.Tombstoned = true
 			}
@@ -534,21 +555,21 @@ func collectRecallSidecarSources(in RecallProjectionInputs, entityNames map[stri
 	if in.State != nil {
 		out = append(out, recallSourcesFromContactsAndGraph(in.State, entityNames, excluded, in.Tombstones)...)
 	}
-	out = append(out, recallSourcesFromOverview(in.Overview, in.Tombstones)...)
-	out = append(out, recallSourcesFromPortrait(in.Portrait, in.Tombstones)...)
-	out = append(out, recallSourcesFromLedger(in.Ledger, in.Tombstones)...)
-	out = append(out, recallSourcesFromStances(in.Stances, in.Tombstones)...)
+	out = append(out, recallSourcesFromOverview(in.Overview, in.Tombstones, in.SpaceDomains)...)
+	out = append(out, recallSourcesFromPortrait(in.Portrait, in.Tombstones, in.SpaceDomains)...)
+	out = append(out, recallSourcesFromLedger(in.Ledger, in.Tombstones, in.SpaceDomains)...)
+	out = append(out, recallSourcesFromStances(in.Stances, in.Tombstones, in.SpaceDomains)...)
 	return out
 }
 
 func recallSourceFromEntry(st *store.State, e *entry.Entry) memsrc.RecallSource {
 	excluded := excludedContactRefs(st)
-	return recallSourceFromEntryWithLookup(st, e, buildRecallEntityNameLookup(st, excluded), excluded)
+	return recallSourceFromEntryWithLookup(st, e, buildRecallEntityNameLookup(st, excluded), excluded, nil)
 }
 
 // classifySingleEntryPrivacy delegates directly to memsrc.ClassifyRecallPrivacy
 // using stack-backed buffers so 60k-entry live scans allocate zero heap per entry.
-func classifySingleEntryPrivacy(e *entry.Entry, entityNames map[string][]string) memsrc.RecallPrivacyClass {
+func classifySingleEntryPrivacy(e *entry.Entry, entityNames map[string][]string, spaceDomains map[string]string) memsrc.RecallPrivacyClass {
 	if e == nil {
 		return memsrc.RecallPrivacyPublicOrWork
 	}
@@ -589,13 +610,17 @@ func classifySingleEntryPrivacy(e *entry.Entry, entityNames map[string][]string)
 	if len(e.AntiPatterns) > 0 {
 		texts = append(texts, e.AntiPatterns...)
 	}
-	return memsrc.ClassifyRecallPrivacy(memsrc.RecallPrivacyInput{Domain: e.Domain, Categories: cats, OriginSpaces: spaces, Entities: ents, Texts: texts})
+	return memsrc.ClassifyRecallPrivacy(memsrc.RecallPrivacyInput{Domain: e.Domain, Categories: cats, OriginSpaces: spaces, Entities: ents, Texts: texts, SpaceDomains: spaceDomains})
 }
 
 // classifyEntryPrivacy returns the strictest privacy tier across e and all live,
 // non-excluded-contact direct members.
 func classifyEntryPrivacy(st *store.State, e *entry.Entry, entityNames map[string][]string, excluded excludedContactSet) memsrc.RecallPrivacyClass {
-	cls := classifySingleEntryPrivacy(e, entityNames)
+	return classifyEntryPrivacyWithSpaceDomains(st, e, entityNames, excluded, nil)
+}
+
+func classifyEntryPrivacyWithSpaceDomains(st *store.State, e *entry.Entry, entityNames map[string][]string, excluded excludedContactSet, spaceDomains map[string]string) memsrc.RecallPrivacyClass {
+	cls := classifySingleEntryPrivacy(e, entityNames, spaceDomains)
 	if cls == memsrc.RecallPrivacyBlock || e == nil || len(e.Members) == 0 || st == nil {
 		return cls
 	}
@@ -604,7 +629,7 @@ func classifyEntryPrivacy(st *store.State, e *entry.Entry, entityNames map[strin
 		if me == nil || !me.Live() || excluded.matchEntry(me) {
 			continue
 		}
-		if mcls := classifySingleEntryPrivacy(me, entityNames); mcls > cls {
+		if mcls := classifySingleEntryPrivacy(me, entityNames, spaceDomains); mcls > cls {
 			cls = mcls
 			if cls == memsrc.RecallPrivacyBlock {
 				return cls
@@ -636,7 +661,7 @@ func entryResolvedEvidence(st *store.State, e *entry.Entry, excluded excludedCon
 	return merged
 }
 
-func recallSourceFromEntryWithLookup(st *store.State, e *entry.Entry, entityNames map[string][]string, excluded excludedContactSet) memsrc.RecallSource {
+func recallSourceFromEntryWithLookup(st *store.State, e *entry.Entry, entityNames map[string][]string, excluded excludedContactSet, spaceDomains map[string]string) memsrc.RecallSource {
 	bodyText := strings.TrimSpace(e.Text)
 	if e.User != nil && strings.TrimSpace(e.User.Text) != "" {
 		bodyText = strings.TrimSpace(e.User.Text)
@@ -658,8 +683,8 @@ func recallSourceFromEntryWithLookup(st *store.State, e *entry.Entry, entityName
 	if e.Sensitive != "" {
 		cats = append(cats, e.Sensitive)
 	}
-	cls := classifyEntryPrivacy(st, e, entityNames, excluded)
-	dom := memsrc.RecallPrivacyToWireDomain(e.Domain, cls)
+	cls := classifyEntryPrivacyWithSpaceDomains(st, e, entityNames, excluded, spaceDomains)
+	dom := memsrc.RecallPrivacyToWireDomain(memsrc.EffectiveEntryDomain(e.Domain, e.OriginSpace, spaceDomains), cls)
 
 	src := memsrc.RecallSource{
 		ID:           e.ID,
@@ -1206,7 +1231,7 @@ func recallSourcesFromContactsAndGraph(st *store.State, entityNames map[string][
 	return out
 }
 
-func recallSourcesFromOverview(ov *overview.State, tombstones []entry.LineageTombstone) []memsrc.RecallSource {
+func recallSourcesFromOverview(ov *overview.State, tombstones []entry.LineageTombstone, spaceDomains map[string]string) []memsrc.RecallSource {
 	if ov == nil || len(ov.Patterns) == 0 {
 		return nil
 	}
@@ -1227,7 +1252,7 @@ func recallSourcesFromOverview(ov *overview.State, tombstones []entry.LineageTom
 			continue
 		}
 		cats := append(append(append([]string(nil), p.Categories...), p.Subjects...), p.Dimension)
-		cls := memsrc.ClassifyRecallPrivacy(memsrc.RecallPrivacyInput{Categories: cats, OriginSpaces: []string{p.OriginSpace}, Texts: []string{text, p.Situation, p.Choice}})
+		cls := memsrc.ClassifyRecallPrivacy(memsrc.RecallPrivacyInput{Categories: cats, OriginSpaces: []string{p.OriginSpace}, Texts: []string{text, p.Situation, p.Choice}, SpaceDomains: spaceDomains})
 		if cls == memsrc.RecallPrivacyBlock {
 			continue
 		}
@@ -1241,7 +1266,7 @@ func recallSourcesFromOverview(ov *overview.State, tombstones []entry.LineageTom
 		case overview.KindProfileCore:
 			kind = memsrc.RecallKindPersonProfile
 		}
-		dom := memsrc.RecallPrivacyToWireDomain("", cls)
+		dom := memsrc.RecallPrivacyToWireDomain(memsrc.EffectiveEntryDomain("", p.OriginSpace, spaceDomains), cls)
 		ents := make([]string, 0, len(p.Subjects)+3)
 		ents = append(ents, p.Subjects...)
 		if p.Dimension != "" {
@@ -1278,7 +1303,7 @@ func recallSourcesFromOverview(ov *overview.State, tombstones []entry.LineageTom
 	return out
 }
 
-func recallSourcesFromPortrait(pt *portrait.Portrait, tombstones []entry.LineageTombstone) []memsrc.RecallSource {
+func recallSourcesFromPortrait(pt *portrait.Portrait, tombstones []entry.LineageTombstone, spaceDomains map[string]string) []memsrc.RecallSource {
 	if pt == nil || len(pt.Sections) == 0 {
 		return nil
 	}
@@ -1298,7 +1323,7 @@ func recallSourcesFromPortrait(pt *portrait.Portrait, tombstones []entry.Lineage
 				continue
 			}
 			cats := append(append([]string{dim}, cl.Categories...), cl.Subjects...)
-			cls := memsrc.ClassifyRecallPrivacy(memsrc.RecallPrivacyInput{Domain: defaultDom, Categories: cats, OriginSpaces: []string{cl.OriginSpace}, Texts: []string{text}})
+			cls := memsrc.ClassifyRecallPrivacy(memsrc.RecallPrivacyInput{Domain: defaultDom, Categories: cats, OriginSpaces: []string{cl.OriginSpace}, Texts: []string{text}, SpaceDomains: spaceDomains})
 			if cls == memsrc.RecallPrivacyBlock {
 				continue
 			}
@@ -1306,7 +1331,7 @@ func recallSourcesFromPortrait(pt *portrait.Portrait, tombstones []entry.Lineage
 			if len(tombstones) > 0 && matchesAnyLineageTombstone(lineage, cl.EvidenceIDs, []string{text}, tombstones) {
 				continue
 			}
-			dom := memsrc.RecallPrivacyToWireDomain(defaultDom, cls)
+			dom := memsrc.RecallPrivacyToWireDomain(memsrc.EffectiveEntryDomain(defaultDom, cl.OriginSpace, spaceDomains), cls)
 			ents := make([]string, 0, len(cl.Subjects)+2)
 			ents = append(ents, cl.Subjects...)
 			ents = append(ents, "dim:"+dim)
@@ -1338,7 +1363,7 @@ func recallSourcesFromPortrait(pt *portrait.Portrait, tombstones []entry.Lineage
 	return out
 }
 
-func recallSourcesFromLedger(led *ledger.State, tombstones []entry.LineageTombstone) []memsrc.RecallSource {
+func recallSourcesFromLedger(led *ledger.State, tombstones []entry.LineageTombstone, spaceDomains map[string]string) []memsrc.RecallSource {
 	if led == nil || len(led.Rules) == 0 {
 		return nil
 	}
@@ -1367,7 +1392,7 @@ func recallSourcesFromLedger(led *ledger.State, tombstones []entry.LineageTombst
 			rawDom = memsrc.WireDomainWork
 		}
 		cats := append(append(append([]string(nil), r.Categories...), r.Subjects...), r.ScenarioTags...)
-		cls := memsrc.ClassifyRecallPrivacy(memsrc.RecallPrivacyInput{Domain: rawDom, Categories: cats, OriginSpaces: []string{r.OriginSpace}, Texts: []string{text, r.Situation}})
+		cls := memsrc.ClassifyRecallPrivacy(memsrc.RecallPrivacyInput{Domain: rawDom, Categories: cats, OriginSpaces: []string{r.OriginSpace}, Texts: []string{text, r.Situation}, SpaceDomains: spaceDomains})
 		if cls == memsrc.RecallPrivacyBlock {
 			continue
 		}
@@ -1378,7 +1403,7 @@ func recallSourcesFromLedger(led *ledger.State, tombstones []entry.LineageTombst
 		if r.Kind == ledger.KindPrinciple {
 			kind = memsrc.RecallKindStanceTension
 		}
-		dom := memsrc.RecallPrivacyToWireDomain(rawDom, cls)
+		dom := memsrc.RecallPrivacyToWireDomain(memsrc.EffectiveEntryDomain(rawDom, r.OriginSpace, spaceDomains), cls)
 		ents := make([]string, 0, len(r.Subjects)+len(r.ScenarioTags)+3)
 		ents = append(ents, r.Subjects...)
 		ents = append(ents, r.ScenarioTags...)
@@ -1422,7 +1447,7 @@ func recallSourcesFromLedger(led *ledger.State, tombstones []entry.LineageTombst
 // recallSourcesFromStances projects only published, active, non-superseded
 // StanceExportView records from the immutable curator snapshot (respecting
 // stance_layer off|shadow|on without reading stances-state.json from disk).
-func recallSourcesFromStances(views []entry.StanceExportView, tombstones []entry.LineageTombstone) []memsrc.RecallSource {
+func recallSourcesFromStances(views []entry.StanceExportView, tombstones []entry.LineageTombstone, spaceDomains map[string]string) []memsrc.RecallSource {
 	if len(views) == 0 {
 		return nil
 	}
@@ -1463,14 +1488,14 @@ func recallSourcesFromStances(views []entry.StanceExportView, tombstones []entry
 				spaces = append(spaces, pl.ID, pl.Name)
 			}
 		}
-		cls := memsrc.ClassifyRecallPrivacy(memsrc.RecallPrivacyInput{Domain: v.Domain, Categories: v.Subjects, OriginSpaces: spaces, Texts: []string{text, v.Topic}})
+		cls := memsrc.ClassifyRecallPrivacy(memsrc.RecallPrivacyInput{Domain: v.Domain, Categories: v.Subjects, OriginSpaces: spaces, Texts: []string{text, v.Topic}, SpaceDomains: spaceDomains})
 		if cls == memsrc.RecallPrivacyBlock {
 			continue
 		}
 		if len(tombstones) > 0 && matchesAnyLineageTombstone(v.ID, nil, []string{text, summary}, tombstones) {
 			continue
 		}
-		dom := memsrc.RecallPrivacyToWireDomain(v.Domain, cls)
+		dom := memsrc.RecallPrivacyToWireDomain(memsrc.EffectiveEntryDomain(v.Domain, v.OriginSpace, spaceDomains), cls)
 		tt := "open_deliberation"
 		if dom == memsrc.WireDomainLife {
 			tt = "personal_affair"
@@ -1712,7 +1737,7 @@ func queryLiveRecallCandidatesWithDerived(ctx context.Context, in RecallProjecti
 			if scanned&1023 == 0 && ctx != nil && ctx.Err() != nil {
 				return nil, nil
 			}
-			if !liveEligibleEntry(in.State, e, derived.entityNames, derived.excluded, allowLife) {
+			if !liveEligibleEntry(in.State, e, derived.entityNames, derived.excluded, allowLife, opts.SpaceDomains) {
 				continue
 			}
 			totalDocs++
@@ -1861,7 +1886,7 @@ func queryLiveRecallCandidatesWithDerived(ctx context.Context, in RecallProjecti
 	seen := make(map[string]bool, topN+len(wantIDs))
 	if in.State != nil && topN > 0 {
 		for _, h := range winSlice {
-			src := recallSourceFromEntryWithLookup(in.State, h.e, derived.entityNames, derived.excluded)
+			src := recallSourceFromEntryWithLookup(in.State, h.e, derived.entityNames, derived.excluded, opts.SpaceDomains)
 			if len(in.Tombstones) > 0 && matchesAnyLineageTombstone(h.e.LedgerRef, evidenceIDs(in.State, h.e, derived.excluded), entryTexts(h.e), in.Tombstones) {
 				src.Tombstoned = true
 			}
@@ -1905,10 +1930,10 @@ func projectExplicitLiveIDs(in RecallProjectionInputs, wantIDs map[string]bool, 
 	seen := make(map[string]bool, len(wantIDs))
 	matchedWant := make(map[string]bool, len(wantIDs))
 	projectEntry := func(e *entry.Entry) bool {
-		if e == nil || seen[e.ID] || !liveEligibleEntry(in.State, e, derived.entityNames, derived.excluded, allowLife) {
+		if e == nil || seen[e.ID] || !liveEligibleEntry(in.State, e, derived.entityNames, derived.excluded, allowLife, opts.SpaceDomains) {
 			return false
 		}
-		src := recallSourceFromEntryWithLookup(in.State, e, derived.entityNames, derived.excluded)
+		src := recallSourceFromEntryWithLookup(in.State, e, derived.entityNames, derived.excluded, opts.SpaceDomains)
 		if len(in.Tombstones) > 0 && matchesAnyLineageTombstone(e.LedgerRef, evidenceIDs(in.State, e, derived.excluded), entryTexts(e), in.Tombstones) {
 			src.Tombstoned = true
 		}
@@ -1966,7 +1991,7 @@ func projectExplicitLiveIDs(in RecallProjectionInputs, wantIDs map[string]bool, 
 	return out
 }
 
-func liveEligibleEntry(st *store.State, e *entry.Entry, entityNames map[string][]string, excluded excludedContactSet, allowLife bool) bool {
+func liveEligibleEntry(st *store.State, e *entry.Entry, entityNames map[string][]string, excluded excludedContactSet, allowLife bool, spaceDomains map[string]string) bool {
 	if e == nil || !e.Live() || excluded.matchEntry(e) {
 		return false
 	}
@@ -1974,15 +1999,19 @@ func liveEligibleEntry(st *store.State, e *entry.Entry, entityNames map[string][
 		(e.Inferred || e.ReportedOnly || (e.Part != "" && e.Part != entry.PartFact && e.Part != entry.PartCommitment)) {
 		return false
 	}
-	// Fail-closed fast reject: when life is disallowed, any non-public domain
-	// classifies as either Block (health) or OwnerPrivate (life), so skip body scan.
-	if !allowLife && !memsrc.IsKnownPublicRecallDomain(e.Domain) {
+	// Fail-closed fast reject: when life is disallowed, any non-public effective
+	// domain classifies as either Block (health) or OwnerPrivate (life), so skip body scan.
+	effDom := memsrc.EffectiveEntryDomain(e.Domain, e.OriginSpace, spaceDomains)
+	if effDom == "" {
+		effDom = e.Domain
+	}
+	if !allowLife && !memsrc.IsKnownPublicRecallDomain(effDom) {
 		return false
 	}
 	if e.Text == "" && (e.User == nil || e.User.Text == "") &&
 		e.Fix == "" && e.Choice == "" && e.TaskHint == "" && e.Pitfall == "" && len(e.Steps) == 0 {
 		return false
 	}
-	cls := classifyEntryPrivacy(st, e, entityNames, excluded)
+	cls := classifyEntryPrivacyWithSpaceDomains(st, e, entityNames, excluded, spaceDomains)
 	return cls != memsrc.RecallPrivacyBlock && (cls != memsrc.RecallPrivacyOwnerPrivate || allowLife)
 }

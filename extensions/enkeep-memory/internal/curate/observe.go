@@ -817,7 +817,23 @@ type observation struct {
 	domainInferred bool   // true when o.Domain was absent and deterministically inferred
 }
 
-func isPersonalLifeSpace(space string) bool {
+// unitIsLifeSpace reports whether a unit's space belongs to the life domain.
+// When the Hub supplied SpaceDomain, that value is the single source of truth
+// (no slug guessing). Legacy slug inference runs only at the interface layer
+// when an older Hub omits SpaceDomain.
+func unitIsLifeSpace(space, spaceDomain string) bool {
+	if dom := strings.ToLower(strings.TrimSpace(spaceDomain)); dom != "" {
+		switch dom {
+		case entry.Life, "personal", "health":
+			return true
+		default:
+			return false
+		}
+	}
+	return legacyPersonalLifeSpace(space)
+}
+
+func legacyPersonalLifeSpace(space string) bool {
 	s := strings.ToLower(strings.TrimSpace(space))
 	if s == "" {
 		return false
@@ -850,23 +866,26 @@ func inferObservationDomain(u *Unit, f entry.Facet, sessionCls entry.SessionClas
 	src := ""
 	kind := ""
 	space := ""
+	spaceDomain := ""
 	hasProject := false
 	if u != nil {
 		src = unitCode(u)
 		kind = strings.ToLower(strings.TrimSpace(u.Meta.Kind))
 		space = strings.TrimSpace(u.Meta.Space)
+		spaceDomain = strings.TrimSpace(u.Meta.SpaceDomain)
 		hasProject = len(u.Meta.Projects) > 0
 	}
+	lifeSpace := unitIsLifeSpace(space, spaceDomain)
 	// Rule 1: coding-agent / tool segments / todos / ledger / code review / named work project -> work.
 	if src == entry.SrcTools || src == entry.SrcTodo || src == entry.SrcLedger ||
 		(src == entry.SrcAgent && sessionCls != entry.SessionDirectHuman) ||
 		kind == "segments" || kind == "code" ||
-		(hasProject && !isPersonalLifeSpace(space)) {
+		(hasProject && !lifeSpace) {
 		return entry.Work
 	}
 	// Rule 2: personal life space or non-work-method sensitive/interest payload -> life.
 	if !entry.IsWorkMethodFacet(f) {
-		if isPersonalLifeSpace(space) || isLifePersonaType(f, o.Type) {
+		if lifeSpace || isLifePersonaType(f, o.Type) {
 			return entry.Life
 		}
 		if sens := strings.TrimSpace(o.Sensitive); sens != "" && entry.CategoryOf(sens) != "" {
@@ -1376,9 +1395,12 @@ func resolvePrimaryDomainForEvent(u *Unit, cands []*entry.Entry) string {
 	hasWorkMethod := false
 	hasLifePersonal := false
 	space := ""
+	spaceDomain := ""
 	if u != nil {
 		space = strings.TrimSpace(u.Meta.Space)
+		spaceDomain = strings.TrimSpace(u.Meta.SpaceDomain)
 	}
+	lifeSpace := unitIsLifeSpace(space, spaceDomain)
 	for _, e := range cands {
 		if e == nil {
 			continue
@@ -1390,7 +1412,7 @@ func resolvePrimaryDomainForEvent(u *Unit, cands []*entry.Entry) string {
 		}
 		if entry.IsWorkMethodFacet(e.Facet) {
 			hasWorkMethod = true
-		} else if len(e.Cats()) > 0 || isPersonalLifeSpace(space) || isLifePersonaType(e.Facet, e.Type) {
+		} else if len(e.Cats()) > 0 || lifeSpace || isLifePersonaType(e.Facet, e.Type) {
 			hasLifePersonal = true
 		}
 	}
