@@ -425,6 +425,7 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 	}
 	pendingPlacementBatchIdx := 0
 	var createdTodos []Todo
+	initialRoleStages := map[int]assistantwire.RolePipelineStage{}
 	for i := range p.Tasks {
 		t := &p.Tasks[i]
 		if opts.excluded[i] || t.Skipped {
@@ -560,9 +561,10 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 				s.releaseTakenTodo(held)
 				continue
 			}
-			if t.ReuseTodo == "" && saved != nil && len(saved.Stages) > 0 {
-				stage := saved.Stages[0]
-				if stage.PersonalAgent == nil {
+			if t.ReuseTodo == "" && saved != nil && len(saved.Stages) > 0 && saved.Stages[0].PersonalAgent == nil {
+				if stage := saved.Stages[0]; rolepipeline.PreserveWritablePlanTask(stage.ReadOnly, readonly) {
+					initialRoleStages[i] = stage
+				} else {
 					s.prepareRolePlanStart(ctx, t, stage, rolepipeline.StageMessage(saved, 0, string(s.lang(ctx)), t.Title, t.Prompt))
 				}
 			}
@@ -705,6 +707,10 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 			if opts.shareDelegation != nil && task.Queue == nil && task.Continues == "" && task.ReuseTodo == "" {
 				req := *opts.shareDelegation
 				task.shareDelegation = &req
+			}
+			if stage, ok := initialRoleStages[i]; ok {
+				saved, _ := s.loadRolePipeline(ctx, task.TodoID)
+				s.prepareRolePlanStart(ctx, &task, stage, rolepipeline.StageMessage(saved, 0, string(s.lang(ctx)), task.Title, task.Prompt))
 			}
 			s.startPlanTaskAsync(p.ID, p.Conversation, i, task, false, func() { s.releaseTakenTodo(held) })
 		}
@@ -1529,7 +1535,7 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 			return
 		}
 		if restoreStage && !startsWithPersonalAgent(t) {
-			t.roleInitial, t.rolePrompt = true, rolepipeline.StageMessage(p, p.Current, string(s.lang(ctx)), t.Title, t.Prompt)
+			s.prepareRolePlanStart(ctx, &t, p.Stages[p.Current], rolepipeline.StageMessage(p, p.Current, string(s.lang(ctx)), t.Title, t.Prompt))
 		} else {
 			s.prepareRolePlanStart(ctx, &t, p.Stages[p.Current], s.roleStageMessage(ctx, todo, p, p.Current))
 		}
@@ -1679,7 +1685,13 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 		planUpdate.Placement = nil
 	}
 	if t.Machine != placed || t.Why != placedWhy || t.Permission != placedPermission {
-		s.updatePlanTask(ctx, planID, i, planUpdate)
+		if t.roleInitial && t.Readonly {
+			patchSettlementTask(s, ctx, planID, i, t, "save role stage placement", func(pt *PlanTask) {
+				pt.Machine, pt.Why, pt.Placement = planUpdate.Machine, planUpdate.Why, planUpdate.Placement
+			})
+		} else {
+			s.updatePlanTask(ctx, planID, i, planUpdate)
+		}
 	} else if planUpdate.Placement != nil {
 		// Recording the decision must not pin launch defaults or overwrite a workspace saved at admission.
 		patchSettlementTask(s, ctx, planID, i, t, "save placement on plan", func(pt *PlanTask) {

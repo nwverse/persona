@@ -440,7 +440,8 @@ func upgradeRequestedBy(ctx context.Context) upgradeRequester {
 		build = strconv.FormatInt(c.Build, 10)
 	}
 	return updateprogram.NewRequester(principalOf(ctx).ID, assistantwire.ClientApp{
-		Platform: clientAppPlatform(c.Platform), Version: versionToken(version), Build: versionToken(build),
+		Platform: updateprogram.ClientAppPlatform(c.Platform), Channel: updateprogram.ClientAppChannel(c.Channel),
+		Version: updateprogram.VersionToken(version), Build: updateprogram.VersionToken(build),
 		ClientProtocol: c.ClientProtocol, MinHubProtocol: c.MinHubProtocol,
 	})
 }
@@ -536,6 +537,7 @@ func (u *updater) candidatePreflight(ctx context.Context, r *update.Published, b
 		deps.Config = databaseConfig(u.h.cfg)
 		deps.ActiveHub = activeHubPool(u.h)
 		deps.Inventory = u.h
+		deps.Running = u.h.admissionPolicy()
 		deps.InstallSource = func(m *update.Manifest) (string, error) {
 			source, err := u.installSource(m)
 			return source.URL, err
@@ -574,11 +576,7 @@ func (h *Hub) upgradeDeviceNames(ctx context.Context, now time.Time) (map[string
 	if err != nil {
 		return nil, err
 	}
-	devices := make([]updateprogram.DeviceToken, 0, len(tokens))
-	for _, token := range tokens {
-		devices = append(devices, updateprogram.DeviceToken{ID: token.ID, Name: token.Name, RevokedAt: token.RevokedAt, ExpiresAt: token.ExpiresAt})
-	}
-	return updateprogram.UpgradeDeviceNames(ctx, devices, now), nil
+	return installupgrade.RegisteredDevices(tokens, now), nil
 }
 
 // Snapshot implements updateprogram.ClientInventory.
@@ -603,11 +601,10 @@ func (h *Hub) LiveClients() []updateprogram.LiveClient {
 			c.mu.Lock()
 			meta := c.meta
 			c.mu.Unlock()
-			app, _ := clientAppOf(meta)
-			out = append(out, updateprogram.LiveClient{
-				ID: c.device, Role: c.role, Platform: meta.Platform,
-				Protocol: max(0, meta.ClientProtocol), MinHubProtocol: max(0, meta.MinHubProtocol), App: app,
-			})
+			app, _ := clientAppOf(meta) // empty without a usable version; the client is judged all the same
+			app.Platform, app.Channel = updateprogram.ClientAppPlatform(meta.Platform), updateprogram.ClientAppChannel(meta.Channel)
+			app.ClientProtocol, app.MinHubProtocol = max(0, meta.ClientProtocol), max(0, meta.MinHubProtocol)
+			out = append(out, updateprogram.LiveClient{ID: c.device, Role: c.role, App: app})
 		}
 	}
 	h.mu.Unlock()

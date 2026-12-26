@@ -3030,7 +3030,7 @@ nonisolated struct UndeliveredMessage: Codable, Hashable, Sendable, Identifiable
         id = try c.decode(String.self, forKey: .id)
         text = try c.decode(String.self, forKey: .text)
         images = try? c.decodeIfPresent(Int.self, forKey: .images)
-        at = try c.decode(Date.self, forKey: .at)
+        at = (try? c.decodeIfPresent(Date.self, forKey: .at)) ?? .distantPast
         state = try c.decode(String.self, forKey: .state)
         attempts = try? c.decodeIfPresent(Int.self, forKey: .attempts)
         nextAt = try? c.decodeIfPresent(Date.self, forKey: .nextAt)

@@ -1273,12 +1273,14 @@ python3 scripts/heavy_slot.py status    # every kind's slots and who holds them
 
 - **Who takes one**: `scripts/app/sim.sh` for its xcodebuild (`xcode`), `scripts/app/android.sh` for every Gradle build
   (`gradle`), and `scripts/check-fast.sh` for each `go test` / `go build` / `go vet` (`go`) and vitest (`web`) step; its
-  gofmt step compiles nothing and takes none. check-fast takes the slot outside the step's timeout, so time in the queue
-  is not a hung check; a wait past the slot timeout is a TIMEOUT that says the check never ran. While a step waits,
-  check-fast prints the helper's waiting line on stderr at once, and its line when the slot comes free (`check-fast: go
-  test ./...: waiting for a go slot (3 busy, up to 45m)`); the summary counts the wait apart from the check's own time
-  (`PASS     server go test ./... (95s, plus 140s waiting for a go slot)`). With `PERSONA_HEAVY_SLOTS=0`, or without
-  `python3`, check-fast and `android.sh` run the command directly, without the helper.
+  gofmt step compiles nothing and takes none. `scripts/test/test-server.sh` takes a `go` slot of the machine it runs
+  the tests on, for the whole run; a local `PERSONA_HEAVY_SLOTS` travels with it, so `0` skips that queue. check-fast
+  takes the slot outside the step's timeout, so time in the queue is not a hung check; a wait past the slot timeout is
+  a TIMEOUT that says the check never ran. While a step waits, check-fast prints the helper's waiting line on stderr at
+  once, and its line when the slot comes free (`check-fast: go test ./...: waiting for a go slot (3 busy, up to 45m)`);
+  the summary counts the wait apart from the check's own time (`PASS     server go test ./... (95s, plus 140s waiting
+  for a go slot)`). With `PERSONA_HEAVY_SLOTS=0`, or without `python3`, check-fast and `android.sh` run the command directly,
+  without the helper.
 - **A slot** is an exclusive `fcntl.flock` on a lock file in a per-user cache directory
   (`~/Library/Caches/persona/slots` on macOS, else `$XDG_CACHE_HOME/persona/slots` or `~/.cache/persona/slots`;
   `PERSONA_HEAVY_SLOT_DIR` moves it). The helper holds the lock and runs the command as its child. The lock is not
@@ -1286,11 +1288,27 @@ python3 scripts/heavy_slot.py status    # every kind's slots and who holds them
   that dies, even by SIGKILL, frees its own.
 - **How many**: the core count divided by 7 for `xcode` and `gradle` and by 4 for `go` and `web`, at least 1 (14 cores:
   2, 2, 3, 3). `PERSONA_HEAVY_SLOTS_<KIND>=<n>` sets one kind's count (`PERSONA_HEAVY_SLOTS_GO=1`; `0` is no limit).
+  `PERSONA_HEAVY_SLOTS_TOTAL=<n>` also limits all kinds together (default `0`, no limit). A build then takes a slot of
+  its kind and one of the total, both or neither; a kind without a limit of its own still counts towards the total.
+- **This machine's defaults**: `config.json` in the slot directory holds the same settings for callers whose `PERSONA_*`
+  variables were stripped on the way. Every field is optional, and a variable that is set wins. A file that is not valid
+  stops the helper with exit 125.
+
+  ```json
+  {"total": 4, "go": 2, "web": 2, "gradle": 1, "xcode": 1, "go_partitions_max": 6}
+  ```
+
+- **Go partitions**: `PERSONA_GO_TEST_PARTITIONS_MAX=<n>` caps how many processes one large package's tests split into
+  (`scripts/test/go_partitions.py`, with `-race` too, and `internal/node`'s own split unless `NODE_TEST_PARTITIONS` is
+  set). A command in a `go` slot gets `go_partitions_max` as that variable. A package whose test names do not fit in
+  that many `-run` arguments keeps the fewest partitions that hold them. A lower cap makes
+  each process run longer, and matching a longer `-run` list costs CPU for every test, so keep each partition well
+  inside Go's ten-minute timeout.
 - **Waiting**: one line on stderr when it starts to wait and one when it gets a slot. After `PERSONA_HEAVY_SLOT_TIMEOUT`
   seconds (default 2700, 45 minutes) it gives up with one line and exit 124, without running the command.
 - **Nested calls never wait**: the command's environment names the slot it holds (`PERSONA_HEAVY_SLOT_HELD`). A call
-  of the same kind inside it runs at once; one of another kind takes a free slot or runs without one. Nothing waits
-  for a slot while it holds one, so slots cannot deadlock.
+  of the same kind inside it runs at once; one of another kind takes a free slot or runs without one, and never counts
+  towards the total again. Nothing waits for a slot while it holds one, so slots cannot deadlock.
 - **Signals and exit status**: TERM, HUP, INT, QUIT, USR1 and USR2 sent to the helper reach the command, a signal the
   caller ignores stays ignored, and the helper exits with the command's status (dying by the same signal when it did).
 - **Off**: `PERSONA_HEAVY_SLOTS=0` makes the helper exec the command, which then runs exactly as without it: the same
