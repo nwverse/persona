@@ -187,16 +187,12 @@ func (s Setting) Prepare(ctx context.Context, action string, value json.RawMessa
 	if s.backgroundActivity != nil {
 		_ = s.backgroundActivity.Reconcile(ctx, &state)
 	}
-	bots := s.bots.now()
-	if bots { // on both sides, so that hiding a section shown by default is a change
+	if s.bots.now() { // on both sides, so that hiding a section shown by default is a change
 		showBots(&state)
 		showBots(&after)
-	}
-	p.changes = diffLayouts(state.Effective, after.Effective, p.scopes)
-	if bots { // it has a place of its own: where another entry's edit moves it in the region is none
-		p.changes = slices.DeleteFunc(p.changes, func(d layoutDiff) bool {
-			return d.target.ID == agentsBots && d.before.Visibility == d.after.Visibility
-		})
+		p.changes = diffWithBots(state.Effective, after.Effective, p.scopes)
+	} else {
+		p.changes = diffLayouts(state.Effective, after.Effective, p.scopes)
 	}
 	if len(p.changes) == 0 {
 		return nil, nil

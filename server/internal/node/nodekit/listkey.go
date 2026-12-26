@@ -374,6 +374,9 @@ func (w *keyWriter) caps(c *proto.SessionCapabilities) {
 	if c.QueueSendNow != nil {
 		w.b.WriteString(" queue_send_now=" + strconv.FormatBool(*c.QueueSendNow))
 	}
+	if c.QueueWithdraw != nil {
+		w.b.WriteString(fmt.Sprintf(" queue_withdraw=%q", *c.QueueWithdraw))
+	}
 	if c.EditInPlace {
 		w.b.WriteString(" edit_in_place=true")
 	}

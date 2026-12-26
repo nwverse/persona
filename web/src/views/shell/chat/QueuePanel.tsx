@@ -39,6 +39,8 @@ import "./QueuePanel.css";
 export interface QueueEditResult {
   queue?: string[];
   images?: QueuedImage[][];
+  /** The message a withdrawal by id took back. */
+  client_msg_id?: string;
 }
 
 interface LocalEntry extends QueueEntry {
@@ -251,6 +253,10 @@ function QueuePanelBody({
   const [held, setHeld] = useState<{ order: number[]; queue: string } | null>(null);
   // the handle a keyboard reorder came from: it gets the focus back when its row is drawn again
   const refocus = useRef<{ id: string; until: number } | null>(null);
+  // An interactive Claude Code gives back only what it was not given yet, by message id. A message still being sent can
+  // be asked for: the node answers once it has it. The rest have no Edit or Delete.
+  const byId = canEdit ? session.capabilities?.queue_withdraw : undefined;
+  const withdrawable = (row: Row) => row.i < 0 && byId !== undefined && (row.posting === true || byId.some((q) => q.client_msg_id === row.id));
 
   const rows = useMemo(() => {
     const seen = new Map<string, number>();
@@ -376,6 +382,33 @@ function QueuePanelBody({
     if (!hasFinePointer() || !(always || !at || at === document.body || region.current?.contains(at))) return;
     const box = region.current?.closest("[data-composer-top]")?.parentElement ?? composerEl.current;
     focusComposerInput(box?.querySelector<HTMLElement>(COMPOSER_INPUT), { preventScroll: true });
+  };
+  const withdrawById = (row: Row, del: boolean) => {
+    if (cancelQueued?.(row.id)) return void remove(row, del);
+    const target = session;
+    const targetDraftKey = draftKey;
+    const targetRestore = onRestoreQueued ?? restoreQueued;
+    const targetQueueRemoved = onQueueRemoved;
+    void run(row.id, async (ctx) => {
+      let result: QueueEditResult;
+      try {
+        // behind its own send, so the node has the message
+        result = await inSendOrder(outboxKey(target.machine_id, target.session_id), () =>
+          api<QueueEditResult>(`${sessionPath(target.machine_id, target.session_id)}/queue/withdraw`, { method: "POST", json: { client_msg_id: row.id } }));
+        if (result?.client_msg_id !== row.id) throw new Error(t("chat-queuepanel.changed"));
+      } catch (error) {
+        if (!(error instanceof ApiError) || error.code !== "queue_taken") throw error;
+        ctx.notifyIfSameSession(errorText(error), "error");
+        return false;
+      }
+      targetQueueRemoved?.([row.id]);
+      ctx.notifyIfSameSession(del ? t("chat-queuepanel.deleted") : t("chat-queuepanel.pulled_back"), "ok");
+      if (!del) {
+        const images = result.images?.[0] ?? [];
+        await targetRestore(targetDraftKey, target, parseQueued(result.queue?.[0] ?? row.raw, images.length), images);
+      }
+      return ctx.isMountedRun();
+    }).then((ok) => { if (ok) toBox(!del); });
   };
   const holdFor = (mine: { order: number[]; queue: string }) => {
     if (holdTimer.current !== null) clearTimeout(holdTimer.current);
@@ -740,7 +773,7 @@ function QueuePanelBody({
       sid={session.session_id}
       cwd={session.cwd}
       waiting={!row.queued && !sentNow.has(row.id)}
-      editable={editable && !sentNow.has(row.id)}
+      editable={(editable || withdrawable(row)) && !sentNow.has(row.id)}
       movable={editable && own > 1 && row.i >= 0 && !sentNow.has(row.id)}
       takesNow={takesNow && canSend(row)}
       primary={row === nextInput}
@@ -766,8 +799,8 @@ function QueuePanelBody({
       onKey={(e) => keyMove(e, row)}
       onPointerDown={(e) => startDrag(e, row)}
       onSendNow={() => sendNow(row)}
-      onEdit={() => act(row, false)}
-      onDelete={() => act(row, true)}
+      onEdit={() => (byId ? withdrawById : act)(row, false)}
+      onDelete={() => (byId ? withdrawById : act)(row, true)}
     />
   );
   // The messages other conversations sent in: one line while collapsed, their read-only rows when opened (#6394).

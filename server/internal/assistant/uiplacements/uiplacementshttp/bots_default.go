@@ -34,9 +34,12 @@ func (s Setting) WithBots(listed BotsListed) Setting {
 	return s
 }
 
+// botsForms are the two sizes of an Android window. A choice made at global or at a size reaches that size's window.
+var botsForms = []w.UIPlacementScope{"compact", "regular"}
+
 // showBots applies the default to every projection in state, for each Android window size the user chose nothing for.
 func showBots(state *w.UIPlacementState) {
-	for _, form := range []w.UIPlacementScope{"compact", "regular"} {
+	for _, form := range botsForms {
 		scope := "android:" + form
 		if botsChosen(state.Layout.Overrides, "global", form, scope) {
 			continue
@@ -83,5 +86,23 @@ func botsChosen(overrides []w.UIPlacementBucket, scopes ...w.UIPlacementScope) b
 	return slices.ContainsFunc(overrides, func(b w.UIPlacementBucket) bool {
 		return b.RegionID == agentsDirectory && slices.Contains(scopes, b.Scope) &&
 			slices.ContainsFunc(b.Entries, func(e w.UIPlacementEntry) bool { return e.ID == agentsBots && e.Visibility != "" })
+	})
+}
+
+// diffWithBots is diffLayouts for two answers that hold the default. The default applies in the Android windows alone, so a
+// choice made at a wider scope, or taken back there, may show nowhere but in the windows below it: the section's own
+// changes there count too (#42573). It has a place of its own, so where another entry's edit moves it is no change.
+func diffWithBots(before, after []w.UIPlacementBucket, scopes []w.UIPlacementScope) []layoutDiff {
+	reached := slices.Clone(scopes)
+	for _, form := range botsForms {
+		if window := "android:" + form; !slices.Contains(scopes, window) && (slices.Contains(scopes, "global") || slices.Contains(scopes, form)) {
+			reached = append(reached, window)
+		}
+	}
+	return slices.DeleteFunc(diffLayouts(before, after, reached), func(d layoutDiff) bool {
+		if d.target.ID == agentsBots {
+			return d.before.Visibility == d.after.Visibility
+		}
+		return !slices.Contains(scopes, d.target.Scope)
 	})
 }
