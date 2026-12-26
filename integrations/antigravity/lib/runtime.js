@@ -6226,10 +6226,8 @@ async function sendNow(params) {
   const { session_id, stop_background, assistant_write_boundary: writeBoundary, _afterStuckRecovery: afterStuckRecovery } = params;
   const rawId = ownedId(session_id), pid = toPersonaId(rawId), runner = activeTurns.get(pid);
   if (stop_background) return runner?.waiting && cancelPrompt(rawId, runner.turn); // Stop them and send: head goes next
-  // On the idle/recovery path a direct Send Now may arrive before the session list restored this
-  // conversation. Reload persisted identity first so inbox/guest/channel/cwd checks and the resume
-  // fingerprint are authoritative and getQueue reads the restored queue. Never on a live runner:
-  // restoreQueue must not replace an active queue.
+  // Send Now can precede the session list. Restore identity and cwd before
+  // checking the saved queue, but never overwrite a live worker's queue.
   if (!runner) restorePersonaSession(rawId);
   const queue = getQueue(pid), head = queue.find(sendable);
   if (!head) throw queueRejected(pid, "send_now", "no_sendable_head", unconfirmedQueue());
@@ -6252,11 +6250,8 @@ async function sendNow(params) {
     const markerAuthorityOK = nodeProfilePresent ? freshVerifiedAuthority : persistedWriteBoundaryOff();
     const changed = detail => queueRejected(pid, "send_now", detail,
       new RpcError(queueNotice("review"), "queue_changed", { delivered: "none" }));
-    // Validate every recovered entry before mutating any persisted resume marker. This map only
-    // computes the prospective key; it must not write entry.input.resumeKey. If a later entry throws
-    // (orchestrator marker / settings drift / authority), no earlier entry has lost its review
-    // marker, so a subsequent queue.edit -> replaceQueue cannot persist a half-migrated queue. Keys
-    // are committed in a second pass only once the whole queue passes.
+    // Commit resume keys only after the entire queue passes validation.
+    // Otherwise a later edit could persist a partial migration and lose review markers.
     const planned = queue.map(entry => {
       if (!entry.recovered || !sendable(entry)) return { entry };
       // Isolated sessions need fresh attestation tokens the journal never stores: never auto-resume.
@@ -6269,24 +6264,21 @@ async function sendNow(params) {
       if (Object.keys(next.params).some(k => RESUME_HARD_REVIEW_PARAM_KEYS.has(k))) throw changed("protected_params");
       // A saved queue cannot prove write authority. Only a fresh profile can replace it.
       if (!freshVerifiedAuthority && hasActiveWriteAuthority(rawId, next.params)) throw changed("write_authority");
-      // Persistent-settings fingerprint excludes the non-journaled env/context dimensions. Accepts
-      // both the original six-element (#31491) and #34537 seven-element encodings.
+      // Both fingerprint versions exclude transient context and environment.
       const fingerprint = resumeSettingsFingerprint(rawId, next);
       let commitKey;
       if (storedFingerprintMatches(rawId, next, storedKey)) {
         commitKey = fingerprint; // canonicalize older encoding
       } else if (storedKey === RESUME_REVIEW_KEY) {
-        // #34537 marked entries conservatively for context/env/write-generation/unknown causes.
-        // The live context is derived and its durable envelopes are in the message text; env is
-        // rebuilt by ACP. Clear this opaque marker only with an explicit off write-boundary record.
+        // ACP rebuilds context and environment. A review marker (#34537)
+        // still needs the node profile or proof that the boundary is off.
         if (!markerAuthorityOK) throw changed("review_key");
         commitKey = fingerprint;
       } else if (typeof storedKey === "string" && storedKey) {
         // A present fingerprint matching neither encoding is a real settings/channel drift.
         throw changed("fingerprint_mismatch");
       } else {
-        // Keyless journals predate resume keys and may hide an authority dimension. Migrate once only
-        // on fresh verified authority (or the persisted off record for an older Node); else gate.
+        // Older journals without keys need the same proof of write authority.
         if (!markerAuthorityOK) throw changed("keyless_boundary_unknown");
         commitKey = fingerprint;
       }
