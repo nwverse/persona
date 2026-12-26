@@ -861,8 +861,8 @@ func (e *Tracker) applyOwnerClearLocked(machine, session, keep, text string, now
 }
 
 // ClearExternalDataTurnForHumanSend clears prior share marks and, for clean owner text, eligible turn marks.
-// When SendParams accepts a verified owner message, it records the client message ID or a digest of nonblank text
-// so a delayed session.user_spoke for the same message cannot clear marks from later shares.
+// For a verified owner send, it records the client message ID or a digest of nonblank text.
+// While that token is retained, a matching session.user_spoke cannot clear marks from later shares.
 func (e *Tracker) ClearExternalDataTurnForHumanSend(machine, session, clientMsgID, text string, now time.Time) {
 	if e == nil {
 		return

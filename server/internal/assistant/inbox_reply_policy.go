@@ -336,8 +336,8 @@ func chainReplyInstruction(chain []InboxChainEntry) *InboxChainEntry {
 	return nil
 }
 
-// replyInstructionForSuggestion requires fresh classification unless the instruction ID and generated
-// text still match and the current policy permits reuse.
+// replyInstructionForSuggestion returns the owner's instruction, if any, and whether to reclassify the reply.
+// Reuse requires a matching nonempty instruction ID, unchanged text and a passing policy check.
 func replyInstructionForSuggestion(it *InboxItem, proposedText string, input any) (*InboxChainEntry, bool) {
 	if it == nil {
 		return nil, false

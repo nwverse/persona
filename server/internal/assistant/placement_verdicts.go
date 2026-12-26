@@ -257,8 +257,8 @@ func (s *Service) preflightPlacementMachineVerdict(ctx context.Context, t *PlanT
 	return s.enforcePlacementMachineVerdictMode(ctx, t, machine, collectWarning, false)
 }
 
-// enforcePlacementMachineVerdict treats throttling as advisory. Only an explicit, justified force
-// can override a block. Health and reachability checks still apply.
+// enforcePlacementMachineVerdict checks the machine before launch. Throttling is advisory.
+// Only an explicit, justified force can override a block. Health and reachability checks still apply.
 func (s *Service) enforcePlacementMachineVerdict(ctx context.Context, t *PlanTask, machine string, collectWarning bool) error {
 	return s.enforcePlacementMachineVerdictMode(ctx, t, machine, collectWarning, true)
 }

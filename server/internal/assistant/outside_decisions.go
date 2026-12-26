@@ -597,8 +597,9 @@ func isOutsideStoreError(err error) bool {
 	return errors.Is(err, errAcceptStore) || errors.Is(err, errOutsideStore)
 }
 
-// ownerOutsideWithdrawal holds accept.writing and the backing row's action lock across a guarded owner close or
-// cancel so failed CAS/close guards never withdraw the decision or notify callers, while store failures fail closed.
+// ownerOutsideWithdrawal holds accept.writing and the backing row's action lock while the owner
+// closes or cancels a task with a pending outside decision. If the task update fails after withdrawal,
+// the caller tries to restore the decision before releasing the locks.
 type ownerOutsideWithdrawal struct {
 	s                 *Service
 	id, outside       string

@@ -49,7 +49,8 @@ type Host interface {
 	PushResult(ctx context.Context, n assistantwire.Notification) (assistantwire.NotifyResult, error)
 	RecordNotify(ctx context.Context, machine string, session string, missed string)
 	RedactedNotice(ctx context.Context, l i18n.Lang, space string) (string, string)
-	// ReviewCallLive registers answered review calls with a device ID and removes finished calls.
+	// ReviewCallLive tracks newly answered calls with a device ID and removes
+	// ended, declined or missed calls from the live list.
 	ReviewCallLive(ctx context.Context, c db.UrgentCall, state string, device wireids.DeviceID, now time.Time)
 	// Ringer returns nil when the hub lacks call.ring.
 	Ringer() CallRinger

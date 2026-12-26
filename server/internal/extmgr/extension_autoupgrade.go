@@ -838,7 +838,8 @@ func (u *extensionUpgrades) isInflight(key, v string) bool {
 	return u.inflight[key] == v
 }
 
-// isInflight reports whether the hub's automatic loop installed version v of
+// auto reports whether automatic upgrades are on globally (the default)
+// and whether this extension's storage key is absent from the opt-out list.
 func (u *extensionUpgrades) auto(id string) (global, own bool) {
 	id = u.storageKey(id)
 	u.mu.Lock()

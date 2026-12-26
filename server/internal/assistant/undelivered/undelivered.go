@@ -1196,9 +1196,9 @@ func paramString(p map[string]any, key string) string {
 	return s
 }
 
-// deliverKept checks for an earlier delivery before retrying session.send with current parameters and the
-// original client_msg_id. It reports doubt only when the send may have reached the node and the
-// conversation still lacks the message. A refusal or a failure before sending leaves no doubt.
+// deliverKept checks for prior delivery before retrying session.send with current parameters
+// and the original client_msg_id. After a send error, it reports doubt if the error is ambiguous
+// or the call context has ended, unless a lookup of the last three turns confirms delivery.
 func (c *Component) deliverKept(ctx context.Context, k KeptMessage) (doubt bool, resolvedLauncher string, err error) {
 	if !k.TriedAt.IsZero() && c.undeliveredLanded(k) {
 		c.host.RelayLaterOwnerOutcome(ctx, k.Session, k.ID, true)

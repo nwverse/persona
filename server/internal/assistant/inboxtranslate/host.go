@@ -26,7 +26,8 @@ type Host interface {
 
 	// MailBody reads the full message through Service.inboxMailBody.
 	MailBody(ctx context.Context, ref assistantwire.InboxMailRef) (assistantwire.InboxMailMessage, error)
-	// MailGeneration tracks known UIDVALIDITY changes so a reused UID cannot inherit another translation.
+	// MailGeneration returns the folder generation used in MailFresh's cache key.
+	// It advances when a known UIDVALIDITY changes to another known value.
 	MailGeneration(folder string) uint32
 	// ModelJSON decodes the selected model's JSON reply into out (Service.inboxModelJSON).
 	ModelJSON(ctx context.Context, purpose string, system string, input string, maxTokens int, out any) error

@@ -25,7 +25,7 @@ import (
 )
 
 // Host supplies the assistant services used by model configuration and execution.
-// agents_start.go wires the callbacks consumed by kernel/assembly/models.go
+// Service.models in platform_host.go passes the callbacks to assembly.NewModels
 // (docs/server/architecture.md "The assistant root package").
 type Host interface {
 	platform.Base

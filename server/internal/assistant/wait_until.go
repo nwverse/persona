@@ -490,8 +490,9 @@ func (s *Service) startAgentWaitSweep(ctx context.Context, now time.Time) {
 	}()
 }
 
-// sweepAgentWaits handles timeouts and retries the same worker wake from the minute watch.
-// It makes no model call and never holds the supervision lock across node RPCs.
+// sweepAgentWaits handles timeouts on the minute watch. It retries transient wake failures
+// for the same worker but stops on an explicit refusal. It makes no model call and never
+// holds the supervision lock across node RPCs.
 func (s *Service) sweepAgentWaits(ctx context.Context, now time.Time) {
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return

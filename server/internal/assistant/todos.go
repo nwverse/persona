@@ -1271,7 +1271,7 @@ func (t Todo) AgentAborted(machineID, sessionID string) bool {
 	return false
 }
 
-// taskOf finds the open task that owns the Agent session (mid, sid).
+// taskOf finds the open task that owns the Agent session (mid, sid) and has a nonempty Origin.
 func (s *Service) taskOf(ctx context.Context, mid, sid string) (Todo, bool) {
 	if s.ensureTodosLoaded(ctx) != nil {
 		return Todo{}, false

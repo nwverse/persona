@@ -30,8 +30,9 @@ const maxCancelBodyBytes = 16 << 10
 
 type ownerOutsideWithdrawKey struct{}
 
-// WithOwnerOutsideWithdraw defers withdrawal of pending outside decisions until the guarded owner
-// HTTP close passes CAS and close-guard validation, keeping both changes atomic.
+// WithOwnerOutsideWithdraw marks an owner HTTP close request to withdraw a pending outside decision.
+// The close path checks the revision before committing the withdrawal and attempts to roll it
+// back if the task edit fails.
 func WithOwnerOutsideWithdraw(ctx context.Context) context.Context {
 	return context.WithValue(ctx, ownerOutsideWithdrawKey{}, true)
 }
