@@ -206,7 +206,7 @@ func align(kind string, c *cursor, previous []json.RawMessage, s selection) erro
 		}
 		if len(slots) < len(s.events) {
 			e := s.events[len(slots)]
-			if prior.At == e.At && prior.Verdict == e.Verdict && prior.Kind == e.Kind && prior.Round == e.Round && prior.Todo == e.Todo {
+			if bytes.Equal(prior.At, e.At) && prior.Verdict == e.Verdict && prior.Kind == e.Kind && prior.Round == e.Round && prior.Todo == e.Todo {
 				slots = append(slots, c.Positions[i])
 				continue
 			}

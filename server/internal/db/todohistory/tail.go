@@ -20,7 +20,7 @@ const (
 )
 
 type event struct {
-	At             string          `json:"at"`
+	At             json.RawMessage `json:"at"`
 	Kind           string          `json:"kind"`
 	Verdict        string          `json:"verdict"`
 	UserCheck      bool            `json:"user_check"`
