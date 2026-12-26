@@ -1633,7 +1633,7 @@ func (n *Node) interruptCodexActiveTurn(ctx context.Context, id string) bool {
 
 func (c *codexRemote) message(m codexMessage) {
 	if len(m.ID) > 0 {
-		c.request(m)
+		c.request(m, true)
 		return
 	}
 	c.delivery.Lock()

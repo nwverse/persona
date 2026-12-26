@@ -1,10 +1,13 @@
 package codexask
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"maps"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -15,6 +18,10 @@ import (
 // wire reply (and the forbidden codex_remote.go keeps those fields); this core
 // owns the method classification, card projection, typed response builders and
 // the claim/delivery predicates so the remote-ask state machine is testable.
+
+// RemoteAskWait is how long a card waits for its owner. Codex itself waits without an end, so a card must not be gone
+// after the half hour that a hook may take; it waits for as long as one read from a terminal's screen.
+const RemoteAskWait = 24 * time.Hour
 
 // RemoteAskPorts are the node-owned text helpers the planner needs.
 type RemoteAskPorts struct {
@@ -110,8 +117,10 @@ func PlanRemoteAsk(in RemoteAskInput) (RemoteAskPlan, bool) {
 			if res.Always && r.Kind == "humanCommand" {
 				return nil, false
 			}
+			// The list is what Codex's own dialog shows, where to refuse is to cancel the turn. A plain refusal is taken
+			// although it is not listed: held back, it leaves Codex waiting for an answer that was given.
 			decision := amendments.Approval(res, legacy)
-			return approvalDecisionWire{Decision: decision}, decision != nil && r.OffersDecision(decision)
+			return approvalDecisionWire{Decision: decision}, decision != nil && (decision == "decline" || r.OffersDecision(decision))
 		}
 		return RemoteAskPlan{interaction: ix, respond: response, commandOrFileApproval: commandOrFileApproval, legacy: legacy}, true
 	case "item/permissions/requestApproval":
@@ -185,6 +194,33 @@ func NewRemoteAskArgs(ix proto.Interaction, origin, parent string, answers, decl
 		CodexSupervisorAnswers bool              `json:"codex_supervisor_answers,omitempty"`
 		CodexSupervisorDecline bool              `json:"codex_supervisor_decline"`
 	}{ix, origin, parent, answers, decline}
+}
+
+// Hub takes a card and tells when it is gone.
+type Hub interface {
+	Call(ctx context.Context, method string, params, result any) error
+	Notify(method string, params any) error
+}
+
+// AskHub shows ix to its owner and waits for what the hub answers until ctx ends. why and helps are RemoteUnanswered's.
+// A card that ends without an answer is withdrawn.
+func AskHub(ctx context.Context, hub Hub, ix proto.Interaction, origin, parent string, answers, decline bool) (res proto.Resolution, why string, helps bool) {
+	var reply struct {
+		proto.Resolution
+		SupervisorDecision bool `json:"supervisor_decision"`
+	}
+	err := hub.Call(ctx, "interaction.create", NewRemoteAskArgs(ix, origin, parent, answers, decline), &reply)
+	if err != nil {
+		method := "interaction.cancel"
+		if ix.Kind == proto.IxPlan && errors.Is(ctx.Err(), context.Canceled) {
+			method = "interaction.dismiss"
+		}
+		_ = hub.Notify(method, map[string]any{"id": ix.ID, "created_at": ix.CreatedAt})
+	}
+	res = reply.Resolution
+	fromSupervisor := reply.SupervisorDecision && (parent != "" || answers) && ix.Kind == proto.IxPermission
+	why, helps = RemoteUnanswered(err, ctx.Err(), res, fromSupervisor, ix, decline)
+	return res, why, helps
 }
 
 // SupervisorDecisionPolicy reports whether this command/file request can carry
@@ -261,6 +297,26 @@ func ValidRemoteResolution(reqErr, ctxErr error, res proto.Resolution, fromSuper
 	return validSupervisor && reqErr == nil && ctxErr == nil && !res.Dismiss && !res.Remembered &&
 		(res.AnsweredBy == "" || fromSupervisor) &&
 		!res.Late && (!res.Cancel || validCancel)
+}
+
+// RemoteUnanswered is why an answer of the hub does not go to Codex, for the node's log ("" when it does), and whether
+// a second card can help: not once the owner handed the question back to its terminal.
+func RemoteUnanswered(reqErr, ctxErr error, res proto.Resolution, fromSupervisor bool, ix proto.Interaction, declineSupported ...bool) (why string, helps bool) {
+	switch {
+	case ValidRemoteResolution(reqErr, ctxErr, res, fromSupervisor, ix, declineSupported...):
+		return "", false
+	case ctxErr != nil:
+		return "nobody answered in time", true
+	case reqErr != nil:
+		return "the hub did not take the card", true
+	case res.Dismiss || res.AnsweredBy == proto.AnsweredByTerminal:
+		return "it is left to its terminal", false
+	case res.Late:
+		return "the answer came after the card had ended", true
+	case res.Remembered || res.AnsweredBy != "":
+		return "it was answered by another than its owner", true
+	}
+	return "the answer does not fit the question", true
 }
 
 // RefusedFollowUp reports whether a non-legacy permission denial with feedback

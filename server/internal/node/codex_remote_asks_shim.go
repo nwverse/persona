@@ -24,29 +24,32 @@ import (
 // codexRequest (the union of request params the node reads) remains declared in
 // assistant_codex_approve.go, which is a shared center file and stays untouched.
 type codexRemoteRequest = codexask.RemoteRequest
-type codexNetworkAmendment = codexask.NetworkAmendment
-type codexApprovalAmendments = codexask.ApprovalAmendments
 
-func compactJSON(raw json.RawMessage) string { return codexask.CompactJSON(raw) }
-
-func codexElicitationObject(raw json.RawMessage) bool { return codexask.ElicitationObject(raw) }
-
-// Shared-server observers answer only when the manager returns an explicit decision.
-func (c *codexRemote) request(m codexMessage) {
+// Shared-server observers answer only when the manager returns an explicit decision. Codex waits for as long as it has
+// none, so whatever keeps one from it is noted, and the card comes back once (again) if that can help.
+func (c *codexRemote) request(m codexMessage, again bool) {
 	var r codexRemoteRequest
+	unanswered := func(why string) {
+		c.n.logf("codex %s: %s %s left unanswered: %s", r.ThreadID, m.Method, m.ID, why)
+	}
 	if json.Unmarshal(m.Params, &r) != nil {
+		unanswered("it cannot be read")
 		return
 	}
 	r.ThreadID, r.ItemID = firstNonEmpty(r.ThreadID, r.ConversationID), firstNonEmpty(r.ItemID, r.CallID)
 	r.NormalizeAdvertisedDecisions(m.Method)
 	key := codexRequestKey(m.ID)
 	if key == "" {
+		unanswered("it has no usable id")
 		return
 	}
 	c.mu.Lock()
 	t, ok := c.threads[r.ThreadID]
-	if !codexask.CanStartClaim(c.ready, ok, t.joined, c.finished[key], c.asks[key] != nil) {
+	if known := c.finished[key] || c.asks[key] != nil; !codexask.CanStartClaim(c.ready, ok, t.joined, c.finished[key], c.asks[key] != nil) {
 		c.mu.Unlock()
+		if !known {
+			unanswered("this connection has not joined the thread") // joining it makes Codex ask again
+		}
 		return
 	}
 	paths := append([]string(nil), t.files[r.ItemID]...)
@@ -55,9 +58,10 @@ func (c *codexRemote) request(m codexMessage) {
 	machineID := c.n.machineID
 	c.n.mu.Unlock()
 	now := time.Now().UTC()
-	ix := proto.Interaction{ID: remoteInteractionID(machineID, c.spec.ID, c.generation, r.ThreadID, m.ID), SessionID: t.publicID, Cwd: firstNonEmpty(r.Cwd, t.cwd), SessionTitle: t.title, CreatedAt: now, ExpiresAt: now.Add(nodeclient.HookTimeout).UTC(), ToolUseID: r.ItemID,
+	ix := proto.Interaction{ID: remoteInteractionID(machineID, c.spec.ID, c.generation, r.ThreadID, m.ID), SessionID: t.publicID, Cwd: firstNonEmpty(r.Cwd, t.cwd), SessionTitle: t.title, CreatedAt: now, ExpiresAt: now.Add(codexask.RemoteAskWait).UTC(), ToolUseID: r.ItemID,
 		Agent: "codex", Reason: strings.TrimSpace(r.Reason)}
 	if c.n.sessionBlocked(ix.SessionID, ix.Cwd) {
+		unanswered("its folder is blocked")
 		return // a blocked Agent folder (agentdirs.go): no card; an observer never answers, Codex's own client decides
 	}
 	plan, ok := codexask.PlanRemoteAsk(codexask.NewRemoteAskInput(
@@ -69,6 +73,7 @@ func (c *codexRemote) request(m codexMessage) {
 		codexask.NewRemoteAskPorts(shellQuote, unwrapShell, i18n.From(c.ctx)),
 	))
 	if !ok {
+		unanswered("there is no card for it")
 		return
 	}
 	ix = plan.Interaction()
@@ -88,12 +93,20 @@ func (c *codexRemote) request(m codexMessage) {
 		c.noteChildApproval(codexApprovalRequest{thread: r.ThreadID, id: key}, ix.Summary)
 	}
 	go func() {
+		var why string // why Codex is left without an answer
+		var helps bool // the card may come back for it
 		defer func() {
 			c.mu.Lock()
 			if c.asks[key] == ask {
 				delete(c.asks, key)
 			}
 			c.mu.Unlock()
+			if why != "" && ctx.Err() == nil { // else Codex took the question back, or the connection ended
+				unanswered(why)
+				if again && helps {
+					defer c.request(m, false)
+				}
+			}
 			cancel()
 		}()
 		parentSession := ""
@@ -102,8 +115,8 @@ func (c *codexRemote) request(m codexMessage) {
 		}
 		supervisorAnswers, supervisorDecline := r.SupervisorDecisionPolicy(m.Method)
 		supervisorAnswers = commandOrFileApproval && supervisorAnswers
-		res, ok := c.askRemote(ctx, ix, parentSession, supervisorAnswers, supervisorDecline)
-		if !ok {
+		var res proto.Resolution
+		if res, why, helps = c.askRemote(ctx, ix, parentSession, supervisorAnswers, supervisorDecline); why != "" {
 			return
 		}
 		c.mu.Lock()
@@ -118,13 +131,19 @@ func (c *codexRemote) request(m codexMessage) {
 		}
 		owner, _, err := c.n.codexOwner(t.publicID)
 		result, valid := response(res)
-		if err != nil || owner != c || !valid {
+		if err != nil || owner != c {
+			why = "another connection has the thread" // and is asked itself
+			return
+		}
+		if !valid {
+			why, helps = "Codex does not offer that answer", true
 			return
 		}
 		c.mu.Lock()
 		cur := c.threads[r.ThreadID]
 		if !codexask.CanDeliver(c.asks[key] == ask, c.finished[key], c.ready, cur.joined, cur.provisional, ctx.Err() != nil) {
 			c.mu.Unlock()
+			why = "the thread is not joined any more"
 			return
 		}
 		c.finished[key] = true
@@ -165,30 +184,15 @@ func (c *codexRemote) approvalParentSession(t remoteThread) string {
 }
 
 // The Codex observer forwards permission and elicitation cancellations as runtime decisions.
-func (c *codexRemote) askRemote(ctx context.Context, ix proto.Interaction, parentSession string, supervisorAnswers, supervisorDecline bool) (proto.Resolution, bool) {
+func (c *codexRemote) askRemote(ctx context.Context, ix proto.Interaction, parentSession string, supervisorAnswers, supervisorDecline bool) (res proto.Resolution, why string, helps bool) {
 	n := c.n
 	if n.peer == nil || ctx.Err() != nil {
-		return proto.Resolution{}, false
+		return res, "no hub", false
 	}
 	defer n.enterActiveAsk(ctx, ix)()
 	ctx, cancel := context.WithDeadline(ctx, ix.ExpiresAt)
 	defer cancel()
-	args := codexask.NewRemoteAskArgs(ix, n.assistantOrigin(ix.SessionID), parentSession, supervisorAnswers, supervisorDecline)
-	var reply struct {
-		proto.Resolution
-		SupervisorDecision bool `json:"supervisor_decision"`
-	}
-	err := n.peer.Call(ctx, "interaction.create", args, &reply)
-	if err != nil {
-		method := "interaction.cancel"
-		if ix.Kind == proto.IxPlan && errors.Is(ctx.Err(), context.Canceled) {
-			method = "interaction.dismiss"
-		}
-		_ = n.peer.Notify(method, map[string]any{"id": ix.ID, "created_at": ix.CreatedAt})
-	}
-	res := reply.Resolution
-	fromSupervisor := reply.SupervisorDecision && (parentSession != "" || supervisorAnswers) && ix.Kind == proto.IxPermission
-	return res, codexask.ValidRemoteResolution(err, ctx.Err(), res, fromSupervisor, ix, supervisorDecline)
+	return codexask.AskHub(ctx, n.peer, ix, n.assistantOrigin(ix.SessionID), parentSession, supervisorAnswers, supervisorDecline)
 }
 
 // confirmPlan waits off the app-server read loop.
@@ -210,8 +214,8 @@ func (c *codexRemote) confirmPlan(ctx context.Context, t remoteThread, plan *rem
 	ix := proto.Interaction{ID: codexInteractionID(t.publicID, "plan", plan.item, "", ""), SessionID: t.publicID,
 		Cwd: t.cwd, SessionTitle: t.title, Kind: proto.IxPlan, Agent: "codex", ToolName: "ExitPlanMode", ToolUseID: plan.item,
 		Plan: plan.text, PlanThen: afterMode, CreatedAt: now, ExpiresAt: now.Add(nodeclient.HookTimeout)}
-	res, ok := c.askRemote(ctx, ix, "", false, false)
-	if !ok || res.Cancel || res.Approve == nil {
+	res, why, _ := c.askRemote(ctx, ix, "", false, false)
+	if why != "" || res.Cancel || res.Approve == nil {
 		return
 	}
 	ctx, done := context.WithTimeout(ctx, 20*time.Second)

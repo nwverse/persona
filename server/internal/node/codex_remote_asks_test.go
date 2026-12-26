@@ -4,10 +4,13 @@ package node
 
 import (
 	"encoding/json"
+	"log"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -91,9 +94,44 @@ func TestCodexRemoteApprovalAmendmentsAndCancel(t *testing.T) {
 				!strings.Contains(ix.Reason, "CODEX_HOME") || !strings.Contains(ix.Reason, c.spec.Home) {
 				t.Fatalf("persistent scope missing: label=%q reason=%q", ix.AlwaysLabel, ix.Reason)
 			}
-			c.request(m)
+			c.request(m, true)
 			if len(hub.interactions()) != 1 || f.replyCount() != 1 || f.count("turn/start") != 0 {
 				t.Fatal("approval was answered twice or cancellation sent feedback as a turn")
+			}
+		})
+	}
+}
+
+// Codex lists what its own dialog shows: allow, allow and remember, or cancel the turn. It takes a plain refusal all
+// the same, the command does not run and the turn goes on. So a refusal always reaches it, whoever gave it, and
+// never as anything else.
+func TestCodexRemoteRefusalReachesACodexThatDoesNotListIt(t *testing.T) {
+	yes, no := true, false
+	always := map[string]any{"acceptWithExecpolicyAmendment": map[string]any{"execpolicy_amendment": []any{"go", "test"}}}
+	for _, tc := range []struct {
+		name string
+		res  proto.Resolution
+		want any
+		told string // what the refusal says, sent into the turn after it
+	}{
+		{"the owner says no", proto.Resolution{Allow: &no}, "decline", ""},
+		{"the owner says no and why", proto.Resolution{Allow: &no, Message: "Use the other folder."}, "decline", "Use the other folder."},
+		{"the session is read-only", proto.Resolution{Allow: &no, Message: "This Agent may only read.", Reason: "readonly_write"}, "decline", "This Agent may only read."},
+		{"the owner stops the turn", proto.Resolution{Allow: &no, Action: "cancel"}, "cancel", ""},
+		{"the owner allows it once", proto.Resolution{Allow: &yes}, "accept", ""},
+		{"the owner allows it from now on", proto.Resolution{Allow: &yes, Always: true}, always, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, hub, f, c, _ := codexRemoteAskFixture(t)
+			m := codexRemoteAskMessage("item/commandExecution/requestApproval", map[string]any{"threadId": remoteRaw,
+				"itemId": "command", "command": "go test ./...", "proposedExecpolicyAmendment": []string{"go", "test"},
+				"availableDecisions": []any{"accept", always, "cancel"}})
+			_, result := codexRemoteAskAnswer(t, hub, f, c, m, tc.res)
+			if !reflect.DeepEqual(result["decision"], tc.want) {
+				t.Fatalf("Codex was told %v, want %v", result["decision"], tc.want)
+			}
+			if tc.told != "" {
+				waitFor(t, "the reason in the turn", func() bool { return f.count("turn/start")+f.count("turn/steer") == 1 })
 			}
 		})
 	}
@@ -196,7 +234,7 @@ func TestCodexRemoteUnsupportedMCPElicitation(t *testing.T) {
 	} {
 		_, hub, f, c, _ := codexRemoteAskFixture(t)
 		m := codexRemoteAskMessage("mcpServer/elicitation/request", map[string]any{"threadId": remoteRaw, "mode": tc.mode, "requestedSchema": json.RawMessage(tc.schema)})
-		c.request(m)
+		c.request(m, true)
 		c.mu.Lock()
 		asks := len(c.asks)
 		c.mu.Unlock()
@@ -236,7 +274,7 @@ func TestCodexRemoteRequestUserInputFields(t *testing.T) {
 				t.Fatalf("question: interaction=%+v reply=%v", ix, result)
 			}
 			if kind == proto.IxElicitation && (ix.Elicitation == nil || ix.Elicitation.Mode != "form" ||
-				!codexElicitationObject(ix.Elicitation.RequestedSchema)) {
+				!codexask.ElicitationObject(ix.Elicitation.RequestedSchema)) {
 				t.Fatalf("missing text form: %+v", ix.Elicitation)
 			}
 			if tc.multi && (len(ix.Questions) != 1 || !ix.Questions[0].MultiSelect) {
@@ -253,11 +291,11 @@ func TestCodexRemoteMixedSecretAndChoicesStayInTerminal(t *testing.T) {
 	_, hub, f, c, _ := codexRemoteAskFixture(t)
 	c.request(codexRemoteAskMessage("item/tool/requestUserInput", map[string]any{"threadId": remoteRaw, "questions": []any{
 		map[string]any{"id": "code", "question": "Code", "isSecret": true, "options": []any{map[string]any{"label": "A"}}},
-	}}))
+	}}), true)
 	c.request(codexRemoteAskMessage("item/tool/requestUserInput", map[string]any{"threadId": remoteRaw, "questions": []any{
 		map[string]any{"id": "code", "question": "Code", "isSecret": true},
 		map[string]any{"id": "choice", "question": "Choose one", "options": []any{map[string]any{"label": "A"}}},
-	}}))
+	}}), true)
 	c.mu.Lock()
 	asks := len(c.asks)
 	c.mu.Unlock()
@@ -266,27 +304,88 @@ func TestCodexRemoteMixedSecretAndChoicesStayInTerminal(t *testing.T) {
 	}
 }
 
+// An answer that is not the owner's, or that Codex does not offer, never goes to it. Codex still waits then: the card
+// comes back once, unless the question is left to its terminal, and the node's log says why, without the command.
 func TestCodexRemoteAskRejectsNonUserAnswers(t *testing.T) {
 	yes := true
-	for _, res := range []proto.Resolution{
-		{Allow: &yes, Dismiss: true}, {Allow: &yes, Remembered: true}, {Allow: &yes, Late: true}, {Allow: &yes, AnsweredBy: "terminal"}, {}, {Allow: &yes, Always: true},
+	for _, tc := range []struct {
+		res   proto.Resolution
+		cards int
+		why   string
+	}{
+		{proto.Resolution{Allow: &yes, Dismiss: true}, 1, "left to its terminal"},
+		{proto.Resolution{Allow: &yes, AnsweredBy: proto.AnsweredByTerminal}, 1, "left to its terminal"},
+		{proto.Resolution{Allow: &yes, Remembered: true}, 2, "another than its owner"},
+		{proto.Resolution{Allow: &yes, AnsweredBy: proto.AnsweredByAssistant}, 2, "another than its owner"},
+		{proto.Resolution{Allow: &yes, Late: true}, 2, "after the card had ended"},
+		{proto.Resolution{}, 2, "does not offer that answer"},
+		{proto.Resolution{Allow: &yes, Always: true}, 2, "does not offer that answer"},
 	} {
-		t.Run(string(mustJSON(res)), func(t *testing.T) {
-			_, hub, f, c, _ := codexRemoteAskFixture(t)
+		t.Run(string(mustJSON(tc.res)), func(t *testing.T) {
+			n, hub, f, c, _ := codexRemoteAskFixture(t)
+			said := &syncBuffer{}
+			n.logger = log.New(said, "", 0)
 			hub.mu.Lock()
-			hub.answer = func(proto.Interaction) proto.Resolution { return res }
+			hub.answer = func(proto.Interaction) proto.Resolution { return tc.res }
 			hub.mu.Unlock()
 			c.request(codexRemoteAskMessage("item/commandExecution/requestApproval", map[string]any{"threadId": remoteRaw, "command": "go test ./...",
-				"availableDecisions": []string{"accept"}, "proposedExecpolicyAmendment": []string{"go", "test"}}))
-			waitFor(t, "unanswered request released", func() bool {
-				c.mu.Lock()
-				defer c.mu.Unlock()
-				return len(hub.interactions()) == 1 && len(c.asks) == 0
+				"availableDecisions": []string{"accept"}, "proposedExecpolicyAmendment": []string{"go", "test"}}), true)
+			waitFor(t, "every card and its line", func() bool {
+				return len(hub.interactions()) == tc.cards && strings.Count(said.String(), "left unanswered") == tc.cards
 			})
 			if f.replyCount() != 0 || hub.interactions()[0].AlwaysLabel != "" {
 				t.Fatal("observer replied to an invalid answer or offered an unsupported decision")
 			}
+			if text := said.String(); strings.Count(text, tc.why) != tc.cards || strings.Contains(text, "go test") {
+				t.Fatalf("the log says %q, want %d times %q and never the command", text, tc.cards, tc.why)
+			}
 		})
+	}
+}
+
+// The second card is a question like the first: what its owner says goes to Codex, once.
+func TestCodexRemoteAskComesBackAndIsAnswered(t *testing.T) {
+	_, hub, f, c, _ := codexRemoteAskFixture(t)
+	yes := true
+	hub.mu.Lock()
+	hub.answer = func(proto.Interaction) proto.Resolution {
+		if len(hub.interactions()) < 2 {
+			return proto.Resolution{Allow: &yes, AnsweredBy: proto.AnsweredByAssistant}
+		}
+		return proto.Resolution{Allow: &yes}
+	}
+	hub.mu.Unlock()
+	m := codexRemoteAskMessage("item/commandExecution/requestApproval", map[string]any{"threadId": remoteRaw, "command": "go test ./..."})
+	c.request(m, true)
+	waitFor(t, "the answer to the second card", func() bool { return f.replyCount() == 1 })
+	cards := hub.interactions()
+	if len(cards) != 2 || cards[0].ID != cards[1].ID || !cards[1].CreatedAt.After(cards[0].CreatedAt) {
+		t.Fatalf("the cards: %+v", cards)
+	}
+	if left := time.Until(cards[0].ExpiresAt); left < 23*time.Hour {
+		t.Fatalf("the card is there for %v while Codex waits without an end", left)
+	}
+	c.request(m, true)
+	if len(hub.interactions()) != 2 || f.replyCount() != 1 {
+		t.Fatal("an answered question was asked or answered again")
+	}
+}
+
+// Codex took the question back: that is no answer gone missing.
+func TestCodexRemoteAskTakenBackIsNotReported(t *testing.T) {
+	n, hub, f, c, _ := codexRemoteAskFixture(t)
+	said := &syncBuffer{}
+	n.logger = log.New(said, "", 0)
+	hold := make(chan struct{})
+	hub.mu.Lock()
+	hub.answer = func(proto.Interaction) proto.Resolution { <-hold; return proto.Resolution{} }
+	hub.mu.Unlock()
+	c.request(codexRemoteAskMessage("item/commandExecution/requestApproval", map[string]any{"threadId": remoteRaw, "command": "go test ./..."}), true)
+	codexRemoteAskEvent(c, "serverRequest/resolved", map[string]any{"requestId": 17})
+	close(hold)
+	waitFor(t, "the question let go", func() bool { c.mu.Lock(); defer c.mu.Unlock(); return len(c.asks) == 0 })
+	if f.replyCount() != 0 || strings.Contains(said.String(), "left unanswered") {
+		t.Fatalf("a question taken back was answered or reported: %q", said.String())
 	}
 }
 

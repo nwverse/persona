@@ -6,6 +6,7 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"pgregory.net/rapid"
 )
@@ -175,6 +176,41 @@ func TestRapidValidRemoteResolution(t *testing.T) {
 
 		if got := ValidRemoteResolution(reqErrV, ctxErrV, res, fromSupervisor, ix, declineSupported); got != want {
 			t.Fatalf("ValidRemoteResolution = %v want %v (res=%+v ix=%+v)", got, want, res, ix)
+		}
+	})
+}
+
+// TestRapidRefusalIsAlwaysDelivered: whichever decisions Codex lists, a refusal reaches it as a refusal, one that stops
+// the turn only when it is offered, and neither ever turns into a permission.
+func TestRapidRefusalIsAlwaysDelivered(t *testing.T) {
+	remember := json.RawMessage(`{"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["go","test"]}}`)
+	rapid.Check(t, func(t *rapid.T) {
+		method := rapid.SampledFrom([]string{"item/commandExecution/requestApproval", "item/fileChange/requestApproval"}).Draw(t, "method")
+		listed := rapid.SliceOfNDistinct(rapid.SampledFrom([]string{`"accept"`, `"acceptForSession"`, `"decline"`, `"cancel"`, string(remember)}), 0, 5, rapid.ID).Draw(t, "listed")
+		no, cancels, always := false, rapid.Bool().Draw(t, "cancels"), rapid.Bool().Draw(t, "always")
+		r := remoteRequest{Command: json.RawMessage(`"go test ./..."`), ExecAmendment: json.RawMessage(`["go","test"]`)}
+		if rapid.Bool().Draw(t, "says what it offers") {
+			r.AvailableDecisions = []json.RawMessage{}
+			for _, d := range listed {
+				r.AvailableDecisions = append(r.AvailableDecisions, json.RawMessage(d))
+			}
+		}
+		ports := NewRemoteAskPorts(func(s string) string { return s }, func(s string) string { return s }, i18n.Default)
+		plan, ok := PlanRemoteAsk(NewRemoteAskInput(method, r, proto.Interaction{}, nil, "", ports))
+		if !ok {
+			t.Fatal("no card for an approval")
+		}
+		res := proto.Resolution{Allow: &no, Always: always, Message: rapid.SampledFrom([]string{"", "Not here."}).Draw(t, "words")}
+		if cancels {
+			res.Action = "cancel"
+		}
+		reply, delivered := plan.Respond()(res)
+		got := string(marshalJSON(reply))
+		if want := `{"decision":"decline"}`; !cancels && (!delivered || got != want) {
+			t.Fatalf("a refusal went out as %s (delivered %v) with %q listed", got, delivered, listed)
+		}
+		if want := `{"decision":"cancel"}`; cancels && (got != want || delivered != r.OffersDecision("cancel")) {
+			t.Fatalf("a stop went out as %s (delivered %v) with %q listed", got, delivered, listed)
 		}
 	})
 }
