@@ -14,7 +14,8 @@ public nonisolated enum MathMarkdown {
     public static func rewrite(_ md: String) -> String {
         guard md.contains("$") || md.contains("\\(") || md.contains("\\[") else { return md }
         var out: [String] = []
-        var fence: MarkdownFence?
+        /// `within`: its opener stands behind a list or quote marker, and it ends with that item or quote too.
+        var fence: (opener: MarkdownFence, within: Bool)?
         var block: (end: String, lines: [String])?
         var blocks = Blocks()
         var inTable = false
@@ -32,38 +33,43 @@ public nonisolated enum MathMarkdown {
                 continue
             }
             if let f = fence {
-                if f.isClosed(by: t) { fence = nil }
-                out.append(line)
-                continue
+                let inside = f.within ? blocks.inside(line) : t
+                if let inside {
+                    if f.opener.isClosed(by: inside) { fence = nil }
+                    out.append(line)
+                    continue
+                }
+                fence = nil
             }
-            if let f = MarkdownFence.opening(t) {
-                fence = f
-                blocks.interrupt()
+            let read = blocks.read(line, inTable: inTable)
+            if read.kind != .code, let f = MarkdownFence.opening(read.text) {
+                fence = (f, MarkdownFence.opening(t) == nil)
                 inTable = false
                 out.append(line)
                 continue
             }
-            let read = blocks.read(line, inTable: inTable)
             if read.kind == .code {
                 inTable = false
                 out.append(line)
                 continue
             }
             inTable = read.kind == .row || read.kind == .paragraph && n + 1 < lines.count && blocks.isHeader(read.text, over: lines[n + 1])
-            if t == "$$" || t == "\\[" {
+            // Deeper than that it stays as written: its fence would go out of the list item it is in and end the list.
+            let mayDisplay = columns(line) < 4
+            if mayDisplay, t == "$$" || t == "\\[" {
                 block = (t == "$$" ? "$$" : "\\]", [])
-                blocks.interrupt()
+                blocks.end()
                 inTable = false
                 continue
             }
-            let displayed = display(t)
+            let displayed = mayDisplay ? display(t) : nil
             if inTable, t.contains("|"), displayed == nil || !t.hasPrefix("$$") && !t.hasPrefix("\\[") {
                 out.append(row(line))
                 continue
             }
             if let tex = displayed {
                 out += ["```" + Self.fence, tex, "```"]
-                blocks.interrupt()
+                blocks.end()
                 inTable = false
                 continue
             }
@@ -73,6 +79,15 @@ public nonisolated enum MathMarkdown {
             out += [b.end == "$$" ? "$$" : "\\["] + b.lines
         }
         return out.joined(separator: "\n")
+    }
+
+    /// How far a line is indented, a tab to the next multiple of four.
+    private static func columns(_ line: String) -> Int {
+        var n = 0
+        for c in line {
+            if c == " " { n += 1 } else if c == "\t" { n += 4 - n % 4 } else { break }
+        }
+        return n
     }
 
     /// A line that is one formula: `$$x$$`, `\[x\]`, or `$x$` alone.
@@ -171,27 +186,41 @@ public nonisolated enum MathMarkdown {
         private var inParagraph = false
         /// The paragraph had a delimiter row of another width: the parser looks for no table in it again.
         private var isPlain = false
+        /// The last line opened an item and had nothing more: a blank line ends that item.
+        private var isEmptyItem = false
+        /// In a block of HTML, until a blank line.
+        private var inHTML = false
 
         /// What `line` is, and its text without the markers before it.
         mutating func read(_ line: String, inTable: Bool) -> (kind: Kind, text: String) {
             var at = Cursor(line)
             let kept = at.enter(open)
             if at.isBlank {
-                if kept < open.count, open[kept] == .quote { open.removeLast(open.count - kept) }
+                if kept < open.count, open[kept] == .quote { open.removeLast(open.count - kept) } else if isEmptyItem { open.removeLast() }
                 inParagraph = false
+                isEmptyItem = false
+                inHTML = false
                 return (.blank, "")
             }
+            if inHTML, kept == open.count { return (.code, at.rest) }
+            inHTML = false
             var opened: [Container] = []
             while at.indent < 4, let next = at.opens(interrupting: inParagraph && kept == open.count && opened.isEmpty) { opened.append(next) }
             let text = at.rest, stays = kept == open.count && opened.isEmpty
-            let ends = at.indent < 4 && (AnswerParts.atxLevel(text) != nil || AnswerParts.isThematicBreak(text))
+            let ends = at.indent < 4 && (AnswerParts.atxLevel(text) != nil || isRule(text) || MarkdownFence.opening(text) != nil
+                || startsHTML(text) || inParagraph && stays && isUnderline(text))
             if inParagraph, opened.isEmpty, !ends {
                 // The parser keeps the indent of a line outside the paragraph's quote or item, and reads it as a cell.
                 return (.paragraph, kept < open.count && at.indent > 0 && text.hasPrefix("|") ? "|" + text : text)
             }
             open = open.prefix(kept) + opened
             inParagraph = false
+            isEmptyItem = text.isEmpty && opened.last != .quote
             if at.indent >= 4 { return (.code, text) }
+            if startsHTML(text) {
+                inHTML = true
+                return (.code, text)
+            }
             if ends { return (.other, text) }
             if inTable, stays { return (.row, text) }
             inParagraph = !text.isEmpty
@@ -212,8 +241,38 @@ public nonisolated enum MathMarkdown {
             return true
         }
 
-        /// Something else starts: a fence or display math.
-        mutating func interrupt() { inParagraph = false }
+        /// A formula's own fence follows, which stands in no item or quote and ends them all.
+        mutating func end() {
+            open = []
+            inParagraph = false
+            isEmptyItem = false
+            inHTML = false
+        }
+
+        /// What `line` is inside the open quotes and items, nil when it is out of them.
+        func inside(_ line: String) -> String? {
+            var at = Cursor(line)
+            return at.enter(open) == open.count ? at.rest : nil
+        }
+
+        private func isRule(_ text: String) -> Bool { "-*_".contains(text.first ?? " ") && AnswerParts.isThematicBreak(text) }
+
+        /// The line under a heading.
+        private func isUnderline(_ text: String) -> Bool { text.first.map { c in "=-".contains(c) && text.allSatisfy { $0 == c } } ?? false }
+
+        /// A block of HTML that goes on until a blank line: a page's own tags, not one in a line of text.
+        private func startsHTML(_ text: String) -> Bool {
+            guard text.first == "<" else { return false }
+            let name = text.dropFirst().drop { $0 == "/" }.prefix { $0.isASCII && ($0.isLetter || $0.isNumber) }.lowercased()
+            return Self.htmlBlocks.contains(name)
+        }
+
+        private static let htmlBlocks: Set<String> = [
+            "address", "article", "aside", "blockquote", "body", "caption", "center", "col", "colgroup", "dd", "details", "dialog", "dir", "div",
+            "dl", "dt", "fieldset", "figcaption", "figure", "footer", "form", "h1", "h2", "h3", "h4", "h5", "h6", "head", "header", "hr", "html",
+            "iframe", "legend", "li", "link", "main", "menu", "menuitem", "nav", "ol", "optgroup", "option", "p", "param", "section", "source",
+            "summary", "table", "tbody", "td", "tfoot", "th", "thead", "title", "tr", "track", "ul",
+        ]
 
         /// Goes through a line's start, marker by marker.
         private struct Cursor {
@@ -227,7 +286,12 @@ public nonisolated enum MathMarkdown {
                 skip()
             }
 
-            var rest: String { left.trimmingCharacters(in: .whitespaces) }
+            /// What is left, without the white space after it.
+            var rest: String {
+                var end = left.endIndex
+                while end > left.startIndex, left[left.index(before: end)].isWhitespace { end = left.index(before: end) }
+                return String(left[..<end])
+            }
             var isBlank: Bool { left.isEmpty }
 
             private mutating func skip() {
@@ -270,8 +334,10 @@ public nonisolated enum MathMarkdown {
                     indent = max(0, indent - 1)
                     return .quote
                 }
-                guard !AnswerParts.isThematicBreak(rest), let content = CJKEmphasis.listContent(rest) else { return nil }
                 let digits = left.prefix { $0.isASCII && $0.isNumber }
+                guard let first = left.first, "-*+".contains(first) || !digits.isEmpty else { return nil }
+                let bare = digits.isEmpty && left.dropFirst().isEmpty // a mark and nothing after it
+                guard let content = bare ? "" : CJKEmphasis.listContent(rest), !AnswerParts.isThematicBreak(rest) else { return nil }
                 if interrupting, content.isEmpty || !digits.isEmpty && Int(digits) != 1 { return nil }
                 let before = indent, marker = digits.count + 1
                 pass(marker)

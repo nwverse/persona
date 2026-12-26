@@ -400,7 +400,7 @@ struct LoneFormula: View {
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(tex)
-        .task(id: tex) { drawn = try? await MarkdownRenderer.shared.image(.inlineMath, tex, dark: false, points: points, cancellable: true) }
+        .task(id: "\(points) " + tex) { drawn = try? await MarkdownRenderer.shared.image(.inlineMath, tex, dark: false, points: points, cancellable: true) }
     }
 }
 

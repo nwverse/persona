@@ -81,6 +81,27 @@ struct MathMarkdownTests {
         }
     }
 
+    /// A formula's own fence stands at the start of its line and would end the list it is in: one as deep as an item's text in
+    /// four columns stays as written, and what follows it stays in the item.
+    @Test func displayMathDeepInAnItemLeavesTheItemWhole() {
+        #expect(MathMarkdown.rewrite("- **Energy:**\n    $$E = mc^2$$\n    where $m$ is the mass.") == "- **Energy:**\n    $$E = mc^2$$\n    where \(img("m")) is the mass.")
+        #expect(MathMarkdown.rewrite("1.  Step\n\n    $$x$$\n\n    so $y$ holds") == "1.  Step\n\n    $$x$$\n\n    so \(img("y")) holds")
+        #expect(MathMarkdown.rewrite("1.  $$\n    x = 1\n    $$\n\nSo $y$ holds.") == "1.  $$\n    x = 1\n    $$\n\nSo \(img("y")) holds.")
+        // Less deep it is a fence as before, and the list is over: four columns are code then.
+        #expect(MathMarkdown.rewrite("- a\n  $$x$$\n\n    so $y$") == "- a\n```math\nx\n```\n\n    so $y$")
+    }
+
+    /// Code behind a list or quote marker is code, until its fence or its item ends, and so is a block of HTML.
+    @Test func codeBehindAMarkerIsLeftAlone() {
+        for code in ["1.  ```bash\n    export PATH=\"$HOME/bin:$PATH\"\n    ```", "- ```\n  a $x$ b\n  ```", "> ```\n> a $x$ b\n> ```", "- ~~~\n  $$\n  ~~~",
+                     "<div>\n    $x$ text\n- $y$\n</div>", "1.\n\n    a $x$"] {
+            #expect(MathMarkdown.rewrite(code) == code, "\(code)")
+            #expect(MathMarkdown.rewrite(code + "\n\nso $z$ holds").hasSuffix("\n\nso \(img("z")) holds"), "after \(code)")
+        }
+        #expect(MathMarkdown.rewrite("- ```\n  a $x$\nso $z$ holds").hasSuffix("\nso \(img("z")) holds"), "the item ends, and the code with it")
+        #expect(MathMarkdown.rewrite("Title\n===\n    a $x$") == "Title\n===\n    a $x$", "code under a heading")
+    }
+
     /// Indented code is measured from the item it is in, and never starts in a paragraph.
     @Test func aFormulaInANestedItemIsNotCode() {
         #expect(MathMarkdown.rewrite("- a\n  - b\n    - c $x$") == "- a\n  - b\n    - c " + img("x"))
