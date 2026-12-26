@@ -17,6 +17,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/db"
@@ -129,7 +131,7 @@ func (m *mockAssistantNode) connect(t *testing.T, baseURL string) func() {
 				if err := json.Unmarshal(params, &call); err != nil {
 					return nil, err
 				}
-				if call.Method == proto.MethodSessionSend {
+				if call.Method == "session.send" {
 					m.mu.Lock()
 					delay := m.nodeDelay
 					blocks := m.nodeBlocks
@@ -515,13 +517,18 @@ func TestFastSendSevenAppRetriesWithSameOpIDDeliversOnceUnder3s(t *testing.T) {
 	}
 }
 
-// Scenario 4 & 5: 10 consecutive sends ack <3s and deliver strictly FIFO, followed by async
+// Scenario 4 & 5: Under simulated saturated background pool + 5s slow DB/context load,
+// 10 consecutive sends all ack <3s and deliver strictly FIFO (1 time each), followed by async
 // SendParams timeout degrading to the last-known cached context without blocking delivery.
 func TestFastSendTenConsecutiveFIFOAndContextTimeoutFallback(t *testing.T) {
 	baseDSN := os.Getenv("PERSONA_TEST_DATABASE_URL")
 	if baseDSN == "" {
 		t.Skip("PERSONA_TEST_DATABASE_URL not set")
 	}
+	t.Setenv("PERSONA_HUB_DB_MAX_CONNS", "2")
+	t.Setenv("PERSONA_HUB_DB_CONTROL_CONNS", "1")
+	t.Setenv("PERSONA_HUB_DB_SEND_CONNS", "4")
+
 	hubDSN, _ := upgradetest.Database(t, baseDSN, db.HubSet)
 	seedFastSendHubDB(t, hubDSN)
 
@@ -530,25 +537,66 @@ func TestFastSendTenConsecutiveFIFOAndContextTimeoutFallback(t *testing.T) {
 	baseURL, _ := startHubProcess(t, home, addr, hubDSN)
 
 	mock := &mockAssistantNode{}
-	mock.setSendParams(120*time.Millisecond, "cached-model-v1", nil)
+	// First SendParams call simulates a 5s slow DB/context preparation while background pool is saturated;
+	// subsequent messages run at 100ms so all 10 drain quickly in strict FIFO order.
+	var firstSlow atomic.Bool
+	mock.setSendParams(100*time.Millisecond, "cached-model-v1", nil)
 	mock.connect(t, baseURL)
 
-	// Send 10 consecutive messages while SendParams takes 120ms each: all 10 HTTP acks must stay <3s
-	// and arrive at the node in strict FIFO order (each strictly once).
+	// Open synthetic background DB load occupying 6 connections with 5s pg_sleep queries.
+	bgPool, err := pgxpool.New(t.Context(), hubDSN)
+	if err != nil {
+		t.Fatalf("open synthetic bg load pool: %v", err)
+	}
+	defer bgPool.Close()
+	bgCtx, bgCancel := context.WithCancel(t.Context())
+	defer bgCancel()
+	var bgWG sync.WaitGroup
+	bgReady := make(chan struct{}, 6)
+	for range 6 {
+		bgWG.Add(1)
+		go func() {
+			defer bgWG.Done()
+			bgReady <- struct{}{}
+			_, _ = bgPool.Exec(bgCtx, `SELECT pg_sleep(5)`)
+		}()
+	}
+	for range 6 {
+		<-bgReady
+	}
+	// Also hold a 5s slow SendParams on message #1 before reverting to 100ms.
+	if firstSlow.CompareAndSwap(false, true) {
+		mock.setSendParams(5*time.Second, "cached-model-v1", nil)
+	}
+
+	// Send 10 consecutive messages under saturated background pool + 5s slow DB/context:
+	// EVERY HTTP ack must stay <3s, and all 10 must arrive in strict FIFO order (strictly 1 time each).
 	wantIDs := make([]string, 0, 10)
+	var maxAck time.Duration
 	for i := 1; i <= 10; i++ {
 		opID := fmt.Sprintf("dddd4444-4444-4444-8444-%012d", i)
 		wantIDs = append(wantIDs, opID)
 		status, body, elapsed := postMessage(t, baseURL, opID, fmt.Sprintf("fifo-msg-%d", i))
+		if elapsed > maxAck {
+			maxAck = elapsed
+		}
+		t.Logf("HTTP fastsend #%d under 5s slow DB + bg saturation: status=%d ack=%v", i, status, elapsed)
 		if status != http.StatusOK || !bytes.Contains(body, []byte(`"queued":true`)) {
 			t.Fatalf("fifo #%d: status=%d body=%s", i, status, body)
 		}
 		if elapsed >= 3*time.Second {
 			t.Fatalf("fifo #%d took %v (>= 3s)", i, elapsed)
 		}
+		if i == 1 {
+			// After #1 is already queued and running its 5s slow SendParams, let #2..#10 prepare at 100ms.
+			mock.setSendParams(100*time.Millisecond, "cached-model-v1", nil)
+		}
 	}
+	t.Logf("HTTP 10-send batch max_ack=%v (all < 3s)", maxAck)
 
-	got10 := waitForDeliveries(t, mock, 10, 10*time.Second)
+	got10 := waitForDeliveries(t, mock, 10, 20*time.Second)
+	bgCancel()
+	bgWG.Wait()
 	gotIDs := make([]string, len(got10))
 	for i, s := range got10 {
 		gotIDs[i] = s.ClientMsgID

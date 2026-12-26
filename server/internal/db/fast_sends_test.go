@@ -247,6 +247,7 @@ func TestPoolSendIsolationUnderPoolSaturation(t *testing.T) {
 
 	// Fire 10 consecutive full user-message persistence cycles via PoolSend: EVERY ack must stay < 3s.
 	var prevSeq int64
+	var maxElapsed time.Duration
 	for i := range 10 {
 		id := fmt.Sprintf("66666666-6666-4666-8666-%012d", i+1)
 		started := time.Now()
@@ -274,10 +275,15 @@ func TestPoolSendIsolationUnderPoolSaturation(t *testing.T) {
 			t.Fatalf("send #%d FinishClientOp: %v", i+1, err)
 		}
 		elapsed := time.Since(started)
+		if elapsed > maxElapsed {
+			maxElapsed = elapsed
+		}
+		t.Logf("PoolSend #%d under 5s slow DB + saturated primary/ctl/bg: ack=%v", i+1, elapsed)
 		if elapsed >= 3*time.Second {
 			t.Fatalf("send #%d took %v (>= 3s) while non-send pools were saturated", i+1, elapsed)
 		}
 	}
+	t.Logf("PoolSend 10-send batch max_ack=%v (all < 3s)", maxElapsed)
 	releaseHolds()
 	holdWG.Wait()
 
