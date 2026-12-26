@@ -903,7 +903,7 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
     case "tab": {
       const detail = (terminalAvailable?: boolean) =>
         route.name === "session" && target?.link === "ambiguous" ? <SessionChoices mid={route.mid} sid={route.sid} onToggleSidebar={toggle} />
-          : !pane ? (loaded && route.name === "tab" && lookup.state === "missing" ? <TabGone onToggleSidebar={toggle} /> : lookup.state === "failed" ? <TabUnread onToggleSidebar={toggle} onRetry={lookup.retry} /> : <Loading />)
+          : !pane ? (loaded && route.name === "tab" && (lookup.state === "missing" || lookup.state === "failed") ? <TabGone onToggleSidebar={toggle} retry={lookup.state === "failed" ? lookup.retry : undefined} /> : <Loading />)
           : launch ? <StartingAgent launch={launch} onToggleSidebar={toggle} />
           : <ChatView key={`${pane.mid}/${pane.sid}`} mid={pane.mid} sid={pane.sid} starting={starting} onToggleSidebar={terminalAvailable === undefined ? toggle : undefined} inPage terminalAvailable={terminalAvailable} landAt={route.at} />;
       main = inWorkView(route)
@@ -1287,22 +1287,12 @@ function Offline({ onToggleSidebar, trying }: { onToggleSidebar: () => void; try
 }
 
 // A tab link whose tab is gone (closed, or herdr restarted with new ids) and no pane to fall back to.
-function TabGone({ onToggleSidebar }: { onToggleSidebar: () => void }) {
+// With `retry` the hub could not be asked whether it is there, which is not the same as gone (#42348).
+function TabGone({ onToggleSidebar, retry }: { onToggleSidebar: () => void; retry?: () => void }) {
   return (
     <NoticePage onToggleSidebar={onToggleSidebar}>
-      <p className="text-[13px] text-ink-2">{t("app.tab_gone")}</p>
-    </NoticePage>
-  );
-}
-
-// The hub could not be asked whether the tab is there (#42348): not the same as gone, and asked again on a tap.
-function TabUnread({ onToggleSidebar, onRetry }: { onToggleSidebar: () => void; onRetry: () => void }) {
-  return (
-    <NoticePage onToggleSidebar={onToggleSidebar}>
-      <div role="status" className="flex flex-col items-center gap-3">
-        <p className="text-[13px] text-ink-2">{t("app.tab_unread")}</p>
-        <Button tone="secondary" icon="retry" onClick={onRetry}>{t("app.retry")}</Button>
-      </div>
+      <p role="status" className="text-[13px] text-ink-2">{retry ? t("app.tab_unread") : t("app.tab_gone")}</p>
+      {retry && <Button tone="secondary" icon="retry" onClick={retry}>{t("app.retry")}</Button>}
     </NoticePage>
   );
 }
