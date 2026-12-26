@@ -713,6 +713,147 @@ class DeferredFailureContinuityRegressions(CatalogFixture, unittest.TestCase):
         self.assertEqual(body["generation"]["deferred_extensions"], {"fresh": ""})
         self.assertNotIn("fresh", {e["manifest"]["id"] for e in body["extensions"]})
 
+    def add_fresh(self):
+        fresh = {"manifest_version": 1, "id": "fresh", "version": "0.1.0", "name": "Fresh"}
+        path = self.repo / "extensions" / "fresh" / "persona-extension.json"
+        path.parent.mkdir(parents=True)
+        path.write_bytes(catalog.encode(fresh))
+        self.source["fresh"], self.next_version["fresh"] = fresh, fresh["version"]
+        return self.commit("Add fresh extension")
+
+    def catalog_run(self, run_number, plan, catalog_path, head_sha, private=(), error=None):
+        """Run the whole anonymous phase offline; `private` ids answer 404 on their package page."""
+        plan_path = self.directory / f"push-{run_number}" / "plan.json"
+        output = self.directory / f"unsigned-{run_number}"
+        args = self.run_args(output, catalog_path, head_sha, str(100 + run_number))
+        args.plan, args.refresh_metadata = str(plan_path), False
+        self.pages_read = []
+
+        def read(extension_id, pacer=None):
+            self.pages_read.append(extension_id)
+            if extension_id in private:
+                raise error or publisher.downloads.NotPublic("synthetic 404 for " + extension_id)
+            return 7
+
+        real_snapshot = publisher.downloads.snapshot
+        with mock.patch.object(publisher, "cutover_gate"), \
+                mock.patch.object(publisher.catalog_l10n, "load_registry", return_value={}), \
+                mock.patch.object(publisher.catalog_l10n, "check_present"), \
+                mock.patch.object(publisher.catalog_l10n, "check_tag_coverage"), \
+                mock.patch.object(publisher.downloads, "snapshot",
+                                  side_effect=lambda ids, **kwargs: real_snapshot(ids, reader=read, **kwargs)):
+            publisher.catalog_phase(args, lambda path: oci.Registry(path, transport=self.server))
+        return catalog.loads(plan_path.read_bytes()), output
+
+    def report(self, run_number):
+        summary = self.directory / f"summary-{run_number}.md"
+        with mock.patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(summary)}):
+            status = publisher.report_failures(self.directory / f"push-{run_number}" / "plan.json", fail=True)
+        return status, summary.read_text()
+
+    def sign_output(self, run_number, output, catalog_path, head_sha):
+        signed = self.directory / f"signed-{run_number}.json"
+        with mock.patch.dict(os.environ,
+                             isolated_environ(EXTENSION_MARKET_SIGNING_KEY=self.key.read_text()), clear=True):
+            sign_index.sign(output / "payload.json", signed, source_commit=head_sha, base_catalog=catalog_path)
+        self.assertTrue(index.check(signed, base_catalog=catalog_path, base_ref=head_sha,
+                                    repository_id=catalog.SOURCE_REPOSITORY_ID))
+        return signed
+
+    def test_private_first_release_is_skipped_alone_and_listed_once_public(self):
+        self.add_source_change("demo", "demo = 1\n")
+        head = self.add_fresh()
+        plan, _, _ = self.push_run(1, self.initial_catalog, head)
+        self.assertEqual([e["manifest"]["id"] for e in plan["entries"]], ["demo", "fresh"])
+        self.assertEqual(plan["failed_extensions"], [])
+
+        plan, output = self.catalog_run(1, plan, self.initial_catalog, head, private={"fresh"})
+        self.assertEqual([e["manifest"]["id"] for e in plan["entries"]], ["demo"])
+        self.assertEqual([(f["id"], f["stage"]) for f in plan["failed_extensions"]], [("fresh", "visibility")])
+        self.assertIs(plan["catalog_update_required"], True)
+        # The rest is signed and passes the independent source check.
+        signed = self.sign_output(1, output, self.initial_catalog, head)
+        body = catalog.verified(signed)[1]
+        self.assertEqual({e["manifest"]["id"]: e["manifest"]["version"] for e in body["extensions"]},
+                         {"demo": "1.0.1", "other": "2.0.0"})
+        self.assertEqual(body["generation"]["deferred_extensions"], {"fresh": ""})
+        # The summary names the package and what to do; the run turns red only after the sync.
+        status, summary = self.report(1)
+        self.assertEqual(status, 1)
+        self.assertIn("| fresh | visibility |", summary)
+        self.assertIn(publisher.package_settings_url("fresh"), summary)
+        self.assertIn("Change visibility > Public", summary)
+        self.assertIn("run Extensions Publish", summary)
+
+        # Once public, the next run lists it from the package already pushed, without another source change.
+        plan, _, built = self.push_run(2, signed, head)
+        self.assertEqual(([e["manifest"]["id"] for e in plan["entries"]], built), (["fresh"], []))
+        plan, output = self.catalog_run(2, plan, signed, head)
+        body = catalog.verified(self.sign_output(2, output, signed, head))[1]
+        self.assertEqual({e["manifest"]["id"] for e in body["extensions"]}, {"demo", "fresh", "other"})
+        self.assertNotIn("deferred_extensions", body["generation"])
+        self.assertEqual(self.report(2)[0], 0)
+
+    def test_only_a_private_first_release_keeps_the_signed_catalog(self):
+        head = self.add_fresh()
+        plan, _, _ = self.push_run(1, self.initial_catalog, head)
+        plan, output = self.catalog_run(1, plan, self.initial_catalog, head, private={"fresh"})
+        self.assertEqual((plan["entries"], plan["catalog_update_required"]), ([], False))
+        self.assertEqual((output / "catalog.json").read_bytes(), self.initial_catalog.read_bytes())
+        self.assertEqual(self.report(1)[0], 1)
+
+    def test_unreadable_listed_package_still_stops_the_catalog(self):
+        # `other` is unchanged and `demo` has an update; both are listed, so a 404 is never a skip.
+        self.add_source_change("demo", "demo = 1\n")
+        head = self.add_fresh()
+        plan, _, _ = self.push_run(1, self.initial_catalog, head)
+        plan_path = self.directory / "push-1" / "plan.json"
+        before = plan_path.read_bytes()
+        for number, listed in enumerate(("other", "demo")):
+            with self.subTest(listed=listed), self.assertRaisesRegex(ValueError, "404 for " + listed):
+                self.catalog_run(1, plan, self.initial_catalog, head, private={listed})
+            self.assertFalse((self.directory / "unsigned-1" / "payload.json").exists())
+            self.assertEqual(plan_path.read_bytes(), before)
+            (self.directory / "unsigned-1").rename(self.directory / f"stopped-{number}")
+        # A new package fails closed too when the failure is anything but the 404.
+        with self.assertRaisesRegex(ValueError, "synthetic outage"):
+            self.catalog_run(1, plan, self.initial_catalog, head, private={"fresh"},
+                             error=ValueError("synthetic outage"))
+        self.assertEqual(plan_path.read_bytes(), before)
+
+    def test_unreadable_catalog_stops_before_any_package_is_treated_as_new(self):
+        head = self.add_fresh()
+        plan, _, _ = self.push_run(1, self.initial_catalog, head)
+        tampered = self.directory / "tampered.json"
+        tampered.write_bytes(self.initial_catalog.read_bytes().replace(b"Other", b"Othes"))
+        for number, path in enumerate((self.directory / "absent.json", tampered)):
+            with self.subTest(path=path.name), self.assertRaises((ValueError, OSError)):
+                self.catalog_run(1, plan, path, head, private={"demo", "fresh", "other"})
+            self.assertEqual(self.pages_read, [])
+            (self.directory / "unsigned-1").rename(self.directory / f"stopped-{number}")
+
+    def test_failed_first_release_is_not_looked_up(self):
+        # It was never pushed, so its missing page must not block the healthy extensions either.
+        self.add_source_change("demo", "demo = 1\n")
+        head = self.add_fresh()
+        plan, _, _ = self.push_run(1, self.initial_catalog, head, fail_id="fresh")
+        _, output = self.catalog_run(1, plan, self.initial_catalog, head, private={"fresh"})
+        self.assertEqual(sorted(self.pages_read), ["demo", "other"])
+        body = catalog.loads((output / "payload.json").read_bytes())
+        self.assertEqual({e["manifest"]["id"] for e in body["extensions"]}, {"demo", "other"})
+
+    def test_visibility_skip_is_refused_for_anything_already_listed(self):
+        head = self.add_source_change("demo", "demo = 1\n")
+        plan, _, _ = self.push_run(1, self.initial_catalog, head)
+        original, body = catalog.verified(self.initial_catalog)
+        publisher.defer_not_public(plan, ["demo"], False)
+        with mock.patch.object(publisher.catalog_l10n, "load_registry", return_value={}), \
+                self.assertRaisesRegex(ValueError, "only a first release"):
+            publisher.validate_plan(plan, original, body, head)
+        # A renamed package was listed under its old id: skipping it would drop it from the catalog.
+        entries = [{"manifest": {"id": "renamed"}, "replaces": "demo"}, {"manifest": {"id": "fresh"}}]
+        self.assertEqual(publisher.first_release_ids(entries, body), {"fresh"})
+
 
 class FrozenArchiveRegressions(unittest.TestCase):
     @unittest.skipUnless(os.environ.get("PERSONA_FROZEN_ARCHIVE_AUDIT"), "optional frozen archive evidence is not supplied")

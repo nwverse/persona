@@ -23,6 +23,10 @@ MIN_REQUEST_INTERVAL = 0.45
 MAX_RETRY_AFTER = 120.0
 
 
+class NotPublic(ValueError):
+    """Only an HTTP 404 on the anonymous package page; no other failure means the package is private."""
+
+
 class DownloadParser(html.parser.HTMLParser):
     def __init__(self):
         super().__init__(convert_charrefs=True)
@@ -143,6 +147,9 @@ def read_downloads(extension_id, pacer=None, sleeper=time.sleep):
                     raise ValueError("GitHub package statistics page exceeds size limit")
                 return parse_downloads(data.decode("utf-8"))
         except urllib.error.HTTPError as error:
+            if error.code == 404:
+                raise NotPublic("GitHub package downloads unavailable for " + extension_id +
+                                " (HTTP 404: the package is missing or not public)") from None
             if error.code not in (429, 500, 502, 503, 504) or attempt == MAX_ATTEMPTS - 1:
                 raise ValueError("GitHub package downloads unavailable for " + extension_id) from None
             delay = retry_delay(error, attempt)
@@ -168,7 +175,12 @@ def read_downloads(extension_id, pacer=None, sleeper=time.sleep):
     raise ValueError("GitHub package downloads unavailable for " + extension_id)
 
 
-def snapshot(extension_ids, reader=read_downloads):
+def snapshot(extension_ids, reader=read_downloads, first_release_ids=()):
+    """Exact counters for every id, plus the first releases whose package page is not public yet.
+
+    Only `first_release_ids`, which the signed catalog has never listed, may be `not_public`. The same
+    404 for a listed extension, and any other failure for any extension, stops the whole snapshot.
+    """
     ids = sorted(extension_ids)
     if len(set(ids)) != len(ids):
         raise ValueError("duplicate extension ids in downloads snapshot")
@@ -177,12 +189,23 @@ def snapshot(extension_ids, reader=read_downloads):
         worker = lambda ext_id: read_downloads(ext_id, pacer=pacer)
     else:
         worker = reader
+
+    def count(extension_id):
+        try:
+            return worker(extension_id)
+        except NotPublic:
+            if extension_id not in first_release_ids:
+                raise
+            return NotPublic
+
     with concurrent.futures.ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
-        counts = dict(zip(ids, pool.map(worker, ids)))
+        results = dict(zip(ids, pool.map(count, ids)))
+    not_public = [extension_id for extension_id in ids if results[extension_id] is NotPublic]
+    counts = {extension_id: value for extension_id, value in results.items() if value is not NotPublic}
     if any(type(value) is not int or value < 0 for value in counts.values()):
         raise ValueError("downloads must be nonnegative integers")
     timestamp = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
-    return {"downloads_updated_at": timestamp, "downloads": counts}
+    return {"downloads_updated_at": timestamp, "downloads": counts, "not_public": not_public}
 
 
 def apply(body, metadata):
