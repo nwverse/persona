@@ -30,7 +30,7 @@ import { Icon, type IconName } from "../../../ui/icons";
 import { ChatPicture, type PictureSource } from "../../chat/ChatPicture";
 import { t } from "../../../i18n";
 import { AmbientBackgroundWaitBar, CompactBackgroundWaitLabel, QueueWaitCausePill, QueueWaitInspector, ResolveOffline } from "../../chat/QueueBackgroundWait";
-import { useQueueEntries, type QueueCandidate, type QueueEntry, type QueueSnapshot } from "../../chat/queue-entries";
+import { matchesQueuedEntry, useQueueEntries, type QueueCandidate, type QueueEntry, type QueueSnapshot } from "../../chat/queue-entries";
 import { restoreQueued, type QueuedImage } from "../../chat/queue-restore";
 import { readQueueSession, sendQueuedNow } from "../../chat/queue-send-now";
 import { previewExcerpt, QuotePreview } from "../../chat/QuotePreview";
@@ -118,7 +118,7 @@ interface Row extends LocalEntry {
 }
 
 interface CheckedQueue {
-  session: Session;
+  session?: Session;
   rows: QueueEntry[];
 }
 
@@ -216,7 +216,7 @@ function QueuePanelBody({
   const [busy, setBusy] = useState<string | typeof DELIVER_RELAYS | null>(null);
   // Send now can finish before the first snapshot. The local id follows the row through projection.
   const [sentNow, setSentNow] = useState<Set<string>>(() => new Set());
-  const [withdraw, setWithdraw] = useState<{ id: string; del: boolean } | null>(null);
+  const [withdraw, setWithdraw] = useState<{ id: string; del: boolean; deadline: number; entry: QueueCandidate } | null>(null);
   const mounted = useRef(true);
   const nextToken = useRef(0);
   const inFlight = useRef<number | null>(null);
@@ -392,7 +392,7 @@ function QueuePanelBody({
               method: "POST",
               json: {
                 keep,
-                ...(checked || source.agent === "codex" || source.queued_unconfirmed?.length ? { expected_queue: before.map((row) => row.raw) } : {}),
+                ...(checked?.session || source.agent === "codex" || source.queued_unconfirmed?.length ? { expected_queue: before.map((row) => row.raw) } : {}),
                 ...(source.queued_unconfirmed?.length ? { expected_unconfirmed: source.queued_unconfirmed } : {}),
               },
             });
@@ -406,7 +406,8 @@ function QueuePanelBody({
         if (mounted.current) finish(matched);
       }
     };
-    if (targetEdit) return execute();
+    // A receipt withdrawal already owns the send turn from lookup through edit.
+    if (targetEdit || checked) return execute();
     return inSendOrder(outboxKey(targetMid, targetSid), execute);
   };
   const remove = (row: Row, del: boolean, checked?: CheckedQueue) => {
@@ -424,11 +425,11 @@ function QueuePanelBody({
     const targetRaw = row.raw;
     const targetImages = row.images;
     const keep = !local ? keepAllBut(checked?.rows.length ?? own, targetIndex) : null;
-    const mine = keep && !checked ? { order: keep, queue: queueKey } : null;
+    const mine = keep && !checked?.session ? { order: keep, queue: queueKey } : null;
     if (del && mine) setHeld(mine);
     let removed = false;
     if (!local && keep) targetQueueRemoving?.(row.id, true);
-    void run(row.id, async (ctx) => {
+    return run(row.id, async (ctx) => {
       let r: QueueEditResult | undefined;
       if (!local && keep) {
         let edited: QueueEditOutcome;
@@ -479,8 +480,10 @@ function QueuePanelBody({
     });
   };
   const act = (row: Row, del: boolean) => {
-    if (row.i < 0 && !cancelQueued?.(row.id)) setWithdraw({ id: row.id, del });
-    else remove(row, del);
+    if (row.i < 0 && !cancelQueued?.(row.id)) {
+      const entry = pending.find(p => p.id === row.id) ?? row;
+      setWithdraw({ id: row.id, del, deadline: Date.now() + HOLD_MS, entry });
+    } else void remove(row, del);
   };
   const localWithdraw = withdraw && optimistic.find((p) => p.id === withdraw.id);
   const confirmedWithdraw = withdraw && ownRows.find((row) => row.id === withdraw.id);
@@ -489,65 +492,100 @@ function QueuePanelBody({
   const waitingForPeers = Boolean(confirmedWithdraw && optimistic.length);
   const posting = localWithdraw?.posting;
   const activity = activityOf(session);
-  const waitForProjection = Boolean(!checking && localWithdraw && (activity === "working" || activity === "unknown"));
-  const finishWithdraw = useEffectEvent((fresh?: Session, originalQueue?: string) => {
+  const projected = Boolean(confirmedWithdraw);
+  const waitForProjection = !checking && !projected && (activity === "working" || activity === "unknown");
+  const retryWithdraw = useEffectEvent(() => {
+    setWithdraw(null);
+    (onNotify ?? toast)(t("chat-queuepanel.withdraw_retry"), "error");
+  });
+  const finishLocal = useEffectEvent(() => {
+    if (!withdraw || !localWithdraw || checking || posting || !editable) return retryWithdraw();
+    setWithdraw(null);
+    void remove({ ...localWithdraw, i: -1, own: true }, withdraw.del);
+  });
+  const queueAtLookup = useEffectEvent(() => queueKey);
+  const finishWithdraw = useEffectEvent((source: Session | undefined, originalQueue: string, second: boolean) => {
     if (!withdraw || !mounted.current) return;
-    const { id, del } = withdraw;
-    const retry = () => {
-      setWithdraw(null);
-      (onNotify ?? toast)(t("chat-queuepanel.withdraw_retry"), "error");
-    };
-    if (waitingForPeers || !editable) return retry();
-    if (confirmedWithdraw) {
-      setWithdraw(null);
-      remove(confirmedWithdraw, del);
-      return;
-    }
-    if (!localWithdraw) return retry();
-    if (!checking) {
-      setWithdraw(null);
-      remove({ ...localWithdraw, i: -1, own: true }, del);
-      return;
-    }
-    if (!fresh || originalQueue !== queueKey) return retry();
-    const rows = preview(fresh, optimistic);
+    if (!editable || waitingForPeers || originalQueue !== queueKey || Date.now() >= withdraw.deadline) return retryWithdraw();
+    const { id, del, entry } = withdraw;
+    const rows = source ? preview(source, optimistic) : ownRows;
     const i = rows.findIndex(row => row.id === id);
     if (i >= 0) {
-      // A partial snapshot can give one of two identical sends the other's place.
+      // A partial projection or an extra identical occurrence cannot identify the selected send.
       if (optimistic.some(p => !rows.some(row => row.id === p.id))) return "wait";
+      const raw = rows[i].raw;
+      const unknown = rows.filter(row => row.raw === raw && row.id.startsWith("server:")).length;
+      if (unknown > (entry.before?.filter(text => text === raw).length ?? 0)) return retryWithdraw();
       setWithdraw(null);
-      remove({ ...rows[i], i, own: true }, del, { session: fresh, rows });
-      return;
+      return remove({ ...rows[i], i, own: true }, del, { session: source, rows });
     }
-    const state = activityOf(fresh);
+    if (!source || rows.some(row => row.raw === entry.raw || matchesQueuedEntry(row.raw, entry))) return "wait";
+    const state = activityOf(source);
     if (state !== "idle" && state !== "unread") return "wait";
+    if (!second) return "recheck";
     setWithdraw(null);
     onQueueRemoved?.([id]);
     (onNotify ?? toast)(t("chat-queuepanel.already_sent"), "error");
   });
-  const queueAtLookup = useEffectEvent(() => queueKey);
   useEffect(() => {
-    if (!withdraw || posting) return;
-    if (checking || waitingForPeers) {
-      const controller = new AbortController();
-      const timer = setTimeout(() => {
-        controller.abort();
-        finishWithdraw();
-      }, HOLD_MS);
-      if (checking) {
-        const originalQueue = queueAtLookup();
-        void readQueueSession(session.machine_id, session.session_id, session.manager, controller.signal).then(fresh => {
-          if (!controller.signal.aborted && finishWithdraw(fresh, originalQueue) !== "wait") clearTimeout(timer);
-        });
-      }
-      return () => { clearTimeout(timer); controller.abort(); };
+    if (!withdraw) return;
+    const { deadline } = withdraw;
+    const controller = new AbortController();
+    const { signal } = controller;
+    let recheck: ReturnType<typeof setTimeout> | undefined;
+    const timer = setTimeout(() => {
+      controller.abort();
+      if (waitForProjection && !posting) finishLocal();
+      else retryWithdraw();
+    }, Math.max(0, deadline - Date.now()));
+    const stop = () => {
+      clearTimeout(timer);
+      clearTimeout(recheck);
+      controller.abort();
+    };
+    if (posting || waitingForPeers || waitForProjection) return stop;
+    if (!checking && !projected) {
+      clearTimeout(timer);
+      finishLocal();
+      return stop;
     }
-    if (waitForProjection) {
-      const timer = setTimeout(() => finishWithdraw(), HOLD_MS);
-      return () => clearTimeout(timer);
-    }
-    finishWithdraw();
-  }, [withdraw, posting, checking, waitingForPeers, waitForProjection, session.machine_id, session.session_id, session.manager]);
+
+    const { machine_id: mid, session_id: sid, manager } = session;
+    const originalQueue = queueAtLookup();
+    // Read and compute keep only after earlier sends have settled. Do not hold the send
+    // turn during the grace period between two idle observations.
+    const check = (second: boolean) => {
+      let deferred = false;
+      void inSendOrder(outboxKey(mid, sid), async () => {
+        if (signal.aborted || Date.now() >= deadline) return;
+        let fresh: Session | undefined;
+        // A projection can be used directly only if this turn starts immediately.
+        if (checking || deferred || second) {
+          // A push can take ownership even if the abandoned request never settles.
+          fresh = await Promise.race([
+            readQueueSession(mid, sid, manager, signal),
+            new Promise<undefined>(resolve => signal.addEventListener("abort", () => resolve(undefined), { once: true })),
+          ]);
+          if (signal.aborted) return;
+          if (!fresh) {
+            clearTimeout(timer);
+            return retryWithdraw();
+          }
+        }
+        const outcome = finishWithdraw(fresh, originalQueue, second);
+        if (outcome === "wait") return;
+        if (outcome === "recheck") {
+          recheck = setTimeout(() => check(true), Math.max(0, (deadline - Date.now()) / 2));
+          return;
+        }
+        clearTimeout(timer);
+        await outcome;
+      });
+      deferred = true;
+    };
+    check(false);
+    return stop;
+  }, [withdraw, posting, checking, projected, waitingForPeers, waitForProjection, session.machine_id, session.session_id, session.manager]);
   const reorder = (keep: number[] | null, id: string) => {
     if (!keep) return;
     const mine = { order: keep, queue: queueKey };
