@@ -77,10 +77,11 @@ func Unused(path string, open RolloutOpener) bool {
 
 // HasTurn asks Codex itself whether a thread has a turn: a paginated one keeps them in a database too, and may go on in
 // another rollout than the one that began it. Only two codes say that there is none to list, seen with the real Codex
-// 0.153.4 and 0.177.4: -32600 before the first message ("not materialized yet") and for a method that it does not know,
-// and -32601 while a paginated thread has no turn (0.153.4: "list_turns is not supported yet"). -32600 is also a thread that
-// is not loaded: its rollout alone tells then, which has the first turn whichever process ran it. Every other error, such
-// as -32603 for a history database that it cannot read, and no answer at all mean that nobody knows, so it may have one.
+// 0.153.4, 0.177.4 and 0.180.0: -32600 before the first message ("not materialized yet") and for a method that it does not
+// know, and -32601 while a paginated thread has no turn (only 0.153.4: "list_turns is not supported yet"). -32600 is also a
+// thread that is not loaded: its rollout alone tells then, which has the first turn whichever process ran it. Every other
+// error, such as -32603 for a history database that it cannot read, and no answer at all mean that nobody knows, so it may
+// have one.
 func HasTurn(thread string, call func(ctx context.Context, method string, params, reply any) error) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
