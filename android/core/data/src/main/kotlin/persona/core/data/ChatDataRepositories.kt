@@ -142,7 +142,8 @@ internal fun chatScrollSeen(
     val version = session(key)?.agentReadVersion.orEmpty()
     val receipt = pairing.async {
         try {
-            Result.success(preferences.markLooked(key, version))
+            preferences.markLooked(key, version)
+            Result.success(Unit)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
