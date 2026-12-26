@@ -44,12 +44,11 @@ import (
 	"github.com/nwverse/persona/server/internal/extmgr/jobrunner"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/mcpwait"
+	"github.com/nwverse/persona/server/internal/lcuconfirm"
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/moduleswitch"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/recordinghost"
 	"github.com/nwverse/persona/server/internal/remoteimage"
 	"github.com/nwverse/persona/server/internal/secretkey"
 	"github.com/nwverse/persona/server/internal/subscriptions"
@@ -139,9 +138,9 @@ type Options struct {
 	// AudioStreamAdmission applies the Manager writer-lease gate before a migratable audio WebSocket is proxied to a
 	// candidate extension. The legacy Assistant socket applies the same gate itself. nil (tests) admits directly.
 	AudioStreamAdmission func() (release func(), ok bool)
-	// RecordingCapture returns the assistant's server-internal meeting capture port; nil when the recording module
-	// is absent or switched off (tests).
-	RecordingCapture func() recordinghost.Capture
+	// RecordingCapture returns the assistant's server-internal meeting capture port (a recordingwire.Capture);
+	// nil when recording is absent or switched off (tests).
+	RecordingCapture func() any
 	// RecordingBridge returns the independent host-Ports provider for the recording UDS seams. It does not depend on
 	// a live legacy Capture; nil falls back to type-asserting RecordingCapture for older embedders.
 	RecordingBridge func() any
@@ -709,12 +708,7 @@ func (h *Manager) waitInteraction(ctx context.Context, ix proto.Interaction) (pr
 		return proto.Resolution{}, errAssistantOffline
 	}
 	r, err := h.opts.Ask(ctx, ix)
-	autoIx := ix
-	if ix.Kind == proto.IxQuestion {
-		if kind, ok := mcpwait.InteractionKindFrom(ctx, ix.ID); ok && kind == proto.MCPWaitApproval {
-			autoIx.Kind = proto.IxPermission
-		}
-	}
+	autoIx, _ := lcuconfirm.ApprovalCard(ctx, ix)
 	if r.Allow != nil && *r.Allow && !r.UserAllowed() && !proto.MaintenanceAllowed(ix, r, time.Now()) && !devicecontrol.SupervisorAllowed(ix, r, time.Now()) && !proto.AutonomousAllowed(autoIx, r, time.Now()) {
 		r.Allow = nil
 	}
@@ -844,8 +838,8 @@ func (h *Manager) secretKeyPath() string {
 	return filepath.Join(h.cfg.dir, secretKeyFile)
 }
 
-// RecordingCapture returns the server-internal meeting capture port when the recording module is enabled; nil otherwise.
-func (h *Manager) RecordingCapture() recordinghost.Capture {
+// RecordingCapture returns the server-internal meeting capture port when recording is enabled; nil otherwise.
+func (h *Manager) RecordingCapture() any {
 	if h == nil || h.opts.RecordingCapture == nil {
 		return nil
 	}

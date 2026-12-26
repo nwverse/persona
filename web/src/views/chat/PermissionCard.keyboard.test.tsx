@@ -34,11 +34,22 @@ beforeEach(() => {
 });
 afterEach(() => { act(() => root.unmount()); host.remove(); reset(); });
 
-function show(overrides: Partial<Interaction> = {}) {
+type PanelMount = "panel" | "earlier" | "later" | "menu-inside";
+
+function show(overrides: Partial<Interaction> = {}, panel?: PanelMount) {
   const ix: Interaction = { id: "p_keys", machine_id: "m", session_id: "s", kind: "permission", no_hand_back: true,
     tool_name: "Read", tool_input: { file_path: "/project/notes.txt" }, always_honored: true, ...overrides };
   Object.assign(getState(), { interactions: [ix], answered: {}, sessions: { m: [{ machine_id: "m", session_id: "s" } as Session] } });
-  act(() => root.render(<InteractionCard ix={ix} />));
+  act(() => root.render(panel ? (
+    <>
+      {panel === "earlier" && <div role="dialog" aria-modal="true" aria-label="Sidebar" />}
+      <aside data-side-panel role="dialog" aria-modal="true" aria-label="Agent">
+        <InteractionCard ix={ix} />
+        {panel === "menu-inside" && <div role="menu" />}
+      </aside>
+      {panel === "later" && <div role="dialog" aria-modal="true" aria-label="Confirm" />}
+    </>
+  ) : <InteractionCard ix={ix} />));
   const card = host.querySelector<HTMLElement>("[data-card-keys]")!;
   act(() => card.focus());
   return card;
@@ -161,4 +172,86 @@ it("keeps the menu trigger's own keys and the outward confirmation step", async 
   expect(card.textContent).toContain(t("approval-impact.confirm"));
   await press("Enter");
   expect(calls).toEqual([]);
+});
+
+it.each([
+  ["allow", "Enter"],
+  ["allow", " "],
+  ["deny", "Enter"],
+  ["deny", " "],
+] as const)("activates a focused %s button with %s inside the narrow side panel dialog", async (action, key) => {
+  const card = show({}, "panel");
+  const button = card.querySelector<HTMLButtonElement>(`[data-permission-action="${action}"]`)!;
+  act(() => button.focus());
+  expect(await press(key)).toBe(false);
+  await act(async () => { button.click(); });
+  expect(calls).toHaveLength(1);
+  expect(calls[0]).toMatchObject({ allow: action === "allow" });
+});
+
+it("activates Allow on Enter on the card root inside the narrow side panel dialog", async () => {
+  show({}, "panel");
+  await press("Enter");
+  expect(calls).toEqual([{ allow: true }]);
+});
+
+it.each(["later", "menu-inside"] as const)("blocks card activation while an overlay above the panel is open (%s)", async (mount) => {
+  const card = show({}, mount);
+  const allow = card.querySelector<HTMLButtonElement>('[data-permission-action="allow"]')!;
+  act(() => allow.focus());
+  expect(await press("Enter")).toBe(true);
+  expect(await press(" ")).toBe(true);
+  act(() => card.focus());
+  expect(await press("Enter")).toBe(true);
+  expect(calls).toEqual([]);
+});
+
+it("ignores an earlier dialog behind the narrow side panel dialog", async () => {
+  const card = show({}, "earlier");
+  const allow = card.querySelector<HTMLButtonElement>('[data-permission-action="allow"]')!;
+  act(() => allow.focus());
+  expect(await press("Enter")).toBe(false);
+  await act(async () => { allow.click(); });
+  expect(calls).toEqual([{ allow: true }]);
+});
+
+it("focuses an opened permission inside the narrow panel dialog but waits while a dialog is above it", async () => {
+  const panel = document.createElement("aside");
+  panel.setAttribute("data-side-panel", "");
+  panel.setAttribute("role", "dialog");
+  panel.setAttribute("aria-modal", "true");
+  panel.setAttribute("aria-label", "Agent");
+  host.append(panel);
+  const opener = document.createElement("button");
+  opener.textContent = "Open";
+  panel.append(opener);
+  const makeCard = () => {
+    const card = document.createElement("div");
+    card.tabIndex = -1;
+    card.dataset.cardKeys = "";
+    const allow = document.createElement("button");
+    allow.dataset.permissionAction = "allow";
+    card.append(allow);
+    return card;
+  };
+  act(() => opener.focus());
+  const stop = focusOpenedPermission(panel, opener, () => true);
+  const card = makeCard();
+  panel.append(card);
+  await Promise.resolve();
+  stop?.();
+  expect(document.activeElement).toBe(card);
+
+  card.remove();
+  const later = document.createElement("div");
+  later.setAttribute("role", "dialog");
+  later.setAttribute("aria-modal", "true");
+  host.append(later);
+  act(() => opener.focus());
+  const stopBlocked = focusOpenedPermission(panel, opener, () => true);
+  const card2 = makeCard();
+  panel.append(card2);
+  await Promise.resolve();
+  stopBlocked?.();
+  expect(document.activeElement).toBe(opener);
 });

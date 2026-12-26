@@ -236,7 +236,7 @@ type Service struct {
 	a2aInTurn        inturn.Book[inTurnNote] // reports and chain cards for a conversation's next tool call (a2a_inturn.go)
 	history          durableHistoryRef       // durable conversation history, made on first use (logicalhistory_compat.go)
 	notifs           notificationBook        // the log's lock, records, quotes and delivery follow-ups (push_delivery_followup.go)
-	branches         logicalHistoryRef       // logical history and branches, made on first use (logical_calls.go)
+	branches         logicalHistoryRef       // logical history and branches (platform_host.go)
 	// agentDirs keeps each computer's hidden Agent folders (hidden_agent_dirs.go); nil: none.
 	agentDirs AgentDirs
 	// projectReview relays owner input and task events to the configured review session (project_review.go); nil: off.
@@ -301,12 +301,8 @@ type Service struct {
 	// startCandidates lists the presets a start-defaults rule can pick on a machine (start_candidates.go); nil: the
 	// built-in model-profile source. A dynamic candidates source is injected here without touching matching or retries.
 	startCandidates startCandidateSource
-	// modelsComponent is the models component (agents_start.go: models() reads it, and makes it for a Service a test
-	// builds as a literal).
-	modelsComponent atomic.Pointer[models.Component]
-	// viewsComponent is the views component (bus.go: viewsComp() reads it, and makes it for a Service a test
-	// builds as a literal).
-	viewsComponent atomic.Pointer[views.Component]
+	modelsComponent atomic.Pointer[models.Component] // platform_host.go: models()
+	viewsComponent  atomic.Pointer[views.Component]  // platform_host.go: viewsComp()
 	// todoCategoriesComponent is Smart Categories, optional to-do organization metadata (todocategories_wire.go:
 	// todoCategories() reads it, and makes it for a Service a test builds as a literal).
 	todoCategoriesComponent atomic.Pointer[categories.Component]
@@ -623,12 +619,10 @@ type Service struct {
 	askRetryHook func(id string)
 	// sessionsSeen, when set, sees every machine's list SessionsChanged is handed (tests).
 	sessionsSeen func(DeviceSessions)
-	// rec is the recording module (recording.go, internal/recordinghost); nil without it. meetingModel stands in for
-	// the meeting.answer model in tests (nil: the configured one).
-	rec          recordingLayer
+	// meetingModel stands in for the meeting.answer model in tests (nil: the configured one).
 	healthMod    healthhost.Layer     // the Health module, nil without it (health_layer.go)
 	execPools    execpoolhost.Layer   // the execution pools module, nil without it (execpool_layer.go)
-	recOpts      *recordingwire.Knobs // Options' recording knobs, injected into the module
+	recOpts      *recordingwire.Knobs // Options' recording knobs, injected into meetingSession tests
 	meetingModel kb.Model
 	// speakerTurnsImport is kb.speaker_turns_import read once at start (off by default); no app or PUT /api/v1/assistant
 	// can change it.
@@ -835,6 +829,7 @@ func New(o Options) *Service {
 	s.trackRoutes()
 	s.captureRoutes() // captures/captures.go: quick capture
 	s.standingAuthorizationRoutes()
+	s.reactions().Routes(s.handle)
 	s.outboundMessageRoutes()
 	outboundcomposeadapt.RegisterDocBriefRoute(s.handle, s.outboundComposers)
 	s.ruleSuggestionRoutes()
@@ -890,7 +885,7 @@ func New(o Options) *Service {
 		func(ctx context.Context) (string, string) { cfg := s.settings(ctx); return cfg.MachineID, cfg.Main },
 		s.spaceCwd)
 	assembly.RegisterReporting(reg, s.availability(), s.northStar(), healthTell, s.skillImport())
-	assembly.RegisterConvSwitch(reg, s.convswitch(), s.beginLogicalSwitch)
+	assembly.RegisterConvSwitch(reg, s.convswitch())
 	assembly.RegisterAutoFresh(reg, s.autoFresh())
 	assembly.RegisterUndelivered(reg, s.keptMessages())
 	assembly.RegisterNotifyLog(reg, s.notifyLog())
@@ -960,6 +955,7 @@ func New(o Options) *Service {
 	s.models().LauncherImportRoutes()
 	s.models().LauncherHealthRoutes()
 	remoteimagehttp.Routes(s.handle, s.remoteImages, s.logf)
+	wireCoreComponents(s)
 	// Core routes form the reserved namespace for module routes. Runtime module access starts only after New returns.
 	s.loadModules(o.Modules, o.ModulesOff)
 	return s
@@ -1880,6 +1876,7 @@ func (s *Service) userSpokeText(ctx context.Context, r SessionRef, text string) 
 // the send's client_msg_id ("" from an older hub or a client that names none), which its session.assistant_sent
 // carries too. Exported for the integration tests (autonomy/integration), which have no bus to tell it over.
 func (s *Service) UserSpokeMessage(ctx context.Context, r SessionRef, text, clientMsgID string, countEngagement bool) {
+	s.reactions().Promote(ctx, r.MachineID, r.SessionID)
 	s.noteOrdinaryTurnStarted(ctx, r.SessionID)
 	s.rememberTaskCloseExcerpt(r, text)
 	s.rememberSessionActivity(ctx, r.MachineID, r.SessionID)

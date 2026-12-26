@@ -513,6 +513,29 @@ func (n *Node) runtimeAsk(ctx context.Context, h *runtimeConn, params json.RawMe
 	if !n.runtimes.owns(h, ix.SessionID) {
 		return nil, fmt.Errorf("session %s is not listed by this runtime", ix.SessionID)
 	}
+	rt := h.id()
+	// An id the runtime chose is the same when it asks again (the runtime SDK's interactionId derives it from the tool call).
+	ownID := ix.ID != "" && runtimeIDRe.MatchString(ix.ID)
+	if !ownID {
+		key := ix.ToolUseID
+		var sum [32]byte
+		if key != "" {
+			sum = sha256.Sum256([]byte(rt + "\x00" + h.agyDataDir() + "\x00" + ix.SessionID + "\x00" + ix.Kind + "\x00" + key))
+		} else {
+			key = newUUID()
+			sum = sha256.Sum256([]byte(rt + "\x00" + h.agyDataDir() + "\x00" + ix.SessionID + "\x00" + ix.Kind + "\x00" + ix.ToolName + "\x00" + string(ix.ToolInput) + "\x00" + key))
+		}
+		ix.ID = "ix_" + hex.EncodeToString(sum[:])[:16]
+	}
+	ix = ix.WithoutQuestionBodies()
+	// Its id is the same when the runtime asks again through the next node: one the runtime chose, or one made from
+	// its tool call. The hub then keeps the card through a hub link drop, and the drop answers node_gone (askOnce), not
+	// a dismiss: a dismiss reached the runtime before it heard the hub was gone (detach), and the Paseo bridge took a
+	// Codex or ACP card, which has no tool call id, for one the user handed back (#8128). Asked again, it also has the
+	// creation time of the first ask, by which the hub knows it for the same card (#41354).
+	ix.Resumable = ownID || ix.ToolUseID != ""
+	ctx, done := n.runtimes.cards.Ask(ctx, n.peer, rt, &ix, time.Now().UTC(), h.peer.Done())
+	defer done()
 	if err := n.awaitStateLoaded(ctx); err != nil {
 		return proto.Resolution{Dismiss: true}, nil
 	}
@@ -626,20 +649,6 @@ func (n *Node) runtimeAsk(ctx context.Context, h *runtimeConn, params json.RawMe
 			}
 		}
 	}
-	rt := h.id()
-	// An id the runtime chose is the same when it asks again (the runtime SDK's interactionId derives it from the tool call).
-	ownID := ix.ID != "" && runtimeIDRe.MatchString(ix.ID)
-	if !ownID {
-		key := ix.ToolUseID
-		var sum [32]byte
-		if key != "" {
-			sum = sha256.Sum256([]byte(rt + "\x00" + h.agyDataDir() + "\x00" + ix.SessionID + "\x00" + ix.Kind + "\x00" + key))
-		} else {
-			key = newUUID()
-			sum = sha256.Sum256([]byte(rt + "\x00" + h.agyDataDir() + "\x00" + ix.SessionID + "\x00" + ix.Kind + "\x00" + ix.ToolName + "\x00" + string(ix.ToolInput) + "\x00" + key))
-		}
-		ix.ID = "ix_" + hex.EncodeToString(sum[:])[:16]
-	}
 	// Who asks, as on a Codex card (proto.Interaction.Agent): the apps draw a runtime's card as its own agent's
 	// ("Allow" / "Deny", its reason, "Always allow" only with an always_label it gives), not as Claude's, whose "Always allow for this session" a
 	// runtime cannot keep. A runtime hosting Claude Code (agent "claude") gets Claude's card.
@@ -672,13 +681,11 @@ func (n *Node) runtimeAsk(ctx context.Context, h *runtimeConn, params json.RawMe
 	} else {
 		ix.Agent, ix.AgentLabel = agent, label
 	}
-	now := time.Now().UTC()
 	ix.MachineID, ix.Screen, ix.Dialog, ix.Secret, ix.OutwardWrite, ix.DecisionClass, ix.EditableText, ix.SenderOptions, ix.DefaultSender = "", "", nil, false, false, "", "", nil, ""
 	ix.LintReport, ix.DraftSHA256 = nil, ""
 	ix.GatedCommand, ix.ReadOnlyCommand, ix.ReadPathsUnconfirmed, ix.MessagePreview = nil, false, false, nil
 	ix.LoopPathsVerified, ix.WorkspaceWriteVerified, ix.ReadPathsVerified, ix.ExternalReadVerified = false, false, false, false
 	ix.PlanSelfEntered, ix.ContextView = false, nil
-	ix = ix.WithoutQuestionBodies()
 	if isAsstSession {
 		if sessionCwd != "" && execCwd != "" {
 			ix.Cwd = identity.CardCwd(sessionCwd, execCwd)
@@ -696,14 +703,7 @@ func (n *Node) runtimeAsk(ctx context.Context, h *runtimeConn, params json.RawMe
 	inSpace := runtimeInSpace(h, ix) || identity.InSpace(sessionCwd) || identity.InSpace(execCwd) ||
 		(hasRow && (s.Space != "" || identity.InSpace(s.Cwd))) || n.isSpaceSession(assistantSid)
 	ix.AlwaysKeys = n.runtimeAlwaysKeys(h, rt, &ix, assistantSid, inSpace, isAsstSession)
-	ix.ExpiresAt = now.Add(runtimeextras.CardWait(p.TimeoutSeconds, nodeclient.HookTimeout))
-	// Its id is the same when the runtime asks again through the next node: one the runtime chose, or one made from
-	// its tool call. The hub then keeps the card through a hub link drop, and the drop answers node_gone (askOnce), not
-	// a dismiss: a dismiss reached the runtime before it heard the hub was gone (detach), and the Paseo bridge took a
-	// Codex or ACP card, which has no tool call id, for one the user handed back (#8128). Asked again, it also has the
-	// creation time of the first ask, by which the hub knows it for the same card (#41354).
-	ix.Resumable = ownID || ix.ToolUseID != ""
-	ctx = n.runtimes.cards.Ask(ctx, rt, &ix, now, h.peer.Done())
+	ix.ExpiresAt = time.Now().UTC().Add(runtimeextras.CardWait(p.TimeoutSeconds, nodeclient.HookTimeout, ix.TerminalOnly))
 	if h.agent() == agyAgent && (ix.Kind == proto.IxPermission || ix.Kind == proto.IxPlan) &&
 		(ixMeta.EnforceReadonly || n.isDispatchReadonly(ix.SessionID) || (assistantSid != "" && n.isDispatchReadonly(assistantSid))) {
 		return n.runtimeDispatchReadonlyDecision(ctx, ix, cmp.Or(assistantSid, ix.SessionID), cmp.Or(execCwd, st.Cwd), st.Cwd, n.runtimeSupportsEnforcedReadonly(h))
@@ -784,7 +784,7 @@ func (n *Node) runtimeAsk(ctx context.Context, h *runtimeConn, params json.RawMe
 
 func (n *Node) agyPlanModeAllowed(id, mode string) bool {
 	isGuest, _, _, _, _ := n.guestSessionInfo(id, "")
-	return nodekit.AgyPlanModeAllowed(id, mode, permissionModes, isGuest, n.state != nil && n.assistantOrigin(id) == originInbox)
+	return nodekit.AgyPlanModeAllowed(id, mode, proto.PermissionModes, isGuest, n.state != nil && n.assistantOrigin(id) == originInbox)
 }
 
 func (n *Node) applyAgyPlanApprovedMode(h *runtimeConn, id string, pending pendingPlanMode, applied string) bool {

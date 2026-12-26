@@ -199,7 +199,7 @@ class TasksStore(
     /** Current delivery status recorded for `(todoId, round)`, if any. */
     fun answerDeliveryFor(todoId: String, round: String): TodoAnswerDeliveryRecord? =
         answerDeliveryTracker.deliveryFor(todoId, round)
-    /** Created calendar event id → its Undo state, for as long as this store lives (iOS `TasksStore.undone`). */
+    /** Created calendar event id -> its Undo state, for as long as this store lives (iOS `TasksStore.undone`). */
     private val _quickResultUndos = MutableStateFlow<Map<Long, QuickResultUndo>>(emptyMap())
     val quickResultUndos: StateFlow<Map<Long, QuickResultUndo>> = _quickResultUndos.asStateFlow()
     private val quickResultLock = Any()
@@ -298,7 +298,7 @@ class TasksStore(
     val trays: StateFlow<Map<String, ConversationTray>> = _trays.asStateFlow()
     /** Conversations whose whole feed has been read once: a live item alone does not make a later load incremental (#4689). */
     private val loaded = MutableStateFlow<Set<String>>(emptySet())
-    /** Conversation → the task the next message goes straight to ("Say to 'xx'"). */
+    /** Conversation -> the task the next message goes straight to ("Say to 'xx'"). */
     val routes = MutableStateFlow<Map<String, String>>(emptyMap())
     val busy = MutableStateFlow<Set<String>>(emptySet())
     private val _briefOutcomes = MutableStateFlow<Map<String, BriefOutcome>>(emptyMap())
@@ -309,7 +309,7 @@ class TasksStore(
     val awaitingAcceptanceRecheck = _awaitingAcceptanceRecheck.asStateFlow()
     private val _ruleAnswers = MutableStateFlow<Map<String, RuleAnswer>>(emptyMap())
     /**
-     * Card → the answer given here to the suggested rule it carried. Kept by the card, never by the suggestion's id: the
+     * Card -> the answer given here to the suggested rule it carried. Kept by the card, never by the suggestion's id: the
      * hub's ids name a kind and a scope, so the same id comes back on a later card (and, for the delegate, on another
      * manager's), and that card is to be answered on its own. What Always made stays for the card although the hub sends
      * it again without its suggestion; Not now and a stale suggestion last until the hub does ([ruleSettled]).
@@ -317,7 +317,7 @@ class TasksStore(
     val ruleAnswers: StateFlow<Map<String, RuleAnswer>> = _ruleAnswers.asStateFlow()
     /** Message card ids put off with "Later"; another draft for the same inbox item remains visible. */
     val later = MutableStateFlow<Set<String>>(emptySet())
-    /** Conversation → when the Today card was last asked for, and the day of the card the hub gave (null while asking). */
+    /** Conversation -> when the Today card was last asked for, and the day of the card the hub gave (null while asking). */
     private val todayLock = Any()
     private val todayAsked = HashMap<String, Pair<Instant, LocalDate?>>()
     /** This hub's assistant cards (docs/assistant/assistant-views.md): live cards, answers and registered reply blocks. */
@@ -1178,7 +1178,7 @@ class TasksStore(
     /**
      * Pulls [conversation]'s feed: the items after the last one held (all of them with [whole] or before its first read; from the
      * oldest unsent message card on while it holds one, whose `filed_at` the hub works out on each read and sends no event for,
-     * #5693 — not from the start, as the hub pages oldest first), and every time the full set of its cards, answers and registered blocks.
+     * #5693 - not from the start, as the hub pages oldest first), and every time the full set of its cards, answers and registered blocks.
      */
     fun load(conversation: String, whole: Boolean = false) {
         scope.launch {
@@ -1296,8 +1296,8 @@ class TasksStore(
         val today = LocalDate.now(clock)
         synchronized(todayLock) {
             todayAsked[conversation]?.let { (at, day) ->
-                // at.atZone(…).toLocalDate(), not LocalDate.ofInstant: that one is Java 9, on Android only from API 34, and this
-                // module is plain JVM (no lint, no desugaring), so it built fine and threw NoSuchMethodError on API 30–33 (#5227).
+                // at.atZone(...).toLocalDate(), not LocalDate.ofInstant: that one is Java 9, on Android only from API 34, and this
+                // module is plain JVM (no lint, no desugaring), so it built fine and threw NoSuchMethodError on API 30-33 (#5227).
                 if (at.atZone(clock.zone).toLocalDate() == today &&
                     (day == null || day > today || now < at + todayRecheck)) return
             }
@@ -1498,11 +1498,12 @@ class TasksStore(
         edits: List<PlanTask>? = null,
         permissions: List<persona.core.contracts.generated.TaskPermissionPreview> = emptyList(),
         startReadyOnly: Boolean = false,
+        confirmUnverified: List<Int> = emptyList(),
         manager: String? = null,
     ) = act(plan.id, onError) {
         val p = withContext(planOwner(plan, manager)) {
             if (supportsPlanPermissionPreview && permissions.isNotEmpty()) {
-                api.startPlanWithPermissions(plan.id, remember, edits, permissions, startReadyOnly)
+                api.startPlanWithPermissions(plan.id, remember, edits, permissions, startReadyOnly, confirmUnverified)
             } else if (edits == null) {
                 api.startPlan(plan.id, remember)
             } else {
@@ -1517,7 +1518,7 @@ class TasksStore(
     }
 
     /**
-     * A plan's routes (`task-plans/<id>/…`) name no conversation, so the hub would take them to the default manager: they
+     * A plan's routes (`task-plans/<id>/...`) name no conversation, so the hub would take them to the default manager: they
      * name the manager of the plan's conversation (the one a page listed it under), whichever assistant is current, as
      * every other request about another assistant's thing does (docs/assistant/managers.md "Clients"). The conversation's own
      * session row says it ([manager]; it survives a restart, a list's registry doesn't), else the manager a page listed it under.
@@ -1529,7 +1530,7 @@ class TasksStore(
 
     /**
      * "Retry" on a task whose agent did not start (#1396): the hub starts the same task again in the same todo, which it
-     * answers reopened — put in at once, so its card shows it starting where it was. Taps while one is on its way do
+     * answers reopened - put in at once, so its card shows it starting where it was. Taps while one is on its way do
      * nothing ([busy] under [retryKey]); the hub starts one agent however many arrive. On a task the model service cut
      * off (#1516) it is "Continue": the hub tells its agent to go on, once.
      */

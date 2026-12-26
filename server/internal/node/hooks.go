@@ -137,6 +137,9 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 			if attach != nil && in.HookEventName == "PostToolUse" && in.AgentID == "" && !req.Resume && n.peer != nil {
 				out = attach(sid, in.ToolName, out)
 			}
+			if !req.Resume && in.HookEventName == "PostToolUseFailure" && in.AgentID == "" && n.peer != nil {
+				out = n.receipts.ToolError(ctx, in, out, n.peer.Call)
+			}
 			return out, nil
 		}
 	}

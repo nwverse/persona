@@ -213,6 +213,9 @@ func (s *Service) handleAudioWS(w http.ResponseWriter, r *http.Request) {
 				s.audioWriteFailed(peer, err)
 				return
 			}
+			closeCtx, closeCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			_ = s.CloseLiveTranscription(closeCtx, id)
+			closeCancel()
 			if err := peer.writeJSON(audioAckWire{At: at, Type: "ack"}); err != nil {
 				_ = conn.CloseNow()
 				return

@@ -816,6 +816,8 @@ func (c *Component) ResolveTaskPlacement(ctx context.Context, req LaunchResolveR
 	wire, pick, err := c.resolveLaunchCandidates(ctx, req)
 	if err == nil {
 		pick = c.CheckResolvedTaskQuota(ctx, wire, pick)
+	} else if req.Draft.ReadonlyElsewhere && IsReadonlyRefusal(err) {
+		return c.readonlyElsewhere(ctx, req, err)
 	}
 	return wire, pick, err
 }
@@ -1900,6 +1902,10 @@ func (c *Component) ResolveTaskSuccessor(sctx context.Context, m assistantwire.D
 		req.OutAgent = fit
 	}
 	resolved, pick, err := c.ResolveLaunch(sctx, req)
+	if err != nil {
+		resolved, pick, err = c.successorAfterRefusal(sctx, m, req.Draft.Launcher, err,
+			func() (assistantwire.ResolvedLaunchWire, *TierPick, error) { return c.ResolveLaunch(sctx, req) })
+	}
 	if err != nil {
 		return assistantwire.ResolvedLaunchWire{}, nil, err
 	}

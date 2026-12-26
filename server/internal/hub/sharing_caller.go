@@ -5,7 +5,9 @@ import (
 	"crypto/rand"
 	"net/http"
 
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 )
 
 // Clarification/trusted-submission context keys and node-call envelope assembly stay in root (SHARE-1).
@@ -34,6 +36,42 @@ func withVerifiedClarification(ctx context.Context, text string) context.Context
 	return context.WithValue(ctx, verifiedClarificationKey{}, devicewire.Submission{
 		ID: devicewire.SubmissionID(rand.Text()), Kind: devicewire.SubmissionApprovalClarification, OriginalText: text,
 	})
+}
+
+func (h *Hub) humanSubmissionDeps() httpauth.HumanSubmissionDeps {
+	return httpauth.HumanSubmissionDeps{
+		HubID:    h.hubID,
+		IsMember: h.isMember,
+		HasStore: func() bool { return h.store != nil },
+		Principal: func(ctx context.Context) (string, string, bool) {
+			p, ok := ctx.Value(principalKey{}).(principal)
+			return p.ID, p.Role, ok
+		},
+		DeviceTokenByHash: func(ctx context.Context, hash string) (*db.DeviceToken, error) {
+			return h.store.DeviceTokenByHash(ctx, hash)
+		},
+		OwnerAuth: func() httpauth.ShareOwnerAuthStore {
+			if s := h.ownerAuthStore(); s != nil {
+				return s
+			}
+			return nil
+		},
+		WithSubmission: func(ctx context.Context, s devicewire.Submission) context.Context {
+			return context.WithValue(ctx, trustedSubmissionKey{}, s)
+		},
+		HasSubmission: func(ctx context.Context) bool {
+			_, ok := ctx.Value(trustedSubmissionKey{}).(devicewire.Submission)
+			return ok
+		},
+	}
+}
+
+func (h *Hub) captureHumanSubmission(r *http.Request, text string) *http.Request {
+	return httpauth.CaptureHumanSubmission(r, text, h.humanSubmissionDeps())
+}
+
+func (h *Hub) captureOwnerAnswer(r *http.Request) *http.Request {
+	return httpauth.CaptureOwnerAnswer(r, h.humanSubmissionDeps())
 }
 
 // attachNodeCaller excludes manager-originated device.call, regardless of any

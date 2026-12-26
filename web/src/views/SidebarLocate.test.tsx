@@ -28,15 +28,17 @@ vi.hoisted(() => {
 
 import { initI18n, t } from "../i18n";
 import { refreshAgentSessions, resetAgents, type AgentSession } from "../lib/agents";
-import { refreshAgentsDisplay, resetAgentsDisplay } from "../lib/agents-display";
+import { refreshAgentsDisplay, resetAgentsDisplay, seedAgentsDisplay } from "../lib/agents-display";
+import { keepAgentsSnapshot, resetAgentsSnapshot } from "../lib/agents-snapshot";
 import { writeSidebarDerivedNav } from "../lib/labs";
 import { getLayout, revealSidebar, setSidebarCollapsed } from "../lib/layout";
 import { clearSidebarLocate, getPendingSidebarLocate, locateInSidebar, setAgentGrouping, sidebarLocateTarget } from "../lib/sidebar-api";
-import { revealSidebarRow } from "../lib/sidebar-locate";
-import { getState, refreshAssistant, reset, upsertSession } from "../lib/store";
+import { resolveAgentsLocateMiss, revealSidebarRow, SidebarLocateContext } from "../lib/sidebar-locate";
+import { connect, disconnect, getState, refresh, refreshAssistant, reset, upsertSession } from "../lib/store";
 import type { Machine, Session } from "../lib/types";
 import * as atoms from "../ui/atoms";
 import { Toasts } from "../ui/atoms";
+import { LocalAgentsTab } from "./agents/LocalAgentsTab";
 import { Sidebar } from "./shell/navigation/Sidebar";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -798,5 +800,570 @@ describe("Sidebar locate current conversation", () => {
       height.mockRestore();
       scrolls.remove();
     }
+  });
+});
+
+// With a kept Agents snapshot on reload, Locate waits for the fresh list before reporting a chat absent from the
+// kept list, while still ending if the fresh list cannot be read (#41657).
+describe("Sidebar locate with a kept Agents snapshot (#41657)", () => {
+  class FakeSocket {
+    static OPEN = 1;
+    static last: FakeSocket | null = null;
+    readyState = 1;
+    onopen: (() => void) | null = null;
+    onmessage: ((ev: { data: string }) => void) | null = null;
+    onclose: ((ev: { code: number; reason: string }) => void) | null = null;
+    constructor() { FakeSocket.last = this; }
+    send() {}
+    close() { this.readyState = 3; }
+  }
+
+  let host: HTMLDivElement;
+  let root: Root;
+
+  const machine: Machine = { id: "m1", name: "Mac Studio", online: true };
+  const mainConv: Session = {
+    machine_id: "m1",
+    manager: "assistant",
+    session_id: "c-main",
+    title: "Persona",
+    assistant: true,
+    cwd: "",
+    status: "idle",
+    state: "idle",
+    updated_at: "2026-12-09T09:00:00Z",
+  };
+  const keptSession: Session = {
+    machine_id: "m1",
+    session_id: "s-old",
+    title: "Kept Agent",
+    cwd: "/code/alpha",
+    space_name: "alpha",
+    status: "working",
+    state: "working",
+    updated_at: "2026-12-09T09:01:00Z",
+  };
+  const freshSession: Session = {
+    machine_id: "m1",
+    session_id: "s-fresh",
+    title: "Fresh Agent",
+    cwd: "/code/beta",
+    space_name: "beta",
+    status: "working",
+    state: "working",
+    updated_at: "2026-12-09T09:05:00Z",
+  };
+  const botForFresh: AgentSession = {
+    id: "bot_fresh:endpoint",
+    source: "bot_fresh",
+    sessionKey: "endpoint",
+    accountId: "fresh",
+    provider: "bot",
+    title: "Fresh Bot",
+    kind: "bot",
+    canSend: true,
+    unreadCount: 0,
+    rankTimeMs: 2,
+    bot: { machineId: "m1", sessionId: "s-fresh", agent: "claude", status: "working" },
+  };
+  const botForAbsent: AgentSession = {
+    id: "bot_absent:endpoint",
+    source: "bot_absent",
+    sessionKey: "endpoint",
+    accountId: "absent",
+    provider: "bot",
+    title: "Hidden Bot",
+    kind: "bot",
+    canSend: true,
+    unreadCount: 0,
+    rankTimeMs: 1,
+    bot: { machineId: "m1", sessionId: "s-absent-bot", agent: "claude", status: "idle" },
+  };
+
+  const json = (body: unknown, status = 200) =>
+    Promise.resolve(new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } }));
+
+  const seedKeptSnapshot = () => {
+    resetAgentsSnapshot();
+    keepAgentsSnapshot([machine], [keptSession], Date.parse("2026-12-09T09:02:00Z"));
+    window.dispatchEvent(new Event("pagehide"));
+    resetAgentsSnapshot(); // next page load reads the kept snapshot from localStorage
+  };
+
+  const localOnlyAll = { includeDispatched: true, onToggleIncludeDispatched: () => {}, dispatchedKeys: new Set<string>() };
+
+  beforeEach(async () => {
+    await initI18n("zh-Hans");
+    localStorage.clear();
+    sessionStorage.clear();
+    clearSidebarLocate();
+    writeSidebarDerivedNav(false);
+    setSidebarCollapsed(false);
+    resetAgents();
+    resetAgentsDisplay();
+    resetAgentsSnapshot();
+    reset();
+    localStorage.setItem("persona.token", "token");
+    localStorage.setItem("persona.sidebarPrimaryTab", "local");
+    localStorage.setItem("fold:personal-agents", "1");
+    setAgentGrouping("machine");
+    seedKeptSnapshot();
+    FakeSocket.last = null;
+    vi.stubGlobal("WebSocket", FakeSocket);
+
+    host = document.createElement("div");
+    document.body.append(host);
+    root = createRoot(host);
+  });
+
+  afterEach(() => {
+    disconnect();
+    act(() => root.unmount());
+    host.remove();
+    clearSidebarLocate();
+    writeSidebarDerivedNav(false);
+    setSidebarCollapsed(false);
+    vi.unstubAllGlobals();
+    localStorage.clear();
+    sessionStorage.clear();
+    resetAgents();
+    resetAgentsDisplay();
+    resetAgentsSnapshot();
+    reset();
+  });
+
+  it.each([
+    ["Sidebar (show_botmux=true)", false, true],
+    ["Sidebar (default botmux hidden)", false, false],
+    ["SidebarDerived / LocalAgentsTab (show_botmux=true)", true, true],
+  ] as const)("%s waits for the fresh list when the chat is only there, then scrolls its own row into view without falling back to Bots", async (_label, derived, showBotmux) => {
+    let sessionsAnswer: Session[] | null = null;
+    const bots = [botForFresh];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) => {
+        const path = new URL(url, "http://hub.example.com").pathname;
+        if (path === "/api/v1/assistant") return json({ machine_id: "m1", main: "c-main", name: "Assistant", conversations: [mainConv] });
+        if (path === "/api/v1/machines") return json({ machines: [machine] });
+        if (path === "/api/v1/agents") return json({ sources: bots.map((b) => ({ source: b.source, enabled: true })) });
+        if (path === "/api/v1/agents/sessions") return json({ sessions: bots });
+        if (path === "/api/v1/agents/display-settings") return json({ show_botmux: showBotmux, configured: true });
+        if (path === "/api/v1/sessions") {
+          if (!sessionsAnswer) return new Promise<Response>(() => {});
+          return json({ sessions: sessionsAnswer });
+        }
+        return json({});
+      }),
+    );
+
+    const list = () => host.querySelector<HTMLElement>("[data-sidebar-scroller]")!;
+    const botButton = () => [...host.querySelectorAll<HTMLButtonElement>("[data-sidebar-group-heading] button[aria-expanded]")]
+      .find((b) => b.textContent?.includes(t("sidebar.personal_agents")));
+    const ownFreshRow = () => [...host.querySelectorAll<HTMLElement>('a[href="/s/m1/s-fresh"]')]
+      .find((el) => el.textContent?.includes("Fresh Agent")) ?? null;
+    const soon = (check: () => void) => vi.waitFor(check, { timeout: 4000 });
+    const scrolls = document.createElement("style");
+    scrolls.textContent = "[data-sidebar-scroller] { overflow-y: auto; } .sidebar-group-heading { position: sticky; }";
+    document.head.append(scrolls);
+    const height = vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(32);
+    const toastSpy = vi.spyOn(atoms, "toast");
+    const layout = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      if (this.matches("[data-sidebar-group-heading]")) return new DOMRect(0, 0, 280, 26);
+      if (ownFreshRow() && (this === ownFreshRow() || this.contains(ownFreshRow()!)) && !this.contains(list()) && !this.querySelector("[data-sidebar-group-heading]")) {
+        return drawnAt(list(), 1200, 32);
+      }
+      return new DOMRect(0, 0, 280, 500);
+    });
+
+    try {
+      await refreshAssistant();
+      seedAgentsDisplay({ show_botmux: showBotmux, configured: true });
+      await act(async () => { await refreshAgentSessions(); });
+      writeSidebarDerivedNav(derived);
+
+      await act(async () => {
+        root.render(
+          <>
+            <Sidebar route={{ name: "session", mid: "m1", sid: "s-fresh" }} onSearch={() => {}} onNewAgent={() => {}} />
+            <Toasts />
+          </>,
+        );
+      });
+      await flush(10);
+
+      // Kept snapshot is shown; fresh list has not arrived yet.
+      expect(host.querySelector("[data-agents-snapshot]")?.getAttribute("data-agents-snapshot")).toBe("loading");
+      expect(ownFreshRow()).toBeNull();
+      expect(botButton()?.getAttribute("aria-expanded")).toBe("false");
+
+      act(() => void list().dispatchEvent(new Event("wheel", { bubbles: true })));
+      list().scrollTop = 0;
+      await flush();
+
+      act(() => void locateInSidebar(sidebarLocateTarget({ mid: "m1", sid: "s-fresh" })));
+      await flush(10);
+
+      // Still waiting for the fresh list: Locate stays pending, Bots stays folded, and no filter-hidden toast fires.
+      expect(getPendingSidebarLocate()).not.toBeNull();
+      expect(botButton()?.getAttribute("aria-expanded")).toBe("false");
+      expect(toastSpy).not.toHaveBeenCalled();
+
+      // Fresh list arrives containing s-fresh: its own row is scrolled into view and Bots never opens.
+      sessionsAnswer = [keptSession, freshSession];
+      await act(async () => { await refresh(); });
+      await soon(() => expect(ownFreshRow()).not.toBeNull());
+      await soon(() => expect(getPendingSidebarLocate()).toBeNull());
+      expect(host.querySelector("[data-agents-snapshot]")).toBeNull();
+      expect(ownFreshRow()!.getBoundingClientRect().top).toBeGreaterThanOrEqual(0);
+      expect(ownFreshRow()!.getBoundingClientRect().bottom).toBeLessThanOrEqual(500);
+      expect(botButton()?.getAttribute("aria-expanded")).toBe("false");
+      expect(toastSpy).not.toHaveBeenCalled();
+    } finally {
+      toastSpy.mockRestore();
+      layout.mockRestore();
+      height.mockRestore();
+      scrolls.remove();
+    }
+  });
+
+  it.each([
+    ["Sidebar", false],
+    ["SidebarDerived / LocalAgentsTab", true],
+  ] as const)("%s waits for the fresh list before reporting a chat in neither list, then reports once", async (_label, derived) => {
+    let sessionsAnswer: Session[] | null = null;
+    const bots = [botForAbsent];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) => {
+        const path = new URL(url, "http://hub.example.com").pathname;
+        if (path === "/api/v1/assistant") return json({ machine_id: "m1", main: "c-main", name: "Assistant", conversations: [mainConv] });
+        if (path === "/api/v1/machines") return json({ machines: [machine] });
+        if (path === "/api/v1/agents") return json({ sources: bots.map((b) => ({ source: b.source, enabled: true })) });
+        if (path === "/api/v1/agents/sessions") return json({ sessions: bots });
+        if (path === "/api/v1/agents/display-settings") return json({ show_botmux: true, configured: true });
+        if (path === "/api/v1/sessions") {
+          if (!sessionsAnswer) return new Promise<Response>(() => {});
+          return json({ sessions: sessionsAnswer });
+        }
+        return json({});
+      }),
+    );
+
+    const list = () => host.querySelector<HTMLElement>("[data-sidebar-scroller]")!;
+    const botButton = () => [...host.querySelectorAll<HTMLButtonElement>("[data-sidebar-group-heading] button[aria-expanded]")]
+      .find((b) => b.textContent?.includes(t("sidebar.personal_agents")));
+    const absentBotRow = () => host.querySelector<HTMLElement>('a[href="/s/m1/s-absent-bot"]');
+    const soon = (check: () => void) => vi.waitFor(check, { timeout: 4000 });
+    const scrolls = document.createElement("style");
+    scrolls.textContent = "[data-sidebar-scroller] { overflow-y: auto; } .sidebar-group-heading { position: sticky; }";
+    document.head.append(scrolls);
+    const height = vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(32);
+    const toastSpy = vi.spyOn(atoms, "toast");
+    const layout = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      if (this.matches("[data-sidebar-group-heading]")) return new DOMRect(0, 0, 280, 26);
+      if (absentBotRow() && (this === absentBotRow() || this.contains(absentBotRow()!)) && !this.contains(list()) && !this.querySelector("[data-sidebar-group-heading]")) {
+        return drawnAt(list(), 226, 32);
+      }
+      return new DOMRect(0, 0, 280, 500);
+    });
+
+    try {
+      await refreshAssistant();
+      seedAgentsDisplay({ show_botmux: true, configured: true });
+      await act(async () => { await refreshAgentSessions(); });
+      writeSidebarDerivedNav(derived);
+
+      await act(async () => {
+        root.render(
+          <>
+            <Sidebar route={{ name: "session", mid: "m1", sid: "s-absent-bot" }} onSearch={() => {}} onNewAgent={() => {}} />
+            <Toasts />
+          </>,
+        );
+      });
+      await flush(10);
+
+      expect(botButton()?.getAttribute("aria-expanded")).toBe("false");
+      act(() => void locateInSidebar(sidebarLocateTarget({ mid: "m1", sid: "s-absent-bot" })));
+      await flush(10);
+
+      // Must wait for the fresh list before falling back to Bots.
+      expect(getPendingSidebarLocate()).not.toBeNull();
+      expect(botButton()?.getAttribute("aria-expanded")).toBe("false");
+
+      // Fresh list arrives without s-absent-bot: now Bots unfolds once and reveals the fallback row.
+      sessionsAnswer = [keptSession];
+      await act(async () => { await refresh(); });
+      await soon(() => expect(botButton()?.getAttribute("aria-expanded")).toBe("true"));
+      await soon(() => expect(absentBotRow()).not.toBeNull());
+      await soon(() => expect(getPendingSidebarLocate()).toBeNull());
+      expect(toastSpy).not.toHaveBeenCalled();
+
+      // Without a Bots row either (classic Sidebar, no filters): waits while snapshot shows, then ends once fresh list arrives.
+      if (!derived) {
+        reset();
+        seedKeptSnapshot();
+        sessionsAnswer = null;
+        await refreshAssistant();
+        seedAgentsDisplay({ show_botmux: true, configured: true });
+        await act(async () => {
+          root.render(
+            <>
+              <Sidebar route={{ name: "session", mid: "m1", sid: "s-absent" }} onSearch={() => {}} onNewAgent={() => {}} />
+              <Toasts />
+            </>,
+          );
+        });
+        await flush(10);
+        act(() => void locateInSidebar(sidebarLocateTarget({ mid: "m1", sid: "s-absent" })));
+        await flush(10);
+        expect(getPendingSidebarLocate()).not.toBeNull();
+        sessionsAnswer = [keptSession];
+        await act(async () => { await refresh(); });
+        await soon(() => expect(getPendingSidebarLocate()).toBeNull());
+        expect(toastSpy).not.toHaveBeenCalled();
+      }
+    } finally {
+      toastSpy.mockRestore();
+      layout.mockRestore();
+      height.mockRestore();
+      scrolls.remove();
+    }
+  });
+
+  it.each([
+    ["Sidebar", false],
+    ["SidebarDerived / LocalAgentsTab", true],
+  ] as const)("%s still ends Locate when the hub becomes unreachable while showing a kept snapshot", async (_label, derived) => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) => {
+        const path = new URL(url, "http://hub.example.com").pathname;
+        if (path === "/api/v1/assistant") return json({ machine_id: "m1", main: "c-main", name: "Assistant", conversations: [mainConv] });
+        if (path === "/api/v1/agents/display-settings") return json({ show_botmux: true, configured: true });
+        return new Promise<Response>(() => {});
+      }),
+    );
+
+    const soon = (check: () => void) => vi.waitFor(check, { timeout: 4000 });
+    const toastSpy = vi.spyOn(atoms, "toast");
+    try {
+      await refreshAssistant();
+      seedAgentsDisplay({ show_botmux: true, configured: true });
+      writeSidebarDerivedNav(derived);
+
+      await act(async () => {
+        root.render(
+          <>
+            <Sidebar route={{ name: "session", mid: "m1", sid: "s-fresh" }} onSearch={() => {}} onNewAgent={() => {}} />
+            <Toasts />
+          </>,
+        );
+      });
+      await flush(10);
+
+      act(() => void locateInSidebar(sidebarLocateTarget({ mid: "m1", sid: "s-fresh" })));
+      await flush(10);
+      expect(getPendingSidebarLocate()).not.toBeNull();
+
+      // Three failed cold socket attempts transition conn to "offline" and hubUnreachable to true.
+      for (let i = 0; i < 3; i++) {
+        act(() => {
+          connect();
+          FakeSocket.last?.onclose?.({ code: 1006, reason: "" });
+        });
+      }
+      await soon(() => expect(host.querySelector("[data-agents-snapshot]")?.getAttribute("data-agents-snapshot")).toBe("offline"));
+      await soon(() => expect(getPendingSidebarLocate()).toBeNull());
+      expect(toastSpy).not.toHaveBeenCalled();
+    } finally {
+      toastSpy.mockRestore();
+    }
+  });
+
+  it.each([
+    ["Sidebar", false],
+    ["SidebarDerived / LocalAgentsTab", true],
+  ] as const)("%s still ends Locate when the fresh complete list read fails with an error", async (_label, derived) => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) => {
+        const path = new URL(url, "http://hub.example.com").pathname;
+        if (path === "/api/v1/assistant") return json({ machine_id: "m1", main: "c-main", name: "Assistant", conversations: [mainConv] });
+        if (path === "/api/v1/machines") return json({ machines: [machine] });
+        if (path === "/api/v1/pins") return json({ sessions: [], spaces: [] });
+        if (path === "/api/v1/mutes") return json({ spaces: [], sessions: [], allowed: [] });
+        if (path === "/api/v1/interactions") return json({ interactions: [] });
+        if (path === "/api/v1/todos") return json({ todos: [] });
+        if (path === "/api/v1/agents/display-settings") return json({ show_botmux: true, configured: true });
+        if (path === "/api/v1/sessions") return json({ error: "read failed" }, 500);
+        return json({});
+      }),
+    );
+
+    const soon = (check: () => void) => vi.waitFor(check, { timeout: 4000 });
+    const toastSpy = vi.spyOn(atoms, "toast");
+    try {
+      await refreshAssistant();
+      seedAgentsDisplay({ show_botmux: true, configured: true });
+      // By-state grouping always uses LegacyAgentsBlock even when the hub declares sessions_list.
+      setAgentGrouping("state");
+      writeSidebarDerivedNav(derived);
+
+      await act(async () => {
+        root.render(
+          <>
+            <Sidebar route={{ name: "session", mid: "m1", sid: "s-fresh" }} onSearch={() => {}} onNewAgent={() => {}} />
+            <Toasts />
+          </>,
+        );
+      });
+      await flush(10);
+
+      act(() => void locateInSidebar(sidebarLocateTarget({ mid: "m1", sid: "s-fresh" })));
+      await flush(10);
+      expect(getPendingSidebarLocate()).not.toBeNull();
+
+      // Hub says hello with sessions_list; store.refresh() completes (dropping snapshot), then useFullAgentSessions
+      // reads /api/v1/sessions and receives HTTP 500 (listError set while loaded stays false).
+      act(() => {
+        connect();
+        FakeSocket.last?.onopen?.();
+        FakeSocket.last?.onmessage?.({ data: JSON.stringify({ type: "hello", features: ["sessions_list"] }) });
+      });
+      await act(async () => { await refresh(); });
+      await soon(() => expect(getPendingSidebarLocate()).toBeNull());
+      expect(toastSpy).not.toHaveBeenCalled();
+    } finally {
+      toastSpy.mockRestore();
+    }
+  });
+
+  it("LocalAgentsTab directly reports nothing while snapshot waits, nothing when chat is in fresh list, and once on miss or failure", async () => {
+    let sessionsAnswer: Session[] | null = null;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) => {
+        const path = new URL(url, "http://hub.example.com").pathname;
+        if (path === "/api/v1/machines") return json({ machines: [machine] });
+        if (path === "/api/v1/agents/display-settings") return json({ show_botmux: true, configured: true });
+        if (path === "/api/v1/sessions") {
+          if (!sessionsAnswer) return new Promise<Response>(() => {});
+          return json({ sessions: sessionsAnswer });
+        }
+        return json({});
+      }),
+    );
+
+    seedAgentsDisplay({ show_botmux: true, configured: true });
+    const renderTab = (reqId: number, sid: string, report: (id: number, status: "pending" | "present" | "hidden-by-filter" | "missing") => void, hubUnreachable = false) =>
+      act(async () => {
+        root.render(
+          <SidebarLocateContext.Provider
+            value={{
+              request: { id: reqId, key: `s:m1/${sid}`, session: { machineId: "m1", sessionId: sid } },
+              report,
+            }}
+          >
+            <LocalAgentsTab
+              reg={() => () => {}}
+              hover={() => {}}
+              activeKey={`s:m1/${sid}`}
+              go={() => () => {}}
+              onNewAgent={() => {}}
+              localOnly={localOnlyAll}
+              hubUnreachable={hubUnreachable}
+            />
+          </SidebarLocateContext.Provider>,
+        );
+      });
+
+    // Switch LocalAgentsTab's status filter to "all" so no filter is active.
+    const reportFresh = vi.fn();
+    await renderTab(101, "s-fresh", reportFresh);
+    await flush(6);
+    const allTab = host.querySelector<HTMLButtonElement>('[data-filter-key="all"]');
+    if (allTab && allTab.getAttribute("aria-checked") !== "true") {
+      act(() => allTab.click());
+      await flush(6);
+    }
+
+    // 1. Chat is in the fresh list only: nothing reported while waiting or after the fresh list arrives.
+    expect(reportFresh).not.toHaveBeenCalled();
+    sessionsAnswer = [keptSession, freshSession];
+    await act(async () => { await refresh(); });
+    await flush(8);
+    expect(host.querySelector('a[href="/s/m1/s-fresh"]')).not.toBeNull();
+    expect(reportFresh).not.toHaveBeenCalled();
+
+    // 2. Chat is in neither kept snapshot nor fresh list: reported once, only after the fresh list arrives.
+    reset();
+    seedKeptSnapshot();
+    sessionsAnswer = null;
+    const reportNeither = vi.fn();
+    await renderTab(102, "s-absent", reportNeither);
+    await flush(8);
+    expect(host.querySelector("[data-agents-snapshot]")?.getAttribute("data-agents-snapshot")).toBe("loading");
+    expect(reportNeither).not.toHaveBeenCalled();
+
+    sessionsAnswer = [keptSession];
+    await act(async () => { await refresh(); });
+    await flush(8);
+    expect(reportNeither).toHaveBeenCalledTimes(1);
+    expect(reportNeither).toHaveBeenCalledWith(102, "missing");
+
+    // 3. Fresh list fails (hubUnreachable while kept snapshot is shown): reported once as missing.
+    reset();
+    seedKeptSnapshot();
+    sessionsAnswer = null;
+    const reportFailed = vi.fn();
+    await renderTab(103, "s-fresh", reportFailed, false);
+    await flush(8);
+    expect(reportFailed).not.toHaveBeenCalled();
+
+    await renderTab(103, "s-fresh", reportFailed, true);
+    await flush(8);
+    expect(reportFailed).toHaveBeenCalledTimes(1);
+    expect(reportFailed).toHaveBeenCalledWith(103, "missing");
+
+    // Restore default "working" filter so module state stays clean for other tests.
+    const workingTab = host.querySelector<HTMLButtonElement>('[data-filter-key="working"]');
+    if (workingTab) {
+      act(() => workingTab.click());
+      await flush(4);
+    }
+  });
+
+  it("resolveAgentsLocateMiss waits on snapshot or loading, ends on failure, and reports filter/missing once loaded", () => {
+    const base = {
+      botmuxExcluded: false,
+      machineExcluded: false,
+      anyFilter: false,
+      inRoster: false,
+      loaded: false,
+      fromSnapshot: true,
+      listFailed: false,
+      listPending: false,
+    };
+    // Kept snapshot still waiting for fresh list: never reports early, with or without filters.
+    expect(resolveAgentsLocateMiss(base)).toBeNull();
+    expect(resolveAgentsLocateMiss({ ...base, anyFilter: true })).toBeNull();
+    // Stale snapshot still drawn while paged chunk loads, even if full list already loaded.
+    expect(resolveAgentsLocateMiss({ ...base, loaded: true, fromSnapshot: true })).toBeNull();
+    // Non-error loading note (e.g. pending to-dos) waits.
+    expect(resolveAgentsLocateMiss({ ...base, loaded: true, fromSnapshot: false, listPending: true })).toBeNull();
+    // Fresh list failure ends Locate as missing (or hidden-by-filter if present in the held roster).
+    expect(resolveAgentsLocateMiss({ ...base, listFailed: true })).toBe("missing");
+    expect(resolveAgentsLocateMiss({ ...base, listFailed: true, anyFilter: true })).toBe("missing");
+    expect(resolveAgentsLocateMiss({ ...base, listFailed: true, inRoster: true })).toBe("hidden-by-filter");
+    // Fresh list arrived without the row: reports missing or hidden-by-filter.
+    expect(resolveAgentsLocateMiss({ ...base, loaded: true, fromSnapshot: false })).toBe("missing");
+    expect(resolveAgentsLocateMiss({ ...base, loaded: true, fromSnapshot: false, anyFilter: true })).toBe("hidden-by-filter");
+    expect(resolveAgentsLocateMiss({ ...base, loaded: true, fromSnapshot: false, inRoster: true })).toBe("hidden-by-filter");
+    // Known immediate exclusions report without waiting.
+    expect(resolveAgentsLocateMiss({ ...base, botmuxExcluded: true })).toBe("hidden-by-filter");
+    expect(resolveAgentsLocateMiss({ ...base, machineExcluded: true })).toBe("hidden-by-filter");
+    expect(resolveAgentsLocateMiss({ ...base, target: { hidden_by_directory: true } })).toBe("missing");
+    expect(resolveAgentsLocateMiss({ ...base, target: { archived: true }, anyFilter: true })).toBe("hidden-by-filter");
   });
 });

@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { request } from 'node:http'
-import { createMcpProxy, extractShellGates, matchShellGate } from '../lib/mcp.js'
+import { createGateRules, createMcpProxy, extractShellGates, matchShellGate } from '../lib/mcp.js'
 
 async function postJson(url, headers, body) {
   const res = await fetch(url, {
@@ -152,6 +152,16 @@ test('extractShellGates and matchShellGate detect gated commands, shell syntax, 
   assert.equal(matchShellGate('echo my-send-mail-helper', gates), undefined)
   assert.equal(matchShellGate('ls -la', gates), undefined)
   assert.equal(matchShellGate('', gates), undefined)
+})
+
+test('an empty list says nothing of the commands it gates', async () => {
+  const lists = [[], [{ name: 'mail_send', shell: ['send-mail'] }], []]
+  const gates = createGateRules(() => ({ hubConnected: true, tools: async () => lists.shift() }), () => {})
+  await gates.refresh()
+  assert.equal(gates.ready, false)
+  await gates.refresh()
+  await gates.refresh()
+  assert.equal(gates.ready && gates.match('send-mail --to alice')?.name, 'mail_send')
 })
 
 test('stale forSession release preserves replaced route and non-object JSON-RPC or array arguments are handled cleanly', async (t) => {

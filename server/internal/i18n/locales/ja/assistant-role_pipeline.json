@@ -1,10 +1,12 @@
 {
   "reason_ready": "パイプラインは開始待ちです。",
   "reason_running": "ステージ {stage}（{role}）が作業中です。",
+  "reason_running_instead": "ステージ {stage}（{role}）は {used} が作業中です。{instead_of} はこのコンピューターで読み取り専用を強制できません。",
   "reason_rework": "ステージ {stage}（{role}）がレビュー指摘に沿って修正中です。",
   "reason_receipt_missing": "ステージ {stage}（{role}）は結果を送らずに停止しました。Persona が再報告を依頼しています（{count}/{max} 回目）。",
   "reason_receipt_missing_escalated": "ステージ {stage}（{role}）は {max} 回のリマインド後も結果を送っていません。ステージを再試行するか、結果を手動で報告してください。",
   "reason_blocked": "ステージ {stage}（{role}）がブロックされており、続行にはあなたの判断が必要です。",
+  "reason_no_readonly_agent": "ステージ {stage} は開始されませんでした。{role} には読み取り専用を強制できる Agent が必要ですが、このコンピューターで今起動できるものがありません。インストールやサインイン、利用上限を確認してから、このステージを再試行してください。",
   "reason_needs_user": "パイプラインはあなたの判断を待っています。",
   "reason_failed": "タスクを開始できませんでした。再試行するとパイプラインを続けられます。",
   "reason_interrupted": "ステージ {stage}（{role}）が中断されました。再試行すると続行できます。",

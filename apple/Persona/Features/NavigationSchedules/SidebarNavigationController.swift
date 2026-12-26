@@ -26,6 +26,7 @@ enum SidebarNavigationCatalog {
     nonisolated static let routines = NavigationPageID(rawValue: "routines")
     nonisolated static let knowledge = NavigationPageID(rawValue: "kb")
     nonisolated static let health = NavigationPageID(rawValue: "health")
+    nonisolated static let healthExtensionHome = extensionID(owner: HealthExtensionRoute.extensionID, id: HealthExtensionRoute.homeUIID)
     nonisolated static let machines = NavigationPageID(rawValue: "machines")
 
     nonisolated static func extensionID(owner: String, id: String) -> NavigationPageID {
@@ -67,6 +68,7 @@ enum SidebarNavigationCatalog {
         let stand: NavigationPageID? = switch saved {
         case todos: tasks
         case tasks, personalTodos: todos
+        case healthExtensionHome: health
         default: nil
         }
         return stand.flatMap { id in available.first { $0.id == id } }
@@ -199,6 +201,9 @@ enum SidebarNavigationCatalog {
         items.append(PageItem(id: machines, title: String(localized: "Resources"), subtitle: nil, symbol: Theme.Icon.machines, defaultVisible: true, isExtension: false))
         var seen = Set(items.map(\.id))
         for place in extensionPages {
+            if hasHealth && HealthPlaceRouteResolver.isHealthExtensionHomeSlot(place) {
+                continue
+            }
             let pageID = extensionID(for: place)
             guard seen.insert(pageID).inserted else { continue }
             items.append(PageItem(

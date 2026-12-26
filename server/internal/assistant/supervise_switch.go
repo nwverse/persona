@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -26,13 +27,12 @@ import (
 
 // The modes of Settings.AutoSupervisionMode.
 const (
-	supervisionModeAll      = "all"
-	supervisionModeOutcomes = "outcomes"
-	supervisionModeOff      = "off"
+	supervisionModeAll      = settings.SupervisionModeAll
+	supervisionModeOutcomes = settings.SupervisionModeOutcomes
+	supervisionModeOff      = settings.SupervisionModeOff
 )
 
-// supervisionModes are the values Settings.AutoSupervisionMode accepts, in the settings page's order.
-var supervisionModes = []string{supervisionModeAll, supervisionModeOutcomes, supervisionModeOff}
+var supervisionModes = settings.SupervisionModes
 
 // errSupervisionSuppressed is what a delivery step answers when the mode drops the message at the moment of sending.
 // It is a third outcome, neither a delivery nor a failure: nothing was sent, nothing is retried, the owner is not
@@ -46,18 +46,14 @@ func relaySuppressed(err error) bool { return errors.Is(err, errSupervisionSuppr
 // AutoSupervisionMessages: unset or true is all, false is off, so every assistant that never saw the mode behaves as
 // before.
 func supervisionModeOf(v Settings) string {
-	if slices.Contains(supervisionModes, v.AutoSupervisionMode) {
-		return v.AutoSupervisionMode
-	}
-	if v.AutoSupervisionMessages != nil && !*v.AutoSupervisionMessages {
-		return supervisionModeOff
-	}
-	return supervisionModeAll
+	return settings.SupervisionModeOf(v.AutoSupervisionMode, v.AutoSupervisionMessages)
 }
 
 // autoSupervisionOf reports whether v sends any automatic supervision message (a mode other than off); it is what the
 // older boolean auto_supervision_messages reads.
-func autoSupervisionOf(v Settings) bool { return supervisionModeOf(v) != supervisionModeOff }
+func autoSupervisionOf(v Settings) bool {
+	return settings.AutoSupervisionOf(v.AutoSupervisionMode, v.AutoSupervisionMessages)
+}
 
 // supervisionSignalAllowed reports whether mode sends g. all sends every signal and off none. outcomes sends a task's
 // terminal handoff, stop, failure, an explicit report of done, blocked or a question, and every signal that waits on a

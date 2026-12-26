@@ -73,6 +73,7 @@ type Preferences struct {
 	store       Store
 	host        PreferencesHost
 	evidence    bool
+	evidenceGen func(context.Context, string) (preferenceEvidenceResult, error)
 	progressKey string
 	scope       string
 }

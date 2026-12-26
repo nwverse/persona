@@ -1259,6 +1259,7 @@ final class AppModel {
                     let boundary: StaticString = name == UIApplication.didEnterBackgroundNotification ? "Background flush" : "Termination flush"
                     let flush = ChatBaseline.begin(boundary)
                     #endif
+                    self.outboxWriter.flush() // a message deleted just now would come back at the next launch
                     self.flushSnapshot()
                     self.flushDraftCaches()
                     self.flushChatCaches()
@@ -2313,9 +2314,32 @@ final class AppModel {
     /// The health space's open conversations the hub has pushed, newest first (Health; `HealthModel` adds the hub's list).
     var healthConversations: [Session] { assistantLists(for: hub?.group ?? "").health }
 
-    /// Reuse the same destination for history. Existing conversations never grant access to the composer.
+    /// Reuse the same destination for extension home or history. Existing conversations never grant access to the composer.
     var showsHealthDestination: Bool {
-        Modules.registry.shellPage(id: SidebarRoute.healthPage) != nil || !healthConversations.isEmpty
+        showsHealthDestination(probe: .shared, slots: .shared)
+    }
+
+    func showsHealthDestination(probe: HealthExtensionHomeProbe, slots: ExtensionSlots) -> Bool {
+        Modules.registry.shellPage(id: SidebarRoute.healthPage) != nil
+            || !healthConversations.isEmpty
+            || hasDefaultHealthExtensionHome(probe: probe, slots: slots)
+    }
+
+    /// Whether the Hub's default Manager currently advertises `health/home`, independent of whichever secondary Manager
+    /// is selected in the sidebar.
+    func hasDefaultHealthExtensionHome(probe: HealthExtensionHomeProbe = .shared, slots: ExtensionSlots = .shared) -> Bool {
+        let scope = HealthExtensionHomeProbe.scope(for: self)
+        guard !scope.isDemo, scope.connected, scope.slotsSupported else { return false }
+        if probe.matches(scope) {
+            return probe.hasExtensionHome
+        }
+        if probe.hasPendingDefaultManagerSwitch(for: scope) {
+            return false
+        }
+        return (scope.hubURL.isEmpty || slots.scope?.hub == scope.hubURL)
+            && slots.scope?.group == scope.hubGroup
+            && slots.scope?.manager == nil
+            && HealthPlaceRouteResolver.hasHealthExtensionHomeSlot(in: slots.pages)
     }
 
     /// The domain spaces' open conversations the hub has pushed, newest first (`SpaceHomeModel` adds each space's list).
@@ -3141,6 +3165,7 @@ final class AppModel {
 
     /// Keep an unqualified external open provisional until a hub supplies its row (#9167).
     func openExternal(machineID: String, sessionID: String, group: String?, latestAnswer: Bool = false) {
+        TodoStore.shared.openedFromOutside() // a notification (the system's or the in-app banner) or a link (#41256)
         let key = resolve(machineID: machineID, sessionID: sessionID, group: group)
         open(key, latestAnswer: latestAnswer)
         if group.flatMap(link) == nil, latest(key) == nil, openChat == key {
@@ -4977,6 +5002,7 @@ final class AppModel {
                         }
                         if sourceObservedAt >= (interactionSourceObservedAt[ix.uid] ?? .distantPast) {
                             updated.terminalOnly = ix.terminalOnly
+                            updated.answerIn = ix.answerIn
                             updated.questionSourceUnavailable = ix.questionSourceUnavailable
                             interactionSourceObservedAt[ix.uid] = sourceObservedAt
                         }
@@ -7429,6 +7455,27 @@ final class AppModel {
             Haptics.error()
             return false
         }
+    }
+
+    /// Rewinds to any point (`RewindPointSheet`): what the confirmation showed, so what goes is what it said. The answer's
+    /// `prompt` is there only when the message was the owner's own. Throws the hub's refusal; nothing changed then.
+    func rewind(_ key: SessionKey, to point: APIClient.RewindPointBody) async throws -> Rewind.Result {
+        guard latest(key)?.unlisted != true else {
+            throw APIError(status: 403, message: String(localized: "This session is view-only"))
+        }
+        guard let api = api(key.group) else {
+            throw APIError(status: 503, message: String(localized: "Can't reach the hub"))
+        }
+        guard rewinding.insert(key).inserted else {
+            throw APIError(status: 409, message: String(localized: "Rewinding…"))
+        }
+        defer { rewinding.remove(key) }
+        let data = try await api.rewind(key, to: point)
+        let result = (try? JSON.decoder.decode(Rewind.Result.self, from: data)) ?? Rewind.Result()
+        toast = Toast(String(localized: "Chat rewound"), style: .success)
+        Haptics.success()
+        Task { await refreshBranchOverlay(key) }
+        return result
     }
 
     /// Outcome of Phase 1 of an in-place message edit (`POST /rewind` with `reason: "edit"`, #18238).

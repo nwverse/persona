@@ -23,7 +23,7 @@ type modelExecution struct {
 	startEcho       *echoRecord
 	taskSpace       *taskSpace
 	launcherGuessed bool
-	supervision     bool // one turn on the manager-selected supervision model
+	supervision     bool // the turn is the manager's supervision delivery identity (message_source "supervision"); protects recovery and cancellation
 }
 
 // supervisionDeliveryKey marks a send that is the manager's own supervision message (message_source "supervision").

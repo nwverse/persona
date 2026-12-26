@@ -203,6 +203,9 @@ type Settings struct {
 	HerdrTerminalReclaim      *bool  `json:"herdr_terminal_reclaim,omitempty"`
 	HerdrTerminalGraceMinutes *int   `json:"herdr_terminal_grace_minutes,omitempty"`
 	TaskWorkspacePreference   string `json:"task_workspace_preference,omitempty"`
+	// AgentReplyWakeDefault is the supervisor reply-wake policy used when an agent_send omits reply_wake on a
+	// supervised task: immediate (default), deferred or none. Empty reads as immediate.
+	AgentReplyWakeDefault string `json:"agent_reply_wake_default,omitempty"`
 	// ReadonlyMode leaves runtime protection unchanged unless the owner opts into prompt-only task constraints.
 	ReadonlyMode string `json:"readonly_mode,omitempty"`
 	// ExtensionInstructionsMode controls how extension instructions are injected ("inline" default, "indexed" opt-in).
@@ -1414,6 +1417,7 @@ type assistantView struct {
 	HerdrTerminalReclaim            bool     `json:"herdr_terminal_reclaim"`
 	HerdrTerminalGraceMinutes       int      `json:"herdr_terminal_grace_minutes"`
 	TaskWorkspacePreference         string   `json:"task_workspace_preference"`
+	AgentReplyWakeDefault           string   `json:"agent_reply_wake_default"`
 	ReadonlyMode                    string   `json:"readonly_mode"`
 	ExtensionInstructionsMode       string   `json:"extension_instructions_mode"`
 	PermissionTier                  string   `json:"permission_tier"`
@@ -1666,6 +1670,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		MeetingCompanionView:       settings.MeetingCompanionProjection(v.MeetingCompanionSettings),
 		DictationTranscriptionMode: dictationModeOf(v), DictationTranscriptionExtension: dictationExtensionOf(v), DictationTranscriptionReady: dictationReady,
 		TaskWorkspacePreference:         s.taskWorkspacePreference(ctx),
+		AgentReplyWakeDefault:           settings.FormatAgentReplyWakeDefault(v.AgentReplyWakeDefault),
 		WorkspaceCleanupRetention:       s.managedWorkspace().Retention(ctx),
 		ReadonlyMode:                    readonlyModeOf(v),
 		ExtensionInstructionsMode:       instprep.NormalizeExtensionInstructionsMode(v.ExtensionInstructionsMode),

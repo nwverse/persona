@@ -3283,7 +3283,8 @@ export struct AgentListPage {
       }
       Row({ space: this.compactRoot ? 0 : 6 }) {
         if (this.directoryPlacement.visibility.get('core/agents.directory-filters') === 'pinned' ||
-          this.directoryPlacement.visibility.get('core/agents.directory-filters') === 'more' && this.agentFiltersRevealed) List({ scroller: this.quickScroller, space: this.isCompact ? 2 : Tokens.spaceXs }) {
+          this.directoryPlacement.visibility.get('core/agents.directory-filters') === 'more' && this.agentFiltersRevealed) Stack({ alignContent: Alignment.End }) {
+          List({ scroller: this.quickScroller, space: this.isCompact ? 2 : Tokens.spaceXs }) {
           ForEach(this.shownQuickFilters, (key: string) => {
             ListItem() {
               Button({ type: ButtonType.Capsule, stateEffect: false }) {
@@ -3323,11 +3324,25 @@ export struct AgentListPage {
           }, (key: string) => key)
         }
         .listDirection(Axis.Horizontal).alignListItem(ListItemAlign.Center).scrollBar(BarState.Off)
-        .contentStartOffset(Tokens.spaceXs).contentEndOffset(Tokens.spaceM)
+        .contentStartOffset(Tokens.spaceXs).contentEndOffset(36)
         .fadingEdge(true, { fadingEdgeLength: LengthMetrics.vp(Tokens.spaceL) }).edgeEffect(EdgeEffect.None)
-        .layoutWeight(1).height(this.quickHeight())
+        .width('100%').height(this.quickHeight())
         .onSizeChange((_:SizeOptions,size:SizeOptions) => { this.quickViewportWidth = Number(size.width); })
         .id('agents.quick')
+          Row()
+            .width(36)
+            .height(this.quickHeight())
+            .linearGradient({
+              direction: GradientDirection.Right,
+              colors: [
+                [this.compactRoot ? Colors.surfaceTransparent : Colors.groupedTransparent, 0],
+                [this.compactRoot ? Colors.surface : Colors.grouped, 0.72],
+                [this.compactRoot ? Colors.surface : Colors.grouped, 1]
+              ]
+            })
+            .hitTestBehavior(HitTestMode.None)
+            .accessibilityLevel('no')
+        }.layoutWeight(1).height(this.quickHeight())
         if (this.compactRoot && (this.directoryPlacement.visibility.get('core/agents.directory-filters') === 'pinned' ||
           this.directoryPlacement.visibility.get('core/agents.directory-filters') === 'more' && this.agentFiltersRevealed)) {
           Divider().vertical(true).strokeWidth(0.5).height(22*this.quickHeight()/44).color(Colors.divider)
@@ -3674,7 +3689,7 @@ export struct AgentListPage {
             }
           })
         }.id('agents.empty')
-      }.cachedCount(this.model.listCachedCount('agents', this.environment.activePaneCount)).width('100%').height('100%').onSizeChange((_:SizeOptions,size:SizeOptions)=>{this.listWidth=Number(size.width);}).padding({ left: this.floatingStatusCards ? 0 : 12, right: this.floatingStatusCards ? 0 : 12, bottom: this.batchSelection.active ? 132 : Tokens.listTail }).backgroundColor(Colors.grouped)
+      }.cachedCount(this.model.listCachedCount('agents', this.environment.activePaneCount)).scrollBar(BarState.Off).width('100%').height('100%').onSizeChange((_:SizeOptions,size:SizeOptions)=>{this.listWidth=Number(size.width);}).padding({ left: this.floatingStatusCards ? 0 : 12, right: this.floatingStatusCards ? 0 : 12, bottom: this.batchSelection.active ? 132 : Tokens.listTail }).backgroundColor(Colors.grouped)
         .onScrollStart(() => { this.listMoving = true; })
         .onScrollStop(() => this.finishListScroll())
         .onTouch((event: TouchEvent) => this.trackPull(event)).id('agents.list.'+this.workspace.groupingMode)

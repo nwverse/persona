@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -159,6 +160,22 @@ func TestJoinedMessageOfAFailedTurnDoesNotRecoverOnRestart(t *testing.T) {
 		{name: "passing error, seen live", words: "stream error: stream ID 7; INTERNAL_ERROR; received from peer", live: true, queued: true, state: db.TurnNeedsManual},
 		{name: "used up quota, seen live", words: "You've hit your session limit", kind: proto.TurnErrorUsageLimit, live: true, queued: true, state: db.TurnNeedsManual},
 		{name: "left open by an older hub", words: "stream error: stream ID 7; INTERNAL_ERROR; received from peer", queued: true, state: db.TurnNeedsManual},
+		{name: "a node that says the error only as the last words", words: "stream error: stream ID 7; INTERNAL_ERROR; received from peer", queued: true,
+			row: proto.Session{LastText: "API Error: stream error: stream ID 7; INTERNAL_ERROR; received from peer"}, state: db.TurnNeedsManual},
+		{name: "a node that cuts a long error in the last words", words: "stream error: stream ID 7; INTERNAL_ERROR;\nreceived from peer " + strings.Repeat("while the model wrote ", 20), queued: true,
+			row: proto.Session{LastText: "API Error: stream error: stream ID 7; INTERNAL_ERROR; received from peer " + strings.Repeat("while the model wrote ", 5) + "while…"}, state: db.TurnNeedsManual},
+		{name: "a node that says only what kind of error it was", words: "You've hit your session limit", queued: true,
+			row: proto.Session{TurnErrorKind: proto.TurnErrorUsageLimit}, state: db.TurnNeedsManual},
+		{name: "only the kind of error, seen live", words: "You've hit your session limit", live: true, queued: true,
+			row: proto.Session{TurnErrorKind: proto.TurnErrorUsageLimit}, state: db.TurnNeedsManual},
+		{name: "only that it was a passing error, seen live", words: "stream error: stream ID 7; INTERNAL_ERROR; received from peer", live: true, queued: true,
+			row: proto.Session{TurnErrorKind: proto.TurnErrorTransient}, state: db.TurnResuming, sends: 1},
+		{name: "a node that says only that it was a passing error", words: "stream error: stream ID 7; INTERNAL_ERROR; received from peer", queued: true,
+			row: proto.Session{TurnErrorKind: proto.TurnErrorTransient}, state: db.TurnResuming, sends: 1},
+		{name: "stopped, with the error's own words", words: "stream error: stream ID 7; INTERNAL_ERROR; received from peer", queued: true,
+			row: proto.Session{TurnErrorKind: proto.TurnErrorStopped, TurnError: "stream error: stream ID 7; INTERNAL_ERROR; received from peer"}, state: db.TurnResuming, sends: 1},
+		{name: "the turn was stopped after those last words", words: "stream error: stream ID 7; INTERNAL_ERROR; received from peer", queued: true,
+			row: proto.Session{TurnErrorKind: proto.TurnErrorStopped, LastText: "API Error: stream error: stream ID 7; INTERNAL_ERROR; received from peer"}, state: db.TurnResuming, sends: 1},
 		{name: "the runtime reports that it died with the restart", words: "stream error: stream ID 7; INTERNAL_ERROR; received from peer", live: true, queued: true,
 			row: proto.Session{TurnErrorKind: proto.TurnErrorStopped, TurnError: "the runtime exited (SIGTERM)"}, state: db.TurnResuming, sends: 1},
 		{name: "the restart stopped it", words: "stream error: stream ID 7; INTERNAL_ERROR; received from peer", live: true, queued: true,
@@ -172,8 +189,8 @@ func TestJoinedMessageOfAFailedTurnDoesNotRecoverOnRestart(t *testing.T) {
 			h.fs.rows[rapidOwnerID].UpdatedAt = now.Add(-2 * time.Minute)
 			h.fh.historyOK = true
 			h.fh.historyRow = proto.Session{SessionID: "s1", Status: proto.StatusIdle, TurnError: tc.words, TurnErrorKind: tc.kind, Capabilities: tc.row.Capabilities}
-			if tc.row.TurnError != "" {
-				h.fh.historyRow.TurnError, h.fh.historyRow.TurnErrorKind = tc.row.TurnError, tc.row.TurnErrorKind
+			if tc.row.TurnError != "" || tc.row.LastText != "" || tc.row.TurnErrorKind != "" {
+				h.fh.historyRow.TurnError, h.fh.historyRow.TurnErrorKind, h.fh.historyRow.LastText = tc.row.TurnError, tc.row.TurnErrorKind, tc.row.LastText
 			}
 			h.fh.items = []proto.Item{
 				{ID: "u0#0", Seq: 1, Role: "user", Kind: proto.KindText, Text: "check the build", ClientMsgID: "earlier", TS: now.Add(-10 * time.Minute)},
@@ -186,6 +203,15 @@ func TestJoinedMessageOfAFailedTurnDoesNotRecoverOnRestart(t *testing.T) {
 					t.Errorf("the turn's end left the message %s", row.State)
 				}
 			}
+			if !tc.live && tc.queued { // the hub does not list the conversation yet: nothing is decided
+				open := h.row().State
+				h.fh.historyOK = false
+				New(h.host).Sweep(t.Context(), now)
+				if row := h.row(); row.State != open || h.sends() != 0 {
+					t.Fatalf("without the conversation's row: state=%s sends=%d", row.State, h.sends())
+				}
+				h.fh.historyOK = true
+			}
 			for range 2 {
 				New(h.host).Sweep(t.Context(), now)
 			}
@@ -193,6 +219,28 @@ func TestJoinedMessageOfAFailedTurnDoesNotRecoverOnRestart(t *testing.T) {
 				t.Fatalf("state=%s sends=%d restart notices=%d", row.State, h.sends(), len(h.fh.restartNotices))
 			}
 		})
+	}
+}
+
+// A joined message behind an error waits for its conversation to be listed, but not for good.
+func TestJoinedMessageOfAnUnlistedConversationIsLetGo(t *testing.T) {
+	for _, tc := range []struct {
+		age   time.Duration
+		state string
+	}{{turnResumeNoticeAge - time.Hour, db.TurnPending}, {turnResumeNoticeAge + time.Hour, db.TurnNeedsManual}} {
+		h := newResumeHarness()
+		now := time.Now()
+		sent := now.Add(-tc.age)
+		h.fs.rows[rapidOwnerID].CreatedAt, h.fs.rows[rapidOwnerID].UpdatedAt = sent, sent
+		h.fh.items = []proto.Item{
+			{ID: "u0#0", Seq: 1, Role: "user", Kind: proto.KindText, Text: "check the build", ClientMsgID: "earlier", TS: sent.Add(-time.Minute)},
+			{ID: "a0#0", Seq: 2, Role: "assistant", Kind: proto.KindText, Text: "API Error: 503 upstream", IsError: true, TS: sent},
+			{ID: "u1#0", Seq: 3, Role: "user", Kind: proto.KindText, Text: "check logs", ClientMsgID: rapidOwnerID, Queued: true, TS: sent},
+		}
+		New(h.host).Sweep(t.Context(), now)
+		if row := h.row(); row.State != tc.state || h.sends() != 0 || len(h.fh.restartNotices) != 0 {
+			t.Errorf("%s old: state=%s sends=%d restart notices=%d", tc.age, row.State, h.sends(), len(h.fh.restartNotices))
+		}
 	}
 }
 
@@ -268,7 +316,7 @@ func TestSettleLedgerUnansweredContinuationLeavesOneRestartNotice(t *testing.T) 
 		proto.Item{ID: "empty#0", Seq: 14, Role: "assistant", Kind: proto.KindThinking, Text: "No response requested."},
 		proto.Item{ID: "end#0", Seq: 15, Kind: "turn_duration"},
 	)
-	New(h.host).SettleLedger(t.Context(), "m1", proto.Session{SessionID: "s1"})
+	New(h.host, WithFinishRestart(h.fh.FinishRestart)).SettleLedger(t.Context(), "m1", proto.Session{SessionID: "s1"})
 
 	if row := h.row(); row.State != db.TurnNeedsManual {
 		t.Fatalf("failed continuation state = %q, want %q", row.State, db.TurnNeedsManual)
@@ -367,7 +415,7 @@ func TestSecondRestartAfterUncertainContinuationLeavesOneNotice(t *testing.T) {
 	h.fs.rows[rapidOwnerID].ClaimExpiresAt = &expired
 	h.fs.rows[rapidOwnerID].CreatedAt = time.Now().Add(-3 * time.Hour)
 	for range 2 {
-		New(h.host).Sweep(t.Context(), time.Now())
+		New(h.host, WithFinishRestart(h.fh.FinishRestart)).Sweep(t.Context(), time.Now())
 	}
 	if row := h.row(); row.State != db.TurnNeedsManual || row.AutoResumeCount != 1 || h.sends() != 1 || len(h.fh.restartNotices) != 1 {
 		t.Fatalf("second restart: state=%s budget=%d sends=%d notices=%d", row.State, row.AutoResumeCount, h.sends(), len(h.fh.restartNotices))
@@ -1021,7 +1069,7 @@ func TestTurnResumeDoesNotContinueSafeguardsRefusal(t *testing.T) {
 			store:     store,
 			execution: proto.AssistantExecution{State: proto.ExecutionStopped},
 		}
-		comp := New(host)
+		comp := New(host, WithFinishRestart(host.FinishRestart))
 		const ownerText = "please continue"
 		comp.RecordOwner(context.Background(), "m1", "claude-main", "msg-1", ownerText, nil)
 		items := []proto.Item{{ID: "u1#0", Seq: 1, Role: "user", Kind: proto.KindText, ClientMsgID: "msg-1", Text: ownerText}}

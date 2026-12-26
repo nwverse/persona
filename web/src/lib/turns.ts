@@ -27,6 +27,7 @@ import {
   legacyFoldMayHideOwnerAlert,
   ownerVisibleBackgroundRound,
   receiptOf,
+  silentReactionFinish,
   recognizedAutomatedClientId,
   strictInternalEscalate,
   strictInternalReview,
@@ -1465,31 +1466,50 @@ export function supervisionVisible(ordered: Item[], results: ReadonlyMap<string,
 
 const SILENT_FINISH_GENERATION_ERROR = "response encountered a generation error";
 
-/** Trailing empty-reply, generation-error, or short-circuit interrupt noise emitted after a completed silent supervision_finish. */
+/** Trailing empty-reply or generation-error noise emitted after a completed silent supervision_finish. */
 function isSilentFinishTailNoise(text: string | undefined): boolean {
   const trimmed = (text ?? "").trim();
   if (!trimmed) return true;
   const lower = trimmed.toLowerCase().replace(/^api error:\s*/, "").trim();
   return lower.includes(SILENT_FINISH_GENERATION_ERROR) ||
     lower === "no response returned. please try again." ||
-    lower === "no response returned." ||
-    lower.startsWith("the stream was interrupted");
+    lower === "no response returned.";
 }
 
 function lastSilentFinishSeq(ordered: readonly Item[], results: ReadonlyMap<string, Item>): number {
+  const useByResultId = new Map<string, Item>();
+  for (const it of ordered) {
+    if (it.kind !== "tool_use") continue;
+    const res = results.get(it.id);
+    if (res) useByResultId.set(res.id, it);
+  }
   let seq = -1;
-  for (const use of ordered) {
-    if (use.kind !== "tool_use") continue;
-    const { bareName } = readPersonaToolCall(use);
-    if (bareName !== "supervision_finish") continue;
-    const result = results.get(use.id);
-    if (!result || result.is_error) continue;
-    try {
-      const receipt = JSON.parse(stripToolResultTimestampHeaders(result.text ?? "")) as { visibility?: string; noop?: boolean; downgraded?: boolean };
-      if (receipt?.visibility === "silent" && receipt.noop !== true && receipt.downgraded !== true) {
-        seq = Math.max(seq, result.seq, use.seq);
+  for (const it of ordered) {
+    if (isInterruptNotice(it)) {
+      if (seq < 0) return -1;
+      continue;
+    }
+    if (it.kind === "tool_use") {
+      seq = -1;
+      continue;
+    }
+    if (it.kind !== "tool_result") continue;
+    if (it.is_error && it.tool_use_id) return -1;
+    const use = useByResultId.get(it.id);
+    if (use) {
+      const { bareName } = readPersonaToolCall(use);
+      if (bareName === "supervision_finish") {
+        try {
+          const receipt = JSON.parse(stripToolResultTimestampHeaders(it.text ?? "")) as { visibility?: string; noop?: boolean; downgraded?: boolean };
+          if (receipt?.noop === true || receipt?.downgraded === true) return -1;
+          if (receipt?.visibility === "silent") {
+            seq = Math.max(it.seq, use.seq);
+            continue;
+          }
+        } catch { /* ignore */ }
       }
-    } catch { /* ignore */ }
+    }
+    seq = -1;
   }
   return seq;
 }
@@ -1498,15 +1518,15 @@ function stripSilentFinishTailNoise(lines: ChatLine[], ordered: Item[], silentSe
   if (silentSeq < 0) return { lines, ordered };
   const cleanOrdered = ordered.filter((it) => {
     if (it.seq <= silentSeq) return true;
-    if (isInterruptNotice(it)) return false;
-    if ((it.role === "assistant" && it.kind === "text" && !it.narration || it.kind === "notice") && isSilentFinishTailNoise(it.text)) {
+    if (isInterruptNotice(it)) return true;
+    if ((it.role === "assistant" && it.kind === "text" && !it.narration || it.kind === "notice" && !it.task && !it.wake) && isSilentFinishTailNoise(it.text)) {
       return false;
     }
     return true;
   });
   const cleanLines: ChatLine[] = [];
   for (const line of lines) {
-    if (line.kind === "notice" && line.item.seq > silentSeq && (isInterruptNotice(line.item) || isSilentFinishTailNoise(line.item.text))) {
+    if (line.kind === "notice" && line.item.seq > silentSeq && !isInterruptNotice(line.item) && !line.item.task && !line.item.wake && isSilentFinishTailNoise(line.item.text)) {
       continue;
     }
     if (line.kind === "apiError" && line.item.seq > silentSeq && isSilentFinishTailNoise(line.item.text)) {
@@ -1518,7 +1538,7 @@ function stripSilentFinishTailNoise(lines: ChatLine[], ordered: Item[], silentSe
         if (e.rest) {
           cleanLines.push(
             e.rest.kind === "segment"
-              ? { ...e.rest, seg: { ...e.rest.seg, cut: undefined } }
+              ? { ...e.rest, seg: { ...e.rest.seg, cut: line.seg.cut } }
               : e.rest,
           );
         }
@@ -1531,21 +1551,33 @@ function stripSilentFinishTailNoise(lines: ChatLine[], ordered: Item[], silentSe
 }
 
 function hasCompletedSilentFinishLine(line: ChatLine): boolean {
+  if (line.kind === "supervision" && line.source?.kind === "reaction" && line.activity) return true;
+  if (line.kind === "supervision" && line.lines.some((child) => child.kind === "notice" && isInterruptNotice(child.item))) return false;
   const segs = line.kind === "supervision"
     ? line.lines.flatMap((child) => (child.kind === "segment" ? [child.seg] : []))
     : line.kind === "segment" ? [line.seg] : [];
+  let silent = false;
   for (const seg of segs) {
+    if (seg.cut) return false;
     for (const step of seg.steps) {
-      if (step.kind !== "tool" || !step.result || step.result.is_error) continue;
+      if (step.kind === "notice" && isInterruptNotice(step.item)) return false;
+      if (step.kind !== "tool") continue;
+      if (!step.result || step.result.is_error) return false;
       const { bareName } = readPersonaToolCall(step.use);
-      if (bareName !== "supervision_finish") continue;
-      try {
-        const receipt = JSON.parse(stripToolResultTimestampHeaders(step.result.text ?? "")) as { visibility?: string; noop?: boolean; downgraded?: boolean };
-        if (receipt?.visibility === "silent" && receipt.noop !== true && receipt.downgraded !== true) return true;
-      } catch { /* ignore */ }
+      if (bareName === "supervision_finish") {
+        try {
+          const receipt = JSON.parse(stripToolResultTimestampHeaders(step.result.text ?? "")) as { visibility?: string; noop?: boolean; downgraded?: boolean };
+          if (receipt?.visibility === "user" || receipt?.noop === true || receipt?.downgraded === true) return false;
+          if (receipt?.visibility === "silent") {
+            silent = true;
+            continue;
+          }
+        } catch { /* ignore */ }
+      }
+      silent = false;
     }
   }
-  return false;
+  return silent;
 }
 
 /** An answer ends the round's work. Older runtimes also emit plain intermediate text before their next call. */
@@ -1631,7 +1663,7 @@ export function buildBlocks(items: readonly Item[], background = false, wide = f
         while (j >= 0 && !isUserInput(cur.ordered[j]) && cur.ordered[j].kind === "tool_result" && sameEntry(cur.ordered[j])) j--;
         sameMessage = j >= 0 && isUserInput(cur.ordered[j]) && sameEntry(cur.ordered[j]);
       }
-      const supervision = isSupervisionInput(it, strictDetach) || (background && (wide ? fullFoldSource(it) : backgroundSource(it)) !== undefined);
+      const supervision = isSupervisionInput(it, strictDetach) || sourceOf(it, null)?.kind === "reaction" || (background && (wide ? fullFoldSource(it) : backgroundSource(it)) !== undefined);
       const supervising = supervisionRound;
       if (cur && (sameMessage || (it.queued && !supervision && !supervising))) {
         cur.users.push(it);
@@ -2037,9 +2069,19 @@ export function projectChatLines(items: Item[], input: ChatLinesOptions) {
         pendingOwnerExchange = false;
       }
     }
-    if (effectiveFullFold && !terminalError && !round.ownerVisible && !answersOwner && !(detachMain && round.absorbed) && !waitingOnOwner && !needsAttention && disposition !== "user") {
-      // Undefined for anything fail-visible: such a round stays open (and in detachMain fails open to user-visible).
-      const fold = backgroundFoldCategory(
+    const reactionWake = round.source?.kind === "reaction";
+    if (reactionWake) {
+      for (const line of round.lines) {
+        if (line.kind === "segment" && line.seg.user?.source?.kind === "reaction") line.seg.user.promptHidden = true;
+      }
+      disposition = "user";
+    }
+    const quietReaction = reactionWake && !round.live && !round.absorbed && !roundCut &&
+      silentReactionFinish(round.ordered, roundResults, roundAmbiguous, opts.activePending) >= 0;
+    const quietBackground = effectiveFullFold && !answersOwner && !(detachMain && round.absorbed) && disposition !== "user";
+    if ((quietReaction || quietBackground) && !terminalError && !round.ownerVisible && !waitingOnOwner && !needsAttention) {
+      // Only a paired, unpromoted receipt can fold a reaction wake.
+      const fold = quietReaction ? "notice" : backgroundFoldCategory(
         { items: round.ordered, source: round.source, results: roundResults, ambiguous: roundAmbiguous, active: opts.activePending },
         leaderFold ? { leaderFocused: true } : detachMain ? { strictDetach: true } : undefined,
       );
@@ -2124,7 +2166,8 @@ export function projectChatLines(items: Item[], input: ChatLinesOptions) {
         return isOwnerInjected(inj) || !it.source && !it.injected && !inj && !sourceOf(it, inj);
       });
       const supervision = !turnHasOwner && b.turn.users.some((it) => isSupervisionInput(it, detachMain));
-      const source = !turnHasOwner && !supervision && (background || detachMain)
+      const wake = sourceOf(b.turn.users[0], null);
+      const source = !turnHasOwner && wake?.kind === "reaction" ? wake : !turnHasOwner && !supervision && (background || detachMain)
         ? (effectiveFullFold || fullLog ? fullFoldSource(b.turn.users[0]) : backgroundSource(b.turn.users[0]))
         : undefined;
       // Taken in mid-turn after the owner's unanswered message: that exchange went on in this round, so it is
@@ -2382,17 +2425,37 @@ export function exhaustedEmptyOwnerIds(feed: readonly { kind?: string; ref?: str
   const ids = new Set<string>();
   for (const item of feed ?? []) {
     if (item.kind !== "notice" || item.body?.empty_nudge_exhausted !== true) continue;
-    // The hub anchors the original owner item id in the feed item's Ref (a contract-free string slot).
-    if (item.ref) ids.add(item.ref);
+    // New hubs carry the owner item id in the notice body; older hubs stored it in the feed item's Ref.
+    const bodyId = typeof item.body?.owner_item_id === "string" ? item.body.owner_item_id : "";
+    const ownerId = bodyId || item.ref || "";
+    if (ownerId) ids.add(ownerId);
   }
   return ids;
 }
 
-/** Whether an emptyResponse segment is the live last line or the exhaustion-anchored original owner turn. */
-export function retryEmptyAllowed(line: ChatLine, lastLineId: string | undefined, exhaustedOwners: ReadonlySet<string>): boolean {
+/**
+ * Whether an emptyResponse segment is the live last line or the exhaustion-anchored original owner turn. The
+ * exhaustion anchor is only safe while every line after the owner segment is one of its own injected answer_again
+ * nudges: once the conversation has moved on (a newer owner turn, an error card, a divider), Retry would replay the
+ * stale owner payload out of order. `following` is the full ordered timeline; callers that cannot supply it keep the
+ * older id-set-only behaviour for compatibility.
+ */
+export function retryEmptyAllowed(
+  line: ChatLine,
+  lastLineId: string | undefined,
+  exhaustedOwners: ReadonlySet<string>,
+  following?: readonly ChatLine[],
+): boolean {
   if (line.kind !== "segment" || !line.seg.emptyResponse) return false;
   if (line.id === lastLineId) return true;
-  return Boolean(line.seg.user?.id && exhaustedOwners.has(line.seg.user.id));
+  const ownerId = line.seg.user?.id;
+  if (!ownerId || !exhaustedOwners.has(ownerId)) return false;
+  if (following === undefined) return true;
+  const index = following.findIndex((candidate) => candidate.id === line.id);
+  if (index < 0) return false;
+  return following.slice(index + 1).every((candidate) => (
+    candidate.kind === "segment" && candidate.seg.user?.injected?.state === "answer_again"
+  ));
 }
 
 /** The top-level segments marked emptyResponse whose message `unconfirmed` holds: turns this page saw open that ended

@@ -137,3 +137,82 @@ func TestWithdrawalClearsActiveCardBeforeRPCReturns(t *testing.T) {
 		t.Fatal("late completion changed replacement card")
 	}
 }
+
+func TestAuthorizeWaitingCallbackReportsOutcome(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		noHub    bool
+		reply    proto.Resolution
+		wantUp   bool
+		wantAns  bool
+		wantDisc bool
+	}{
+		{"answered", false, proto.Resolution{Allow: proto.Bool(true)}, true, true, false},
+		{"dismissed", false, proto.Resolution{Dismiss: true}, true, false, false},
+		{"disconnected without hub", true, proto.Resolution{}, false, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var peer *rpc.Peer
+			if !tc.noHub {
+				hubEnd, nodeEnd := net.Pipe()
+				hub, node := rpc.New("h", hubEnd), rpc.New("n", nodeEnd)
+				hub.OnRequest = func(context.Context, string, json.RawMessage) (any, error) {
+					return tc.reply, nil
+				}
+				go func() { _ = hub.Serve(t.Context(), hubEnd) }()
+				go func() { _ = node.Serve(t.Context(), nodeEnd) }()
+				t.Cleanup(func() { _ = hubEnd.Close(); _ = nodeEnd.Close() })
+				peer = node
+			}
+			var gotUp, gotOver, gotAns bool
+			var gotErr error
+			ctx := WithWaiting(t.Context(), func() { gotUp = true }, func(answered bool, err error) {
+				gotOver, gotAns, gotErr = true, answered, err
+			})
+			_, _, _ = (&Authorizer{}).Authorize(ctx, peer, proto.Interaction{
+				ID:        "ix-wait",
+				Resumable: true,
+				ExpiresAt: time.Now().Add(time.Hour),
+			}, "")
+			if gotUp != tc.wantUp || !gotOver || gotAns != tc.wantAns || errors.Is(gotErr, ErrDisconnected) != tc.wantDisc {
+				t.Fatalf("callbacks: up=%v over=%v ans=%v err=%v", gotUp, gotOver, gotAns, gotErr)
+			}
+		})
+	}
+}
+
+func TestWithdrawNotifiesAndHandlesNilPeer(t *testing.T) {
+	createdAt := time.Unix(1_700_000_000, 500_000_000).UTC()
+	ix := proto.Interaction{ID: "ix-withdraw", CreatedAt: createdAt}
+	if err := Withdraw(nil, ix); !errors.Is(err, rpc.ErrClosed) {
+		t.Fatalf("Withdraw(nil) = %v, want %v", err, rpc.ErrClosed)
+	}
+
+	hubEnd, nodeEnd := net.Pipe()
+	hub, node := rpc.New("h", hubEnd), rpc.New("n", nodeEnd)
+	got := make(chan occurrence, 1)
+	hub.OnEvent = func(event string, params json.RawMessage) {
+		if event != "interaction.cancel" {
+			return
+		}
+		var o occurrence
+		if json.Unmarshal(params, &o) == nil {
+			got <- o
+		}
+	}
+	go func() { _ = hub.Serve(t.Context(), hubEnd) }()
+	go func() { _ = node.Serve(t.Context(), nodeEnd) }()
+	t.Cleanup(func() { _ = hubEnd.Close(); _ = nodeEnd.Close() })
+
+	if err := Withdraw(node, ix); err != nil {
+		t.Fatalf("Withdraw(live) = %v", err)
+	}
+	select {
+	case o := <-got:
+		if o.ID != ix.ID || !o.CreatedAt.Equal(createdAt) {
+			t.Fatalf("interaction.cancel = %+v, want {ID:%s CreatedAt:%s}", o, ix.ID, createdAt)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for interaction.cancel")
+	}
+}

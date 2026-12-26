@@ -8,6 +8,7 @@ import (
 	"context"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
@@ -31,6 +32,33 @@ type Index struct {
 	rows        []db.LogicalConversation
 	index       map[[2]string]*db.LogicalConversation
 	timeout     time.Duration // a read's bound (zero: readTimeout); SetReadTimeout
+	ver         atomic.Uint64
+}
+
+// Version returns a monotonic snapshot version that advances whenever the cached
+// logical index is refreshed, invalidated, or updated with new revisions.
+func (b *Index) Version() uint64 {
+	if b == nil {
+		return 0
+	}
+	return b.ver.Load() + 1
+}
+
+// CurrentVersion returns the current index version when rows is still the live
+// snapshot (and no structural invalidation is pending), or 0 otherwise.
+func (b *Index) CurrentVersion(rows []db.LogicalConversation) uint64 {
+	if b == nil {
+		return 0
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.invalidated && !b.soft {
+		return 0
+	}
+	if len(rows) != len(b.rows) || (len(rows) > 0 && &rows[0] != &b.rows[0]) {
+		return 0
+	}
+	return b.ver.Load() + 1
 }
 
 // An in-flight read owns no cache lock while it waits for Postgres.
@@ -162,6 +190,7 @@ func (b *Index) refresh(f *indexLoad, ctx context.Context, useLastGood bool, loa
 	}
 	b.rows, b.index, b.at = rows, index, time.Now()
 	b.invalidated, b.soft = f.soft, f.soft
+	b.ver.Add(1)
 }
 
 func indexRows(rows []db.LogicalConversation) map[[2]string]*db.LogicalConversation {
@@ -183,6 +212,7 @@ func (b *Index) Invalidate() {
 	if b.loading != nil {
 		b.loading.discard = true
 	}
+	b.ver.Add(1)
 	b.mu.Unlock()
 }
 
@@ -272,6 +302,7 @@ func (b *Index) ApplyRevisions(physicalMachine string, physical map[string]int64
 		return
 	}
 	b.rows, b.index = rows, indexRows(rows)
+	b.ver.Add(1)
 }
 
 // Cached returns the last successful snapshot without I/O or an age check.

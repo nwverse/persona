@@ -108,15 +108,6 @@ func (v WorkoutReport) validate(now time.Time) error {
 	return nil
 }
 
-// claimedWorkoutHost is implemented by the production composition when Health ownership has moved to the plugin.
-// The schedule task remains Manager-owned; the plugin receipt is committed only after that task is durable.
-type claimedWorkoutHost interface {
-	HealthClaimed(context.Context) bool
-	ClaimedWorkoutReceipt(ctx context.Context, workoutID string) (bool, error)
-	// CommitClaimedWorkout reports whether the plugin already had this receipt.
-	CommitClaimedWorkout(ctx context.Context, report []byte, taskID string) (duplicate bool, err error)
-}
-
 // KeepReceipt writes the receipt of t's workout, so an upload of it again is acknowledged without a new task; a task
 // that reports no workout has none. CLAIMED receipts are committed with the upload before acceptance, so the later
 // schedule execution must not write the old protected setting.
@@ -124,7 +115,7 @@ func (c *Component) KeepReceipt(ctx context.Context, t schedule.Task) error {
 	if t.WorkoutID == "" {
 		return nil
 	}
-	if claimed, ok := c.host.(claimedWorkoutHost); ok && claimed.HealthClaimed(ctx) {
+	if claimed, _ := c.claimed(ctx); claimed {
 		return nil
 	}
 	st := c.host.Store()
@@ -137,7 +128,7 @@ func (c *Component) KeepReceipt(ctx context.Context, t schedule.Task) error {
 // The task and receipt are written before acknowledgment. A failed receipt write leaves the durable task
 // as a second deduplication key; pruning and deletion must preserve its receipt first.
 func (c *Component) acceptWorkout(ctx context.Context, v WorkoutReport, raw []byte) error {
-	if gate, ok := c.host.(interface{ HealthWorkoutsBlocked(context.Context) bool }); ok && gate.HealthWorkoutsBlocked(ctx) {
+	if c.workoutsBlocked(ctx) {
 		return errors.New("Health workout writes are unavailable")
 	}
 	sc, err := c.host.LockedSchedule(ctx)
@@ -219,12 +210,15 @@ func (c *Component) acceptWorkout(ctx context.Context, v WorkoutReport, raw []by
 	return c.KeepReceipt(ctx, task)
 }
 
-func (c *Component) claimed(ctx context.Context) (bool, claimedWorkoutHost) {
-	port, ok := c.host.(claimedWorkoutHost)
-	if !ok || !port.HealthClaimed(ctx) {
+func (c *Component) workoutsBlocked(ctx context.Context) bool {
+	return c.authority != nil && c.authority.HealthWorkoutsBlocked(ctx)
+}
+
+func (c *Component) claimed(ctx context.Context) (bool, AuthorityPort) {
+	if c.authority == nil || !c.authority.HealthClaimed(ctx) {
 		return false, nil
 	}
-	return true, port
+	return true, c.authority
 }
 
 // PromptNow is t with the Health module's strength report prompt assembled now, and the report's local start day
@@ -293,7 +287,7 @@ func (c *Component) EnsureClaimedTask(ctx context.Context, taskID, workoutID, ti
 	if taskID == "" || workoutID == "" {
 		return "", false, errors.New("workout task identity is required")
 	}
-	if gate, ok := c.host.(interface{ HealthWorkoutsBlocked(context.Context) bool }); ok && gate.HealthWorkoutsBlocked(ctx) {
+	if c.workoutsBlocked(ctx) {
 		return "", false, errors.New("Health workout writes are unavailable")
 	}
 	sc, err := c.host.LockedSchedule(ctx)

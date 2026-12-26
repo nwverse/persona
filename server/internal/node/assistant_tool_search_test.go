@@ -357,15 +357,23 @@ func TestToolSearchRefusalOnSupervisionTurnPreservesSupervisionIsolation(t *test
 			}
 			return nil
 		},
+		Prepare: func() {
+			// The owner's first turn already refused and the resident process runs with tool search off, so reset the
+			// in-memory refusal and recycle the process to reproduce a fresh refusal on the supervision delivery.
+			toolSearchRefusals.Lock()
+			clear(toolSearchRefusals.got)
+			toolSearchRefusals.Unlock()
+			f.n.stopAssistantProcessAndForgetTasks(id)
+		},
 		SendSupervision: func() error {
-			_, err := f.n.assistantSend(context.WithValue(context.Background(), supervisionDeliveryKey{}, true), id, cwd, "claude", "supervision check", nil, "", "high", modelExecution{Model: "claude-sup", Effort: "high", UseEffort: true, Fingerprint: "sup-fp"})
+			// The manager convergence (PR #41500) delivers the conversation's own execution for existing sessions.
+			_, err := f.n.assistantSend(context.WithValue(context.Background(), supervisionDeliveryKey{}, true), id, cwd, "claude", "supervision check", nil, "", "", modelExecution{Model: "claude-owner", Fingerprint: "owner-fp", FollowsSetting: true})
 			return err
 		},
 		WaitForResendIdle: func() {
 			cliWait(t, "supervision tool-search resend", func() bool { return strings.Count(f.file("user.jsonl"), `"type":"user"`) == 2 })
 			f.idle(t, id)
 		},
-		RecordEffort: func(effort string) { f.n.recordAssistantMode(f.proc(id), "effort", effort) },
 		Inspect: func() testkit.SupervisionProcState {
 			p := f.proc(id)
 			p.mu.Lock()

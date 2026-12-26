@@ -1392,8 +1392,16 @@ private fun CockpitContent(
                                 onStartPasswordLogin = { address -> controller.startPasswordLogin(context, address) },
                                 onDisconnectHub = { controller.disconnectHub(context) },
                                 onReconnect = controller::reconnectHub,
-                                onConfirmPendingPairLink = { controller.confirmPendingPairLink(context) },
-                                onDismissPendingPairLink = controller::dismissPendingPairLink,
+                                onConfirmPendingPairLink = {
+                                    controller.confirmPendingPairLink(
+                                        context = context,
+                                        expectedPromptEpoch = state.pendingPairLinkPromptEpoch,
+                                        expectedDestructiveReset = state.pendingPairLinkResetsRoster,
+                                    )
+                                },
+                                onDismissPendingPairLink = {
+                                    controller.dismissPendingPairLink(expectedPromptEpoch = state.pendingPairLinkPromptEpoch)
+                                },
                                 onScanQr = { QrPairingScanActivity.launch(context) },
                                 onExitDemo = controller::exitDemo,
                                 onSelectLanguage = { tag -> controller.setLanguageSelection(context, tag) },

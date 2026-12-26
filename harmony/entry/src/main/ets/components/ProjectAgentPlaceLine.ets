@@ -44,7 +44,7 @@ export struct ProjectAgentPlaceLine {
       if (this.showsSource) Text(this.sourceTitle || tr('terminal')).fontSize(Tokens.typeSize('caption', this.isCompact)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontColor(Colors.ai)
         .maxLines(1).padding({left:5,right:5,top:1,bottom:1}).backgroundColor(Colors.aiWash).borderRadius(7)
       if (this.place) Text(this.place).fontSize(Tokens.typeSize('caption', this.isCompact)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontColor(Colors.secondary)
-        .maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis}).flexShrink(1)
+        .maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis}).constraintSize({maxWidth:'48%'}).flexShrink(1)
       if (this.modelName) Text(this.modelName).fontSize(Tokens.typeSize('label', this.isCompact)).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label')).fontColor(Colors.secondary)
         .maxLines(1).padding({left:6,right:6,top:1,bottom:1}).backgroundColor(this.env.dark ? Colors.control : Color.Transparent)
         .border({width:0.5,color:this.env.dark ? Colors.hairlineGlass : Colors.divider,radius:8})

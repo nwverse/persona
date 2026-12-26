@@ -10,7 +10,7 @@ struct NotificationActionsTests {
         // Keep the original category contract; the built-in water category has its own focused assertions.
         let ids = Set(NotificationActions.categories.map(\.identifier)).subtracting([WaterReminderActions.category])
         #expect(ids == ["INTERACTION_PERMISSION", "INTERACTION_PLAN", "INTERACTION_QUESTION", "INTERACTION_SCREEN",
-                        "INTERACTION_ELICITATION", "SESSION_DONE", "TODO_DECIDE", "pair_receipt", "computer_joining",
+                        "INTERACTION_ELICITATION", "INTERACTION_INPUT", "SESSION_DONE", "TODO_DECIDE", "pair_receipt", "computer_joining",
                         "MEETING_REMINDER", "MEETING_GUARD"])
     }
 
@@ -69,6 +69,7 @@ struct NotificationActionsTests {
         #expect(cats["INTERACTION_QUESTION"]?.actions.isEmpty == true)
         #expect(cats["INTERACTION_SCREEN"]?.actions.isEmpty == true)
         #expect(cats["INTERACTION_ELICITATION"]?.actions.isEmpty == true) // a form or a link needs the app (#2433)
+        #expect(cats["INTERACTION_INPUT"]?.actions.isEmpty == true) // read-only or fill-in cards offer no buttons (#41220)
     }
 
     /// The hub pushes MCP forms and links (#2433) only to an app that registers `elicitation`, and waits for it: the iOS

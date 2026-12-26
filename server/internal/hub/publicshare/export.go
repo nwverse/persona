@@ -8,12 +8,6 @@ import (
 // Exported facade used by the hub root's HTTP assembly and its white-box tests. Each method is the moved
 // implementation under its original root name; helpers used only inside this package stay unexported.
 
-func (s *Sharing) CaptureHumanSubmission(r *http.Request, text string) *http.Request {
-	return s.captureHumanSubmission(r, text)
-}
-func (s *Sharing) CaptureOwnerAnswer(r *http.Request) *http.Request {
-	return s.captureOwnerAnswer(r)
-}
 func (s *Sharing) ForwardShareManagement(w http.ResponseWriter, r *http.Request) {
 	s.forwardShareManagement(w, r)
 }
@@ -37,7 +31,8 @@ func (s *Sharing) CheckSharingSite(raw string, r *http.Request) (string, string)
 	return s.checkSharingSite(raw, r)
 }
 func (s *Sharing) SharingSiteEditor(ctx context.Context, r *http.Request, enroll bool) (bool, string) {
-	return s.sharingSiteEditor(ctx, r, enroll)
+	_, ok, reason := s.sharingSiteEditor(ctx, r, enroll)
+	return ok, reason
 }
 func (s *Sharing) SharingOrigin() string                 { return s.sharingOrigin() }
 func (s *Sharing) PublicShareBuildExists() bool          { return s.publicShareBuildExists() }
@@ -50,9 +45,4 @@ func (s *Sharing) ShareManagerState(id string) (bool, bool) {
 func (s *Sharing) ShareManagerCapable(id string) bool { return s.shareManagerCapable(id) }
 func (s *Sharing) AdminOverviewManagers(ctx context.Context, issuer string, labels map[string]string) []AdminOwnerManager {
 	return s.adminOverviewManagers(ctx, issuer, labels)
-}
-
-// RetireShareMachine forwards the authority retirement.
-func (s *Sharing) RetireShareMachine(ctx context.Context, id string) error {
-	return s.retireShareMachine(ctx, id)
 }

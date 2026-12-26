@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
-import { access, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { access, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -104,6 +104,46 @@ spawn(command, args, { stdio: 'inherit' }).on('exit', (code) => process.exit(cod
   }, 10_000)
   node.visitorRun = () => { throw new Error('not told') }
   await assert.rejects(call('session.start', { cwd, session_id: 'hermes-unknown' }), /not told/)
+})
+
+test('a worker started before the node has said what it can do waits for that', async (t) => {
+  const { node, cwd, storage, call } = await setup(t, { features: ['input', 'visitor_run'] })
+  const asked = []
+  node.visitorRun = (id) => { asked.push(id); return ['/usr/bin/env', `RAN_AS=${id}`] }
+  const visitor = { session_id: 'hermes-visitor' }
+  await call('session.start', { cwd, ...visitor })
+  await call('session.send', { ...visitor, text: 'zero', client_msg_id: 'zero' })
+  await until('the answer', async () => (await call('session.items', visitor)).items.some((i) => i.text === 'echo: zero'))
+  await until('its worker is stopped once it is idle', () => !node.last('runtime.session_pids')?.pids[visitor.session_id])
+  // The node comes back: its requests arrive before its answer to hello.
+  const again = async (use) => {
+    const hello = Promise.withResolvers(), { hellos, peer } = node
+    node.holdHello = hello.promise
+    peer.close()
+    await until('its hello', () => node.hellos > hellos)
+    asked.length = 0
+    const p = [...node.peers].find((p) => !p.closed), done = use(p)
+    done.catch(() => {})
+    await new Promise((resolve) => setTimeout(resolve, 150))
+    assert.deepEqual(asked, [])
+    return { done, p, hello }
+  }
+  const started = await again((p) => p.call('session.start', { cwd, session_id: 'hermes-second' }))
+  started.hello.resolve()
+  await started.done
+  assert.deepEqual(asked, ['hermes-second'])
+  const sent = await again((p) => p.call('session.send', { ...visitor, text: 'one', client_msg_id: 'one' }))
+  sent.hello.resolve()
+  await sent.done
+  assert.deepEqual(asked, ['hermes-visitor'], 'for a message too')
+  // A node that goes before it answers: nothing is started.
+  const files = () => readdir(storage), before = (await files()).length
+  const lost = await again((p) => p.call('session.start', { cwd, session_id: 'hermes-lost' }))
+  lost.p.close()
+  await assert.rejects(lost.done)
+  lost.hello.resolve()
+  await until('it is back', () => node.peer && !node.peer.closed)
+  assert.equal((await files()).length, before)
 })
 
 test('launch, stream, page, deduplicate and recover across node reconnect and companion restart', async (t) => {

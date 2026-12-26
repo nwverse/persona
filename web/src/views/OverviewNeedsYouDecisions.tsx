@@ -9,6 +9,7 @@ import { acceptBrief } from "../lib/accept-brief";
 import { blockedChoice, recordedRefusal } from "../lib/answer-taken";
 import { linkedDecisionEvidence } from "../lib/home-needs-you";
 import { defaultManager, sameManager } from "../lib/manager-choice";
+import { ago } from "../lib/format";
 import { href, navigate, onLinkClick, type Route } from "../lib/router";
 import { refreshTodos, useStore } from "../lib/store";
 import { latestReview } from "../lib/supervision";
@@ -43,15 +44,20 @@ function decisionDirectionName(
   todo: Todo,
   directionNames: ReadonlyMap<string, string>,
   conversations: readonly { session_id: string; title?: string }[] | undefined,
+  fallbackConversation?: string,
 ): string | undefined {
   const explicit = todo.effective_direction_name?.trim();
   if (explicit) return explicit;
-  const id = todo.effective_direction_id?.trim() || todo.direction_id?.trim() || todo.supervision?.supervisor?.trim() || todo.origin?.trim() || "";
+  const id = todo.effective_direction_id?.trim() || todo.direction_id?.trim() || todo.supervision?.supervisor?.trim() || todo.origin?.trim() || fallbackConversation?.trim() || "";
   if (!id) return undefined;
   const cached = directionNames.get(id)?.trim();
   if (cached) return cached;
   const row = conversations?.find((c) => c.session_id === id);
   return row ? conversationTitle(row as Parameters<typeof conversationTitle>[0]) : undefined;
+}
+
+function normalizedLine(value: string | undefined): string {
+  return (value ?? "").replace(/\s+/g, " ").trim();
 }
 
 function OverviewDecisionRow({ todo, interactions, recheck = false }: { todo: Todo; interactions: readonly Interaction[]; recheck?: boolean }) {
@@ -67,12 +73,14 @@ function OverviewDecisionRow({ todo, interactions, recheck = false }: { todo: To
   const ask = openAsk(todo);
   const review = latestReview(todo.supervision);
   const prAuthFailure = findPRAuthReadFailure(todo, assistantDeliveryGate);
-  const direction = decisionDirectionName(todo, directionNames, conversations);
+  const direction = decisionDirectionName(todo, directionNames, conversations, ask?.ask_conversation);
   const evidence = linkedDecisionEvidence(todo, interactions);
   const runQuestion = todo.view?.reason === "agent_asks";
-  const detail = runQuestion
+  const rawDetail = runQuestion
     ? evidence[0]?.label
     : ask?.question?.trim() || ask?.verdict?.trim() || review?.reason?.trim() || review?.note?.trim();
+  const detail = rawDetail && normalizedLine(rawDetail) !== normalizedLine(todo.title) ? rawDetail : undefined;
+  const waitingAge = ask?.asked_at && !answered ? ago(ask.asked_at) : undefined;
   const options = ask ? askOptions(ask) : [];
   const kept = blockedChoice(ask) || (refused && refused.round === ask?.asked_at ? refused.choice : "");
   const canQuickPick = !runQuestion && Boolean(ask?.asked_at && options.length > 0 && !requiresDetailReview(todo));
@@ -118,6 +126,11 @@ function OverviewDecisionRow({ todo, interactions, recheck = false }: { todo: To
             {direction && (
               <span data-overview-decision-direction className="shrink-0 truncate rounded-full border border-line px-1.5 text-submeta font-medium text-ink-2" title={direction}>
                 {direction}
+              </span>
+            )}
+            {waitingAge && (
+              <span data-overview-decision-age className="shrink-0 whitespace-nowrap text-submeta text-ink-3" title={ask?.asked_at}>
+                {waitingAge}
               </span>
             )}
           </span>

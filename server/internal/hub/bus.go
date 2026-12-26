@@ -26,6 +26,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/taskcaps"
 	"github.com/nwverse/persona/server/internal/hubedge"
 	"github.com/nwverse/persona/server/internal/memtrim"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -154,6 +155,7 @@ type busState struct {
 	epochs         bus.EpochTracker
 	handover       bus.HandoverHold
 	childProbation hubedge.ChildProbationTracker
+	moduleHold     taskcaps.ModuleHold
 }
 
 // busConn is one service connection.
@@ -638,6 +640,7 @@ func (h *Hub) swapActiveBusConnLocked(c *busConn, p busPresence, epoch int64) (o
 		h.beginDeviceConnection(c.ident.ID, epoch)
 	}
 	putEntry(&h.bus.current, c.ident.ID, c)
+	h.bus.moduleHold.Clear(c.ident.ID)
 	c.presence = p
 	c.busEpoch.Store(epoch)
 	c.fleetListEpoch.Store(new(byte))
@@ -997,6 +1000,9 @@ func (h *Hub) busEnded(c *busConn) {
 	}
 	if current {
 		delete(h.bus.current, c.ident.ID)
+		if c.ident.Role == bus.RoleManager && !c.tokenRevoked.Load() {
+			h.bus.moduleHold.Hold(c.ident.ID, c.presence.Features)
+		}
 	}
 	if h.bus.probation[c.ident.ID] == c {
 		delete(h.bus.probation, c.ident.ID)
@@ -1058,6 +1064,22 @@ func (h *Hub) busRoster() []busPresence {
 	h.bus.mu.Unlock()
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out
+}
+func (h *Hub) clearModuleHold(id string, revoke bool) {
+	h.bus.mu.Lock()
+	if revoke && h.bus.current[id] != nil {
+		h.bus.current[id].tokenRevoked.Store(true)
+	}
+	h.bus.moduleHold.Clear(id)
+	h.bus.mu.Unlock()
+}
+func (h *Hub) defaultManagerFeaturesState(id string) (busPresence, bool, []string) {
+	h.bus.mu.Lock()
+	defer h.bus.mu.Unlock()
+	if c := h.bus.current[id]; c != nil && !c.tokenRevoked.Load() {
+		return c.presence, true, nil
+	}
+	return busPresence{}, false, h.bus.moduleHold.Active(id)
 }
 
 // busManagersList returns the managers the hub has tokens for, and which of them are connected.
@@ -1290,9 +1312,7 @@ func (h *Hub) revokeBusToken(ctx context.Context, id string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if c := h.busConnOf(id); c != nil {
-		c.tokenRevoked.Store(true)
-	}
+	h.clearModuleHold(id, true)
 	h.todoAnswers.forgetManager(id)
 	h.ownersChanged()      // the roster kept (ownership.go) no longer has it
 	h.extRoster.forget(id) // not in the roster any more, from now on (extensions_proof.go)

@@ -369,6 +369,16 @@ func TestQueueBookConversationSwitchFencesStalePollAndFirstBindPreserves(t *test
 	if got := q.ItemsFor(host, "%p1", "s1", "conv-b"); len(got) != 0 {
 		t.Fatalf("ItemsFor on conv-b after stale conv-a poll = %q, want empty", got)
 	}
+
+	// Recording on conv-b replaces any stale conv-a entries cleanly.
+	q.Record("%p1", "s1", "conv-a", "Old conv A prompt", &stubQueueWatch{}, []string{"Old conv A prompt..."})
+	if q.Has("s1", "%p1", "conv-b") {
+		t.Fatal("Has(conv-b) = true while queue belongs to conv-a, want false")
+	}
+	q.Record("%p1", "s1", "conv-b", "New conv B prompt", &stubQueueWatch{}, []string{"New conv B prompt..."})
+	if got := q.ItemsFor(nil, "%p1", "s1", "conv-b"); !slices.Equal(got, []string{"New conv B prompt"}) {
+		t.Fatalf("ItemsFor after recording on conv-b = %q, want [New conv B prompt]", got)
+	}
 }
 
 func TestQueueBookForgetPreservesReadingPaneUntilIdle(t *testing.T) {
@@ -392,7 +402,7 @@ func TestQueueBookForgetPreservesReadingPaneUntilIdle(t *testing.T) {
 	q.Record("%p-idle", "s2", "conv-2", "Idle prompt", &stubQueueWatch{}, []string{"Idle prompt..."})
 	q.Record("%p-live", "s3", "conv-3", "Live prompt", &stubQueueWatch{}, []string{"Live prompt..."})
 
-	if !q.IsPolling("%p-reading") {
+	if !q.isPolling("%p-reading") {
 		t.Fatalf("expected %q to report IsPolling=true", "%p-reading")
 	}
 
@@ -404,13 +414,13 @@ func TestQueueBookForgetPreservesReadingPaneUntilIdle(t *testing.T) {
 	if !q.Has("s3", "%p-live", "conv-3") {
 		t.Fatal("Forget removed live pane")
 	}
-	if !q.IsPolling("%p-reading") {
+	if !q.isPolling("%p-reading") {
 		t.Fatal("Forget removed pane while reading")
 	}
 
 	release()
 	waitBookIdle(t, &q)
-	if q.IsPolling("%p-reading") {
+	if q.isPolling("%p-reading") {
 		t.Fatal("expected IsPolling=false after poll completed")
 	}
 	if !q.Has("s1", "%p-reading", "conv-1") {
@@ -450,7 +460,7 @@ func TestQueueBookPollErrorPreservesScreenAndResetsReading(t *testing.T) {
 	_ = q.ItemsFor(host, "%p1", "s1", "conv-1")
 	waitBookIdle(t, &q)
 
-	if q.IsPolling("%p1") {
+	if q.isPolling("%p1") {
 		t.Fatal("IsPolling must reset to false after poll error")
 	}
 	if got := q.ItemsFor(nil, "%p1", "s1", "conv-1"); !slices.Equal(got, []string{"Keep me", "Also local..."}) {
@@ -485,7 +495,7 @@ func TestQueueBookBoundariesAndNilHost(t *testing.T) {
 	if got := q.ItemsFor(nil, "%p1", "s1", "c1"); len(got) != 0 {
 		t.Fatalf("ItemsFor after consume with nil host = %q, want empty", got)
 	}
-	if q.IsPolling("%p1") {
+	if q.isPolling("%p1") {
 		t.Fatal("nil host must not mark pane as reading")
 	}
 }

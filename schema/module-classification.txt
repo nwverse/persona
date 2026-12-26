@@ -770,6 +770,7 @@ go server/internal/extmgr/inboxsettings core
 go server/internal/extmgr/jobrunner core
 go server/internal/extmgr/larkxdm core
 go server/internal/extmgr/mailhost core
+go server/internal/extmgr/memoryrpc core
 go server/internal/extmgr/nodecallback core
 go server/internal/extmgr/storage core
 go server/internal/extmgr/xcall core
@@ -830,6 +831,7 @@ go server/internal/hub/storeguard core
 go server/internal/hub/swarmhttp core
 go server/internal/hub/swarmhttptest core
 go server/internal/hub/taskcaps core
+go server/internal/hub/taskcaps/moduleholdtest core
 go server/internal/hub/taskcaps/phonefallback core
 go server/internal/hub/todoids core
 go server/internal/hub/transcripttext core
@@ -1089,7 +1091,6 @@ go server/internal/readonlycmd core
 go server/internal/readonlycmd/readonlywire core
 go server/internal/recordingcli core
 go server/internal/recordingwire core
-go server/internal/recordinghost core
 go server/internal/recordingspeakers core
 go server/internal/recordingspeakers/recordingspeakersadapt core
 go server/internal/relay core

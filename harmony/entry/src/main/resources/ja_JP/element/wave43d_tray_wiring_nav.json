@@ -2,7 +2,7 @@
   "string": [
     { "name": "chat_tray_verify", "value": "確認待ち" },
     { "name": "chat_tray_parked", "value": "待機中" },
-    { "name": "chat_tray_review", "value": "Persona が確認中" },
+    { "name": "chat_tray_review", "value": "確認中" },
     { "name": "chat_tray_empty_verify", "value": "確認待ちのタスクはありません" },
     { "name": "chat_tray_empty_parked", "value": "待機中のタスクはありません" },
     { "name": "chat_tray_empty_review", "value": "Persona の確認待ちはありません" },

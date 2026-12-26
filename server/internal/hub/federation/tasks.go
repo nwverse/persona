@@ -41,6 +41,7 @@ func List(w http.ResponseWriter, request *http.Request, page assistantwire.TaskP
 	answers := collect(request.Context(), readers)
 	result := assistantwire.WaitingCardList{TaskList: assistantwire.TaskList{Tasks: []assistantwire.TaskSummary{}}}
 	more := false
+	singleSnap := ""
 	// Every manager must prove it honored include=owner_rows; an older peer that
 	// ignores the parameter returns the default-pure set without the marker, in
 	// which case the merged answer stays unmarked so the reader falls back.
@@ -72,7 +73,13 @@ func List(w http.ResponseWriter, request *http.Request, page assistantwire.TaskP
 		result.Counts.Open += list.Counts.Open
 		result.Counts.Closed += list.Counts.Closed
 		result.Counts.NeedsYou += list.Counts.NeedsYou
+		if len(answers) == 1 && list.NextCursor != "" {
+			singleSnap = assistantwire.CursorSnapshotToken(list.NextCursor)
+		}
 		more = more || list.NextCursor != ""
+	}
+	if singleSnap != "" {
+		page = page.WithSnapshot(singleSnap)
 	}
 	result.Tasks, result.NextCursor = page.SliceFiltered(result.Tasks, more)
 	result.Cards = assistantwire.CardsOf(result.Tasks, result.Cards)

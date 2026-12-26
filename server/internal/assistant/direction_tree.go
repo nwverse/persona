@@ -115,10 +115,11 @@ type directionTreeBook struct {
 	wakeTimer *time.Timer
 	// sessions and machines: the directions' sessions in the tree told last, and their computers (directionSessionsOn).
 	// A build that cannot place sessions keeps those (directionTree).
-	sessions  map[string][]directionSession
-	machines  map[string]bool
-	flight    todolist.InFlight[string, *directionTreeResult]
-	hotFlight todolist.InFlight[string, []byte]
+	sessions      map[string][]directionSession
+	machines      map[string]bool
+	sessionFilter sidebar.SessionChangeFilter
+	flight        todolist.InFlight[string, *directionTreeResult]
+	hotFlight     todolist.InFlight[string, []byte]
 }
 
 type directionTreeResult struct {
@@ -245,6 +246,9 @@ func (s *Service) directionTreeStop() {
 }
 
 func (s *Service) directionTreeSessions(d DeviceSessions) {
+	if !s.dtree.sessionFilter.Changed(s.canonical(d.MachineID), d.Sessions) {
+		return
+	}
 	if s.todoRunsOn(d.MachineID) || s.directionSessionsOn(context.Background(), d.MachineID, d.Sessions) {
 		s.directionTreeSoon()
 	}
@@ -615,17 +619,9 @@ func (s *Service) directionTreeWake(ctx context.Context, now time.Time) (directi
 	for _, task := range tb.todos {
 		privacyIDs = append(privacyIDs, fleetinventory.TaskPrivacyIDs(task.Origin, task.ConversationID, task.Agents, func(a TodoAgent) string { return a.SessionID })...)
 	}
-	for key := range tb.sessions {
-		privacyIDs = append(privacyIDs, key[1])
-	}
-	for _, rows := range [][]treeDirection{out.Directions, out.Conversations} {
-		for _, row := range rows {
-			privacyIDs = append(privacyIDs, row.ID)
-			for _, session := range row.Sessions {
-				privacyIDs = append(privacyIDs, session.SessionID)
-			}
-		}
-	}
+	addPrivacyID := func(id string) bool { privacyIDs = append(privacyIDs, id); return false }
+	visitTreeRows(out.Directions, nil, addPrivacyID)
+	visitTreeRows(out.Conversations, nil, addPrivacyID)
 	if snap := s.todoIndexSnapshot(); snap.HasClosedAgentIndex() {
 		var closedIDs map[string]bool
 		noteSess := func(sid string) bool {

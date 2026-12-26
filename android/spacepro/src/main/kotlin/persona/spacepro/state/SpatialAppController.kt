@@ -1522,8 +1522,7 @@ class SpatialAppController(
         val captures = File(app.cacheDir, PhotoCaptureActivity.CAPTURE_DIRECTORY)
         scope.launch(Dispatchers.IO) { sweepPhotoCaptures(captures) }
         sshTunnel.attach(SpaceProTunnelStore(app))
-        val restored = connectionCoordinator.restoreSavedHubIfPresent(app)
-        if (!restored) {
+        connectionCoordinator.restoreSavedHubIfPresentAsync(app, allowWhileSettingsOpen = false) {
             probeLocalMacHub()
         }
     }
@@ -1554,6 +1553,7 @@ class SpatialAppController(
         if (runtime.isCurrentHubGen(capturedHubGen)) {
             serverSettingsCoordinator.stopActiveUpdateCheck(expectedHubGen = capturedHubGen)
             swarmBoardCoordinator.reconcileVisibility()
+            connectionCoordinator.resumeDeferredStartupRestoreIfIdle()
         }
     }
 
@@ -1588,6 +1588,7 @@ class SpatialAppController(
         }
         serverSettingsCoordinator.stopActiveUpdateCheck()
         swarmBoardCoordinator.reconcileVisibility()
+        connectionCoordinator.resumeDeferredStartupRestoreIfIdle()
         if (destination != null && !forceWeb && destination in NativeSpatialWorkbenchDestinations) {
             if (destination == HubWebDestination.Knowledge) {
                 knowledgeCoordinator.refreshKnowledge()
@@ -2166,6 +2167,7 @@ class SpatialAppController(
         }
         serverSettingsCoordinator.stopActiveUpdateCheck()
         swarmBoardCoordinator.reconcileVisibility()
+        connectionCoordinator.resumeDeferredStartupRestoreIfIdle()
     }
 
     // ---- Native Agent Mode Controls (Wave 15, strictly Agents surfaces) ----
@@ -3227,11 +3229,15 @@ class SpatialAppController(
     }
 
     fun updatePairingLinkInput(value: String) {
-        _state.update { it.copy(pairingLinkInput = value, pairingStatus = PairingStatus.Idle) }
+        synchronized(runtime.hubStorageLock) {
+            _state.update { it.copy(pairingLinkInput = value, pairingStatus = PairingStatus.Idle) }
+        }
     }
 
     fun updatePairingTokenInput(value: String) {
-        _state.update { it.copy(pairingTokenInput = value, pairingStatus = PairingStatus.Idle) }
+        synchronized(runtime.hubStorageLock) {
+            _state.update { it.copy(pairingTokenInput = value, pairingStatus = PairingStatus.Idle) }
+        }
     }
 
     fun setLanguageSelection(context: Context, tag: String) {
@@ -3319,6 +3325,7 @@ class SpatialAppController(
         if (runtime.isCurrentHubGen(capturedHubGen)) {
             serverSettingsCoordinator.stopActiveUpdateCheck(expectedHubGen = capturedHubGen)
             swarmBoardCoordinator.reconcileVisibility()
+            connectionCoordinator.resumeDeferredStartupRestoreIfIdle()
         }
     }
 
@@ -3671,11 +3678,26 @@ class SpatialAppController(
         expectedCaptureToken = expectedCaptureToken,
         expectedOwner = expectedOwner,
     )
-    fun startVoiceListening(context: Context) = dictationCoordinator.startVoiceListening(context)
-    fun stopVoiceListening(autoSend: Boolean = false) = dictationCoordinator.stopVoiceListening(autoSend)
-    fun toggleVoiceListening(context: Context) = dictationCoordinator.toggleVoiceListening(context)
-    fun toggleVoiceListening() = dictationCoordinator.toggleVoiceListening()
-    fun cancelVoiceListening() = dictationCoordinator.cancelVoiceListening()
+    fun startVoiceListening(context: Context) {
+        connectionCoordinator.cancelDeferredColdStartVoice()
+        dictationCoordinator.startVoiceListening(context)
+    }
+    fun stopVoiceListening(autoSend: Boolean = false) {
+        connectionCoordinator.cancelDeferredColdStartVoice()
+        dictationCoordinator.stopVoiceListening(autoSend)
+    }
+    fun toggleVoiceListening(context: Context) {
+        connectionCoordinator.cancelDeferredColdStartVoice()
+        dictationCoordinator.toggleVoiceListening(context)
+    }
+    fun toggleVoiceListening() {
+        connectionCoordinator.cancelDeferredColdStartVoice()
+        dictationCoordinator.toggleVoiceListening()
+    }
+    fun cancelVoiceListening() {
+        connectionCoordinator.cancelDeferredColdStartVoice()
+        dictationCoordinator.cancelVoiceListening()
+    }
     fun clearVoiceTranscript() = dictationCoordinator.clearVoiceTranscript()
     fun requestRecordAudioPermission(context: Context) = dictationCoordinator.requestRecordAudioPermission(context)
     fun onRecordAudioPermissionResult(
@@ -3689,9 +3711,14 @@ class SpatialAppController(
         requestId: Long? = null,
     ) = dictationCoordinator.onRecordAudioPermissionResult(context, granted, requestId)
     fun sendVoiceTranscript() = dictationCoordinator.sendVoiceTranscript()
-    fun interruptVoiceOrAssistant() = dictationCoordinator.interruptVoiceOrAssistant()
-    fun dispatchQuickVoicePrompt(context: Context, prompt: String) =
+    fun interruptVoiceOrAssistant() {
+        connectionCoordinator.cancelDeferredColdStartVoice()
+        dictationCoordinator.interruptVoiceOrAssistant()
+    }
+    fun dispatchQuickVoicePrompt(context: Context, prompt: String) {
+        connectionCoordinator.cancelDeferredColdStartVoice()
         dictationCoordinator.dispatchQuickVoicePrompt(prompt)
+    }
 
     // ---- Messaging, Quick Agent Launch & Interrupt ----
 
@@ -4311,8 +4338,13 @@ class SpatialAppController(
         connectionCoordinator.onQrPairingScanned(context, scannedText)
     internal fun queueReplacementIfPaired(parsed: ParsedPairingInput, hasStoredHub: Boolean): Boolean =
         connectionCoordinator.queueReplacementIfPaired(parsed, hasStoredHub)
-    fun confirmPendingPairLink(context: Context) = connectionCoordinator.confirmPendingPairLink(context)
-    fun dismissPendingPairLink() = connectionCoordinator.dismissPendingPairLink()
+    fun confirmPendingPairLink(
+        context: Context,
+        expectedPromptEpoch: Long? = null,
+        expectedDestructiveReset: Boolean = false,
+    ) = connectionCoordinator.confirmPendingPairLink(context, expectedPromptEpoch, expectedDestructiveReset)
+    fun dismissPendingPairLink(expectedPromptEpoch: Long? = null) =
+        connectionCoordinator.dismissPendingPairLink(expectedPromptEpoch = expectedPromptEpoch)
     fun pairFromInputs(
         context: Context,
         rawLink: String = _state.value.pairingLinkInput,
@@ -4463,7 +4495,12 @@ class SpatialAppController(
             PicoOsHooks.ResolvedIntentCommand.StartQrPairing -> QrPairingScanActivity.launch(context)
             PicoOsHooks.ResolvedIntentCommand.StartVoiceInput -> {
                 PicoOsHooks.openVoiceOrbWindow(context)
-                startVoiceListening(context)
+                if (!connectionCoordinator.deferColdStartVoiceIfRestoring(context) { resumeCtx, canStartLocked ->
+                        dictationCoordinator.startVoiceListening(resumeCtx, canStartLocked = canStartLocked)
+                    }
+                ) {
+                    startVoiceListening(context)
+                }
             }
             PicoOsHooks.ResolvedIntentCommand.EnterDemo -> enterDemo(context)
             is PicoOsHooks.ResolvedIntentCommand.PairLink -> onQrPairingScanned(context, command.link)

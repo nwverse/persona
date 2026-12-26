@@ -188,6 +188,7 @@ describe("the settings search's index", () => {
     finds(t("settings-assistantsettings.timezone_follow"), "persona", "runs-on");
     finds(t("settings-assistantsettings.recent_task_chats"), "persona", "recent-task-chats");
     finds(t("settings-assistantsettings.workspace_preference"), "persona", "workspace-preference");
+    finds(t("settings-assistantsettings.reply_wake_default"), "persona", "reply-wake-default");
     finds(t("settings-assistantsettings.workspace_cleanup_retention"), "persona", "workspace-cleanup-retention");
     finds(t("workspace-naming.title"), "persona", "workspace-naming");
     finds(t("settings-assistantsettings.default_permissions"), "persona", "default-permissions");

@@ -418,28 +418,29 @@ func TestStaleTodoOwnerEscalationAtConfiguredThreshold(t *testing.T) {
 	if _, err := st.Setting(ctx, staleOwnerEscalationsKey, &seen); err != nil || seen[task.ID] == "" {
 		t.Fatalf("owner escalation receipt missing: %v, %+v", err, seen)
 	}
-	if pushes := f.pushed(); len(s.notifs.items) != 1 || len(pushes) != 1 || pushes[0].Asked || pushes[0].RelatedKey != "stale-todo:"+task.ID {
-		t.Fatalf("wanted one routine push and one record, got %+v, %+v", pushes, s.notifs.items)
+	items, _ := s.notifyLog().View()
+	if pushes := f.pushed(); len(items) != 1 || len(pushes) != 1 || pushes[0].Asked || pushes[0].RelatedKey != "stale-todo:"+task.ID {
+		t.Fatalf("wanted one routine push and one record, got %+v, %+v", pushes, items)
 	}
 
 	// A repeated scan must not repeat the notice.
-	before := len(s.notifs.items)
+	before := len(items)
 	s.sweepStaleTodos(ctx, now.Add(6*time.Minute))
 	var again map[string]string
 	_, _ = st.Setting(ctx, staleOwnerEscalationsKey, &again)
 	if again[task.ID] != seen[task.ID] {
 		t.Fatalf("repeat scan changed owner phase: %q -> %q", seen[task.ID], again[task.ID])
 	}
-	if after := len(s.notifs.items); after != before {
-		t.Fatalf("repeat scan added notifications: %d -> %d", before, after)
+	if afterItems, _ := s.notifyLog().View(); len(afterItems) != before {
+		t.Fatalf("repeat scan added notifications: %d -> %d", before, len(afterItems))
 	}
 
 	// The receipt is durable: a replacement Service must not notify the same phase again.
 	restarted, _ := newQuietServiceOn(t, st)
 	installStaleTestTodo(restarted, task)
 	restarted.sweepStaleTodos(ctx, now.Add(12*time.Minute))
-	if len(restarted.notifs.items) != 0 {
-		t.Fatalf("replacement Service repeated an acknowledged owner phase: %d", len(restarted.notifs.items))
+	if restartedItems, _ := restarted.notifyLog().View(); len(restartedItems) != 0 {
+		t.Fatalf("replacement Service repeated an acknowledged owner phase: %d", len(restartedItems))
 	}
 
 	// Switching the feature off suppresses an old item even past the owner threshold.
@@ -449,7 +450,7 @@ func TestStaleTodoOwnerEscalationAtConfiguredThreshold(t *testing.T) {
 	restarted.supervise.lastStaleSweep = time.Time{}
 	restarted.supervise.staleTodoMu.Unlock()
 	restarted.sweepStaleTodos(ctx, now.Add(18*time.Minute))
-	if len(restarted.notifs.items) != 0 {
+	if restartedItems, _ := restarted.notifyLog().View(); len(restartedItems) != 0 {
 		t.Fatal("disabled owner escalation sent a notification")
 	}
 }

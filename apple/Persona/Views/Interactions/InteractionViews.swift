@@ -3,6 +3,9 @@ import MarkdownUI
 import PersonaKit
 import SwiftUI
 import PersonaWire
+#if canImport(UIKit)
+import UIKit
+#endif
 
 extension InteractionKind {
     var title: String {
@@ -158,6 +161,8 @@ struct InteractionPreviewCard: View {
     var showsPlace = true
     /// Optional promoted herdr tab name override when `use_herdr_tab_name` is on (#13899).
     var sessionTitleOverride: String? = nil
+    /// Why this card cannot be answered from here (`Interaction.answerBlock`), when known by the caller.
+    var blocked: AnswerBlock? = nil
     var open: () -> Void
 
     var body: some View {
@@ -267,6 +272,20 @@ struct InteractionPreviewCard: View {
         // A card its task's supervisor holds is not the user's to answer: no buttons, a line saying who has it.
         if !interaction.answerableHere {
             SupervisorHeldNote(compact: true).modifier(UnderTitle())
+        } else if let block = blocked ?? interaction.codexSourceBlock {
+            HStack(alignment: .firstTextBaseline, spacing: Theme.Space.s) {
+                if block.isAnswerInApp {
+                    ThemedIcon(Theme.Icon.machine)
+                        .font(Theme.Font.captionStrong)
+                        .foregroundStyle(.secondary)
+                }
+                Text(block.message)
+                    .font(Theme.Font.caption)
+                    .foregroundStyle(block.isAnswerInApp ? AnyShapeStyle(.secondary) : AnyShapeStyle(Theme.cautionText))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .modifier(UnderTitle())
+            .accessibilityIdentifier("interaction-preview-blocked")
         } else {
             quickAnswers
         }
@@ -460,6 +479,9 @@ struct InteractionPanel: View {
     var interaction: Interaction
     /// Whose card it is when it is not the chat's own session's: a side session's card in its parent's chat (#7944).
     var from: String? = nil
+    /// True when the card cannot be answered from here (`!card.enabled`, #41220): answer controls are disabled while
+    /// reading controls (full plan, full command, diffs, Details, question paging, text selection) stay usable.
+    var locked = false
     @Environment(\.cardLocalOnly) private var localOnly
     @State private var collapsed = false
     @State private var formHeight: CGFloat = 0
@@ -497,12 +519,18 @@ struct InteractionPanel: View {
 
     private var delivery: AnswerDelivery? { interaction.answerDeliveryState }
     private var answerLocked: Bool { delivery?.blocksAnswer == true }
+    /// A request only another app takes the answer to (`terminal_only: true` with `answer_in: "orca"`, #41220):
+    /// drawn with its read-only body (`CardToReadForm`) and zero answer buttons.
+    private var isCardToRead: Bool { interaction.readInApp != nil }
+    /// Locked against answering from here: either caller-locked (`!card.enabled`) or card-level blocked
+    /// (`terminal_only`, `question_source_unavailable`).
+    private var isLocked: Bool { locked || interaction.codexSourceBlock != nil }
     /// What the hub declares beside the card's answer, else the app's own rules (`CardActions`).
     private var actions: CardActions.AgentCard { CardActions.agentCard(interaction, localOnly: localOnly) }
     /// Hand back where it is drawn under the body: every card but a question (whose header has it) and a form this app
     /// cannot fill (which has it in Submit's place).
     private var handBackUnderBody: CardActions.Drawn? {
-        guard interaction.kind != .question, !ElicitationForm.handsBackInPlace(interaction) else { return nil }
+        guard !isLocked, !isCardToRead, interaction.kind != .question, !ElicitationForm.handsBackInPlace(interaction) else { return nil }
         return actions.handBack
     }
 
@@ -532,7 +560,8 @@ struct InteractionPanel: View {
     /// (#25971). A password, a form to fill in, an MCP
     /// form, a raw terminal and Beautiful UI's terminal dialog scroll whole in the panel, capped to the cards' area too.
     private var ownsScroll: Bool {
-        switch interaction.kind {
+        if isCardToRead { return true }
+        return switch interaction.kind {
         case .question, .plan: true
         case .permission: !interaction.requiresFieldInput && !interaction.isSecretHandoff
         case .screen: interaction.heldMessage != nil || (!AppStyle.current.usesBeautifulUI && interaction.screenDialog != nil)
@@ -663,7 +692,7 @@ struct InteractionPanel: View {
                 }
                 // Hand back, a word beside View in Chat on a question (#24224): it was in the ⋯. The other cards have it
                 // under their body.
-                if !collapsed, interaction.kind == .question, let back = actions.handBack {
+                if !collapsed, !isLocked, !isCardToRead, interaction.kind == .question, let back = actions.handBack {
                     HandBackButton(inHeader: true, sending: handingBack) { handBack() }
                         .disabled(back.disabled || answerLocked || handingBack)
                 }
@@ -680,7 +709,7 @@ struct InteractionPanel: View {
                 }
                 // Skip, in the ⋯ (#24224): it was a word beside View in Chat (#12306), and before that a row under the
                 // options. In flight the sending mark is beside the ⋯, and Skip in it is disabled.
-                if !collapsed, let skip = headerSkip {
+                if !collapsed, !isLocked, !isCardToRead, let skip = headerSkip {
                     if skip.skipping { SendingMark() }
                     Menu {
                         Button { skip.action() } label: { Text(String(localized: "Skip [Question Card]")) }
@@ -767,7 +796,7 @@ struct InteractionPanel: View {
 
     /// Folded, a question card of several says how many are left: what the form reports, or all of them before it does.
     private var foldedQuestionsLeft: Int? {
-        guard interaction.kind == .question, let count = interaction.questions?.count, count > 1 else { return nil }
+        guard !isCardToRead, interaction.kind == .question, let count = interaction.questions?.count, count > 1 else { return nil }
         let left = questionsLeft ?? count
         return left > 0 ? left : nil
     }
@@ -777,11 +806,14 @@ struct InteractionPanel: View {
         // saying who has it.
         if !interaction.answerableHere {
             SupervisorHeldNote(request: interaction.askLine(includeToolName: true))
+        } else if isCardToRead {
+            if interaction.kind != .question, interaction.delegate != nil { DelegateNotes(interaction: interaction) }
+            CardToReadForm(interaction: interaction, showFullPlan: $showFullPlan)
         } else {
             // Why a card that came up from its supervisors is the user's (`Delegate.reason`, #38697): approvals, plans and
             // terminal dialogs say it too, as a question's own form does (QuestionForm).
             if interaction.kind != .question, interaction.delegate != nil { DelegateNotes(interaction: interaction) }
-            answerForm.disabled(answerLocked)
+            answerForm.environment(\.cardLocked, isLocked).disabled(answerLocked)
         }
     }
 
@@ -810,6 +842,9 @@ struct InteractionPanel: View {
             if interaction.isWebPublish, let title = interaction.webPublishPayload?.title, !title.isEmpty {
                 return title
             }
+            if isCardToRead {
+                return ReadQuestions.parse(interaction.questions).first?.question ?? interaction.questions?.first?.question ?? ""
+            }
             return interaction.questions?.first?.question ?? ""
         case .plan: return PlanText.title(interaction.plan ?? "")
         case .permission: return interaction.permissionTarget ?? ""
@@ -822,6 +857,9 @@ struct InteractionPanel: View {
     /// card is (#5266).
     private var panelTitle: String {
         if interaction.heldMessage != nil { return HeldMessage.kicker } // a held message (#25971): the web's kicker
+        if isCardToRead, interaction.kind == .question, ReadQuestions.isMulti(interaction.questions) {
+            return String(localized: "The Agent Has Several Questions")
+        }
         if interaction.kind == .screen, let d = interaction.screenDialog {
             let name = model.session(interaction.sessionKey)?.agentLabel ?? "Claude"
             return d.commandAsk != nil ? String(localized: "\(name) Is Waiting for Your Approval") : String(localized: "\(name) Has a Question")
@@ -915,6 +953,7 @@ struct QuestionForm: View {
     @Environment(AppModel.self) private var model
     @Environment(\.cardFormCap) private var formCap
     @Environment(\.cardLocalOnly) private var localOnly
+    @Environment(\.cardLocked) private var cardLocked
     var interaction: Interaction
     @State private var contentHeight: CGFloat = 0
     @State private var footerHeight: CGFloat = 0
@@ -943,7 +982,7 @@ struct QuestionForm: View {
     /// (`cardLocalOnly`), which sends nothing to the Agent.
     private var actions: CardActions.AgentCard { CardActions.agentCard(interaction, localOnly: localOnly) }
     /// Skip cancels the question.
-    private var canSkip: Bool { actions.skip != nil }
+    private var canSkip: Bool { !cardLocked && actions.skip != nil }
     @Environment(\.cardHeaderTakesSkip) private var headerTakesSkip
     /// Skip is in the card's title row's ⋯ (#12306, #24224), not under the options.
     private var skipInHeader: Bool { canSkip && headerTakesSkip }
@@ -1041,6 +1080,7 @@ struct QuestionForm: View {
                     Text(q.question)
                         .font(Theme.Font.heading)
                         .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
                 }
                 if let preview = QuestionBodyPreview(question: q) {
                     preview.id(q.id)
@@ -1065,8 +1105,8 @@ struct QuestionForm: View {
                 option(q, opt, number: i + 1)
             }
             // Not on a stopped Agent's card (a typed answer would go to it), nor where the question takes none (the
-            // tool-loop check).
-            if actions.writeOther != nil {
+            // tool-loop check), nor on a locked read-only card.
+            if !cardLocked && actions.writeOther != nil {
                 Divider().padding(.leading, 50)
                 otherRow(q)
             }
@@ -1111,7 +1151,7 @@ struct QuestionForm: View {
             .contentShape(.rect)
         }
         .buttonStyle(.plain)
-        .disabled(isSending || blocked)
+        .disabled(isSending || blocked || cardLocked)
         .accessibilityLabel(label + (recommended ? String(localized: ", recommended", comment: "Accessibility suffix: the recommended option") : "")
                             + (assistantPick ? String(localized: ", the assistant's pick", comment: "Accessibility suffix: the option the assistant recommends") : "")
                             + (selected ? String(localized: ", selected", comment: "Accessibility suffix: a selected option") : ""))
@@ -1182,15 +1222,17 @@ struct QuestionForm: View {
             }
             Spacer(minLength: 0)
             if needsFooter {
+                let lockedLast = cardLocked && page >= questions.count - 1
+                let showsSubmit = cardLocked ? lockedLast : isLast
                 Button { advance() } label: {
                     HStack(spacing: Theme.Space.sm) {
                         if isSending { ProgressView().controlSize(.small).tint(.white) }
-                        Text(isSending ? String(localized: "Sending…") : isLast ? String(localized: "Submit") : String(localized: "Next [Interaction Views f82c68]")).lineLimit(1)
+                        Text(isSending ? String(localized: "Sending…") : showsSubmit ? String(localized: "Submit") : String(localized: "Next [Interaction Views f82c68]")).lineLimit(1)
                     }
                     .padding(.horizontal, Theme.Space.s)
                 }
                 .themedButton(prominent: true)
-                .disabled(!canAdvance || isSending)
+                .disabled(cardLocked ? lockedLast : (!canAdvance || isSending))
             } else if skipping && !skipInHeader {
                 SendingMark()
             }
@@ -1231,6 +1273,10 @@ struct QuestionForm: View {
 
     private func advance() {
         pendingStep?.cancel()
+        if cardLocked {
+            if page < questions.count - 1 { withAnimation(Theme.Motion.standard) { page += 1 } }
+            return
+        }
         if isLast { submit() } else { withAnimation(Theme.Motion.standard) { page += 1 } }
     }
 
@@ -1390,6 +1436,7 @@ struct AnswerFailureRow: View {
 
 struct PlanForm: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.cardLocked) private var cardLocked
     var interaction: Interaction
     @Binding var showFull: Bool
     @State private var feedback = ""
@@ -1409,7 +1456,7 @@ struct PlanForm: View {
         CardForm {
             CardPlan(plan: interaction.plan ?? "") { showFull = true }
         } answers: {
-            answers
+            answers.disabled(cardLocked)
         }
         .sheet(isPresented: $showFull) { PlanTextSheet(plan: interaction.plan ?? "") { showFull = false } }
     }
@@ -1474,13 +1521,30 @@ struct PlanTextSheet: View {
         NavigationStack {
             ScrollView {
                 Markdown(MarkdownMemo.content(plan)).readingContent().markdownTheme(.persona)
-                    .markdownTextStyle { ForegroundColor(Theme.primaryText) }.padding()
+                    .markdownTextStyle { ForegroundColor(Theme.primaryText) }
+                    .textSelection(.enabled)
+                    .padding()
             }
             .navigationTitle(title ?? PlanText.title(plan))
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar { SheetClose { done() } }
+            .toolbar {
+                SheetClose { done() }
+                #if canImport(UIKit)
+                ToolbarItem(placement: .primaryAction) {
+                    Button(action: copy) {
+                        Label("Copy All [Tool Views 1c5144]", systemImage: Theme.Icon.copy)
+                    }
+                }
+                #endif
+            }
         }
     }
+
+    #if canImport(UIKit)
+    private func copy() {
+        UIPasteboard.general.string = plan
+    }
+    #endif
 }
 
 struct QuestionBodyPreview: View {
@@ -1678,6 +1742,7 @@ struct UnconfirmedReadNote: View {
 
 struct PermissionForm: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.cardLocked) private var cardLocked
     var interaction: Interaction
 
     var body: some View {
@@ -1710,7 +1775,7 @@ struct PermissionForm: View {
                 CardCode(text: interaction.permissionSubject ?? "", title: tool, id: "permission-command")
             }
         } answers: {
-            answers
+            answers.disabled(cardLocked)
         }
     }
 
@@ -1759,6 +1824,7 @@ struct PermissionForm: View {
 /// stops the turn and goes to the agent as its next message.
 struct AgentPermissionForm: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.cardLocked) private var cardLocked
     var interaction: Interaction
     @State private var explaining = false
     @State private var why = ""
@@ -1801,7 +1867,7 @@ struct AgentPermissionForm: View {
                 CardCode(text: interaction.permissionSubject ?? "", title: tool, id: "permission-command")
             }
         } answers: {
-            answers
+            answers.disabled(cardLocked)
         }
     }
 
@@ -1895,6 +1961,7 @@ private struct ScreenOtherWaysBar: View {
     var dialog: ScreenParser.Dialog
     var stepping: Bool
     var showCancel: Bool
+    var locked = false
     /// The terminal View Terminal brings up (`ScreenForm.terminalShown`).
     @Binding var showTerminal: Bool
     var sendOption: (ScreenParser.Dialog.Option) -> Void
@@ -1903,12 +1970,12 @@ private struct ScreenOtherWaysBar: View {
         // A row; at the largest text sizes, where it has no room, one under another, each still on one line.
         ViewThatFits(in: .horizontal) {
             HStack(spacing: Theme.Space.l) {
-                otherWays
+                otherWays.disabled(locked)
                 Spacer(minLength: 0)
                 viewTerminal
             }
             VStack(alignment: .leading, spacing: Theme.Space.s) {
-                otherWays
+                otherWays.disabled(locked)
                 viewTerminal
             }
         }
@@ -1944,6 +2011,7 @@ private struct ScreenOtherWaysBar: View {
 /// The raw screen, its keys, and a single-line input for prompts the dialog parser did not recognize.
 private struct ScreenTerminalFallback: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.cardLocked) private var cardLocked
     var interaction: Interaction
     var screen: String
     @State private var text = ""
@@ -1952,6 +2020,7 @@ private struct ScreenTerminalFallback: View {
         VStack(alignment: .leading, spacing: Theme.Space.m) {
             CardTerminal(screen: screen, title: interaction.sessionTitle ?? String(localized: "Terminal"))
             TerminalKeyBar { keys in Task { await model.resolve(interaction, Resolution(keys: keys)) } }
+                .disabled(cardLocked)
             HStack {
                 Group {
                     if interaction.secret == true {
@@ -1973,6 +2042,7 @@ private struct ScreenTerminalFallback: View {
                     .disabled(text.isEmpty)
                     .accessibilityIdentifier("terminal.send")
             }
+            .disabled(cardLocked)
         }
     }
 }
@@ -1982,6 +2052,7 @@ private struct ScreenTerminalFallback: View {
 /// for "Type something." The raw terminal and its keys stay one tap away; a screen with no dialog shows them directly.
 struct ScreenForm: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.cardLocked) private var cardLocked
     var interaction: Interaction
     @State private var text = ""
     @State private var writing = false
@@ -2031,17 +2102,17 @@ struct ScreenForm: View {
                 ScreenSteps(steps: d.steps, current: step)
             }
             if reviewing {
-                review(d, moving: moving)
+                review(d, moving: moving).disabled(cardLocked)
             } else {
                 question(d)
-                if !pinned { choices(d, step: step) }
+                if !pinned { choices(d, step: step).disabled(cardLocked) }
             }
         } answers: {
             if !reviewing {
-                if pinned { choices(d, step: step) }
-                footer(d, stepping: stepping, step: step, moving: moving)
+                if pinned { choices(d, step: step).disabled(cardLocked) }
+                footer(d, stepping: stepping, step: step, moving: moving).disabled(cardLocked)
             }
-            ScreenOtherWaysBar(dialog: d, stepping: stepping, showCancel: holding == nil, showTerminal: terminalShown) { opt in
+            ScreenOtherWaysBar(dialog: d, stepping: stepping, showCancel: holding == nil, locked: cardLocked, showTerminal: terminalShown) { opt in
                 send(opt.key, answer(opt))
             }
         }
@@ -2635,6 +2706,7 @@ struct BUIQuestionForm: View {
     @Environment(AppModel.self) private var model
     @Environment(\.cardFormCap) private var formCap
     @Environment(\.cardLocalOnly) private var localOnly
+    @Environment(\.cardLocked) private var cardLocked
     var interaction: Interaction
     /// Several questions (#2970): the card's answers held for the review, the question the card opens at when it comes
     /// back, and a new card each time (its answers and page are read once).
@@ -2662,7 +2734,7 @@ struct BUIQuestionForm: View {
     /// (`cardLocalOnly`), which sends nothing to the Agent.
     private var actions: CardActions.AgentCard { CardActions.agentCard(interaction, localOnly: localOnly) }
     /// Skip cancels the question.
-    private var canSkip: Bool { actions.skip != nil }
+    private var canSkip: Bool { !cardLocked && actions.skip != nil }
     private var skipCard: ((ApprovalAnswers) -> Void)? {
         guard canSkip else { return nil }
         return { answers in skip(answers) }
@@ -2725,7 +2797,7 @@ struct BUIQuestionForm: View {
         } else {
             let picks = Delegated.recommendedLabels(questions, interaction.delegate?.recommend)
             let submit: (ApprovalAnswers) -> Void = { answers in
-                guard !answerLocked else { return }
+                guard !answerLocked, !cardLocked else { return }
                 Haptics.tap()
                 if QuestionSteps.enabled(questions) { // the review first
                     withAnimation(Theme.Motion.standard) { held = answers; kept = answers }
@@ -2736,7 +2808,7 @@ struct BUIQuestionForm: View {
             }
             let markdown = interaction.format == "markdown"
             ApprovalCard(questions: zip(questions, picks).map { Self.card($0, picks: $1, localOnly: localOnly ? interaction : nil,
-                                                                          markdown: markdown, custom: actions.writeOther != nil) },
+                                                                          markdown: markdown, custom: actions.writeOther != nil, locked: cardLocked) },
                          startAt: startAt, answers: kept,
                          skipLabel: !markdown && canSkip ? String(localized: "Skip [Question Card]") : nil,
                          continueLabel: String(localized: "Next [Interaction Views f82c68]"), sendLabel: isSending ? String(localized: "Sending…") : String(localized: "Submit"),
@@ -2809,17 +2881,17 @@ struct BUIQuestionForm: View {
     /// `picks`: the options the assistant recommends (#544). `localOnly`: the card takes only the choices that send its
     /// Agent nothing (`cardLocalOnly`, #6839); the rest and the typed answer are off.
     /// `custom`: the card takes an answer of one's own (`CardActions.AgentCard.writeOther`).
-    static func card(_ q: Question, picks: [String] = [], localOnly: Interaction? = nil, markdown: Bool = false, custom: Bool = true) -> ApprovalQuestion {
+    static func card(_ q: Question, picks: [String] = [], localOnly: Interaction? = nil, markdown: Bool = false, custom: Bool = true, locked: Bool = false) -> ApprovalQuestion {
         ApprovalQuestion(
             id: q.question, markdown ? "" : q.question, kind: q.multiSelect ? .multiple : .single,
             choices: q.options.map { o in
                 let (label, recommended) = display(o.label)
                 let tag = recommended ? String(localized: "Recommended") : picks.contains(o.label) ? String(localized: "Assistant's pick") : nil
                 return ApprovalQuestion.Choice(label, detail: o.description, tag: tag,
-                                               isEnabled: localOnly.map { $0.isLocalChoice(o, in: q) } ?? true)
+                                               isEnabled: !locked && (localOnly.map { $0.isLocalChoice(o, in: q) } ?? true))
             },
             eyebrow: eyebrow(q),
-            allowsCustom: localOnly == nil && custom
+            allowsCustom: !locked && localOnly == nil && custom
         )
     }
 
@@ -2853,6 +2925,7 @@ struct BUIQuestionForm: View {
 struct BUIPlanForm: View {
     @Environment(AppModel.self) private var model
     @Environment(\.cardFormCap) private var formCap
+    @Environment(\.cardLocked) private var cardLocked
     var interaction: Interaction
     @Binding var showFull: Bool
 
@@ -2862,13 +2935,16 @@ struct BUIPlanForm: View {
     ]
 
     var body: some View {
-        let choices = interaction.recordedPlanThen.map { mode in
+        let baseChoices = interaction.recordedPlanThen.map { mode in
             [ApprovalQuestion.Choice(String(localized: "Approve [Interaction Views 905819]"), detail: PlanTaskRow.permissionLabel(mode))]
         } ?? Self.choices
+        let choices = cardLocked ? baseChoices.map { ApprovalQuestion.Choice($0.label, detail: $0.detail, tag: $0.tag, isEnabled: false) } : baseChoices
         ApprovalCard(questions: [ApprovalQuestion(String(localized: "Go ahead with this plan?"), choices: choices,
+                                                  allowsCustom: !cardLocked,
                                                   customPlaceholder: String(localized: "Send back with what to change…"))],
                      skipLabel: nil, sendLabel: String(localized: "Send"), sentMessage: String(localized: "Sent"),
                      options: .panel(maxHeight: formCap.isFinite && formCap > 0 ? formCap : nil)) { answers in
+            guard !cardLocked else { return }
             Haptics.tap()
             Task { await model.resolve(interaction, Self.resolution(answers, recordedMode: interaction.recordedPlanThen)) }
         } context: { _ in
@@ -2907,6 +2983,7 @@ struct BUIPlanForm: View {
 struct BUIPermissionForm: View {
     @Environment(AppModel.self) private var model
     @Environment(\.cardFormCap) private var formCap
+    @Environment(\.cardLocked) private var cardLocked
     var interaction: Interaction
 
     private var choices: [ApprovalQuestion.Choice] { Self.choices(interaction) }
@@ -2939,14 +3016,16 @@ struct BUIPermissionForm: View {
     }
 
     @ViewBuilder private var standardBody: some View {
-        let choices = choices
+        let choices = cardLocked ? self.choices.map { ApprovalQuestion.Choice($0.label, detail: $0.detail, tag: $0.tag, isEnabled: false) } : self.choices
         let tool = interaction.toolDisplayName ?? String(localized: "this tool")
         let ask = interaction.agentName == nil ? String(localized: "Allow \(tool)?") : String(localized: "Approve \(tool)?")
         ApprovalCard(questions: [ApprovalQuestion(ask, choices: choices,
+                                                  allowsCustom: !cardLocked,
                                                   customPlaceholder: String(localized: "Deny and explain why…"))],
                      skipLabel: nil, sendLabel: String(localized: "Send"), sentMessage: String(localized: "Sent"),
                      // Capped, the card scrolls what it asks over Send, which stays in view (#6605).
                      options: .panel(maxHeight: formCap.isFinite && formCap > 0 ? formCap : nil)) { answers in
+            guard !cardLocked else { return }
             Haptics.tap()
             Task { await model.resolve(interaction, Self.resolution(answers, choices: choices, interaction: interaction)) }
         } context: { _ in
@@ -3029,6 +3108,7 @@ extension View {
 /// for "Type something." The raw terminal and its keys stay one tap away; a screen with no dialog shows them directly.
 struct BUIScreenForm: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.cardLocked) private var cardLocked
     var interaction: Interaction
     @State private var sending: String?
     @State private var showTerminal = false
@@ -3072,10 +3152,10 @@ struct BUIScreenForm: View {
                 if moving {
                     ScreenMoving()
                 } else if stepping {
-                    steps(d, step)
+                    steps(d, step).disabled(cardLocked)
                 }
             }
-            ScreenOtherWaysBar(dialog: d, stepping: stepping, showCancel: holding == nil, showTerminal: terminalShown) { opt in
+            ScreenOtherWaysBar(dialog: d, stepping: stepping, showCancel: holding == nil, locked: cardLocked, showTerminal: terminalShown) { opt in
                 send(opt.key, answer(opt))
             }
         }
@@ -3093,13 +3173,13 @@ struct BUIScreenForm: View {
                     choices: choices.map { o in
                         if let allowDeny {
                             return ApprovalQuestion.Choice(o.key == allowDeny.allow.key ? String(localized: "Allow [Notification Actions ce7ef2]")
-                                                           : String(localized: "Deny"))
+                                                           : String(localized: "Deny"), isEnabled: !cardLocked)
                         }
                         let (label, recommended) = QuestionForm.display(o.label)
-                        return ApprovalQuestion.Choice(label, detail: o.detail, tag: recommended ? String(localized: "Recommended") : nil)
+                        return ApprovalQuestion.Choice(label, detail: o.detail, tag: recommended ? String(localized: "Recommended") : nil, isEnabled: !cardLocked)
                     },
                     eyebrow: d.question.isEmpty ? nil : ScreenForm.eyebrow(d),
-                    allowsCustom: typing != nil, customPlaceholder: String(localized: "Other answer…"))],
+                    allowsCustom: !cardLocked && typing != nil, customPlaceholder: String(localized: "Other answer…"))],
                 answers: shown,
                 skipLabel: nil,
                 // A question of several goes on to the next one, as in the default style (#2970).
@@ -3108,6 +3188,7 @@ struct BUIScreenForm: View {
                 sentMessage: String(localized: "Sent"),
                 options: .panel(sending: sending != nil)
             ) { answers in
+                guard !cardLocked else { return }
                 let text = (answers.custom[0] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 let hubRead = interaction.dialog != nil
                 if d.multi {
@@ -3266,10 +3347,14 @@ struct SessionlessCardSheet: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                InteractionPanel(interaction: interaction)
-                    .disabled(!model.canAnswer(interaction))
-                    .padding(.horizontal, Theme.Space.page)
-                    .padding(.vertical, Theme.Space.l)
+                VStack(alignment: .leading, spacing: Theme.Space.s) {
+                    InteractionPanel(interaction: interaction, locked: !model.canAnswer(interaction))
+                    if let blocked = interaction.answerBlock(session: nil) {
+                        CardBlockedLine(block: blocked, key: interaction.sessionKey)
+                    }
+                }
+                .padding(.horizontal, Theme.Space.page)
+                .padding(.vertical, Theme.Space.l)
             }
             .themedPage()
             .navigationTitle(interaction.sessionlessPlace ?? String(localized: "Script"))

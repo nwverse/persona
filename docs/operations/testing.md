@@ -1976,7 +1976,7 @@ xcrun simctl launch --terminate-running-process $SIM <bundle id> \
   streams that reply into every open chat only to its first n characters and leaves it open there (no transcript line), so a moment can be
   photographed for as long as needed; the same without `upto` writes it. With the preset as written, `upto` 175 is inside a numbered list
   item's code fence, 277 a table's header row just ended, 333 a half-written row, 443 an open `**` with half a link in it, 524 inside a
-  ```` ```mermaid ```` fence. A short Persona chat shows it best: `-tab assistant -openAssistant server/b2e4d6f8-0000-4000-8000-000000000002`.
+  Mermaid code block. Try it in a short Assistant chat with `-tab assistant -openAssistant server/b2e4d6f8-0000-4000-8000-000000000002`.
 - Terminal stream: `MOCK_TERMINAL_STREAM=1` (hello `terminal_stream`) sends a fake Claude full frame after subscription, then one frame/second advancing spinner;
   `MOCK_TERMINAL_FIXTURE=apple/PersonaTests/Fixtures/terminal-observe.jsonl` replays real herdr frames (colors, boxed Chinese, emoji, links, 200-character line).
   `-openPane terminal`, `-terminalWrap NO` disables wrapping, `-terminalPages 1` loads one page (mock `/screen/before` gives colored history).
@@ -2991,6 +2991,23 @@ profile and loopback port, and drives Persona's own Orca host and client against
   pictures written into its folder. Orca gives the page and the pictures of that folder, for the chat closed too, and
   refuses a picture elsewhere, a link to one, a page that is gone and a chat it does not have. Run it with the command
   below and `./internal/node/agentexec/termhost/orcahost/` for the package.
+- **Real bots** (#41200, `TestOrcaIsolatedBots` in
+  `server/internal/node/agentexec/termhost/orcahost/bots_iso_test.go`): seeds two bots with non-Latin names (folders
+  `bot` and `bot-2`, both Home Chats titled `"Home"`, one paused) into the throwaway profile before Orca's first start
+  (`orcaisotest.WithBots`), with a stand-in playing each bot's agent (`orcaisotest.ChatAgent`: no model, no account, no
+  network). Through the Orca bridge it proves: Home Chats and folder workspaces take each bot's name, the roster
+  reports states and needs, a turn's tool call and output appear in the journal, a chunked `NO_REPLY` written while the
+  chat is watched (`session.watch`) leaves neither `"NO"` nor `"NO_REPLY"` in the open chat, row or roster once the
+  turn ends, and a bot question raises one card whose answer leaves the bot's row at once (while Orca still lists the
+  item as `needs-you`), reaches the bot's chat once, and lets the next question raise its own card. Run it with the
+  command below and `./internal/node/agentexec/termhost/orcahost/` for the package.
+- **Rewinding with files** (#41573, `TestOrcaIsolatedRewindFiles` in
+  `server/internal/node/agentexec/termhost/orcahost/bridge_rewind_iso_test.go`): a chat running `orcaisotest.ChatAgent`
+  edits files across turns in the throwaway Git repository. Through the bridge, `session.rewind` with
+  `code_and_conversation` restores both the conversation and the files (removing a file added in a later turn); while a
+  second chat works in the same folder, a file rewind is refused as `rewind_busy` while a `conversation`-only rewind
+  succeeds and leaves the files untouched. Run it with the command below and
+  `./internal/node/agentexec/termhost/orcahost/` for the package.
 - **Refusal**: metadata of another profile, a socket outside the temporary root, no local socket, or a process with
   another HOME is refused before anything is written (needs no server).
 - **Claude's box probe** (#17042, `server/internal/node/hostorca_iso_claude_test.go`), only with
@@ -3005,10 +3022,11 @@ profile and loopback port, and drives Persona's own Orca host and client against
   suggestion.
 
 Run them, Linux only, with an Orca server install (the directory holding `orcad/orcad-server.js` and
-`runtimes/node-*/bin/node`; Orca 1.4.277 and 1.4.284 checked, the inline visuals on 1.4.284 and 1.4.322), from `server/`:
+`runtimes/node-*/bin/node`; Orca 1.4.277, 1.4.284 and 1.4.322 checked, the `orcahost` bridge tests on 1.4.322), from
+`server/`:
 
 ```sh
-PERSONA_ORCA_ISO_SERVER=<Orca server install> go test -tags orcaiso -run OrcaIsolated ./internal/node/ -v -timeout 10m
+PERSONA_ORCA_ISO_SERVER=<Orca server install> go test -tags orcaiso -run OrcaIsolated ./internal/node/ ./internal/node/agentexec/termhost/orcahost/... -v -timeout 10m
 ```
 
 Without the variable the tests skip. Safety:

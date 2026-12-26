@@ -1,8 +1,6 @@
 # Bringing Lark features in (#392)
 
-> **Since 2026-11-04 (#1520, plugin step 3, 3c)**: the whole path that connects Lark through the Lark gateway (the App's `/api/v1/lark/…`, the Lark source for the Inbox and knowledge base, Moments,
-> the assistant's `ol` gate and credentials, /agent, personal Agents) is no longer in the open-source repository; it is provided by the extension that connects Lark (`docs/extensions/extensions.md`, `docs/plans/plan-extensions.md` ("Step 3")).
-> The behavior described below is provided unchanged by that extension; the hub source files mentioned here (`hub/lark*.go`, the `internal/lark` client…) have been deleted. The open-source version keeps only the official lark-cli, the Lark bot and Lark Mail.
+For the current source inventory and the earlier gateway move, see [Lark integration](feishu.md#gateway-ownership).
 
 Build on Persona's native Inbox, hub authentication, chat page, outbox and live sync, and bring missing features in one at a time; don't maintain two complete clients side by side.
 

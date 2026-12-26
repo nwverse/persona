@@ -218,3 +218,20 @@ func TestVisitorSnapshotLeavesTheOwnersLifeOut(t *testing.T) {
 		t.Errorf("the shared work is gone, or the owner's snapshot lost the calendar:\n%s", text)
 	}
 }
+
+func TestSnapshotAskedTotalDoesNotLeakThroughScope(t *testing.T) {
+	snap := prompts.Snapshot{Asked: []prompts.SnapshotAsked{{TodoID: "todo_ask_public"}, {TodoID: "todo_ask_hidden", Asker: "secret"}}, AskedTotal: 9}
+	visible := Visible(snap, map[string]bool{"secret": true}, nil)
+	if len(visible.Asked) != 1 {
+		t.Fatalf("Visible asked = %d, want 1 after hiding an asker", len(visible.Asked))
+	}
+	visible.Asked, visible.AskedTotal = prompts.SelectSnapshotAsked(visible.Asked, 8)
+	if visible.AskedTotal != 1 {
+		t.Fatalf("selected AskedTotal = %d, want 1 after hiding an asker", visible.AskedTotal)
+	}
+	scoped := Scope(prompts.Snapshot{Asked: []prompts.SnapshotAsked{{TodoID: "todo_ask_a"}}, AskedTotal: 9}, "lead-1")
+	scoped.Asked, scoped.AskedTotal = prompts.SelectSnapshotAsked(scoped.Asked, 8)
+	if scoped.AskedTotal != 1 {
+		t.Fatalf("scoped AskedTotal = %d, want the scoped list count", scoped.AskedTotal)
+	}
+}

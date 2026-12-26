@@ -209,7 +209,7 @@ func (s *Service) rollbackReopenTodo(ctx context.Context, prev Todo) {
 func (s *Service) confirmReopenForResume(ctx context.Context, machine, self string, t Todo, am Device, c proto.Session, why, text string, approvalInput json.RawMessage) (string, error) {
 	reopenLine := i18n.T(s.lang(ctx), "assistant-todos.reopen_card", i18n.Args{"title": clip(t.Title, 80)})
 	summary := taskapp.BuildReopenResumeCardSummary(reopenLine, s.resumeNote(ctx, c, am, why), text)
-	return s.confirmTodoCard(ctx, machine, self, "todo_reopen", summary, approvalInput, t.ID)
+	return s.confirmTodoCard(ctx, machine, self, "todo_reopen", summary, approvalInput, t.ID, false)
 }
 
 // reopenAndResumeTodo executes todo_reopen/task_reopen with resume=true through agent_send's
