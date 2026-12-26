@@ -1270,6 +1270,34 @@ button:disabled { cursor: default; }
 .prose-j > :first-child { margin-top: 0; }
 .prose-j > :last-child { margin-bottom: 0; }
 .prose-j p { margin: .55em 0; }
+/* CJK reading adjustments for the Chinese UI locale only. :lang is the inherited
+   locale, not per-message content detection, so English and Japanese keep their
+   existing rhythm. Compact logs, cards and export sheets keep their own density.
+   The answer utility sets an important line height, so override it in the same layer. */
+@layer utilities {
+  [data-chat-scroll] [data-answer]:not(:where([data-work-detail] *, .card-ui *, [data-export-sheet] *)) > .prose-j:not(.prose-compact):lang(zh) {
+    line-height: 1.7 !important;
+  }
+}
+[data-chat-scroll] [data-bubble-text]:not(:where([data-work-detail] *, .card-ui *, [data-export-sheet] *)):lang(zh) { line-height: 1.65; text-autospace: normal; }
+[data-chat-scroll] [data-answer]:not(:where([data-work-detail] *, .card-ui *, [data-export-sheet] *)) > .prose-j:not(.prose-compact):lang(zh) {
+  letter-spacing: normal;
+  & :is(p, li, blockquote, th, td):not(:where(.card-ui *, [data-export-sheet] *)) { text-autospace: normal; }
+  & :is(code, pre, kbd, samp):not(:where(.card-ui *, [data-export-sheet] *)) { text-autospace: no-autospace; }
+  & > p { margin-block: .8em; }
+  & > :is(ul, ol) { margin-block: .7em; }
+  & li:not(:where(.card-ui *, [data-export-sheet] *)) { margin-block: .3em; }
+  & :is(h1, h2, h3, h4):not(:where(.card-ui *, [data-export-sheet] *)) {
+    font-weight: 600;
+    margin-block: 1.45em .4em;
+    letter-spacing: normal;
+  }
+  & > :is(h1, h2, h3, h4) + :is(p, ol, ul) { margin-top: 0; }
+  & > :first-child { margin-top: 0; }
+  & > :last-child { margin-bottom: 0; }
+  & table:not(:where(.card-ui *, [data-export-sheet] *)) { font-size: var(--chat-secondary); line-height: 1.55; }
+  & code:not(pre code):not(:where(.card-ui *, [data-export-sheet] *)) { font-size: .92em; }
+}
 /* Measure the text, never its column. A list item or quote can contain a full-width block
    several levels down, with ordinary paragraphs alongside it. */
 .prose-j :is(p, li, blockquote, h1, h2, h3, h4, h5, h6):not(:where(.prose-compact *, .card-ui *, [data-export-sheet] *, [data-work-detail] *)) {
@@ -1277,6 +1305,9 @@ button:disabled { cursor: default; }
   &:is(p, li, blockquote) { text-wrap: pretty; }
   &:not(:has(.code-block, pre, .md-table, .md-table-wrap, table, .katex-display, img, .card-ui)) {
     max-width: 65ch;
+    &:where([data-chat-scroll] [data-answer] > .prose-j:lang(zh) *) { max-width: 42ic; }
+    /* Wide is an explicit choice to use the whole column. */
+    &:where(:root[data-chat-width="wide"] [data-chat-scroll] *) { max-width: none; }
   }
 }
 .prose-j :is(h1, h2, h3, h4) { font-weight: 600; }

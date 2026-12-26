@@ -36,7 +36,8 @@ import { directoryVisibleCards } from "../../lib/sessions";
 import type { Interaction } from "../../lib/types";
 import { t } from "../../i18n";
 import { When } from "../../ui/When";
-import { cardState, requestRoute } from "../../lib/card-focus";
+import { cardState } from "../../lib/card-focus";
+import { requestRoute } from "../../lib/request-route";
 import { useDirectionName } from "../../lib/direction-names";
 import { resolveInteractionFallbackTitle } from "../../lib/interaction-title";
 import { requestHome, requestHomeMachine } from "../../lib/child-sessions";
@@ -1674,7 +1675,11 @@ const IX_GLYPH: Record<Interaction["kind"], GlyphName | "list" | "terminal"> = {
 const AgentRow = memo(function AgentRow({ ix, off = false }: { ix: Interaction; off?: boolean }) {
   // a child session's card opens its parent's page, where it is answered (#5120); a side session's its parent's page
   // with the side shown (#7944, requestRoute)
-  const to = useStore((s) => ix.session_id === "" || ix.folded_as === "side" || ix.folded_side ? requestRoute(ix) : conversationRoute(requestHomeMachine(ix), requestHome(ix), s.sessions, s.assistant));
+  const to = useStore((s) => {
+    const route = ix.session_id === "" || ix.folded_as === "side" || ix.folded_side ? requestRoute(ix) : conversationRoute(requestHomeMachine(ix), requestHome(ix), s.sessions, s.assistant);
+    // An approval or question must not open in the terminal remembered for this Agent.
+    return route.name === "session" ? { ...route, view: "chat" as const } : route;
+  });
   const persona = to.name === "persona";
   const where = useStore((s) => (persona ? "Persona" : machineWithHub(ix.machine_id, s.machines)));
   const directionName = useDirectionName(ix.session_id);

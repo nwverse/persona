@@ -156,6 +156,8 @@ struct ChatView: View {
         var pending: Set<String> = []
         /// Where the failed ones among them were drawn: the line each sat before (`ChatLines.placeFrozen`).
         var failedAt: [String: String] = [:]
+        /// Where failed server-kept undelivered messages were drawn: the line each sat before (`ChatLines.placeFrozenUndelivered`).
+        var undeliveredAt: [String: String] = [:]
     }
     /// The user dragged the list at least once: only then does reaching the top load older pages (a lazy stack may
     /// lay out the top row while settling at the bottom, which used to chain-load history on entry).
@@ -2492,9 +2494,16 @@ struct ChatView: View {
     }
 
     /// Nothing is drawn between the end sentinel and the newest line (`chatRows`): no streamed words, typing line,
-    /// unsent message, error or call captions. Read loosely: anything that might be there counts.
+    /// bottom-anchored unsent message, error or call captions.
     private var newestAlone: Bool {
-        shownPending.isEmpty && (editBranches.viewingHistory || keptUndelivered.isEmpty) && nothingBeforeStackRows
+        if !scratch.stackRows.isEmpty {
+            return ChatLines.isNewestAlone(
+                in: scratch.stackRows,
+                newestLineID: scratch.lines.last?.id,
+                nothingBeforeStackRows: nothingBeforeStackRows
+            )
+        }
+        return shownPending.isEmpty && (editBranches.viewingHistory || keptUndelivered.isEmpty) && nothingBeforeStackRows
     }
 
     /// The stack placed its newest end by estimate (#7382) or mislaid the pending/newest boundary (#22618): the sentinel
@@ -4632,7 +4641,11 @@ struct ChatView: View {
             }
                 ?? ChatLines.placeFailed(lines, activePending, writtenAt: store.writtenAt)
             let kept = editBranches.viewingHistory ? [] : keptUndelivered
-            let stackRows = ChatLines.stackRows(lines: lines, placed: placed, kept: kept,
+            let placedUndelivered = frozen.map { f in
+                ChatLines.placeFrozenUndelivered(lines, kept, at: f.undeliveredAt)
+            }
+                ?? ChatLines.placeUndelivered(lines, kept, writtenAt: store.writtenAt)
+            let stackRows = ChatLines.stackRows(lines: lines, placed: placed, undelivered: placedUndelivered,
                                                leading: transientRows(lines: lines, pending: pending), liveBefore: scratch.liveReplyBefore)
             let beforeNewestID = ChatLines.rowBeforeNewestID(in: stackRows, newestLineID: newestID)
             let _ = {
@@ -5155,11 +5168,14 @@ struct ChatView: View {
             if !holds {
                 frozen = nil
             } else if let last = store.items.last {
-                let failed = ChatLines.placeFailed(currentLines(), store.pending, writtenAt: store.writtenAt).before
+                let current = currentLines()
+                let failed = ChatLines.placeFailed(current, store.pending, writtenAt: store.writtenAt).before
+                let undeliveredFailed = ChatLines.placeUndelivered(current, keptUndelivered, writtenAt: store.writtenAt).before
                 frozen = Frozen(seq: last.seq, part: last.part, live: liveTurnID,
                                 text: drawsLive && liveShown ? store.liveText : "",
                                 minimalReplyProgress: showsMinimalReplyProgress,
-                                pending: Set(store.pending.map(ChatLines.frozenKey)), failedAt: ChatLines.failedLines(failed))
+                                pending: Set(store.pending.map(ChatLines.frozenKey)), failedAt: ChatLines.failedLines(failed),
+                                undeliveredAt: ChatLines.failedUndeliveredLines(undeliveredFailed))
             }
         }
         // Split the long dot-continuation tail into staged expressions (#21353, same split as #2971): a single

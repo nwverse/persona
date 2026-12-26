@@ -137,7 +137,9 @@ import {
   EXTERNAL_REVIEW_MODULE_FEATURE,
   LARK_MODULE_FEATURE,
   MAIL_MODULE_FEATURE,
+  SCREEN_SHARE_MODULE_FEATURE,
   WEEKLY_REVIEW_MODULE_FEATURE,
+  extractPublishedModules,
   hasRegisteredPushRoute,
   isHubModuleAllowed,
   isHubPageHidden,
@@ -689,6 +691,28 @@ export class ClientModel {
   }
   larkModuleAllowed(): boolean {
     return this.demo || isHubModuleAllowed(LARK_MODULE_FEATURE, this.features, this.rememberedHubModules);
+  }
+  /** The module flags the default assistant runs with now, from the roster; the hub fills its hello from the same one. */
+  defaultManagerModules(): string[] | null {
+    const entry = this.managers.find((row: ResourceRow): boolean => row.id === this.rosterDefaultId);
+    return entry ? extractPublishedModules(Wire.strings(entry.data(), 'module_features')) : null;
+  }
+  /**
+   * Computers' live screens: off only when this hub publishes module flags without `module.screen-share`. A restarted
+   * assistant changes the roster but sends no new hello, so the roster is read first. While that assistant is offline
+   * its last known flags stand: the hello may be older than them.
+   */
+  screenShareModuleAllowed(): boolean {
+    if (this.demo) return true;
+    const running = this.defaultManagerModules();
+    if (running) return running.includes(SCREEN_SHARE_MODULE_FEATURE);
+    const entry = this.managers.find((row: ResourceRow): boolean => row.id === this.rosterDefaultId);
+    const offline = !!entry && !Wire.bool(entry.data(), 'online') && this.rememberedHubModules !== null;
+    return isHubModuleAllowed(SCREEN_SHARE_MODULE_FEATURE, offline ? [] : this.features, this.rememberedHubModules);
+  }
+  /** The same for one computer, by the hub it belongs to. */
+  screenShareAllowedFor(machine: ResourceRow): boolean {
+    return (this.directoryOwnerFor(machine) || this).screenShareModuleAllowed();
   }
   inboxPageVisible(): boolean {
     return this.demo || !parseHiddenHubPages(this.sidebarConfig).has('inbox');
@@ -1459,6 +1483,10 @@ export class ClientModel {
       (): Promise<string> => this.ensureDeviceId()
     );
   }
+  /** Whether the owner switched translation off, read as a conversation opens. */
+  readTranslationSwitch(): void {
+    if (this.connected && !this.demo) void replyTranslationStore.readSwitch(this.translationOwner());
+  }
   toggleReplyTranslation(rowId: string, text: string, historical: boolean = false): void {
     replyTranslationStore.toggle(this.translationOwner(), rowId, text, this.replyTranslationTarget(), historical);
   }
@@ -1482,7 +1510,7 @@ export class ClientModel {
   owns(generation: number, scope: string): boolean { return !this.retired && generation === this.generation && scope === this.scope(); }
   selectedScreenMachine(): ResourceRow | undefined {
     const chat = this.selected, profile = this.profile;
-    if (!this.connected || this.demo || !this.isChat() || !chat.machine || !profile.id ||
+    if (!this.connected || this.demo || !this.screenShareModuleAllowed() || !this.isChat() || !chat.machine || !profile.id ||
       (chat.group && chat.group !== profile.id) || (chat.manager && chat.manager !== profile.manager)) return undefined;
     const machine = ResourceRow.ownedMachine(this.machines, chat.machine, profile.id, profile.manager);
     if (!machine?.supportsScreen()) return undefined;

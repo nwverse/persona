@@ -401,7 +401,7 @@ internal fun rememberChatPageTrays(key: SessionKey, chrome: ChatChromeBindings, 
         legacyFoldsBackground
     }
     val backgroundFoldRequest = if (timelinePolicy != null) {
-        persona.core.contracts.api.BackgroundFoldRequest.Timeline(timelinePolicy.foldClasses)
+        persona.core.contracts.api.BackgroundFoldRequest.Timeline(timelinePolicy.insideClasses)
     } else {
         persona.core.contracts.api.BackgroundFoldRequest.Legacy(legacyFoldsBackground)
     }
