@@ -174,6 +174,35 @@ func TestOptionalPlacementManagerRelay(t *testing.T) {
 	}
 }
 
+func TestPlacementPlanCapabilityFollowsPublicOwnerAndRelays(t *testing.T) {
+	hub := newTestHub(t)
+	hub.cfg.UIPlacementsOwner = "layouts"
+	hub.keepExtReport("extension", &extwire.Report{Features: []string{assistantwire.CapabilityUIPlacementsPlanV1}})
+	owner := &busConn{presence: busPresence{ID: "layouts"}}
+	owner.ident.Role = bus.RoleManager
+	hub.bus.current = map[string]*busConn{
+		"layouts": owner,
+		assistantwire.AssistantID: {presence: busPresence{
+			ID:           assistantwire.AssistantID,
+			Capabilities: []string{assistantwire.CapabilityUIPlacementsV1, assistantwire.CapabilityUIPlacementsPlanV1},
+			Features:     []string{assistantwire.CapabilityUIPlacementsPlanV1},
+		}},
+	}
+	owner.presence.Capabilities = []string{assistantwire.CapabilityUIPlacementsV1, assistantwire.CapabilityUIPlacementsPlanV1}
+	requireThat(t, slices.Contains(hub.hello().Features, assistantwire.CapabilityUIPlacementsPlanV1), "public owner did not advertise %s", assistantwire.CapabilityUIPlacementsPlanV1)
+	owner.presence.Capabilities = []string{assistantwire.CapabilityUIPlacementsV1}
+	requireThat(t, !slices.Contains(hub.hello().Features, assistantwire.CapabilityUIPlacementsPlanV1), "downgraded public owner retained %s", assistantwire.CapabilityUIPlacementsPlanV1)
+	code, body := call(t, hub.routes(), http.MethodGet, assistantwire.UIPlacementsPlanPath+"?scope=web:regular&source=recommendation", hub.cfg.Token, "")
+	requireThat(t, code == http.StatusServiceUnavailable && body["code"] == assistantwire.CodeUIPlacementsUnavailable, "downgraded manager allowed plan read: %d %v", code, body)
+
+	liveHub := newTestHub(t)
+	connectAssistant(t, liveHub, &platformtest.MemStore{})
+	requireThat(t, slices.Contains(liveHub.hello().Features, assistantwire.CapabilityUIPlacementsPlanV1), "connected placement owner did not offer %s", assistantwire.CapabilityUIPlacementsPlanV1)
+	code, out := call(t, liveHub.routes(), http.MethodGet, assistantwire.UIPlacementsPlanPath+"?scope=web:regular&source=recommendation", liveHub.cfg.Token, "")
+	digest, _ := out["plan_digest"].(string)
+	requireThat(t, code == http.StatusOK && digest != "", "GET /plan relay failed: status=%d body=%v", code, out)
+}
+
 func TestExtensionReportsCannotPublishModuleFeatures(t *testing.T) {
 	h := newTestHub(t)
 	h.keepExtReport("extension", &extwire.Report{Features: []string{"modules", "module.briefing", "extension.feature"}})

@@ -46,6 +46,7 @@ type handler struct {
 	// assistant.main_background_folded setting. Nil in unit tests and deployments without the
 	// assistant profile seam; the catalog and generic placement behavior still work without it.
 	backgroundActivity *BackgroundActivityBridge
+	planCatalog        PlanCatalogSource
 	usagePool          func(context.Context) context.Context
 }
 
@@ -69,6 +70,7 @@ func Routes(bind func(string, http.HandlerFunc), manager string, store func() St
 	}
 	bind(assistantwire.RouteUIPlacementsGet, h.serve)
 	bind(assistantwire.RouteUIPlacementsPatch, h.serve)
+	bind(assistantwire.RouteUIPlacementsPlanGet, h.servePlan)
 	bind(assistantwire.RoutePrivatePlacementsGet, h.serve)
 	bind(assistantwire.RoutePrivatePlacementsPatch, h.serve)
 	for _, pattern := range assistantwire.UIPlacementUsageRoutes() {
@@ -365,6 +367,10 @@ func (h handler) patch(w http.ResponseWriter, r *http.Request, st Store, owner a
 	var req assistantwire.UIPlacementPatch
 	if err := jsonv2.Unmarshal(body, &req); err != nil {
 		reject(w, assistantwire.UIPlacementRejection{Code: assistantwire.UIPlacementRejectCodeInvalidOperation})
+		return
+	}
+	if hasApplyPlanOp(req.Operations) {
+		h.patchApplyPlan(w, r, st, owner, view, req)
 		return
 	}
 	if !validateBackgroundActivityOps(req.Operations) {

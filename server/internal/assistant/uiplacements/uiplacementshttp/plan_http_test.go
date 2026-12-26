@@ -1,0 +1,326 @@
+package uiplacementshttp
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
+	"github.com/nwverse/persona/server/internal/assistantwire"
+)
+
+func TestPlanGetAndApplyPlanRecommendationFullCatalogCapacity(t *testing.T) {
+	store := &platformtest.MemStore{}
+	var events []assistantwire.UIPlacementInvalidation
+	mux := http.NewServeMux()
+	Routes(muxBinder(mux), "carrier", func() Store { return store }, func(_ context.Context, ev assistantwire.UIPlacementInvalidation) {
+		events = append(events, ev)
+	}, UpgradeBaseline)
+
+	query := "?scope=web:regular&source=recommendation&view=" + assistantwire.CapabilityUIPlacementsEntryPresentationV1 + "&composer_slots=1"
+	planResp := uiPlacementRequest(mux, http.MethodGet, assistantwire.UIPlacementsPlanPath+query, "home-hub", "full", nil)
+	plan := response[assistantwire.UIPlacementPlan](t, planResp, http.StatusOK)
+	if plan.PlanDigest == "" || len(plan.Changes) == 0 {
+		t.Fatalf("expected non-empty plan against real UpgradeBaseline catalog, got digest=%q changes=%d", plan.PlanDigest, len(plan.Changes))
+	}
+
+	selected := make([]string, 0, len(plan.Changes))
+	for _, change := range plan.Changes {
+		selected = append(selected, change.Key)
+	}
+	patch := assistantwire.UIPlacementPatch{
+		Owner:    plan.Owner,
+		Revision: plan.Revision,
+		Operations: []assistantwire.UIPlacementOp{{
+			Op:         assistantwire.UIPlacementOpApplyPlan,
+			Revision:   plan.Revision,
+			PlanDigest: plan.PlanDigest,
+			Scope:      plan.Scope,
+			Source:     &plan.Source,
+			Selected:   selected,
+		}},
+	}
+	body, err := json.Marshal(patch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(body) >= assistantwire.UIPlacementBodyMax {
+		t.Fatalf("full catalog apply_plan body = %d bytes, exceeds 64 KiB cap", len(body))
+	}
+
+	patchQuery := "?view=" + assistantwire.CapabilityUIPlacementsEntryPresentationV1 + "&composer_slots=1"
+	applyResp := uiPlacementRequest(mux, http.MethodPatch, assistantwire.UIPlacementsPath+patchQuery, "home-hub", "full", body)
+	receipt := response[assistantwire.UIPlacementReceipt](t, applyResp, http.StatusOK)
+	if receipt.ProtectedUndo == nil || receipt.ProtectedUndo.Revision != receipt.Layout.Revision {
+		t.Fatalf("expected protected undo bound to new revision, got %+v", receipt.ProtectedUndo)
+	}
+	if !slices.Equal(receipt.ProtectedUndo.Scopes, []assistantwire.UIPlacementScope{"web:regular"}) {
+		t.Fatalf("protected undo scopes = %v, want [web:regular]", receipt.ProtectedUndo.Scopes)
+	}
+	if len(events) != 1 || !slices.Equal(events[0].Scopes, []assistantwire.UIPlacementScope{"web:regular"}) {
+		t.Fatalf("expected single invalidation for [web:regular], got %+v", events)
+	}
+
+	// Verify stored record size including protected_undo stays well under 256 KiB.
+	var stored json.RawMessage
+	found, err := store.Setting(context.Background(), settingKey(plan.Owner), &stored)
+	if err != nil || !found {
+		t.Fatalf("read stored layout: found=%v err=%v", found, err)
+	}
+	if len(stored) >= maxRecordBytes {
+		t.Fatalf("stored full catalog record with protected_undo = %d bytes, exceeds 256 KiB", len(stored))
+	}
+
+	// Re-plan after applying all changes must converge to zero changes (or only newly-bound order if any).
+	afterPlanResp := uiPlacementRequest(mux, http.MethodGet, assistantwire.UIPlacementsPlanPath+query, "home-hub", "full", nil)
+	afterPlan := response[assistantwire.UIPlacementPlan](t, afterPlanResp, http.StatusOK)
+	for _, change := range afterPlan.Changes {
+		if change.Leaf != assistantwire.UIPlacementLeafOrder {
+			t.Fatalf("unexpected non-order change remained after full apply: %+v", change)
+		}
+	}
+
+	// Single-slot undo restores the exact pre-plan revision content and clears protected_undo.
+	undoBody, err := json.Marshal(assistantwire.UIPlacementPatch{
+		Owner:    plan.Owner,
+		Revision: receipt.Layout.Revision,
+		Operations: []assistantwire.UIPlacementOp{{
+			Op:       assistantwire.UIPlacementOpUndoGroupedAdoption,
+			Revision: receipt.Layout.Revision,
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	undoResp := uiPlacementRequest(mux, http.MethodPatch, assistantwire.UIPlacementsPath+patchQuery, "home-hub", "full", undoBody)
+	undoReceipt := response[assistantwire.UIPlacementReceipt](t, undoResp, http.StatusOK)
+	if undoReceipt.ProtectedUndo != nil {
+		t.Fatalf("expected protected_undo cleared after undo, got %+v", undoReceipt.ProtectedUndo)
+	}
+	if len(events) != 2 || !slices.Equal(events[1].Scopes, []assistantwire.UIPlacementScope{"web:regular"}) {
+		t.Fatalf("expected undo invalidation for [web:regular], got %+v", events)
+	}
+}
+
+func TestPlanCompactFocusWithBackgroundBridgeAndOutOfBandConflict(t *testing.T) {
+	store := &platformtest.MemStore{}
+	folded := false // expanded out-of-band so compact_focus must propose hidden at global
+	bridge := NewBackgroundActivityBridge(
+		func(context.Context) (bool, error) { return folded, nil },
+		func(_ context.Context, next bool) error { folded = next; return nil },
+	)
+	var events []assistantwire.UIPlacementInvalidation
+	mux := http.NewServeMux()
+	Routes(muxBinder(mux), "carrier", func() Store { return store }, func(_ context.Context, ev assistantwire.UIPlacementInvalidation) {
+		events = append(events, ev)
+	}, nil, WithBackgroundActivityBridge(bridge))
+
+	planURL := assistantwire.UIPlacementsPlanPath + "?scope=web:regular&source=preset&preset=compact_focus"
+	planResp := uiPlacementRequest(mux, http.MethodGet, planURL, "home-hub", "full", nil)
+	plan := response[assistantwire.UIPlacementPlan](t, planResp, http.StatusOK)
+
+	var localKey, globalKey string
+	for _, change := range plan.Changes {
+		if change.WriteScope == "global" && change.ID == messageBackgroundActivity {
+			globalKey = change.Key
+			if change.Current == nil || change.Current.Visibility != pinned || change.Target.Visibility != hidden {
+				t.Fatalf("unexpected background-activity change: %+v", change)
+			}
+		} else if change.WriteScope == "web:regular" && localKey == "" {
+			localKey = change.Key
+		}
+	}
+	if localKey == "" || globalKey == "" {
+		t.Fatalf("expected both local and global changes in compact_focus plan, got local=%q global=%q", localKey, globalKey)
+	}
+
+	// Out-of-band flip of legacy fold invalidates the previewed plan_digest -> 409 plan_conflict.
+	folded = true
+	staleBody, _ := json.Marshal(assistantwire.UIPlacementPatch{
+		Owner:    plan.Owner,
+		Revision: plan.Revision,
+		Operations: []assistantwire.UIPlacementOp{{
+			Op:         assistantwire.UIPlacementOpApplyPlan,
+			Revision:   plan.Revision,
+			PlanDigest: plan.PlanDigest,
+			Scope:      plan.Scope,
+			Source:     &plan.Source,
+			Selected:   []string{localKey, globalKey},
+		}},
+	})
+	conflictResp := uiPlacementRequest(mux, http.MethodPatch, assistantwire.UIPlacementsPath, "home-hub", "full", staleBody)
+	rej := response[assistantwire.UIPlacementRejection](t, conflictResp, http.StatusConflict)
+	if rej.Code != assistantwire.UIPlacementRejectCodePlanConflict || !rej.Reread {
+		t.Fatalf("expected plan_conflict with reread on legacy fold drift, got %+v", rej)
+	}
+	if len(events) != 0 {
+		t.Fatalf("rejected apply_plan must publish no invalidations")
+	}
+
+	// Restore folded=false and apply ONLY localKey -> only [web:regular] invalidated, folded stays false!
+	folded = false
+	localBody, _ := json.Marshal(assistantwire.UIPlacementPatch{
+		Owner:    plan.Owner,
+		Revision: plan.Revision,
+		Operations: []assistantwire.UIPlacementOp{{
+			Op:         assistantwire.UIPlacementOpApplyPlan,
+			Revision:   plan.Revision,
+			PlanDigest: plan.PlanDigest,
+			Scope:      plan.Scope,
+			Source:     &plan.Source,
+			Selected:   []string{localKey},
+		}},
+	})
+	localResp := uiPlacementRequest(mux, http.MethodPatch, assistantwire.UIPlacementsPath, "home-hub", "full", localBody)
+	localReceipt := response[assistantwire.UIPlacementReceipt](t, localResp, http.StatusOK)
+	if folded {
+		t.Fatalf("selecting only web:regular key must not flip global background fold")
+	}
+	if len(events) != 1 || !slices.Equal(events[0].Scopes, []assistantwire.UIPlacementScope{"web:regular"}) {
+		t.Fatalf("expected [web:regular] invalidation only, got %+v", events)
+	}
+	if localReceipt.ProtectedUndo == nil || localReceipt.ProtectedUndo.PresetID != CompactFocusPresetID {
+		t.Fatalf("expected preset protected undo, got %+v", localReceipt.ProtectedUndo)
+	}
+
+	// Now re-plan and apply the global background-activity change -> folded becomes true and [global] invalidated!
+	plan2 := response[assistantwire.UIPlacementPlan](t, uiPlacementRequest(mux, http.MethodGet, planURL, "home-hub", "full", nil), http.StatusOK)
+	globalBody, _ := json.Marshal(assistantwire.UIPlacementPatch{
+		Owner:    plan2.Owner,
+		Revision: plan2.Revision,
+		Operations: []assistantwire.UIPlacementOp{{
+			Op:         assistantwire.UIPlacementOpApplyPlan,
+			Revision:   plan2.Revision,
+			PlanDigest: plan2.PlanDigest,
+			Scope:      plan2.Scope,
+			Source:     &plan2.Source,
+			Selected:   []string{globalKey},
+		}},
+	})
+	globalResp := uiPlacementRequest(mux, http.MethodPatch, assistantwire.UIPlacementsPath, "home-hub", "full", globalBody)
+	_ = response[assistantwire.UIPlacementReceipt](t, globalResp, http.StatusOK)
+	if !folded {
+		t.Fatalf("applying global compact_focus background-activity change must set folded=true")
+	}
+	if len(events) != 2 || !slices.Equal(events[1].Scopes, []assistantwire.UIPlacementScope{"global"}) {
+		t.Fatalf("expected [global] invalidation, got %+v", events)
+	}
+}
+
+func TestPlanHTTPNegotiatedViewIsolationAndRejections(t *testing.T) {
+	store := &platformtest.MemStore{}
+	mux := http.NewServeMux()
+	Routes(muxBinder(mux), "carrier", func() Store { return store }, func(context.Context, assistantwire.UIPlacementInvalidation) {}, UpgradeBaseline)
+
+	// Answer-only role is forbidden.
+	forbidden := uiPlacementRequest(mux, http.MethodGet, assistantwire.UIPlacementsPlanPath+"?scope=web:regular&source=recommendation", "home-hub", "answer-only", nil)
+	if forbidden.Code != http.StatusForbidden {
+		t.Fatalf("answer-only GET /plan status = %d, want 403", forbidden.Code)
+	}
+
+	// Malformed queries return 400.
+	for _, badQuery := range []string{
+		"",
+		"?scope=web:regular",
+		"?source=recommendation",
+		"?scope=web:regular&source=recommendation&preset=compact_focus",
+		"?scope=web:regular&source=preset",
+		"?scope=web:regular&source=preset&preset=unknown_preset",
+		"?scope=bad:scope:extra&source=recommendation",
+		"?scope=web:regular&source=recommendation&composer_slots=1",
+		"?scope=web:regular&source=recommendation&resolved=web",
+	} {
+		w := uiPlacementRequest(mux, http.MethodGet, assistantwire.UIPlacementsPlanPath+badQuery, "home-hub", "full", nil)
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("GET /plan%s status = %d, want 400", badQuery, w.Code)
+		}
+	}
+
+	// Fetch plan under entry_presentation (without composer_slots), then try to apply it under composer_slots -> 409 plan_conflict!
+	presURL := assistantwire.UIPlacementsPlanPath + "?scope=web:regular&source=recommendation&view=" + assistantwire.CapabilityUIPlacementsEntryPresentationV1
+	plan := response[assistantwire.UIPlacementPlan](t, uiPlacementRequest(mux, http.MethodGet, presURL, "home-hub", "full", nil), http.StatusOK)
+	body, _ := json.Marshal(assistantwire.UIPlacementPatch{
+		Owner:    plan.Owner,
+		Revision: plan.Revision,
+		Operations: []assistantwire.UIPlacementOp{{
+			Op:         assistantwire.UIPlacementOpApplyPlan,
+			Revision:   plan.Revision,
+			PlanDigest: plan.PlanDigest,
+			Scope:      plan.Scope,
+			Source:     &plan.Source,
+			Selected:   []string{plan.Changes[0].Key},
+		}},
+	})
+	crossViewURL := assistantwire.UIPlacementsPath + "?view=" + assistantwire.CapabilityUIPlacementsEntryPresentationV1 + "&composer_slots=1"
+	crossResp := uiPlacementRequest(mux, http.MethodPatch, crossViewURL, "home-hub", "full", body)
+	crossRej := response[assistantwire.UIPlacementRejection](t, crossResp, http.StatusConflict)
+	if crossRej.Code != assistantwire.UIPlacementRejectCodePlanConflict || !crossRej.Reread {
+		t.Fatalf("cross-view apply_plan rejection = %+v, want plan_conflict+reread", crossRej)
+	}
+
+	// Owner mismatch -> 403.
+	wrongOwnerPatch := assistantwire.UIPlacementPatch{
+		Owner: assistantwire.UIPlacementOwnerRef{
+			Kind: assistantwire.UIPlacementOwnerKindHubPublic, HubScope: "other-hub", ManagerID: "carrier",
+		},
+		Revision: plan.Revision,
+		Operations: []assistantwire.UIPlacementOp{{
+			Op:         assistantwire.UIPlacementOpApplyPlan,
+			Revision:   plan.Revision,
+			PlanDigest: plan.PlanDigest,
+			Scope:      plan.Scope,
+			Source:     &plan.Source,
+			Selected:   []string{plan.Changes[0].Key},
+		}},
+	}
+	wrongOwnerBody, _ := json.Marshal(wrongOwnerPatch)
+	ownerResp := uiPlacementRequest(mux, http.MethodPatch, assistantwire.UIPlacementsPath+"?view="+assistantwire.CapabilityUIPlacementsEntryPresentationV1, "home-hub", "full", wrongOwnerBody)
+	ownerRej := response[assistantwire.UIPlacementRejection](t, ownerResp, http.StatusForbidden)
+	if ownerRej.Code != assistantwire.UIPlacementRejectCodeOwnerMismatch {
+		t.Fatalf("wrong owner rejection = %+v", ownerRej)
+	}
+
+	// Oversized stored record (> 256 KiB with protected_undo) returns 413 and leaves stored row untouched.
+	var stored map[string]any
+	key := settingKey(plan.Owner)
+	var rawBefore json.RawMessage
+	if found, err := store.Setting(context.Background(), key, &rawBefore); err != nil || !found {
+		t.Fatalf("read row: found=%v err=%v", found, err)
+	}
+	if err := json.Unmarshal(rawBefore, &stored); err != nil {
+		t.Fatal(err)
+	}
+	stored["future_padding"] = strings.Repeat("x", 140<<10)
+	paddedBytes, _ := json.Marshal(stored)
+	_, err := store.UpdateSetting(context.Background(), key, func(json.RawMessage) (json.RawMessage, error) {
+		return paddedBytes, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	planPadded := response[assistantwire.UIPlacementPlan](t, uiPlacementRequest(mux, http.MethodGet, presURL, "home-hub", "full", nil), http.StatusOK)
+	paddedPatch, _ := json.Marshal(assistantwire.UIPlacementPatch{
+		Owner:    planPadded.Owner,
+		Revision: planPadded.Revision,
+		Operations: []assistantwire.UIPlacementOp{{
+			Op:         assistantwire.UIPlacementOpApplyPlan,
+			Revision:   planPadded.Revision,
+			PlanDigest: planPadded.PlanDigest,
+			Scope:      planPadded.Scope,
+			Source:     &planPadded.Source,
+			Selected:   []string{planPadded.Changes[0].Key},
+		}},
+	})
+	tooLargeResp := uiPlacementRequest(mux, http.MethodPatch, assistantwire.UIPlacementsPath+"?view="+assistantwire.CapabilityUIPlacementsEntryPresentationV1, "home-hub", "full", paddedPatch)
+	if tooLargeResp.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized record status = %d, want 413", tooLargeResp.Code)
+	}
+	var rawAfter json.RawMessage
+	_, _ = store.Setting(context.Background(), key, &rawAfter)
+	if string(rawAfter) != string(paddedBytes) {
+		t.Fatalf("413 must leave original stored record untouched")
+	}
+}

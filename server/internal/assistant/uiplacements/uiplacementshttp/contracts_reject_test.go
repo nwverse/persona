@@ -41,14 +41,18 @@ func TestUnimplementedContractOperationsAndResolvedQueryAreRejected(t *testing.T
 		}
 	}
 
-	// apply_plan and take_over_timeline are explicitly rejected before server implementation, alone or mixed.
+	// apply_plan is implemented (stale digest -> 409 plan_conflict; mixed with other ops -> 400 invalid_operation);
+	// take_over_timeline stays rejected before server implementation, alone or mixed.
 	limit := 2
 	cases := []struct {
-		name string
-		ops  []assistantwire.UIPlacementOp
+		name       string
+		ops        []assistantwire.UIPlacementOp
+		wantStatus int
+		wantCode   assistantwire.UIPlacementRejectCode
+		wantReread bool
 	}{
 		{
-			name: "apply_plan_only",
+			name: "apply_plan_only_stale_digest",
 			ops: []assistantwire.UIPlacementOp{{
 				Op:         assistantwire.UIPlacementOpApplyPlan,
 				Revision:   initial.Layout.Revision,
@@ -57,6 +61,9 @@ func TestUnimplementedContractOperationsAndResolvedQueryAreRejected(t *testing.T
 				Source:     &assistantwire.UIPlacementPlanSource{Kind: assistantwire.UIPlacementPlanSourceKindRecommendation},
 				Selected:   []string{"core/conversation.header:core/conversation.tasks:visibility"},
 			}},
+			wantStatus: http.StatusConflict,
+			wantCode:   assistantwire.UIPlacementRejectCodePlanConflict,
+			wantReread: true,
 		},
 		{
 			name: "apply_plan_mixed_with_valid_edit",
@@ -75,6 +82,9 @@ func TestUnimplementedContractOperationsAndResolvedQueryAreRejected(t *testing.T
 					Selected:   []string{"core/conversation.header::limit"},
 				},
 			},
+			wantStatus: http.StatusBadRequest,
+			wantCode:   assistantwire.UIPlacementRejectCodeInvalidOperation,
+			wantReread: false,
 		},
 		{
 			name: "take_over_timeline_only",
@@ -84,6 +94,9 @@ func TestUnimplementedContractOperationsAndResolvedQueryAreRejected(t *testing.T
 				RecommendationDigest: initial.Recommendation.Digest,
 				KeepInactiveChoices:  true,
 			}},
+			wantStatus: http.StatusBadRequest,
+			wantCode:   assistantwire.UIPlacementRejectCodeUnknownOperation,
+			wantReread: false,
 		},
 		{
 			name: "take_over_timeline_followed_by_timeline_edit",
@@ -100,6 +113,9 @@ func TestUnimplementedContractOperationsAndResolvedQueryAreRejected(t *testing.T
 					Position: assistantwire.UIPlacementTimelinePositionOutside,
 				},
 			},
+			wantStatus: http.StatusBadRequest,
+			wantCode:   assistantwire.UIPlacementRejectCodeUnknownOperation,
+			wantReread: false,
 		},
 	}
 	for _, tc := range cases {
@@ -116,9 +132,9 @@ func TestUnimplementedContractOperationsAndResolvedQueryAreRejected(t *testing.T
 			w := uiPlacementRequest(mux, http.MethodPatch,
 				assistantwire.UIPlacementsPath+"?view="+assistantwire.CapabilityUIPlacementsEntryPresentationV1+"&timeline=1",
 				"home-hub", "full", body)
-			got := response[assistantwire.UIPlacementRejection](t, w, http.StatusBadRequest)
-			if got.Code != assistantwire.UIPlacementRejectCodeUnknownOperation || got.Reread {
-				t.Fatalf("PATCH %s rejection = %+v, want unknown_operation without reread", tc.name, got)
+			got := response[assistantwire.UIPlacementRejection](t, w, tc.wantStatus)
+			if got.Code != tc.wantCode || got.Reread != tc.wantReread {
+				t.Fatalf("PATCH %s rejection = %+v, want code=%q reread=%v", tc.name, got, tc.wantCode, tc.wantReread)
 			}
 		})
 	}
