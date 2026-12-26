@@ -250,8 +250,13 @@ func TestOwnReportKeepsTheBuiltVersion(t *testing.T) {
 			t.Errorf("%q left as it is", not)
 		}
 	}
-	if BuiltVersion("master-202a39ab297c") || BuiltVersion("v0.27") || BuiltVersion("") {
-		t.Error("part of a version passes for one")
+	// One step past each limit, asked directly: Report leaves many of these as they are too.
+	for _, not := range []string{"", "v0.27", "v1234.0.0", "v0.1234.0", "v0.0.1234", "v0.27.0-beta.1234", "v0.27.0-1234567-gabcdef0", "v0.27.0-1-gabcdef",
+		"v0.27.0-1-gabcdefabcdefabc", "v0.27.0-1", "v0.27.0-gabcdef0", "v0.27.0-202612260559-dirty", "v0.27.0-20261226055", "v0.27.0-192612260559",
+		"master-202a39ab297c", "master-202a39ab297-202612260559", "web-dev-202a39ab297cd-202612260559", "web-202a39ab297c-202612260559"} {
+		if BuiltVersion(not) || madeByABuild(not) {
+			t.Errorf("%q passes for a version", not)
+		}
 	}
 }
 
@@ -298,6 +303,9 @@ func TestOwnReportAnyRelease(t *testing.T) {
 		any.Tags = maps.Clone(own.Tags)
 		s.OwnReport(&own)
 		s.Report(&any)
+		if BuiltVersion(release) != madeByABuild(release) {
+			t.Fatalf("%q: a version %v, by the parts %v", release, BuiltVersion(release), madeByABuild(release))
+		}
 		if made := madeByABuild(release); made && (own.Release != release || len(release) > FieldMost) {
 			t.Fatalf("%q became %q", release, own.Release)
 		} else if !made && own.Release != any.Release {
