@@ -30,9 +30,6 @@ const (
 
 	// MaxCompactInstructionsCustomBytes bounds the owner-supplied instruction text.
 	MaxCompactInstructionsCustomBytes = 16384
-
-	// CompactSummaryMaxBytesRetiredNote is returned by persona_settings when an older caller accesses the retired size ceiling.
-	CompactSummaryMaxBytesRetiredNote = "assistant.compact_summary_max_bytes was retired and is ignored: Persona now uses each runtime's native compaction by default."
 )
 
 // ValidCompactInstructionsMode reports whether mode is an accepted value ("", default, custom or none).

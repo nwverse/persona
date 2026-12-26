@@ -762,6 +762,14 @@ struct ChatView: View {
         // the terminal): the cover goes, and the page showing again takes the bar away (`VoiceCalls.returnTo`).
         .onChange(of: model.voice?.isReturning(to: key) ?? false) { _, back in if back { closeCovers() } }
         .onChange(of: status) { _, st in if !st.isActive { Task { await loadGit() } } }
+        .onChange(of: activeTimelinePolicy?.fingerprint ?? "") { _, _ in
+            guard style == .assistant, !backgroundActivity, store.loadedOnce else { return }
+            let reloadKey = shownKey
+            Task { await model.reload(reloadKey) }
+            if activeTimelinePolicy != nil {
+                tasks.refreshTimelineMeta(reloadKey.sessionID, api: model.api(reloadKey.group))
+            }
+        }
         .stackSegment()
     }
 
@@ -1206,7 +1214,10 @@ struct ChatView: View {
                                        engineHistoryKey: engineHistoryKey, engineHistoryVersion: engineHistoryVersion,
                                        askedModel: askedModel, replyModelAgent: replyModelAgent,
                                        activeModelFallback: activeModelFallback,
-                                       backgroundFolds: backgroundFoldStateStem, activePending: activePendingStem)
+                                       backgroundFolds: backgroundFoldStateStem, activePending: activePendingStem,
+                                       timelinePolicyFingerprint: activeTimelinePolicy?.fingerprint ?? "",
+                                       timelineEntriesVersion: store.timelineEntriesVersion,
+                                       feedTimelineEntriesVersion: tasks.timelineEntriesVersion(for: shownKey.sessionID))
         let scope = readingScope
         if scratch.linesKey == key, scratch.reading.scope == scope { return scratch.lines }
         var blocks = store.blocks
@@ -1220,6 +1231,8 @@ struct ChatView: View {
         builder.collaborationRoles = key.collaborationRoles
         builder.backgroundFoldStates = store.backgroundFoldStates
         builder.activePending = pendingBackgroundFold
+        builder.timelinePolicy = activeTimelinePolicy
+        builder.timelineEntries = store.timelineEntries
         var seen = model.childIndex.seen
         builder.childPlaces = ChildSessions.places(kids, seen: &seen)
         model.childIndex.seen = seen
@@ -1293,9 +1306,12 @@ struct ChatView: View {
                 // of hiding them as though a full task card still rendered them (#3711).
                 lines = ChatLines.mergeFeed(lines, feed, earliest: feedEarliest, compactBackgroundSources: key.compactBackgroundSources)
                 lines = ChatLines.daySections(ChatLines.quickResults(lines))
-                if foldsBackground {
-                    lines = ChatLines.groupBackgroundActivity(lines, enabled: true, open: openSupervision,
-                                                              openAll: Self.debugOpenSupervision)
+                if foldsBackground || activeTimelinePolicy != nil {
+                    lines = ChatLines.groupBackgroundActivity(lines, enabled: foldsBackground || activeTimelinePolicy != nil,
+                                                              open: openSupervision,
+                                                              openAll: Self.debugOpenSupervision,
+                                                              timelinePolicy: activeTimelinePolicy,
+                                                              timelineEntries: store.timelineEntries + tasks.timelineEntries(for: shownKey.sessionID))
                 }
             }
         }
@@ -1336,6 +1352,13 @@ struct ChatView: View {
         ChatLines.foldsBackground(assistant: style == .assistant, conversation: shownKey.sessionID,
                                   main: model.assistantMain?.sessionID, on: model.backgroundFolded(for: shownKey.group),
                                   leaders: Set(model.assistantLeaders))
+    }
+
+    /// Read-only timeline policy when contract §2.3 gates pass; nil outside main/leader chats, in Background Activity
+    /// drawer, or when viewing branch history so existing logic remains untouched.
+    private var activeTimelinePolicy: UIPlacementTimelinePolicy? {
+        guard !backgroundActivity, style == .assistant, branchView?.viewingHistory != true else { return nil }
+        return model.timelineFoldPolicy(for: shownKey)
     }
 
     private var latestReplyNeedsAttention: Bool {
@@ -3613,14 +3636,17 @@ struct ChatView: View {
             guard store.hasMore, let first = store.items.first(where: { $0.seq > (store.clearFloorSeq ?? -1) }) else { break }
             store.isLoadingOlder = true
             do {
+                let foldQuery = model.historyFoldQuery(for: key)
                 let page = try await api.items(key, beforeSeq: first.seq, turns: ChatUserNavigation.initialCount,
-                                               foldBackground: model.requestsBackgroundFolds(key))
+                                               foldBackground: foldQuery.foldBackground,
+                                               timelineMeta: foldQuery.timelineMeta, foldClasses: foldQuery.foldClasses)
                 store.isLoadingOlder = false
                 guard jumpRun.generation == generation, !Task.isCancelled, shownKey == key, store.history == history,
                       model.api(key.group)?.config == api.config,
                       page.history == nil || page.history == history else { return }
                 guard let earlier = page.items.first, earlier.seq < first.seq else { break }
                 store.prepend(page.items, hasMore: page.hasMore)
+                store.recordTimelineEntries(page.timelineEntries)
                 loadedOlder = true
             } catch {
                 store.isLoadingOlder = false
@@ -10214,6 +10240,8 @@ struct ChatLine: Identifiable {
     var backgroundSummary: String?
     /// Full-fold category of a collapsed background round (`ChatLines.backgroundCategory`), used by the unified group.
     var backgroundCategory: BackgroundFoldCategory?
+    /// Authoritative timeline class resolved from `timeline_entries`, used for `same_class` grouping without lossy category mapping.
+    var timelineClass: TimelineEntryClass?
     /// The server background fold this child line was expanded from, so inner work folds stay in session memory.
     var backgroundFoldParentID: String?
     var supervisionActivity: SupervisionActivity?
@@ -11708,6 +11736,9 @@ final class ChatScratch {
         var activeModelFallback: ModelRefusal? = nil
         var backgroundFolds: String = ""
         var activePending: String = ""
+        var timelinePolicyFingerprint: String = ""
+        var timelineEntriesVersion: Int = 0
+        var feedTimelineEntriesVersion: Int = 0
     }
     #if canImport(PersonaAgentSwitch)
     /// Next oldest `engine_history` window to load on scroll-up (`EngineTimeline.next`), kept unobserved in scratch.

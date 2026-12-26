@@ -647,6 +647,9 @@ final class ChatStore {
     private(set) var anchored = false
     /// Session-memory expansion of server background folds keyed by `fold.id` (never written to the chat cache).
     private(set) var backgroundFoldStates: [String: BackgroundFoldLoadState] = [:]
+    /// Session-memory authoritative timeline display metadata keyed by `TimelineEntryMeta.id` (never cached on disk).
+    private(set) var timelineEntries: [TimelineEntryMeta] = []
+    private(set) var timelineEntriesVersion = 0
     /// Snapshot of transcript window flags matching the currently published `blocks`.
     private(set) var blocksWindow = BlocksWindowSnapshot()
     /// True when the latest committed page was a degraded fallback snapshot (`fallback == true`).
@@ -1431,6 +1434,10 @@ final class ChatStore {
         partial = false
         historyNotFound = false
         backgroundFoldStates = [:]
+        if !timelineEntries.isEmpty {
+            timelineEntries = []
+            timelineEntriesVersion &+= 1
+        }
         syncPromptMarkers()
         scheduleRebuild()
     }
@@ -2151,6 +2158,10 @@ final class ChatStore {
         opened = [:]
         branchGroupsByItemID = [:]
         backgroundFoldStates = [:]
+        if !timelineEntries.isEmpty {
+            timelineEntries = []
+            timelineEntriesVersion &+= 1
+        }
         newestFrom = latest.first.map { ($0.seq, $0.part) }
         if fallback {
             // Degraded fallback pages never claim authoritative anchor, clear page errors, or lock upward paging.
@@ -2236,6 +2247,35 @@ final class ChatStore {
     }
 
     // MARK: Server background fold expansion (session memory)
+
+    func recordTimelineEntries(_ entries: [TimelineEntryMeta]?, replace: Bool = false) {
+        if replace {
+            let next = entries ?? []
+            guard next != timelineEntries else { return }
+            timelineEntries = next
+            timelineEntriesVersion &+= 1
+            return
+        }
+        guard let entries, !entries.isEmpty else { return }
+        var byID = Dictionary(uniqueKeysWithValues: timelineEntries.map { ($0.id, $0) })
+        var order = timelineEntries.map(\.id)
+        var changed = false
+        for entry in entries {
+            if let existing = byID[entry.id] {
+                if existing != entry {
+                    byID[entry.id] = entry
+                    changed = true
+                }
+            } else {
+                byID[entry.id] = entry
+                order.append(entry.id)
+                changed = true
+            }
+        }
+        guard changed else { return }
+        timelineEntries = order.compactMap { byID[$0] }
+        timelineEntriesVersion &+= 1
+    }
 
     func setBackgroundFoldLoading(_ id: String) {
         if backgroundFoldStates[id] != .loading { backgroundFoldStates[id] = .loading }

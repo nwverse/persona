@@ -58,6 +58,10 @@ const DismissedWithdrawn = "withdrawn"
 // (Resolution.Outcome). Only the manager sets it.
 const DismissedCleared = "cleared"
 
+// DismissedUnreadable is the Reason of a Dismiss for a terminal's card taken down because that terminal cannot be read:
+// nobody answered it, and it may still be asked there. Only the manager sets it.
+const DismissedUnreadable = "unreadable"
+
 // AskedWithoutWaiting: ix is the assistant's ask_user raised with wait false (#4928, docs/assistant/assistant.md
 // "Asking without holding the turn"): its turn ended when the card went up, so no turn is held behind it. It is the
 // one ask_user card that is Resumable (a waiting one lives in the manager's memory and is not).

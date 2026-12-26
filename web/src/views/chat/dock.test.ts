@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { Interaction } from "../../lib/types";
-import { AWAIT_MS, awaitingTurn, cardFold, cardLine, COMMAND_DOCK_MAX, DESKTOP_CARD_DOCK_MAX, DOCK_MAX, dockMaxHeight, INPUT_MAX, isTaskNoticeStep, nextWaiting, pickupStateForWait, turnStart, visibleShare, showsAnswered } from "./dock";
+import { AWAIT_MS, awaitingTurn, cardLine, COMMAND_DOCK_MAX, DESKTOP_CARD_DOCK_MAX, DOCK_MAX, dockMaxHeight, INPUT_MAX, isTaskNoticeStep, pickupStateForWait, turnStart, visibleShare } from "./dock";
+import { cardFold, nextWaiting, showsAnswered } from "./dock-cards";
 
 describe("visibleShare", () => {
   it("is a share of the visible height, capped when asked", () => {
