@@ -704,6 +704,17 @@ it("a caller that waits does not wait again for the next page while that read st
   expect(ids()).toBe(names(16, 17, 18, 19, 20, 21));
 });
 
+it("a caller that waits goes on with the rows there are when the page cannot be read", async () => {
+  await open();
+  await until(() => calls.length === 1);
+  await answer(newest(8, 9));
+  act(() => { void shown.refresh!(); });
+  act(() => { void shown.loadEarlier({ afterNewest: true }); });
+  await fail();
+  await until(() => calls.length === 1);
+  expect(calls[0].path).toContain("before_seq=80");
+});
+
 it("a caller that waits is not kept by a read that hangs once another one has brought the page", async () => {
   await open();
   await until(() => calls.length === 1);
