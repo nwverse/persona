@@ -131,6 +131,9 @@ func TestReadOnlyArchiveCallsUseNoModelLiveSourcesOrMeetingDetails(t *testing.T)
 			t.Fatal("labels left the card")
 		}
 		view := result.Views[0]
+		if !view.NoCache {
+			t.Fatal("private titles must not be cached by the client")
+		}
 		if err := wire.CheckAssistantView(&view); err != nil {
 			t.Fatal(err)
 		}
