@@ -49,7 +49,6 @@ import (
 var (
 	decodeBody      = reqbody.Decode
 	decodeLargeBody = reqbody.DecodeLarge
-	newRelayedBody  = reqbody.NewRelayed
 	writeBodyErr    = reqbody.WriteErr
 )
 
@@ -625,7 +624,7 @@ func (b *BusHub) markHelloed() { b.helloOnce.Do(func() { close(b.helloed) }) }
 
 func applySourceChanges(ctx context.Context, s *Service, changes settings.SourceChanges) {
 	if changes.SetupRelays() {
-		s.resumeSetupRelays(ctx, "", "", false)
+		s.resumeSetupRelays(ctx, "", "")
 	}
 	if changes.SupervisionPin() {
 		s.rescheduleSupervision()
@@ -1337,6 +1336,7 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 						out = s.logicalHistory().OverlayBranches(ctx, d.Canonical(p.MachineID), p.Params, raw)
 					}
 				}
+				out = s.logicalHistory().PlainRewindPreview(ctx, d.Canonical(p.MachineID), p, out)
 			}
 			if err == nil && commitEffort != nil {
 				commitEffort()

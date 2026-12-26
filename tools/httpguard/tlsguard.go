@@ -61,10 +61,11 @@ type tlsImports struct {
 // (identified by a local name or a selector chain such as tr.TLSClientConfig)
 // within one block.
 type tlsGuardState struct {
-	insecure     bool
-	insecureLine int
-	detail       string
-	callback     bool
+	insecure       bool
+	insecureLine   int
+	insecureOffset int
+	detail         string
+	callback       bool
 }
 
 type tlsGuardStates map[string]*tlsGuardState
@@ -414,6 +415,7 @@ func (a *tlsAnalyzer) finishChildScope(parent, child tlsGuardStates, root bool) 
 			p.callback = false
 			if st.insecureLine != 0 {
 				p.insecureLine = st.insecureLine
+				p.insecureOffset = st.insecureOffset
 				p.detail = st.detail
 			}
 		}
@@ -468,21 +470,7 @@ func (a *tlsAnalyzer) processStmt(stmt ast.Stmt, states tlsGuardStates) bool {
 	case *ast.LabeledStmt:
 		return a.processStmt(s.Stmt, states)
 	case *ast.IfStmt:
-		a.pushScope()
-		if s.Init != nil {
-			a.processStmt(s.Init, states)
-		}
-		a.scanNested(s.Cond)
-		a.processBlock(s.Body, states, false)
-		if s.Else != nil {
-			switch elseStmt := s.Else.(type) {
-			case *ast.BlockStmt:
-				a.processBlock(elseStmt, states, false)
-			case *ast.IfStmt:
-				a.processStmt(elseStmt, states)
-			}
-		}
-		a.popScope()
+		a.processIfStmt(s, states, false)
 	case *ast.ForStmt:
 		// The loop header declares variables scoped to the whole statement;
 		// push a scope so an init variable shadows an outer name only here and
@@ -553,6 +541,67 @@ func (a *tlsAnalyzer) processStmt(stmt ast.Stmt, states tlsGuardStates) bool {
 		a.scanNode(stmt)
 	}
 	return false
+}
+
+// processIfStmt analyzes an if statement. conditional marks an else-if node,
+// whose init runs only on a non-taken path of its parent and therefore must
+// stay isolated from the enclosing state. A top-level init runs unconditionally
+// before the condition, so its updates to an existing outer config are synced
+// back; a short declaration that shadows the outer name is never merged back.
+func (a *tlsAnalyzer) processIfStmt(s *ast.IfStmt, states tlsGuardStates, conditional bool) {
+	a.pushScope()
+	child := states.clone()
+	shadowed := map[string]bool{}
+	if s.Init != nil {
+		a.collectShortDeclNames(s.Init, shadowed)
+		a.processStmt(s.Init, child)
+		if !conditional {
+			for key := range states {
+				if shadowed[tlsGuardRootName(key)] {
+					continue
+				}
+				if st := child[key]; st != nil {
+					cp := *st
+					states[key] = &cp
+				}
+			}
+		}
+	}
+	a.scanNested(s.Cond)
+	a.processBlock(s.Body, child, false)
+	if s.Else != nil {
+		switch elseStmt := s.Else.(type) {
+		case *ast.BlockStmt:
+			a.processBlock(elseStmt, child, false)
+		case *ast.IfStmt:
+			a.processIfStmt(elseStmt, child, true)
+		}
+	}
+	a.popScope()
+	// Shadowed init variables are local to this if scope: report a risky local
+	// state on exit, but never overwrite the outer config state.
+	for key, st := range child {
+		if shadowed[tlsGuardRootName(key)] {
+			a.emitRisk(key, st)
+			delete(child, key)
+		}
+	}
+	a.finishChildScope(states, child, false)
+}
+
+// collectShortDeclNames records simple names bound by := in the top-level
+// if-init statement only. It must not descend into nested function literals:
+// a same-named local inside a callback body is not an if-init shadow binding.
+func (a *tlsAnalyzer) collectShortDeclNames(stmt ast.Stmt, names map[string]bool) {
+	assign, ok := stmt.(*ast.AssignStmt)
+	if !ok || assign.Tok != token.DEFINE {
+		return
+	}
+	for _, lhs := range assign.Lhs {
+		if id, ok := lhs.(*ast.Ident); ok && id.Name != "_" {
+			names[id.Name] = true
+		}
+	}
 }
 
 func (a *tlsAnalyzer) processCaseClauses(body *ast.BlockStmt, states tlsGuardStates) {
@@ -657,6 +706,7 @@ func (a *tlsAnalyzer) processLHS(lhs ast.Expr, rhs ast.Expr, tok token.Token, st
 		delete(states, left.Name)
 		if lit, ok := tlsGuardConfigLiteral(rhs); ok && a.imports.isConfigType(lit.Type) {
 			a.analyzeLiteral(lit, left.Name, states)
+			a.scanFuncLits(lit)
 			return
 		}
 		if rhsIdent, ok := unwrapParen(rhs).(*ast.Ident); ok {
@@ -677,6 +727,7 @@ func (a *tlsAnalyzer) processLHS(lhs ast.Expr, rhs ast.Expr, tok token.Token, st
 				// into a shared key that another object could reuse.
 				if lit, ok := tlsGuardConfigLiteral(rhs); ok && a.imports.isConfigType(lit.Type) {
 					a.analyzeLiteral(lit, "", nil)
+					a.scanFuncLits(lit)
 				} else {
 					a.scanNested(rhs)
 				}
@@ -688,6 +739,7 @@ func (a *tlsAnalyzer) processLHS(lhs ast.Expr, rhs ast.Expr, tok token.Token, st
 			}
 			if lit, ok := tlsGuardConfigLiteral(rhs); ok && a.imports.isConfigType(lit.Type) {
 				a.analyzeLiteral(lit, key, states)
+				a.scanFuncLits(lit)
 				return
 			}
 			a.scanNested(rhs)
@@ -705,17 +757,19 @@ func (a *tlsAnalyzer) processLHS(lhs ast.Expr, rhs ast.Expr, tok token.Token, st
 			case isTrueBool(rhs):
 				st.insecure = true
 				st.insecureLine = a.fset.Position(left.Pos()).Line
+				st.insecureOffset = a.fset.Position(left.Pos()).Offset
 				st.detail = fmt.Sprintf(
 					"crypto/tls.Config field assignment %s.%s = true; verify peers with pinned RootCAs, VerifyPeerCertificate or VerifyConnection instead",
 					key, field)
 			case tlsGuardIsFalse(rhs):
 				st.insecure = false
 				st.insecureLine = 0
+				st.insecureOffset = 0
 				st.detail = ""
 			}
 		case "VerifyPeerCertificate", "VerifyConnection":
 			st := a.stateFor(key, states)
-			st.callback = !isNilIdent(rhs)
+			st.callback = tlsGuardIsRealCallback(rhs)
 		case "MinVersion", "MaxVersion":
 			if label, weak := a.imports.weakVersion(rhs); weak {
 				a.addFinding(a.fset.Position(left.Pos()).Line, KindTLSWeakVersion, fmt.Sprintf(
@@ -763,6 +817,7 @@ func (a *tlsAnalyzer) stateFor(key string, states tlsGuardStates) *tlsGuardState
 func (a *tlsAnalyzer) handleValue(expr ast.Expr, key string, states tlsGuardStates) {
 	if lit, ok := tlsGuardConfigLiteral(expr); ok && a.imports.isConfigType(lit.Type) {
 		a.analyzeLiteral(lit, key, states)
+		a.scanFuncLits(lit)
 		return
 	}
 	a.scanNested(expr)
@@ -791,7 +846,26 @@ func (a *tlsAnalyzer) scanNode(node ast.Node) {
 			return true
 		}
 		a.analyzeLiteral(lit, "", nil)
-		return false
+		// Keep descending into the literal's fields: a nested function literal
+		// (e.g. GetConfigForClient) may construct another insecure tls.Config.
+		// The FuncLit branch above gives each closure its own analyzer.
+		return true
+	})
+}
+
+// scanFuncLits analyzes function literals nested inside an already-bound
+// composite literal. The literal itself is handled by analyzeLiteral, so this
+// only descends into closure bodies to avoid double-reporting it.
+func (a *tlsAnalyzer) scanFuncLits(node ast.Node) {
+	if node == nil {
+		return
+	}
+	ast.Inspect(node, func(n ast.Node) bool {
+		if fn, ok := n.(*ast.FuncLit); ok {
+			a.scanFuncLit(fn)
+			return false
+		}
+		return true
 	})
 }
 
@@ -820,7 +894,7 @@ func (a *tlsAnalyzer) analyzeLiteral(lit *ast.CompositeLit, key string, states t
 				insecure = true
 			}
 		case "VerifyPeerCertificate", "VerifyConnection":
-			if !isNilIdent(kv.Value) {
+			if tlsGuardIsRealCallback(kv.Value) {
 				hasCallback = true
 			}
 		case "MinVersion", "MaxVersion":
@@ -839,9 +913,11 @@ func (a *tlsAnalyzer) analyzeLiteral(lit *ast.CompositeLit, key string, states t
 		st.callback = hasCallback
 		if insecure {
 			st.insecureLine = line
+			st.insecureOffset = a.fset.Position(lit.Pos()).Offset
 			st.detail = detail
 		} else {
 			st.insecureLine = 0
+			st.insecureOffset = 0
 			st.detail = ""
 		}
 		return
@@ -863,7 +939,9 @@ func (a *tlsAnalyzer) emitRisk(key string, st *tlsGuardState) {
 	if st == nil || !st.insecure || st.callback || st.insecureLine == 0 {
 		return
 	}
-	dedup := fmt.Sprintf("%d:%s", st.insecureLine, st.detail)
+	// Include the source offset so two distinct insecure literals or
+	// assignments on the same line are counted separately.
+	dedup := fmt.Sprintf("%d:%d:%s", st.insecureLine, st.insecureOffset, st.detail)
 	if a.emitted[dedup] {
 		return
 	}
@@ -995,6 +1073,50 @@ func isTrueBool(expr ast.Expr) bool {
 func tlsGuardIsFalse(expr ast.Expr) bool {
 	ident, ok := unwrapParen(expr).(*ast.Ident)
 	return ok && ident.Name == "false" && ident.Obj == nil
+}
+
+// tlsGuardIsRealCallback reports whether a verification callback value performs
+// actual peer verification. A nil value is absent, and an inline function whose
+// body is empty or only `return nil` does no checking (a no-op callback) and
+// must not whitelist InsecureSkipVerify. A named function, selector or call
+// cannot be inspected from source, so it is treated as real conservatively.
+func tlsGuardIsRealCallback(expr ast.Expr) bool {
+	if tlsGuardIsNilIdent(expr) {
+		return false
+	}
+	fn, ok := unwrapParen(expr).(*ast.FuncLit)
+	if !ok {
+		return true
+	}
+	return !tlsGuardIsTrivialCallbackBody(fn.Body)
+}
+
+func tlsGuardIsTrivialCallbackBody(body *ast.BlockStmt) bool {
+	if body == nil || len(body.List) == 0 {
+		return true
+	}
+	if len(body.List) != 1 {
+		return false
+	}
+	ret, ok := body.List[0].(*ast.ReturnStmt)
+	if !ok {
+		return false
+	}
+	switch len(ret.Results) {
+	case 0:
+		return true
+	case 1:
+		return tlsGuardIsNilIdent(ret.Results[0])
+	default:
+		return false
+	}
+}
+
+// tlsGuardIsNilIdent reports whether expr is nil, tolerating parentheses such
+// as (nil). The shared isNilIdent helper does not unwrap parentheses.
+func tlsGuardIsNilIdent(expr ast.Expr) bool {
+	ident, ok := unwrapParen(expr).(*ast.Ident)
+	return ok && ident.Name == "nil"
 }
 
 // tlsGuardExprKey renders an identifier/selector chain as a stable state key.

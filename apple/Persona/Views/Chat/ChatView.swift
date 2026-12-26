@@ -1198,6 +1198,7 @@ struct ChatView: View {
         let askedModel = liveModelState ? ModelNames.effectiveRequestedModel(session: session) : nil
         let replyModelAgent = liveModelState ? session?.agent : nil
         let activeModelFallback = liveModelState ? session?.modelFallback : nil
+        let reportedModels = liveModelState ? session?.reportedModels : nil
         let transcript = ChatScratch.Transcript(store, frozenCut: frozen != nil && branchView == nil ? cut : nil)
         let renderedTimelinePolicy = Self.timelineRenderedPolicy(
             assistant: style == .assistant,
@@ -1225,6 +1226,7 @@ struct ChatView: View {
                                        engineHistoryKey: engineHistoryKey, engineHistoryVersion: engineHistoryVersion,
                                        askedModel: askedModel, replyModelAgent: replyModelAgent,
                                        activeModelFallback: activeModelFallback,
+                                       reportedModels: reportedModels,
                                        backgroundFolds: backgroundFoldStateStem, activePending: activePendingStem,
                                        timelinePolicyFingerprint: renderedTimelinePolicy?.fingerprint ?? "",
                                        timelineEntriesVersion: store.timelineEntriesVersion,
@@ -1267,7 +1269,8 @@ struct ChatView: View {
         }
         lines = ModelChanges.mark(lines)
         lines = ModelChanges.markReplyModels(lines, asked: askedModel, replyModelAgent: replyModelAgent,
-                                             activeModelFallback: activeModelFallback, stale: !liveModelState)
+                                             activeModelFallback: activeModelFallback, stale: !liveModelState,
+                                             reportedModels: reportedModels)
         #if os(iOS)
         // An Agent's long finished answers as several rows: one row many screens tall stuttered whenever it was on
         // screen (#4970). Persona's own conversation keeps its boxed answers whole.
@@ -11780,6 +11783,7 @@ final class ChatScratch {
         var askedModel: String? = nil
         var replyModelAgent: String? = nil
         var activeModelFallback: ModelRefusal? = nil
+        var reportedModels: [String: String]? = nil
         var backgroundFolds: String = ""
         var activePending: String = ""
         var timelinePolicyFingerprint: String = ""
