@@ -5,17 +5,18 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { registerModule, resetModulesForTest } from "../../core/module-host";
+import { connectModuleHub, registerModule, resetModulesForTest } from "../../core/module-host";
 import { forgetModuleSwitches } from "../../core/module-switch";
 import { t } from "../../i18n";
 import { allTypes } from "../../lib/configuration/fixtures/shared";
 import type { ConfigurationUpdate } from "../../lib/configuration/contract";
 import { TERMINAL_LOCAL_OUTPUT_KEY, terminalLocalOutputEnabled } from "../../lib/labs";
 import { chooseManager, MANAGER_HEADER, resetManagerChoice, setRosterDefault } from "../../lib/manager-choice";
-import { resetRoster } from "../../lib/managers";
+import { currentRoster, managerOf, onRoster, resetRoster, setRoster } from "../../lib/managers";
 import { MODEL_ROLES_FEATURE } from "../../lib/model-profiles";
 import { COLLABORATION_ROLES_SETTINGS_ANCHOR } from "../../lib/settings-href";
-import { getState, reset as resetStore } from "../../lib/store";
+import { connect, getState, reset as resetStore, subscribe } from "../../lib/store";
+import { optInModuleFeatures, optInModules } from "../../test/opt-in-modules";
 import * as placementsClient from "../../lib/ui-placements-client";
 import { uIPlacementID, uIPlacementManagerID, uIPlacementRegionID, uIPlacementRevision, uIPlacementScope } from "../../lib/ui-placements-wire";
 import { ONLINE_MEETINGS, ONLINE_MEETINGS_REGION } from "../meetings/online-meetings-placements";
@@ -166,7 +167,7 @@ describe("Settings › Labs", () => {
   });
 
   it("switches the default assistant's ongoing Health conversation on and off", async () => {
-    registerModule({ id: "health", title: () => "Health", description: () => "Health", load: async () => ({}) });
+    optInModules("health");
     setRosterDefault("assistant");
     let health_main_chat: boolean | null = null;
     const writes: unknown[] = [];
@@ -194,8 +195,77 @@ describe("Settings › Labs", () => {
     ]);
   });
 
+  it("shows the ongoing Health switch as unavailable while the assistant has Health off", async () => {
+    setRosterDefault("assistant");
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({ manager: "assistant", health_main_chat: null }));
+    await render();
+    const lab = host.querySelector('[data-settings-group="health-main-chat-lab"]')!;
+    expect(lab.textContent).toContain(t("settings-labs.health_workspace_requires_health"));
+    expect(lab.querySelector<HTMLButtonElement>('[role="switch"]')!.disabled).toBe(true);
+  });
+
+  it("follows the assistant's Health extension while Labs is open, from the roster alone", async () => {
+    // as App.tsx connects it: the roster's flags come before the hello's
+    connectModuleHub(getState, subscribe, {
+      read: (id = "assistant") => managerOf(currentRoster(), id)?.module_features,
+      subscribe: onRoster,
+    });
+    const roster = (...ids: string[]) => setRoster({
+      default: "assistant",
+      managers: [{ id: "assistant", name: "Personal", online: true, module_features: optInModuleFeatures(...ids) }],
+    });
+    Object.assign(getState(), { conn: "online", features: optInModuleFeatures() });
+    roster();
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({ manager: "assistant", health_main_chat: null }));
+    await render();
+    const disabled = () => host.querySelector<HTMLButtonElement>('[data-settings-group="health-main-chat-lab"] [role="switch"]')!.disabled;
+    expect(disabled()).toBe(true);
+    act(() => roster("health"));
+    await settle();
+    expect(disabled()).toBe(false);
+    act(() => roster());
+    await settle();
+    expect(disabled()).toBe(true);
+  });
+
+  it("follows the hello on a server whose roster carries no module flags", async () => {
+    class Socket {
+      static OPEN = 1;
+      static last: Socket;
+      readyState = 1;
+      onmessage?: (event: { data: string }) => void;
+      constructor() { Socket.last = this; }
+      send() {}
+      close() { this.readyState = 3; }
+    }
+    vi.stubGlobal("WebSocket", Socket);
+    try {
+      localStorage.setItem("persona.token", "test-token");
+      connectModuleHub(getState, subscribe);
+      setRosterDefault("assistant");
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => String(input).includes("/managers")
+        ? Response.json({ error: "not found" }, { status: 404 })
+        : Response.json({ manager: "assistant", health_main_chat: null }));
+      connect();
+      const hello = async (...ids: string[]) => {
+        act(() => Socket.last.onmessage?.({ data: JSON.stringify({ type: "hello", features: optInModuleFeatures(...ids) }) }));
+        await settle();
+      };
+      await hello();
+      await render();
+      const disabled = () => host.querySelector<HTMLButtonElement>('[data-settings-group="health-main-chat-lab"] [role="switch"]')!.disabled;
+      expect(disabled()).toBe(true);
+      await hello("health");
+      expect(disabled()).toBe(false);
+      await hello();
+      expect(disabled()).toBe(true);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("shows the ongoing Health switch as unavailable on an older assistant", async () => {
-    registerModule({ id: "health", title: () => "Health", description: () => "Health", load: async () => ({}) });
+    optInModules("health");
     setRosterDefault("assistant");
     vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({ manager: "assistant" }));
     await render();

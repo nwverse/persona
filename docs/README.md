@@ -65,6 +65,7 @@ For implementation details, use the module guide and linked source. [Plans](#pla
 - [`docs/operations/core-install.md`](operations/core-install.md) Install and update Persona Core alone
 - [`docs/operations/docker.md`](operations/docker.md) Run the hub on Docker or a NAS
 - [`docs/operations/link.md`](operations/link.md) Connect your computers with Persona Link
+- [`docs/operations/harmonyos.md`](operations/harmonyos.md) Run Persona Link in HiShell on a HarmonyOS PC
 - [`docs/operations/persona-link-install.md`](operations/persona-link-install.md) Install the Mac connector independently
 - [`docs/operations/mac-node-signing.md`](operations/mac-node-signing.md) Preserve Mac privacy permissions across node updates
 - [`docs/operations/windows.md`](operations/windows.md) Run a node on Windows
