@@ -60,11 +60,33 @@ func (c *capturedChange) VisitPlanChangeEffect(writeScope uiplacements.Scope, st
 	target.Accept(&c.target)
 }
 
+type capturedTimelineChange struct {
+	key        uiplacements.PlanKey
+	class      uiplacements.TimelineClass
+	writeScope uiplacements.Scope
+	state      uiplacements.PlanState
+	current    opt.Option[uiplacements.TimelinePosition]
+	target     uiplacements.TimelinePosition
+}
+
+func (c *capturedTimelineChange) VisitTimelinePlanChangeMeta(key uiplacements.PlanKey, class uiplacements.TimelineClass) {
+	c.key = key
+	c.class = class
+}
+
+func (c *capturedTimelineChange) VisitTimelinePlanChangeEffect(writeScope uiplacements.Scope, state uiplacements.PlanState, current opt.Option[uiplacements.TimelinePosition], target uiplacements.TimelinePosition) {
+	c.writeScope = writeScope
+	c.state = state
+	c.current = current
+	c.target = target
+}
+
 type capturedPlan struct {
-	revision uiplacements.Revision
-	scope    uiplacements.Scope
-	digest   uiplacements.PlanDigest
-	changes  []capturedChange
+	revision        uiplacements.Revision
+	scope           uiplacements.Scope
+	digest          uiplacements.PlanDigest
+	changes         []capturedChange
+	timelineChanges []capturedTimelineChange
 }
 
 func (p *capturedPlan) VisitPlanHeader(_ uiplacements.Owner, rev uiplacements.Revision, scope uiplacements.Scope, _ uiplacements.PlanSource) {
@@ -80,6 +102,23 @@ func (p *capturedPlan) VisitPlanChange(change uiplacements.PlanChange) {
 	var c capturedChange
 	change.Accept(&c)
 	p.changes = append(p.changes, c)
+}
+
+func (p *capturedPlan) VisitPlanTimelineChange(change uiplacements.TimelinePlanChange) {
+	var c capturedTimelineChange
+	change.Accept(&c)
+	p.timelineChanges = append(p.timelineChanges, c)
+}
+
+func (p capturedPlan) findTimeline(t *testing.T, rawKey string) (capturedTimelineChange, bool) {
+	t.Helper()
+	want := domaintest.Ok(t, uiplacements.ParsePlanKey(rawKey))
+	for _, c := range p.timelineChanges {
+		if c.key == want {
+			return c, true
+		}
+	}
+	return capturedTimelineChange{}, false
 }
 
 func readPlan(plan uiplacements.Plan) capturedPlan {
@@ -1071,5 +1110,205 @@ func TestDecidePlanRejections(t *testing.T) {
 				t.Fatalf("got %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+type timelineCollector struct {
+	positions map[uiplacements.TimelineClass]uiplacements.TimelinePosition
+}
+
+func (c *timelineCollector) VisitTimelinePosition(class uiplacements.TimelineClass, pos uiplacements.TimelinePosition, _ uiplacements.Scope) {
+	c.positions[class] = pos
+}
+func (c *timelineCollector) VisitTimelineDisclosure(uiplacements.TimelineClass, uiplacements.TimelineDisclosure, uiplacements.Scope) {
+}
+func (c *timelineCollector) VisitTimelineGrouping(uiplacements.TimelineClass, uiplacements.TimelineGrouping, uiplacements.Scope) {
+}
+func (c *timelineCollector) VisitTimelineStyle(uiplacements.TimelineClass, uiplacements.TimelineStyle, uiplacements.Scope) {
+}
+
+func TestPlanCompactFocusTimelineChangesPreAndPostTakeover(t *testing.T) {
+	owner := domaintest.Ok(t, uiplacements.ParseOwner("hub_public", "hub", "mgr"))
+	rev := domaintest.Ok(t, uiplacements.ParseRevision("rev-1"))
+	fresh1 := domaintest.Ok(t, uiplacements.ParseRevision("rev-2"))
+	fresh2 := domaintest.Ok(t, uiplacements.ParseRevision("rev-3"))
+	recDigest := domaintest.Ok(t, uiplacements.ParseDigest("rec-1"))
+	globalScope := uiplacements.ParseScope("global")
+	webRegular := uiplacements.ParseScope("web:regular")
+	headerRegion := domaintest.Ok(t, uiplacements.ParseKey("core/conversation.header"))
+	processRegion := domaintest.Ok(t, uiplacements.ParseKey("core/message.process-blocks"))
+	tasksID := domaintest.Ok(t, uiplacements.ParseKey("core/conversation.tasks"))
+	bgID := domaintest.Ok(t, uiplacements.ParseKey("core/message.background-activity"))
+	hosts := []uiplacements.Label{uiplacements.ParseLabel("web"), uiplacements.ParseLabel("ios")}
+	inside := domaintest.Ok(t, uiplacements.ParseTimelinePosition("inside"))
+	outside := domaintest.Ok(t, uiplacements.ParseTimelinePosition("outside"))
+	var emptyIndent uiplacements.Indent
+	var emptyChoices uiplacements.Choices
+	var emptySheet uiplacements.Sheet
+	var emptyReleased uiplacements.ReleasedCatalog
+	var emptyScene uiplacements.TimelineScene
+
+	recHeader := domaintest.Ok(t, uiplacements.RestoreBucket(
+		uiplacements.NewLocation(globalScope, headerRegion),
+		[]uiplacements.Entry{uiplacements.NewEntry(tasksID, opt.Some(uiplacements.NewBinding(uiplacements.ParseLabel("g1"), hosts)), uiplacements.NewEntryPresentation(opt.Some(uiplacements.ParseVisibility("pinned")), opt.None[uiplacements.Slot](), opt.None[uiplacements.EntryVariant]()))},
+		nil,
+		uiplacements.NewStyle(opt.Some(domaintest.Ok(t, uiplacements.ParseLimit(4))), opt.None[uiplacements.Label](), emptyIndent),
+	))
+	recProcess := domaintest.Ok(t, uiplacements.RestoreBucket(
+		uiplacements.NewLocation(globalScope, processRegion),
+		[]uiplacements.Entry{uiplacements.NewEntry(bgID, opt.Some(uiplacements.NewBinding(uiplacements.ParseLabel("g1"), hosts)), uiplacements.NewEntryPresentation(opt.Some(uiplacements.ParseVisibility("hidden")), opt.None[uiplacements.Slot](), opt.None[uiplacements.EntryVariant]()))},
+		nil,
+		uiplacements.NewStyle(opt.None[uiplacements.Limit](), opt.None[uiplacements.Label](), emptyIndent),
+	))
+	recSheet := domaintest.Ok(t, uiplacements.RestoreSheet([]uiplacements.Bucket{recHeader, recProcess}))
+
+	// Timeline catalog defaults: 5 of the 7 historical classes default to inside; patrol_followup & supervision
+	// default to outside; non-legacy mode_change defaults to outside (must NOT be expanded by compact_focus).
+	classSupervision := domaintest.Ok(t, uiplacements.ParseTimelineClass("supervision"))
+	classRelay := domaintest.Ok(t, uiplacements.ParseTimelineClass("conversation_relay"))
+	classPatrol := domaintest.Ok(t, uiplacements.ParseTimelineClass("patrol_followup"))
+	classScheduled := domaintest.Ok(t, uiplacements.ParseTimelineClass("scheduled_task"))
+	classApproval := domaintest.Ok(t, uiplacements.ParseTimelineClass("settled_approval"))
+	classExtInfo := domaintest.Ok(t, uiplacements.ParseTimelineClass("extension_info"))
+	classDone := domaintest.Ok(t, uiplacements.ParseTimelineClass("task_done_notice"))
+	classModeChange := domaintest.Ok(t, uiplacements.ParseTimelineClass("mode_change"))
+
+	tlDefaults := []uiplacements.TimelineEntry{
+		uiplacements.NewTimelineEntry(classSupervision, opt.Some(outside)),
+		uiplacements.NewTimelineEntry(classRelay, opt.Some(inside)),
+		uiplacements.NewTimelineEntry(classPatrol, opt.Some(outside)),
+		uiplacements.NewTimelineEntry(classScheduled, opt.Some(inside)),
+		uiplacements.NewTimelineEntry(classApproval, opt.Some(inside)),
+		uiplacements.NewTimelineEntry(classExtInfo, opt.Some(inside)),
+		uiplacements.NewTimelineEntry(classDone, opt.Some(inside)),
+		uiplacements.NewTimelineEntry(classModeChange, opt.Some(outside)),
+	}
+	rec := uiplacements.NewRecommendation(recDigest, recSheet, emptyChoices).
+		WithTimeline(uiplacements.NewTimelineRecommendation(nil, tlDefaults))
+
+	presetHeader := domaintest.Ok(t, uiplacements.RestoreBucket(
+		uiplacements.NewLocation(globalScope, headerRegion),
+		nil, nil,
+		uiplacements.NewStyle(opt.Some(domaintest.Ok(t, uiplacements.ParseLimit(2))), opt.None[uiplacements.Label](), emptyIndent),
+	))
+	presetProcess := domaintest.Ok(t, uiplacements.RestoreBucket(
+		uiplacements.NewLocation(globalScope, processRegion),
+		[]uiplacements.Entry{uiplacements.NewEntry(bgID, opt.None[uiplacements.Binding](), uiplacements.NewEntryPresentation(opt.Some(uiplacements.ParseVisibility("hidden")), opt.None[uiplacements.Slot](), opt.None[uiplacements.EntryVariant]()))},
+		nil,
+		uiplacements.NewStyle(opt.None[uiplacements.Limit](), opt.None[uiplacements.Label](), emptyIndent),
+	))
+	presetSheet := domaintest.Ok(t, uiplacements.RestoreSheet([]uiplacements.Bucket{presetHeader, presetProcess}))
+	compactPreset := domaintest.Ok(t, uiplacements.NewPreset(uiplacements.ParseLabel("compact_focus"), presetSheet, []uiplacements.Key{bgID}))
+	catalog := domaintest.Ok(t, domaintest.Ok(t, uiplacements.NewPlanCatalog([]uiplacements.Preset{compactPreset}, nil)).
+		WithLegacyFoldTarget(uiplacements.NewTarget(uiplacements.NewLocation(globalScope, processRegion), opt.Some(bgID))))
+	presetSource := domaintest.Ok(t, uiplacements.NewPresetSource(uiplacements.ParseLabel("compact_focus")))
+
+	// 1. Pre-takeover: compact_focus emits core/message.background-activity in changes (global) and empty timeline_changes.
+	preLayout := uiplacements.NewLayout(owner, rev, recSheet, emptySheet)
+	preInput := uiplacements.NewPlanInput(webRegular, presetSource, uiplacements.NewPlanView(), opt.Some(outside)).WithCatalog(catalog)
+	prePlan := readPlan(domaintest.Ok(t, uiplacements.ProjectPlan(preLayout, rec, emptyReleased, preInput)))
+	if len(prePlan.timelineChanges) != 0 {
+		t.Fatalf("pre-takeover compact_focus must emit no timeline_changes, got %d", len(prePlan.timelineChanges))
+	}
+	if bgChange, ok := prePlan.find(t, "core/message.process-blocks:core/message.background-activity:visibility"); !ok || bgChange.writeScope != globalScope {
+		t.Fatalf("pre-takeover compact_focus must emit global background-activity visibility change, got ok=%v change=%+v", ok, bgChange)
+	}
+
+	// 2. Post-takeover: supervision (default outside), patrol_followup (default outside), and conversation_relay
+	// (global override outside) actually change to inside; the other 4 legacy classes are already inside;
+	// mode_change is non-legacy and must NOT be emitted; narrower web:regular override on patrol_followup stays untouched.
+	tlOverrides := []uiplacements.TimelineBucket{
+		uiplacements.NewTimelineBucket(globalScope, []uiplacements.TimelineEntry{
+			uiplacements.NewTimelineEntry(classRelay, opt.Some(outside)),
+		}, emptyScene),
+		uiplacements.NewTimelineBucket(webRegular, []uiplacements.TimelineEntry{
+			uiplacements.NewTimelineEntry(classPatrol, opt.Some(outside)),
+		}, emptyScene),
+	}
+	adoptedTL := domaintest.Ok(t, uiplacements.RestoreTimeline(uiplacements.ParseTimelineAdoption("adopted"), nil, tlOverrides))
+	postLayout := preLayout.WithTimeline(adoptedTL)
+	postInput := uiplacements.NewPlanInput(webRegular, presetSource, uiplacements.NewPlanView(), opt.None[uiplacements.TimelinePosition]()).WithCatalog(catalog)
+	postPlan := readPlan(domaintest.Ok(t, uiplacements.ProjectPlan(postLayout, rec, emptyReleased, postInput)))
+
+	if _, ok := postPlan.find(t, "core/message.process-blocks:core/message.background-activity:visibility"); ok {
+		t.Fatalf("post-takeover compact_focus must not emit legacy background-activity visibility change")
+	}
+	if len(postPlan.timelineChanges) != 3 {
+		t.Fatalf("expected 3 changing legacy fold classes, got %d: %+v", len(postPlan.timelineChanges), postPlan.timelineChanges)
+	}
+	supChange, ok := postPlan.findTimeline(t, "timeline:supervision:position")
+	if !ok || supChange.class != classSupervision || supChange.writeScope != globalScope || supChange.state != uiplacements.PlanStateUpdate() || supChange.current != opt.Some(outside) || supChange.target != inside {
+		t.Fatalf("unexpected supervision timeline change: ok=%v %+v", ok, supChange)
+	}
+	relayChange, ok := postPlan.findTimeline(t, "timeline:conversation_relay:position")
+	if !ok || relayChange.state != uiplacements.PlanStateOverrides() || relayChange.current != opt.Some(outside) || relayChange.target != inside {
+		t.Fatalf("unexpected conversation_relay timeline change: ok=%v %+v", ok, relayChange)
+	}
+	patrolChange, ok := postPlan.findTimeline(t, "timeline:patrol_followup:position")
+	if !ok || patrolChange.state != uiplacements.PlanStateUpdate() || patrolChange.current != opt.Some(outside) || patrolChange.target != inside {
+		t.Fatalf("unexpected patrol_followup timeline change: ok=%v %+v", ok, patrolChange)
+	}
+	if _, ok := postPlan.findTimeline(t, "timeline:mode_change:position"); ok {
+		t.Fatalf("compact_focus must not expand non-legacy class mode_change")
+	}
+	if _, ok := postPlan.findTimeline(t, "timeline:scheduled_task:position"); ok {
+		t.Fatalf("compact_focus must omit legacy class already at inside")
+	}
+
+	// Out-of-band timeline override drift must change plan_digest and trigger plan_conflict.
+	driftedTL := domaintest.Ok(t, uiplacements.RestoreTimeline(uiplacements.ParseTimelineAdoption("adopted"), nil, []uiplacements.TimelineBucket{
+		uiplacements.NewTimelineBucket(globalScope, []uiplacements.TimelineEntry{
+			uiplacements.NewTimelineEntry(classRelay, opt.Some(inside)),
+		}, emptyScene),
+	}))
+	driftedLayout := preLayout.WithTimeline(driftedTL)
+	mixedSel := domaintest.Ok(t, uiplacements.NewPlanSelection([]uiplacements.PlanKey{
+		domaintest.Ok(t, uiplacements.ParsePlanKey("core/conversation.header::limit")),
+		supChange.key,
+		relayChange.key,
+	}))
+	conflictReq := uiplacements.NewApplyPlanRequest(owner, rev, postPlan.digest, postInput).WithSelected(mixedSel).WithFreshRevision(fresh1)
+	if got := domaintest.Fails(t, uiplacements.DecidePlan(driftedLayout, rec, emptyReleased, conflictReq)); got != "conflict plan_conflict" {
+		t.Fatalf("drifted timeline must fail with plan_conflict, got %q", got)
+	}
+
+	// 3. Apply a mixed selection (header limit + supervision + conversation_relay, leaving patrol_followup unselected).
+	applyReq := uiplacements.NewApplyPlanRequest(owner, rev, postPlan.digest, postInput).WithSelected(mixedSel).WithFreshRevision(fresh1)
+	applied := domaintest.Ok(t, uiplacements.DecidePlan(postLayout, rec, emptyReleased, applyReq))
+	if !applied.IsChanged() || !applied.IsTimelineTouched() || applied.IsTimelineOnly() {
+		t.Fatalf("mixed apply flags: changed=%v touched=%v timelineOnly=%v", applied.IsChanged(), applied.IsTimelineTouched(), applied.IsTimelineOnly())
+	}
+	res := readApplied(applied)
+	if !slices.Contains(res.scopes, webRegular) || !slices.Contains(res.scopes, globalScope) {
+		t.Fatalf("mixed apply scopes = %+v, want both web:regular and global", res.scopes)
+	}
+
+	// Global positions: supervision & conversation_relay are now inside; patrol_followup remains outside.
+	globalTL := timelineCollector{positions: map[uiplacements.TimelineClass]uiplacements.TimelinePosition{}}
+	domaintest.Ok(t, uiplacements.ProjectLayoutTimeline(res.layout, rec, globalScope)).Accept(&globalTL)
+	if globalTL.positions[classSupervision] != inside || globalTL.positions[classRelay] != inside || globalTL.positions[classPatrol] != outside {
+		t.Fatalf("global timeline after mixed apply = %+v", globalTL.positions)
+	}
+	// Narrower web:regular override on patrol_followup stays outside.
+	webTL := timelineCollector{positions: map[uiplacements.TimelineClass]uiplacements.TimelinePosition{}}
+	domaintest.Ok(t, uiplacements.ProjectLayoutTimeline(res.layout, rec, webRegular)).Accept(&webTL)
+	if webTL.positions[classPatrol] != outside {
+		t.Fatalf("narrower web:regular override must survive global preset apply, got %+v", webTL.positions[classPatrol])
+	}
+
+	// 4. Re-plan and apply ONLY the remaining patrol_followup timeline change -> IsTimelineOnly() == true.
+	plan2 := readPlan(domaintest.Ok(t, uiplacements.ProjectPlan(res.layout, rec, emptyReleased, postInput)))
+	if len(plan2.changes) != 0 || len(plan2.timelineChanges) != 1 || plan2.timelineChanges[0].class != classPatrol {
+		t.Fatalf("re-plan after mixed apply: changes=%d timelineChanges=%+v", len(plan2.changes), plan2.timelineChanges)
+	}
+	tlOnlySel := domaintest.Ok(t, uiplacements.NewPlanSelection([]uiplacements.PlanKey{plan2.timelineChanges[0].key}))
+	tlOnlyReq := uiplacements.NewApplyPlanRequest(owner, fresh1, plan2.digest, postInput).WithSelected(tlOnlySel).WithFreshRevision(fresh2)
+	applied2 := domaintest.Ok(t, uiplacements.DecidePlan(res.layout, rec, emptyReleased, tlOnlyReq))
+	if !applied2.IsChanged() || !applied2.IsTimelineTouched() || !applied2.IsTimelineOnly() {
+		t.Fatalf("timeline-only apply flags: changed=%v touched=%v timelineOnly=%v", applied2.IsChanged(), applied2.IsTimelineTouched(), applied2.IsTimelineOnly())
+	}
+	res2 := readApplied(applied2)
+	if len(res2.scopes) != 1 || res2.scopes[0] != globalScope {
+		t.Fatalf("timeline-only apply scopes = %+v, want [global]", res2.scopes)
 	}
 }

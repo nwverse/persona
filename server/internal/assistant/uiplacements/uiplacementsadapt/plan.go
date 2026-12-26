@@ -197,6 +197,11 @@ func ApplyPlan(
 	} else {
 		stored = row.Value().merge(wire.value)
 	}
+	if applied.IsTimelineTouched() {
+		tv := newTimelineWireVisitor()
+		av.layout.AcceptTimeline(tv)
+		stored.Timeline = mergeTimeline(stored.Timeline, tv.value)
+	}
 	if err := recordPlanProtectedUndo(&stored, current.Stored, av.scopes, av.presetID, applied.IsTimelineOnly(), true, next); err != nil {
 		return Record{}, err
 	}
@@ -377,6 +382,30 @@ func (v *planWireVisitor) VisitPlanChange(change uiplacements.PlanChange) {
 	cv := planChangeWireVisitor{downgradeComposerSlots: v.downgradeComposerSlots}
 	change.Accept(&cv)
 	v.value.Changes = append(v.value.Changes, cv.value)
+}
+
+func (v *planWireVisitor) VisitPlanTimelineChange(change uiplacements.TimelinePlanChange) {
+	tv := timelinePlanChangeWireVisitor{}
+	change.Accept(&tv)
+	v.value.TimelineChanges = append(v.value.TimelineChanges, tv.value)
+}
+
+type timelinePlanChangeWireVisitor struct {
+	value assistantwire.UIPlacementTimelinePlanChange
+}
+
+func (v *timelinePlanChangeWireVisitor) VisitTimelinePlanChangeMeta(key uiplacements.PlanKey, class uiplacements.TimelineClass) {
+	v.value.Key = key.Wire()
+	v.value.ClassID = assistantwire.UIPlacementTimelineClassID(class.Wire())
+}
+
+func (v *timelinePlanChangeWireVisitor) VisitTimelinePlanChangeEffect(writeScope uiplacements.Scope, state uiplacements.PlanState, current opt.Option[uiplacements.TimelinePosition], target uiplacements.TimelinePosition) {
+	v.value.WriteScope = assistantwire.UIPlacementScope(writeScope.Wire())
+	v.value.State = assistantwire.UIPlacementPlanChangeState(state.Wire())
+	current.Match(func(pos uiplacements.TimelinePosition) {
+		v.value.Current = assistantwire.UIPlacementTimelinePosition(pos.Wire())
+	}, func() {})
+	v.value.Target = assistantwire.UIPlacementTimelinePosition(target.Wire())
 }
 
 type planSourceWireVisitor struct {

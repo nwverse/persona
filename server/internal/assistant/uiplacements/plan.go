@@ -438,33 +438,62 @@ func (c PlanChange) Accept(v PlanChangeVisitor) {
 	v.VisitPlanChangeEffect(c.changeWriteScope, c.changeState, c.changeCurrent, c.changeTarget)
 }
 
+// TimelinePlanChange is one selectable class-level timeline position change in a diff plan.
+// The zero TimelinePlanChange is empty.
+type TimelinePlanChange struct {
+	timelineChangeKey        PlanKey
+	timelineChangeClass      TimelineClass
+	timelineChangeWriteScope Scope
+	timelineChangeCurrent    opt.Option[TimelinePosition]
+	timelineChangeTarget     TimelinePosition
+	timelineChangeState      PlanState
+	timelineChangePreset     planBool
+}
+
+// TimelinePlanChangeVisitor receives the identity, write scope, state, and before/after positions of one timeline change.
+type TimelinePlanChangeVisitor interface {
+	VisitTimelinePlanChangeMeta(PlanKey, TimelineClass)
+	VisitTimelinePlanChangeEffect(Scope, PlanState, opt.Option[TimelinePosition], TimelinePosition)
+}
+
+// Accept visits the timeline change's metadata and before/after effect.
+func (c TimelinePlanChange) Accept(v TimelinePlanChangeVisitor) {
+	v.VisitTimelinePlanChangeMeta(c.timelineChangeKey, c.timelineChangeClass)
+	v.VisitTimelinePlanChangeEffect(c.timelineChangeWriteScope, c.timelineChangeState, c.timelineChangeCurrent, c.timelineChangeTarget)
+}
+
 // Plan is the stateless diff computed from a layout, recommendation, released catalog, and request input.
 // The zero Plan is empty.
 type Plan struct {
-	planOwner    Owner
-	planRevision Revision
-	planScope    Scope
-	planSource   PlanSource
-	planDigest   PlanDigest
-	planChanges  []PlanChange
+	planOwner           Owner
+	planRevision        Revision
+	planScope           Scope
+	planSource          PlanSource
+	planDigest          PlanDigest
+	planChanges         []PlanChange
+	planTimelineChanges []TimelinePlanChange
 }
 
-// IsEmpty reports whether the plan contains zero changes.
-func (p Plan) IsEmpty() bool { return len(p.planChanges) == 0 }
+// IsEmpty reports whether the plan contains zero region/entry and zero timeline changes.
+func (p Plan) IsEmpty() bool { return len(p.planChanges) == 0 && len(p.planTimelineChanges) == 0 }
 
-// PlanVisitor receives a plan's header, digest, and ordered changes.
+// PlanVisitor receives a plan's header, digest, ordered region/entry changes, and ordered timeline changes.
 type PlanVisitor interface {
 	VisitPlanHeader(Owner, Revision, Scope, PlanSource)
 	VisitPlanDigest(PlanDigest)
 	VisitPlanChange(PlanChange)
+	VisitPlanTimelineChange(TimelinePlanChange)
 }
 
-// Accept visits the plan header, digest, and each change in deterministic order.
+// Accept visits the plan header, digest, each region/entry change, and each timeline change in deterministic order.
 func (p Plan) Accept(v PlanVisitor) {
 	v.VisitPlanHeader(p.planOwner, p.planRevision, p.planScope, p.planSource)
 	v.VisitPlanDigest(p.planDigest)
 	for _, change := range p.planChanges {
 		v.VisitPlanChange(change)
+	}
+	for _, change := range p.planTimelineChanges {
+		v.VisitPlanTimelineChange(change)
 	}
 }
 
@@ -522,15 +551,19 @@ func (r ApplyPlanRequest) WithFreshRevision(fresh Revision) ApplyPlanRequest {
 // AppliedPlan is the outcome of DecidePlan: the resulting layout, whether sheets changed, and the actual written scopes.
 // The zero AppliedPlan is unchanged.
 type AppliedPlan struct {
-	appliedLayout       Layout
-	appliedChanged      planBool
-	appliedScopes       []Scope
-	appliedPreset       opt.Option[Label]
-	appliedTimelineOnly planBool
+	appliedLayout          Layout
+	appliedChanged         planBool
+	appliedScopes          []Scope
+	appliedPreset          opt.Option[Label]
+	appliedTouchesTimeline planBool
+	appliedTimelineOnly    planBool
 }
 
-// IsChanged reports whether the applied plan actually modified the layout sheets.
+// IsChanged reports whether the applied plan actually modified the layout or timeline sheets.
 func (a AppliedPlan) IsChanged() bool { return a.appliedChanged.on() }
+
+// IsTimelineTouched reports whether the applied plan modified the layout's timeline section.
+func (a AppliedPlan) IsTimelineTouched() bool { return a.appliedTouchesTimeline.on() }
 
 // IsTimelineOnly reports whether only timeline leaves were modified.
 func (a AppliedPlan) IsTimelineOnly() bool { return a.appliedTimelineOnly.on() }
@@ -577,9 +610,10 @@ func ProjectPlan(current Layout, recommendation Recommendation, released Release
 	}
 
 	var changes []PlanChange
+	var timelineChanges []TimelinePlanChange
 	switch input.planSource.planSourceKind.planSourceKind {
 	case "recommendation":
-		changes = planRecommendation(current, recommendation, released, host, input)
+		changes, timelineChanges = planRecommendation(current, recommendation, released, host, input)
 	case "preset":
 		if current.owner.kind.kind != "hub_public" {
 			return out.Err(bad("preset"))
@@ -588,19 +622,34 @@ func ProjectPlan(current Layout, recommendation Recommendation, released Release
 		if !found {
 			return out.Err(bad("preset"))
 		}
-		changes = planPreset(current, recommendation, released, host, input, preset)
+		changes, timelineChanges = planPreset(current, recommendation, released, host, input, preset)
 	default:
 		return out.Err(bad("source"))
 	}
 
-	plan := Plan{
-		planOwner:    current.owner,
-		planRevision: current.revision,
-		planScope:    input.planScope,
-		planSource:   input.planSource,
-		planChanges:  changes,
+	seenKeys := make(map[PlanKey]bool, len(changes)+len(timelineChanges))
+	for _, change := range changes {
+		if seenKeys[change.changeKey] {
+			defect.Raise("uiplacements.ProjectPlan", "duplicate plan key across changes")
+		}
+		seenKeys[change.changeKey] = true
 	}
-	plan.planDigest = computePlanDigest(current, recommendation, input, changes)
+	for _, change := range timelineChanges {
+		if seenKeys[change.timelineChangeKey] {
+			defect.Raise("uiplacements.ProjectPlan", "duplicate plan key across changes and timeline_changes")
+		}
+		seenKeys[change.timelineChangeKey] = true
+	}
+
+	plan := Plan{
+		planOwner:           current.owner,
+		planRevision:        current.revision,
+		planScope:           input.planScope,
+		planSource:          input.planSource,
+		planChanges:         changes,
+		planTimelineChanges: timelineChanges,
+	}
+	plan.planDigest = computePlanDigest(current, recommendation, input, changes, timelineChanges)
 	return out.Ok(plan)
 }
 
@@ -666,8 +715,14 @@ func DecidePlan(current Layout, recommendation Recommendation, released Released
 	for _, change := range recomputed.planChanges {
 		byKey[change.changeKey] = change
 	}
+	timelineByKey := make(map[PlanKey]TimelinePlanChange, len(recomputed.planTimelineChanges))
+	for _, change := range recomputed.planTimelineChanges {
+		timelineByKey[change.timelineChangeKey] = change
+	}
 	for _, key := range req.reqSelected.planSelection {
-		if _, found := byKey[key]; !found {
+		_, inChanges := byKey[key]
+		_, inTimeline := timelineByKey[key]
+		if !inChanges && !inTimeline {
 			return out.Err(reread("plan_conflict"))
 		}
 	}
@@ -680,7 +735,7 @@ func DecidePlan(current Layout, recommendation Recommendation, released Released
 		}
 	}
 
-	// Apply non-order changes first in deterministic plan order, then region order permutations.
+	// Apply non-order changes first in deterministic plan order, then region order permutations, then timeline changes.
 	var selectedOrder []PlanChange
 	for _, change := range recomputed.planChanges {
 		if !selectedSet[change.changeKey] {
@@ -703,8 +758,20 @@ func DecidePlan(current Layout, recommendation Recommendation, released Released
 			addScope(change.changeWriteScope)
 		}
 	}
+	for _, change := range recomputed.planTimelineChanges {
+		if !selectedSet[change.timelineChangeKey] {
+			continue
+		}
+		beforeTimeline := next.timeline
+		applyTimelinePlanChange(&next, recommendation, change)
+		if !timelinesEqual(beforeTimeline, next.timeline) {
+			addScope(change.timelineChangeWriteScope)
+		}
+	}
 
-	changed := !sheetsEqual(current.baseline, next.baseline) || !sheetsEqual(current.overrides, next.overrides) || len(writtenScopes) > 0
+	regionChanged := !sheetsEqual(current.baseline, next.baseline) || !sheetsEqual(current.overrides, next.overrides)
+	timelineChanged := !timelinesEqual(current.timeline, next.timeline)
+	changed := regionChanged || timelineChanged || len(writtenScopes) > 0
 	if !changed {
 		return out.Ok(AppliedPlan{
 			appliedLayout:  current,
@@ -716,12 +783,21 @@ func DecidePlan(current Layout, recommendation Recommendation, released Released
 		defect.Raise("uiplacements.DecidePlan", "a changing plan needs a fresh revision")
 	}
 	next.revision = req.reqFresh
+	touchesTimeline := planFalse()
+	timelineOnly := planFalse()
+	if timelineChanged {
+		touchesTimeline = planTrue()
+		if !regionChanged {
+			timelineOnly = planTrue()
+		}
+	}
 	return out.Ok(AppliedPlan{
-		appliedLayout:       next,
-		appliedChanged:      planTrue(),
-		appliedScopes:       writtenScopes,
-		appliedPreset:       req.reqInput.planSource.presetLabel,
-		appliedTimelineOnly: planFalse(),
+		appliedLayout:          next,
+		appliedChanged:         planTrue(),
+		appliedScopes:          writtenScopes,
+		appliedPreset:          req.reqInput.planSource.presetLabel,
+		appliedTouchesTimeline: touchesTimeline,
+		appliedTimelineOnly:    timelineOnly,
 	})
 }
 
@@ -739,12 +815,33 @@ func scopeHost(scope Scope) (Host, bool) {
 }
 
 // defaultReleasedRegion selects the canonical unmounted ReleasedRegion (mount == None) for loc.
-// Mount-specific deviations (e.g. context_menu) do not replace the region's canonical defaults for layout writes.
+// Mount-specific deviations (e.g. context_menu) do not replace an unmounted region's canonical defaults.
+// Genuine multi-mount regions (such as Web core/message.more with desktop/context/side) intentionally omit an
+// unmounted bucket; for those, fall back to desktop when present or else the first sorted mount.
 func defaultReleasedRegion(released ReleasedCatalog, loc Location) ReleasedRegion {
 	for _, region := range released.releasedCatalog {
 		if region.releasedTarget.location == loc && region.releasedTarget.mount.IsNone() {
 			return region
 		}
+	}
+	var fallback ReleasedRegion
+	hasFallback := false
+	for _, region := range released.releasedCatalog {
+		if region.releasedTarget.location != loc {
+			continue
+		}
+		if !hasFallback {
+			fallback = region
+			hasFallback = true
+		}
+		region.releasedTarget.mount.Match(func(m Label) {
+			if m.label == "desktop" {
+				fallback = region
+			}
+		}, func() {})
+	}
+	if hasFallback {
+		return fallback
 	}
 	return ReleasedRegion{releasedTarget: ReleasedTarget{location: loc}}
 }
@@ -758,7 +855,7 @@ func resolvedEntryFor(bucket ResolvedBucket, id Key) (ResolvedEntry, bool) {
 	return ResolvedEntry{}, false
 }
 
-func planRecommendation(current Layout, recommendation Recommendation, released ReleasedCatalog, host Host, input PlanInput) []PlanChange {
+func planRecommendation(current Layout, recommendation Recommendation, released ReleasedCatalog, host Host, input PlanInput) ([]PlanChange, []TimelinePlanChange) {
 	scope := input.planScope
 	layers := scope.layers()
 	unified := input.planView.IncludesEntryPresentation()
@@ -999,10 +1096,11 @@ func planRecommendation(current Layout, recommendation Recommendation, released 
 			}
 		}
 	}
-	return changes
+	timelineChanges := planTimelineRecommendation(current, recommendation, scope)
+	return changes, timelineChanges
 }
 
-func planPreset(current Layout, recommendation Recommendation, released ReleasedCatalog, host Host, input PlanInput, preset Preset) []PlanChange {
+func planPreset(current Layout, recommendation Recommendation, released ReleasedCatalog, host Host, input PlanInput, preset Preset) ([]PlanChange, []TimelinePlanChange) {
 	targetScope := input.planScope
 	globalScope := Scope{scope: "global"}
 	unified := input.planView.IncludesEntryPresentation()
@@ -1010,6 +1108,7 @@ func planPreset(current Layout, recommendation Recommendation, released Released
 	hostLabel := ParseLabel(host.host)
 
 	var changes []PlanChange
+	var timelineChanges []TimelinePlanChange
 	for _, presetBucket := range preset.presetSheet.sheet {
 		region := presetBucket.location.key
 		targetLoc := Location{scope: targetScope, key: region}
@@ -1068,6 +1167,11 @@ func planPreset(current Layout, recommendation Recommendation, released Released
 				continue
 			}
 			id := presetEntry.key
+			targetVis := presetEntry.presentation.visibility
+			if current.timeline.adoption.IsAdopted() && catalog.isLegacyFoldEntry(region, id) {
+				timelineChanges = append(timelineChanges, planTimelineLegacyFold(current, recommendation, targetVis)...)
+				continue
+			}
 			writeScope := targetScope
 			if preset.isGlobalEntry(id) {
 				writeScope = globalScope
@@ -1083,7 +1187,6 @@ func planPreset(current Layout, recommendation Recommendation, released Released
 			}
 			target := Target{location: loc, key: opt.Some(id)}
 			choices := recommendation.choicesFor(target)
-			targetVis := presetEntry.presentation.visibility
 			if !choices.allowsVisibility(visibilityOf(targetVis)) {
 				continue
 			}
@@ -1175,7 +1278,209 @@ func planPreset(current Layout, recommendation Recommendation, released Released
 			})
 		}
 	}
-	return changes
+	return changes, timelineChanges
+}
+
+func timelinePlanKey(class TimelineClass) PlanKey {
+	return PlanKey{planKey: "timeline:" + class.timelineClass + ":position"}
+}
+
+// legacyTimelineFoldClasses mirrors the seven historical fold classes in contract order (matching LegacyFoldPresetBucket).
+func legacyTimelineFoldClasses() []TimelineClass {
+	raw := []string{
+		"supervision", "conversation_relay", "patrol_followup", "scheduled_task",
+		"settled_approval", "extension_info", "task_done_notice",
+	}
+	out := make([]TimelineClass, 0, len(raw))
+	for _, id := range raw {
+		out = append(out, TimelineClass{timelineClass: id})
+	}
+	return out
+}
+
+func timelinePositionInView(view TimelineView, class TimelineClass) TimelinePosition {
+	for _, placement := range view.timelineView {
+		if placement.class == class {
+			return placement.position
+		}
+	}
+	return TimelinePosition{}
+}
+
+func hasTimelinePositionOverride(timeline Timeline, scope Scope, class TimelineClass) bool {
+	for _, layerScope := range scope.layers() {
+		bucket := timeline.at(timeline.overrides, layerScope)
+		if !bucket.entry(class).position.IsNone() {
+			return true
+		}
+	}
+	return false
+}
+
+func planTimelineLegacyFold(current Layout, recommendation Recommendation, targetVis opt.Option[Visibility]) []TimelinePlanChange {
+	var targetPos TimelinePosition
+	targetVis.Match(func(vis Visibility) {
+		switch vis.visibility {
+		case "hidden":
+			targetPos = TimelinePosition{timelinePosition: "inside"}
+		case "pinned":
+			targetPos = TimelinePosition{timelinePosition: "outside"}
+		}
+	}, func() {})
+	if !targetPos.known() {
+		return nil
+	}
+	globalScope := Scope{scope: "global"}
+	view, failure := outcome.Unpack(ProjectTimeline(current.timeline, recommendation.timeline, globalScope))
+	if failure != nil {
+		return nil
+	}
+	var out []TimelinePlanChange
+	for _, class := range legacyTimelineFoldClasses() {
+		curPos := timelinePositionInView(view, class)
+		if curPos == targetPos {
+			continue
+		}
+		curOpt := opt.None[TimelinePosition]()
+		if curPos.known() {
+			curOpt = opt.Some(curPos)
+		}
+		state := PlanStateUpdate()
+		if hasTimelinePositionOverride(current.timeline, globalScope, class) {
+			state = PlanStateOverrides()
+		} else if curOpt.IsNone() {
+			state = PlanStateNew()
+		}
+		out = append(out, TimelinePlanChange{
+			timelineChangeKey:        timelinePlanKey(class),
+			timelineChangeClass:      class,
+			timelineChangeWriteScope: globalScope,
+			timelineChangeCurrent:    curOpt,
+			timelineChangeTarget:     targetPos,
+			timelineChangeState:      state,
+			timelineChangePreset:     planTrue(),
+		})
+	}
+	return out
+}
+
+func planTimelineRecommendation(current Layout, recommendation Recommendation, scope Scope) []TimelinePlanChange {
+	if !current.timeline.adoption.IsAdopted() {
+		return nil
+	}
+	if len(recommendation.timeline.baseline) == 0 && len(recommendation.timeline.defaults) == 0 {
+		return nil
+	}
+	view, failure := outcome.Unpack(ProjectTimeline(current.timeline, recommendation.timeline, scope))
+	if failure != nil {
+		return nil
+	}
+	layers := scope.layers()
+	var out []TimelinePlanChange
+	for _, class := range NewTimelineClassCatalog().timelineClassCatalog {
+		var recPos TimelinePosition
+		for _, entry := range recommendation.timeline.defaults {
+			if entry.class == class {
+				entry.position.Match(func(p TimelinePosition) { recPos = p }, func() {})
+			}
+		}
+		for _, layerScope := range layers {
+			bucket := timelineBucketFrom(recommendation.timeline.baseline, layerScope)
+			bucket.entry(class).position.Match(func(p TimelinePosition) { recPos = p }, func() {})
+		}
+		if !recPos.known() {
+			continue
+		}
+		curPos := timelinePositionInView(view, class)
+		if curPos == recPos {
+			continue
+		}
+		curOpt := opt.None[TimelinePosition]()
+		if curPos.known() {
+			curOpt = opt.Some(curPos)
+		}
+		state := PlanStateUpdate()
+		if hasTimelinePositionOverride(current.timeline, scope, class) {
+			state = PlanStateOverrides()
+		} else if curOpt.IsNone() {
+			state = PlanStateNew()
+		}
+		out = append(out, TimelinePlanChange{
+			timelineChangeKey:        timelinePlanKey(class),
+			timelineChangeClass:      class,
+			timelineChangeWriteScope: scope,
+			timelineChangeCurrent:    curOpt,
+			timelineChangeTarget:     recPos,
+			timelineChangeState:      state,
+			timelineChangePreset:     planFalse(),
+		})
+	}
+	return out
+}
+
+func applyTimelinePlanChange(layout *Layout, recommendation Recommendation, change TimelinePlanChange) {
+	scope := change.timelineChangeWriteScope
+	class := change.timelineChangeClass
+	target := change.timelineChangeTarget
+
+	if change.timelineChangePreset.on() {
+		bucket := layout.timeline.at(layout.timeline.overrides, scope)
+		entry := bucket.entry(class)
+		entry.position = opt.Some(target)
+		bucket.entries = withTimelineEntry(entry, bucket.entries)
+		layout.timeline.overrides = layout.timeline.withBucket(layout.timeline.overrides, bucket)
+		return
+	}
+
+	// Recommendation change: update baseline at write scope and reconcile exact/ancestor overrides so target takes effect.
+	baseBucket := layout.timeline.at(layout.timeline.baseline, scope)
+	baseEntry := baseBucket.entry(class)
+	baseEntry.position = opt.Some(target)
+	baseBucket.entries = withTimelineEntry(baseEntry, baseBucket.entries)
+	layout.timeline.baseline = layout.timeline.withBucket(layout.timeline.baseline, baseBucket)
+
+	clearExactTimelinePositionOverride(&layout.timeline, scope, class)
+	view, failure := outcome.Unpack(ProjectTimeline(layout.timeline, recommendation.timeline, scope))
+	if failure != nil {
+		return
+	}
+	if timelinePositionInView(view, class) != target {
+		ovBucket := layout.timeline.at(layout.timeline.overrides, scope)
+		ovEntry := ovBucket.entry(class)
+		ovEntry.position = opt.Some(target)
+		ovBucket.entries = withTimelineEntry(ovEntry, ovBucket.entries)
+		layout.timeline.overrides = layout.timeline.withBucket(layout.timeline.overrides, ovBucket)
+	}
+}
+
+func clearExactTimelinePositionOverride(timeline *Timeline, scope Scope, class TimelineClass) {
+	bucket := timeline.at(timeline.overrides, scope)
+	entry := bucket.entry(class)
+	if entry.position.IsNone() {
+		return
+	}
+	entry.position = opt.None[TimelinePosition]()
+	bucket.entries = withTimelineEntry(entry, bucket.entries)
+	timeline.overrides = timeline.withBucket(timeline.overrides, bucket)
+}
+
+func timelinesEqual(a, b Timeline) bool {
+	if a.adoption != b.adoption {
+		return false
+	}
+	return timelineBucketsEqual(a.baseline, b.baseline) && timelineBucketsEqual(a.overrides, b.overrides)
+}
+
+func timelineBucketsEqual(a, b []TimelineBucket) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].scope != b[i].scope || a[i].scene != b[i].scene || !slices.Equal(a[i].entries, b[i].entries) {
+			return false
+		}
+	}
+	return true
 }
 
 type reorderGroupKey struct {
@@ -1725,7 +2030,7 @@ func entriesEqual(a, b Entry) bool {
 	return ba.group == bb.group && slices.Equal(ba.hosts, bb.hosts)
 }
 
-func computePlanDigest(layout Layout, recommendation Recommendation, input PlanInput, changes []PlanChange) PlanDigest {
+func computePlanDigest(layout Layout, recommendation Recommendation, input PlanInput, changes []PlanChange, timelineChanges []TimelinePlanChange) PlanDigest {
 	var buf bytes.Buffer
 	writeField(&buf, "ui_placements_plan_v1")
 	writeField(&buf, layout.owner.kind.kind)
@@ -1753,6 +2058,15 @@ func computePlanDigest(layout Layout, recommendation Recommendation, input PlanI
 		writeField(&buf, change.changeState.planState)
 		writePlanValue(&buf, change.changeCurrent)
 		writePlanValue(&buf, change.changeTarget)
+	}
+	writeField(&buf, strconv.Itoa(len(timelineChanges)))
+	for _, change := range timelineChanges {
+		writeField(&buf, change.timelineChangeKey.planKey)
+		writeField(&buf, change.timelineChangeClass.timelineClass)
+		writeField(&buf, change.timelineChangeWriteScope.scope)
+		writeField(&buf, change.timelineChangeState.planState)
+		writeOptTimelinePosition(&buf, change.timelineChangeCurrent)
+		writeField(&buf, change.timelineChangeTarget.timelinePosition)
 	}
 	return PlanDigest{planDigest: sha256Hex(buf.Bytes())}
 }

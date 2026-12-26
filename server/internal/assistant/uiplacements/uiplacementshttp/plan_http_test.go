@@ -536,3 +536,132 @@ func TestPlanHTTPNegotiatedViewIsolationAndRejections(t *testing.T) {
 		t.Fatalf("413 must leave original stored record untouched")
 	}
 }
+
+func TestPlanHTTPCompactFocusPostTakeoverTimelineChangesAndUndo(t *testing.T) {
+	store := &platformtest.MemStore{}
+	bridgeWriteCalls := 0
+	bridge := NewBackgroundActivityBridge(
+		func(context.Context) (bool, error) { return false, nil },
+		func(context.Context, bool) error { bridgeWriteCalls++; return nil },
+	)
+	var events []assistantwire.UIPlacementInvalidation
+	mux := http.NewServeMux()
+	Routes(muxBinder(mux), "carrier", func() Store { return store }, func(_ context.Context, ev assistantwire.UIPlacementInvalidation) {
+		events = append(events, ev)
+	}, UpgradeBaseline, WithReleasedCatalog(newTestReleasedCatalogSource()), WithPlanCatalogSource(newTestPlanCatalogSource()), WithBackgroundActivityBridge(bridge))
+
+	// Initialize public row, then adopt timeline via stored layout update with global override setting
+	// supervision and patrol_followup to outside (while other legacy fold classes default to inside).
+	query := "?view=" + assistantwire.CapabilityUIPlacementsEntryPresentationV1 + "&timeline=1"
+	state := response[assistantwire.UIPlacementState](t, uiPlacementRequest(mux, http.MethodGet, assistantwire.UIPlacementsPath+query, "home-hub", "full", nil), http.StatusOK)
+	key := settingKey(state.Layout.Owner)
+	var raw map[string]any
+	var rawBytes json.RawMessage
+	if found, err := store.Setting(context.Background(), key, &rawBytes); err != nil || !found {
+		t.Fatalf("read stored row: found=%v err=%v", found, err)
+	}
+	if err := json.Unmarshal(rawBytes, &raw); err != nil {
+		t.Fatal(err)
+	}
+	raw["timeline"] = map[string]any{
+		"adopted":  true,
+		"baseline": []any{},
+		"overrides": []any{
+			map[string]any{
+				"scope": "global",
+				"entries": []any{
+					map[string]any{"class_id": "supervision", "position": "outside"},
+					map[string]any{"class_id": "patrol_followup", "position": "outside"},
+				},
+			},
+		},
+	}
+	updatedBytes, err := json.Marshal(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.UpdateSetting(context.Background(), key, func(json.RawMessage) (json.RawMessage, error) {
+		return updatedBytes, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	planURL := assistantwire.UIPlacementsPlanPath + "?scope=web:regular&source=preset&preset=compact_focus&view=" + assistantwire.CapabilityUIPlacementsEntryPresentationV1 + "&timeline=1"
+	plan := response[assistantwire.UIPlacementPlan](t, uiPlacementRequest(mux, http.MethodGet, planURL, "home-hub", "full", nil), http.StatusOK)
+	for _, change := range plan.Changes {
+		if change.ID == messageBackgroundActivity {
+			t.Fatalf("post-takeover compact_focus must not emit legacy background-activity in changes: %+v", change)
+		}
+	}
+	if len(plan.TimelineChanges) == 0 {
+		t.Fatalf("expected non-empty timeline_changes after timeline adoption")
+	}
+	var supKey string
+	for _, tc := range plan.TimelineChanges {
+		if tc.ClassID == assistantwire.UIPlacementTimelineClassIDSupervision {
+			supKey = tc.Key
+			if tc.WriteScope != "global" || tc.Current != assistantwire.UIPlacementTimelinePositionOutside || tc.Target != assistantwire.UIPlacementTimelinePositionInside || tc.State != assistantwire.UIPlacementPlanChangeStateOverrides {
+				t.Fatalf("unexpected supervision timeline change: %+v", tc)
+			}
+		}
+	}
+	if supKey == "" || len(plan.Changes) == 0 {
+		t.Fatalf("expected both region changes and supervision timeline change, got supKey=%q changes=%d", supKey, len(plan.Changes))
+	}
+
+	// Apply one region change and one timeline change atomically in a single apply_plan PATCH.
+	patchBody, _ := json.Marshal(assistantwire.UIPlacementPatch{
+		Owner:    plan.Owner,
+		Revision: plan.Revision,
+		Operations: []assistantwire.UIPlacementOp{{
+			Op:         assistantwire.UIPlacementOpApplyPlan,
+			Revision:   plan.Revision,
+			PlanDigest: plan.PlanDigest,
+			Scope:      plan.Scope,
+			Source:     &plan.Source,
+			Selected:   []string{plan.Changes[0].Key, supKey},
+		}},
+	})
+	receipt := response[assistantwire.UIPlacementReceipt](t, uiPlacementRequest(mux, http.MethodPatch, assistantwire.UIPlacementsPath+query, "home-hub", "full", patchBody), http.StatusOK)
+	if bridgeWriteCalls != 0 {
+		t.Fatalf("post-takeover timeline_changes apply_plan must not invoke legacy backgroundActivity bridge, got %d calls", bridgeWriteCalls)
+	}
+	if receipt.ProtectedUndo == nil || receipt.ProtectedUndo.PresetID != CompactFocusPresetID {
+		t.Fatalf("expected compact_focus protected_undo, got %+v", receipt.ProtectedUndo)
+	}
+	if len(events) != 1 || !slices.Contains(events[0].Scopes, "global") || !slices.Contains(events[0].Scopes, "web:regular") {
+		t.Fatalf("expected single invalidation covering global and web:regular, got %+v", events)
+	}
+
+	// Verify supervision is now inside at global on re-read, and re-plan no longer proposes supervision.
+	afterPlan := response[assistantwire.UIPlacementPlan](t, uiPlacementRequest(mux, http.MethodGet, planURL, "home-hub", "full", nil), http.StatusOK)
+	for _, tc := range afterPlan.TimelineChanges {
+		if tc.ClassID == assistantwire.UIPlacementTimelineClassIDSupervision {
+			t.Fatalf("supervision should be converged to inside after apply_plan, still got %+v", tc)
+		}
+	}
+
+	// Single-slot undo restores both region layout and timeline overrides atomically.
+	undoBody, _ := json.Marshal(assistantwire.UIPlacementPatch{
+		Owner:    plan.Owner,
+		Revision: receipt.Layout.Revision,
+		Operations: []assistantwire.UIPlacementOp{{
+			Op:       assistantwire.UIPlacementOpUndoGroupedAdoption,
+			Revision: receipt.Layout.Revision,
+		}},
+	})
+	undoReceipt := response[assistantwire.UIPlacementReceipt](t, uiPlacementRequest(mux, http.MethodPatch, assistantwire.UIPlacementsPath+query, "home-hub", "full", undoBody), http.StatusOK)
+	if undoReceipt.ProtectedUndo != nil {
+		t.Fatalf("expected protected_undo cleared after undo, got %+v", undoReceipt.ProtectedUndo)
+	}
+	revertedPlan := response[assistantwire.UIPlacementPlan](t, uiPlacementRequest(mux, http.MethodGet, planURL, "home-hub", "full", nil), http.StatusOK)
+	foundSupervisionAgain := false
+	for _, tc := range revertedPlan.TimelineChanges {
+		if tc.ClassID == assistantwire.UIPlacementTimelineClassIDSupervision && tc.Current == assistantwire.UIPlacementTimelinePositionOutside {
+			foundSupervisionAgain = true
+		}
+	}
+	if !foundSupervisionAgain {
+		t.Fatalf("undo_grouped_adoption must restore pre-plan timeline override for supervision, got %+v", revertedPlan.TimelineChanges)
+	}
+}
