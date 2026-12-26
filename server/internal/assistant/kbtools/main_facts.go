@@ -58,7 +58,7 @@ func (c *Component) MainFacts(ctx context.Context, query string, screen func(con
 	if !ok || !reader.PrimaryMemoryConfigured() || c.host.OutwardReader(ctx) || ctx.Err() != nil {
 		return nil
 	}
-	if len(query) > 2048 || !memoryQueryAllowed(query) || skipFactTurn(query) {
+	if len(query) > 2048 || !memoryQueryAllowed(query) || skipFactTurn(query) || kb.AutomatedStatus(query) {
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, mainFactTimeout)

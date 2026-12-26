@@ -795,3 +795,24 @@ func TestMainFactsProjectSummary(t *testing.T) {
 		t.Fatalf("project applicability: %+v", facts)
 	}
 }
+
+func TestMainFactsSkipsAutomatedStatusBeforeScreenAndRecall(t *testing.T) {
+	reads, screens := 0, 0
+	c := NewWithSync(newHost(t), semanticReadFunc(func(wire.MemoryEntriesParams, bool) []wire.MemoryEntriesResult {
+		reads++
+		return nil
+	}))
+	screen := func(context.Context, string) bool {
+		screens++
+		return true
+	}
+	for _, q := range []string{"Post-deploy health check abc1234 errors=0", "Read-only monitoring errors=0, no automatic rollback"} {
+		if got := c.MainFacts(t.Context(), q, screen); len(got) != 0 || reads != 0 || screens != 0 {
+			t.Fatalf("facts=%d reads=%d screens=%d", len(got), reads, screens)
+		}
+	}
+	c.MainFacts(t.Context(), "Why did monitoring report errors=2?", screen)
+	if reads != 1 || screens != 1 {
+		t.Fatalf("ordinary question: reads=%d screens=%d", reads, screens)
+	}
+}
