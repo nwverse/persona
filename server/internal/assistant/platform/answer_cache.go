@@ -79,14 +79,15 @@ func (c *AnswerCache[T]) GetOrFetch(
 	cacheable func(T) bool,
 	aliases func(T) []string,
 	fetch func(context.Context) (T, error),
-) (T, error) {
+) (val T, err error) {
 	var zero T
-	machine, _, _ := strings.Cut(flightKey, "\x00")
-	ctx, stop := InTime(ctx, machine)
-	defer stop()
 	if err := ctx.Err(); err != nil {
 		return zero, err
 	}
+	machine, _, _ := strings.Cut(flightKey, "\x00")
+	ctx, stop := InTime(ctx, machine)
+	defer stop()
+	defer func() { Waited(ctx, machine, err) }()
 	ts := now()
 	c.mu.Lock()
 	if cacheKey != "" {
@@ -97,6 +98,10 @@ func (c *AnswerCache[T]) GetOrFetch(
 			}
 			delete(c.entries, cacheKey)
 		}
+	}
+	if err := ctx.Err(); err != nil { // no time to wait for it
+		c.mu.Unlock()
+		return zero, err
 	}
 	f, joined := c.inFlight[flightKey]
 	if joined {
@@ -147,7 +152,6 @@ func (c *AnswerCache[T]) GetOrFetch(
 		if last {
 			cancel()
 		}
-		GaveUp(ctx, machine)
 		return zero, ctx.Err()
 	}
 }

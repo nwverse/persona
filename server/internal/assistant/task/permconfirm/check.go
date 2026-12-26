@@ -148,7 +148,7 @@ func AskComputersAhead(ctx context.Context, logf func(string, ...any), machines 
 				}
 			}()
 			defer rpc.CatchHandlerPanic("asking a computer ahead", &err)
-			if ask(ahead, machine); ahead.Err() != nil {
+			if ask(ahead, machine); platform.Missed(ctx, machine) {
 				platform.PassOver(ctx, machine)
 			}
 		})

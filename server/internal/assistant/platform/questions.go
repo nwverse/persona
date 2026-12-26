@@ -1,7 +1,6 @@
 package platform
 
 import (
-	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -28,9 +27,10 @@ type Questions struct {
 const (
 	// answerKept is how long an answer serves the card's next check.
 	answerKept = time.Minute
-	// lastMoment is what a question still gets when the check's time is over: enough for an answer that is kept or for a
-	// computer that is well, so that one computer's silence does not make the others look silent too.
-	lastMoment = 250 * time.Millisecond
+	// lastMoment is what a question still gets when the check's time is over: enough for a computer that is well, so that
+	// one computer's silence does not make the others look silent too. All of them together get at most lastMoments.
+	lastMoment  = 250 * time.Millisecond
+	lastMoments = time.Second
 	// questionLimit ends a question that nobody waits for any more: the longest that one of a card's questions had.
 	questionLimit = 15 * time.Second
 )
@@ -71,7 +71,7 @@ type checkClock struct {
 	extraEnd time.Time
 	owed     bool     // an extra answer was not waited for to its end
 	missed   []string // computers that did not say in time something that the check needs
-	passed   []string // those among them that it no longer waits for (PassOver)
+	passed   []string // those among them that get no more time (PassOver)
 }
 
 type (
@@ -79,6 +79,7 @@ type (
 	clockKey     struct{}
 	extraKey     struct{}
 	revisionKey  struct{}
+	lastKey      struct{} // the wait is a last moment
 )
 
 // WithQuestions is ctx for a check that asks through q and waits for computers until limit is over, and for answers it
@@ -95,28 +96,34 @@ func clockOf(ctx context.Context) *checkClock {
 // InCheck: ctx belongs to a check whose time is running.
 func InCheck(ctx context.Context) bool { return clockOf(ctx) != nil }
 
-// InTime is ctx for waiting for machine: in a check it ends when the check may wait no longer, after the last moment
-// that every question gets. A computer that was passed over gets only that moment. Whoever gives up waiting says so
-// (GaveUp).
+// InTime is ctx for waiting for machine: in a check it ends when the check may wait no longer. A question that comes at
+// the end or later gets a last moment. A computer that was passed over gets no time, only what is kept of its answers.
+// Whoever waits says how it ended (Waited).
 func InTime(ctx context.Context, machine string) (context.Context, context.CancelFunc) {
 	c := clockOf(ctx)
 	if c == nil {
 		return ctx, func() {}
 	}
-	left := time.Until(c.end)
 	c.mu.Lock()
-	if slices.Contains(c.passed, machine) {
-		left = 0
-	}
+	passed := slices.Contains(c.passed, machine)
 	c.mu.Unlock()
-	return context.WithTimeout(ctx, max(left, lastMoment))
+	left := time.Until(c.end)
+	switch {
+	case passed:
+		left = 0
+	case left < lastMoment:
+		left = min(lastMoment, time.Until(c.end.Add(lastMoments)))
+		ctx = context.WithValue(ctx, lastKey{}, true)
+	}
+	return context.WithTimeout(ctx, left)
 }
 
-// GaveUp says that the check went on without machine's answer because the time of ctx, for waiting for it, was over. An
-// answer that the check can do without may still change it (Owed); with any other, the computer did not answer.
-func GaveUp(ctx context.Context, machine string) {
+// Waited says how the wait for machine under ctx (InTime) ended. When it was for want of time, the computer did not
+// answer: the check names it, and passes it over if it had its last moment. An answer that the check can do without may
+// still change it (Owed).
+func Waited(ctx context.Context, machine string, err error) {
 	c := clockOf(ctx)
-	if c == nil || !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+	if c == nil || !errors.Is(err, context.DeadlineExceeded) {
 		return
 	}
 	if extra, _ := ctx.Value(extraKey{}).(bool); extra {
@@ -125,7 +132,14 @@ func GaveUp(ctx context.Context, machine string) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.missed = add(c.missed, machine)
+	if c.missed = add(c.missed, machine); ctx.Value(lastKey{}) != nil {
+		c.passed = add(c.passed, machine)
+	}
+}
+
+// Missed: machine did not say in time something that the check needs.
+func Missed(ctx context.Context, machine string) bool {
+	return slices.Contains(Unanswered(ctx), machine)
 }
 
 // PassOver says that the check no longer waits for machine, which did not answer in the time it had.
@@ -218,7 +232,7 @@ func Owed(ctx context.Context) bool {
 
 // Ask puts a question to machine through the check that ctx belongs to; ask sends it. false: ctx belongs to no check, or
 // the question is not one that a check bounds (timed), and nothing was asked.
-func Ask(ctx context.Context, machine, method string, params, out any, ask func(ctx context.Context, machine, method string, params, out any) error) (bool, error) {
+func Ask(ctx context.Context, machine, method string, params, out any, ask func(ctx context.Context, machine, method string, params, out any) error) (asked bool, err error) {
 	q, _ := ctx.Value(questionsKey{}).(*Questions)
 	if q == nil || !timed(method) {
 		return false, nil
@@ -229,17 +243,9 @@ func Ask(ctx context.Context, machine, method string, params, out any, ask func(
 	}
 	ctx, cancel := InTime(ctx, machine)
 	defer cancel()
+	defer func() { Waited(ctx, machine, err) }()
 	revision, _ := ctx.Value(revisionKey{}).(string)
 	key := machine + "\x00" + method + "\x00" + string(body) + "\x00" + revision
-	c := clockOf(ctx)
-	hopeless := func() bool { // the check's time is over, and this computer has said nothing in it
-		if c == nil || time.Now().Before(c.end) {
-			return false
-		}
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		return slices.Contains(c.missed, machine)
-	}
 	q.mu.Lock()
 	if q.count++; !shared(method) {
 		key += "\x00" + strconv.Itoa(q.count)
@@ -250,12 +256,11 @@ func Ask(ctx context.Context, machine, method string, params, out any, ask func(
 		}
 	}
 	it := q.sent[key]
-	if (it == nil || !it.over()) && (ctx.Err() != nil || hopeless()) { // too late to ask, or to wait again
-		q.mu.Unlock()
-		GaveUp(ctx, machine)
-		return true, cmp.Or(ctx.Err(), context.DeadlineExceeded)
-	}
 	if it == nil {
+		if ctx.Err() != nil { // too late to ask
+			q.mu.Unlock()
+			return true, ctx.Err()
+		}
 		it = &question{done: make(chan struct{})}
 		if q.sent == nil {
 			q.sent = map[string]*question{}
@@ -270,7 +275,6 @@ func Ask(ctx context.Context, machine, method string, params, out any, ask func(
 		select {
 		case <-it.done:
 		case <-ctx.Done():
-			GaveUp(ctx, machine)
 			return true, ctx.Err()
 		}
 	}

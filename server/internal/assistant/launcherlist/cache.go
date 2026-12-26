@@ -285,12 +285,13 @@ func fetchTimeout(ctx context.Context, syncTimeout time.Duration) time.Duration 
 
 // Read shares node reads by machine and host into out. Ordinary reads can serve a stale answer
 // while a refresh runs or a recent failure delays retrying. Explicit refreshes and bypass reads ask the node directly.
-func (c *Cache) Read(ctx context.Context, h Host, machine string, opts ReadOpts, out any) error {
-	ctx, stop := platform.InTime(ctx, machine)
-	defer stop()
+func (c *Cache) Read(ctx context.Context, h Host, machine string, opts ReadOpts, out any) (err error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	ctx, stop := platform.InTime(ctx, machine)
+	defer stop()
+	defer func() { platform.Waited(ctx, machine, err) }()
 	cacheMachine := h.Canonical(machine)
 	if cacheMachine == "" {
 		cacheMachine = machine
@@ -345,6 +346,10 @@ func (c *Cache) Read(ctx context.Context, h Host, machine string, opts ReadOpts,
 		if stale {
 			return unmarshal(raw, out)
 		}
+		return err
+	}
+	if err := ctx.Err(); err != nil && !stale { // no time to wait for it
+		c.mu.Unlock()
 		return err
 	}
 	f := c.flights[key]
@@ -467,7 +472,6 @@ func (c *Cache) Read(ctx context.Context, h Host, machine string, opts ReadOpts,
 			}
 		}
 		c.mu.Unlock()
-		platform.GaveUp(ctx, machine)
 		return ctx.Err()
 	}
 }

@@ -41,5 +41,12 @@ func TestABriefUsageRead(t *testing.T) {
 		if n := read(0); n != 2 || behind != 1 || time.Since(start) != 4*time.Second {
 			t.Errorf("a fresh answer: %d accounts after %s, behind %d", n, time.Since(start), behind)
 		}
+		refreshed := make(chan struct{})
+		go func() { defer close(refreshed); _, _ = u.refreshNow(t.Context(), sources) }()
+		synctest.Wait()
+		if n := read(6 * time.Second); n != 2 || time.Since(start) != 4*time.Second {
+			t.Errorf("during a Refresh now: %d accounts after %s", n, time.Since(start))
+		}
+		<-refreshed
 	})
 }

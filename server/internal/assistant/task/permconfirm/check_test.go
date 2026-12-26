@@ -13,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/nodeproto"
 )
 
 func named(_ context.Context, machine string) string { return strings.ToUpper(machine) }
@@ -152,6 +153,7 @@ func TestAskComputersAhead(t *testing.T) {
 				wait, stop := platform.InTime(ctx, machine)
 				defer stop()
 				<-wait.Done()
+				platform.Waited(wait, machine, wait.Err())
 				return
 			}
 			_, _ = platform.Ask(ctx, machine, assistantwire.DeviceLaunchersList, nil, nil, func(ctx context.Context, machine, _ string, _, _ any) error {
@@ -171,13 +173,120 @@ func TestAskComputersAhead(t *testing.T) {
 		for _, machine := range []string{"busy", "dead", "a", "b", "c", "dead"} {
 			ask(ctx, machine)
 		}
-		if took := time.Since(start) - placeTime; took > time.Second {
+		if took := time.Since(start) - placeTime; took > 0 {
 			t.Errorf("then one by one: %s", took)
 		}
 		if got := platform.Unanswered(ctx); !slices.Equal(got, []string{"busy", "dead"}) {
 			t.Errorf("unanswered: %v", got)
 		}
 		AskComputersAhead(t.Context(), t.Logf, []string{"a", "b"}, func(context.Context, string) { t.Error("asked ahead outside a check") })
+		synctest.Sleep(time.Minute)
+	})
+}
+
+func answer(after time.Duration) func(ctx context.Context, machine, method string, params, out any) error {
+	return func(ctx context.Context, _, _ string, _, out any) error {
+		answered := time.After(after)
+		if after < 0 {
+			answered = nil
+		}
+		select {
+		case <-answered:
+			return json.Unmarshal([]byte(`"yes"`), out)
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+// The owner presses "Check again" while the question of the check before is still open. It ends during this one, and the
+// computer is named again, whoever asked the question.
+func TestCheckAgainNamesTheComputerAgain(t *testing.T) {
+	for name, read := range map[string]func(ctx context.Context) error{
+		"asked directly": func(ctx context.Context) error {
+			_, err := platform.Ask(ctx, "box", "workspace.scratch.prepare", nil, nil, answer(-1))
+			return err
+		},
+		"through the folders' cache": func(ctx context.Context) error {
+			var folders platform.AnswerCache[string]
+			_, err := folders.GetOrFetch(ctx, time.Now, "box\x00/code", "box\x00/code", 12*time.Second, nil, nil, func(ctx context.Context) (string, error) {
+				_, err := platform.Ask(ctx, "box", "worktree.status", nil, nil, answer(-1))
+				return "", err
+			})
+			return err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var c Checks
+				for range 2 {
+					review, err := c.Preview(t.Context(), "a", false, named, func(ctx context.Context) (assistantwire.PlanPermissionReview, error) {
+						if read(ctx) == nil {
+							t.Error("it answered")
+						}
+						return assistantwire.PlanPermissionReview{}, nil
+					})
+					if err != nil || !slices.Equal(review.Unanswered, []string{"BOX"}) {
+						t.Errorf("%v, unanswered %v", err, review.Unanswered)
+					}
+					synctest.Sleep(time.Second)
+				}
+				synctest.Sleep(time.Minute)
+			})
+		})
+	}
+}
+
+// Computers that say all that is needed in time are not passed over because the models, or the usage of some other
+// computer, take longer. A start waits for those too, and then still has time for the folder.
+func TestExtraAnswersPassNobodyOver(t *testing.T) {
+	for name, extra := range map[string]func(ctx context.Context, machine string){
+		"models": func(ctx context.Context, machine string) {
+			ctx, cancel := platform.Extra(ctx, 10*time.Second)
+			defer cancel()
+			_, _ = platform.Ask(ctx, machine, assistantwire.DeviceLaunchersModels, nil, nil, answer(-1))
+		},
+		"usage": func(ctx context.Context, _ string) {
+			left, _ := platform.ExtraLeft(ctx)
+			ctx, cancel := context.WithTimeout(ctx, left)
+			defer cancel()
+			<-ctx.Done()
+			platform.Owe(ctx)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var c Checks
+				ctx := c.Start(t.Context(), "a")
+				AskComputersAhead(ctx, t.Logf, []string{"a", "b"}, func(ctx context.Context, machine string) {
+					_, _ = platform.Ask(ctx, machine, assistantwire.DeviceLaunchersList, nil, nil, answer(400*time.Millisecond))
+					extra(ctx, machine)
+				})
+				var folder string
+				_, err := platform.Ask(ctx, "a", nodeproto.MethodWorkspaceScratchPrepare, nil, &folder, answer(2*time.Second))
+				if err != nil || folder != "yes" || len(platform.Unanswered(ctx)) > 0 || !platform.Owed(ctx) {
+					t.Errorf("the folder: %q, %v; unanswered %v", folder, err, platform.Unanswered(ctx))
+				}
+				synctest.Sleep(time.Minute)
+			})
+		})
+	}
+}
+
+// A computer that is quick with everything but one question is still asked the rest, to the end.
+func TestOneSlowAnswerDoesNotSilenceTheRest(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var c Checks
+		ctx := c.Start(t.Context(), "a")
+		for range 2 {
+			own, cancel := context.WithTimeout(ctx, 8*time.Second)
+			_, _ = platform.Ask(own, "box", "launchers.own_service", nil, nil, answer(-1))
+			cancel()
+		}
+		var id string
+		if _, err := platform.Ask(ctx, "box", "git.status", nil, &id, answer(10*time.Millisecond)); err != nil || id != "yes" {
+			t.Errorf("%q, %v", id, err)
+		}
 		synctest.Sleep(time.Minute)
 	})
 }

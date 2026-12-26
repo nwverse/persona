@@ -2,6 +2,7 @@ package models
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -127,4 +128,31 @@ func TestADroppedLauncherListIsAskedForAgain(t *testing.T) {
 	read(1)
 	c.InvalidateLauncherListCache("box")
 	read(2)
+}
+
+// Whether a computer has a service of its own is remembered for everyone, also that it did not say so in the time that
+// this question has. A check that ends before that, or whose page went away, leaves what is known as it is.
+func TestACheckDoesNotForgetAnOwnService(t *testing.T) {
+	_, h := newRoleLaunchComponent(t)
+	known := OwnSeen{St: proto.OwnServiceState{Agent: "claude", Known: true, Own: true}, At: time.Now().Add(-time.Hour)}
+	h.HandleCalls(func(ctx context.Context, _, _ string, _ any) (any, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	})
+	host := New(&inACheck{roleLaunchTestHost: h})
+	host.models.Own = map[string]OwnSeen{"box/claude": known}
+	var q platform.Questions
+	check := platform.WithQuestions(t.Context(), &q, 0, 0)
+	if st := host.OwnService(check, "box", "claude"); !st.Own || host.models.Own["box/claude"].At != known.At {
+		t.Errorf("the check's time was over: %+v, kept %+v", st, host.models.Own["box/claude"])
+	}
+	page, leave := context.WithCancel(platform.WithQuestions(t.Context(), &q, time.Minute, 0))
+	leave()
+	if st := host.OwnService(page, "box", "claude"); !st.Own || host.models.Own["box/claude"].At != known.At {
+		t.Errorf("the page went away: %+v, kept %+v", st, host.models.Own["box/claude"])
+	}
+	h.HandleCalls(func(context.Context, string, string, any) (any, error) { return nil, errors.New("unknown method") })
+	if st := host.OwnService(platform.WithQuestions(t.Context(), &q, time.Minute, 0), "box", "claude"); st.Own || host.models.Own["box/claude"].At == known.At {
+		t.Errorf("an older node said that it cannot tell: %+v", st)
+	}
 }

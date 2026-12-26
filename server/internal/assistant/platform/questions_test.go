@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -113,7 +114,7 @@ func TestTheCheckEndsInItsTime(t *testing.T) {
 				}
 			}
 		}
-		if time.Since(start) != 10*time.Second+lastMoment || c.asked.Load() != 4 { // the one that took the time, one more, and two that are answered
+		if time.Since(start) != 10*time.Second+2*lastMoment || c.asked.Load() != 5 { // each silent one gets one last moment
 			t.Errorf("took %s, asked %d questions", time.Since(start), c.asked.Load())
 		}
 		if got := Unanswered(ctx); !slices.Equal(got, []string{"dead", "slow"}) {
@@ -123,7 +124,7 @@ func TestTheCheckEndsInItsTime(t *testing.T) {
 			t.Error("the check itself ended too: what it reads from the database would fail")
 		}
 		synctest.Sleep(3 * time.Second)
-		if got, err := c.question(WithQuestions(t.Context(), &q, 10*time.Second, time.Second), "slow", listed); got != "slow "+listed || err != nil || c.asked.Load() != 4 {
+		if got, err := c.question(WithQuestions(t.Context(), &q, 10*time.Second, time.Second), "slow", listed); got != "slow "+listed || err != nil || c.asked.Load() != 5 {
 			t.Errorf("the late answer: %q, %v, asked %d questions", got, err, c.asked.Load())
 		}
 		synctest.Sleep(questionLimit) // nobody waits for the dead one, and it ends
@@ -256,7 +257,7 @@ func TestAComputerPassedOverIsNotWaitedForAgain(t *testing.T) {
 		PassOver(ctx, "dead")
 		start := time.Now()
 		_, dead := c.question(ctx, "dead", listed)
-		if _, err := c.question(ctx, "box", listed); dead == nil || err != nil || time.Since(start) != lastMoment+time.Second {
+		if _, err := c.question(ctx, "box", listed); dead == nil || err != nil || time.Since(start) != time.Second {
 			t.Errorf("%v, %v after %s", dead, err, time.Since(start))
 		}
 		if got := Unanswered(ctx); !slices.Equal(got, []string{"dead"}) {
@@ -318,6 +319,29 @@ func TestOnlyThisChecksQuestionsNameAComputer(t *testing.T) {
 		next := WithQuestions(t.Context(), &q, time.Second, 0)
 		if _, err := c.question(next, "box", listed); err != nil || len(Unanswered(next)) != 0 {
 			t.Errorf("%v, unanswered %v", err, Unanswered(next))
+		}
+		synctest.Sleep(questionLimit)
+	})
+}
+
+// However many computers are silent, the check is over a second after its time.
+func TestLastMomentsAreFew(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var q Questions
+		c := &computers{after: map[string]time.Duration{}}
+		for i := range 12 {
+			c.after[strconv.Itoa(i)] = -1
+		}
+		ctx := WithQuestions(t.Context(), &q, 10*time.Second, time.Second)
+		start := time.Now()
+		for i := range 12 {
+			machine := strconv.Itoa(i)
+			if _, err := c.question(ctx, machine, listed); err == nil {
+				t.Errorf("%s answered", machine)
+			}
+		}
+		if time.Since(start) != 10*time.Second+lastMoments || len(Unanswered(ctx)) != 12 {
+			t.Errorf("after %s, unanswered %v", time.Since(start), Unanswered(ctx))
 		}
 		synctest.Sleep(questionLimit)
 	})

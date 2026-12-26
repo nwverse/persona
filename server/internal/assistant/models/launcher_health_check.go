@@ -743,7 +743,7 @@ func (c *Component) awaitRecheck(ctx context.Context, machine string, rc *Health
 	case <-rc.done:
 		return rc.res, rc.got, true
 	case <-wait.Done():
-		platform.GaveUp(wait, machine)
+		platform.Waited(wait, machine, wait.Err())
 		return HealthResult{}, false, false
 	}
 }
