@@ -1293,7 +1293,7 @@ func TestLateCodexTaskCompleteSettlesOnlyVerifiedAnswer(t *testing.T) {
 	}
 	var meta transcript.Meta
 	for i, line := range []string{
-		`{"type":"response_item","payload":{"type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"All checks passed."}]}}`,
+		`{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"AgentMessage","id":"answer","phase":"final_answer","content":[{"type":"text","text":"All checks passed."}]}}}`,
 		`{"type":"event_msg","payload":{"type":"task_complete","turn_id":"turn","duration_ms":42}}`,
 	} {
 		h.fh.items = append(h.fh.items, transcript.ParseLine(13+i, []byte(line), &meta)...)

@@ -273,6 +273,7 @@ func W123RunnerAttach(sink W123RunnerAttachSink, c *noderunner.Client, meta runn
 					return
 				}
 			case runnerproto.EventExit:
+				sink.W123BeginRetire()
 				sink.W123RecordExit(event.ExitCode, event.Message)
 				// Let a final result already in the reader win. A confirmed child exit does
 				// not depend on runner cleanup, which still owns the launch slot.

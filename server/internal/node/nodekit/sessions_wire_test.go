@@ -174,3 +174,23 @@ func TestSessionsChangedIncompleteWireAndTransitionToComplete(t *testing.T) {
 		t.Fatal("ListKeyWithCompleteness must distinguish incomplete from complete lists")
 	}
 }
+
+func TestSessionsChangedExitPreservesInventory(t *testing.T) {
+	var s SentList
+	w := &sentWireRec{}
+	peer := rpc.New("n", w)
+	row := proto.Session{SessionID: "active", Assistant: true, Status: proto.StatusWorking}
+	list := []proto.Session{row, {SessionID: "other", Status: proto.StatusIdle}}
+	s.Send(peer, list, false, true, false, nil, 0)
+	s.SendExit(peer, list, "other", "failed", "")
+	s.SendExit(peer, list, "missing", "failed", "")
+	s.SendExit(peer, list, "active", "failed", "")
+	s.Send(peer, list, false, true, false, nil, 0)
+	got := w.changed()
+	if len(got) != 3 || !bytes.Equal(got[0], got[2]) || !bytes.Contains(got[1], []byte(`"incomplete":true`)) || bytes.Contains(got[1], []byte("other")) || !bytes.Contains(got[1], []byte(`"turn_error":"failed"`)) {
+		t.Fatalf("unexpected publications: %s", got)
+	}
+	if list[0].TurnError != "" || list[0].Status != proto.StatusWorking {
+		t.Fatal("mutated the published snapshot")
+	}
+}

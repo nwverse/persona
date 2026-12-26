@@ -407,7 +407,10 @@ func TestRunnerExitDiagnostics(t *testing.T) {
 
 func TestRunnerActiveExitReachesHub(t *testing.T) {
 	f := cliTestBash(t)
-	writeScript(t, filepath.Join(os.Getenv("HOME"), "bin", "claude"), "#!/bin/sh\nread -r line\nkill -9 $$\n", 0700)
+	buf := &syncBuffer{}
+	old := log.Writer()
+	log.SetOutput(buf)
+	defer log.SetOutput(old)
 	id := newUUID()
 	p, err := f.n.spawnClaude(id, t.TempDir(), "claude", false, false, cliExec())
 	if err != nil {
@@ -417,7 +420,7 @@ func TestRunnerActiveExitReachesHub(t *testing.T) {
 	p.busy = true
 	p.mu.Unlock()
 	f.n.notifyList([]proto.Session{{SessionID: id, Assistant: true, Status: proto.StatusWorking}}, false)
-	if _, err = p.stdin.Write([]byte("{}\n")); err != nil {
+	if err = p.runner.signal(true); err != nil {
 		t.Fatal(err)
 	}
 	waitWithin(t, 3*time.Second, "active child failure at hub", func() bool {
@@ -430,4 +433,7 @@ func TestRunnerActiveExitReachesHub(t *testing.T) {
 		}
 		return false
 	})
+	if !strings.Contains(buf.String(), "reason=signal_request signal=kill error=none") {
+		t.Fatal("forced stop was not logged")
+	}
 }

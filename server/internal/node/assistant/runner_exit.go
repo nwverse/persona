@@ -24,6 +24,9 @@ func (t *RunnerTrace) Begin(id string) {
 }
 
 func (t *RunnerTrace) fields(conv string, pid int) string {
+	if strings.ContainsAny(conv, "/\\\n\r\t ") || len(conv) > 96 {
+		conv = proto.SendTraceID(conv)
+	}
 	trace := "none"
 	if id := t.id.Load(); id != nil {
 		trace = *id
@@ -52,6 +55,11 @@ func (t *RunnerTrace) Signal(conv string, pid int, client *noderunner.Client, fo
 	}
 	err := client.Send(runnerproto.Request{Type: runnerproto.RequestSignal, Signal: signal})
 	log.Printf("runner %s reason=signal_request signal=%s error=%s", t.fields(conv, pid), signal, errorClass(err))
+	return err
+}
+
+func (t *RunnerTrace) ControlError(conv string, pid int, err error) error {
+	log.Printf("runner %s reason=control_failure error=%s", t.fields(conv, pid), errorClass(err))
 	return err
 }
 
