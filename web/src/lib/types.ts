@@ -956,6 +956,11 @@ export interface Item {
   ts?: string;
   role: "user" | "assistant" | "system";
   kind: "text" | "thinking" | "tool_use" | "tool_result" | "notice" | "image" | "fold" | "recap" | "visualization";
+  /** Optional, backward-compatible U7 chat timeline causal anchor fields (older hubs omit them). */
+  turn_id?: string;
+  after_item_id?: string;
+  causal_seq?: number;
+  causal_epoch?: number;
   text?: string;
   tool_use_id?: string;
   tool_name?: string;
@@ -1109,6 +1114,10 @@ export interface BranchFeedItem {
   kind: string;
   ref?: string;
   after_item_id?: string;
+  /** Optional U7 causal anchor fields carried by newer hubs; older hubs omit them. */
+  turn_id?: string;
+  causal_seq?: number;
+  causal_epoch?: number;
   title?: string;
   body?: Record<string, unknown>;
 }
