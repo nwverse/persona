@@ -1600,8 +1600,10 @@ func (a *app) exitTraces(st *store.State) ([]memsrc.Candidate, []entry.ExitTrace
 
 // recallCatalogDataForState returns the bounded hot-index catalog summary if
 // the background index build has published one. It never builds the index
-// synchronously on a read path; if the index is not ready yet it kicks off the
-// single-flight background builder and returns nil so memory.entries stays fast.
+// synchronously or blocks on a read path; when cold, it kicks off the
+// single-flight background builder and returns nil so memory.entries stays
+// fast. Once the first recall index is stored, storeRecallIndex emits a
+// one-time memory.changed notification so the host refreshes its cache.
 func (a *app) recallCatalogDataForState(_ *store.State) *memsrc.RecallCatalogData {
 	if a == nil {
 		return nil

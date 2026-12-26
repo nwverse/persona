@@ -250,7 +250,8 @@ type app struct {
 	recallBuildSnapSeq    uint64
 	recallBuildDeltaGen   uint64
 	recallBuildMemGen     uint64
-	recallBuildWG         sync.WaitGroup
+	recallBuildDone       chan struct{} // closed when the active background builder exits
+	recallBuildFallback   *store.State  // optional state for publish callers when Live snapshot is absent
 	recallDerived         atomic.Pointer[recallSnapshotDerived]
 	recallRestoredToolMu  sync.Mutex
 	recallRestoredToolIDs []string // bounded FIFO of recently restored/confirmed entry IDs for tool_error before index rebuild
@@ -767,7 +768,7 @@ func (a *app) Close() {
 			a.splitMigWG.Wait()
 			a.histWG.Wait()
 			a.pubWG.Wait()
-			a.recallBuildWG.Wait()
+			a.waitRecallIndexBuild()
 			a.warmWG.Wait()
 			a.fastWG.Wait()
 			a.forgetWG.Wait()

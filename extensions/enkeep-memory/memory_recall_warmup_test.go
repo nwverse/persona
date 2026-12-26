@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/curate"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/kbsrc"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/memsrc"
@@ -305,8 +306,8 @@ func TestMemoryRecallAsyncWarmup_PublishKeepsPreviousIndexAndHonorsWithdrawals(t
 
 // TestMemoryRecallAsyncWarmup_EntriesReadDoesNotSyncBuildRecallIndex verifies
 // that memory.entries (via recallCatalogDataForState) never blocks on a
-// synchronous recall index build when cold, and instead schedules the
-// single-flight background builder.
+// synchronous recall index build or waits for warmup when cold, and instead
+// kicks off the single-flight background builder and returns nil immediately.
 func TestMemoryRecallAsyncWarmup_EntriesReadDoesNotSyncBuildRecallIndex(t *testing.T) {
 	dir := t.TempDir()
 	_, c := seedRecallState(t, dir)
@@ -325,8 +326,6 @@ func TestMemoryRecallAsyncWarmup_EntriesReadDoesNotSyncBuildRecallIndex(t *testi
 		}
 	}
 
-	// Directly calling recallCatalogDataForState when cold must return nil
-	// immediately and start the async builder.
 	if cat := a.recallCatalogDataForState(c.Live.Snapshot().State); cat != nil {
 		close(release)
 		t.Fatalf("expected nil catalog before background build completes, got %+v", cat)
@@ -347,6 +346,254 @@ func TestMemoryRecallAsyncWarmup_EntriesReadDoesNotSyncBuildRecallIndex(t *testi
 	}
 	if builds.Load() != 1 {
 		t.Fatalf("expected 1 background build, got %d", builds.Load())
+	}
+}
+
+// TestMemoryRecallAsyncWarmup_ColdEntriesCatalogNotifiesOnceAndCacheUpdates
+// verifies the full nucleus4k cold-start lifecycle for memory.entries:
+//  1. Cold memory.entries returns immediately without recall:catalog while all
+//     other standing entries remain intact.
+//  2. When the background recall index build finishes (nil -> ready), exactly
+//     one memory.changed notification is emitted.
+//  3. Re-reading memory.entries immediately returns recall:catalog (local
+//     pagePoolCache misses on the updated RecallCatalogFingerprint instead of
+//     serving the stale catalog-less page).
+//  4. A subsequent publish that changes the catalog buckets does NOT emit an
+//     extra memory.changed notification from storeRecallIndex.
+func TestMemoryRecallAsyncWarmup_ColdEntriesCatalogNotifiesOnceAndCacheUpdates(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	day := "2026-12-24"
+	st.Replace(&store.State{Entries: map[string]*entry.Entry{
+		"e-standing-1": {
+			ID: "e-standing-1", Facet: entry.Interaction, Grain: entry.Class, Status: entry.Stable,
+			Origin: entry.Behavior, Domain: "general", Pinned: true,
+			Text:       "Always summarize verification commands before closing a release.",
+			ActiveDays: []string{"2026-12-10", day}, Sessions: 3, Count: 4,
+			Last: day, Updated: day + "T09:00:00Z",
+			Evidence: []entry.Evidence{{Role: "user", Who: entry.WhoSelf, Day: "2026-12-10"}},
+		},
+		"wf-cat-1": {
+			ID: "wf-cat-1", Facet: entry.Workflow, Status: entry.Stable, Domain: entry.Work,
+			TaskType: "incident_debug", TaskHint: "staging latency triage", WorkflowKind: "action_flow",
+			Steps:      []string{"check service error budget", "inspect latency percentiles"},
+			ActiveDays: []string{"2026-12-10", day}, Sessions: 2, Count: 2,
+			Last: day, Updated: day + "T09:00:00Z",
+			Evidence: []entry.Evidence{{Role: "user", Who: entry.WhoSelf, Day: "2026-12-10"}},
+		},
+	}})
+	if err := st.Save(); err != nil {
+		t.Fatalf("store.Save: %v", err)
+	}
+
+	cfg := curate.Defaults()
+	cfg.ClaimsRead = curate.ClaimsReadOff
+	cfg.StandingProfile = memsrc.StandingProfileNucleus4K
+	c := &curate.Curator{
+		St: st, Cfg: cfg, Loc: time.UTC, Live: &curate.Live{}, Lang: "en",
+		Now: func() time.Time { return time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC) },
+	}
+	c.Publish()
+
+	a := newApp()
+	t.Cleanup(a.Close)
+	a.dataDir = dir
+	a.asOfDay = day
+	a.c = c
+
+	var notifyMu sync.Mutex
+	var notifyEvents []memoryChangedParams
+	a.memoryNotify.debounce = time.Millisecond
+	a.memoryNotify.maxWait = 10 * time.Millisecond
+	a.memoryNotify.setSender(func(p memoryChangedParams) error {
+		notifyMu.Lock()
+		notifyEvents = append(notifyEvents, p)
+		notifyMu.Unlock()
+		return nil
+	})
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var builds atomic.Int32
+	a.onRecallIndexBuildStart = func() {
+		if builds.Add(1) == 1 {
+			close(started)
+			<-release
+		}
+	}
+
+	readStandingIDs := func() map[string]bool {
+		res, _, err := a.memoryPage(memsrc.Params{Contribution: memorySourceID, Limit: 200})
+		if err != nil {
+			t.Fatalf("memoryPage: %v", err)
+		}
+		ids := make(map[string]bool, len(res.Entries))
+		for _, e := range res.Entries {
+			if e.Standing {
+				ids[e.ID] = true
+			}
+		}
+		return ids
+	}
+
+	// Step 1: Cold read while background build is blocked -> standing entries present, no recall:catalog.
+	coldIDs := readStandingIDs()
+	if !coldIDs["e-standing-1"] {
+		close(release)
+		t.Fatalf("cold memory.entries missing regular standing entry e-standing-1: %v", coldIDs)
+	}
+	if coldIDs[memsrc.RecallCatalogID] {
+		close(release)
+		t.Fatalf("cold memory.entries unexpectedly contained %s before index build completed", memsrc.RecallCatalogID)
+	}
+
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		close(release)
+		t.Fatal("expected cold memory.entries to trigger background recall index build")
+	}
+
+	// Step 2: Finish initial build -> exactly one memory.changed emitted.
+	close(release)
+	a.waitRecallIndexBuild()
+
+	flushCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if !a.memoryNotify.flush(flushCtx) {
+		t.Fatal("memory.changed flush timed out after initial build")
+	}
+	notifyMu.Lock()
+	afterFirst := len(notifyEvents)
+	firstReason := ""
+	if afterFirst > 0 {
+		firstReason = notifyEvents[0].Reason
+	}
+	notifyMu.Unlock()
+	if afterFirst != 1 || firstReason != "recall_index_ready" {
+		t.Fatalf("expected exactly 1 memory.changed(recall_index_ready) after initial build, got count=%d reason=%q", afterFirst, firstReason)
+	}
+
+	// Step 3: Re-read on the same snapshot without invalidating local caches -> recall:catalog must appear.
+	warmIDs := readStandingIDs()
+	if !warmIDs["e-standing-1"] || !warmIDs[memsrc.RecallCatalogID] {
+		t.Fatalf("warm memory.entries must contain both e-standing-1 and %s (cache must not serve stale catalog-less page), got %v", memsrc.RecallCatalogID, warmIDs)
+	}
+
+	// Step 4: Publish a new snapshot that changes catalog buckets (adds a tool pitfall)
+	// and rebuild the recall index -> storeRecallIndex must NOT emit another memory.changed.
+	st.Lock()
+	st.S.Entries["tp-cat-2"] = &entry.Entry{
+		ID: "tp-cat-2", Facet: entry.Tools, Status: entry.Stable, Domain: entry.Work,
+		Object: "cli:git", Pitfall: "detached head push rejected", Fix: "push explicit refspec",
+		ActiveDays: []string{"2026-12-10", day}, Sessions: 2, Count: 2,
+		Last: day, Updated: day + "T10:00:00Z",
+		Evidence: []entry.Evidence{{Role: "user", Who: entry.WhoSelf, Day: "2026-12-10"}},
+	}
+	c.Publish()
+	st.Unlock()
+	a.rebuildRecallIndexAfterPublishSingleFlight(c.Live.Snapshot().State)
+
+	flushCtx2, cancel2 := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel2()
+	if !a.memoryNotify.flush(flushCtx2) {
+		t.Fatal("memory.changed flush timed out after second publish")
+	}
+	notifyMu.Lock()
+	afterSecond := len(notifyEvents)
+	notifyMu.Unlock()
+	if afterSecond != 1 {
+		t.Fatalf("subsequent publish rebuild must not emit extra memory.changed from storeRecallIndex; got %d total events", afterSecond)
+	}
+}
+
+// TestMemoryRecallAsyncWarmup_ConcurrentBuildWaitPublishStress hammers
+// scheduleRecallIndexBuild, waitRecallIndexBuild, DrainPublish, and
+// rebuildRecallIndexAfterPublishSingleFlight concurrently under -race to verify
+// single-flight exclusivity and that per-build done channels never panic on
+// concurrent trigger/wait/reuse cycles.
+func TestMemoryRecallAsyncWarmup_ConcurrentBuildWaitPublishStress(t *testing.T) {
+	dir := t.TempDir()
+	st, c := seedRecallState(t, dir)
+	a := newApp()
+	t.Cleanup(a.Close)
+	a.dataDir = dir
+	a.c = c
+
+	var activeBuilds atomic.Int32
+	var maxConcurrent atomic.Int32
+	a.onRecallIndexBuildStart = func() {
+		cur := activeBuilds.Add(1)
+		for {
+			prev := maxConcurrent.Load()
+			if cur <= prev || maxConcurrent.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		activeBuilds.Add(-1)
+	}
+
+	const iterations = 120
+	var wg sync.WaitGroup
+
+	// Trigger goroutines: cold/warm recall + scheduleRecallIndexBuild.
+	for g := 0; g < 3; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			raw, _ := json.Marshal(memsrc.RecallRequest{
+				Contribution: memorySourceID,
+				SessionID:    fmt.Sprintf("stress-%d", id),
+				Trigger:      memsrc.RecallTriggerTurnOpen,
+				Domain:       "work",
+				TaskType:     "incident_debug",
+				Query:        "production incident debug",
+			})
+			for i := 0; i < iterations; i++ {
+				a.scheduleRecallIndexBuild()
+				_, _ = a.memory(context.Background(), "recall", raw)
+			}
+		}(g)
+	}
+
+	// Waiter goroutines: waitRecallIndexBuild + DrainPublish.
+	for g := 0; g < 3; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < iterations; i++ {
+				a.waitRecallIndexBuild()
+				a.DrainPublish()
+			}
+		}()
+	}
+
+	// Publisher goroutines: bump snapshot/cache version and rebuild via single-flight.
+	for g := 0; g < 2; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < iterations; i++ {
+				st.Lock()
+				c.Publish()
+				st.Unlock()
+				a.invalidateLocalMemoryCaches()
+				a.rebuildRecallIndexAfterPublishSingleFlight(c.Live.Snapshot().State)
+			}
+		}()
+	}
+
+	wg.Wait()
+	a.waitRecallIndexBuild()
+
+	if got := maxConcurrent.Load(); got > 1 {
+		t.Fatalf("single-flight violated: max concurrent recall index builds = %d, want <= 1", got)
+	}
+	if a.recallIndex.Load() == nil {
+		t.Fatal("expected recallIndex to be populated after stress run")
 	}
 }
 

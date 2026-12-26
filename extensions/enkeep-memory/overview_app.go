@@ -303,7 +303,7 @@ func (a *app) DrainPublish() {
 		return
 	}
 	a.drainPublishContext(nil)
-	a.recallBuildWG.Wait()
+	a.waitRecallIndexBuild()
 	a.warmWG.Wait()
 }
 
