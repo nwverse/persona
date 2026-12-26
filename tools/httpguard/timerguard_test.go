@@ -1162,6 +1162,115 @@ func f(cond bool, ext *H) {
 	}
 }
 
+// TestTimerGuardEmptyCompositeAliasTrackedAfterBranch ensures an alias of an
+// empty local composite host keeps the non-nil empty slots sentinel through an
+// identifier RHS copy and branch merge, so a later field write is still tracked
+// and reported rather than treated as an external escape.
+func TestTimerGuardEmptyCompositeAliasTrackedAfterBranch(t *testing.T) {
+	branches := []string{
+		`if cond { _ = h } else { _ = h }`,
+		`switch n { case 1: _ = h; default: _ = h }`,
+		`select { case <-ch: _ = h; default: _ = h }`,
+	}
+	for _, branch := range branches {
+		src := `package p
+import "time"
+type H struct{ timer *time.Timer }
+func f(n int, ch chan struct{}, cond bool) {
+	original := &H{}
+	h := original
+` + "\t" + branch + `
+	h.timer = time.NewTimer(time.Second)
+}
+`
+		findings := timerGuardScan(t, src)
+		if got := timerGuardCountKind(findings, TimerGuardKindTimerUnstopped); got != 1 {
+			t.Fatalf("empty composite alias after branch must report the field timer, got %v", findings)
+		}
+	}
+}
+
+// TestTimerGuardVarAliasPreservesHostSentinel ensures a var declaration alias
+// (var h = original) copies the tracked host slots and alias group, so a later
+// field write is visible to the original and returning it transfers ownership.
+func TestTimerGuardVarAliasPreservesHostSentinel(t *testing.T) {
+	src := `package p
+import "time"
+type H struct{ timer *time.Timer }
+func f() *H {
+	original := &H{}
+	var h = original
+	h.timer = time.NewTimer(time.Second)
+	return original
+}
+`
+	if findings := timerGuardScan(t, src); len(findings) != 0 {
+		t.Fatalf("var alias field write must escape through the original: %v", findings)
+	}
+
+	// A fresh composite in a var declaration remains a tracked local host.
+	tracked := `package p
+import "time"
+type H struct{ timer *time.Timer }
+func f() {
+	var h = &H{}
+	h.timer = time.NewTimer(time.Second)
+}
+`
+	if findings := timerGuardScan(t, tracked); timerGuardCountKind(findings, TimerGuardKindTimerUnstopped) != 1 {
+		t.Fatalf("var composite host field timer must be reported when it does not escape: %v", findings)
+	}
+}
+
+// TestTimerGuardPointerAliasGroupSync ensures pointer aliases share host slot
+// state in both directions: a write through one alias is visible to the other,
+// and escaping either alias covers the current shared timers; overwriting a
+// slot through one alias detaches that timer for the whole group.
+func TestTimerGuardPointerAliasGroupSync(t *testing.T) {
+	writeAliasReturnOriginal := `package p
+import "time"
+type H struct{ timer *time.Timer }
+func f() *H {
+	original := &H{}
+	h := original
+	h.timer = time.NewTimer(time.Second)
+	return original
+}
+`
+	if findings := timerGuardScan(t, writeAliasReturnOriginal); len(findings) != 0 {
+		t.Fatalf("write through alias must be visible when returning the original: %v", findings)
+	}
+
+	writeOriginalReturnAlias := `package p
+import "time"
+type H struct{ timer *time.Timer }
+func f() *H {
+	original := &H{}
+	h := original
+	original.timer = time.NewTimer(time.Second)
+	return h
+}
+`
+	if findings := timerGuardScan(t, writeOriginalReturnAlias); len(findings) != 0 {
+		t.Fatalf("write through original must be visible when returning the alias: %v", findings)
+	}
+
+	overwriteDetaches := `package p
+import "time"
+type H struct{ timer *time.Timer }
+func f() *H {
+	original := &H{timer: time.NewTimer(time.Second)}
+	h := original
+	h.timer = nil
+	return original
+}
+`
+	findings := timerGuardScan(t, overwriteDetaches)
+	if len(findings) != 1 {
+		t.Fatalf("overwritten timer must be detached from the shared host and reported, got %v", findings)
+	}
+}
+
 // TestExtensionsNoNewTimerLeaks scans the real extensions/ tree and enforces
 // the shrink-only timer_leak_baseline.json. Set UPDATE_TIMERGUARD_BASELINE=1 to
 // regenerate it; new files and raised counts are refused.

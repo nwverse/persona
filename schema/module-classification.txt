@@ -798,6 +798,7 @@ go server/internal/hub/artifactrules core
 go server/internal/hub/artifacts/app core
 go server/internal/hub/clientop core
 go server/internal/hub/clientop/clientoptest core
+go server/internal/hub/clientop/integration core
 go server/internal/hub/extterminal core
 go server/internal/hub/extterminal/extsocket core
 go server/internal/hub/extterminal/extsocket/extsockettest core
@@ -1166,6 +1167,7 @@ go server/internal/testkit core
 go server/internal/testkit/decisioncard core
 go server/internal/testkit/decisionrelay core
 go server/internal/testkit/fakeexe core
+go server/internal/testkit/runnerexit core
 go server/internal/textfmt core
 go server/internal/textlang core
 go server/internal/timelinewire core
