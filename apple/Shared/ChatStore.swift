@@ -576,6 +576,10 @@ final class ChatStore {
     /// Bumped whenever `blocks` is rebuilt: views key derived data (the chat's lines) on it instead of diffing blocks.
     @ObservationIgnored private(set) var version = 0
     @ObservationIgnored lazy var directionClear = DirectionClearAction()
+    #if os(iOS)
+    /// Reopening the sheet can recover an uncertain write without resubmitting.
+    @ObservationIgnored var directionHandoff: DirectionHandoffFlow?
+    #endif
     private(set) var clearFloorSeq: Int?
     private(set) var clearGeneration = 0
     @ObservationIgnored private var retiredClearHistory: String?
