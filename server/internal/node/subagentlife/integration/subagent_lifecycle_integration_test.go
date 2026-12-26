@@ -88,7 +88,7 @@ func newFakeClaudeHarness(t *testing.T, script string) *fakeHubHarness {
 	t.Setenv("PERSONA_SKILLS_DIR", filepath.Join(home, "skills"))
 	t.Setenv("PERSONA_PLUGIN_SKILLS_DIR", filepath.Join(home, "plugin-skills"))
 
-	n, err := node.New("0.15.0-test")
+	n, err := node.New("0.15.0-test", node.WithCodexScanForTest(func() bool { return true }))
 	if err != nil {
 		t.Fatalf("node.New: %v", err)
 	}

@@ -114,7 +114,7 @@ func newCatalogHarness(t *testing.T, launch string, alternate bool) *catalogHarn
 	}
 	script := "#!/bin/sh\nexec '" + strings.ReplaceAll(executable, "'", "'\\''") + "' -test.run='^TestFakeCodexAppServer$'\n"
 	fakeexe.Write(t, filepath.Join(home, "bin", "codex"), script)
-	native, err := node.New("fixture")
+	native, err := node.New("fixture", node.WithCodexScanForTest(func() bool { return true }))
 	if err != nil {
 		t.Fatal(err)
 	}
