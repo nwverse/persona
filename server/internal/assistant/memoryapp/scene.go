@@ -363,3 +363,15 @@ func (e Entry) AutoFact() bool {
 	return e.Searchable() && r.Layer == "fact" && r.OriginSpace == "" &&
 		!r.Standing && e.where == nil && e.who == nil && e.when == nil
 }
+
+// WorkerFact accepts a limited location only when the authenticated project
+// satisfies the entire restriction. Other applicability still fails closed.
+func (e Entry) WorkerFact(project string) bool {
+	if e.where != nil && project != "" && e.where.Mode == proto.AssistantEntryApplicabilityLimited && len(e.where.Places) == 1 {
+		place := e.where.Places[0]
+		if place.Kind == proto.AssistantEntryPlaceProject && string(place.ID) == project {
+			e.where = nil
+		}
+	}
+	return e.AutoFact()
+}

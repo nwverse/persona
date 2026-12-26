@@ -30,8 +30,8 @@ func (c *memoryEngineConfig) archiveWriter() *memoryEngineBinding {
 		return nil
 	}
 	b := c.Primary
-	if !b.Write || b.OwnerID == "" || !slices.Contains(b.Spaces, kbwire.RetainArchiveSpace) ||
-		!slices.Contains(b.WriteVisibility, kbwire.RetainArchiveVisibility) {
+	if !b.Write || b.OwnerID == "" || !b.allowsSpace(kbwire.RetainArchiveSpace) ||
+		!b.allowsWrite(kbwire.RetainArchiveVisibility) {
 		return nil
 	}
 	return b
@@ -51,7 +51,7 @@ func (h *Manager) MemoryRetainConfigured() bool {
 
 func (h *Manager) WorkerMemoryWritable() bool {
 	g, ok := h.memoryRetainGrant()
-	return ok && slices.Contains(g.binding.WriteVisibility, kbwire.RetainWorkerVisibility)
+	return ok && g.binding.allowsWrite(kbwire.RetainWorkerVisibility)
 }
 
 type memoryRetainGrant struct {
@@ -142,6 +142,14 @@ type memoryRetainSourceRef = ext.MemoryRetainSourceRef
 type memoryRetainScope = ext.MemoryRetainScope
 type memoryRetainParams = ext.MemoryRetainParams
 
+// Mirror the canonical project for v2 readers that still inspect scope.
+func legacyRetainScope(project string) memoryRetainScope {
+	if project != "" {
+		return memoryRetainScope{Kind: "project", ID: project}
+	}
+	return memoryRetainScope{Kind: "global", ID: "main"}
+}
+
 func retainParams(grant memoryRetainGrant, event kbwire.DurableEvent, material kbwire.RetainMaterial) memoryRetainParams {
 	ref := material.Ref
 	b := grant.binding
@@ -149,18 +157,23 @@ func retainParams(grant memoryRetainGrant, event kbwire.DurableEvent, material k
 	if material.SharedWithWorkers {
 		visibility = kbwire.RetainWorkerVisibility
 	}
+	project := material.Project
+	source := string(ref.SourceID)
+	if slug, ok := strings.CutPrefix(source, "project:"); ok {
+		project = slug
+	}
+	if slug, ok := strings.CutPrefix(source, "entity:projects:"); ok {
+		project = slug
+	}
 	var topic string
-	for _, prefix := range []string{"project:", "entity:projects:", "entity:topics:"} {
-		if id, ok := strings.CutPrefix(string(ref.SourceID), prefix); ok {
-			topic = id
-			break
-		}
+	if slug, ok := strings.CutPrefix(source, "entity:topics:"); ok {
+		topic = slug
 	}
 	return memoryRetainParams{
-		Topic: topic, Async: true, Contribution: b.Contribution, ContractVersion: memoryContractVersion, OwnerID: b.OwnerID, SpaceID: "main", DatasetID: b.Dataset,
+		Space: "main", Project: project, Topic: topic, Async: true, Contribution: b.Contribution, ContractVersion: memoryContractVersion, OwnerID: b.OwnerID, SpaceID: "main", DatasetID: b.Dataset,
 		OperationID: "retain-" + retainIdentity(string(grant.consumer), string(event.StreamID), string(event.EventID), ref.Day),
 		SourceRef:   retainSourceCoordinate(event.StreamID, ref.SourceID, ref.SourceEpoch, ref.Day, event.Position),
-		Scope:       memoryRetainScope{Kind: "global", ID: "main"}, Visibility: visibility,
+		Scope:       legacyRetainScope(project), Visibility: visibility,
 		Categories: material.Categories, Context: material.Context, Content: material.Content, Timestamp: ref.ObservedAt.UTC().Format(time.RFC3339Nano),
 	}
 }
@@ -176,8 +189,13 @@ func (h *Manager) RetainMemorySource(ctx context.Context, consumer kbwire.EventC
 	if !ok || consumer != grant.consumer {
 		return errMemorySourceChanged
 	}
-	if material.SharedWithWorkers && (material.Ref.Kind != kbwire.SourceRemember || !strings.HasPrefix(string(material.Ref.SourceID), "shared:") || len(material.Categories) != 0 || !slices.Contains(grant.binding.WriteVisibility, kbwire.RetainWorkerVisibility)) {
-		return errMemoryReadNotGranted
+	if material.SharedWithWorkers {
+		ref := material.Ref
+		remember := ref.Kind == kbwire.SourceRemember && strings.HasPrefix(string(ref.SourceID), "shared:")
+		summary := ref.Kind == kbwire.SourceSummary && material.Project != "" && string(ref.SourceID) == "project:"+material.Project
+		if (!remember && !summary) || len(material.Categories) > 0 || !grant.binding.allowsWrite(kbwire.RetainWorkerVisibility) {
+			return errMemoryReadNotGranted
+		}
 	}
 	if reserve == nil || event.Position <= 0 || event.StreamID == "" || event.EventID == "" || !slices.ContainsFunc(event.SourceRefs, material.Ref.Equal) ||
 		strings.TrimSpace(material.Content) == "" || len(material.Content) > kbwire.RetainContentMost || !utf8.ValidString(material.Content) || strings.ContainsRune(material.Content, 0) ||
@@ -287,7 +305,7 @@ func verifyRetainReceipt(raw json.RawMessage, params memoryRetainParams) error {
 		return ErrMemoryResponseInvalid
 	}
 	if receipt.Status == "submitted" && params.Async && receipt.ProviderOperation != "" && len(receipt.ProviderOperation) <= 256 && receipt.Revision == params.SourceRef.Revision {
-		return &kbwire.RetainSubmitted{Shared: params.Visibility == kbwire.RetainWorkerVisibility, Operation: receipt.OperationID, Provider: receipt.ProviderOperation}
+		return &kbwire.RetainSubmitted{Project: params.Project, Shared: params.Visibility == kbwire.RetainWorkerVisibility, Operation: receipt.OperationID, Provider: receipt.ProviderOperation}
 	}
 	if receipt.Status == "pending" {
 		return errMemoryRetainPending
@@ -323,7 +341,7 @@ func (h *Manager) PollMemoryRetain(ctx context.Context, consumer kbwire.EventCon
 	if r.Shared {
 		visibility = kbwire.RetainWorkerVisibility
 	}
-	params := ext.MemoryReceiptParams{Contribution: b.Contribution, ContractVersion: memoryContractVersion, OwnerID: b.OwnerID, SpaceID: "main", DatasetID: b.Dataset, OperationID: r.Operation, Scopes: []memoryRetainScope{{Kind: "global", ID: "main"}}, Visibility: []string{visibility}}
+	params := ext.MemoryReceiptParams{Space: "main", Project: r.Project, Contribution: b.Contribution, ContractVersion: memoryContractVersion, OwnerID: b.OwnerID, SpaceID: "main", DatasetID: b.Dataset, OperationID: r.Operation, Scopes: []memoryRetainScope{legacyRetainScope(r.Project)}, Visibility: []string{visibility}}
 	var raw json.RawMessage
 	if err := (fencedMemoryCaller{caller, current}).Call(ctx, ext.MemoryReceiptMethod, params, &raw); err != nil {
 		return "", err

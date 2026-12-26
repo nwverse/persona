@@ -106,7 +106,7 @@ func TestMemoryRetainWriteAndCategoryGrants(t *testing.T) {
 	}{
 		{"read-only", func(b *memoryEngineBinding) { b.Write = false }},
 		{"ungranted-space", func(b *memoryEngineBinding) { b.Spaces = []string{"other"} }},
-		{"ungranted-visibility", func(b *memoryEngineBinding) { b.WriteVisibility = []string{"owner_only"} }},
+		{"ungranted-visibility", func(b *memoryEngineBinding) { b.WriteVisibility = []string{"shared"} }},
 		{"missing-owner", func(b *memoryEngineBinding) { b.OwnerID = "" }},
 		{"moved-installation", func(b *memoryEngineBinding) { b.InstalledAt = b.InstalledAt.Add(time.Second) }},
 		{"changed-permissions", func(b *memoryEngineBinding) { b.PermissionDigest = "obsolete" }},
@@ -360,6 +360,33 @@ func TestRetainInFlightDoesNotBlockPolicy(t *testing.T) {
 	for range 2 {
 		if err := <-result; !errors.Is(err, memorypurge.ErrRevoked) {
 			t.Fatalf("late receipt accepted: %v", err)
+		}
+	}
+}
+
+func TestMemoryLabelRetainAndAliases(t *testing.T) {
+	h, _, b := retainTestManager(t)
+	for _, private := range []string{"private", "owner_only", "assistant_only"} {
+		for _, shared := range []string{"shared", "shared_with_workers"} {
+			b.Spaces = []string{"main"}
+			b.WriteVisibility = []string{private, shared}
+			cfg := retainConfig(b)
+			h.extensions.memory.replaceEngines(cfg)
+			if err := cfg.validate(); err != nil || !h.WorkerMemoryWritable() {
+				t.Fatal(private, shared, err)
+			}
+		}
+	}
+	grant, _ := h.memoryRetainGrant()
+	event, m := retainEvent(1, "revision", "rule")
+	for _, tc := range []struct{ source, project, topic, visibility string }{
+		{"project:atlas", "atlas", "", "shared"}, {"entity:projects:atlas", "atlas", "", "private"}, {"entity:topics:delivery", "", "delivery", "private"}, {"chat:example", "", "", "private"},
+	} {
+		m.Ref.SourceID = kbwire.SourceID(tc.source)
+		m.SharedWithWorkers = tc.visibility == "shared"
+		p := retainParams(grant, event, m)
+		if p.Project != tc.project || p.Topic != tc.topic || p.Space != "main" || p.Visibility != tc.visibility {
+			t.Fatal(p)
 		}
 	}
 }

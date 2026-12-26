@@ -10,13 +10,43 @@ const (
 	MemoryForgetMethod  = "memory.forget"
 )
 
+const (
+	MemoryPrivate = "private"
+	MemoryShared  = "shared"
+)
+
+// NormalizeMemoryVisibility returns an empty string for an unknown grant.
+// Callers choose defaults only after checking the source and audience.
+func NormalizeMemoryVisibility(value string) string {
+	switch value {
+	case MemoryPrivate, "assistant_only", "owner_only":
+		return MemoryPrivate
+	case MemoryShared, "shared_with_workers":
+		return MemoryShared
+	}
+	return ""
+}
+
+// MemoryEntry adds authorization labels to a v2 result. Topic is embedded.
+// Keep OriginSpace consistent with Space for older readers.
+type MemoryEntry struct {
+	wire.MemoryEntry
+	Space      string `json:"space,omitempty"`
+	Project    string `json:"project,omitempty"`
+	Visibility string `json:"visibility"`
+}
+
 // MemoryEntriesParams extends the wire request after version 2 negotiation.
-// Scope is the authenticated audience (owner, worker, space:<id> or guest:<id>).
-// Topic is an optional knowledge project or topic slug. It never grants access.
+// Space (embedded) is empty or "main" for the main space. Project is the
+// authenticated Persona project slug. Topic is a label and never grants access.
+// Visibility is a ceiling: private includes shared for the authenticated owner.
+// Scope and IncludeAssistantOnly are compatibility hints for earlier v2 peers.
 type MemoryEntriesParams struct {
 	wire.MemoryEntriesParams
 	ContractVersion      int    `json:"contract_version"`
 	Dataset              string `json:"dataset_id"`
+	Project              string `json:"project,omitempty"`
+	Visibility           string `json:"visibility,omitempty"`
 	Scope                string `json:"scope,omitempty"`
 	Topic                string `json:"topic,omitempty"`
 	IncludeAssistantOnly bool   `json:"include_assistant_only,omitempty"`
@@ -72,6 +102,8 @@ type MemoryRetainScope struct {
 }
 
 type MemoryRetainParams struct {
+	Space           string                `json:"space,omitempty"`
+	Project         string                `json:"project,omitempty"`
 	Topic           string                `json:"topic,omitempty"`
 	Async           bool                  `json:"async,omitempty"`
 	Contribution    string                `json:"contribution"`
@@ -92,6 +124,9 @@ type MemoryRetainParams struct {
 // MemoryForgetParams names a source without requiring the host to know its storage key.
 // Readback asks for a fresh check without issuing a second deletion.
 type MemoryForgetParams struct {
+	Space           string                `json:"space,omitempty"`
+	Project         string                `json:"project,omitempty"`
+	Topic           string                `json:"topic,omitempty"`
 	Contribution    string                `json:"contribution"`
 	ContractVersion int                   `json:"contract_version"`
 	OwnerID         string                `json:"owner_id"`
@@ -120,6 +155,9 @@ type MemoryRetainResult struct {
 const MemoryReceiptMethod = "memory.receipt"
 
 type MemoryReceiptParams struct {
+	Space           string              `json:"space,omitempty"`
+	Project         string              `json:"project,omitempty"`
+	Topic           string              `json:"topic,omitempty"`
 	Contribution    string              `json:"contribution"`
 	ContractVersion int                 `json:"contract_version"`
 	OwnerID         string              `json:"owner_id"`

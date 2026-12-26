@@ -11,6 +11,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/sdk/go/ext"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/kb/kbrel"
@@ -49,7 +50,7 @@ func (c *Component) remember(ctx context.Context, e *kb.Engine, raw json.RawMess
 	if c.host.OutwardReader(ctx) || requestrole.Outward(ctx) || requestrole.NotOwner(ctx) {
 		return "", errors.New("memory_remember is only for the owner's own conversations")
 	}
-	if caller := kbrel.CallerFromContext(ctx); caller != nil && (!caller.Known || caller.Guest || caller.NoKBWrite || caller.Space != "") {
+	if caller := kbrel.CallerFromContext(ctx); caller != nil && (!caller.Known || caller.Guest || caller.NoKBWrite || caller.Space != "" && caller.Space != "main") {
 		return "", errors.New("memory_remember is only available in the owner's main space; this conversation's space keeps its own memory boundary")
 	}
 	a.Text = strings.TrimSpace(a.Text)
@@ -71,6 +72,11 @@ func (c *Component) remember(ctx context.Context, e *kb.Engine, raw json.RawMess
 		return "", errors.New("memory_remember accepts either id (revise) or operation_id (retry), not both")
 	}
 
+	project, _ := ctx.Value(memoryProjectKey{}).(string)
+	var projects []string
+	if project != "" {
+		projects = []string{project}
+	}
 	id := strings.TrimSpace(a.ID)
 	var expected *int64
 	if id != "" {
@@ -92,6 +98,9 @@ func (c *Component) remember(ctx context.Context, e *kb.Engine, raw json.RawMess
 		key := "text\x00" + a.Text
 		if a.OperationID != "" {
 			key = "operation\x00" + a.OperationID
+		}
+		if project != "" {
+			key = "project\x00" + project + "\x00" + key
 		}
 		sum := sha256.Sum256([]byte(key))
 		id = rememberIDPrefix + hex.EncodeToString(sum[:12])
@@ -121,24 +130,29 @@ func (c *Component) remember(ctx context.Context, e *kb.Engine, raw json.RawMess
 		cats = detected
 	}
 	tags := kb.RememberTags
-	switch a.Visibility {
-	case "", kbwire.RetainArchiveVisibility:
-	case kbwire.RetainWorkerVisibility:
+	visibility := ext.NormalizeMemoryVisibility(a.Visibility)
+	if a.Visibility != "" && visibility == "" {
+		return "", errors.New("invalid memory visibility")
+	}
+	old, exists := e.Store.Item(kb.KindDoc, id)
+	if exists && (len(old.Projects) > 1 || len(old.Projects) == 1 && old.Projects[0] != project || len(old.Projects) == 0 && project != "") {
+		return "", errors.New("memory belongs to a different project")
+	}
+	// Personal notes stay private. A project binding comes only from the host.
+	// An edit without an explicit visibility never promotes a private revision.
+	if visibility == ext.MemoryShared || visibility == "" && project != "" && (!exists || kb.SharedRemember(old)) {
 		grant, ok := c.memorySource.(interface{ WorkerMemoryWritable() bool })
-		caller := kbrel.CallerFromContext(ctx)
-		if !ok || !grant.WorkerMemoryWritable() || caller == nil || ctx.Value(memoryPersonalKey{}) != true || WriteInspectOf(ctx) == nil || len(cats) > 0 || privateFactText(a.Text+" "+a.Title) {
+		share := ok && grant.WorkerMemoryWritable() && kbrel.CallerFromContext(ctx) != nil && ctx.Value(memoryPersonalKey{}) == true && WriteInspectOf(ctx) != nil && len(cats) == 0 && !privateFactText(a.Text+" "+a.Title) &&
+			(project == "" || workerProject(e, project)) && (!exists || len(old.SensitiveCategories) == 0 && !kb.DocSensitive(kb.SensitivityOfItem(old)))
+		if share {
+			tags = []string{kb.RememberTag, kb.WorkerShareTag}
+		} else if visibility == ext.MemoryShared {
 			return "", errors.New("worker sharing requires a granted writer and a checked, non-sensitive owner memory")
 		}
-		if old, ok := e.Store.Item(kb.KindDoc, id); ok && (len(old.SensitiveCategories) > 0 || kb.DocSensitive(kb.SensitivityOfItem(old))) {
-			return "", errors.New("cannot share a sensitive document")
-		}
-		tags = []string{kb.RememberTag, kb.WorkerShareTag}
-	default:
-		return "", errors.New("invalid memory visibility")
 	}
 	res, err := e.PutUserDoc(kb.DocWrite{
 		ID: kbwire.DocID(id), Title: a.Title, Summary: rememberTitle(a.Text), Body: a.Text,
-		Category: rememberCategory(cats), Sensitive: len(cats) > 0, Tags: tags, ExpectedRevision: expected,
+		Category: rememberCategory(cats), Sensitive: len(cats) > 0, Tags: tags, Projects: projects, ExpectedRevision: expected,
 	}, time.Now())
 	if err != nil {
 		return "", err

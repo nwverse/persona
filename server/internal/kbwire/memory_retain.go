@@ -11,8 +11,8 @@ import (
 // to a project. Project links are derived metadata and do not grant access.
 const (
 	RetainArchiveSpace      = ""
-	RetainWorkerVisibility  = "shared_with_workers"
-	RetainArchiveVisibility = "assistant_only"
+	RetainWorkerVisibility  = "shared"
+	RetainArchiveVisibility = "private"
 	RetainContentMost       = 1 << 20
 	RetainLineDigestMost    = 4 << 20
 )
@@ -25,6 +25,7 @@ var (
 // RetainMaterial is one verified source segment. Chat text exists only in the
 // archive and in the live request, never in the event or checkpoint rows.
 type RetainMaterial struct {
+	Project           string           `json:"project,omitempty"`
 	SharedWithWorkers bool             `json:"shared_with_workers,omitempty"`
 	Ref               DurableSourceRef `json:"ref"`
 	Connector         string           `json:"connector,omitempty"`
@@ -92,6 +93,7 @@ type RetainPurgeCandidate struct {
 // RetainSubmitted represents acceptance, not completion. The checkpoint
 // transfers responsibility to an independent receipt queue before advancing.
 type RetainSubmitted struct {
+	Project   string `json:"project,omitempty"`
 	Shared    bool   `json:"shared,omitempty"`
 	Operation string `json:"operation"`
 	Provider  string `json:"provider"`

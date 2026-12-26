@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -81,7 +82,7 @@ func TestMemoryEngineFixtureProgram(t *testing.T) {
 			}
 			if p.Contribution != id || p.ContractVersion != memoryContractVersion || p.OwnerID != "example-owner" ||
 				p.DatasetID != "sample" || p.SpaceID != "main" || p.Scope.Kind != "global" || p.Scope.ID != "main" ||
-				p.Visibility != "assistant_only" || p.Categories == nil || p.Content == "" || p.SourceRef.Revision == 0 || p.SourceRef.ID == "" || p.SourceRef.Segment == "" || p.OperationID == "" {
+				p.Space != "main" || p.Visibility != "private" || p.Categories == nil || p.Content == "" || p.SourceRef.Revision == 0 || p.SourceRef.ID == "" || p.SourceRef.Segment == "" || p.OperationID == "" {
 				return nil, errors.New("invalid retain envelope")
 			}
 			return map[string]any{"operation_id": p.OperationID, "status": "complete", "revision": p.SourceRef.Revision, "document_id": "example-document"}, nil
@@ -574,7 +575,7 @@ func TestMemoryAudienceAndTopic(t *testing.T) {
 		}
 		client := memoryV2Caller{dataset: "example", includeAssistantOnly: tc.private, answerMost: 4096, memoryCaller: memoryEngineCaller(func(_ context.Context, _ string, params, out any) error {
 			req := params.(memoryEntriesV2)
-			if req.Scope != tc.scope || req.Topic != tc.project {
+			if req.Scope != tc.scope || req.Topic != "" || req.Project != tc.project || req.Space != tc.space || req.Visibility != map[bool]string{true: "private", false: "shared"}[tc.private] {
 				t.Fatal(req)
 			}
 			*out.(*json.RawMessage) = json.RawMessage(`{"contract_version":2,"dataset_id":"example","tagged":true,"entries":[]}`)
@@ -584,5 +585,52 @@ func TestMemoryAudienceAndTopic(t *testing.T) {
 		if err := client.Call(t.Context(), extwire.MethodMemoryEntries, p, &answer); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestMemoryLabelIsolation(t *testing.T) {
+	raw := json.RawMessage(`{"tagged":true,"has_more":false,"entries":[
+ {"id":"global","space":"main","visibility":"shared"},
+ {"id":"work","project":"atlas","topic":"delivery","visibility":"shared_with_workers"},
+ {"id":"elsewhere","project":"other","topic":"atlas","visibility":"shared"},
+ {"id":"other-space","space":"team","visibility":"shared"},
+ {"id":"private","visibility":"private"},
+ {"id":"old","visibility":"assistant_only"},
+ {"id":"old-owner","visibility":"owner_only"},
+ {"id":"sensitive","categories":["health"],"visibility":"shared"},
+ {"id":"unknown","visibility":"future"}]}`)
+	for _, tc := range []struct {
+		space, project string
+		owner          bool
+		want           string
+	}{
+		{"", "atlas", false, "global work"}, {"main", "", false, "global"}, {"", "atlas", true, "global work private old old-owner"}, {"team", "", false, "other-space"},
+	} {
+		p := wire.MemoryEntriesParams{Space: tc.space}
+		if tc.project != "" {
+			p.Projects = []string{tc.project}
+		}
+		page, err := decodeMemoryPage(raw, 4096, nil, p, tc.owner)
+		var ids []string
+		for _, entry := range page.Entries {
+			if mainSpace(entry.OriginSpace) == mainSpace(tc.space) {
+				ids = append(ids, entry.ID)
+			}
+		}
+		if err != nil || strings.Join(ids, " ") != tc.want {
+			t.Fatalf("%+v: %v %v", tc, ids, err)
+		}
+	}
+}
+
+func TestLegacyProjectSummaryCannotBecomeShared(t *testing.T) {
+	raw := json.RawMessage(`{"tagged":true,"has_more":false,"entries":[
+ {"id":"old","source_ref":"project:atlas"},
+ {"id":"private","source_ref":"project:atlas","project":"atlas","visibility":"owner_only"},
+ {"id":"other","source_ref":"project:other","project":"atlas","visibility":"shared"},
+ {"id":"work","source_ref":"project:atlas","project":"atlas","visibility":"shared"}]}`)
+	page, err := decodeMemoryPage(raw, 4096, nil, wire.MemoryEntriesParams{Projects: []string{"atlas"}}, false)
+	if err != nil || len(page.Entries) != 1 || page.Entries[0].ID != "work" {
+		t.Fatal(page, err)
 	}
 }

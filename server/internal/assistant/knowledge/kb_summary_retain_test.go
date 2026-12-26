@@ -111,3 +111,19 @@ func putRetainSummary(t *testing.T, e *kb.Engine, id, text string, cats []string
 		t.Fatal(err)
 	}
 }
+
+type sharedSummaryWriter struct{ *retainTestProvider }
+
+func (sharedSummaryWriter) WorkerMemoryWritable() bool { return true }
+
+func TestMemoryProjectSummaryDefaultsShared(t *testing.T) {
+	c, e, store, _ := newSourceEventHarness(t)
+	var got []kbwire.RetainMaterial
+	p := sharedSummaryWriter{&retainTestProvider{configured: true, consumer: "writer", write: func(_ kbwire.DurableEvent, m kbwire.RetainMaterial) error { got = append(got, m); return nil }}}
+	c.BindExtensions(p)
+	putRetainSummary(t, e, "atlas", "Delivery decision.", nil)
+	putRetainSummary(t, e, "restricted", "Private report.", []string{"health"})
+	if n, err := consumeRetainTest(t, c, e, store, p.consumer, time.Now()); n != 2 || err != nil || len(got) != 1 || !got[0].SharedWithWorkers || got[0].Project != "atlas" {
+		t.Fatal(n, err, got)
+	}
+}

@@ -111,6 +111,9 @@ func (c *Component) retrySubmission(ctx context.Context, e *kb.Engine, consumer 
 	if err != nil || material == nil {
 		return err
 	}
+	if material.Project != s.Project || material.SharedWithWorkers != s.Shared {
+		return nil
+	}
 	material.Context = s.Context
 	err = c.memoryRetainer.RetainMemorySource(ctx, consumer, event, *material, func() (func(), error) { return e.Store.ReserveRetainDispatch(*material) })
 	var next *kbwire.RetainSubmitted

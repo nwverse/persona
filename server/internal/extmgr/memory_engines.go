@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/sdk/go/ext"
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extension/egress"
@@ -85,7 +86,7 @@ func (c *memoryEngineConfig) validate() error {
 			return fmt.Errorf("memory engine %d: invalid owner namespace", i+1)
 		}
 		for _, visibility := range b.WriteVisibility {
-			if visibility != "assistant_only" && visibility != "owner_only" && visibility != "shared_with_workers" {
+			if ext.NormalizeMemoryVisibility(visibility) == "" {
 				return fmt.Errorf("memory engine %d: invalid write visibility", i+1)
 			}
 		}
@@ -102,8 +103,23 @@ func (c *memoryEngineConfig) validate() error {
 	return nil
 }
 
+func mainSpace(space string) string {
+	if space == "main" {
+		return ""
+	}
+	return space
+}
+
+func (b memoryEngineBinding) allowsSpace(space string) bool {
+	return slices.ContainsFunc(b.Spaces, func(s string) bool { return mainSpace(s) == mainSpace(space) })
+}
+
+func (b memoryEngineBinding) allowsWrite(visibility string) bool {
+	return slices.ContainsFunc(b.WriteVisibility, func(v string) bool { return ext.NormalizeMemoryVisibility(v) == visibility })
+}
+
 func (b memoryEngineBinding) allows(p *extension.Extension, scene *memorySceneRead) bool {
-	return b.matches(p) && scene != nil && slices.Contains(b.Spaces, scene.Space)
+	return b.matches(p) && scene != nil && b.allowsSpace(scene.Space)
 }
 
 func (b memoryEngineBinding) matches(p *extension.Extension) bool {
@@ -228,7 +244,7 @@ func (ps *extensions) bindMemoryFeedback(ctx context.Context, cfg *memoryEngineC
 	p, epoch := ps.reg.SnapshotExactWithSettingsEpoch(target.extension)
 	if b == nil || !b.Write || target.extension != b.Extension || target.contribution != b.Contribution ||
 		!b.matches(p) || !memoryRuntimeEpoch(target.runtime, epoch) ||
-		slices.ContainsFunc(events, func(e wire.MemoryLedgerFeedbackEvent) bool { return !slices.Contains(b.Spaces, e.OriginSpace) }) {
+		slices.ContainsFunc(events, func(e wire.MemoryLedgerFeedbackEvent) bool { return !b.allowsSpace(e.OriginSpace) }) {
 		return nil, nil, nil, ErrMemoryProviderMissing
 	}
 	key := memorySourceKey{extension: target.extension, contribution: target.contribution}
@@ -258,7 +274,7 @@ func trimMemoryEngineRead(read *MemorySourceRead, space string, budget int, prio
 	for _, page := range read.Pages {
 		if page.Tagged {
 			for _, e := range page.Entries {
-				if e.OriginSpace == space && e.Status == "active" && strings.TrimSpace(e.Text) != "" {
+				if mainSpace(e.OriginSpace) == mainSpace(space) && e.Status == "active" && strings.TrimSpace(e.Text) != "" {
 					entries = append(entries, e)
 				}
 			}

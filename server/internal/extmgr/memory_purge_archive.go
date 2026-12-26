@@ -104,7 +104,7 @@ func (a archiveMemoryPurge) runDocuments(ctx context.Context, t assistantwire.Pu
 	rpc := fencedMemoryCaller{caller, current}
 	for n, doc := range docs {
 		op := "forget-" + retainIdentity(string(t.ID), doc.ID, doc.Segment)
-		req := ext.MemoryForgetParams{Contribution: b.Contribution, ContractVersion: memoryContractVersion, OwnerID: b.OwnerID, SpaceID: "main", DatasetID: b.Dataset, PurgeID: op, Source: doc, Scope: memoryRetainScope{Kind: "global", ID: "main"}, Visibility: kbwire.RetainArchiveVisibility, Readback: readback}
+		req := ext.MemoryForgetParams{Space: "main", Contribution: b.Contribution, ContractVersion: memoryContractVersion, OwnerID: b.OwnerID, SpaceID: "main", DatasetID: b.Dataset, PurgeID: op, Source: doc, Scope: memoryRetainScope{Kind: "global", ID: "main"}, Visibility: kbwire.RetainArchiveVisibility, Readback: readback}
 		var raw json.RawMessage
 		if err := rpc.Call(ctx, ext.MemoryForgetMethod, req, &raw); err != nil {
 			return len(docs), len(docs) - n, err

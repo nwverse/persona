@@ -34,6 +34,15 @@ func (s *Store) retainClassification(material kbwire.RetainMaterial) ([]string, 
 		if err != nil || !found || !IsUserRemember(item) {
 			return nil, false, err
 		}
+		if material.SharedWithWorkers && (len(item.Projects) > 0 || material.Project != "") {
+			if len(item.Projects) != 1 || material.Project == "" || item.Projects[0] != material.Project {
+				return nil, false, nil
+			}
+			p, found, err := s.ProjectStrict(material.Project)
+			if err != nil || !found || p.Slug != material.Project || !p.Live() || p.Status == "ignored" || len(p.SensitiveCategories) > 0 {
+				return nil, false, err
+			}
+		}
 		return item.SensitiveCategories, material.SharedWithWorkers == SharedRemember(item) && RememberSource(item) == string(ref.SourceID) && item.Revision == ref.Revision && sourceDigest([]byte(item.Content)) == ref.Digest, nil
 	case kbwire.SourceSummary:
 		kind, id, ok := SummarySourceEntity(string(ref.SourceID))
