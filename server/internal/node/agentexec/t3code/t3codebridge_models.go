@@ -48,9 +48,9 @@ var t3codeDrivers = map[string]string{
 }
 
 // t3codeAsked is what a start asked a new thread to run with: its launcher, the kind of agent that launcher starts
-// (the node's agent_type), the model, the thinking effort and the permission mode picked; all may be "".
+// (the node's agent_type), the model, the thinking effort, the permission mode and an explicit thread title; all may be "".
 type t3codeAsked struct {
-	launcher, kind, model, effort, mode string
+	launcher, kind, model, effort, mode, title string
 }
 
 // t3codeModelSelection is T3 Code's ModelSelection: a provider instance, a model and its options (the thinking effort

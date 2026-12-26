@@ -100,20 +100,48 @@ export function projectSidebarHoverCard(
   const resolved = resolveRegionPlacements(placements, formFactor, releasedSidebarHoverCardSpec());
   if (!resolved.fromServerResolved && !resolved.hasBucket) return DEFAULT_SIDEBAR_HOVER_CARD;
 
-  const on = (id: SidebarHoverCardEntryID) => resolved.visibility[id] !== "hidden";
-  const detailOrder = resolved.order.filter(
-    (id): id is SidebarHoverDetailEntryID => DETAIL_IDS.has(id) && resolved.visibility[id] !== "hidden",
-  );
+  const visById = new Map<string, UIPlacementVisibility>();
+  const presentDetails: SidebarHoverDetailEntryID[] = [];
+  for (const entry of resolved.entries) {
+    visById.set(entry.id, entry.visibility);
+    if (DETAIL_IDS.has(entry.id)) {
+      presentDetails.push(entry.id as SidebarHoverDetailEntryID);
+    }
+  }
+
+  const detailOrder: SidebarHoverDetailEntryID[] = [];
+  const emitted = new Set<string>();
+  let cursor = 0;
+  for (const id of SIDEBAR_HOVER_DETAIL_ORDER) {
+    if (visById.has(id)) {
+      while (cursor < presentDetails.length) {
+        const nextId = presentDetails[cursor++]!;
+        if (emitted.has(nextId)) continue;
+        emitted.add(nextId);
+        if (visById.get(nextId) !== "hidden") detailOrder.push(nextId);
+        break;
+      }
+    } else if (!emitted.has(id)) {
+      emitted.add(id);
+      detailOrder.push(id);
+    }
+  }
+  for (const nextId of presentDetails) {
+    if (!emitted.has(nextId)) {
+      emitted.add(nextId);
+      if (visById.get(nextId) !== "hidden") detailOrder.push(nextId);
+    }
+  }
 
   return {
-    showPreview: on(NAV_HOVER_PREVIEW),
-    showChips: on(NAV_HOVER_CHIPS),
-    showActivity: on(NAV_HOVER_ACTIVITY),
-    showMachine: on(NAV_HOVER_MACHINE),
-    showWorkspace: on(NAV_HOVER_WORKSPACE),
-    showBranch: on(NAV_HOVER_BRANCH),
-    showSource: on(NAV_HOVER_SOURCE),
-    showTodo: on(NAV_HOVER_TODO),
+    showPreview: visById.get(NAV_HOVER_PREVIEW) !== "hidden",
+    showChips: visById.get(NAV_HOVER_CHIPS) !== "hidden",
+    showActivity: visById.get(NAV_HOVER_ACTIVITY) !== "hidden",
+    showMachine: visById.get(NAV_HOVER_MACHINE) !== "hidden",
+    showWorkspace: visById.get(NAV_HOVER_WORKSPACE) !== "hidden",
+    showBranch: visById.get(NAV_HOVER_BRANCH) !== "hidden",
+    showSource: visById.get(NAV_HOVER_SOURCE) !== "hidden",
+    showTodo: visById.get(NAV_HOVER_TODO) !== "hidden",
     detailOrder,
   };
 }

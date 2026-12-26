@@ -21,11 +21,20 @@ import {
   type MessageMoreMount,
 } from "./ui-placements-released";
 import { WEB_UI_PLACEMENTS_RELEASED, type UIPlacementReleasedRegion } from "./ui-placements-released.gen";
-import type { ReleasedRegionSpec } from "./ui-placements-resolve";
-import type { UIPlacementCountRule, UIPlacementVisibility } from "./ui-placements-wire";
+import type {
+  PlacementsWithResolved,
+  ReleasedRegionSpec,
+  ResolvedUIPlacementRegion,
+} from "./ui-placements-resolve";
+import {
+  uIPlacementManagerID,
+  uIPlacementRevision,
+  type UIPlacementCountRule,
+  type UIPlacementVisibility,
+} from "./ui-placements-wire";
 import { projectAgentRowMenu } from "../views/agents/agent-row-menu-placements";
 import { projectAgentsDirectory } from "../views/agents/agents-directory-placements";
-import { releasedAgentsHistorySpec } from "../views/agents/agents-history-placements";
+import { projectAgentsHistory, releasedAgentsHistorySpec } from "../views/agents/agents-history-placements";
 import { projectAgentsLaunchBar } from "../views/agents/agents-launch-bar-placements";
 import { projectConversationTaskTray } from "../views/assistant/conversation-task-tray-placements";
 import { projectRoutinesAttention } from "../views/assistant/routines-attention-placements";
@@ -35,19 +44,36 @@ import { projectAgyAccountPlacements } from "../views/chat/agy-account-placement
 import { projectBackgroundActivity } from "../views/chat/background-activity-placements";
 import { projectCheckpointFork } from "../views/chat/checkpoint-fork-placements";
 import { projectCompactWindow } from "../views/chat/compact-window-placements";
+import { resolveComposerLayout, type ComposerScene } from "../views/chat/composer-layout/resolve";
+import { projectConversationChrome } from "../views/chat/conversation-chrome-placements";
 import {
   CONVERSATION_HEADER_REGION,
   conversationHeaderPlacementBinding,
+  projectConversationHeaderPlacements,
+  projectConversationTasks,
   resolveConversationHeaderPlacements,
   type PlacementID as ConversationHeaderEntryID,
 } from "../views/chat/conversation-header-placements";
 import {
   attachmentsMenuPlacementBinding,
+  fixedChatKeys,
   headerActionsPlacementBinding,
   headerOverflowPlacementBinding,
 } from "../views/chat/fixed-chat-placements";
+import {
+  messageMorePlacementBinding,
+  messageMoreVisibility,
+  resolveMessageFooterPlacements,
+} from "../views/chat/message-footer-placements";
+import {
+  projectBackgroundActivityFolded,
+  projectMessageProcessBlocks,
+} from "../views/chat/message-process-blocks-placements";
 import { projectRewind } from "../views/chat/rewind-placements";
-import { releasedSelectionToolbarSpec } from "../views/chat/selection-toolbar-placements";
+import {
+  releasedSelectionToolbarSpec,
+  resolveSelectionToolbarPlacements,
+} from "../views/chat/selection-toolbar-placements";
 import { projectHealthStarter } from "../views/health-starter-placements";
 import { projectInboxDetailToolbar } from "../views/inbox/inbox-detail-toolbar-placements";
 import { projectInboxListToolbar } from "../views/inbox/inbox-list-toolbar-placements";
@@ -56,13 +82,25 @@ import { projectDevicesActions } from "../views/machines/devices-actions-placeme
 import { projectOnlineMeetings } from "../views/meetings/online-meetings-placements";
 import { projectMessagesWorkspaceToolbar } from "../views/messages/messages-workspace-placements";
 import { projectOverviewHeader } from "../views/overview-header-placements";
-import { releasedMobileTabBarSpec } from "../views/phone-tab-bar-placements";
+import { projectMobileTabBar, releasedMobileTabBarSpec } from "../views/phone-tab-bar-placements";
 import { projectFileBrowserToolbar, projectTouchedOnlyPlacement } from "../views/session/files/file-browser-toolbar-placements";
 import { projectFilePreviewToolbar } from "../views/session/files/file-preview-toolbar-placements";
 import { projectWorkspaceTabs } from "../views/session/files/workspace-tabs-placements";
 import { projectMeetingAutoJoin } from "../views/settings/integrations/meeting-auto-join-placements";
-import { releasedSidebarConversationMenuSpec } from "../views/sidebar-conversation-menu-placements";
-import { releasedSidebarHoverCardSpec } from "../views/sidebar-hover-card-placements";
+import {
+  releasedSidebarConversationMenuSpec,
+  resolveSidebarConversationMenuPlacements,
+} from "../views/sidebar-conversation-menu-placements";
+import {
+  projectSidebarHoverCard,
+  releasedSidebarHoverCardSpec,
+} from "../views/sidebar-hover-card-placements";
+import {
+  projectSidebarAgents,
+  projectSidebarConversations,
+  projectSidebarFooter,
+  projectSidebarHeader,
+} from "../views/sidebar-placements";
 import { projectSpacesActions } from "../views/spaces/spaces-actions-placements";
 import { projectTasksBoardToolbar } from "../views/tasks/tasks-board-toolbar-placements";
 import { projectTasksDetailToolbar } from "../views/tasks/tasks-detail-toolbar-placements";
@@ -724,6 +762,291 @@ describe("Web secondary placement projectors (placements = undefined) vs ui-plac
     expect(res.more).toEqual(gen.entries.filter((e) => e.visibility === "more").map((e) => e.id));
     const lim = projectWebPreviewToolbar(limitProbe, formFactor);
     assertObservedCountRule(gen.count_rule, lim.pinned.length === 0 && lim.more.length === gen.entries.length ? "overflow" : "none");
+  });
+});
+
+describe("All-released server resolved vs placements = undefined across all 54 regions × regular/compact", () => {
+  const RESOLVED_COVERED_REGIONS = new Set<string>();
+
+  function makeAllReleasedResolvedSnapshot(scope: WebScope): PlacementsWithResolved {
+    const resolved: ResolvedUIPlacementRegion[] = [];
+    for (const [regionId, byScope] of Object.entries(WEB_UI_PLACEMENTS_RELEASED)) {
+      const gen = byScope[scope];
+      if (!gen) continue;
+      const hasMounts = gen.entries.some((e) => e.mounts !== undefined);
+      if (hasMounts) {
+        const mountNames = new Set<string>();
+        for (const e of gen.entries) {
+          if (e.mounts) {
+            for (const m of Object.keys(e.mounts)) mountNames.add(m);
+          }
+        }
+        for (const mount of mountNames) {
+          resolved.push({
+            scope: gen.scope,
+            region_id: regionId,
+            mount,
+            count_rule: gen.count_rule,
+            ...(gen.limit !== undefined ? { limit: gen.limit } : {}),
+            ...(gen.variant !== undefined ? { variant: gen.variant } : {}),
+            entries: gen.entries.map((e) => ({
+              id: e.id,
+              visibility: e.mounts?.[mount]?.visibility ?? e.visibility,
+              ...(e.slot !== undefined ? { slot: e.slot } : {}),
+              ...(e.variant !== undefined ? { variant: e.variant } : {}),
+              source: "released" as const,
+            })),
+          });
+        }
+      } else {
+        resolved.push({
+          scope: gen.scope,
+          region_id: regionId,
+          count_rule: gen.count_rule,
+          ...(gen.limit !== undefined ? { limit: gen.limit } : {}),
+          ...(gen.variant !== undefined ? { variant: gen.variant } : {}),
+          entries: gen.entries.map((e) => ({
+            id: e.id,
+            visibility: e.visibility,
+            ...(e.slot !== undefined ? { slot: e.slot } : {}),
+            ...(e.variant !== undefined ? { variant: e.variant } : {}),
+            source: "released" as const,
+          })),
+        });
+      }
+    }
+    return {
+      layout: {
+        owner: { kind: "hub_public", hub_scope: "default", manager_id: uIPlacementManagerID("assistant") },
+        revision: uIPlacementRevision("rev-all-released"),
+        baseline: [],
+        overrides: [],
+      },
+      recommendation: {
+        digest: "rec-all-released",
+        baseline: [],
+      },
+      effective: [],
+      resolved,
+    };
+  }
+
+  function checkAllReleased(
+    regionIds: string | readonly string[],
+    verify: (params: {
+      scope: WebScope;
+      formFactor: UIPlacementFormFactor;
+      snapshot: PlacementsWithResolved;
+    }) => void,
+  ): void {
+    const ids = typeof regionIds === "string" ? [regionIds] : regionIds;
+    for (const id of ids) RESOLVED_COVERED_REGIONS.add(id);
+    const label = ids.join(" + ");
+    it.each(FORM_FACTORS)(`all-released resolved matches no-layout-edits for ${label} ($scope)`, ({ scope, formFactor }) => {
+      verify({ scope, formFactor, snapshot: makeAllReleasedResolvedSnapshot(scope) });
+    });
+  }
+
+  // 21 shared-resolver regions
+  checkAllReleased(CONVERSATION_HEADER_REGION, ({ formFactor, snapshot }) => {
+    const logicalWidth = formFactor === "compact" ? 390 : 1024;
+    const allHeaderIds = Object.keys(conversationHeaderPlacementBinding.entries) as ConversationHeaderEntryID[];
+    const offered = allHeaderIds.map((id) => ({ id, onSelect: () => {} }));
+    const projected = projectConversationHeaderPlacements(
+      snapshot.layout,
+      snapshot.recommendation,
+      snapshot.effective,
+      snapshot.resolved,
+    );
+    const fromResolved = resolveConversationHeaderPlacements(logicalWidth, offered, projected);
+    const fromUndef = resolveConversationHeaderPlacements(logicalWidth, offered, undefined);
+    expect(fromResolved.toolbar.map((a) => ({ key: a.key, variant: a.variant }))).toEqual(
+      fromUndef.toolbar.map((a) => ({ key: a.key, variant: a.variant })),
+    );
+    expect(fromResolved.overflow.map((a) => a.key)).toEqual(fromUndef.overflow.map((a) => a.key));
+    expect([...fromResolved.overflowIds]).toEqual([...fromUndef.overflowIds]);
+    expect([...fromResolved.hiddenIds]).toEqual([...fromUndef.hiddenIds]);
+    expect(
+      projectConversationTasks(snapshot.layout, snapshot.recommendation, snapshot.effective, snapshot.resolved)[formFactor],
+    ).toBe(
+      projectConversationTasks(snapshot.layout, snapshot.recommendation, undefined, undefined)[formFactor],
+    );
+  });
+
+  checkAllReleased("core/conversation.header-actions", ({ formFactor, snapshot }) => {
+    expect(fixedChatKeys([], headerActionsPlacementBinding, snapshot.resolved, formFactor)).toEqual(
+      fixedChatKeys([], headerActionsPlacementBinding, undefined, formFactor),
+    );
+  });
+
+  checkAllReleased("core/conversation.header-overflow", ({ formFactor, snapshot }) => {
+    expect(fixedChatKeys([], headerOverflowPlacementBinding, snapshot.resolved, formFactor)).toEqual(
+      fixedChatKeys([], headerOverflowPlacementBinding, undefined, formFactor),
+    );
+  });
+
+  checkAllReleased("core/conversation.chrome", ({ formFactor, snapshot }) => {
+    expect(projectConversationChrome(snapshot, formFactor)).toEqual(projectConversationChrome(undefined, formFactor));
+  });
+
+  checkAllReleased(
+    [
+      "core/composer.actions",
+      "core/composer.status-bar",
+      "core/composer.draft-tools",
+      "core/composer.trailing-actions",
+      "core/composer.attachments-menu",
+    ],
+    ({ formFactor, snapshot }) => {
+      const scenes: readonly ComposerScene[] = ["agent", "assistant", "standalone"];
+      for (const scene of scenes) {
+        const fromResolved = resolveComposerLayout(snapshot, formFactor, scene);
+        const fromUndef = resolveComposerLayout(undefined, formFactor, scene);
+        expect(fromResolved, `composer scene=${scene}`).toEqual(fromUndef);
+      }
+    },
+  );
+
+  checkAllReleased(["core/message.footer", "core/message.more"], ({ formFactor, snapshot }) => {
+    const fromResolved = resolveMessageFooterPlacements(snapshot, formFactor);
+    const fromUndef = resolveMessageFooterPlacements(undefined, formFactor);
+    expect({
+      visibility: fromResolved.visibility,
+      order: fromResolved.order,
+      pinned: fromResolved.pinned,
+      more: fromResolved.more,
+      turnUsageVariant: fromResolved.turnUsageVariant,
+    }).toEqual({
+      visibility: fromUndef.visibility,
+      order: fromUndef.order,
+      pinned: fromUndef.pinned,
+      more: fromUndef.more,
+      turnUsageVariant: fromUndef.turnUsageVariant,
+    });
+    const moreIds = Object.keys(messageMorePlacementBinding.entries) as Array<keyof typeof messageMorePlacementBinding.entries>;
+    for (const mount of MESSAGE_MORE_MOUNTS) {
+      for (const id of moreIds) {
+        expect(messageMoreVisibility(fromResolved, id, mount), `mount=${mount} id=${id}`).toBe(
+          messageMoreVisibility(fromUndef, id, mount),
+        );
+      }
+    }
+  });
+
+  checkAllReleased("core/message.process-blocks", ({ formFactor, snapshot }) => {
+    expect(projectMessageProcessBlocks(snapshot, formFactor)).toEqual(projectMessageProcessBlocks(undefined, formFactor));
+    expect(projectBackgroundActivityFolded(snapshot, formFactor)).toEqual(projectBackgroundActivityFolded(undefined, formFactor));
+  });
+
+  checkAllReleased("core/message.selection-toolbar", ({ formFactor, snapshot }) => {
+    expect(resolveSelectionToolbarPlacements(snapshot, formFactor)).toEqual(resolveSelectionToolbarPlacements(undefined, formFactor));
+  });
+
+  checkAllReleased("core/navigation.mobile-tab-bar", ({ snapshot }) => {
+    for (const hasExternal of [false, true]) {
+      for (const legacyMessagesHome of [false, true]) {
+        expect(
+          projectMobileTabBar(snapshot, { hasExternal, legacyMessagesHome }),
+          `hasExternal=${hasExternal} legacyMessagesHome=${legacyMessagesHome}`,
+        ).toEqual(projectMobileTabBar(undefined, { hasExternal, legacyMessagesHome }));
+      }
+    }
+  });
+
+  checkAllReleased("core/agents.history-actions", ({ formFactor, snapshot }) => {
+    expect(projectAgentsHistory(snapshot, formFactor)).toEqual(projectAgentsHistory(undefined, formFactor));
+  });
+
+  checkAllReleased("core/navigation.sidebar-header", ({ formFactor, snapshot }) => {
+    expect(projectSidebarHeader(snapshot, formFactor)).toEqual(projectSidebarHeader(undefined, formFactor));
+  });
+
+  checkAllReleased("core/navigation.sidebar-conversations", ({ formFactor, snapshot }) => {
+    expect(projectSidebarConversations(snapshot, formFactor)).toEqual(projectSidebarConversations(undefined, formFactor));
+  });
+
+  checkAllReleased("core/navigation.sidebar-agents", ({ formFactor, snapshot }) => {
+    expect(projectSidebarAgents(snapshot, formFactor)).toEqual(projectSidebarAgents(undefined, formFactor));
+  });
+
+  checkAllReleased("core/navigation.sidebar-footer", ({ formFactor, snapshot }) => {
+    expect(projectSidebarFooter(snapshot, formFactor)).toEqual(projectSidebarFooter(undefined, formFactor));
+  });
+
+  checkAllReleased("core/navigation.sidebar-conversation-menu", ({ formFactor, snapshot }) => {
+    const fromResolved = resolveSidebarConversationMenuPlacements(snapshot, formFactor);
+    const fromUndef = resolveSidebarConversationMenuPlacements(undefined, formFactor);
+    expect({
+      showNewSegment: fromResolved.showNewSegment,
+      showProject: fromResolved.showProject,
+      isDefault: fromResolved.isDefault,
+      visibility: fromResolved.visibility,
+      order: fromResolved.order,
+      pinned: fromResolved.pinned,
+      more: fromResolved.more,
+    }).toEqual({
+      showNewSegment: fromUndef.showNewSegment,
+      showProject: fromUndef.showProject,
+      isDefault: fromUndef.isDefault,
+      visibility: fromUndef.visibility,
+      order: fromUndef.order,
+      pinned: fromUndef.pinned,
+      more: fromUndef.more,
+    });
+  });
+
+  checkAllReleased("core/navigation.sidebar-hover-card", ({ formFactor, snapshot }) => {
+    expect(projectSidebarHoverCard(snapshot, formFactor)).toEqual(projectSidebarHoverCard(undefined, formFactor));
+  });
+
+  // 33 secondary regions
+  const secondaryChecks: ReadonlyArray<[string, (p: PublicPlacements | undefined, f: UIPlacementFormFactor) => unknown]> = [
+    ["core/conversation.checkpoint-fork", projectCheckpointFork],
+    ["core/conversation.rewind", projectRewind],
+    ["core/conversation.compact-window", projectCompactWindow],
+    ["core/conversation.background-drawer", projectBackgroundActivity],
+    ["core/model.agy-accounts", projectAgyAccountPlacements],
+    ["core/conversation.task-tray", projectConversationTaskTray],
+    ["core/files.preview-toolbar", projectFilePreviewToolbar],
+    ["core/usage.popover", projectUsagePopover],
+    ["core/usage.task-outcomes", projectTaskOutcomes],
+    ["core/shell.side-workspace", projectWorkspaceNewTab],
+    ["core/inbox.list-toolbar", projectInboxListToolbar],
+    ["core/agents.directory-actions", projectAgentsDirectory],
+    ["core/agents.row-menu", projectAgentRowMenu],
+    ["core/agents.worktree-actions", projectWorktreeActions],
+    ["core/agents.workspace-board-toolbar", projectWorkspaceBoard],
+    ["core/agents.launch-bar", projectAgentsLaunchBar],
+    ["core/files.browser-toolbar", projectFileBrowserToolbar],
+    ["core/files.workspace-tabs", projectWorkspaceTabs],
+    ["core/terminal.history-and-pane-actions", projectTerminalActions],
+    ["core/inbox.detail-toolbar", projectInboxDetailToolbar],
+    ["core/overview.header", projectOverviewHeader],
+    ["core/tasks.board-toolbar", projectTasksBoardToolbar],
+    ["core/tasks.direction-okr", projectTasksDirectionOkr],
+    ["core/tasks.detail-toolbar", projectTasksDetailToolbar],
+    ["core/schedules.automation-toolbar", projectSchedulesAutomationToolbar],
+    ["core/schedules.attention", projectRoutinesAttention],
+    ["core/devices.actions", projectDevicesActions],
+    ["core/projects.spaces-actions", projectSpacesActions],
+    ["core/messages.workspace-toolbar", projectMessagesWorkspaceToolbar],
+    ["core/settings.meeting-auto-join", projectMeetingAutoJoin],
+    ["core/media.online-meetings", projectOnlineMeetings],
+    ["core/media.health-starter", projectHealthStarter],
+    ["core/web-and-document-preview.toolbar", projectWebPreviewToolbar],
+  ];
+
+  for (const [regionId, projector] of secondaryChecks) {
+    checkAllReleased(regionId, ({ formFactor, snapshot }) => {
+      expect(projector(snapshot, formFactor)).toEqual(projector(undefined, formFactor));
+    });
+  }
+
+  it("covers every region in WEB_UI_PLACEMENTS_RELEASED for all-released resolved parity", () => {
+    const catalogRegions = Object.keys(WEB_UI_PLACEMENTS_RELEASED).sort();
+    const uncovered = catalogRegions.filter((id) => !RESOLVED_COVERED_REGIONS.has(id));
+    expect(uncovered).toEqual([]);
+    expect(RESOLVED_COVERED_REGIONS.size).toBe(catalogRegions.length);
   });
 });
 

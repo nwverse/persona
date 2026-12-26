@@ -211,22 +211,38 @@ export function projectSidebarHeader(
   formFactor: UIPlacementFormFactor,
 ): ProjectedSidebarHeader {
   if (!placements) return BUNDLED_SIDEBAR_HEADER;
-  const resolved = resolveRegionPlacements(placements, formFactor, releasedSidebarHeaderSpec(), {
-    isAvailable: (id, entry) =>
-      id === NAV_THEME
-        ? entry.visibility === "pinned" && normalizeSidebarHeaderVariant(entry.variant) === "icon-label"
-        : HEADER_BAR_IDS.has(id),
-  });
+  const resolved = resolveRegionPlacements(placements, formFactor, releasedSidebarHeaderSpec());
   if (!resolved.fromServerResolved && !resolved.hasBucket) return BUNDLED_SIDEBAR_HEADER;
 
+  const rawBar: SidebarHeaderBarEntryID[] = [];
   const variants: Record<SidebarHeaderEntryID, SidebarHeaderVariant> = { ...DEFAULT_HEADER_VARIANTS };
+  let themeVis: UIPlacementVisibility = "hidden";
+  let fullscreenVis: UIPlacementVisibility = "hidden";
+
   for (const entry of resolved.entries) {
-    variants[entry.id] = normalizeSidebarHeaderVariant(entry.variant);
+    if (entry.id === NAV_THEME) {
+      themeVis = entry.visibility;
+      const v = normalizeSidebarHeaderVariant(entry.variant);
+      variants[NAV_THEME] = v;
+      if (entry.visibility === "pinned" && v === "icon-label") {
+        rawBar.push(NAV_THEME);
+      }
+      continue;
+    }
+    if (entry.id === NAV_FULLSCREEN) {
+      fullscreenVis = entry.visibility;
+    }
+    if (HEADER_BAR_IDS.has(entry.id)) {
+      const id = entry.id as SidebarHeaderEntryID;
+      variants[id] = normalizeSidebarHeaderVariant(entry.variant);
+      if (entry.visibility === "pinned") {
+        rawBar.push(id);
+      }
+    }
   }
-  const barOrder = resolved.pinned;
+
+  const barOrder = resolved.limit !== undefined ? rawBar.slice(0, resolved.limit) : rawBar;
   const barSet = new Set<SidebarHeaderBarEntryID>(barOrder);
-  const themeVis = resolved.byId.get(NAV_THEME)?.visibility ?? "pinned";
-  const fullscreenVis = resolved.byId.get(NAV_FULLSCREEN)?.visibility ?? "hidden";
 
   return {
     barOrder,
@@ -334,18 +350,20 @@ export function projectSidebarConversations(
       : { ...DEFAULT_SIDEBAR_CONVERSATIONS, recentLimit: defaultLimit };
   }
 
-  const actions = resolved.order.filter(
-    (id): id is SidebarConversationActionEntryID =>
-      CONVERSATION_ACTION_SET.has(id) && resolved.visibility[id] !== "hidden",
-  );
-  const sectionOrder = resolved.order.filter(
-    (id): id is SidebarConversationSectionEntryID =>
-      CONVERSATION_SECTION_SET.has(id) && resolved.visibility[id] !== "hidden",
-  );
+  const visById = new Map<string, UIPlacementVisibility>();
+  for (const entry of resolved.entries) {
+    visById.set(entry.id, entry.visibility);
+  }
+  const actions = resolved.order
+    .filter((id): id is SidebarConversationActionEntryID => CONVERSATION_ACTION_SET.has(id))
+    .filter((id) => visById.has(id) && visById.get(id) !== "hidden");
+  const sectionOrder = resolved.order
+    .filter((id): id is SidebarConversationSectionEntryID => CONVERSATION_SECTION_SET.has(id))
+    .filter((id) => visById.get(id) !== "hidden");
 
   const limit = readOnly ? undefined : resolved.limit;
-  const on = (id: SidebarConversationsEntryID) => resolved.visibility[id] !== "hidden";
-  const pinnedOnly = (id: SidebarConversationsEntryID) => resolved.visibility[id] === "pinned";
+  const on = (id: string) => visById.get(id) !== "hidden";
+  const pinnedOnly = (id: string) => visById.get(id) === "pinned";
   const scope = webUIPlacementScope(formFactor);
   const choice = placements.recommendation.indent_choices?.find(
     (c) => c.scope === scope && c.region_id === SIDEBAR_CONVERSATIONS_REGION,
@@ -357,14 +375,14 @@ export function projectSidebarConversations(
     showCreate: actions.includes(NAV_CONVERSATION_CREATE),
     showStatusCounts: on(NAV_CONVERSATION_STATUS_COUNTS),
     showHoverCard: on(NAV_CONVERSATION_HOVER_CARD),
-    showViewAll: on(NAV_CONVERSATION_VIEW_ALL),
+    showViewAll: visById.get(NAV_CONVERSATION_VIEW_ALL) !== "hidden",
     showPinnedSection: on(NAV_CONVERSATION_PINNED_SECTION),
     showTagGroups: on(NAV_CONVERSATION_TAG_GROUPS),
     showWaitingSection: on(NAV_CONVERSATION_WAITING_SECTION),
     showRecentSection: on(NAV_CONVERSATION_RECENT_SECTION),
     showDirectionTodos: on(NAV_CONVERSATION_DIRECTION_TODOS),
     showDirectionDetails: on(NAV_CONVERSATION_DIRECTION_DETAILS),
-    showCreateDirection: pinnedOnly(NAV_CONVERSATION_CREATE_DIRECTION),
+    showCreateDirection: visById.get(NAV_CONVERSATION_CREATE_DIRECTION) === "pinned",
     rowDisplay: {
       todoTag: on(NAV_CONVERSATION_ROW_TODO_TAG),
       directionBadge: on(NAV_CONVERSATION_ROW_DIRECTION_BADGE),

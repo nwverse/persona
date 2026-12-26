@@ -816,23 +816,28 @@ all talk to that server. With T3 Code enabled, the node runs an in-process runti
   a busy thread steers or queues them, and Persona reports `queued: true` only when its returned `status` is `"queued"`. T3 Code's MCP
   timeline leaves a message's attachments out, so a thread read through it (one whose row names no Claude transcript, above) shows the
   message's text in Persona and its pictures in T3 Code.
-- **Titles and renaming** (`node/agentexec/t3code/t3codebridge_titles.go`, #26856): T3 Code titles a thread a caller launches with the title the caller
-  gives, else the message's first line, and keeps it as a name chosen on purpose unless the launch asks T3 Code to name the thread. A
-  to-do's New Agent opens its message with one of Persona's context blocks, so its threads were listed in both apps under the block's
-  opening tag, never replaced. Each start (`t3 thread start`, `t3_thread_launch` with a mode or pictures, a waiting session's first
-  message) now passes a launch title: the first line of what the message says once Persona's context blocks and injected lines are left
-  out (the block's title for a message that is only a block), cut to 80 characters, `Pictures` for pictures only. T3 Code is also asked
-  to name the thread with its own title model, as its app names the threads it starts: where `t3_thread_launch` takes `generateTitle`
-  (`tools/list`, read when the bridge starts; T3 Code 0.1.12 and later), with `t3 thread start --generate-title` or
-  `generateTitle: true`; on an older T3 Code (0.1.11), with `t3_thread_update` (`action: "regenerate_title"`) once the thread is
-  launched, in the background so the start answers at once: with the bridge's own session at approval-required, above it with a
-  full-access session signed in for that request (`Persona title <id>`) and revoked after it. A request that fails is logged and the
-  thread keeps its launch title. Rename in Persona (`caps.rename`) is `t3_thread_update` (`action: "rename"`), sent the same way
-  (`Persona rename <id>`); a rename whose sign-in fails is refused with a line saying to rename the thread in T3 Code. A title T3 Code
-  gives, generated or renamed in T3 Code, reaches Persona with the thread list (every 2 seconds); Persona's automatic Agent naming leaves
-  T3 Code rows alone. Threads started before this keep their titles until renamed (T3 Code's Regenerate title names them). Checked
-  against a T3 Code 0.1.11 server: its `t3_thread_launch` takes no `generateTitle`, and `regenerate_title` and a rename of a full-access
-  thread went through with a full-access session.
+- **Titles and renaming** (`node/agentexec/t3code/t3codebridge_titles.go`, #26856, #42242): T3 Code titles a thread a caller launches with the title the caller
+  gives, else the message's first line, and keeps it as a name chosen on purpose unless the launch asks T3 Code to name the thread. When
+  Persona starts a thread with an explicit title (for example a planned task, a task successor, a role-pipeline worker, a failover/fork
+  start, or `agent_start` linked to an existing task), `node` forwards that title (ignoring local placeholder labels) and the bridge
+  launches the thread with the normalized explicit title (single-line, trimmed, cut to 80 runes) across `t3 thread start`,
+  `t3_thread_launch`, and a waiting session's first message without passing `--generate-title`, `generateTitle: true`, or triggering
+  `regenerate_title`, so Persona and T3 Code show the same title. When no explicit title is supplied (such as App/Web New Agent, an
+  unlinked `agent_start`, or `dispatch_start`), the bridge keeps #26856's behavior: a to-do's New Agent opens its message with one of
+  Persona's context blocks, so its threads would otherwise be listed under the block's opening tag; each such start passes a launch title
+  (the first line of what the message says once Persona's context blocks and injected lines are left out, the block's title for a message
+  that is only a block, cut to 80 characters, `Pictures` for pictures only) and asks T3 Code to name the thread with its own title model:
+  where `t3_thread_launch` takes `generateTitle` (`tools/list`, read when the bridge starts; T3 Code 0.1.12 and later), with
+  `t3 thread start --generate-title` or `generateTitle: true`; on an older T3 Code (0.1.11), with `t3_thread_update`
+  (`action: "regenerate_title"`) once the thread is launched, in the background so the start answers at once: with the bridge's own
+  session at approval-required, above it with a full-access session signed in for that request (`Persona title <id>`) and revoked after
+  it. A request that fails is logged and the thread keeps its launch title. Rename in Persona (`caps.rename`) is `t3_thread_update`
+  (`action: "rename"`), sent the same way (`Persona rename <id>`); a rename whose sign-in fails is refused with a line saying to rename
+  the thread in T3 Code. A title T3 Code gives, generated or renamed in T3 Code, reaches Persona with the thread list (every 2 seconds);
+  Persona's automatic Agent naming, initial tab-title overlay, and async tab renaming leave runtime sessions alone so T3 Code's own title
+  is never masked. Threads started before this keep their titles until renamed (T3 Code's Regenerate title names them). Checked against a
+  T3 Code 0.1.11 server: its `t3_thread_launch` takes no `generateTitle`, and `regenerate_title` and a rename of a full-access thread
+  went through with a full-access session.
 - **Queued messages and Send now** (`node/agentexec/t3code/t3codebridge_queue.go`, #30129): a message to a busy thread waits in T3 Code's own queue
   (`queued: true`, above). Each thread's queue is listed on its row (`Session.queued`, [runtimes.md](runtimes.md)), so the apps show it
   above the composer: read with `t3_queue` (`action: "list"`: each queued run's id, its text cut at 1,000 characters and whether it was

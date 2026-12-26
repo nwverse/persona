@@ -217,7 +217,7 @@ func Decide(p *assistantwire.RolePipeline, in assistantwire.RolePipelineReceipt,
 	attempt := assistantwire.RolePipelineAttempt{
 		StageIndex: p.Current, Role: stage.Role, Kind: in.Kind, Round: p.ReworkRounds + 1,
 		Head: in.Head, ArtifactRef: in.ArtifactRef, Verdict: in.Verdict, Summary: in.Summary,
-		Findings: in.Findings, At: now,
+		Findings: in.Findings, Supervisor: in.Supervisor, At: now,
 	}
 	if p.PersonalTurn != nil {
 		attempt.PersonalSession = p.PersonalTurn.SessionKey
