@@ -43,9 +43,12 @@ func stalledService(t *testing.T, warm bool) (*assistant.Service, *profileStallS
 		Logf: func(string, ...any) {}})
 	t.Cleanup(s.Close)
 	t.Cleanup(func() { close(st.release) }) // runs first: the stuck reads end before the service closes
+	// A whole send reads the profile and caches it.
 	if warm {
-		_, _ = s.SendParams(t.Context(), assistant.SendParams{MachineID: "server", SessionID: "conv",
-			Params: map[string]any{"text": "warm", "client_msg_id": "warm-1"}})
+		if _, err := s.SendParams(t.Context(), assistant.SendParams{MachineID: "server", SessionID: "conv",
+			Params: map[string]any{"text": "warm", "client_msg_id": "warm-1"}}); err != nil {
+			t.Fatalf("the warming send: %v", err)
+		}
 	}
 	st.armed.Store(true)
 	if warm {
