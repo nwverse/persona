@@ -22,8 +22,8 @@ struct TasksKernelPlaceView: View {
 }
 
 struct TasksKernelPlacePage: View {
-    /// Whose page this is, worked out in the pass that draws it: nothing of another hub, account or assistant is drawn for
-    /// even one frame after a change.
+    /// Whose page this is, worked out in the pass that draws it: the list and the calendar drawn are this one's in the very
+    /// frame it changes.
     let snapshot: HostScopeSnapshot?
     @State var session = TasksKernelSession()
     @State private var showCreateCore = false
@@ -31,6 +31,7 @@ struct TasksKernelPlacePage: View {
     @State private var pushedCoreTask: CoreTaskDetailRoute? = nil
     @State private var pushedPersonalTodo: PersonalTodoDetailRoute? = nil
     @State private var visitToken = 0
+    @State private var visited = false
     /// Which split side navigation or a deep link asked for (`TodosSplit`).
     @State private var requested = TodosSurfaceRequest.shared
 
@@ -89,9 +90,8 @@ struct TasksKernelPlacePage: View {
         .onTabVisibility(
             appear: {
                 session.kept.warm()
-                if !session.discoveryLoaded {
-                    visitToken &+= 1
-                }
+                if visited, !session.discoveryLoaded { visitToken &+= 1 } // the first visit's task starts by itself
+                visited = true
             },
             disappear: {
                 // Keep stores alive while a detail view is pushed on top of this stack;
@@ -123,7 +123,6 @@ struct TasksKernelPlacePage: View {
                     store: personalStore,
                     session: session,
                     writable: writable,
-                    reload: { if writable { await personalStore.send(.refresh) } else { await activate() } },
                     openDetail: { itemID in
                         pushedPersonalTodo = PersonalTodoDetailRoute(itemID: itemID)
                     },

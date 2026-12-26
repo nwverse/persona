@@ -57,8 +57,12 @@ final class TasksKernelSession {
     private(set) var personalWriteBusy = false
 
     @ObservationIgnored private var deps: Deps? = nil
-    /// The kept list a scope opened with, before `activate` moved to that scope (`personal(for:)`).
+    /// The kept list a scope opened with, before the session has one of its own for it (`personal(for:)`).
     @ObservationIgnored private var opened: (scope: TasksKernelScopeKey, store: PersonalTodosStore)? = nil
+    /// The last `activate`, for asking the same again (`askAgain`).
+    @ObservationIgnored private var asked: (() async -> Void)? = nil
+    /// The side on screen, whose list is read first.
+    @ObservationIgnored private var side = TasksKernelSurface.core
     @ObservationIgnored let kept: PersonalTodosKept
     @ObservationIgnored private var transport: TaskTransport? = nil
     @ObservationIgnored private var coreClient: CoreTasksClient? = nil
@@ -79,12 +83,20 @@ final class TasksKernelSession {
     /// The personal list to draw for `scope` in this very frame: what this session has for it, else the copy the phone kept
     /// for it. Never another hub's, account's or assistant's, also while `activate` has not moved on yet.
     func personal(for scope: TasksKernelScopeKey) -> PersonalTodosStore? {
-        if scopeKey == scope { return personalStore }
+        if scopeKey == scope, personalStore != nil || discoveryLoaded { return personalStore }
         if let opened, opened.scope == scope { return opened.store }
         guard let page = kept.page(for: scope) else { return nil }
         let store = PersonalTodosStore(manager: page.manager, kept: page.page, readAt: page.readAt)
+        store.onAsk = { [weak self] in await self?.askAgain(for: scope) }
         opened = (scope, store) // one for the visit: the list keeps its place when the hub's answer comes
         return store
+    }
+
+    /// Something of the kept list wants to be read (Retry, a pull, a to-do opened from it): the assistant is asked again, in
+    /// place of an `activate` that may have ended with the page it was started from. Not for another scope than the last.
+    private func askAgain(for scope: TasksKernelScopeKey) async {
+        guard scopeKey == scope, !canWritePersonal(in: scope) else { return }
+        await asked?()
     }
 
     /// The hub confirmed the module for `scope`: until then the kept list is only to look at.
@@ -103,14 +115,17 @@ final class TasksKernelSession {
     ) async {
         activationGeneration &+= 1
         let generation = activationGeneration
+        side = first
+        asked = { [weak self] in
+            guard let self else { return }
+            await activate(scopeKey: scopeKey, helloFeatures: helloFeatures, managerDisplayNames: managerDisplayNames,
+                           fallbackManagerID: fallbackManagerID, first: side)
+        }
 
         let scopeChanged = self.scopeKey != scopeKey
         if scopeChanged {
-            let store = personal(for: scopeKey)
             await teardownStoresOnly()
             guard generation == activationGeneration else { return }
-            opened = nil
-            personalStore = store
             transport = nil
             coreClient = nil
             discovery = nil
@@ -132,6 +147,7 @@ final class TasksKernelSession {
         guard let transport = ensureTransport(for: scopeKey) else {
             discovery = nil
             resolvedManager = nil
+            opened = nil
             coreAccess = .unavailable
             personalAccess = .unavailable
             workspaceAccess = .unavailable
@@ -186,6 +202,8 @@ final class TasksKernelSession {
         personalAccess = nextPersonalAccess
         workspaceAccess = nextWorkspaceAccess
         state = nextState
+        if personalStore == nil { personalStore = personal(for: scopeKey) } // the list on screen goes on as this one
+        opened = nil
         discoveryLoaded = true
 
         // Personal To-dos store lifecycle (isolated from Core Tasks).
@@ -195,8 +213,9 @@ final class TasksKernelSession {
                 let client = PersonalTodosClient(transport: transport, manager: manager)
                 personalClient = client
                 let store = personalStore ?? PersonalTodosStore(client: client)
-                store.connect(client)
+                store.onAsk = { [weak self] in await self?.askAgain(for: scopeKey) }
                 store.onRead = { [kept] in kept.keep($0, manager: manager, for: scopeKey) }
+                store.connect(client)
                 personalStore = store
             }
         } else {
@@ -228,7 +247,7 @@ final class TasksKernelSession {
             coreStore = nil
         }
 
-        for side in first == .personal ? [TasksKernelSurface.personal, .core] : [.core, .personal] {
+        for side in side == .personal ? [TasksKernelSurface.personal, .core] : [.core, .personal] {
             guard current() else { return }
             await read(side)
         }
@@ -254,6 +273,7 @@ final class TasksKernelSession {
 
     /// `side` is on screen now: its list is read if nobody asked for it yet, not after the other side's.
     func shows(_ side: TasksKernelSurface) async {
+        self.side = side
         guard discoveryLoaded else { return }
         await read(side)
     }
@@ -264,7 +284,6 @@ final class TasksKernelSession {
         case .personal:
             guard let store = personalStore, personalClient != nil, !store.isRead, !store.list.isLoading else { return }
             await store.send(.refresh)
-            if let id = store.selectedItem { await store.send(.openDetail(id)) } // opened from the kept list
         case .core:
             guard let store = coreStore, store.list.value == nil, !store.list.isLoading else { return }
             await store.send(.refresh)
@@ -278,6 +297,7 @@ final class TasksKernelSession {
         await teardownStoresOnly()
         scopeKey = nil
         opened = nil
+        asked = nil
         transport = nil
         coreClient = nil
         discovery = nil

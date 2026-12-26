@@ -26,7 +26,12 @@ public final class PersonalTodosStore {
 
     /// Told each answer the list was read from, for the host to keep.
     @ObservationIgnored public var onRead: ((Data) -> Void)?
+    /// Asked for a read while there is nobody to ask: the host asks for the module again, which ends in `connect` or
+    /// `disconnect`.
+    @ObservationIgnored public var onAsk: (() async -> Void)?
     @ObservationIgnored private var client: PersonalTodosClient?
+    /// The item open now was opened with nobody to ask: it is read as soon as there is somebody.
+    @ObservationIgnored private var detailWaits = false
     @ObservationIgnored private var listRequest = UUID()
     @ObservationIgnored private var detailRequest = UUID()
 
@@ -47,6 +52,8 @@ public final class PersonalTodosStore {
     public func connect(_ client: PersonalTodosClient) {
         guard client.manager == manager else { return }
         self.client = client
+        guard detailWaits, let id = selectedItem else { return }
+        Task { await openDetail(id) } // its own task: the page that opened it may be the one under it by now
     }
 
     /// The module cannot be asked for now: what is shown stays, `error` says why it is not newer.
@@ -55,6 +62,7 @@ public final class PersonalTodosStore {
         listRequest = UUID()
         isRead = false
         list = .failed(error, previous: list.value)
+        if detailWaits { detail = .failed(error, previous: detail.value) }
     }
 
     public func send(_ action: Action) async {
@@ -73,7 +81,10 @@ public final class PersonalTodosStore {
     }
 
     private func refresh() async {
-        guard let client else { return }
+        guard let client else {
+            await onAsk?()
+            return
+        }
         let previous = list.value
         let request = UUID()
         listRequest = request
@@ -97,8 +108,10 @@ public final class PersonalTodosStore {
         let request = UUID()
         detailRequest = request
         selectedItem = id
-        guard let client else { // the row's own copy, until `connect` and this again
+        detailWaits = client == nil
+        guard let client else { // the row's own copy until `connect`
             detail = .loading(previous: previous ?? list.value?.first { $0.id == id })
+            await onAsk?()
             return
         }
         detail = .loading(previous: previous)
@@ -114,6 +127,7 @@ public final class PersonalTodosStore {
 
     private func clearDetail() {
         detailRequest = UUID()
+        detailWaits = false
         selectedItem = nil
         detail = .idle
     }

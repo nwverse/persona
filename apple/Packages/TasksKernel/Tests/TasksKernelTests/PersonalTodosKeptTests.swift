@@ -41,6 +41,7 @@ struct PersonalTodosKeptTests {
         await store.send(.openDetail(TodoID("pt_1")))
         #expect(store.list.value?.count == 1 && !store.list.isLoading, "nobody to ask yet")
         #expect(store.detail.value?.title == "Item 1", "what the list knows of it")
+        await store.send(.closeDetail)
 
         let hub = StubHub([StubResponse(json: String(decoding: list([row(1), row(2)]), as: UTF8.self))])
         var answers: [Data] = []
@@ -54,8 +55,27 @@ struct PersonalTodosKeptTests {
         #expect(try answers.map { try PersonalTodoPage(answer: $0).items.count } == [2])
 
         store.disconnect(TaskRequestError.invalidResponse)
+        var asks = 0
+        store.onAsk = { asks += 1 }
         await store.send(.refresh)
+        #expect(asks == 1, "nobody to read from: the host is asked to find out again")
         guard case .failed(_, let previous?) = store.list else { Issue.record("the list went"); return }
         #expect(previous.count == 2 && !store.isRead)
+    }
+
+    /// An item opened with nobody to ask is read once when there is somebody, and says why while there is not.
+    @Test func anItemOpenedTooEarlyIsReadOnce() async throws {
+        let store = PersonalTodosStore(manager: primary, kept: try PersonalTodoPage(answer: list([row(1)])), readAt: .now)
+        await store.send(.openDetail(TodoID("pt_1")))
+        store.disconnect(TaskRequestError.invalidResponse)
+        guard case .failed(_, let own?) = store.detail else { Issue.record("no reason said"); return }
+        #expect(own.title == "Item 1")
+        let hub = StubHub([StubResponse(json: #"{"item":\#(row(1, notes: "more"))}"#)])
+        store.connect(PersonalTodosClient(transport: hub.transport, manager: primary))
+        for _ in 0..<400 where store.detail.value?.notes == nil { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(store.detail.value?.notes == "more")
+        store.connect(PersonalTodosClient(transport: hub.transport, manager: primary))
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(await hub.requests.count == 1)
     }
 }

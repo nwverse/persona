@@ -19,8 +19,6 @@ struct PersonalTodosView: View {
     let session: TasksKernelSession
     /// The assistant confirmed the module. Until then the list is the phone's own copy, to look at only.
     let writable: Bool
-    /// Reads the list again; while it is not confirmed, asks the assistant again.
-    let reload: () async -> Void
     let openDetail: (PersonalTodoID) -> Void
     let showCoreTask: (TaskAddress) -> Void
     @Binding var showCreate: Bool
@@ -134,14 +132,14 @@ struct PersonalTodosView: View {
                         title: String(localized: "Couldn't Load Personal To-dos [Tasks Kernel]"),
                         message: TasksKernelFormat.errorMessage(error),
                         action: (title: String(localized: "Retry [Tasks Kernel]"), run: {
-                            Task { await reload() }
+                            Task { await store.send(.refresh) }
                         }),
                         tint: Theme.caution
                     )
                     .padding(Theme.Space.xl)
                 }
                 .themedGroupedPage()
-                .refreshable { await reload() }
+                .refreshable { await store.send(.refresh) }
                 .accessibilityIdentifier("tasksKernel.personal.error")
             }
         }
@@ -174,7 +172,7 @@ struct PersonalTodosView: View {
                 Section {
                     NoticeBanner(text: TasksKernelFormat.notUpdated(since: store.readAt, error), tone: .danger, symbol: Theme.Icon.error) {
                         Button(String(localized: "Retry [Tasks Kernel]")) {
-                            Task { await reload() }
+                            Task { await store.send(.refresh) }
                         }
                     }
                     .accessibilityIdentifier("tasksKernel.personal.notUpdated")
@@ -234,10 +232,11 @@ struct PersonalTodosView: View {
         }
         .themedPage()
         .contentMargins(.top, Theme.Space.xs, for: .scrollContent)
-        .refreshable { await reload() }
+        .refreshable { await store.send(.refresh) }
         // The buckets move at the module's next boundary: read the list again then, independently of whether any
         // due section currently has rows (such as an all-Someday Active list waiting for a snoozed item to wake up).
-        .todoDueBoundaryRead(TasksKernelFormat.personalDueBoundary(store.due)) { await store.send(.refresh) }
+        // Not a kept list's boundary: the list is being read as it is.
+        .todoDueBoundaryRead(store.isRead ? TasksKernelFormat.personalDueBoundary(store.due) : nil) { await store.send(.refresh) }
         .accessibilityIdentifier("tasksKernel.personal.list")
     }
 

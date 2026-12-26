@@ -48,6 +48,9 @@ final class PersonalTodosKept {
     @ObservationIgnored private var reading: Task<Void, Never>?
     /// Bumped by whatever makes a read under way out of date.
     @ObservationIgnored private var generation = 0
+    /// Groups that were disconnected, nil in it for all: an answer that still comes for one is not kept, until a page opens
+    /// on it again.
+    @ObservationIgnored private var gone: Set<String?> = []
     @ObservationIgnored private var memoryWarnings: (any NSObjectProtocol)?
     private let folder: URL?
 
@@ -93,6 +96,7 @@ final class PersonalTodosKept {
 
     /// Keeps what was just read for `key`, in place of what was kept before.
     func keep(_ answer: Data, manager: TaskManagerID, for key: TasksKernelScopeKey, readAt: Date = .now) {
+        guard !gone.contains(key.group), !gone.contains(nil) else { return }
         generation &+= 1
         let asked = generation
         Task {
@@ -106,21 +110,28 @@ final class PersonalTodosKept {
 
     /// The groups are gone (Disconnect), nil for all: nothing of theirs is shown or stays on disk.
     func forget(groups: Set<String>? = nil) {
-        // Whose copy is on disk is only known once it was read: with none in memory it goes too, and is read again soon.
-        guard groups == nil || held == nil || groups?.contains(held?.saved.group ?? "") == true else { return }
-        generation &+= 1
-        held = nil
-        StateCache.remove(Self.name, in: folder)
+        if let groups { gone.formUnion(groups.map(Optional.some)) } else { gone.insert(nil) }
+        generation &+= 1 // also one of theirs that is being cut now
+        if let held, let groups, !groups.contains(held.saved.group) { return }
+        drop()
     }
 
     /// The module is off for `key`: its copy is not to be shown again.
     func forget(_ key: TasksKernelScopeKey) {
-        if held?.saved.isOf(key) == true { forget() }
+        if held?.saved.isOf(key) != false { drop() }
     }
 
     /// The page is on `key` now: a copy of another account on the same pairing goes, from the disk too.
     func opened(_ key: TasksKernelScopeKey) {
-        if let held, held.saved.group == key.group, held.saved.token != key.tokenFingerprint { forget() }
+        gone.subtract([key.group, nil])
+        if let held, held.saved.group == key.group, held.saved.token != key.tokenFingerprint { drop() }
+    }
+
+    /// Whose copy is on disk is only known once it was read: with none in memory that one goes too.
+    private func drop() {
+        generation &+= 1
+        held = nil
+        StateCache.remove(Self.name, in: folder)
     }
 
     /// Memory is short (P11): the file stays, and is read again when the page opens.
