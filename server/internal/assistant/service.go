@@ -446,7 +446,7 @@ type Service struct {
 	tags             convtags.Book[storedSettings]         // conversation_tags.go
 	directionFilings directionSessionsBook                 // direction_sessions.go
 	origins          originBook                            // origins.go
-	guests           guestBook                             // guest.go
+	guests           guestBook                             // larkx_dm.go
 	relays           relayBook                             // conversations.go
 	quietMessages    keptwatch.RateBook                    // quiet_messages.go: external quiet note rate limiting
 	eventLaunches    sync.Map                              // event ID to systemEventLaunchWait
@@ -1119,7 +1119,7 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 			return s.knownBefore(ctx, machine, given)
 		})
 		if kept, before = root, known; err != nil {
-			return beforeNodeWrite(method, rpc.NotSent(err)) // (outward_reader.go)
+			return beforeNodeWrite(method, rpc.NotSent(err)) // (guest.go)
 		} else if root != "" {
 			defer larkxComponent(s).EndBinding(p)
 			params = p // a typed request too: as kept, under the id it is given

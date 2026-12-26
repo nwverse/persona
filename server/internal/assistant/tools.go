@@ -232,7 +232,7 @@ func (s *Service) tool(ctx context.Context, call ToolCall) (ret proto.ToolResult
 	}
 	s.noteBackgroundToolProgress(ctx, call.SessionID, call.Name, args)
 	// A conversation that writes to other people never reads the private parts of a profile, whichever tool would
-	// give them (outward_reader.go).
+	// give them (guest.go).
 	result := proto.TextResult(outwardText(outward, res), false)
 	// #18709: while a verified owner correction sits in this conversation's relay queue, tell the model in a
 	// separate second text block to close out/yield the turn before more irreversible external writes. The first

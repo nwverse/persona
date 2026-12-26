@@ -350,6 +350,7 @@ func TestSameOwnerInternalAgentSendExemptsManagedWorkspaceDelegation(t *testing.
 	}
 }
 
+// The gate's rules on their own are outboundonce's tests; these run them on the Service's sessions, spaces and to-dos.
 func TestSameOwnerInternalAgentSendStillGatesIsolatedAndExternalBoundaries(t *testing.T) {
 	t.Run("isolated health track stays gated", func(t *testing.T) {
 		e := newRouteEnvWith(t, nil, true, func(rows []proto.Session) {
@@ -379,19 +380,6 @@ func TestSameOwnerInternalAgentSendStillGatesIsolatedAndExternalBoundaries(t *te
 		}
 	})
 
-	t.Run("external non-Persona runtime stays gated", func(t *testing.T) {
-		e := newRouteEnv(t, nil, true)
-		extWorker := proto.Session{
-			SessionID: "ext-runtime-1", SourceKind: proto.SourceRuntime, StartedByPersona: false,
-			Cwd: "/code/app", Status: proto.StatusIdle,
-		}
-		e.sessions("mac", extWorker)
-		e.f.setSessions("mac", extWorker)
-		if e.s.outboundGate().WorkspaceSend(t.Context(), "server", "lead1", "mac", extWorker.SessionID) {
-			t.Fatal("external non-Persona runtime target must never be exempted")
-		}
-	})
-
 	t.Run("private just-me turn stays gated", func(t *testing.T) {
 		e := newRouteEnv(t, nil, true)
 		startRecording(e.s) // Just me is the recording module's
@@ -405,31 +393,6 @@ func TestSameOwnerInternalAgentSendStillGatesIsolatedAndExternalBoundaries(t *te
 		}
 		if e.s.outboundGate().WorkspaceSend(t.Context(), "server", "lead1", "mac", worker.SessionID) {
 			t.Fatal("private Just me turn must never be exempted")
-		}
-	})
-
-	t.Run("different manager stays gated", func(t *testing.T) {
-		e := newRouteEnv(t, nil, true)
-		otherWorker := proto.Session{
-			SessionID: "other-mgr-worker", Manager: "other-manager", Cwd: "/code/app",
-			Status: proto.StatusIdle, StartedByPersona: true,
-		}
-		e.sessions("mac", otherWorker)
-		e.f.setSessions("mac", otherWorker)
-		if e.s.outboundGate().WorkspaceSend(t.Context(), "server", "lead1", "mac", otherWorker.SessionID) {
-			t.Fatal("worker owned by another manager must never be exempted")
-		}
-	})
-
-	t.Run("non-supervisor side chat stays gated", func(t *testing.T) {
-		e := newRouteEnvWith(t, nil, true, func(rows []proto.Session) {
-			rows[1].SessionID = "side-chat"
-		})
-		worker := proto.Session{SessionID: "worker-side", Cwd: "/code/app", Status: proto.StatusIdle, StartedByPersona: true}
-		e.sessions("mac", worker)
-		e.f.setSessions("mac", worker)
-		if e.s.outboundGate().WorkspaceSend(t.Context(), "server", "side-chat", "mac", worker.SessionID) {
-			t.Fatal("non-supervisor side chat must not bypass the outbound gate")
 		}
 	})
 
