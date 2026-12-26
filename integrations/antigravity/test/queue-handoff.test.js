@@ -7986,3 +7986,88 @@ test('a press whose message was withdrawn does not use up the second of the next
   await until('the next one is answered', () => taken().includes('Next') && fx.runtime.idle(), SLOW)
   assert.deepEqual(record(), ['Opening turn', 'Filler', 'Joined', 'Next'])
 })
+
+// A message belongs to a sender that still waits for its answer, or to the queue. Whatever goes wrong: one whose sender
+// heard that it was not sent never goes out later, and any other one goes out once.
+const KINDS = ['sent directly', 'sent directly without an id', 'sent directly to an Agent', 'queued', 'queued before a restart', 'put back before']
+const TROUBLES = {
+  'nothing else': {},
+  'its preparation fails': { fails: 'now' },
+  'its next preparation fails': { fails: 'next' },
+  'the one before it leaves work in the background': { background: true },
+  'its preparation fails and nothing cuts it': { fails: 'now', cut: false },
+}
+for (const kind of KINDS) for (const [trouble, { fails, background, cut = true }] of Object.entries(TROUBLES)) test(`cut while it is prepared: ${kind}, ${trouble}`, async t => {
+  const assistant = kind !== 'sent directly to an Agent', queuedFirst = kind.startsWith('queued')
+  const fx = await startFixture(t, {}, { promptInactivityMs: 0, quietSettleMs: 70, exportPollMs: 20, interruptSettleMs: 300 })
+  const history = heldPromptExport(fx), original = AgyAcpClient.prototype.ensureSessionLoaded
+  let next, prepared = 0, done = 0, held = Boolean(background)
+  t.mock.method(AgyAcpClient.prototype, 'ensureSessionLoaded', async function (...args) {
+    const step = next
+    next = undefined
+    prepared++
+    if (step?.ms) await new Promise(resolve => setTimeout(resolve, step.ms))
+    if (step?.fails) throw new Error('Refused by the program')
+    return original.apply(this, args)
+  })
+  const call = (method, params) => fx.n.peer.call(method, { session_id: fx.pid, assistant, ...params })
+  // Different models: neither can join the other's turn.
+  const send = (text, client_msg_id, model) => call('session.send', { text, client_msg_id, model }).then(() => 'ok', () => 'failed')
+  const answer = async () => { // whatever is out by now
+    for (; done < history.prompts().length; done++) {
+      const text = history.prompts()[done]
+      history.input(text)
+      if (text === 'Second' && held) { held = false; history.backgroundTask(1, 'Long job'); history.reply('In the background.'); await new Promise(resolve => setTimeout(resolve, 600)) }
+      history.reply(`Reply to ${text}`)
+      history.respond(done)
+    }
+  }
+  const quiet = () => fx.runtime.idle() && !fx.row()?.queued?.length && done === history.prompts().length
+  const drained = async () => { // the row can list a message again a moment after the runtime rests
+    await answer()
+    if (!quiet()) return false
+    await new Promise(resolve => setTimeout(resolve, 250))
+    return quiet()
+  }
+  await call('session.start', { cwd: fx.dir, prompt: 'Opening turn', client_msg_id: 'open' })
+  await until('the opening turn is out', () => history.prompts().length === 1, SLOW)
+  const id = kind === 'sent directly without an id' ? undefined : 'one'
+  let first
+  if (queuedFirst) {
+    first = send('First', id, kind === 'queued' ? 'other-model' : undefined)
+    assert.equal(await first, 'ok')
+    if (kind === 'queued before a restart') await fx.restart()
+    else await until('the first waits', () => fx.row()?.queued?.length === 1, SLOW)
+  } else {
+    await answer()
+    await until('the opening turn is over', () => fx.runtime.idle(), SLOW)
+  }
+  const slow = { ms: queuedFirst ? 1_200 : 250, fails: fails === 'now' && kind !== 'put back before' }
+  next = slow
+  let before = prepared
+  if (kind === 'queued') await answer() // it starts by itself
+  else if (kind === 'queued before a restart') void call('session.queue.send_now').catch(() => {})
+  else first = send('First', id, 'other-model')
+  await until('the first is being prepared', () => prepared > before, SLOW)
+  assert.equal(await send('Second', 'two', kind === 'queued before a restart' ? undefined : 'test-model'), 'ok')
+  if (cut || kind === 'put back before') await call('session.queue.send_now').catch(() => {})
+  if (kind === 'put back before') { // and once more, now from the queue
+    await until('the second is out', () => history.prompts().at(-1) === 'Second', SLOW)
+    assert.equal(await first, 'ok')
+    before = prepared
+    next = { ms: 1_200, fails: fails === 'now' }
+    await answer()
+    held = Boolean(background)
+    await until('the first is being prepared again', () => prepared > before, SLOW)
+    assert.equal(await send('Second', 'three', 'test-model'), 'ok')
+    if (cut) await call('session.queue.send_now').catch(() => {})
+  }
+  if (cut) await until('the pressed one goes out without another press', () => history.prompts().filter(text => text === 'Second').length === (kind === 'put back before' ? 2 : 1), 5_000)
+  if (fails === 'next') next = { fails: true }
+  const heard = await first
+  for (let press = 0; press < 5 && !await until('all are answered', drained, 1_000).then(() => true, () => false); press++) await call('session.queue.send_now').catch(() => {})
+  const out = history.prompts().slice(1)
+  assert.deepEqual({ heard, first: out.filter(text => text === 'First').length, second: out.filter(text => text === 'Second').length, queued: fx.row()?.queued },
+    { heard, first: heard === 'ok' ? 1 : 0, second: kind === 'put back before' ? 2 : 1, queued: undefined })
+})
+

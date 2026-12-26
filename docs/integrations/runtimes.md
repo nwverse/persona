@@ -1716,7 +1716,8 @@ the export, so such a message would vanish from the conversation although it was
 A message from the queue that was cut and that the export still does not show stays in `queued_unconfirmed`: it was
 probably read, so it is not sent again, and the next ones go on. One that was sent directly is not listed there. A message
 that Send Now cut before it was written goes back to the queue, behind the one Send Now was pressed for, unless its sender
-heard that it was not sent.
+heard that it was not sent. A message belongs to a sender that still waits for its answer, or to the queue: once answered, it
+either never goes out (refused) or stays in the queue until it goes out or is withdrawn (`promiseForEntry`).
 
 An explicit native user input with a matching client ID clears the marker and payload. Without a client ID, a
 completed input is recognized by what it says and when (`claimSteps` in `src/queued-inputs.ts`): the same normalized

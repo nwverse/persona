@@ -1986,7 +1986,7 @@ function backgroundTasks(rawId,steps,now=Date.now()){let tasks=backgroundCache.g
   function putBack(pid, turn, back) {
     const asked = entry => entry === turn.cutFor, queue = (queuedTurns.get(pid) ?? []).filter(entry => !back.includes(entry));
     const next = [...queue.filter(asked), ...back, ...queue.filter(entry => !asked(entry))];
-    const fresh = back.filter(entry => !entry.input && entry.params.client_msg_id);
+    const fresh = back.filter(entry => !entry.input);
     for (const entry of fresh) entry.input = acceptedInput(toAgyId(pid), entry);
     try {
       const inputs = next.map(entry => entry.input).filter(Boolean);
@@ -5780,11 +5780,20 @@ function startQueue(rawId, pid, entry, detach = false) {
 function markEntry(entry,key){entry.timing&&(entry.timing[key]=Date.now()-entry.at)}
 function sendTiming(entry){return markEntry(entry,"ready"),entry.timing&&{timing:{...entry.timing}}}
 function promiseForEntry(entry) {
-  // told: whether its sender heard that it was not sent. Only the first answer counts.
-  return new Promise((resolve, reject) => Object.assign(entry, {
-    resolve: value => { entry.told ??= false; resolve(value); },
-    reject: error => { entry.told ??= true; reject(error); },
-  }));
+  // A message belongs to the one who waits for this answer, or to the queue. Once answered it has no resolve and reject any
+  // more. refused: its sender heard that it was not sent, so it never goes out later. One with an input was in the queue
+  // before, and only Send now hears this answer.
+  return new Promise((resolve, reject) => {
+    let open = true;
+    const answer = (settle, refused) => value => {
+      if (!open) return;
+      open = false;
+      entry.resolve = entry.reject = undefined;
+      entry.refused = refused && !entry.input;
+      settle(value);
+    };
+    Object.assign(entry, { resolve: answer(resolve, false), reject: answer(reject, true) });
+  });
 }
 function queuedPromptBusy(reason = "background_tasks") { // #32474: background work holds the request open, no room
   return new RpcError("Antigravity session is busy", "busy", { delivered: "none", reason, retryable: true });
@@ -5800,7 +5809,7 @@ function hasActiveBackgroundWork(rawId, acp) {
 function markUndeliveredHead(pid, entry) { // Not a failed turn. The hub keeps a refused Persona message (as for Claude)
   if (entry.isAsst && entry.reject) shiftQueue(pid, entry);
   entry.reject?.(queuedPromptBusy());
-  entry.resolve = entry.reject = undefined;
+  entry.refused = false; // if it stays, the queue has it
   rt.sessionsChanged(0);
 }
 // Compaction invalidation is deferred while the native PromptSession stays open so a live continuation can still
@@ -5826,7 +5835,6 @@ function refuseQueued(rawId, pid, head, error) {
   replaceQueue(pid, queue.filter(entry => !refused.includes(entry)));
   for (const entry of refused) {
     entry.reject?.(error);
-    entry.resolve = entry.reject = undefined;
   }
   if (!stopped) promptFailures.set(rawId, { input: inputKey(rawId), fields: { turn_error: error.message, turn_error_after_work: false } });
   log(`agy queue refused for good (${pid}): ${refused.length + (held ? 1 : 0)} input(s)`);
@@ -5849,7 +5857,7 @@ async function runQueue(rawId, pid, runner, entry) {
       if (refusal && !runner.turn?.written && !stopped && !archived.has(rawId)) {
         refuseQueued(rawId, pid, entry, refusal);
       } else if (runner.turn?.cutFor && !runner.turn.written && !runner.turn.discardPending && !stopped && !archived.has(rawId) && sendable(entry) &&
-          !entry.told && !entry.pin && (entry.queueText || entry.images.length)) {
+          !entry.refused && !entry.pin && (entry.queueText || entry.images.length)) {
         // Send now cut the turn before anything was written. Not one whose sender heard that it failed, and nothing of the runtime's own.
         putBack(pid, runner.turn, [entry]);
       } else if (entry.input && !entry.continuation && !runner.turn?.written && !stopped &&
