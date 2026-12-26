@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/modelhttp/sourceproxy"
 	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
@@ -20,6 +21,26 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
+
+// defaultTabPlaceholder matches unnamed placeholder tab labels (such as "persona", "persona-2", "agent-1", or pure
+// numbers) that older managers may still send in both tab_name and title on session.start.
+var defaultTabPlaceholder = lazyre.New(`^(persona(-\d+)?|\d+|agent-\d+)?$`)
+
+// explicitRuntimeTitle returns the caller-supplied title to forward to a runtime on session.start, or "" when no
+// explicit title was given (including when title carries only a placeholder tab label).
+func explicitRuntimeTitle(title *string, tab string, placeholder bool) string {
+	if placeholder || title == nil {
+		return ""
+	}
+	trimmed := strings.TrimSpace(*title)
+	if trimmed == "" {
+		return ""
+	}
+	if trimmed == strings.TrimSpace(tab) && defaultTabPlaceholder.MatchString(trimmed) {
+		return ""
+	}
+	return trimmed
+}
 
 // runtimeOf is the runtime that runs launcher name in a terminal host's start: the one offering it, unless the login
 // shell or a launcher kept in Persona has that name. Those run instead, as that host's pickers list them under the
@@ -154,7 +175,7 @@ func (n *Node) runtimeStartOn(ctx context.Context, h *runtimeConn, p runtimeStar
 	}
 	params := map[string]any{"cwd": p.Cwd, "prompt": p.Prompt}
 	for k, v := range map[string]string{"launcher": p.Launcher, "model": p.Model, "permission_mode": p.PermissionMode,
-		"effort": p.Effort, "workspace_id": p.WorkspaceID, "resume": p.Resume, "session_id": p.SessionID, "agent_type": p.AgentType,
+		"effort": p.Effort, "title": p.Title, "workspace_id": p.WorkspaceID, "resume": p.Resume, "session_id": p.SessionID, "agent_type": p.AgentType,
 		"client_msg_id": p.ClientMsgID} {
 		if v != "" {
 			params[k] = v

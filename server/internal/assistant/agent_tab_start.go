@@ -12,10 +12,11 @@ import (
 
 // agentTabNameStart binds a start's naming input to the session and exact placeholder the node answered with. The
 // requested name is only a fallback for an incomplete answer: the node's expected-name recheck remains the authority.
-// A session in Claude's desktop app has no tab: it gets none to name (nameAgentTabLater skips the empty one), and its
-// manager names the session itself (agentnaming/desktop_start_naming.go, #13728).
+// A session in Claude's desktop app or an engine runtime (such as T3 Code) has no terminal tab: it gets none to name
+// (nameAgentTabLater skips the empty one); Claude Desktop names its session via agentnaming/desktop_start_naming.go
+// (#13728), and runtimes own their own session titles.
 func agentTabNameStart(machine string, c proto.Session, requested, nameFrom string) assistantwire.AgentTabNameStart {
-	if c.SourceKind == proto.SourceClaudeDesktop {
+	if c.SourceKind == proto.SourceClaudeDesktop || c.SourceKind == proto.SourceRuntime {
 		return assistantwire.AgentTabNameStart{}
 	}
 	return assistantwire.AgentTabNameStart{

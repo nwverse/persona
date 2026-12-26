@@ -199,6 +199,7 @@ func launcherModelsOf(h *runtimeConn, name string) (proto.LauncherModels, bool) 
 type runtimeStartParams struct {
 	Cwd, Prompt, Launcher         string
 	Model, PermissionMode, Effort string
+	Title                         string // explicit caller-supplied session title (omitted for placeholder tab names)
 	PlanThen                      string // mode after approval for a Claude Desktop plan start
 	Orchestrator                  *proto.OrchestratorConfig
 	ModelSource                   modelhttp.Source

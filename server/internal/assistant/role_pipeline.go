@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -389,6 +390,9 @@ func (s *Service) resolveRoleWorker(ctx context.Context, t Todo, d assistantwire
 }
 func (s *Service) startRoleWorker(ctx context.Context, t Todo, resolved assistantwire.ResolvedLaunchWire, pick *models.TierPick, confirmed *PlanTask, prompt, title string, key proto.StartIdempotencyKey) (proto.Session, error) {
 	params := map[string]any{"prompt": s.withRoleInstruction(ctx, resolved.Runtime, prompt, pick), "tab_name": localTabName(title), "cwd": resolved.Workdir}
+	if explicit := strings.TrimSpace(title); explicit != "" {
+		params["title"] = explicit
+	}
 	if key != "" {
 		params["idempotency_key"] = key
 	}

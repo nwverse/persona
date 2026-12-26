@@ -1520,8 +1520,14 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		sctx, cancel := startContext()
 		defer cancel()
 		// Start with a local placeholder; the model names the returned session in the background.
+		// When targeting an existing to-do, pass its explicit title instead of marking a placeholder.
 		title := localTabName(a.Prompt)
 		params := map[string]any{"cwd": a.Cwd, "tab_name": title, "title": title}
+		if explicit := strings.TrimSpace(targetTodo.Title); targetTodo.ID != "" && explicit != "" {
+			params["title"] = explicit
+		} else {
+			params["title_placeholder"] = true
+		}
 		if len(a.ModelAliases) != 0 {
 			params["model_aliases"] = a.ModelAliases
 		}

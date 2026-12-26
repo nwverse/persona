@@ -1,11 +1,13 @@
 package t3code
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -161,5 +163,135 @@ func TestT3CodeRenameRefusedWithoutFullAccess(t *testing.T) {
 	defer f.mu.Unlock()
 	if len(f.updates) != 0 {
 		t.Errorf("t3_thread_update calls = %q, want none", f.updates)
+	}
+}
+
+func TestT3CodeExplicitTitleNormalization(t *testing.T) {
+	longCJK := strings.Repeat("中文标题", 25) // 100 runes
+	for _, c := range []struct{ raw, want string }{
+		{"", ""},
+		{"   \n\t  ", ""},
+		{"  Sync\n  T3 Code   titles  ", "Sync T3 Code titles"},
+		{"修复 T3 Code 标题同步", "修复 T3 Code 标题同步"},
+		{"- Keep leading dash", "- Keep leading dash"},
+		{longCJK, strings.TrimSpace(string([]rune(longCJK)[:79])) + "…"},
+	} {
+		if got := t3codeExplicitTitle(c.raw); got != c.want {
+			t.Errorf("t3codeExplicitTitle(%q) = %q, want %q", c.raw, got, c.want)
+		}
+	}
+}
+
+// When a start supplies an explicit title, every launch path (CLI, launchInMode, launchPictures, and a waiting
+// session's first message) passes that exact normalized title and does not ask T3 Code to generate or regenerate one.
+func TestT3CodeStartWithExplicitTitleSkipsAutoNaming(t *testing.T) {
+	f := newFakeT3Code(t)
+	h := startBridgeHost(t, f, nil)
+	waitFor(t, "T3 Code threads listed", func() bool { return h.sessions()["t3code-thr-1"].SessionID != "" })
+
+	// 1. CLI launch (no permission mode, no images) with CJK + whitespace title.
+	s1 := startT3CodeThread(t, h, map[string]any{
+		"cwd":    "/code/demo",
+		"prompt": t3codeTaskPrompt,
+		"title":  "  修复 T3 Code\n  任务标题同步  ",
+	})
+	if s1.Title != "修复 T3 Code 任务标题同步" {
+		t.Errorf("CLI explicit title = %q, want normalized explicit title", s1.Title)
+	}
+
+	// 2. MCP launchInMode (permission mode picked).
+	s2 := startT3CodeThread(t, h, map[string]any{
+		"cwd":             "/code/demo",
+		"prompt":          "Plan the release",
+		"permission_mode": proto.ModeDefault,
+		"title":           "Release Plan v2",
+	})
+	if s2.Title != "Release Plan v2" {
+		t.Errorf("launchInMode explicit title = %q, want Release Plan v2", s2.Title)
+	}
+
+	// 3. MCP launchPictures (images attached on session.start).
+	png := base64.StdEncoding.EncodeToString([]byte("\x89PNG\r\n\x1a\nred"))
+	s3 := startT3CodeThread(t, h, map[string]any{
+		"cwd":    "/code/demo",
+		"prompt": "Inspect this screenshot",
+		"title":  "UI Bug Screenshot",
+		"images": []map[string]any{{"mime": "image/png", "data": png}},
+	})
+	if s3.Title != "UI Bug Screenshot" {
+		t.Errorf("launchPictures explicit title = %q, want UI Bug Screenshot", s3.Title)
+	}
+
+	// 4. Waiting session opened without a first message, then activated with its first message.
+	s4 := startT3CodeThread(t, h, map[string]any{
+		"cwd":   "/code/demo",
+		"title": "Waiting Task Title",
+	})
+	if s4.Title != "Waiting Task Title" {
+		t.Errorf("waiting session row title = %q, want Waiting Task Title", s4.Title)
+	}
+	if _, err := h.call(t, "session.send", map[string]any{
+		"session_id": s4.SessionID,
+		"text":       "Start working on the waiting task",
+	}); err != nil {
+		t.Fatalf("first message to waiting session: %v", err)
+	}
+
+	// 5. Whitespace-only title falls back to t3codeLaunchTitle + generateTitle.
+	s5 := startT3CodeThread(t, h, map[string]any{
+		"cwd":    "/code/demo",
+		"prompt": "Fallback auto naming",
+		"title":  "   \n\t  ",
+	})
+	if s5.Title != "Fallback auto naming" {
+		t.Errorf("whitespace-only title fallback = %q, want Fallback auto naming", s5.Title)
+	}
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	want := []string{
+		"cli 修复 T3 Code 任务标题同步",
+		"mcp Release Plan v2",
+		"full UI Bug Screenshot",
+		"cli Waiting Task Title",
+		"cli Fallback auto naming generate",
+	}
+	if !slices.Equal(f.titles, want) {
+		t.Errorf("launch titles = %q, want %q", f.titles, want)
+	}
+	if len(f.updates) != 0 {
+		t.Errorf("t3_thread_update calls = %q, want none", f.updates)
+	}
+}
+
+// On an older T3 Code server without launch-time generateTitle (0.1.11), an explicit title also skips background
+// nameLater (regenerate_title) so the caller's title is never overwritten.
+func TestT3CodeOlderServerExplicitTitleSkipsRegenerate(t *testing.T) {
+	f := newFakeT3Code(t)
+	f.namesNot = true
+	h := startBridgeHost(t, f, nil)
+	waitFor(t, "T3 Code threads listed", func() bool { return h.sessions()["t3code-thr-1"].SessionID != "" })
+
+	s := startT3CodeThread(t, h, map[string]any{
+		"cwd":    "/code/demo",
+		"prompt": t3codeTaskPrompt,
+		"title":  "Keep Explicit Title",
+	})
+	if s.Title != "Keep Explicit Title" {
+		t.Errorf("started session title = %q, want Keep Explicit Title", s.Title)
+	}
+	// Give any mistakenly spawned background nameLater goroutine a chance to run.
+	time.Sleep(100 * time.Millisecond)
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if want := []string{"cli Keep Explicit Title"}; !slices.Equal(f.titles, want) {
+		t.Errorf("launch titles = %q, want %q", f.titles, want)
+	}
+	if len(f.updates) != 0 {
+		t.Errorf("t3_thread_update calls = %q, want none for explicit title", f.updates)
+	}
+	if len(f.pairings) != 0 {
+		t.Errorf("pairings = %q, want none for explicit title", f.pairings)
 	}
 }

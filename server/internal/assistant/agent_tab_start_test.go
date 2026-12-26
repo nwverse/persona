@@ -263,3 +263,95 @@ func TestAgentTabNamingLanguagesAndPrefix(t *testing.T) {
 		}
 	}
 }
+
+// A runtime session (such as T3 Code) receives the explicit task title on session.start, skips detached tab naming,
+// and never records a local placeholder in InitialTitle that would mask the runtime's own title.
+func TestRuntimeSessionReceivesExplicitTitleAndSkipsTabNaming(t *testing.T) {
+	s, f := newQuietService(t)
+	f.tabReply = "Should Not Be Called"
+	f.startReply = func(params map[string]any, sess *proto.Session) *proto.StartInstead {
+		sess.SourceKind = proto.SourceRuntime
+		sess.Title, _ = params["title"].(string)
+		return nil
+	}
+	const wantTitle = "修复 T3 Code 任务标题同步"
+	task := PlanTask{Title: wantTitle, Prompt: "Fix the mismatch between Persona and T3 Code titles", Machine: "box", Cwd: "/code/app",
+		Readonly: true, Permission: "plan"}
+	_, sid, err := s.startTaskAgent(t.Context(), &task, false)
+	if err != nil || sid == "" {
+		t.Fatalf("start = %q, %v", sid, err)
+	}
+	waitAgentTabNaming(t, s)
+	f.mu.Lock()
+	if len(f.starts) != 1 || f.starts[0]["title"] != wantTitle || f.starts[0]["tab_name"] != "persona" {
+		t.Fatalf("starts = %v, want explicit title %q and tab_name persona", f.starts, wantTitle)
+	}
+	if _, hasPlaceholder := f.starts[0]["title_placeholder"]; hasPlaceholder {
+		t.Fatalf("planned task start unexpectedly marked title_placeholder: %v", f.starts[0])
+	}
+	if len(f.tabAsked) != 0 || len(f.sends) != 0 {
+		t.Fatalf("runtime session triggered tab naming: asked=%v sends=%v", f.tabAsked, f.sends)
+	}
+	f.mu.Unlock()
+
+	// agentTabNameStart returns empty for SourceRuntime, and nameStartedAgent does not write InitialTitle.
+	rtSess := proto.Session{SessionID: "t3code-thr-9", SourceKind: proto.SourceRuntime, Title: "T3 Generated Title"}
+	if got := agentTabNameStart("box", rtSess, "fix-the-build", "Fix the build"); got != (assistantwire.AgentTabNameStart{}) {
+		t.Fatalf("agentTabNameStart(SourceRuntime) = %+v, want empty", got)
+	}
+	s.nameStartedAgent(t.Context(), "box", rtSess, "fix-the-build")
+	row := rtSess
+	s.agentNaming().NameRow("box", &row)
+	if row.Title != "T3 Generated Title" {
+		t.Fatalf("runtime session title masked by InitialTitle: got %q, want %q", row.Title, "T3 Generated Title")
+	}
+
+	// agent_start without an existing to-do marks title_placeholder; with an existing to-do sends its explicit title.
+	res, err := s.runTool(t.Context(), "box", "main", "agent_start", json.RawMessage(`{"machine":"box","cwd":"/code/app","prompt":"Inspect the login timeout"}`))
+	if err != nil || strings.Contains(res, "no agent was started") {
+		t.Fatalf("unlinked agent_start: %q, %v", res, err)
+	}
+	todo, err := s.newTodo(t.Context(), "登录超时排查", "Inspect login timeout", "main", "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err = s.runTool(t.Context(), "box", "main", "agent_start", json.RawMessage(`{"machine":"box","cwd":"/code/app","todo_id":"`+todo.ID+`","prompt":"Inspect the login timeout"}`))
+	if err != nil || strings.Contains(res, "no agent was started") {
+		t.Fatalf("linked agent_start: %q, %v", res, err)
+	}
+	f.mu.Lock()
+	if len(f.starts) != 3 {
+		f.mu.Unlock()
+		t.Fatalf("starts = %v, want 3 starts", f.starts)
+	}
+	if f.starts[1]["title_placeholder"] != true {
+		f.mu.Unlock()
+		t.Fatalf("unlinked agent_start = %v, want title_placeholder=true", f.starts[1])
+	}
+	if f.starts[2]["title"] != "登录超时排查" || f.starts[2]["title_placeholder"] != nil {
+		f.mu.Unlock()
+		t.Fatalf("linked agent_start = %v, want explicit todo title without title_placeholder", f.starts[2])
+	}
+	f.mu.Unlock()
+
+	// startTaskSuccessor and startRoleWorker also forward explicit titles without marking title_placeholder.
+	last := proto.Session{MachineID: "box", SessionID: "t3code-old", Cwd: "/code/app", Launcher: "claude", Agent: "claude", SourceKind: proto.SourceRuntime}
+	if _, err := s.startTaskSuccessor(t.Context(), todo, last, "Continue investigating timeout"); err != nil {
+		t.Fatalf("startTaskSuccessor: %v", err)
+	}
+	resolved := assistantwire.ResolvedLaunchWire{Machine: "box", Todo: todo.ID, Runtime: "claude", LegacyLauncher: "claude", Workdir: "/code/app"}
+	if _, err := s.startRoleWorker(t.Context(), todo, resolved, nil, nil, "Review the login fix", "代码审查 · 登录超时", ""); err != nil {
+		t.Fatalf("startRoleWorker: %v", err)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.starts) != 5 {
+		t.Fatalf("starts = %v, want 5 starts", f.starts)
+	}
+	if f.starts[3]["title"] != "登录超时排查" || f.starts[3]["title_placeholder"] != nil {
+		t.Fatalf("startTaskSuccessor = %v, want explicit todo title", f.starts[3])
+	}
+	if f.starts[4]["title"] != "代码审查 · 登录超时" || f.starts[4]["title_placeholder"] != nil {
+		t.Fatalf("startRoleWorker = %v, want explicit stage title", f.starts[4])
+	}
+}

@@ -177,7 +177,7 @@ func (w *t3codeWaiting) rowLocked(sid string) agentjson.Object {
 	th := w.thread
 	if th.ThreadID == "" {
 		pl := w.planned
-		th = t3codeThreadListed{ThreadID: "waiting", ProjectID: w.project.ID, UpdatedAt: w.since.Format(time.RFC3339Nano),
+		th = t3codeThreadListed{ThreadID: "waiting", ProjectID: w.project.ID, Title: w.asked.title, UpdatedAt: w.since.Format(time.RFC3339Nano),
 			ProviderInstanceID: pl.instance, Model: pl.model, RuntimeMode: pl.runtimeMode, InteractionMode: pl.interactionMode,
 			effort: pl.effort}
 		if th.ProviderInstanceID == "" && (w.asked.kind != "" || w.asked.launcher != "") {

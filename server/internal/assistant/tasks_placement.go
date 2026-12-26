@@ -827,6 +827,9 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		}
 	}
 	params["cwd"], params["prompt"], params["tab_name"] = t.Cwd, basePrompt, localTabName(t.Title)
+	if title := strings.TrimSpace(t.Title); title != "" {
+		params["title"] = title
+	}
 	startID := taskStartIDPrefix + newStartSessionID()
 	if t.startAttempt != nil {
 		startID = taskStartIDPrefix + string(t.startAttempt.Key)

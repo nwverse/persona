@@ -60,7 +60,8 @@ func (b *t3codeBridge) request(ctx context.Context, method string, params json.R
 			return nil, &rpc.Error{Code: "unsupported", Message: "unsupported: 只能接着 T3 Code 里还在的线程"}
 		}
 		asked := t3codeAsked{launcher: strings.TrimSpace(p.Launcher), kind: strings.TrimSpace(p.AgentType),
-			model: strings.TrimSpace(p.Model), effort: strings.TrimSpace(p.Effort), mode: strings.TrimSpace(p.Mode)}
+			model: strings.TrimSpace(p.Model), effort: strings.TrimSpace(p.Effort), mode: strings.TrimSpace(p.Mode),
+			title: t3codeExplicitTitle(p.Title)}
 		if strings.TrimSpace(p.Prompt) == "" && len(pics) == 0 {
 			return b.openWaiting(ctx, p.Cwd, asked) // T3 Code starts a thread only with its first message: it waits for one
 		}
@@ -395,14 +396,15 @@ func errT3CodeOutsideProjects() error {
 // picked for what its start asked (startFor) and the project's root as its workspace, and answers the thread as the
 // bridge knows it until T3 Code lists it. A start with no mode picked goes through `t3 thread start` (with its pictures,
 // T3 Code's MCP tools) and gets T3 Code's default mode for that project; one with a mode is launched in that mode
-// (launchInMode). Each way it is launched under t3codeLaunchTitle and T3 Code is asked to name it
-// (t3codebridge_titles.go).
+// (launchInMode). When the caller gave an explicit title it is kept as-is; otherwise the thread launches under
+// t3codeLaunchTitle and T3 Code is asked to name it (t3codebridge_titles.go).
 func (b *t3codeBridge) launch(ctx context.Context, p t3codeProject, prompt string, pics []t3codePicture, asked t3codeAsked) (t3codeThreadListed, error) {
 	st, err := b.startFor(ctx, p, asked)
 	if err != nil {
 		return t3codeThreadListed{}, err
 	}
-	st.generateTitle = b.namesAtLaunch
+	explicit := st.title != ""
+	st.generateTitle = !explicit && b.namesAtLaunch
 	var launched t3codeLaunched
 	switch {
 	case len(pics) > 0:
@@ -415,7 +417,7 @@ func (b *t3codeBridge) launch(ctx context.Context, p t3codeProject, prompt strin
 		}
 	default:
 		// One argument: a title that starts with "-" (a message opening with a list) would read as a flag on its own.
-		args := []string{"thread", "start", "--json", "--title=" + t3codeLaunchTitle(prompt)}
+		args := []string{"thread", "start", "--json", "--title=" + st.launchTitle(prompt)}
 		if st.generateTitle {
 			args = append(args, "--generate-title")
 		}
@@ -438,7 +440,7 @@ func (b *t3codeBridge) launch(ctx context.Context, p t3codeProject, prompt strin
 		return t3codeThreadListed{}, errors.New("T3 Code 给出的线程 id 用不了")
 	}
 	th := st.thread(launched, p, prompt)
-	if !st.generateTitle {
+	if !explicit && !st.generateTitle {
 		b.nameLater(ctx, th)
 	}
 	return th, nil
@@ -450,7 +452,7 @@ func (st t3codeStart) thread(launched t3codeLaunched, p t3codeProject, prompt st
 	if launched.RunID != nil {
 		status = "starting"
 	}
-	th := t3codeThreadListed{ThreadID: launched.ThreadID, ProjectID: p.ID, Title: t3codeLaunchTitle(prompt), Status: status,
+	th := t3codeThreadListed{ThreadID: launched.ThreadID, ProjectID: p.ID, Title: st.launchTitle(prompt), Status: status,
 		UpdatedAt: time.Now().UTC().Format(time.RFC3339Nano), RuntimeMode: st.runtimeMode, InteractionMode: st.interactionMode,
 		effort: st.effort}
 	if st.sel != nil {
@@ -479,7 +481,7 @@ func (b *t3codeBridge) launchInMode(ctx context.Context, p t3codeProject, prompt
 // launch title, T3 Code asked to name it when st says so, st's provider, model and options, and st's modes when it has
 // them.
 func (st t3codeStart) launchArgs(p t3codeProject, text string) agentjson.Object {
-	args := agentjson.Object{"projectId": p.ID, "title": t3codeLaunchTitle(text)}
+	args := agentjson.Object{"projectId": p.ID, "title": st.launchTitle(text)}
 	if st.generateTitle {
 		args["generateTitle"] = true
 	}
