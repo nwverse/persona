@@ -234,10 +234,10 @@ func (s *Service) notifyFinishedNow(machine, id string, gen int, t fleetTimings,
 	head, text := doneAlertIn(l, sess, false)
 	// Marked before a redaction rewrites the words: a question, a cut-off (⚠️) or a blocked (⏳) turn is the owner's.
 	needsOwner := sess.AwaitsReply || sess.State == proto.StateNeedsYou || strings.HasPrefix(head, "⚠️") || strings.HasPrefix(head, "⏳")
-	if report && strings.HasPrefix(head, "⚠️") && s.briefOf(id) != nil && !s.trackPolicy(bg, space).Redact {
+	if report && strings.HasPrefix(head, "⚠️") && s.briefOf(id) != nil && !s.trackPolicy(bg, space).Redacts() {
 		return // the scheduled-run watcher sends the one fixed-facts fallback, not this model error
 	}
-	redact := s.exitPolicy(bg, head+"\n"+text, id, space).Redact
+	redact := s.exitPolicy(bg, head+"\n"+text, id, space).Redacts()
 	if redact {
 		if floor, _ := s.trackFloor(bg, space); slices.Contains(floor, categoryHealth) {
 			head, text = doneAlertIn(l, sess, true) // as the health space always said

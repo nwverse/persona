@@ -2979,8 +2979,9 @@ stop ([Control-plane evolution](../architecture/control-plane-evolution.md), "Do
   extension may read is the library's value `Grant` (`grant.go`: `OwnerGrant`, `CategoryGrant`, the zero value for
   none), which decides by itself what it covers (#42495). The root's `extensionGrant` in `extension_trust.go` only
   carries one, built from the stored trust; its `Hides` is the knowledge base's `DocGrant`, which reads the root's
-  categories. `policyOf`, which returns the root's `TrackPolicy`,
-  stays beside that type in `track_registry.go`. The root's aliases for the library's types and constants, `scenes`,
+  categories. A space's policy (`TrackPolicy`, `policy.go`) is the library's too: only `Tables.PolicyOf` and
+  `StrictPolicy` make one, its switches are read through predicates, and the root (`track_registry.go`, `health.go`)
+  reads the space's data and passes it in. The root's aliases for the library's types and constants, `scenes`,
   `usageTables` and the forwarders `usage` and `baseUsage` live in `track_kinds.go`, so the files that use them (among
   them `track_registry.go` and `track_settings_test.go`) keep their names. The root's usage tests stay in the root
   (they read its categories,

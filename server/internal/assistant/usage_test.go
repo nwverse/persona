@@ -12,16 +12,15 @@ import (
 // The switches the call sites read follow usage: none for general information, all for anything else; so the health
 // space (its default category health) keeps every switch on, the main space none, and an unknown track every one.
 func TestPolicyOf(t *testing.T) {
-	if got := policyOf(infoUse{Known: true}); got != (TrackPolicy{}) {
+	if got := usageTables.PolicyOf(infoUse{Known: true}); got != (sceneuse.TrackPolicy{}) {
 		t.Errorf("general = %+v", got)
 	}
-	if got := policyOf(infoUse{}); got != strictPolicy {
+	if got := usageTables.PolicyOf(infoUse{}); got != sceneuse.StrictPolicy() {
 		t.Errorf("unknown = %+v, want strict", got)
 	}
-	sensitivePol := TrackPolicy{Redact: true, HideFromExtensions: true, ConfirmOutbound: true, DenyMainRead: true}
 	for _, info := range []infoUse{{Categories: []string{categoryHealth}, Known: true}, {Categories: []string{categoryLegalID}, Known: true}} {
-		if got := policyOf(info); got != sensitivePol {
-			t.Errorf("%s = %+v, want %+v", fmt.Sprint(info.Categories), got, sensitivePol)
+		if got := usageTables.PolicyOf(info); got.Strictness() != 4 || got.DeniesKBWrite() {
+			t.Errorf("%s = %+v, want every switch but the knowledge base's", fmt.Sprint(info.Categories), got)
 		}
 	}
 }
