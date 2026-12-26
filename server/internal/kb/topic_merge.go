@@ -49,10 +49,23 @@ func (e *Engine) RefreshTopics(ctx context.Context, max int) int {
 		return 0
 	}
 	now := e.now()
+	// A transfer a stop left unfinished is settled before the merge changes any topic; a topic it cannot settle
+	// yet is left alone this round.
+	var held map[string]TopicBatchID
+	s := e.Store
+	s.applyMu.Lock()
+	s.topicMu.Lock()
+	held, err := e.settleOrganizing(now)
+	s.topicMu.Unlock()
+	s.applyMu.Unlock()
+	if err != nil {
+		e.logf("settling organizing writes before merging topics: %v", err)
+		return 0
+	}
 	pace := e.pacing()
 	var dirty []*Topic
 	for _, t := range e.Store.Topics() {
-		if t.Dirty && pace.mergeDue(t, now) && !e.retries().topics.waits(KindTopic+"/"+t.Slug, "", now) {
+		if t.Dirty && pace.mergeDue(t, now) && !e.retries().topics.waits(KindTopic+"/"+t.Slug, "", now) && held[t.Slug] == "" {
 			dirty = append(dirty, t)
 		}
 	}
@@ -139,8 +152,17 @@ func (e *Engine) mergeTopic(ctx context.Context, slug string) error {
 	if err := jsonMaxNoThinking(cctx, e.modelFor("kb.topics"), system, prompts.RenderKBTopicMergeInput(in), 12000, &d); err != nil {
 		return err
 	}
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
 	s.topicMu.Lock()
 	defer s.topicMu.Unlock()
+	// A transfer may have started, or been stopped halfway, while the model answered: settle it first, and leave the
+	// topic alone this round when it cannot be settled yet.
+	if held, err := e.settleOrganizing(e.now().UTC()); err != nil {
+		return err
+	} else if held[slug] != "" {
+		return nil
+	}
 	t, ok = s.Topic(slug)
 	if !ok {
 		return nil
