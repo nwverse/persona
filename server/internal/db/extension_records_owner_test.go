@@ -20,14 +20,14 @@ func readOwnerRecords(t *testing.T, d *DB, id, space string) map[string]string {
 		t.Fatal(err)
 	}
 	defer func() { _ = view.Close() }()
-	collections, err := view.Collections(t.Context())
+	collections, err := view.RecordCollections(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
 	out := map[string]string{}
 	for _, collection := range collections {
 		for after := extension.RecordSequence(0); ; {
-			rows, err := view.After(t.Context(), collection, after, 2)
+			rows, err := view.RecordsAfter(t.Context(), collection, after, 2)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -141,12 +141,12 @@ func TestOwnerRecordsKeepOneSnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = view.Close() }()
-	page, err := view.After(t.Context(), "entries", 0, 1)
+	page, err := view.RecordsAfter(t.Context(), "entries", 0, 1)
 	if err != nil || len(page) != 1 || page[0].Key != "a" {
 		t.Fatalf("first page = %+v, %v", page, err)
 	}
 	mustCommitRecords(t, d, fixture, nil, recordPut("entries", "b", int64(first.Heads[0].HighSeq), []byte{1}, []byte("2")))
-	rest, err := view.After(t.Context(), "entries", page[0].Seq, 10)
+	rest, err := view.RecordsAfter(t.Context(), "entries", page[0].Seq, 10)
 	if err != nil || len(rest) != 1 || rest[0].Key != "b" || string(rest[0].Data) != "1" {
 		t.Fatalf("rest = %+v, %v; want b as it was", rest, err)
 	}
