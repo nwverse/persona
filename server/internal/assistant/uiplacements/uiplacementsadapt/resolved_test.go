@@ -418,6 +418,186 @@ func TestReadResolvedLaterScopedAdoptionAndOverrideChronologyDoNotReorder(t *tes
 	}
 }
 
+func TestReadResolvedNarrowerPresentationBaselinePreservesBroaderOrder(t *testing.T) {
+	owner := assistantwire.UIPlacementOwnerRef{Kind: assistantwire.UIPlacementOwnerKindHubPublic, HubScope: "hub-1", ManagerID: "mgr-1"}
+	region := assistantwire.UIPlacementRegionID("core/conversation.header")
+	a := assistantwire.UIPlacementID("core/conversation.a")
+	b := assistantwire.UIPlacementID("core/conversation.b")
+	c := assistantwire.UIPlacementID("core/conversation.c")
+
+	source := stubReleasedSource{
+		assistantwire.UIPlacementHostWeb: {{
+			Scope:     "web:regular",
+			RegionID:  region,
+			CountRule: assistantwire.UIPlacementCountRuleOverflow,
+			Entries: []assistantwire.UIPlacementResolvedEntry{
+				{ID: a, Visibility: assistantwire.UIPlacementVisibilityPinned, Source: assistantwire.UIPlacementResolvedSourceReleased},
+				{ID: b, Visibility: assistantwire.UIPlacementVisibilityPinned, Source: assistantwire.UIPlacementResolvedSourceReleased},
+				{ID: c, Visibility: assistantwire.UIPlacementVisibilityPinned, Source: assistantwire.UIPlacementResolvedSourceReleased},
+			},
+		}},
+	}
+	recommendation := assistantwire.UIPlacementRecommendation{
+		Digest: "d1",
+		Baseline: []assistantwire.UIPlacementBucket{{
+			Scope:    "global",
+			RegionID: region,
+			Entries: []assistantwire.UIPlacementEntry{
+				{ID: a, Binding: &assistantwire.UIPlacementBinding{Group: "g", Hosts: []string{"web"}}, Visibility: assistantwire.UIPlacementVisibilityPinned},
+				{ID: b, Binding: &assistantwire.UIPlacementBinding{Group: "g", Hosts: []string{"web"}}, Visibility: assistantwire.UIPlacementVisibilityPinned},
+				{ID: c, Binding: &assistantwire.UIPlacementBinding{Group: "g", Hosts: []string{"web"}}, Visibility: assistantwire.UIPlacementVisibilityPinned},
+			},
+		}},
+	}
+	webBinding := func(id assistantwire.UIPlacementID, vis assistantwire.UIPlacementVisibility) assistantwire.UIPlacementEntry {
+		return assistantwire.UIPlacementEntry{
+			ID:         id,
+			Binding:    &assistantwire.UIPlacementBinding{Group: "g", Hosts: []string{"web"}},
+			Visibility: vis,
+		}
+	}
+	resolvedIDs := func(entries []assistantwire.UIPlacementResolvedEntry) []assistantwire.UIPlacementID {
+		out := make([]assistantwire.UIPlacementID, len(entries))
+		for i, e := range entries {
+			out[i] = e.ID
+		}
+		return out
+	}
+	effectiveIDs := func(buckets []assistantwire.UIPlacementBucket) []assistantwire.UIPlacementID {
+		for _, bucket := range buckets {
+			if bucket.Scope == "web:regular" && bucket.RegionID == region {
+				out := make([]assistantwire.UIPlacementID, len(bucket.Entries))
+				for i, e := range bucket.Entries {
+					out[i] = e.ID
+				}
+				return out
+			}
+		}
+		return nil
+	}
+
+	cases := []struct {
+		name     string
+		baseline []assistantwire.UIPlacementBucket
+		wantIDs  []assistantwire.UIPlacementID
+	}{
+		{
+			name: "narrower_presentation_baseline_does_not_undo_global_explicit_order",
+			baseline: []assistantwire.UIPlacementBucket{
+				{
+					Scope:    "global",
+					RegionID: region,
+					Entries: []assistantwire.UIPlacementEntry{
+						webBinding(a, assistantwire.UIPlacementVisibilityPinned),
+						webBinding(b, assistantwire.UIPlacementVisibilityPinned),
+						webBinding(c, assistantwire.UIPlacementVisibilityPinned),
+					},
+					Order: []assistantwire.UIPlacementID{b, c, a},
+				},
+				{
+					Scope:    "web:regular",
+					RegionID: region,
+					Entries: []assistantwire.UIPlacementEntry{
+						{ID: a, Visibility: assistantwire.UIPlacementVisibilityMore},
+						{ID: b, Visibility: assistantwire.UIPlacementVisibilityHidden},
+					},
+				},
+			},
+			wantIDs: []assistantwire.UIPlacementID{b, c, a},
+		},
+		{
+			name: "narrower_presentation_baseline_does_not_undo_global_entry_order",
+			baseline: []assistantwire.UIPlacementBucket{
+				{
+					Scope:    "global",
+					RegionID: region,
+					Entries: []assistantwire.UIPlacementEntry{
+						webBinding(c, assistantwire.UIPlacementVisibilityPinned),
+						webBinding(b, assistantwire.UIPlacementVisibilityPinned),
+						webBinding(a, assistantwire.UIPlacementVisibilityPinned),
+					},
+				},
+				{
+					Scope:    "web:regular",
+					RegionID: region,
+					Entries: []assistantwire.UIPlacementEntry{
+						{ID: a, Visibility: assistantwire.UIPlacementVisibilityMore},
+						{ID: b, Visibility: assistantwire.UIPlacementVisibilityHidden},
+					},
+				},
+			},
+			wantIDs: []assistantwire.UIPlacementID{c, b, a},
+		},
+		{
+			name: "global_explicit_order_applies_to_entries_introduced_in_narrower_baseline",
+			baseline: []assistantwire.UIPlacementBucket{
+				{
+					Scope:    "global",
+					RegionID: region,
+					Order:    []assistantwire.UIPlacementID{b, c, a},
+				},
+				{
+					Scope:    "web:regular",
+					RegionID: region,
+					Entries: []assistantwire.UIPlacementEntry{
+						webBinding(a, assistantwire.UIPlacementVisibilityPinned),
+						webBinding(b, assistantwire.UIPlacementVisibilityPinned),
+						webBinding(c, assistantwire.UIPlacementVisibilityPinned),
+					},
+				},
+			},
+			wantIDs: []assistantwire.UIPlacementID{b, c, a},
+		},
+		{
+			name: "narrower_explicit_order_still_overrides_global_explicit_order",
+			baseline: []assistantwire.UIPlacementBucket{
+				{
+					Scope:    "global",
+					RegionID: region,
+					Entries: []assistantwire.UIPlacementEntry{
+						webBinding(a, assistantwire.UIPlacementVisibilityPinned),
+						webBinding(b, assistantwire.UIPlacementVisibilityPinned),
+						webBinding(c, assistantwire.UIPlacementVisibilityPinned),
+					},
+					Order: []assistantwire.UIPlacementID{b, c, a},
+				},
+				{
+					Scope:    "web:regular",
+					RegionID: region,
+					Entries: []assistantwire.UIPlacementEntry{
+						{ID: a, Visibility: assistantwire.UIPlacementVisibilityMore},
+						{ID: b, Visibility: assistantwire.UIPlacementVisibilityHidden},
+					},
+					Order: []assistantwire.UIPlacementID{a, b},
+				},
+			},
+			wantIDs: []assistantwire.UIPlacementID{a, c, b},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := storedRecord(t, assistantwire.UIPlacementLayout{
+				Owner:    owner,
+				Revision: "r1",
+				Baseline: tc.baseline,
+			})
+			state, err := uiplacementsadapt.ReadResolved(rec, recommendation, assistantwire.UIPlacementHostWeb, source)
+			if err != nil {
+				t.Fatal(err)
+			}
+			gotResolved := resolvedIDs(state.Resolved[0].Entries)
+			gotEffective := effectiveIDs(state.Effective)
+			if !slices.Equal(gotResolved, tc.wantIDs) {
+				t.Fatalf("resolved order = %v, want %v (effective = %v)", gotResolved, tc.wantIDs, gotEffective)
+			}
+			if !slices.Equal(gotResolved, gotEffective) {
+				t.Fatalf("resolved order %v diverged from effective order %v", gotResolved, gotEffective)
+			}
+		})
+	}
+}
+
 func TestReadResolvedMultipleMountsAndAllCountRules(t *testing.T) {
 	owner := assistantwire.UIPlacementOwnerRef{Kind: assistantwire.UIPlacementOwnerKindHubPublic, HubScope: "hub-1", ManagerID: "mgr-1"}
 	region := assistantwire.UIPlacementRegionID("core/message.actions")
