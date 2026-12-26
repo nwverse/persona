@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"github.com/nwverse/persona/server/internal/agentjson"
+	"io/fs"
 	"net"
 	"net/url"
 	"os"
@@ -234,8 +235,8 @@ func cursorACPReadOnlyBash(cmd, cwd, home string) bool {
 			if len(words) != 2 || strings.TrimSpace(cwd) == "" {
 				return false
 			}
-			target := resolveCursorACPPath(words[1], effCwd, home)
-			if target == "" || !pathStrictlyWithinDir(target, cwd) || identity.InSpace(target) {
+			target, ok := resolveCursorWorkspacePath(words[1], effCwd, home)
+			if !ok || !pathWithinCanonicalDir(target, cwd) || identity.InSpace(target) {
 				return false
 			}
 			if !pathAllowed(home, target, cwd, false) {
@@ -271,14 +272,8 @@ func cursorACPReadInWorkspaceSafe(toolInput json.RawMessage, cwd, home string) b
 	if rawPath == "" {
 		return false
 	}
-	absPath := resolveCursorACPPath(rawPath, cwd, home)
-	if absPath == "" {
-		return false
-	}
-	if !pathStrictlyWithinDir(absPath, cwd) {
-		return false
-	}
-	if identity.InSpace(absPath) {
+	absPath, ok := resolveCursorWorkspacePath(rawPath, cwd, home)
+	if !ok || !pathWithinCanonicalDir(absPath, cwd) || identity.InSpace(absPath) {
 		return false
 	}
 	return pathAllowed(home, absPath, cwd, false)
@@ -292,120 +287,202 @@ func cursorACPSearchInWorkspaceSafe(toolInput json.RawMessage, cwd, home string)
 	if rawPath == "" {
 		return pathAllowed(home, cwd, cwd, true)
 	}
-	absPath := resolveCursorACPPath(rawPath, cwd, home)
-	if absPath == "" || !pathStrictlyWithinDir(absPath, cwd) || identity.InSpace(absPath) {
+	absPath, ok := resolveCursorWorkspacePath(rawPath, cwd, home)
+	if !ok || !pathWithinCanonicalDir(absPath, cwd) || identity.InSpace(absPath) {
 		return false
 	}
 	return pathAllowed(home, absPath, cwd, true)
 }
 
-func resolveCursorACPPath(rawPath, cwd, home string) string {
+func joinRawPath(base, rel string) string {
+	if strings.HasSuffix(base, string(filepath.Separator)) || (runtime.GOOS == "windows" && strings.HasSuffix(base, "/")) {
+		return base + rel
+	}
+	return base + string(filepath.Separator) + rel
+}
+
+func expandHomeRaw(p, home string) string {
+	if home == "" {
+		return p
+	}
+	if p == "~" {
+		return home
+	}
+	if rest, ok := strings.CutPrefix(p, "~/"); ok {
+		return joinRawPath(home, rest)
+	}
+	if (runtime.GOOS == "windows" || proto.WindowsPath(home)) && strings.HasPrefix(p, `~\`) {
+		return joinRawPath(home, p[2:])
+	}
+	return p
+}
+
+func joinCursorACPRawPath(rawPath, cwd, home string) string {
 	p := strings.TrimSpace(rawPath)
 	if p == "" || truncatedCommandNoteRe.MatchString(p) || shellcmd.HostMisreads(p) { // Windows: /c/Users is not under cwd
 		return ""
 	}
-	p = proto.ExpandHome(p, home)
+	p = expandHomeRaw(p, home)
 	if !filepath.IsAbs(p) {
 		if strings.TrimSpace(cwd) == "" {
 			return ""
 		}
-		p = filepath.Join(cwd, p)
+		if runtime.GOOS == "windows" && localpath.IsWinDriveRooted(p) {
+			vol := filepath.VolumeName(cwd)
+			if vol == "" {
+				return ""
+			}
+			return vol + p
+		}
+		return joinRawPath(cwd, p)
+	}
+	return p
+}
+
+func resolveCursorACPPath(rawPath, cwd, home string) string {
+	p := joinCursorACPRawPath(rawPath, cwd, home)
+	if p == "" {
+		return ""
 	}
 	return filepath.Clean(p)
+}
+
+func resolveCursorWorkspacePath(rawPath, cwd, home string) (string, bool) {
+	raw := joinCursorACPRawPath(rawPath, cwd, home)
+	if raw == "" {
+		return "", false
+	}
+	return resolveCursorContainmentPath(raw)
+}
+
+func pathWithinCanonicalDir(resolvedTarget, dir string) bool {
+	if resolvedTarget == "" || dir == "" {
+		return false
+	}
+	realDir, ok := resolveCursorContainmentPath(dir)
+	if !ok {
+		return false
+	}
+	return localpath.Within(resolvedTarget, realDir)
 }
 
 func pathStrictlyWithinDir(target, dir string) bool {
 	if target == "" || dir == "" {
 		return false
 	}
-	realDir, ok1 := resolveCursorContainmentPath(dir)
-	realTarget, ok2 := resolveCursorContainmentPath(target)
-	if !ok1 || !ok2 {
+	realTarget, ok := resolveCursorContainmentPath(target)
+	if !ok {
 		return false
 	}
-	if runtime.GOOS == "windows" {
-		realDir = strings.ToLower(realDir)
-		realTarget = strings.ToLower(realTarget)
-	}
-	rel, err := filepath.Rel(realDir, realTarget)
-	if err != nil {
-		return false
-	}
-	if rel == "." {
-		return true
-	}
-	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
+	return pathWithinCanonicalDir(realTarget, dir)
 }
 
-// resolveCursorContainmentPath resolves symlinks and Windows directory junctions along p,
-// including deepest existing ancestors when leaf components do not yet exist and dangling
-// links, while failing closed on link loops, unreadable components, or NUL bytes. When no
-// ancestor exists on disk (e.g. synthetic paths in unit tests), it falls back to filepath.Clean(p).
-func resolveCursorContainmentPath(p string) (string, bool) {
-	if p == "" || strings.ContainsRune(p, 0) {
+func hasRemainingPathComponent(pending []string) bool {
+	for _, seg := range pending {
+		if seg != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// resolveCursorContainmentPath walks raw component-by-component, following symlinks and Windows
+// directory junctions before applying ".." segments so lexical cleanup never disagrees with the OS
+// target. Once a component does not exist on disk, any subsequent ".." fails closed rather than
+// collapsing across an unresolved path. Link loops, non-directory traversal, unreadable components,
+// and NUL bytes also fail closed.
+func resolveCursorContainmentPath(raw string) (string, bool) {
+	if raw == "" || strings.ContainsRune(raw, 0) {
 		return "", false
 	}
-	cur := filepath.Clean(localpath.StripWinExtendedPath(p))
-	for hops := 0; hops < localpath.MaxLinks; hops++ {
-		if resolved, err := localpath.EvalPathLinks(cur); err == nil {
-			return filepath.Clean(localpath.StripWinExtendedPath(resolved)), true
-		}
-		walk := cur
-		var tail []string
-		followedLink := false
-		for {
-			info, err := os.Lstat(walk)
-			if err == nil {
-				linkDest, isLink, rerr := localpath.ReadPathLink(walk, info, len(tail) == 0)
-				if rerr != nil {
-					return "", false
-				}
-				if isLink {
-					if !filepath.IsAbs(linkDest) {
-						parentReal, perr := localpath.EvalPathLinks(filepath.Dir(walk))
-						if perr != nil {
-							return "", false
-						}
-						if runtime.GOOS == "windows" && localpath.IsWinDriveRooted(linkDest) {
-							linkDest = filepath.VolumeName(parentReal) + linkDest
-						} else {
-							linkDest = filepath.Join(parentReal, linkDest)
-						}
-					}
-					parts := make([]string, 0, len(tail)+1)
-					parts = append(parts, linkDest)
-					for i := len(tail) - 1; i >= 0; i-- {
-						parts = append(parts, tail[i])
-					}
-					cur = filepath.Clean(localpath.StripWinExtendedPath(filepath.Join(parts...)))
-					followedLink = true
-					break
-				}
-				if resolved, rerr := localpath.EvalPathLinks(walk); rerr == nil {
-					parts := make([]string, 0, len(tail)+1)
-					parts = append(parts, resolved)
-					for i := len(tail) - 1; i >= 0; i-- {
-						parts = append(parts, tail[i])
-					}
-					return filepath.Clean(localpath.StripWinExtendedPath(filepath.Join(parts...))), true
-				}
-				return "", false
-			}
-			if errors.Is(err, os.ErrPermission) {
-				return "", false
-			}
-			parent := filepath.Dir(walk)
-			if parent == walk {
-				return cur, true
-			}
-			tail = append(tail, filepath.Base(walk))
-			walk = parent
-		}
-		if !followedLink {
+	p := raw
+	if runtime.GOOS == "windows" {
+		norm, ok := localpath.NormalizeWinLinkTarget(p)
+		if !ok {
 			return "", false
 		}
+		p = norm
 	}
-	return "", false
+	if !filepath.IsAbs(p) {
+		wd, err := os.Getwd()
+		if err != nil {
+			return "", false
+		}
+		if runtime.GOOS == "windows" && localpath.IsWinDriveRooted(p) {
+			vol := filepath.VolumeName(wd)
+			if vol == "" {
+				return "", false
+			}
+			p = vol + p
+		} else {
+			p = wd + string(filepath.Separator) + p
+		}
+	}
+	vol := filepath.VolumeName(p)
+	done := vol + string(filepath.Separator)
+	pending := localpath.SplitPath(p[len(vol):])
+	links := 0
+	unresolved := false
+	for len(pending) > 0 {
+		c := pending[0]
+		pending = pending[1:]
+		switch c {
+		case "", ".":
+			continue
+		case "..":
+			if unresolved {
+				return "", false
+			}
+			done = filepath.Dir(done)
+			continue
+		}
+		if unresolved {
+			done = filepath.Join(done, c)
+			continue
+		}
+		next := filepath.Join(done, c)
+		if runtime.GOOS == "windows" && strings.Contains(c, "~") {
+			next = localpath.LongPath(next)
+		}
+		st, err := os.Lstat(next)
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				unresolved = true
+				done = next
+				continue
+			}
+			return "", false
+		}
+		target, isLink, err := localpath.ReadPathLink(next, st, len(pending) == 0)
+		if err != nil {
+			return "", false
+		}
+		if isLink {
+			if links++; links > localpath.MaxLinks {
+				return "", false
+			}
+			if filepath.IsAbs(target) {
+				if runtime.GOOS == "windows" {
+					normTarget, ok := localpath.NormalizeWinLinkTarget(target)
+					if !ok {
+						return "", false
+					}
+					target = normTarget
+				}
+				v := filepath.VolumeName(target)
+				done, target = v+string(filepath.Separator), target[len(v):]
+			} else if runtime.GOOS == "windows" && localpath.IsWinDriveRooted(target) {
+				done = filepath.VolumeName(done) + string(filepath.Separator)
+			}
+			pending = append(localpath.SplitPath(target), pending...)
+			continue
+		}
+		if !st.IsDir() && hasRemainingPathComponent(pending) {
+			return "", false
+		}
+		done = next
+	}
+	return filepath.Clean(localpath.StripWinExtendedPath(done)), true
 }
 
 func cursorCLIRulesMatch(rules []string, toolName string, toolInput json.RawMessage, cwd, home string, requireAllSegments bool) bool {

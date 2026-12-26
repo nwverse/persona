@@ -31,8 +31,9 @@ func setupCursorSymlinkFixture(t testing.TB) (realRepo, aliasRepo, nestedAliasRe
 	}
 	realRepo = filepath.Join(realBase, "real", "repo")
 	outsideDir = filepath.Join(realBase, "real", "outside")
+	outsideDeep := filepath.Join(outsideDir, "deep")
 	otherDir := filepath.Join(realBase, "elsewhere")
-	for _, d := range []string{filepath.Join(realRepo, "pkg"), outsideDir, otherDir} {
+	for _, d := range []string{filepath.Join(realRepo, "pkg"), outsideDeep, otherDir} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -53,8 +54,10 @@ func setupCursorSymlinkFixture(t testing.TB) (realRepo, aliasRepo, nestedAliasRe
 	mustCreateSymlink(t, filepath.Join(realRepo, "pkg"), filepath.Join(realRepo, "in_link"))
 	mustCreateSymlink(t, filepath.Join(realRepo, "future_pkg"), filepath.Join(realRepo, "dangling_in"))
 	mustCreateSymlink(t, outsideDir, filepath.Join(realRepo, "escape_dir"))
+	mustCreateSymlink(t, outsideDeep, filepath.Join(realRepo, "escape_deep"))
 	mustCreateSymlink(t, filepath.Join(outsideDir, "future_dir"), filepath.Join(realRepo, "dangling_escape"))
 	mustCreateSymlink(t, filepath.Join("..", "outside"), filepath.Join(realRepo, "rel_escape"))
+	mustCreateSymlink(t, "escape_deep"+string(filepath.Separator)+".."+string(filepath.Separator)+"secret.txt", filepath.Join(realRepo, "chain_dotdot_escape"))
 	mustCreateSymlink(t, "loop_b", filepath.Join(realRepo, "loop_a"))
 	mustCreateSymlink(t, "loop_a", filepath.Join(realRepo, "loop_b"))
 	return realRepo, aliasRepo, nestedAliasRepo, outsideDir
@@ -89,6 +92,12 @@ func TestPathStrictlyWithinDirSymlinksAndNonexistentTargets(t *testing.T) {
 		{"symlink loop target rejected", filepath.Join(realRepo, "loop_a"), realRepo, false},
 		{"nonexistent leaf under symlink loop rejected", filepath.Join(realRepo, "loop_a", "missing.txt"), realRepo, false},
 		{"nul byte in target rejected", filepath.Join(realRepo, "pkg", "a\x00b"), realRepo, false},
+		{"dot-dot after escaping symlink rejected (no lexical collapse)", realRepo + string(filepath.Separator) + "escape_deep" + string(filepath.Separator) + ".." + string(filepath.Separator) + "secret.txt", realRepo, false},
+		{"dot-dot inside chained symlink target rejected", filepath.Join(realRepo, "chain_dotdot_escape"), realRepo, false},
+		{"dot-dot after in-workspace symlink accepted", realRepo + string(filepath.Separator) + "in_link" + string(filepath.Separator) + ".." + string(filepath.Separator) + "pkg" + string(filepath.Separator) + "main.go", aliasRepo, true},
+		{"dot-dot after dangling symlink fails closed", realRepo + string(filepath.Separator) + "dangling_in" + string(filepath.Separator) + ".." + string(filepath.Separator) + "pkg" + string(filepath.Separator) + "main.go", realRepo, false},
+		{"dot-dot after nonexistent component fails closed", realRepo + string(filepath.Separator) + "missing_dir" + string(filepath.Separator) + ".." + string(filepath.Separator) + "pkg" + string(filepath.Separator) + "main.go", realRepo, false},
+		{"dot-dot through regular file fails closed", realRepo + string(filepath.Separator) + "pkg" + string(filepath.Separator) + "main.go" + string(filepath.Separator) + ".." + string(filepath.Separator) + "main.go", realRepo, false},
 	}
 
 	for _, tc := range cases {
@@ -137,6 +146,13 @@ func TestCursorACPAutoApproveSymlinkWorkspace(t *testing.T) {
 		{"Glob canonical subdir when cwd is symlink alias", aliasRepo, "Glob", mustJSON(map[string]string{"pattern": "*.go", "path": filepath.Join(realRepo, "pkg")}), true},
 		{"Bash cd to canonical subdir when cwd is symlink alias", aliasRepo, "Bash", mustJSON(map[string]string{"command": "cd " + filepath.ToSlash(filepath.Join(realRepo, "pkg")) + " && git status"}), true},
 		{"Read nonexistent file under escaping symlink denied", realRepo, "Read", mustJSON(map[string]string{"file_path": filepath.Join(realRepo, "escape_dir", "missing.txt")}), false},
+		{"Read dot-dot through escaping symlink denied (relative)", realRepo, "Read", mustJSON(map[string]string{"file_path": "escape_deep/../secret.txt"}), false},
+		{"Read dot-dot through escaping symlink denied (absolute)", realRepo, "Read", mustJSON(map[string]string{"file_path": realRepo + "/escape_deep/../secret.txt"}), false},
+		{"Read chained symlink with dot-dot in target denied", realRepo, "Read", mustJSON(map[string]string{"file_path": "chain_dotdot_escape"}), false},
+		{"Search dot-dot through escaping symlink denied", realRepo, "Search", mustJSON(map[string]string{"pattern": "secret", "path": "escape_deep/.."}), false},
+		{"Bash cd dot-dot through escaping symlink denied", realRepo, "Bash", mustJSON(map[string]string{"command": "cd escape_deep/.. && pwd"}), false},
+		{"Read dot-dot through in-workspace symlink allowed", aliasRepo, "Read", mustJSON(map[string]string{"file_path": "in_link/../pkg/main.go"}), true},
+		{"Read dot-dot through dangling symlink denied", realRepo, "Read", mustJSON(map[string]string{"file_path": "dangling_in/../pkg/main.go"}), false},
 		{"Search nonexistent dir under dangling escaping symlink denied", aliasRepo, "Search", mustJSON(map[string]string{"pattern": "x", "path": filepath.Join(aliasRepo, "dangling_escape", "sub")}), false},
 		{"Bash cd into symlink loop denied", realRepo, "Bash", mustJSON(map[string]string{"command": "cd " + filepath.ToSlash(filepath.Join(realRepo, "loop_a")) + " && pwd"}), false},
 	}
@@ -147,6 +163,9 @@ func TestCursorACPAutoApproveSymlinkWorkspace(t *testing.T) {
 				t.Fatalf("cursorACPAutoApprove(default, %q, %s, cwd=%q) = %v, want %v", tc.toolName, string(tc.toolInput), tc.cwd, got, tc.want)
 			}
 		})
+	}
+	if cursorACPAutoApprove(proto.ModeDefault, "Read", mustJSON(map[string]string{"file_path": "~/escape_deep/../secret.txt"}), realRepo, realRepo) {
+		t.Fatal("cursorACPAutoApprove allowed Read via ~/escape_deep/../secret.txt")
 	}
 }
 
