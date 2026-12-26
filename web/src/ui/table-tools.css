@@ -39,7 +39,7 @@
   .md-table[data-wide-table]:not([data-export-sheet] *) > table { scroll-timeline: --md-table-sideways inline; scroll-padding-right: 4rem; }
   .md-table[data-wide-table]:not([data-export-sheet] *) > table:not(:focus-visible),
   .md-table[data-wide-table]:not([data-export-sheet] *):not(.dark *)::after {
-    mask-image: linear-gradient(to left, transparent, #000 var(--md-table-edge));
+    mask-image: linear-gradient(to left, transparent, black var(--md-table-edge));
     animation: md-table-edge 1ms linear both;
     animation-timeline: --md-table-sideways;
     animation-range: calc(100% - 4rem) 100%;
@@ -48,7 +48,7 @@
     content: "";
     position: absolute;
     inset: 0;
-    border: 1px solid #0000000d;
+    box-shadow: inset var(--shadow-hairline);
     border-radius: 10px;
     pointer-events: none;
   }
