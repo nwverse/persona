@@ -22,6 +22,20 @@ func strengthReportTestID(seed string) string {
 	return fmt.Sprintf("%x-%x-%x-%x-%x", v[:4], v[4:6], v[6:8], v[8:10], v[10:16])
 }
 
+func checkDisabledWorkout(t *testing.T, s *Service, f *fakeHub, task schedule.Task, retried bool) {
+	t.Helper()
+	before := f.sent()
+	if _, err := s.schedule().RunTask(task, time.Now(), time.Now(), true, retried); err == nil || err.Error() != "task space module is disabled" {
+		t.Fatalf("running a workout with Health disabled returned %v, want a disabled task space error", err)
+	}
+	if f.sent() != before {
+		t.Error("sent a workout report while Health was disabled")
+	}
+	if kept, ok := taskByID(s, task.ID); !ok || kept.Prompt != task.Prompt {
+		t.Error("disabling Health lost or changed the stored workout report")
+	}
+}
+
 func trainingReportFixture(t *testing.T) (*Service, *fakeHub, Store, schedule.Task, workouts.WorkoutReport) {
 	t.Helper()
 	s, f, _ := healthExecutionService(t)
