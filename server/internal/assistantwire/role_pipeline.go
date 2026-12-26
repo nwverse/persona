@@ -221,6 +221,8 @@ type RolePipelineReceipt struct {
 	SeatRole CollaborationRoleSlug `json:"seat_role,omitempty"`
 	// NotStarted: why the manager could not start the stage at all. Never read from a request.
 	NotStarted string `json:"-"`
+	// AgentNotReadonly goes with NotStarted (RolePipelineAttempt.AgentNotReadonly). Never read from a request.
+	AgentNotReadonly bool `json:"-"`
 	// Supervisor: the task's supervising conversation, when it hands in the result instead of the stage's Agent. Never
 	// read from a request.
 	Supervisor RolePipelineSessionID `json:"-"`
@@ -243,8 +245,6 @@ type RolePipelineStageResult struct {
 const (
 	// RolePipelineNoReadonlyAgent: no Agent on the computer that enforces read-only could start the stage.
 	RolePipelineNoReadonlyAgent = "no_readonly_agent"
-	// RolePipelineAgentNotReadonly: the Agent chosen for a read-only stage cannot be held to it on that computer.
-	RolePipelineAgentNotReadonly = "agent_not_readonly"
 	// RolePipelineStartRefused: any other refusal before an Agent had the stage.
 	RolePipelineStartRefused = "start_refused"
 	// RolePipelineAgentNotTaken: an Agent is there, but failed its check after it started or did not get the message.
@@ -285,6 +285,9 @@ type RolePipelineAttempt struct {
 	// NotStarted: why the manager could not start the stage at all (RolePipelineNoReadonlyAgent and the ones after it), on
 	// a blocked one.
 	NotStarted string `json:"not_started,omitempty"`
+	// AgentNotReadonly: a RolePipelineStartRefused because the Agent chosen for a read-only stage cannot be held to it there.
+	// It is no value of its own: an older manager would not know that one, and refuse the supervisor's result.
+	AgentNotReadonly bool `json:"agent_not_readonly,omitempty"`
 	// Supervisor: the supervising conversation that handed in this result; empty when the stage's own Agent did.
 	Supervisor RolePipelineSessionID `json:"supervisor,omitempty"`
 	At         time.Time             `json:"at"`

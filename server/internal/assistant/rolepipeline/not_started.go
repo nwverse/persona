@@ -13,28 +13,24 @@ import (
 // held to that. Its words say whether asking again can help.
 var errStageNotStarted = errors.New("the stage did not start")
 
-// notStartedKind is what err, a refusal to start a stage, is recorded as.
-func notStartedKind(err error) string {
+// notStartedKind is what err, a refusal to start a stage, is recorded as, and whether it is that the Agent chosen for the
+// stage cannot be held to read-only.
+func notStartedKind(err error) (kind string, notReadonly bool) {
 	var none *assistantwire.NoReadonlyAgentError
-	var cut *assistantwire.ReadonlySearchCutError
-	var node *rpc.Error
-	switch {
-	case errors.As(err, &none):
-		return assistantwire.RolePipelineNoReadonlyAgent
-	case errors.As(err, &cut):
-		return assistantwire.RolePipelineStartRefused // trying again may find another Agent
-	case errors.As(err, &node) && node.Code == "readonly_unsupported":
-		return assistantwire.RolePipelineAgentNotReadonly
+	if errors.As(err, &none) {
+		return assistantwire.RolePipelineNoReadonlyAgent, false
 	}
-	return assistantwire.RolePipelineStartRefused
+	var cut *assistantwire.ReadonlySearchCutError // trying again may find another Agent
+	var node *rpc.Error
+	return assistantwire.RolePipelineStartRefused, !errors.As(err, &cut) && errors.As(err, &node) && node.Code == "readonly_unsupported"
 }
 
-// notStartedReason is the i18n key of what the owner reads for kind; empty for a refusal nobody worded for them.
-func notStartedReason(kind string) string {
-	switch kind {
-	case assistantwire.RolePipelineNoReadonlyAgent:
+// notStartedReason is the i18n key of what the owner reads for that; empty for a refusal nobody worded for them.
+func notStartedReason(kind string, notReadonly bool) string {
+	switch {
+	case kind == assistantwire.RolePipelineNoReadonlyAgent:
 		return "assistant-role_pipeline.reason_no_readonly_agent"
-	case assistantwire.RolePipelineAgentNotReadonly:
+	case notReadonly:
 		return "assistant-role_pipeline.reason_agent_not_readonly"
 	}
 	return ""

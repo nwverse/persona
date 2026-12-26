@@ -130,7 +130,7 @@ func TestReviewThatCouldNotStartSaysWhy(t *testing.T) {
 		stop             func(h *reviewStartHost, p *assistantwire.RolePipeline) error
 	}{
 		{"no Agent can, some for a used up quota", "@review needs an Agent that can be held to read-only", "no_readonly_agent", 409, false, start(&assistantwire.NoReadonlyAgentError{Refusal: refused})},
-		{"the Agent chosen for it cannot", "the Agent chosen for @review cannot be held to read-only", "agent_not_readonly", 409, true, start(fmt.Errorf("choose the Agent: %w", refused))},
+		{"the Agent chosen for it cannot", "the Agent chosen for @review cannot be held to read-only", "start_refused", 409, true, start(fmt.Errorf("choose the Agent: %w", refused))},
 		{"reading the launchers took too long", needsYou, "start_refused", 503, false, start(&assistantwire.ReadonlySearchCutError{Refusal: refused})},
 		{"its launcher is over its limit", needsYou, "start_refused", 503, false, start(&assistantwire.LaunchRefusalError{Code: assistantwire.LaunchFailChannelUnavailable, Message: "over its limit"})},
 		{"a failure that may pass", needsYou, "start_refused", 503, false, start(errors.New("dial /secret/path: timeout"))},
@@ -153,7 +153,7 @@ func TestReviewThatCouldNotStartSaysWhy(t *testing.T) {
 			}
 			last := p.Attempts[len(p.Attempts)-1]
 			got := reason(p)
-			if !strings.Contains(got, tc.want) || strings.Contains(got, again) != tc.lasting || strings.Contains(got, "readonly false") || last.Reason != "blocked" || last.NotStarted != tc.kind {
+			if !strings.Contains(got, tc.want) || strings.Contains(got, again) != tc.lasting || strings.Contains(got, "readonly false") || last.Reason != "blocked" || last.NotStarted != tc.kind || last.AgentNotReadonly != tc.lasting {
 				t.Fatalf("reason = %q (%s), want %q (%s)", got, last.NotStarted, tc.want, tc.kind)
 			}
 			if tc.status != 0 {
