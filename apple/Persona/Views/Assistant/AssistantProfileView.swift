@@ -581,7 +581,6 @@ struct AssistantProfileView: View {
         })
     }
     private static let relayTitle = String(localized: "Fold routine replies from other chats")
-    private static let relayFooter = String(localized: "When background rounds are folded, routine replies from other chats stay in an expandable row in the main chat and skip the finished notification. Questions and replies marked for you still appear.")
     private static let foldTitle = String(localized: "Fold background rounds")
     private static let foldFooter = String(localized: "Rounds that another conversation, a scheduled task or a follow-up started in the main chat or a leader conversation show as one line you can open. Rounds that ask or tell you something stay shown.")
 
@@ -697,6 +696,10 @@ struct AssistantProfileView: View {
 }
 
 #endif
+
+extension AssistantProfileView {
+    static let relayFooter = String(localized: "Fold routine replies from other chats into one line in the main chat and skip their completion notifications. Questions and replies marked for you stay visible. Turn this off to use your usual display and notification settings.")
+}
 
 /// One thing Persona will do on its own: a task's next run.
 struct AssistantUpcoming: Identifiable, Hashable {
