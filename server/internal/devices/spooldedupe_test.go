@@ -635,6 +635,32 @@ func TestNotifyCutBeforeTheHubIsAskedIsSentAgain(t *testing.T) {
 	}
 }
 
+// A manager that already read its list looks up a replay's id all the same: the one before it may have written the id
+// after that. When the database does not answer then, the list decides.
+func TestReplayIsLookedUpAfterTheListWasRead(t *testing.T) {
+	st := &fakeSpoolDedupeStore{}
+	d := newTestDevices(t)
+	d.opts.Store = st
+	forwarded := 0
+	d.opts.Hub.(*fakeHost).request = func(context.Context, devicewire.NodeCall) (json.RawMessage, error) {
+		forwarded++
+		return json.RawMessage(`{"sent":true}`), nil
+	}
+	m := newMachine(d, MachineConfig{ID: "box", Name: "Box", Kind: "ssh", SSHHost: "box.invalid"})
+	m.hydrateSpoolDedupe(t.Context())
+	if _, err := st.RecordNodeSpoolDedupe(t.Context(), "box", "late", db.SpoolDedupeKindNotify, time.Hour); err != nil || !m.spooled.hydrated.Load() {
+		t.Fatal(err)
+	}
+	out, err := m.onRequest(t.Context(), "notify", json.RawMessage(`{"title":"t","spool_id":"late"}`))
+	if r, _ := out.(map[string]any); err != nil || r["duplicate"] != true || forwarded != 0 {
+		t.Fatalf("an id written after the list was read: %v %v, forwarded %d", out, err, forwarded)
+	}
+	st.hasErr = errors.New("the database is down")
+	if _, err := m.onRequest(t.Context(), "notify", json.RawMessage(`{"title":"t","spool_id":"n1"}`)); err != nil || forwarded != 1 {
+		t.Fatalf("without the database: %v, forwarded %d", err, forwarded)
+	}
+}
+
 // Only an id that still counts and had to go makes the manager ask the database again.
 func TestExpiredSpoolIDsLeaveQuietly(t *testing.T) {
 	var s spoolSeen

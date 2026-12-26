@@ -230,9 +230,7 @@ func (n *Node) notifyCall(ctx context.Context, req sockRequest, spoolID string) 
 		}
 		params["session_id"] = sid // a tap opens that session; a muted session gets nothing
 	}
-	if spoolID != "" {
-		params["spool_id"], params["spool_live"] = spoolID, hooks.IsLive(ctx)
-	}
+	hooks.MarkTry(ctx, params, spoolID, n.managerFirstTry.Load())
 	var wake struct {
 		Status string `json:"status"`
 	}

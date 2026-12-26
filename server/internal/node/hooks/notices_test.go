@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -299,4 +300,26 @@ func TestWaitCountsANoticeThatCameLate(t *testing.T) {
 		o.noticeEnded()
 		<-waited
 	})
+}
+
+// A manager from before first tries would ask its database about one, which may be what the notification reports on.
+func TestFirstTryHasAnIDOnlyForAManagerThatKnowsIt(t *testing.T) {
+	first := context.WithValue(t.Context(), liveKey{}, true)
+	for name, tc := range map[string]struct {
+		ctx   context.Context
+		id    string
+		knows bool
+		want  map[string]any
+	}{
+		"a first try, a manager that knows it": {first, "n1", true, map[string]any{"spool_id": "n1", "spool_live": true}},
+		"a first try, an older manager":        {first, "n1", false, map[string]any{}},
+		"a replay, a manager that knows it":    {t.Context(), "n1", true, map[string]any{"spool_id": "n1", "spool_live": false}},
+		"a replay, an older manager":           {t.Context(), "n1", false, map[string]any{"spool_id": "n1", "spool_live": false}},
+		"a node that keeps nothing":            {t.Context(), "", true, map[string]any{}},
+	} {
+		got := map[string]any{}
+		if MarkTry(tc.ctx, got, tc.id, tc.knows); !maps.Equal(got, tc.want) {
+			t.Errorf("%s: %v, want %v", name, got, tc.want)
+		}
+	}
 }

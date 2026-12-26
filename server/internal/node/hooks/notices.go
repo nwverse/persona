@@ -39,9 +39,15 @@ type NotifyCall func(ctx context.Context, req nodeclient.Request, id string) (no
 
 type liveKey struct{}
 
-// IsLive says whether ctx is that of a notification the node sends for its command, not of a replay: the manager then
-// need not ask its database whether it is a repeat.
-func IsLive(ctx context.Context) bool { return ctx.Value(liveKey{}) != nil }
+// MarkTry gives a notification's params the id by which the manager drops a repeat, and says whether this is the first
+// try, the one that the node makes for its command: the manager then need not ask its database. A manager that does not
+// know first tries (nodeproto.NotifyFirstTry) would ask all the same, so it gets one without an id, as before.
+func MarkTry(ctx context.Context, params map[string]any, id string, knowsFirstTry bool) {
+	first := ctx.Value(liveKey{}) != nil
+	if id != "" && (!first || knowsFirstTry) {
+		params["spool_id"], params["spool_live"] = id, first
+	}
+}
 
 // NoticeProblem says why input is no notification anybody can send; "" when it is one.
 func NoticeProblem(input json.RawMessage) string {

@@ -81,7 +81,7 @@ func startResidentAttachWithRequests(t *testing.T, onRequest rpc.Handler) *resid
 	cctx, ccancel := context.WithTimeout(ctx, 20*time.Second)
 	defer ccancel()
 	var info proto.NodeInfo
-	if err := hub.Call(cctx, "node.info", map[string]any{}, &info); err != nil {
+	if err := hub.Call(cctx, "node.info", nodeproto.NodeInfoQuery{ManagerFeatures: []string{nodeproto.NotifyFirstTry}}, &info); err != nil {
 		t.Fatal(err)
 	}
 	if !slices.Contains(info.Capabilities, nodeproto.NodeResume) {

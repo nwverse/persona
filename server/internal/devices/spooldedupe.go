@@ -208,12 +208,15 @@ func (m *Machine) handleSpooledNotify(ctx context.Context, id, method string, pa
 		return nil, &rpc.Error{Code: nodeproto.ErrSpoolBusy, Message: "this notification is still being sent"}
 	}
 	st := m.d.spoolDedupeStore()
-	if st != nil && !live && (!m.spooled.hydrated.Load() || m.spooled.truncated.Load()) {
+	if st != nil && !live {
 		sctx, cancel := m.storeCtx()
 		seen, err := st.HasActiveNodeSpoolDedupe(sctx, m.cfg.ID, id, db.SpoolDedupeKindNotify)
 		cancel()
 		if err != nil {
 			m.observeSpoolStoreErr(err)
+		}
+		// With the whole list read, the question is only about an id that an earlier manager wrote after that.
+		if err != nil && (!m.spooled.hydrated.Load() || m.spooled.truncated.Load()) {
 			m.spooled.end(id, false)
 			return nil, &rpc.Error{Code: nodeproto.ErrSpoolBusy, Message: "spool dedupe store temporarily unavailable"}
 		}
