@@ -117,7 +117,7 @@ func (n *Node) rewindCodex(ctx context.Context, id string, o rewindOpts) (map[st
 		}
 	}
 	resolved := o
-	if targetID := strings.TrimSpace(o.TargetItemID); targetID != "" && (strings.TrimSpace(o.Prompt) == "" || o.Occurrence < 1) {
+	if targetID := strings.TrimSpace(o.TargetItemID); targetID != "" { // the apps count no message that came within a turn
 		pText, occ, after, _, rerr := codexresume.ResolveItem(f, targetID)
 		if rerr != nil {
 			return nil, rerr

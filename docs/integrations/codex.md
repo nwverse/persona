@@ -179,7 +179,9 @@ not screen reading or typing into the terminal. Panes it cannot join retain the 
     To Codex those words are a user message like any other, so they go with an id of their own (`clientUserMessageId`, `persona-refused:…`), which Codex keeps
     in the rollout (`client_id`) and lists (`clientId`): 0.153.4, 0.177.4 and 0.180.0 all do, and the terminal gives each typed message one too. The id says whose the line is, never its
     wording: the parser makes a system notice of it (`transcript.RefusedNotice`), so nothing takes it for the owner's words or for the input or the end of a turn, and the same words with another id
-    stay the owner's. Without an id, a line from an older version counts only when it is, whole, a sentence of Persona's, and within a turn (`prompts.SaidByPersona`).
+    stay the owner's. The Assistant's own Codex sends them the same way. An older version's line has no id: it is Persona's only when it is nothing but a sentence that a read-only session or a
+    task's boundary refuses with, and stands within a turn (`prompts.SaidByPersona`). So a message from an app that joins a running turn, and consists of just such a sentence copied whole, is taken for Persona's too:
+    Codex gets it, and the conversation shows the grey line in its place. A rule's words that an older version queued opened a turn of their own; those stay the owner's.
   - An answer that cannot get to Codex is not dropped in silence. Codex lists the choices of its own dialog (`availableDecisions`: accept, the
     execpolicy amendment, cancel). It takes `decline` although that is not listed: the command does not run and the turn goes on, where
     `cancel` would interrupt it. So a plain refusal of a command or file change goes out as `decline`, the assistant's too, since it grants nothing.

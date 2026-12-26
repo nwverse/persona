@@ -40,7 +40,7 @@ type CodexApproveDeps interface {
 	ResolveFileBoundary(ctx context.Context, cwd string, ix proto.Interaction, targets []string) (handled, allow bool, message string, boundaryAllow bool)
 
 	LarkCheck(ctx context.Context, sessionID, cwd, command string, ix proto.Interaction) (decision, reason string, err error)
-	TellModel(reason string)
+	TellModel(refusal proto.Resolution)
 	Ask(ctx context.Context, ix proto.Interaction) (proto.Resolution, bool, error)
 	AskResumable(ctx context.Context, ix proto.Interaction) (proto.Resolution, bool, error)
 	Files(itemID string) []string
@@ -49,6 +49,9 @@ type CodexApproveDeps interface {
 	TouchSharedMemory(paths []string, grantRoot, cwd string) bool
 	MemoryWriteRefusal() string
 }
+
+// w123Rule is why a refusal that no person gave was given (codexask.RefusalWords): what it says is Persona's.
+const w123Rule = "gate_rule"
 
 // CodexDecide works out the JSON-RPC result for one app-server request. The
 // result is returned as its JSON encoding so no generic map crosses the
@@ -61,7 +64,7 @@ func CodexDecide(ctx context.Context, d CodexApproveDeps, method string, raw jso
 	_ = json.Unmarshal(raw, &r)
 	if d.ModelRouter() {
 		if res, denyMsg, handled := nodekit.CodexRouterApproval(method, r.ServerName, r.Meta.Kind); handled {
-			d.TellModel(denyMsg)
+			d.TellModel(proto.Resolution{Reason: w123Rule, Message: denyMsg})
 			return W123CodexRaw(res), nil
 		}
 	}
@@ -96,7 +99,7 @@ func CodexDecide(ctx context.Context, d CodexApproveDeps, method string, raw jso
 		case "allow":
 			return W123CodexRaw(map[string]any{"decision": "accept"}), nil
 		case "deny":
-			d.TellModel(reason)
+			d.TellModel(proto.Resolution{Reason: w123Rule, Message: reason})
 			return W123CodexRaw(map[string]any{"decision": "decline"}), nil
 		}
 		command = nodekit.UnwrapShell(command) // display and ordinary permission keys only, after the shared gate
@@ -115,7 +118,7 @@ func CodexDecide(ctx context.Context, d CodexApproveDeps, method string, raw jso
 		}
 		paths := d.Files(r.ItemID)
 		if d.InboxOrigin() && d.TouchSharedMemory(paths, r.GrantRoot, cwd) {
-			d.TellModel(d.MemoryWriteRefusal())
+			d.TellModel(proto.Resolution{Reason: w123Rule, Message: d.MemoryWriteRefusal()})
 			return W123CodexRaw(map[string]any{"decision": "decline"}), nil
 		}
 		ix.ToolName = "Edit"
@@ -134,7 +137,7 @@ func CodexDecide(ctx context.Context, d CodexApproveDeps, method string, raw jso
 			if allow && !codex.ModeIsReadOnly(mode) {
 				return W123CodexRaw(map[string]any{"decision": "accept"}), nil
 			}
-			d.TellModel(message)
+			d.TellModel(proto.Resolution{Reason: w123Rule, Message: message})
 			return W123CodexRaw(map[string]any{"decision": "decline"}), nil
 		}
 		if boundaryAllow && !codex.ModeIsReadOnly(mode) && r.GrantRoot == "" {
@@ -174,7 +177,7 @@ func CodexDecide(ctx context.Context, d CodexApproveDeps, method string, raw jso
 		res, ok, err := d.Ask(ctx, ix)
 		if err != nil || !ok || res.Allow == nil || !*res.Allow {
 			if ok && res.Message != "" {
-				d.TellModel(res.Message)
+				d.TellModel(res)
 			}
 			return W123CodexRaw(map[string]any{"action": "decline", "content": nil, "_meta": nil}), nil
 		}
@@ -245,7 +248,7 @@ func W123CodexAskPhoneDecision(ctx context.Context, d CodexApproveDeps, ix proto
 	}
 	if !*res.Allow {
 		if res.Message != "" {
-			d.TellModel(res.Message)
+			d.TellModel(res)
 		}
 		return decline
 	}

@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -23,17 +24,20 @@ func codexTestReply(id, text string) string {
 // when nobody wrote that turn's (a goal's). The same words with somebody else's id are theirs.
 func TestCodexRefusalIsANotice(t *testing.T) {
 	refusal, persona := prompts.RenderRefusedByPersona("This Agent may only read."), prompts.RefusalID+"t1:c1"
+	older := prompts.RenderRefused(i18n.T(i18n.En, "node-dispatch-readonly.deny_protected_path", i18n.Args{"subject": "~/.ssh/config"}))
 	got, meta := codexParseAll(t, []string{
 		codexTestSession,
 		codexTestEvent(`{"type":"task_started","turn_id":"t1","turn_attribution":{"turn_trigger":"goal"}}`),
 		codexTestItem(codexCommandItem(t, "c1", "declined", "", 1, 1)),
 		codexTestSaid("r1", persona, refusal),
-		codexTestSaid("r2", "", refusal), // a version without the id
+		codexTestSaid("r2", "", older), // a version without the id
 		codexTestSaid("u1", "app-1", "Go on without it."),
 		codexTestSaid("u2", "app-2", refusal), // the owner sends the line back
+		codexTestSaid("u4", "app-3", older),
+		codexTestSaid("u5", "", older+"\nWhat does this mean?"),
 		codexTestEvent(`{"type":"task_complete","turn_id":"t1","duration_ms":2500}`),
 		codexTestEvent(`{"type":"task_started","turn_id":"t2"}`),
-		codexTestSaid("u3", "", refusal), // it opens a turn: nobody was refused anything in it
+		codexTestSaid("u3", "", older), // it opens a turn: nobody was refused anything in it
 		codexTestSaid("r3", persona, refusal),
 		codexTestEvent(`{"type":"task_complete","turn_id":"t2","duration_ms":500}`),
 	})
@@ -51,7 +55,7 @@ func TestCodexRefusalIsANotice(t *testing.T) {
 			t.Errorf("the goal's turn belongs to %q", it.TurnDuration.UserItemID)
 		}
 	}
-	if notices != "r1#0 r2#0 r3#0 " || users != "u1#0 u2#0 u3#0 " {
+	if notices != "r1#0 r2#0 r3#0 " || users != "u1#0 u2#0 u4#0 u5#0 u3#0 " {
 		t.Fatalf("notices %q, the owner's %q", notices, users)
 	}
 	if meta.FirstUser != "Go on without it." {

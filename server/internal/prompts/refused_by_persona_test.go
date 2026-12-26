@@ -23,23 +23,21 @@ func TestSaidByPersona(t *testing.T) {
 		opens    bool
 		want     bool
 	}{
-		"Persona's id":                              {text: said, id: RefusalID + "turn-1:item-1", want: true},
-		"Persona's id, whatever it says":            {text: "Something newer.", id: RefusalID + "turn-1:item-1", want: true},
-		"the same words from an app or a terminal":  {text: said, id: "53d34da8-39c5-4e8b-8c31-4b7a3929ebcd"},
-		"the owner's own refusal in a rule's words": {text: rule(i18n.En), id: "owner-refusal:turn-1:item-1"},
-		"no id":                                      {text: said, want: true},
-		"no id, and it opens the turn":               {text: said, opens: true},
-		"no id, quoted":                              {text: "Please explain " + said},
-		"no id, the marker alone":                    {text: "<persona-refused />\nWhat does this mean?"},
-		"no id, the sentence without the marker":     {text: "Persona refused the last action, so nothing ran."},
-		"before the id, a rule, English":             {text: rule(i18n.En), want: true},
-		"before the id, a rule, Chinese":             {text: rule(i18n.ZhHans), want: true},
-		"before the id, a rule, Japanese":            {text: rule(i18n.Ja), want: true},
-		"before the id, a boundary of the task":      {text: boundary, want: true},
-		"before the id, a rule that opens a turn":    {text: rule(i18n.En), opens: true},
-		"before the id, the owner's words":           {text: RenderRefused("Use the other folder.")},
-		"before the id, a rule's words in a message": {text: "What is this? " + rule(i18n.En)},
-		"a rule's words without the head":            {text: strings.TrimPrefix(rule(i18n.En), refusedHead)},
+		"Persona's id":                                 {text: said, id: RefusalID + "turn-1:item-1", want: true},
+		"Persona's id, whatever it says":               {text: "Something newer.", id: RefusalID + "turn-1:item-1", want: true},
+		"the same words from an app or a terminal":     {text: said, id: "53d34da8-39c5-4e8b-8c31-4b7a3929ebcd"},
+		"the owner's own refusal in a rule's words":    {text: rule(i18n.En), id: "owner-refusal:turn-1:item-1"},
+		"no id, today's words":                         {text: said},
+		"before the id, a rule, English":               {text: rule(i18n.En), want: true},
+		"before the id, a rule, Chinese":               {text: rule(i18n.ZhHans), want: true},
+		"before the id, a rule, Japanese":              {text: rule(i18n.Ja), want: true},
+		"before the id, a boundary of the task":        {text: boundary, want: true},
+		"before the id, a rule that opens a turn":      {text: rule(i18n.En), opens: true},
+		"before the id, the owner's words":             {text: RenderRefused("Use the other folder.")},
+		"before the id, a rule's words in a message":   {text: "What is this? " + rule(i18n.En)},
+		"before the id, a rule's words and a question": {text: rule(i18n.En) + "\nWhat does this mean?"},
+		"before the id, a boundary and a question":     {text: boundary + "\nWhat does this mean?"},
+		"a rule's words without the head":              {text: strings.TrimPrefix(rule(i18n.En), refusedHead)},
 	} {
 		if got := SaidByPersona(tc.text, tc.id, tc.opens); got != tc.want {
 			t.Errorf("%s: %v, want %v: %s", name, got, tc.want, tc.text)

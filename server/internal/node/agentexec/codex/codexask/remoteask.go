@@ -447,6 +447,22 @@ type steerText struct {
 	TextElements []struct{} `json:"text_elements"`
 }
 
+// RefusalSteer is turn/steer's params for the words of a refusal (RefusalWords) within turn: about item, "" for none known.
+func RefusalSteer(thread, turn, item string, res proto.Resolution) any {
+	text, owners := RefusalWords(res)
+	return refusalSteer(thread, turn, item, text, owners)
+}
+
+// refusalSteer gives the words an id, which Codex keeps with them: Persona's say so (prompts.SaidByPersona), and the owner's have
+// another one, whatever they say.
+func refusalSteer(thread, turn, item, text string, owners bool) steerParams {
+	id := prompts.RefusalID
+	if owners {
+		id = "owner-refusal:"
+	}
+	return steerParams{thread, turn, id + turn + ":" + item, []steerText{{"text", text, []struct{}{}}}}
+}
+
 // TellTurn says text within the turn that r belongs to. When Codex does not answer it says it once more: twice in one turn is
 // better than not at all. unsaid: the owner's words are surely not in the conversation, because Codex refused them or the turn
 // is over without them; they are a message then, unless the turn was stopped, which says more than they do. What a rule or a
@@ -461,11 +477,7 @@ func TellTurn(ctx context.Context, call func(ctx context.Context, method string,
 		defer stop()
 		return call(ctx, method, params, result)
 	}
-	id := prompts.RefusalID // Codex keeps it with the message; the owner's words have another one, whatever they say
-	if owners {
-		id = "owner-refusal:"
-	}
-	steer := steerParams{r.ThreadID, r.TurnID, id + r.TurnID + ":" + r.ItemID, []steerText{{"text", text, []struct{}{}}}}
+	steer := refusalSteer(r.ThreadID, r.TurnID, r.ItemID, text, owners)
 	if err = ask("turn/steer", steer, nil); err == nil {
 		return false, nil
 	}

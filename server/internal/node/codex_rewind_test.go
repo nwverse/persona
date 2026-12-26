@@ -452,7 +452,7 @@ func TestCodexRewindTargetItemIDAndFreshExpectedHistory(t *testing.T) {
 		}
 	})
 
-	t.Run("resolves target_item_id when prompt is set with occurrence 0", func(t *testing.T) {
+	t.Run("resolves target_item_id, whatever the app counted", func(t *testing.T) {
 		n := remoteTestNode(t)
 		home := t.TempDir()
 		f, _ := connectRemoteFixture(t, n, home, "rewind-target-id", remoteRaw)
@@ -500,14 +500,12 @@ func TestCodexRewindTargetItemIDAndFreshExpectedHistory(t *testing.T) {
 		f.mu.Unlock()
 
 		res, err := n.rewind(t.Context(), id, rewindOpts{
-			TargetItemID:    secondTargetID,
-			Prompt:          "second",
-			Occurrence:      0,
+			TargetItemID: secondTargetID, Prompt: "second", Occurrence: 1, PromptsAfter: new(int(7)),
 			ExpectedHistory: before.End().History,
 			Restore:         RestoreConversation,
 		})
 		if err != nil || res["prompt"] != "second" || f.count("thread/revert") != 1 {
-			t.Fatalf("rewind with target_item_id + prompt + occurrence=0: res=%v err=%v revert=%d", res, err, f.count("thread/revert"))
+			t.Fatalf("rewind with target_item_id and other counts: res=%v err=%v revert=%d", res, err, f.count("thread/revert"))
 		}
 	})
 }

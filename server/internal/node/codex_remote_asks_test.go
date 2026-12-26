@@ -301,6 +301,7 @@ func codexRemotePendingPlan(t *testing.T, c *codexRemote, hub *fakeHub) {
 	item := map[string]any{"turnId": "planning", "item": map[string]any{"type": "plan", "id": "plan-1", "text": "1. Inspect the change.\n2. Run the checks."}}
 	codexRemoteAskEvent(c, "item/completed", item)
 	codexRemoteAskEvent(c, "item/completed", item)
+	codexRemoteAskEvent(c, "item/completed", map[string]any{"turnId": "planning", "item": map[string]any{"type": "userMessage", "id": "refused", "clientId": prompts.RefusalID + "planning:c1"}})
 	if len(hub.interactions()) != 0 {
 		t.Fatal("plan was offered before its turn completed")
 	}
