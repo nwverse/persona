@@ -1,4 +1,4 @@
-// UI v14 deterministic pure TypeScript `$expr` evaluator & bounded `View.model` engine (RFC 4.2, ADR-5).
+// UI v14 deterministic pure TypeScript `$expr` evaluator (RFC 4.2, ADR-5); the bounded `View.model` is in view-expr-data.ts.
 // Exact parity with `sdk/go/wire/expr.go`:
 // - All 28 allowlisted pure ops:
 //   Arithmetic: add, sub, mul, div, mod, round, clamp, min, max
