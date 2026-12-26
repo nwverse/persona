@@ -2,7 +2,9 @@ package uiplacementsadapt
 
 import (
 	"encoding/json"
+	"errors"
 	"slices"
+	"strings"
 
 	"github.com/nwverse/persona/server/internal/assistant/uiplacements"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -10,28 +12,41 @@ import (
 	"github.com/nwverse/persona/server/internal/domainkit/outcome"
 )
 
-// UIPlacementPlanCatalog supplies catalog metadata from the application layer for stateless diff planning.
+// UIPlacementPlanCatalog supplies plan-specific catalog metadata (preset global targets, protected/locked entries,
+// and legacy fold target). Frozen released behavior is supplied through ReleasedSource.
 type UIPlacementPlanCatalog interface {
-	ReleasedBuckets() []assistantwire.UIPlacementBucket
 	PresetGlobalEntries(id assistantwire.UIPlacementPresetID) []assistantwire.UIPlacementID
 	ProtectedEntries() []assistantwire.UIPlacementTarget
 	VisibilityLockedEntries() []assistantwire.UIPlacementTarget
 	LegacyFoldTarget() *assistantwire.UIPlacementTarget
 }
 
-// Plan computes a stateless diff plan for one scope against the recommendation or a named preset.
+// Plan computes a stateless diff plan for one client scope (<host>:compact|regular) against the recommendation or a
+// named preset, reusing ReleasedSource for frozen released defaults.
 func Plan(
 	current Record,
 	recommendation assistantwire.UIPlacementRecommendation,
+	released ReleasedSource,
 	catalogSource UIPlacementPlanCatalog,
 	scope assistantwire.UIPlacementScope,
 	source assistantwire.UIPlacementPlanSource,
 ) (assistantwire.UIPlacementPlan, *assistantwire.UIPlacementRejection, error) {
+	if released == nil || catalogSource == nil {
+		return assistantwire.UIPlacementPlan{}, nil, errors.New("UI placements: plan catalog unavailable")
+	}
+	host, ok := planScopeHost(scope)
+	if !ok {
+		return assistantwire.UIPlacementPlan{}, &assistantwire.UIPlacementRejection{Code: assistantwire.UIPlacementRejectCodeInvalidOperation}, nil
+	}
 	row, layout, err := decodeRow(current)
 	if err != nil {
 		return assistantwire.UIPlacementPlan{}, nil, err
 	}
 	rec, err := readRecommendation(recommendation)
+	if err != nil {
+		return assistantwire.UIPlacementPlan{}, nil, err
+	}
+	releasedCatalog, err := decodeReleasedCatalog(released.ReleasedForHost(host))
 	if err != nil {
 		return assistantwire.UIPlacementPlan{}, nil, err
 	}
@@ -43,12 +58,12 @@ func Plan(
 	if rej != nil {
 		return assistantwire.UIPlacementPlan{}, rej, nil
 	}
-	input, rej := buildPlanInput(current, scope, domainSource)
+	input, rej := buildPlanInput(current, scope, domainSource, catalog)
 	if rej != nil {
 		return assistantwire.UIPlacementPlan{}, rej, nil
 	}
 
-	computed, failure := outcome.Unpack(uiplacements.ProjectPlan(layout, rec, catalog, input))
+	computed, failure := outcome.Unpack(uiplacements.ProjectPlan(layout, rec, releasedCatalog, input))
 	if failure != nil {
 		return assistantwire.UIPlacementPlan{}, rejection(failure), nil
 	}
@@ -62,10 +77,14 @@ func Plan(
 func ApplyPlan(
 	current Record,
 	recommendation assistantwire.UIPlacementRecommendation,
+	released ReleasedSource,
 	catalogSource UIPlacementPlanCatalog,
 	request assistantwire.UIPlacementPatch,
 	next assistantwire.UIPlacementRevision,
 ) (Record, error) {
+	if released == nil || catalogSource == nil {
+		return Record{}, errors.New("UI placements: plan catalog unavailable")
+	}
 	row, layout, err := decodeRow(current)
 	if err != nil {
 		return Record{}, err
@@ -84,8 +103,16 @@ func ApplyPlan(
 	if request.Revision != "" && op.Revision != request.Revision {
 		return Record{Rejection: &assistantwire.UIPlacementRejection{Code: assistantwire.UIPlacementRejectCodeInvalidOperation}}, nil
 	}
+	host, ok := planScopeHost(op.Scope)
+	if !ok {
+		return Record{Rejection: &assistantwire.UIPlacementRejection{Code: assistantwire.UIPlacementRejectCodeInvalidOperation}}, nil
+	}
 
 	rec, err := readRecommendation(recommendation)
+	if err != nil {
+		return Record{}, err
+	}
+	releasedCatalog, err := decodeReleasedCatalog(released.ReleasedForHost(host))
 	if err != nil {
 		return Record{}, err
 	}
@@ -114,7 +141,7 @@ func ApplyPlan(
 	if rej != nil {
 		return Record{Rejection: rej}, nil
 	}
-	input, rej := buildPlanInput(current, op.Scope, domainSource)
+	input, rej := buildPlanInput(current, op.Scope, domainSource, catalog)
 	if rej != nil {
 		return Record{Rejection: rej}, nil
 	}
@@ -139,7 +166,7 @@ func ApplyPlan(
 		WithSelected(selection).
 		WithFreshRevision(fresh)
 
-	applied, failure := outcome.Unpack(uiplacements.DecidePlan(layout, rec, catalog, applyReq))
+	applied, failure := outcome.Unpack(uiplacements.DecidePlan(layout, rec, releasedCatalog, applyReq))
 	if failure != nil {
 		return Record{Rejection: rejection(failure)}, nil
 	}
@@ -193,22 +220,20 @@ func ApplyPlan(
 	}, nil
 }
 
+func planScopeHost(scope assistantwire.UIPlacementScope) (assistantwire.UIPlacementHost, bool) {
+	rawHost, formFactor, ok := strings.Cut(scope.String(), ":")
+	if !ok || (formFactor != "compact" && formFactor != "regular") {
+		return "", false
+	}
+	host := assistantwire.UIPlacementHost(rawHost)
+	if !host.Valid() {
+		return "", false
+	}
+	return host, true
+}
+
 func buildPlanCatalog(current Record, recommendation assistantwire.UIPlacementRecommendation, source UIPlacementPlanCatalog) (uiplacements.PlanCatalog, error) {
 	d := decoder{presentation: current.EntryPresentation}
-	var released uiplacements.Sheet
-	if source != nil {
-		if rawReleased := source.ReleasedBuckets(); len(rawReleased) > 0 {
-			buckets := rawReleased
-			if current.EntryPresentation {
-				buckets = ComposerBaseline(buckets)
-			}
-			released = d.sheet(buckets)
-			if d.err != nil {
-				return emptyPlanCatalog(), d.err
-			}
-		}
-	}
-
 	presets := make([]uiplacements.Preset, 0, len(recommendation.Presets))
 	for _, wirePreset := range recommendation.Presets {
 		buckets := wirePreset.Overrides
@@ -220,10 +245,8 @@ func buildPlanCatalog(current Record, recommendation assistantwire.UIPlacementRe
 			return emptyPlanCatalog(), d.err
 		}
 		var globals []uiplacements.Key
-		if source != nil {
-			for _, id := range source.PresetGlobalEntries(wirePreset.ID) {
-				globals = append(globals, read(&d, uiplacements.ParseKey(id.String())))
-			}
+		for _, id := range source.PresetGlobalEntries(wirePreset.ID) {
+			globals = append(globals, read(&d, uiplacements.ParseKey(id.String())))
 		}
 		if d.err != nil {
 			return emptyPlanCatalog(), d.err
@@ -250,29 +273,25 @@ func buildPlanCatalog(current Record, recommendation assistantwire.UIPlacementRe
 		}
 		return nil
 	}
-	if source != nil {
-		if err := appendRules(source.ProtectedEntries(), uiplacements.PlanEntryPolicyProtected()); err != nil {
-			return emptyPlanCatalog(), err
-		}
-		if err := appendRules(source.VisibilityLockedEntries(), uiplacements.PlanEntryPolicyVisibilityLocked()); err != nil {
-			return emptyPlanCatalog(), err
-		}
+	if err := appendRules(source.ProtectedEntries(), uiplacements.PlanEntryPolicyProtected()); err != nil {
+		return emptyPlanCatalog(), err
+	}
+	if err := appendRules(source.VisibilityLockedEntries(), uiplacements.PlanEntryPolicyVisibilityLocked()); err != nil {
+		return emptyPlanCatalog(), err
 	}
 
-	catalog, fail := outcome.Unpack(uiplacements.NewPlanCatalog(released, presets, rules))
+	catalog, fail := outcome.Unpack(uiplacements.NewPlanCatalog(presets, rules))
 	if fail != nil {
 		return emptyPlanCatalog(), failureError("planCatalog", fail)
 	}
-	if source != nil {
-		if legacyTarget := source.LegacyFoldTarget(); legacyTarget != nil {
-			target := d.target(*legacyTarget)
-			if d.err != nil {
-				return emptyPlanCatalog(), d.err
-			}
-			catalog, fail = outcome.Unpack(catalog.WithLegacyFoldTarget(target))
-			if fail != nil {
-				return emptyPlanCatalog(), failureError("legacyFoldTarget", fail)
-			}
+	if legacyTarget := source.LegacyFoldTarget(); legacyTarget != nil {
+		target := d.target(*legacyTarget)
+		if d.err != nil {
+			return emptyPlanCatalog(), d.err
+		}
+		catalog, fail = outcome.Unpack(catalog.WithLegacyFoldTarget(target))
+		if fail != nil {
+			return emptyPlanCatalog(), failureError("legacyFoldTarget", fail)
 		}
 	}
 	return catalog, nil
@@ -299,7 +318,7 @@ func parsePlanSource(source assistantwire.UIPlacementPlanSource) (uiplacements.P
 	}
 }
 
-func buildPlanInput(current Record, scope assistantwire.UIPlacementScope, source uiplacements.PlanSource) (uiplacements.PlanInput, *assistantwire.UIPlacementRejection) {
+func buildPlanInput(current Record, scope assistantwire.UIPlacementScope, source uiplacements.PlanSource, catalog uiplacements.PlanCatalog) (uiplacements.PlanInput, *assistantwire.UIPlacementRejection) {
 	view := uiplacements.NewPlanView()
 	if current.EntryPresentation {
 		view = view.WithEntryPresentation()
@@ -322,7 +341,7 @@ func buildPlanInput(current Record, scope assistantwire.UIPlacementScope, source
 		}
 		legacyFold = opt.Some(pos)
 	}
-	return uiplacements.NewPlanInput(uiplacements.ParseScope(scope.String()), source, view, legacyFold), nil
+	return uiplacements.NewPlanInput(uiplacements.ParseScope(scope.String()), source, view, legacyFold).WithCatalog(catalog), nil
 }
 
 func planToWire(plan uiplacements.Plan, owner assistantwire.UIPlacementOwnerRef, downgradeComposerSlots bool) assistantwire.UIPlacementPlan {
@@ -451,12 +470,7 @@ func (v *planValueWireVisitor) VisitPlanStyle(limit opt.Option[uiplacements.Limi
 		v.present = true
 	}, func() {})
 	indent.Match(func(ind uiplacements.Indent) {
-		iv := indentWireVisitor{}
-		// Read indent through a temporary bucket so we reuse BucketVisitor cleanly.
-		var emptyStyle uiplacements.Style
-		_ = emptyStyle
 		v.value.Indent = indentToWire(ind)
-		_ = iv
 		v.present = true
 	}, func() {})
 }

@@ -74,10 +74,6 @@ func ParsePlanSourceKind(raw string) (out outcome.Of[PlanSourceKind, Fail]) {
 	}
 }
 
-func (k PlanSourceKind) valid() bool {
-	return k.planSourceKind == "recommendation" || k.planSourceKind == "preset"
-}
-
 // Wire returns the plan source kind spelling for the adapter.
 func (k PlanSourceKind) Wire() string { return k.planSourceKind }
 
@@ -180,24 +176,6 @@ func (v PlanView) IncludesComposerSlots() bool { return v.planView&planViewCompo
 // IncludesTimeline reports whether the timeline view is negotiated.
 func (v PlanView) IncludesTimeline() bool { return v.planView&planViewTimeline != 0 }
 
-// PlanInput bundles the caller-chosen planning parameters. The zero PlanInput is unset.
-type PlanInput struct {
-	planScope      Scope
-	planSource     PlanSource
-	planView       PlanView
-	planLegacyFold opt.Option[TimelinePosition]
-}
-
-// NewPlanInput pairs the target scope, source, negotiated view, and optional canonical legacy fold input.
-func NewPlanInput(scope Scope, source PlanSource, view PlanView, legacyFold opt.Option[TimelinePosition]) PlanInput {
-	return PlanInput{
-		planScope:      scope,
-		planSource:     source,
-		planView:       view,
-		planLegacyFold: legacyFold,
-	}
-}
-
 // Preset is one curated override set supplied by the catalog. The zero Preset is empty and invalid.
 type Preset struct {
 	presetID      Label
@@ -268,17 +246,16 @@ func NewPlanEntryRule(target Target, policy PlanEntryPolicy, reorderGroup opt.Op
 	})
 }
 
-// PlanCatalog isolates released behavior, presets, entry policies, and legacy-fold targeting from the core planner.
-// The zero PlanCatalog is empty.
+// PlanCatalog carries only plan-specific catalog metadata (presets, protection/lock rules, and legacy-fold target).
+// Frozen released behavior is supplied separately through ReleasedCatalog. The zero PlanCatalog is empty.
 type PlanCatalog struct {
-	catalogReleased   Sheet
 	catalogPresets    []Preset
 	catalogRules      []PlanEntryRule
 	catalogLegacyFold opt.Option[Target]
 }
 
-// NewPlanCatalog validates that preset identifiers are unique and captures catalog inputs for planning.
-func NewPlanCatalog(released Sheet, presets []Preset, rules []PlanEntryRule) (out outcome.Of[PlanCatalog, Fail]) {
+// NewPlanCatalog validates that preset identifiers are unique and captures plan-specific catalog metadata.
+func NewPlanCatalog(presets []Preset, rules []PlanEntryRule) (out outcome.Of[PlanCatalog, Fail]) {
 	seen := make(map[Label]bool, len(presets))
 	for _, preset := range presets {
 		if preset.presetID == (Label{}) || seen[preset.presetID] {
@@ -287,9 +264,8 @@ func NewPlanCatalog(released Sheet, presets []Preset, rules []PlanEntryRule) (ou
 		seen[preset.presetID] = true
 	}
 	return out.Ok(PlanCatalog{
-		catalogReleased: released,
-		catalogPresets:  slices.Clone(presets),
-		catalogRules:    slices.Clone(rules),
+		catalogPresets: slices.Clone(presets),
+		catalogRules:   slices.Clone(rules),
 	})
 }
 
@@ -367,8 +343,35 @@ func (c PlanCatalog) isLegacyFoldEntry(region, id Key) bool {
 	return matched
 }
 
+// PlanInput bundles the caller-chosen planning parameters and plan-specific catalog metadata.
+// The zero PlanInput is unset.
+type PlanInput struct {
+	planScope      Scope
+	planSource     PlanSource
+	planView       PlanView
+	planLegacyFold opt.Option[TimelinePosition]
+	planCatalog    PlanCatalog
+}
+
+// NewPlanInput pairs the target client scope (<host>:compact|regular), source, negotiated view, and optional
+// canonical legacy fold input.
+func NewPlanInput(scope Scope, source PlanSource, view PlanView, legacyFold opt.Option[TimelinePosition]) PlanInput {
+	return PlanInput{
+		planScope:      scope,
+		planSource:     source,
+		planView:       view,
+		planLegacyFold: legacyFold,
+	}
+}
+
+// WithCatalog attaches plan-specific catalog metadata (presets, entry rules, and legacy fold target).
+func (i PlanInput) WithCatalog(catalog PlanCatalog) PlanInput {
+	i.planCatalog = catalog
+	return i
+}
+
 // PlanValue carries only the changed fields of one plan change's current or target state.
-// The zero PlanValue is empty (for example, the current value of an unadopted entry without released defaults).
+// The zero PlanValue is empty (for example, the current value of an unadopted entry absent from released defaults).
 type PlanValue struct {
 	planVisibility   opt.Option[Visibility]
 	planSlot         opt.Option[Slot]
@@ -422,11 +425,9 @@ type PlanChange struct {
 
 type planBool struct{ planBool uint8 }
 
-func planTrue() planBool  { return planBool{planBool: 1} }
-func planFalse() planBool { return planBool{planBool: 0} }
-func (b planBool) on() bool {
-	return b.planBool != 0
-}
+func planTrue() planBool    { return planBool{planBool: 1} }
+func planFalse() planBool   { return planBool{planBool: 0} }
+func (b planBool) on() bool { return b.planBool != 0 }
 
 // PlanChangeVisitor receives the identity, write scope, state, and before/after values of one change.
 type PlanChangeVisitor interface {
@@ -440,7 +441,7 @@ func (c PlanChange) Accept(v PlanChangeVisitor) {
 	v.VisitPlanChangeEffect(c.changeWriteScope, c.changeState, c.changeCurrent, c.changeTarget)
 }
 
-// Plan is the stateless diff computed from a layout, recommendation, catalog, and request input.
+// Plan is the stateless diff computed from a layout, recommendation, released catalog, and request input.
 // The zero Plan is empty.
 type Plan struct {
 	planOwner    Owner
@@ -521,7 +522,7 @@ func (r ApplyPlanRequest) WithFreshRevision(fresh Revision) ApplyPlanRequest {
 	return r
 }
 
-// AppliedPlan is the outcome of ApplyPlan: the resulting layout, whether sheets changed, and the actual written scopes.
+// AppliedPlan is the outcome of DecidePlan: the resulting layout, whether sheets changed, and the actual written scopes.
 // The zero AppliedPlan is unchanged.
 type AppliedPlan struct {
 	appliedLayout       Layout
@@ -554,10 +555,14 @@ func (a AppliedPlan) Accept(v AppliedPlanVisitor) {
 }
 
 // ProjectPlan computes a deterministic diff plan without modifying the layout or persisting plan state.
-func ProjectPlan(current Layout, recommendation Recommendation, catalog PlanCatalog, input PlanInput) (out outcome.Of[Plan, Fail]) {
+// The target scope must identify a single supported client host (<host>:compact|regular) so current effective
+// values align 1:1 with Resolve(layout, recommendation, released, host); global and bare form-factor scopes
+// have no single host released catalog and fail closed with invalid_operation.
+func ProjectPlan(current Layout, recommendation Recommendation, released ReleasedCatalog, input PlanInput) (out outcome.Of[Plan, Fail]) {
 	current.known()
 	recommendation.known()
-	if !input.planScope.editable() {
+	host, ok := scopeHost(input.planScope)
+	if !ok {
 		return out.Err(bad("scope"))
 	}
 	if !input.planSource.valid() {
@@ -577,16 +582,16 @@ func ProjectPlan(current Layout, recommendation Recommendation, catalog PlanCata
 	var changes []PlanChange
 	switch input.planSource.planSourceKind.planSourceKind {
 	case "recommendation":
-		changes = planRecommendation(current, recommendation, catalog, input)
+		changes = planRecommendation(current, recommendation, released, host, input)
 	case "preset":
 		if current.owner.kind.kind != "hub_public" {
 			return out.Err(bad("preset"))
 		}
-		preset, ok := catalog.presetByID(labelOf(input.planSource.presetLabel))
-		if !ok {
+		preset, found := input.planCatalog.presetByID(labelOf(input.planSource.presetLabel))
+		if !found {
 			return out.Err(bad("preset"))
 		}
-		changes = planPreset(current, recommendation, catalog, input, preset)
+		changes = planPreset(current, recommendation, released, host, input, preset)
 	default:
 		return out.Err(bad("source"))
 	}
@@ -604,13 +609,14 @@ func ProjectPlan(current Layout, recommendation Recommendation, catalog PlanCata
 
 // DecidePlan recomputes the plan on the current layout, verifies the digest and selected keys, and applies only the
 // selected changes in one atomic transition.
-func DecidePlan(current Layout, recommendation Recommendation, catalog PlanCatalog, req ApplyPlanRequest) (out outcome.Of[AppliedPlan, Fail]) {
+func DecidePlan(current Layout, recommendation Recommendation, released ReleasedCatalog, req ApplyPlanRequest) (out outcome.Of[AppliedPlan, Fail]) {
 	current.known()
 	recommendation.known()
 	if req.reqOwner != current.owner {
 		return out.Err(denied("owner_mismatch"))
 	}
-	if !req.reqInput.planScope.editable() {
+	host, ok := scopeHost(req.reqInput.planScope)
+	if !ok {
 		return out.Err(bad("scope"))
 	}
 	if !req.reqInput.planSource.valid() {
@@ -630,7 +636,7 @@ func DecidePlan(current Layout, recommendation Recommendation, catalog PlanCatal
 		if current.owner.kind.kind != "hub_public" {
 			return out.Err(bad("preset"))
 		}
-		if !catalog.hasPreset(labelOf(req.reqInput.planSource.presetLabel)) {
+		if !req.reqInput.planCatalog.hasPreset(labelOf(req.reqInput.planSource.presetLabel)) {
 			return out.Err(bad("preset"))
 		}
 	}
@@ -651,7 +657,7 @@ func DecidePlan(current Layout, recommendation Recommendation, catalog PlanCatal
 		return out.Err(reread("revision_conflict"))
 	}
 
-	recomputed, failure := outcome.Unpack(ProjectPlan(current, recommendation, catalog, req.reqInput))
+	recomputed, failure := outcome.Unpack(ProjectPlan(current, recommendation, released, req.reqInput))
 	if failure != nil {
 		return out.Err(failure)
 	}
@@ -664,7 +670,7 @@ func DecidePlan(current Layout, recommendation Recommendation, catalog PlanCatal
 		byKey[change.changeKey] = change
 	}
 	for _, key := range req.reqSelected.planSelection {
-		if _, ok := byKey[key]; !ok {
+		if _, found := byKey[key]; !found {
 			return out.Err(reread("plan_conflict"))
 		}
 	}
@@ -688,14 +694,14 @@ func DecidePlan(current Layout, recommendation Recommendation, catalog PlanCatal
 			continue
 		}
 		before := next
-		applySingleChange(&next, recommendation, change)
+		applySingleChange(&next, recommendation, released, host, change)
 		if !sheetsEqual(before.baseline, next.baseline) || !sheetsEqual(before.overrides, next.overrides) || change.changeForceWriteScope.on() {
 			addScope(change.changeWriteScope)
 		}
 	}
 	for _, change := range selectedOrder {
 		before := next
-		applyOrderChange(&next, change)
+		applyOrderChange(&next, recommendation, released, host, change)
 		if !sheetsEqual(before.baseline, next.baseline) || !sheetsEqual(before.overrides, next.overrides) {
 			addScope(change.changeWriteScope)
 		}
@@ -710,7 +716,7 @@ func DecidePlan(current Layout, recommendation Recommendation, catalog PlanCatal
 		})
 	}
 	if req.reqFresh == (Revision{}) || req.reqFresh == current.revision {
-		defect.Raise("uiplacements.ApplyPlan", "a changing plan needs a fresh revision")
+		defect.Raise("uiplacements.DecidePlan", "a changing plan needs a fresh revision")
 	}
 	next.revision = req.reqFresh
 	return out.Ok(AppliedPlan{
@@ -722,17 +728,53 @@ func DecidePlan(current Layout, recommendation Recommendation, catalog PlanCatal
 	})
 }
 
-func planRecommendation(current Layout, recommendation Recommendation, catalog PlanCatalog, input PlanInput) []PlanChange {
+// scopeHost extracts the single supported client host from a client-scoped plan target (<host>:compact|regular).
+func scopeHost(scope Scope) (Host, bool) {
+	rawHost, formFactor, ok := strings.Cut(scope.scope, ":")
+	if !ok || (formFactor != "compact" && formFactor != "regular") {
+		return Host{}, false
+	}
+	host, failure := outcome.Unpack(ParseHost(rawHost))
+	if failure != nil {
+		return Host{}, false
+	}
+	return host, true
+}
+
+// defaultReleasedRegion selects the canonical unmounted ReleasedRegion (mount == None) for loc.
+// Mount-specific deviations (e.g. context_menu) do not replace the region's canonical defaults for layout writes.
+func defaultReleasedRegion(released ReleasedCatalog, loc Location) ReleasedRegion {
+	for _, region := range released.releasedCatalog {
+		if region.releasedTarget.location == loc && region.releasedTarget.mount.IsNone() {
+			return region
+		}
+	}
+	return ReleasedRegion{releasedTarget: ReleasedTarget{location: loc}}
+}
+
+func resolvedEntryFor(bucket ResolvedBucket, id Key) (ResolvedEntry, bool) {
+	for _, entry := range bucket.entries {
+		if entry.key == id {
+			return entry, true
+		}
+	}
+	return ResolvedEntry{}, false
+}
+
+func planRecommendation(current Layout, recommendation Recommendation, released ReleasedCatalog, host Host, input PlanInput) []PlanChange {
 	scope := input.planScope
 	layers := scope.layers()
 	unified := input.planView.IncludesEntryPresentation()
+	catalog := input.planCatalog
+	hostLabel := ParseLabel(host.host)
 
 	regions := recommendationRegions(recommendation.baseline, layers)
 	var changes []PlanChange
 	for _, region := range regions {
 		loc := Location{scope: scope, key: region}
 		recBucket := combine(loc, recommendation.baseline.layers(loc))
-		relBucket := combine(loc, catalog.catalogReleased.layers(loc))
+		relRegion := defaultReleasedRegion(released, loc)
+		resolved := resolveRegion(current, recommendation, relRegion, hostLabel)
 		baseBucket := combine(loc, current.baseline.layers(loc))
 		effBucket := current.effective(loc)
 		exactOverride := current.overrides.at(loc)
@@ -759,8 +801,11 @@ func planRecommendation(current Layout, recommendation Recommendation, catalog P
 				recEntryVar = recEntry.presentation.variant
 			}
 
+			resEntry, inResolved := resolvedEntryFor(resolved, id)
+
 			if !scope.accepted(id, effBucket, recBucket) {
 				// Unadopted entry: binding and its required initial presentation are one indivisible option.
+				// Per Resolve semantics, unbound overrides remain dormant and do not alter current effective values.
 				seedVis := recVis
 				if seedVis.IsNone() {
 					if baseVis := baseBucket.entry(id).presentation.visibility; !baseVis.IsNone() && visibilityOf(baseVis).editable() {
@@ -770,30 +815,27 @@ func planRecommendation(current Layout, recommendation Recommendation, catalog P
 				if seedVis.IsNone() && !visLocked {
 					continue
 				}
-				dormantPres, hasDormant := dormantOverridePresentation(ancOverrides, exactOverride, id, unified, choices, visLocked)
-				relEntry := relBucket.entry(id)
-				relDefined := !relEntry.binding.IsNone() || !relEntry.presentation.visibility.IsNone()
+				hasDormant := hasDormantOverride(ancOverrides, exactOverride, id, unified, choices, visLocked)
 
 				targetVal := PlanValue{
 					planVisibility:   seedVis,
 					planSlot:         recSlot,
 					planEntryVariant: recEntryVar,
 				}
+				curVal := PlanValue{}
+				if inResolved {
+					if !seedVis.IsNone() {
+						curVal.planVisibility = resEntry.presentation.visibility
+					}
+					if !recSlot.IsNone() {
+						curVal.planSlot = resEntry.presentation.slot
+					}
+					if !recEntryVar.IsNone() {
+						curVal.planEntryVariant = resEntry.presentation.variant
+					}
+				}
+
 				if hasDormant {
-					curVal := PlanValue{
-						planVisibility:   dormantPres.visibility,
-						planSlot:         dormantPres.slot,
-						planEntryVariant: dormantPres.variant,
-					}
-					if curVal.planVisibility.IsNone() && !seedVis.IsNone() {
-						curVal.planVisibility = relEntry.presentation.visibility
-					}
-					if unified && curVal.planSlot.IsNone() && !recSlot.IsNone() {
-						curVal.planSlot = relEntry.presentation.slot
-					}
-					if unified && curVal.planEntryVariant.IsNone() && !recEntryVar.IsNone() {
-						curVal.planEntryVariant = relEntry.presentation.variant
-					}
 					changes = append(changes, PlanChange{
 						changeKey:            entryPlanKey(region, id, "binding"),
 						changeRegion:         region,
@@ -809,43 +851,13 @@ func planRecommendation(current Layout, recommendation Recommendation, catalog P
 					continue
 				}
 
-				if relDefined {
-					curVal := PlanValue{}
-					differs := false
-					if !seedVis.IsNone() {
-						curVal.planVisibility = relEntry.presentation.visibility
-						if curVal.planVisibility != seedVis {
-							differs = true
-						}
-					}
-					if !recSlot.IsNone() {
-						curVal.planSlot = relEntry.presentation.slot
-						if curVal.planSlot != recSlot {
-							differs = true
-						}
-					}
-					if !recEntryVar.IsNone() {
-						curVal.planEntryVariant = relEntry.presentation.variant
-						if curVal.planEntryVariant != recEntryVar {
-							differs = true
-						}
-					}
+				if inResolved {
+					differs := (!seedVis.IsNone() && curVal.planVisibility != seedVis) ||
+						(!recSlot.IsNone() && curVal.planSlot != recSlot) ||
+						(!recEntryVar.IsNone() && curVal.planEntryVariant != recEntryVar)
 					if !differs {
 						continue
 					}
-					changes = append(changes, PlanChange{
-						changeKey:            entryPlanKey(region, id, "binding"),
-						changeRegion:         region,
-						changeEntry:          opt.Some(id),
-						changeLeaf:           ParseLeaf("binding"),
-						changeWriteScope:     scope,
-						changeCurrent:        curVal,
-						changeTarget:         targetVal,
-						changeState:          PlanStateNew(),
-						changeBinding:        recEntry.binding,
-						changeSeedVisibility: seedVis,
-					})
-					continue
 				}
 
 				changes = append(changes, PlanChange{
@@ -854,7 +866,7 @@ func planRecommendation(current Layout, recommendation Recommendation, catalog P
 					changeEntry:          opt.Some(id),
 					changeLeaf:           ParseLeaf("binding"),
 					changeWriteScope:     scope,
-					changeCurrent:        PlanValue{},
+					changeCurrent:        curVal,
 					changeTarget:         targetVal,
 					changeState:          PlanStateNew(),
 					changeBinding:        recEntry.binding,
@@ -863,16 +875,15 @@ func planRecommendation(current Layout, recommendation Recommendation, catalog P
 				continue
 			}
 
-			// Accepted entry: evaluate visibility, slot, and entry_variant independently.
-			curEntry := effBucket.entry(id)
-			curVis := effectiveEntryVisibility(curEntry.presentation.visibility, current, catalog, input, region, id)
+			// Accepted entry: current effective presentation comes directly from Resolve (released < baseline < override).
+			curVis := effectiveEntryVisibility(resEntry.presentation.visibility, current, catalog, input, region, id)
 			if !recVis.IsNone() && curVis != recVis {
 				state := PlanStateUpdate()
 				if hasEntryVisibilityOverride(exactOverride, ancOverrides, id) {
 					state = PlanStateOverrides()
 				}
 				forceWrite := planFalse()
-				if curVis != curEntry.presentation.visibility {
+				if curVis != resEntry.presentation.visibility {
 					forceWrite = planTrue()
 				}
 				changes = append(changes, PlanChange{
@@ -888,7 +899,7 @@ func planRecommendation(current Layout, recommendation Recommendation, catalog P
 				})
 			}
 
-			if !recSlot.IsNone() && curEntry.presentation.slot != recSlot {
+			if !recSlot.IsNone() && resEntry.presentation.slot != recSlot {
 				state := PlanStateUpdate()
 				if hasEntrySlotOverride(exactOverride, ancOverrides, id) {
 					state = PlanStateOverrides()
@@ -899,13 +910,13 @@ func planRecommendation(current Layout, recommendation Recommendation, catalog P
 					changeEntry:      opt.Some(id),
 					changeLeaf:       ParseLeaf("slot"),
 					changeWriteScope: scope,
-					changeCurrent:    PlanValue{planSlot: curEntry.presentation.slot},
+					changeCurrent:    PlanValue{planSlot: resEntry.presentation.slot},
 					changeTarget:     PlanValue{planSlot: recSlot},
 					changeState:      state,
 				})
 			}
 
-			if !recEntryVar.IsNone() && curEntry.presentation.variant != recEntryVar {
+			if !recEntryVar.IsNone() && resEntry.presentation.variant != recEntryVar {
 				state := PlanStateUpdate()
 				if hasEntryVariantOverride(exactOverride, ancOverrides, id) {
 					state = PlanStateOverrides()
@@ -916,7 +927,7 @@ func planRecommendation(current Layout, recommendation Recommendation, catalog P
 					changeEntry:      opt.Some(id),
 					changeLeaf:       ParseLeaf("entry_variant"),
 					changeWriteScope: scope,
-					changeCurrent:    PlanValue{planEntryVariant: curEntry.presentation.variant},
+					changeCurrent:    PlanValue{planEntryVariant: resEntry.presentation.variant},
 					changeTarget:     PlanValue{planEntryVariant: recEntryVar},
 					changeState:      state,
 				})
@@ -924,16 +935,13 @@ func planRecommendation(current Layout, recommendation Recommendation, catalog P
 		}
 
 		// Region-level order change (at most one per region; permutes only within mutually reorderable groups).
-		if orderChange, ok := planRegionOrder(loc, effBucket, recBucket, relBucket, exactOverride, ancOverrides, catalog, unified); ok {
+		if orderChange, ok := planRegionOrder(loc, resolved, effBucket, recBucket, exactOverride, ancOverrides, catalog, unified); ok {
 			changes = append(changes, orderChange)
 		}
 
-		// Region-level limit change.
+		// Region-level limit change (current comes directly from Resolve).
 		if !recBucket.style.limit.IsNone() {
-			curLimit := effBucket.style.limit
-			if curLimit.IsNone() {
-				curLimit = relBucket.style.limit
-			}
+			curLimit := resolved.style.limit
 			if curLimit != recBucket.style.limit {
 				state := PlanStateUpdate()
 				if hasLimitOverride(exactOverride, ancOverrides) {
@@ -951,12 +959,9 @@ func planRecommendation(current Layout, recommendation Recommendation, catalog P
 			}
 		}
 
-		// Region-level variant change.
+		// Region-level variant change (current comes directly from Resolve).
 		if !recBucket.style.variant.IsNone() && recommendation.allowsVariant(loc, labelOf(recBucket.style.variant)) {
-			curVar := effBucket.style.variant
-			if curVar.IsNone() {
-				curVar = relBucket.style.variant
-			}
+			curVar := resolved.style.variant
 			if curVar != recBucket.style.variant {
 				state := PlanStateUpdate()
 				if hasVariantOverride(exactOverride, ancOverrides) {
@@ -974,11 +979,11 @@ func planRecommendation(current Layout, recommendation Recommendation, catalog P
 			}
 		}
 
-		// Region-level indent change (exact-scope declared indent choices only).
+		// Region-level indent change (exact-scope declared indent choices only; current comes from Resolve).
 		if choice, offered := recommendation.choices.indents[loc]; offered {
 			recIndent := choice.defaults.overlay(recBucket.style.indent)
 			if choice.allows(recIndent) {
-				curIndent := choice.defaults.overlay(relBucket.style.indent).overlay(effBucket.style.indent)
+				curIndent := choice.defaults.overlay(resolved.style.indent)
 				if curIndent != recIndent {
 					state := PlanStateUpdate()
 					if hasIndentOverride(exactOverride, ancOverrides) {
@@ -1000,74 +1005,63 @@ func planRecommendation(current Layout, recommendation Recommendation, catalog P
 	return changes
 }
 
-func planPreset(current Layout, recommendation Recommendation, catalog PlanCatalog, input PlanInput, preset Preset) []PlanChange {
+func planPreset(current Layout, recommendation Recommendation, released ReleasedCatalog, host Host, input PlanInput, preset Preset) []PlanChange {
 	targetScope := input.planScope
 	globalScope := Scope{scope: "global"}
 	unified := input.planView.IncludesEntryPresentation()
+	catalog := input.planCatalog
+	hostLabel := ParseLabel(host.host)
 
 	var changes []PlanChange
 	for _, presetBucket := range preset.presetSheet.sheet {
 		region := presetBucket.location.key
+		targetLoc := Location{scope: targetScope, key: region}
+		relRegion := defaultReleasedRegion(released, targetLoc)
+		resolvedTarget := resolveRegion(current, recommendation, relRegion, hostLabel)
 
-		// 1. Region limit leaf (writes to targetScope).
-		if !presetBucket.style.limit.IsNone() {
-			loc := Location{scope: targetScope, key: region}
-			if recommendation.baseline.defines(loc) {
-				effBucket := current.effective(loc)
-				relBucket := combine(loc, catalog.catalogReleased.layers(loc))
-				curLimit := effBucket.style.limit
-				if curLimit.IsNone() {
-					curLimit = relBucket.style.limit
+		// 1. Region limit leaf (writes to targetScope; current comes directly from Resolve).
+		if !presetBucket.style.limit.IsNone() && recommendation.baseline.defines(targetLoc) {
+			curLimit := resolvedTarget.style.limit
+			if curLimit != presetBucket.style.limit {
+				exactOverride := current.overrides.at(targetLoc)
+				ancOverrides := ancestorOverrideBuckets(current.overrides, targetLoc)
+				state := PlanStateUpdate()
+				if hasLimitOverride(exactOverride, ancOverrides) {
+					state = PlanStateOverrides()
 				}
-				if curLimit != presetBucket.style.limit {
-					exactOverride := current.overrides.at(loc)
-					ancOverrides := ancestorOverrideBuckets(current.overrides, loc)
-					state := PlanStateUpdate()
-					if hasLimitOverride(exactOverride, ancOverrides) {
-						state = PlanStateOverrides()
-					}
-					changes = append(changes, PlanChange{
-						changeKey:        regionPlanKey(region, "limit"),
-						changeRegion:     region,
-						changeLeaf:       ParseLeaf("limit"),
-						changeWriteScope: targetScope,
-						changeCurrent:    PlanValue{planLimit: curLimit},
-						changeTarget:     PlanValue{planLimit: presetBucket.style.limit},
-						changeState:      state,
-						changePreset:     planTrue(),
-					})
-				}
+				changes = append(changes, PlanChange{
+					changeKey:        regionPlanKey(region, "limit"),
+					changeRegion:     region,
+					changeLeaf:       ParseLeaf("limit"),
+					changeWriteScope: targetScope,
+					changeCurrent:    PlanValue{planLimit: curLimit},
+					changeTarget:     PlanValue{planLimit: presetBucket.style.limit},
+					changeState:      state,
+					changePreset:     planTrue(),
+				})
 			}
 		}
 
-		// 2. Region variant leaf (writes to targetScope).
-		if !presetBucket.style.variant.IsNone() {
-			loc := Location{scope: targetScope, key: region}
-			if recommendation.baseline.defines(loc) && recommendation.allowsVariant(loc, labelOf(presetBucket.style.variant)) {
-				effBucket := current.effective(loc)
-				relBucket := combine(loc, catalog.catalogReleased.layers(loc))
-				curVar := effBucket.style.variant
-				if curVar.IsNone() {
-					curVar = relBucket.style.variant
+		// 2. Region variant leaf (writes to targetScope; current comes directly from Resolve).
+		if !presetBucket.style.variant.IsNone() && recommendation.baseline.defines(targetLoc) && recommendation.allowsVariant(targetLoc, labelOf(presetBucket.style.variant)) {
+			curVar := resolvedTarget.style.variant
+			if curVar != presetBucket.style.variant {
+				exactOverride := current.overrides.at(targetLoc)
+				ancOverrides := ancestorOverrideBuckets(current.overrides, targetLoc)
+				state := PlanStateUpdate()
+				if hasVariantOverride(exactOverride, ancOverrides) {
+					state = PlanStateOverrides()
 				}
-				if curVar != presetBucket.style.variant {
-					exactOverride := current.overrides.at(loc)
-					ancOverrides := ancestorOverrideBuckets(current.overrides, loc)
-					state := PlanStateUpdate()
-					if hasVariantOverride(exactOverride, ancOverrides) {
-						state = PlanStateOverrides()
-					}
-					changes = append(changes, PlanChange{
-						changeKey:        regionPlanKey(region, "variant"),
-						changeRegion:     region,
-						changeLeaf:       ParseLeaf("variant"),
-						changeWriteScope: targetScope,
-						changeCurrent:    PlanValue{planVariant: curVar},
-						changeTarget:     PlanValue{planVariant: presetBucket.style.variant},
-						changeState:      state,
-						changePreset:     planTrue(),
-					})
-				}
+				changes = append(changes, PlanChange{
+					changeKey:        regionPlanKey(region, "variant"),
+					changeRegion:     region,
+					changeLeaf:       ParseLeaf("variant"),
+					changeWriteScope: targetScope,
+					changeCurrent:    PlanValue{planVariant: curVar},
+					changeTarget:     PlanValue{planVariant: presetBucket.style.variant},
+					changeState:      state,
+					changePreset:     planTrue(),
+				})
 			}
 		}
 
@@ -1098,13 +1092,19 @@ func planPreset(current Layout, recommendation Recommendation, catalog PlanCatal
 			}
 
 			effBucket := current.effective(loc)
-			relBucket := combine(loc, catalog.catalogReleased.layers(loc))
 			exactOverride := current.overrides.at(loc)
 			ancOverrides := ancestorOverrideBuckets(current.overrides, loc)
+			resEntry, inResolved := resolvedEntryFor(resolvedTarget, id)
 
 			if writeScope.accepted(id, effBucket, recBucket) {
-				curEntry := effBucket.entry(id)
-				curVis := effectiveEntryVisibility(curEntry.presentation.visibility, current, catalog, input, region, id)
+				storedVis := resEntry.presentation.visibility
+				if writeScope == globalScope {
+					storedVis = effBucket.entry(id).presentation.visibility
+					if storedVis.IsNone() && inResolved {
+						storedVis = resEntry.presentation.visibility
+					}
+				}
+				curVis := effectiveEntryVisibility(storedVis, current, catalog, input, region, id)
 				if curVis == targetVis {
 					continue
 				}
@@ -1113,7 +1113,7 @@ func planPreset(current Layout, recommendation Recommendation, catalog PlanCatal
 					state = PlanStateOverrides()
 				}
 				forceWrite := planFalse()
-				if curVis != curEntry.presentation.visibility {
+				if curVis != storedVis {
 					forceWrite = planTrue()
 				}
 				changes = append(changes, PlanChange{
@@ -1131,20 +1131,19 @@ func planPreset(current Layout, recommendation Recommendation, catalog PlanCatal
 				continue
 			}
 
-			// Unadopted preset entry: bind atomically on apply.
-			dormantPres, hasDormant := dormantOverridePresentation(ancOverrides, exactOverride, id, unified, choices, false)
-			relEntry := relBucket.entry(id)
-			relDefined := !relEntry.binding.IsNone() || !relEntry.presentation.visibility.IsNone()
+			// Unadopted preset entry: bind atomically on apply; current effective value matches Resolve (dormant overrides inactive).
+			hasDormant := hasDormantOverride(ancOverrides, exactOverride, id, unified, choices, false)
 			seedVis := recEntry.presentation.visibility
 			if seedVis.IsNone() || !choices.allowsVisibility(visibilityOf(seedVis)) {
 				seedVis = targetVis
 			}
+			curVis := opt.None[Visibility]()
+			if inResolved {
+				curVis = resEntry.presentation.visibility
+			}
+			curVis = effectiveEntryVisibility(curVis, current, catalog, input, region, id)
+
 			if hasDormant {
-				curVis := dormantPres.visibility
-				if curVis.IsNone() {
-					curVis = relEntry.presentation.visibility
-				}
-				curVis = effectiveEntryVisibility(curVis, current, catalog, input, region, id)
 				changes = append(changes, PlanChange{
 					changeKey:            entryPlanKey(region, id, "visibility"),
 					changeRegion:         region,
@@ -1161,12 +1160,7 @@ func planPreset(current Layout, recommendation Recommendation, catalog PlanCatal
 				continue
 			}
 
-			curVis := opt.None[Visibility]()
-			if relDefined {
-				curVis = relEntry.presentation.visibility
-			}
-			curVis = effectiveEntryVisibility(curVis, current, catalog, input, region, id)
-			if relDefined && curVis == targetVis {
+			if inResolved && curVis == targetVis {
 				continue
 			}
 			changes = append(changes, PlanChange{
@@ -1194,15 +1188,16 @@ type reorderGroupKey struct {
 
 func planRegionOrder(
 	loc Location,
-	effBucket, recBucket, relBucket, exactOverride Bucket,
+	resolved ResolvedBucket,
+	effBucket, recBucket, exactOverride Bucket,
 	ancOverrides []Bucket,
 	catalog PlanCatalog,
 	unified bool,
 ) (PlanChange, bool) {
 	scope := loc.scope
-	// Collect accepted entries in their current effective order (excluding unknown entries).
+	// Derive current accepted order directly from Resolve so plan current.order matches resolved order 1:1.
 	var acceptedOrder []Key
-	for _, entry := range effBucket.entries {
+	for _, entry := range resolved.entries {
 		if scope.accepted(entry.key, effBucket, recBucket) {
 			acceptedOrder = append(acceptedOrder, entry.key)
 		}
@@ -1222,9 +1217,9 @@ func planRegionOrder(
 		}
 		var slot Slot
 		if unified {
-			effBucket.entry(id).presentation.slot.Match(func(s Slot) { slot = s }, func() {
-				relBucket.entry(id).presentation.slot.Match(func(s Slot) { slot = s }, func() {})
-			})
+			if resEntry, ok := resolvedEntryFor(resolved, id); ok {
+				resEntry.presentation.slot.Match(func(s Slot) { slot = s }, func() {})
+			}
 		}
 		return reorderGroupKey{group: group, slot: slot}
 	}
@@ -1308,8 +1303,11 @@ func permuteGroupInPlace(order []Key, participants, desired []Key) {
 	}
 }
 
-func applySingleChange(layout *Layout, recommendation Recommendation, change PlanChange) {
+func applySingleChange(layout *Layout, recommendation Recommendation, released ReleasedCatalog, host Host, change PlanChange) {
 	loc := Location{scope: change.changeWriteScope, key: change.changeRegion}
+	hostLabel := ParseLabel(host.host)
+	relRegion := defaultReleasedRegion(released, loc)
+
 	switch change.changeLeaf.leaf {
 	case "binding":
 		id := keyOf(change.changeEntry)
@@ -1349,7 +1347,7 @@ func applySingleChange(layout *Layout, recommendation Recommendation, change Pla
 				}
 				layout.baseline = withBucket(layout.baseline, withEntry(baseBucket, baseEntry))
 			}
-			reconcilePresetEntryVisibility(layout, recommendation, loc, id, change.changeTarget.planVisibility, change.changeForceWriteScope.on())
+			reconcileEntryOverrideLeaf(layout, recommendation, loc, id, ParseLeaf("visibility"), EntryPresentation{visibility: change.changeTarget.planVisibility}, change.changeForceWriteScope.on())
 			return
 		}
 		baseBucket := layout.baseline.at(loc)
@@ -1376,14 +1374,19 @@ func applySingleChange(layout *Layout, recommendation Recommendation, change Pla
 
 	case "limit":
 		if change.changePreset.on() {
-			reconcilePresetLimit(layout, loc, change.changeTarget.planLimit)
+			clearExactLimitOverride(layout, loc)
+			if resolveRegion(*layout, recommendation, relRegion, hostLabel).style.limit != change.changeTarget.planLimit {
+				ovBucket := layout.overrides.at(loc)
+				ovBucket.style.limit = change.changeTarget.planLimit
+				layout.overrides = withBucket(layout.overrides, ovBucket)
+			}
 			return
 		}
 		baseBucket := layout.baseline.at(loc)
 		baseBucket.style.limit = change.changeTarget.planLimit
 		layout.baseline = withBucket(layout.baseline, baseBucket)
 		clearExactLimitOverride(layout, loc)
-		if layout.effective(loc).style.limit != change.changeTarget.planLimit {
+		if resolveRegion(*layout, recommendation, relRegion, hostLabel).style.limit != change.changeTarget.planLimit {
 			ovBucket := layout.overrides.at(loc)
 			ovBucket.style.limit = change.changeTarget.planLimit
 			layout.overrides = withBucket(layout.overrides, ovBucket)
@@ -1391,14 +1394,19 @@ func applySingleChange(layout *Layout, recommendation Recommendation, change Pla
 
 	case "variant":
 		if change.changePreset.on() {
-			reconcilePresetVariant(layout, loc, change.changeTarget.planVariant)
+			clearExactVariantOverride(layout, loc)
+			if resolveRegion(*layout, recommendation, relRegion, hostLabel).style.variant != change.changeTarget.planVariant {
+				ovBucket := layout.overrides.at(loc)
+				ovBucket.style.variant = change.changeTarget.planVariant
+				layout.overrides = withBucket(layout.overrides, ovBucket)
+			}
 			return
 		}
 		baseBucket := layout.baseline.at(loc)
 		baseBucket.style.variant = change.changeTarget.planVariant
 		layout.baseline = withBucket(layout.baseline, baseBucket)
 		clearExactVariantOverride(layout, loc)
-		if layout.effective(loc).style.variant != change.changeTarget.planVariant {
+		if resolveRegion(*layout, recommendation, relRegion, hostLabel).style.variant != change.changeTarget.planVariant {
 			ovBucket := layout.overrides.at(loc)
 			ovBucket.style.variant = change.changeTarget.planVariant
 			layout.overrides = withBucket(layout.overrides, ovBucket)
@@ -1412,7 +1420,7 @@ func applySingleChange(layout *Layout, recommendation Recommendation, change Pla
 		layout.baseline = withBucket(layout.baseline, baseBucket)
 		clearExactIndentOverride(layout, loc)
 		if choice, offered := recommendation.choices.indents[loc]; offered {
-			if choice.defaults.overlay(layout.effective(loc).style.indent) != targetIndent {
+			if choice.defaults.overlay(resolveRegion(*layout, recommendation, relRegion, hostLabel).style.indent) != targetIndent {
 				ovBucket := layout.overrides.at(loc)
 				ovBucket.style.indent = targetIndent
 				layout.overrides = withBucket(layout.overrides, ovBucket)
@@ -1447,31 +1455,6 @@ func reconcileEntryOverrideLeaf(layout *Layout, recommendation Recommendation, l
 	layout.overrides = withBucket(layout.overrides, withEntry(ovBucket, ovEntry))
 }
 
-func reconcilePresetEntryVisibility(layout *Layout, recommendation Recommendation, loc Location, id Key, targetVis opt.Option[Visibility], forceWrite bool) {
-	// Clear exact-scope override first; if baseline + ancestor overrides already match target, leave clear (#41474).
-	reconcileEntryOverrideLeaf(layout, recommendation, loc, id, ParseLeaf("visibility"), EntryPresentation{visibility: targetVis}, forceWrite)
-}
-
-func reconcilePresetLimit(layout *Layout, loc Location, targetLimit opt.Option[Limit]) {
-	clearExactLimitOverride(layout, loc)
-	if layout.effective(loc).style.limit == targetLimit {
-		return
-	}
-	ovBucket := layout.overrides.at(loc)
-	ovBucket.style.limit = targetLimit
-	layout.overrides = withBucket(layout.overrides, ovBucket)
-}
-
-func reconcilePresetVariant(layout *Layout, loc Location, targetVariant opt.Option[Label]) {
-	clearExactVariantOverride(layout, loc)
-	if layout.effective(loc).style.variant == targetVariant {
-		return
-	}
-	ovBucket := layout.overrides.at(loc)
-	ovBucket.style.variant = targetVariant
-	layout.overrides = withBucket(layout.overrides, ovBucket)
-}
-
 func clearExactLimitOverride(layout *Layout, loc Location) {
 	ovBucket := layout.overrides.at(loc)
 	if ovBucket.style.limit.IsNone() {
@@ -1499,8 +1482,11 @@ func clearExactIndentOverride(layout *Layout, loc Location) {
 	layout.overrides = withBucket(layout.overrides, ovBucket)
 }
 
-func applyOrderChange(layout *Layout, change PlanChange) {
+func applyOrderChange(layout *Layout, recommendation Recommendation, released ReleasedCatalog, host Host, change PlanChange) {
 	loc := Location{scope: change.changeWriteScope, key: change.changeRegion}
+	hostLabel := ParseLabel(host.host)
+	relRegion := defaultReleasedRegion(released, loc)
+
 	participantSet := make(map[Key]bool)
 	for _, group := range change.changeOrderGroups {
 		for _, id := range group.participants {
@@ -1528,20 +1514,28 @@ func applyOrderChange(layout *Layout, change PlanChange) {
 		layout.overrides = withBucket(layout.overrides, ovBucket)
 	}
 
-	// 3. Check whether effective order after clearing exact-scope participants already matches every changing group.
-	effAfter := entryOrder(layout.effective(loc))
-	if groupsMatchOrder(effAfter, change.changeOrderGroups) {
+	// 3. Check whether resolved order after clearing exact-scope participants already matches every changing group.
+	resolvedAfter := resolvedEntryOrder(resolveRegion(*layout, recommendation, relRegion, hostLabel))
+	if groupsMatchOrder(resolvedAfter, change.changeOrderGroups) {
 		return
 	}
 
 	// 4. An ancestor override still conflicts: write a scope-local override permuting only changing groups (#41420/6.4).
-	desiredFinal := slices.Clone(effAfter)
+	desiredFinal := slices.Clone(resolvedAfter)
 	for _, group := range change.changeOrderGroups {
 		permuteGroupInPlace(desiredFinal, group.participants, group.desired)
 	}
 	ovBucket = layout.overrides.at(loc)
 	ovBucket.order = mergeBucketOrder(ovBucket.order, participantSet, desiredFinal)
 	layout.overrides = withBucket(layout.overrides, ovBucket)
+}
+
+func resolvedEntryOrder(bucket ResolvedBucket) []Key {
+	ids := make([]Key, 0, len(bucket.entries))
+	for _, entry := range bucket.entries {
+		ids = append(ids, entry.key)
+	}
+	return ids
 }
 
 func mergeBucketOrder(existing []Key, participants map[Key]bool, desiredCombined []Key) []Key {
@@ -1607,28 +1601,23 @@ func ancestorOverrideBuckets(overrides Sheet, loc Location) []Bucket {
 	return buckets
 }
 
-func dormantOverridePresentation(ancOverrides []Bucket, exactOverride Bucket, id Key, unified bool, choices EntryChoices, visLocked bool) (EntryPresentation, bool) {
-	var merged EntryPresentation
-	found := false
+func hasDormantOverride(ancOverrides []Bucket, exactOverride Bucket, id Key, unified bool, choices EntryChoices, visLocked bool) bool {
 	all := make([]Bucket, 0, len(ancOverrides)+1)
 	all = append(all, ancOverrides...)
 	all = append(all, exactOverride)
 	for _, bucket := range all {
 		entry := bucket.entry(id)
 		if !visLocked && !entry.presentation.visibility.IsNone() && visibilityOf(entry.presentation.visibility).editable() {
-			merged.visibility = entry.presentation.visibility
-			found = true
+			return true
 		}
 		if unified && !entry.presentation.slot.IsNone() && len(choices.slots) > 0 {
-			merged.slot = entry.presentation.slot
-			found = true
+			return true
 		}
 		if unified && !entry.presentation.variant.IsNone() && len(choices.variants) > 0 {
-			merged.variant = entry.presentation.variant
-			found = true
+			return true
 		}
 	}
-	return merged, found
+	return false
 }
 
 func effectiveEntryVisibility(stored opt.Option[Visibility], layout Layout, catalog PlanCatalog, input PlanInput, region, id Key) opt.Option[Visibility] {

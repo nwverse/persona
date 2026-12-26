@@ -206,6 +206,70 @@ func inspectLayout(l uiplacements.Layout) layoutSnapshot {
 	return snap
 }
 
+type resolvedEntryCap struct {
+	id         uiplacements.Key
+	source     uiplacements.ResolvedSource
+	visibility opt.Option[uiplacements.Visibility]
+	slot       opt.Option[uiplacements.Slot]
+	variant    opt.Option[uiplacements.EntryVariant]
+}
+
+func (e *resolvedEntryCap) VisitResolvedEntry(id uiplacements.Key, source uiplacements.ResolvedSource) {
+	e.id = id
+	e.source = source
+}
+
+func (e *resolvedEntryCap) VisitResolvedPresentation(vis opt.Option[uiplacements.Visibility], slot opt.Option[uiplacements.Slot], variant opt.Option[uiplacements.EntryVariant]) {
+	e.visibility = vis
+	e.slot = slot
+	e.variant = variant
+}
+
+type resolvedBucketCap struct {
+	scope   uiplacements.Scope
+	region  uiplacements.Key
+	mount   opt.Option[uiplacements.Label]
+	limit   opt.Option[uiplacements.Limit]
+	variant opt.Option[uiplacements.Label]
+	entries []resolvedEntryCap
+}
+
+func (b *resolvedBucketCap) VisitResolvedTarget(scope uiplacements.Scope, region uiplacements.Key, mount opt.Option[uiplacements.Label], _ uiplacements.CountRule) {
+	b.scope, b.region, b.mount = scope, region, mount
+}
+
+func (b *resolvedBucketCap) VisitResolvedStyle(limit opt.Option[uiplacements.Limit], variant opt.Option[uiplacements.Label]) {
+	b.limit, b.variant = limit, variant
+}
+
+func (b *resolvedBucketCap) VisitResolvedIndent(_ opt.Option[uiplacements.HeadingUnits], _ opt.Option[uiplacements.RowUnits], _ uiplacements.IndentAnchor) {
+}
+
+func (b *resolvedBucketCap) VisitResolvedEntryItem(entry uiplacements.ResolvedEntry) {
+	var ec resolvedEntryCap
+	entry.Accept(&ec)
+	b.entries = append(b.entries, ec)
+}
+
+type resolvedViewCap struct {
+	buckets []resolvedBucketCap
+}
+
+func (v *resolvedViewCap) VisitResolvedBucket(bucket uiplacements.ResolvedBucket) {
+	var bc resolvedBucketCap
+	bucket.Accept(&bc)
+	v.buckets = append(v.buckets, bc)
+}
+
+func resolveBuckets(t *testing.T, layout uiplacements.Layout, rec uiplacements.Recommendation, released uiplacements.ReleasedCatalog, host string) []resolvedBucketCap {
+	t.Helper()
+	parsedHost := domaintest.Ok(t, uiplacements.ParseHost(host))
+	view := domaintest.Ok(t, uiplacements.Resolve(layout, rec, released, parsedHost))
+	var cap resolvedViewCap
+	view.Accept(&cap)
+	return cap.buckets
+}
+
 func projectBucket(t *testing.T, l uiplacements.Layout, rec uiplacements.Recommendation, scope, region string) bucketView {
 	t.Helper()
 	wantScope := uiplacements.ParseScope(scope)
@@ -269,6 +333,153 @@ func mustSheet(t *testing.T, buckets ...uiplacements.Bucket) uiplacements.Sheet 
 	return domaintest.Ok(t, uiplacements.RestoreSheet(buckets))
 }
 
+func mustReleasedEntry(t *testing.T, id, vis string) uiplacements.ReleasedEntry {
+	t.Helper()
+	return domaintest.Ok(t, uiplacements.NewReleasedEntry(
+		mustKey(t, id),
+		uiplacements.NewEntryPresentation(opt.Some(uiplacements.ParseVisibility(vis)), opt.None[uiplacements.Slot](), opt.None[uiplacements.EntryVariant]()),
+	))
+}
+
+// TestPlanCurrentValuesMatchResolve proves that for the same layout and ReleasedCatalog, every planned change's
+// "current" value matches uiplacements.Resolve 1:1 across released, adopted, override, dormant (unbound), mount,
+// style, and order layers.
+func TestPlanCurrentValuesMatchResolve(t *testing.T) {
+	owner := domaintest.Ok(t, uiplacements.ParseOwner("hub_public", "hub", "mgr"))
+	rev := domaintest.Ok(t, uiplacements.ParseRevision("rev-1"))
+	recDigest := domaintest.Ok(t, uiplacements.ParseDigest("rec-1"))
+	region := "core/agents.history-actions"
+	regionKey := mustKey(t, region)
+	webRegular := uiplacements.ParseScope("web:regular")
+	loc := uiplacements.NewLocation(webRegular, regionKey)
+
+	idReleased := "core/agents.released-only"
+	idAdopted := "core/agents.adopted-item"
+	idOverride := "core/agents.override-item"
+	idDormant := "core/agents.dormant-item"
+	idSame := "core/agents.same-as-released"
+
+	limit2 := domaintest.Ok(t, uiplacements.ParseLimit(2))
+	limit4 := domaintest.Ok(t, uiplacements.ParseLimit(4))
+	var emptyIndent uiplacements.Indent
+	var emptyStyle uiplacements.Style
+	var emptyChoices uiplacements.Choices
+	overflow := domaintest.Ok(t, uiplacements.ParseCountRule("overflow"))
+
+	// Canonical unmounted released region plus a mount-specific deviation (context_menu) that must not shadow planning.
+	canonicalTarget := domaintest.Ok(t, uiplacements.NewReleasedTarget(loc, opt.None[uiplacements.Label](), overflow))
+	canonicalRegion := domaintest.Ok(t, uiplacements.RestoreReleasedRegion(
+		canonicalTarget,
+		uiplacements.NewStyle(opt.Some(limit2), opt.Some(uiplacements.ParseLabel("compact")), emptyIndent),
+		[]uiplacements.ReleasedEntry{
+			mustReleasedEntry(t, idReleased, "pinned"),
+			mustReleasedEntry(t, idAdopted, "pinned"),
+			mustReleasedEntry(t, idOverride, "pinned"),
+			mustReleasedEntry(t, idDormant, "pinned"),
+			mustReleasedEntry(t, idSame, "more"),
+		},
+	))
+	mountTarget := domaintest.Ok(t, uiplacements.NewReleasedTarget(loc, opt.Some(uiplacements.ParseLabel("context_menu")), overflow))
+	mountRegion := domaintest.Ok(t, uiplacements.RestoreReleasedRegion(
+		mountTarget,
+		emptyStyle,
+		[]uiplacements.ReleasedEntry{
+			mustReleasedEntry(t, idReleased, "hidden"),
+		},
+	))
+	releasedCatalog := domaintest.Ok(t, uiplacements.RestoreReleasedCatalog([]uiplacements.ReleasedRegion{canonicalRegion, mountRegion}))
+
+	// Layout: idAdopted accepted as "more"; idOverride accepted with explicit override "hidden";
+	// idDormant has an unbound override "hidden" (must stay inactive in Resolve and current);
+	// idReleased and idSame are unadopted.
+	baseSheet := mustSheet(t, mustBucket(t, "global", region, []uiplacements.Entry{
+		boundEntry(t, idAdopted, "more", "", "web"),
+		boundEntry(t, idOverride, "pinned", "", "web"),
+	}, nil, emptyStyle))
+	overSheet := mustSheet(t, mustBucket(t, "web:regular", region, []uiplacements.Entry{
+		unboundEntry(t, idOverride, "hidden"),
+		unboundEntry(t, idDormant, "hidden"),
+	}, nil, emptyStyle))
+	layout := uiplacements.NewLayout(owner, rev, baseSheet, overSheet)
+
+	// Recommendation swaps adopted order [idOverride, idAdopted], changes visibilities/limit/variant, leaves idSame unchanged.
+	recSheet := mustSheet(t, mustBucket(t, "global", region, []uiplacements.Entry{
+		boundEntry(t, idOverride, "pinned", "", "web"),
+		boundEntry(t, idAdopted, "pinned", "", "web"),
+		boundEntry(t, idReleased, "more", "", "web"),
+		boundEntry(t, idDormant, "more", "", "web"),
+		boundEntry(t, idSame, "more", "", "web"),
+	}, nil, uiplacements.NewStyle(opt.Some(limit4), opt.Some(uiplacements.ParseLabel("standard")), emptyIndent)))
+	rec := uiplacements.NewRecommendation(recDigest, recSheet, emptyChoices)
+
+	// Compute both Resolve and ProjectPlan on the exact same layout, recommendation, and ReleasedCatalog.
+	resolvedList := resolveBuckets(t, layout, rec, releasedCatalog, "web")
+	var canonicalResolved resolvedBucketCap
+	for _, b := range resolvedList {
+		if b.scope == webRegular && b.region == regionKey && b.mount.IsNone() {
+			canonicalResolved = b
+		}
+	}
+	resolvedByID := make(map[uiplacements.Key]resolvedEntryCap, len(canonicalResolved.entries))
+	for _, e := range canonicalResolved.entries {
+		resolvedByID[e.id] = e
+	}
+
+	input := uiplacements.NewPlanInput(webRegular, uiplacements.NewRecommendationSource(), uiplacements.NewPlanView(), opt.None[uiplacements.TimelinePosition]())
+	plan := readPlan(domaintest.Ok(t, uiplacements.ProjectPlan(layout, rec, releasedCatalog, input)))
+
+	// Unadopted entry matching released behavior must produce no change.
+	if _, found := plan.find(t, region+":"+idSame+":binding"); found {
+		t.Fatalf("unadopted entry matching released behavior must not emit a change")
+	}
+
+	// Verify EVERY planned change's current value equals Resolve's canonical unmounted bucket 1:1.
+	for _, change := range plan.changes {
+		switch change.leaf {
+		case uiplacements.ParseLeaf("binding"), uiplacements.ParseLeaf("visibility"):
+			var id uiplacements.Key
+			change.entry.Match(func(k uiplacements.Key) { id = k }, func() { t.Fatalf("missing entry key") })
+			gotResolved, ok := resolvedByID[id]
+			if !ok {
+				t.Fatalf("planned entry not found in resolved bucket")
+			}
+			if change.current.vis != gotResolved.visibility {
+				t.Fatalf("plan current visibility != resolved visibility for entry")
+			}
+		case uiplacements.ParseLeaf("limit"):
+			if change.current.limit != canonicalResolved.limit {
+				t.Fatalf("plan current limit != resolved limit")
+			}
+		case uiplacements.ParseLeaf("variant"):
+			if change.current.variant != canonicalResolved.variant {
+				t.Fatalf("plan current variant != resolved variant")
+			}
+		case uiplacements.ParseLeaf("order"):
+			// Accepted entries in canonicalResolved.entries must appear in exact same order as plan current.order.
+			var acceptedInResolved []uiplacements.Key
+			for _, e := range canonicalResolved.entries {
+				if e.id == mustKey(t, idAdopted) || e.id == mustKey(t, idOverride) {
+					acceptedInResolved = append(acceptedInResolved, e.id)
+				}
+			}
+			if !slices.Equal(change.current.order, acceptedInResolved) {
+				t.Fatalf("plan current order != resolved accepted order")
+			}
+		}
+	}
+
+	// Specifically confirm dormant entry kept its released visibility (not the inactive unbound override) and state=dormant.
+	dormantChange, ok := plan.find(t, region+":"+idDormant+":binding")
+	if !ok || dormantChange.state != uiplacements.PlanStateDormant() || dormantChange.current.vis != opt.Some(uiplacements.ParseVisibility("pinned")) {
+		t.Fatalf("dormant change must match resolved released visibility with state=dormant")
+	}
+	// Specifically confirm mount-specific context_menu (hidden) did not shadow canonical unmounted released (pinned).
+	relChange, ok := plan.find(t, region+":"+idReleased+":binding")
+	if !ok || relChange.state != uiplacements.PlanStateNew() || relChange.current.vis != opt.Some(uiplacements.ParseVisibility("pinned")) {
+		t.Fatalf("released-only change must use canonical unmounted released visibility")
+	}
+}
+
 func TestPlanDigestBindsAllInputsAndEffects(t *testing.T) {
 	owner1 := domaintest.Ok(t, uiplacements.ParseOwner("hub_public", "hub-a", "mgr-a"))
 	owner2 := domaintest.Ok(t, uiplacements.ParseOwner("hub_public", "hub-b", "mgr-a"))
@@ -281,6 +492,7 @@ func TestPlanDigestBindsAllInputsAndEffects(t *testing.T) {
 	itemA := "core/conversation.files"
 	itemB := "core/conversation.new-chat"
 	var emptyStyle uiplacements.Style
+	var emptyReleased uiplacements.ReleasedCatalog
 
 	baseSheet := mustSheet(t, mustBucket(t, "global", region, []uiplacements.Entry{
 		boundEntry(t, itemA, "pinned", "", "web", "ios"),
@@ -298,7 +510,7 @@ func TestPlanDigestBindsAllInputsAndEffects(t *testing.T) {
 	var emptyChoices uiplacements.Choices
 	preset1 := domaintest.Ok(t, uiplacements.NewPreset(uiplacements.ParseLabel("compact_focus"), presetSheet, nil))
 	preset2 := domaintest.Ok(t, uiplacements.NewPreset(uiplacements.ParseLabel("alt_focus"), presetSheet, nil))
-	catalog := domaintest.Ok(t, uiplacements.NewPlanCatalog(emptySheet, []uiplacements.Preset{preset1, preset2}, nil))
+	catalog := domaintest.Ok(t, uiplacements.NewPlanCatalog([]uiplacements.Preset{preset1, preset2}, nil))
 
 	layout1 := uiplacements.NewLayout(owner1, rev1, baseSheet, emptySheet)
 	rec1 := uiplacements.NewRecommendation(recDigest1, recSheet, emptyChoices)
@@ -307,14 +519,13 @@ func TestPlanDigestBindsAllInputsAndEffects(t *testing.T) {
 	foldIn := domaintest.Ok(t, uiplacements.ParseTimelinePosition("inside"))
 	foldOut := domaintest.Ok(t, uiplacements.ParseTimelinePosition("outside"))
 
-	baseInput := uiplacements.NewPlanInput(webRegular, uiplacements.NewRecommendationSource(), uiplacements.NewPlanView(), opt.None[uiplacements.TimelinePosition]())
-	pBase := readPlan(domaintest.Ok(t, uiplacements.ProjectPlan(layout1, rec1, catalog, baseInput)))
+	baseInput := uiplacements.NewPlanInput(webRegular, uiplacements.NewRecommendationSource(), uiplacements.NewPlanView(), opt.None[uiplacements.TimelinePosition]()).WithCatalog(catalog)
+	pBase := readPlan(domaintest.Ok(t, uiplacements.ProjectPlan(layout1, rec1, emptyReleased, baseInput)))
 	var zeroDigest uiplacements.PlanDigest
 	if pBase.digest == zeroDigest {
 		t.Fatalf("expected non-zero plan digest")
 	}
-	// Determinism: identical inputs produce identical digest.
-	pRepeat := readPlan(domaintest.Ok(t, uiplacements.ProjectPlan(layout1, rec1, catalog, baseInput)))
+	pRepeat := readPlan(domaintest.Ok(t, uiplacements.ProjectPlan(layout1, rec1, emptyReleased, baseInput)))
 	if pBase.digest != pRepeat.digest {
 		t.Fatalf("plan digest is not deterministic")
 	}
@@ -328,19 +539,19 @@ func TestPlanDigestBindsAllInputsAndEffects(t *testing.T) {
 		{"different owner", uiplacements.NewLayout(owner2, rev1, baseSheet, emptySheet), rec1, baseInput},
 		{"different revision", uiplacements.NewLayout(owner1, rev2, baseSheet, emptySheet), rec1, baseInput},
 		{"different recommendation digest", layout1, uiplacements.NewRecommendation(recDigest2, recSheet, emptyChoices), baseInput},
-		{"different scope", layout1, rec1, uiplacements.NewPlanInput(webCompact, uiplacements.NewRecommendationSource(), uiplacements.NewPlanView(), opt.None[uiplacements.TimelinePosition]())},
-		{"entry presentation view", layout1, rec1, uiplacements.NewPlanInput(webRegular, uiplacements.NewRecommendationSource(), uiplacements.NewPlanView().WithEntryPresentation(), opt.None[uiplacements.TimelinePosition]())},
-		{"composer slots view", layout1, rec1, uiplacements.NewPlanInput(webRegular, uiplacements.NewRecommendationSource(), uiplacements.NewPlanView().WithEntryPresentation().WithComposerSlots(), opt.None[uiplacements.TimelinePosition]())},
-		{"timeline view", layout1, rec1, uiplacements.NewPlanInput(webRegular, uiplacements.NewRecommendationSource(), uiplacements.NewPlanView().WithTimeline(), opt.None[uiplacements.TimelinePosition]())},
-		{"legacy fold inside", layout1, rec1, uiplacements.NewPlanInput(webRegular, uiplacements.NewRecommendationSource(), uiplacements.NewPlanView(), opt.Some(foldIn))},
-		{"legacy fold outside", layout1, rec1, uiplacements.NewPlanInput(webRegular, uiplacements.NewRecommendationSource(), uiplacements.NewPlanView(), opt.Some(foldOut))},
-		{"preset compact_focus", layout1, rec1, uiplacements.NewPlanInput(webRegular, domaintest.Ok(t, uiplacements.NewPresetSource(uiplacements.ParseLabel("compact_focus"))), uiplacements.NewPlanView(), opt.None[uiplacements.TimelinePosition]())},
-		{"preset alt_focus", layout1, rec1, uiplacements.NewPlanInput(webRegular, domaintest.Ok(t, uiplacements.NewPresetSource(uiplacements.ParseLabel("alt_focus"))), uiplacements.NewPlanView(), opt.None[uiplacements.TimelinePosition]())},
+		{"different scope", layout1, rec1, uiplacements.NewPlanInput(webCompact, uiplacements.NewRecommendationSource(), uiplacements.NewPlanView(), opt.None[uiplacements.TimelinePosition]()).WithCatalog(catalog)},
+		{"entry presentation view", layout1, rec1, uiplacements.NewPlanInput(webRegular, uiplacements.NewRecommendationSource(), uiplacements.NewPlanView().WithEntryPresentation(), opt.None[uiplacements.TimelinePosition]()).WithCatalog(catalog)},
+		{"composer slots view", layout1, rec1, uiplacements.NewPlanInput(webRegular, uiplacements.NewRecommendationSource(), uiplacements.NewPlanView().WithEntryPresentation().WithComposerSlots(), opt.None[uiplacements.TimelinePosition]()).WithCatalog(catalog)},
+		{"timeline view", layout1, rec1, uiplacements.NewPlanInput(webRegular, uiplacements.NewRecommendationSource(), uiplacements.NewPlanView().WithTimeline(), opt.None[uiplacements.TimelinePosition]()).WithCatalog(catalog)},
+		{"legacy fold inside", layout1, rec1, uiplacements.NewPlanInput(webRegular, uiplacements.NewRecommendationSource(), uiplacements.NewPlanView(), opt.Some(foldIn)).WithCatalog(catalog)},
+		{"legacy fold outside", layout1, rec1, uiplacements.NewPlanInput(webRegular, uiplacements.NewRecommendationSource(), uiplacements.NewPlanView(), opt.Some(foldOut)).WithCatalog(catalog)},
+		{"preset compact_focus", layout1, rec1, uiplacements.NewPlanInput(webRegular, domaintest.Ok(t, uiplacements.NewPresetSource(uiplacements.ParseLabel("compact_focus"))), uiplacements.NewPlanView(), opt.None[uiplacements.TimelinePosition]()).WithCatalog(catalog)},
+		{"preset alt_focus", layout1, rec1, uiplacements.NewPlanInput(webRegular, domaintest.Ok(t, uiplacements.NewPresetSource(uiplacements.ParseLabel("alt_focus"))), uiplacements.NewPlanView(), opt.None[uiplacements.TimelinePosition]()).WithCatalog(catalog)},
 	}
 
 	seen := map[uiplacements.PlanDigest]string{pBase.digest: "base"}
 	for _, tc := range variants {
-		got := readPlan(domaintest.Ok(t, uiplacements.ProjectPlan(tc.layout, tc.rec, catalog, tc.input)))
+		got := readPlan(domaintest.Ok(t, uiplacements.ProjectPlan(tc.layout, tc.rec, emptyReleased, tc.input)))
 		if prev, dup := seen[got.digest]; dup {
 			t.Errorf("digest collision between %q and %q", prev, tc.name)
 		}
@@ -377,9 +588,7 @@ func TestPlanRegionOrderInGroupPermutationAndProtection(t *testing.T) {
 	}
 
 	var emptyStyle uiplacements.Style
-	// Left group current:  [A, lockKey, B] -> recommended: [B, A, lockKey]
-	// Right group current: [C, D]          -> recommended: [D, C]
-	// Unknown U and Protected P stay fixed at their exact occupied indices.
+	var emptyReleased uiplacements.ReleasedCatalog
 	baseSheet := mustSheet(t, mustBucket(t, "global", region, []uiplacements.Entry{
 		mkSlotted(aKey, "pinned", slotLeft),
 		boundEntry(t, unkKey, "pinned", "", "web"),
@@ -395,8 +604,8 @@ func TestPlanRegionOrderInGroupPermutationAndProtection(t *testing.T) {
 		mkSlotted(dKey, "pinned", slotRight),
 		mkSlotted(aKey, "pinned", slotLeft),
 		mkSlotted(cKey, "pinned", slotRight),
-		mkSlotted(lockKey, "hidden", slotLeft), // visibility-locked: visibility diff suppressed, order allowed
-		mkSlotted(protKey, "hidden", slotLeft), // protected: neither visibility nor order may touch it
+		mkSlotted(lockKey, "hidden", slotLeft),
+		mkSlotted(protKey, "hidden", slotLeft),
 		mkSlotted(unadoptedKey, "more", slotLeft),
 	}, nil, emptyStyle))
 
@@ -408,12 +617,12 @@ func TestPlanRegionOrderInGroupPermutationAndProtection(t *testing.T) {
 	}
 	var emptySheet uiplacements.Sheet
 	var emptyChoices uiplacements.Choices
-	catalog := domaintest.Ok(t, uiplacements.NewPlanCatalog(emptySheet, nil, rules))
+	catalog := domaintest.Ok(t, uiplacements.NewPlanCatalog(nil, rules))
 	layout := uiplacements.NewLayout(owner, rev, baseSheet, emptySheet)
 	rec := uiplacements.NewRecommendation(recDigest, recSheet, emptyChoices)
 
-	input := uiplacements.NewPlanInput(webRegular, uiplacements.NewRecommendationSource(), uiplacements.NewPlanView().WithEntryPresentation(), opt.None[uiplacements.TimelinePosition]())
-	plan := domaintest.Ok(t, uiplacements.ProjectPlan(layout, rec, catalog, input))
+	input := uiplacements.NewPlanInput(webRegular, uiplacements.NewRecommendationSource(), uiplacements.NewPlanView().WithEntryPresentation(), opt.None[uiplacements.TimelinePosition]()).WithCatalog(catalog)
+	plan := domaintest.Ok(t, uiplacements.ProjectPlan(layout, rec, emptyReleased, input))
 	cp := readPlan(plan)
 
 	if _, found := cp.find(t, region+":"+protKey+":visibility"); found {
@@ -427,7 +636,7 @@ func TestPlanRegionOrderInGroupPermutationAndProtection(t *testing.T) {
 		t.Fatalf("expected single region order change %s::order", region)
 	}
 	if !orderChange.entry.IsNone() || orderChange.state != uiplacements.PlanStateUpdate() || orderChange.writeScope != webRegular {
-		t.Fatalf("unexpected order change metadata: %+v", orderChange)
+		t.Fatalf("unexpected order change metadata")
 	}
 	wantAcceptedBefore := []uiplacements.Key{mustKey(t, aKey), mustKey(t, cKey), mustKey(t, lockKey), mustKey(t, protKey), mustKey(t, bKey), mustKey(t, dKey)}
 	wantAcceptedAfter := []uiplacements.Key{mustKey(t, bKey), mustKey(t, dKey), mustKey(t, aKey), mustKey(t, protKey), mustKey(t, lockKey), mustKey(t, cKey)}
@@ -438,13 +647,12 @@ func TestPlanRegionOrderInGroupPermutationAndProtection(t *testing.T) {
 		t.Fatalf("target order mismatch")
 	}
 
-	// Unselected order change: select ONLY unadoptedKey binding; order must stay completely untouched!
 	unadoptedChange, ok := cp.find(t, region+":"+unadoptedKey+":binding")
 	if !ok {
 		t.Fatalf("expected unadopted binding change")
 	}
 	selOnlyBind := domaintest.Ok(t, uiplacements.NewPlanSelection([]uiplacements.PlanKey{unadoptedChange.key}))
-	appliedUnselected := domaintest.Ok(t, uiplacements.DecidePlan(layout, rec, catalog,
+	appliedUnselected := domaintest.Ok(t, uiplacements.DecidePlan(layout, rec, emptyReleased,
 		uiplacements.NewApplyPlanRequest(owner, rev, cp.digest, input).WithSelected(selOnlyBind).WithFreshRevision(fresh)))
 	effUnselected := projectBucket(t, readApplied(appliedUnselected).layout, rec, "web:regular", region)
 	var gotIDs []uiplacements.Key
@@ -455,9 +663,8 @@ func TestPlanRegionOrderInGroupPermutationAndProtection(t *testing.T) {
 		t.Fatalf("unselected order changed")
 	}
 
-	// Select ONLY the region order change: unadopted stays unadopted, unknown U and protected P stay fixed!
 	selOrder := domaintest.Ok(t, uiplacements.NewPlanSelection([]uiplacements.PlanKey{orderChange.key}))
-	appliedOrder := domaintest.Ok(t, uiplacements.DecidePlan(layout, rec, catalog,
+	appliedOrder := domaintest.Ok(t, uiplacements.DecidePlan(layout, rec, emptyReleased,
 		uiplacements.NewApplyPlanRequest(owner, rev, cp.digest, input).WithSelected(selOrder).WithFreshRevision(fresh)))
 	if !appliedOrder.IsChanged() {
 		t.Fatalf("expected order apply to change layout")
@@ -479,7 +686,7 @@ func TestPlanRegionOrderInGroupPermutationAndProtection(t *testing.T) {
 			}
 		}
 	}
-	nextPlan := readPlan(domaintest.Ok(t, uiplacements.ProjectPlan(nextLayout, rec, catalog, input)))
+	nextPlan := readPlan(domaintest.Ok(t, uiplacements.ProjectPlan(nextLayout, rec, emptyReleased, input)))
 	if _, stillHasOrder := nextPlan.find(t, region+"::order"); stillHasOrder {
 		t.Fatalf("order change remained after apply")
 	}
@@ -502,7 +709,7 @@ func TestPlanScopeRules41353_41420_41474(t *testing.T) {
 	var emptyStyle uiplacements.Style
 	var emptySheet uiplacements.Sheet
 	var emptyChoices uiplacements.Choices
-	var emptyCatalog uiplacements.PlanCatalog
+	var emptyReleased uiplacements.ReleasedCatalog
 
 	recSheet := mustSheet(t, mustBucket(t, "global", region, []uiplacements.Entry{
 		boundEntry(t, createBtn, "pinned", "", "web", "ios"),
@@ -515,16 +722,16 @@ func TestPlanScopeRules41353_41420_41474(t *testing.T) {
 			unboundEntry(t, createBtn, "hidden"),
 		}, nil, emptyStyle))
 		layout := uiplacements.NewLayout(owner, rev, emptySheet, overSheet)
-		plan := readPlan(domaintest.Ok(t, uiplacements.ProjectPlan(layout, rec, emptyCatalog, input)))
+		plan := readPlan(domaintest.Ok(t, uiplacements.ProjectPlan(layout, rec, emptyReleased, input)))
 		change, ok := plan.find(t, region+":"+createBtn+":binding")
 		if !ok {
 			t.Fatalf("expected dormant binding change")
 		}
-		if change.state != uiplacements.PlanStateDormant() || change.current.vis != hidden || change.target.vis != pinned || change.writeScope != webRegular {
-			t.Fatalf("unexpected 41353 change: %+v", change)
+		if change.state != uiplacements.PlanStateDormant() || !change.current.vis.IsNone() || change.target.vis != pinned || change.writeScope != webRegular {
+			t.Fatalf("unexpected 41353 change")
 		}
 		sel := domaintest.Ok(t, uiplacements.NewPlanSelection([]uiplacements.PlanKey{change.key}))
-		applied := domaintest.Ok(t, uiplacements.DecidePlan(layout, rec, emptyCatalog,
+		applied := domaintest.Ok(t, uiplacements.DecidePlan(layout, rec, emptyReleased,
 			uiplacements.NewApplyPlanRequest(owner, rev, plan.digest, input).WithSelected(sel).WithFreshRevision(fresh)))
 		next := readApplied(applied).layout
 		eff := projectBucket(t, next, rec, "web:regular", region)
@@ -547,16 +754,16 @@ func TestPlanScopeRules41353_41420_41474(t *testing.T) {
 			unboundEntry(t, createBtn, "hidden"),
 		}, nil, emptyStyle))
 		layout := uiplacements.NewLayout(owner, rev, emptySheet, overSheet)
-		plan := readPlan(domaintest.Ok(t, uiplacements.ProjectPlan(layout, rec, emptyCatalog, input)))
+		plan := readPlan(domaintest.Ok(t, uiplacements.ProjectPlan(layout, rec, emptyReleased, input)))
 		change, ok := plan.find(t, region+":"+createBtn+":binding")
 		if !ok {
 			t.Fatalf("expected dormant binding change")
 		}
-		if change.state != uiplacements.PlanStateDormant() || change.current.vis != hidden || change.target.vis != pinned || change.writeScope != webRegular {
+		if change.state != uiplacements.PlanStateDormant() || !change.current.vis.IsNone() || change.target.vis != pinned || change.writeScope != webRegular {
 			t.Fatalf("unexpected 41420 change")
 		}
 		sel := domaintest.Ok(t, uiplacements.NewPlanSelection([]uiplacements.PlanKey{change.key}))
-		applied := domaintest.Ok(t, uiplacements.DecidePlan(layout, rec, emptyCatalog,
+		applied := domaintest.Ok(t, uiplacements.DecidePlan(layout, rec, emptyReleased,
 			uiplacements.NewApplyPlanRequest(owner, rev, plan.digest, input).WithSelected(sel).WithFreshRevision(fresh)))
 		res := readApplied(applied)
 		if !slices.Equal(res.scopes, []uiplacements.Scope{webRegular}) {
@@ -591,13 +798,13 @@ func TestPlanScopeRules41353_41420_41474(t *testing.T) {
 			mustBucket(t, "web:regular", region, []uiplacements.Entry{unboundEntry(t, createBtn, "hidden")}, nil, emptyStyle),
 		)
 		layout := uiplacements.NewLayout(owner, rev, emptySheet, overSheet)
-		plan := readPlan(domaintest.Ok(t, uiplacements.ProjectPlan(layout, rec, emptyCatalog, input)))
+		plan := readPlan(domaintest.Ok(t, uiplacements.ProjectPlan(layout, rec, emptyReleased, input)))
 		change, ok := plan.find(t, region+":"+createBtn+":binding")
 		if !ok {
 			t.Fatalf("expected dormant binding change")
 		}
 		sel := domaintest.Ok(t, uiplacements.NewPlanSelection([]uiplacements.PlanKey{change.key}))
-		applied := domaintest.Ok(t, uiplacements.DecidePlan(layout, rec, emptyCatalog,
+		applied := domaintest.Ok(t, uiplacements.DecidePlan(layout, rec, emptyReleased,
 			uiplacements.NewApplyPlanRequest(owner, rev, plan.digest, input).WithSelected(sel).WithFreshRevision(fresh)))
 		next := readApplied(applied).layout
 		effWeb := projectBucket(t, next, rec, "web:regular", region)
@@ -632,13 +839,13 @@ func TestPlanScopeRules41353_41420_41474(t *testing.T) {
 		}, nil, emptyStyle))
 		recOrd := uiplacements.NewRecommendation(recDigest, recOrderSheet, emptyChoices)
 		layout := uiplacements.NewLayout(owner, rev, base, over)
-		plan := readPlan(domaintest.Ok(t, uiplacements.ProjectPlan(layout, recOrd, emptyCatalog, input)))
+		plan := readPlan(domaintest.Ok(t, uiplacements.ProjectPlan(layout, recOrd, emptyReleased, input)))
 		change, ok := plan.find(t, region+"::order")
 		if !ok || change.state != uiplacements.PlanStateOverrides() || change.writeScope != webRegular {
 			t.Fatalf("expected overrides order change at web:regular")
 		}
 		sel := domaintest.Ok(t, uiplacements.NewPlanSelection([]uiplacements.PlanKey{change.key}))
-		applied := domaintest.Ok(t, uiplacements.DecidePlan(layout, recOrd, emptyCatalog,
+		applied := domaintest.Ok(t, uiplacements.DecidePlan(layout, recOrd, emptyReleased,
 			uiplacements.NewApplyPlanRequest(owner, rev, plan.digest, input).WithSelected(sel).WithFreshRevision(fresh)))
 		next := readApplied(applied).layout
 		effWeb := projectBucket(t, next, recOrd, "web:regular", region)
@@ -667,6 +874,7 @@ func TestPlanPresetCompactFocusWriteScopesAndLegacyFold(t *testing.T) {
 	limit2 := domaintest.Ok(t, uiplacements.ParseLimit(2))
 	var emptyIndent uiplacements.Indent
 	var emptyStyle uiplacements.Style
+	var emptyReleased uiplacements.ReleasedCatalog
 
 	baseSheet := mustSheet(t,
 		mustBucket(t, "global", headerRegion, []uiplacements.Entry{
@@ -693,7 +901,7 @@ func TestPlanPresetCompactFocusWriteScopesAndLegacyFold(t *testing.T) {
 
 	var emptySheet uiplacements.Sheet
 	var emptyChoices uiplacements.Choices
-	catalog := domaintest.Ok(t, uiplacements.NewPlanCatalog(emptySheet, []uiplacements.Preset{preset}, nil))
+	catalog := domaintest.Ok(t, uiplacements.NewPlanCatalog([]uiplacements.Preset{preset}, nil))
 	catalog = domaintest.Ok(t, catalog.WithLegacyFoldTarget(uiplacements.NewTarget(
 		uiplacements.NewLocation(uiplacements.ParseScope("global"), mustKey(t, processRegion)),
 		opt.Some(mustKey(t, bgID)),
@@ -707,8 +915,8 @@ func TestPlanPresetCompactFocusWriteScopesAndLegacyFold(t *testing.T) {
 	foldExpanded := domaintest.Ok(t, uiplacements.ParseTimelinePosition("outside"))
 	foldCollapsed := domaintest.Ok(t, uiplacements.ParseTimelinePosition("inside"))
 
-	inputExpanded := uiplacements.NewPlanInput(webRegular, presetSource, uiplacements.NewPlanView(), opt.Some(foldExpanded))
-	plan := readPlan(domaintest.Ok(t, uiplacements.ProjectPlan(layout, rec, catalog, inputExpanded)))
+	inputExpanded := uiplacements.NewPlanInput(webRegular, presetSource, uiplacements.NewPlanView(), opt.Some(foldExpanded)).WithCatalog(catalog)
+	plan := readPlan(domaintest.Ok(t, uiplacements.ProjectPlan(layout, rec, emptyReleased, inputExpanded)))
 	bgChange, ok := plan.find(t, processRegion+":"+bgID+":visibility")
 	if !ok {
 		t.Fatalf("expected global background-activity change when legacy fold is expanded")
@@ -721,24 +929,21 @@ func TestPlanPresetCompactFocusWriteScopesAndLegacyFold(t *testing.T) {
 		t.Fatalf("expected web:regular files change")
 	}
 
-	// If legacyFold flips out-of-band before submit, digest verification MUST reject with plan_conflict.
-	inputCollapsed := uiplacements.NewPlanInput(webRegular, presetSource, uiplacements.NewPlanView(), opt.Some(foldCollapsed))
+	inputCollapsed := uiplacements.NewPlanInput(webRegular, presetSource, uiplacements.NewPlanView(), opt.Some(foldCollapsed)).WithCatalog(catalog)
 	selBoth := domaintest.Ok(t, uiplacements.NewPlanSelection([]uiplacements.PlanKey{filesChange.key, bgChange.key}))
-	if got := domaintest.Fails(t, uiplacements.DecidePlan(layout, rec, catalog,
+	if got := domaintest.Fails(t, uiplacements.DecidePlan(layout, rec, emptyReleased,
 		uiplacements.NewApplyPlanRequest(owner, rev, plan.digest, inputCollapsed).WithSelected(selBoth).WithFreshRevision(fresh))); got != "conflict plan_conflict" {
 		t.Fatalf("expected conflict plan_conflict when legacy fold moved, got %q", got)
 	}
 
-	// Selecting ONLY web:regular change records ONLY [web:regular] in actual written scopes.
 	selLocal := domaintest.Ok(t, uiplacements.NewPlanSelection([]uiplacements.PlanKey{filesChange.key}))
-	appliedLocal := domaintest.Ok(t, uiplacements.DecidePlan(layout, rec, catalog,
+	appliedLocal := domaintest.Ok(t, uiplacements.DecidePlan(layout, rec, emptyReleased,
 		uiplacements.NewApplyPlanRequest(owner, rev, plan.digest, inputExpanded).WithSelected(selLocal).WithFreshRevision(fresh)))
 	if got := readApplied(appliedLocal).scopes; !slices.Equal(got, []uiplacements.Scope{webRegular}) {
 		t.Fatalf("expected actual scopes [web:regular]")
 	}
 
-	// Selecting BOTH web:regular and global changes records BOTH scopes in actual written scopes.
-	appliedBoth := domaintest.Ok(t, uiplacements.DecidePlan(layout, rec, catalog,
+	appliedBoth := domaintest.Ok(t, uiplacements.DecidePlan(layout, rec, emptyReleased,
 		uiplacements.NewApplyPlanRequest(owner, rev, plan.digest, inputExpanded).WithSelected(selBoth).WithFreshRevision(fresh)))
 	resBoth := readApplied(appliedBoth)
 	if !slices.Equal(resBoth.scopes, []uiplacements.Scope{webRegular, globalScope}) {
@@ -746,44 +951,6 @@ func TestPlanPresetCompactFocusWriteScopesAndLegacyFold(t *testing.T) {
 	}
 	if resBoth.preset != opt.Some(compactFocusLabel) {
 		t.Fatalf("expected preset compact_focus")
-	}
-}
-
-func TestPlanReleasedBehaviorSuppressesUnchangedUnadoptedEntries(t *testing.T) {
-	owner := domaintest.Ok(t, uiplacements.ParseOwner("hub_public", "hub", "mgr"))
-	rev := domaintest.Ok(t, uiplacements.ParseRevision("rev-1"))
-	recDigest := domaintest.Ok(t, uiplacements.ParseDigest("rec-1"))
-	region := "core/navigation.sidebar-conversations"
-	sameID := "core/navigation.conversation-create"
-	diffID := "core/navigation.conversation-filter"
-	var emptyStyle uiplacements.Style
-	var emptySheet uiplacements.Sheet
-	var emptyChoices uiplacements.Choices
-
-	released := mustSheet(t, mustBucket(t, "global", region, []uiplacements.Entry{
-		boundEntry(t, sameID, "pinned", "", "web"),
-		boundEntry(t, diffID, "pinned", "", "web"),
-	}, nil, emptyStyle))
-	recSheet := mustSheet(t, mustBucket(t, "global", region, []uiplacements.Entry{
-		boundEntry(t, sameID, "pinned", "", "web"),
-		boundEntry(t, diffID, "more", "", "web"),
-	}, nil, emptyStyle))
-
-	catalog := domaintest.Ok(t, uiplacements.NewPlanCatalog(released, nil, nil))
-	layout := uiplacements.NewLayout(owner, rev, emptySheet, emptySheet)
-	rec := uiplacements.NewRecommendation(recDigest, recSheet, emptyChoices)
-	input := uiplacements.NewPlanInput(uiplacements.ParseScope("web:regular"), uiplacements.NewRecommendationSource(), uiplacements.NewPlanView(), opt.None[uiplacements.TimelinePosition]())
-
-	plan := readPlan(domaintest.Ok(t, uiplacements.ProjectPlan(layout, rec, catalog, input)))
-	if _, found := plan.find(t, region+":"+sameID+":binding"); found {
-		t.Fatalf("unadopted entry matching released behavior must not emit a change")
-	}
-	change, ok := plan.find(t, region+":"+diffID+":binding")
-	if !ok {
-		t.Fatalf("expected diff change for %s", diffID)
-	}
-	if change.state != uiplacements.PlanStateNew() || change.current.vis != opt.Some(uiplacements.ParseVisibility("pinned")) || change.target.vis != opt.Some(uiplacements.ParseVisibility("more")) {
-		t.Fatalf("unexpected released->recommended diff")
 	}
 }
 
@@ -800,7 +967,7 @@ func TestDecidePlanRejections(t *testing.T) {
 	var emptyStyle uiplacements.Style
 	var emptySheet uiplacements.Sheet
 	var emptyChoices uiplacements.Choices
-	var emptyCatalog uiplacements.PlanCatalog
+	var emptyReleased uiplacements.ReleasedCatalog
 
 	baseSheet := mustSheet(t, mustBucket(t, "global", region, []uiplacements.Entry{
 		boundEntry(t, itemA, "pinned", "", "web"),
@@ -812,7 +979,7 @@ func TestDecidePlanRejections(t *testing.T) {
 	rec := uiplacements.NewRecommendation(recDigest, recSheet, emptyChoices)
 	webRegular := uiplacements.ParseScope("web:regular")
 	input := uiplacements.NewPlanInput(webRegular, uiplacements.NewRecommendationSource(), uiplacements.NewPlanView(), opt.None[uiplacements.TimelinePosition]())
-	plan := readPlan(domaintest.Ok(t, uiplacements.ProjectPlan(layout, rec, emptyCatalog, input)))
+	plan := readPlan(domaintest.Ok(t, uiplacements.ProjectPlan(layout, rec, emptyReleased, input)))
 	validKey := plan.changes[0].key
 	validSel := domaintest.Ok(t, uiplacements.NewPlanSelection([]uiplacements.PlanKey{validKey}))
 	unknownKey := domaintest.Ok(t, uiplacements.ParsePlanKey("core/conversation.header:core/conversation.missing:visibility"))
@@ -829,6 +996,14 @@ func TestDecidePlanRejections(t *testing.T) {
 		t.Fatalf("blank key: got %q", got)
 	}
 
+	// Non-single-host scopes (global, compact, regular, unknown host) must fail closed on ProjectPlan.
+	for _, nonHostScope := range []string{"global", "compact", "regular", "desktop:regular", "bad:scope:extra"} {
+		badInput := uiplacements.NewPlanInput(uiplacements.ParseScope(nonHostScope), uiplacements.NewRecommendationSource(), uiplacements.NewPlanView(), opt.None[uiplacements.TimelinePosition]())
+		if got := domaintest.Fails(t, uiplacements.ProjectPlan(layout, rec, emptyReleased, badInput)); got != "invalid invalid_operation scope" {
+			t.Fatalf("ProjectPlan scope %q: got %q, want invalid_operation scope", nonHostScope, got)
+		}
+	}
+
 	cases := []struct {
 		name   string
 		layout uiplacements.Layout
@@ -842,10 +1017,10 @@ func TestDecidePlanRejections(t *testing.T) {
 			want:   "refused owner_mismatch",
 		},
 		{
-			name:   "invalid scope",
+			name:   "global scope rejected",
 			layout: layout,
 			req: uiplacements.NewApplyPlanRequest(owner, rev, plan.digest,
-				uiplacements.NewPlanInput(uiplacements.ParseScope("bad:scope:extra"), uiplacements.NewRecommendationSource(), uiplacements.NewPlanView(), opt.None[uiplacements.TimelinePosition]())).WithSelected(validSel).WithFreshRevision(fresh),
+				uiplacements.NewPlanInput(uiplacements.ParseScope("global"), uiplacements.NewRecommendationSource(), uiplacements.NewPlanView(), opt.None[uiplacements.TimelinePosition]())).WithSelected(validSel).WithFreshRevision(fresh),
 			want: "invalid invalid_operation scope",
 		},
 		{
@@ -897,7 +1072,7 @@ func TestDecidePlanRejections(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := domaintest.Fails(t, uiplacements.DecidePlan(tc.layout, rec, emptyCatalog, tc.req)); got != tc.want {
+			if got := domaintest.Fails(t, uiplacements.DecidePlan(tc.layout, rec, emptyReleased, tc.req)); got != tc.want {
 				t.Fatalf("got %q, want %q", got, tc.want)
 			}
 		})

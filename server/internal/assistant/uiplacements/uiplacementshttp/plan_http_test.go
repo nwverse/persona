@@ -13,18 +13,36 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
-type testPlanCatalogSource struct {
-	released []assistantwire.UIPlacementBucket
+type testReleasedCatalogSource struct {
+	byHost map[assistantwire.UIPlacementHost][]assistantwire.UIPlacementResolvedBucket
 }
 
-func newTestPlanCatalogSource() testPlanCatalogSource {
-	return testPlanCatalogSource{
-		released: UpgradeBaseline(),
+func newTestReleasedCatalogSource() testReleasedCatalogSource {
+	return testReleasedCatalogSource{
+		byHost: map[assistantwire.UIPlacementHost][]assistantwire.UIPlacementResolvedBucket{
+			assistantwire.UIPlacementHostWeb: {
+				{
+					Scope:     "web:regular",
+					RegionID:  ConversationHeader,
+					CountRule: assistantwire.UIPlacementCountRuleOverflow,
+					Limit:     new(4),
+					Entries: []assistantwire.UIPlacementResolvedEntry{
+						{ID: ConversationTasks, Visibility: pinned, Source: assistantwire.UIPlacementResolvedSourceReleased},
+					},
+				},
+			},
+		},
 	}
 }
 
-func (s testPlanCatalogSource) ReleasedBuckets() []assistantwire.UIPlacementBucket {
-	return s.released
+func (s testReleasedCatalogSource) ReleasedForHost(host assistantwire.UIPlacementHost) []assistantwire.UIPlacementResolvedBucket {
+	return s.byHost[host]
+}
+
+type testPlanCatalogSource struct{}
+
+func newTestPlanCatalogSource() testPlanCatalogSource {
+	return testPlanCatalogSource{}
 }
 
 func (testPlanCatalogSource) PresetGlobalEntries(id assistantwire.UIPlacementPresetID) []assistantwire.UIPlacementID {
@@ -103,6 +121,32 @@ func TestPlanUnavailableWithoutCatalogSource(t *testing.T) {
 	if published != 0 {
 		t.Fatalf("unavailable apply_plan published %d invalidations", published)
 	}
+
+	// Partial wiring (only ReleasedCatalog or only PlanCatalogSource) must also fail closed with 503.
+	for _, tc := range []struct {
+		name string
+		opt  RouteOption
+	}{
+		{name: "released-only", opt: WithReleasedCatalog(newTestReleasedCatalogSource())},
+		{name: "plan-only", opt: WithPlanCatalogSource(newTestPlanCatalogSource())},
+	} {
+		partialMux := http.NewServeMux()
+		Routes(muxBinder(partialMux), "carrier", func() Store { return store }, func(context.Context, assistantwire.UIPlacementInvalidation) {
+			published++
+		}, UpgradeBaseline, tc.opt)
+		partialPlan := uiPlacementRequest(partialMux, http.MethodGet,
+			assistantwire.UIPlacementsPlanPath+"?scope=web:regular&source=recommendation", "home-hub", "full", nil)
+		if partialPlan.Code != http.StatusServiceUnavailable {
+			t.Fatalf("%s GET /plan status = %d, want 503", tc.name, partialPlan.Code)
+		}
+		partialPatch := uiPlacementRequest(partialMux, http.MethodPatch, assistantwire.UIPlacementsPath, "home-hub", "full", body)
+		if partialPatch.Code != http.StatusServiceUnavailable {
+			t.Fatalf("%s PATCH apply_plan status = %d, want 503", tc.name, partialPatch.Code)
+		}
+	}
+	if published != 0 {
+		t.Fatalf("partial-wired apply_plan published %d invalidations", published)
+	}
 }
 
 func TestPlanFailsClosedOnBackgroundFoldReadError(t *testing.T) {
@@ -113,7 +157,7 @@ func TestPlanFailsClosedOnBackgroundFoldReadError(t *testing.T) {
 	)
 	mux := http.NewServeMux()
 	Routes(muxBinder(mux), "carrier", func() Store { return store }, func(context.Context, assistantwire.UIPlacementInvalidation) {},
-		UpgradeBaseline, WithPlanCatalogSource(newTestPlanCatalogSource()), WithBackgroundActivityBridge(bridge))
+		UpgradeBaseline, WithReleasedCatalog(newTestReleasedCatalogSource()), WithPlanCatalogSource(newTestPlanCatalogSource()), WithBackgroundActivityBridge(bridge))
 
 	// GET /plan must fail closed with 503 rather than computing a plan missing the legacy fold input.
 	planResp := uiPlacementRequest(mux, http.MethodGet,
@@ -154,7 +198,7 @@ func TestPlanGetAndApplyPlanRecommendationFullCatalogCapacity(t *testing.T) {
 	mux := http.NewServeMux()
 	Routes(muxBinder(mux), "carrier", func() Store { return store }, func(_ context.Context, ev assistantwire.UIPlacementInvalidation) {
 		events = append(events, ev)
-	}, UpgradeBaseline, WithPlanCatalogSource(newTestPlanCatalogSource()))
+	}, UpgradeBaseline, WithReleasedCatalog(newTestReleasedCatalogSource()), WithPlanCatalogSource(newTestPlanCatalogSource()))
 
 	query := "?scope=web:regular&source=recommendation&view=" + assistantwire.CapabilityUIPlacementsEntryPresentationV1 + "&composer_slots=1"
 	planResp := uiPlacementRequest(mux, http.MethodGet, assistantwire.UIPlacementsPlanPath+query, "home-hub", "full", nil)
@@ -252,7 +296,7 @@ func TestPlanCompactFocusWithBackgroundBridgeAndOutOfBandConflict(t *testing.T) 
 	mux := http.NewServeMux()
 	Routes(muxBinder(mux), "carrier", func() Store { return store }, func(_ context.Context, ev assistantwire.UIPlacementInvalidation) {
 		events = append(events, ev)
-	}, nil, WithPlanCatalogSource(newTestPlanCatalogSource()), WithBackgroundActivityBridge(bridge))
+	}, nil, WithReleasedCatalog(newTestReleasedCatalogSource()), WithPlanCatalogSource(newTestPlanCatalogSource()), WithBackgroundActivityBridge(bridge))
 
 	planURL := assistantwire.UIPlacementsPlanPath + "?scope=web:regular&source=preset&preset=compact_focus"
 	planResp := uiPlacementRequest(mux, http.MethodGet, planURL, "home-hub", "full", nil)
@@ -350,7 +394,7 @@ func TestPlanHTTPNegotiatedViewIsolationAndRejections(t *testing.T) {
 	store := &platformtest.MemStore{}
 	mux := http.NewServeMux()
 	Routes(muxBinder(mux), "carrier", func() Store { return store }, func(context.Context, assistantwire.UIPlacementInvalidation) {},
-		UpgradeBaseline, WithPlanCatalogSource(newTestPlanCatalogSource()))
+		UpgradeBaseline, WithReleasedCatalog(newTestReleasedCatalogSource()), WithPlanCatalogSource(newTestPlanCatalogSource()))
 
 	// Answer-only role is forbidden.
 	forbidden := uiPlacementRequest(mux, http.MethodGet, assistantwire.UIPlacementsPlanPath+"?scope=web:regular&source=recommendation", "home-hub", "answer-only", nil)
@@ -367,6 +411,10 @@ func TestPlanHTTPNegotiatedViewIsolationAndRejections(t *testing.T) {
 		"?scope=web:regular&source=preset",
 		"?scope=web:regular&source=preset&preset=unknown_preset",
 		"?scope=bad:scope:extra&source=recommendation",
+		"?scope=global&source=recommendation",
+		"?scope=compact&source=recommendation",
+		"?scope=regular&source=recommendation",
+		"?scope=desktop:regular&source=recommendation",
 		"?scope=web:regular&source=recommendation&composer_slots=1",
 		"?scope=web:regular&source=recommendation&resolved=web",
 	} {

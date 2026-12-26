@@ -13,10 +13,10 @@ import (
 )
 
 // TestProductionAssemblyUIPlacementPlanCapabilityMatchesCatalog guards the production Manager assembly:
-//   - Without a real catalog source injected, ui_placements_plan_v1 must not be announced, and both GET /plan and
-//     PATCH apply_plan must return 503 ui_placements_unavailable.
-//   - Whenever ui_placements_plan_v1 is announced in production assembly, the wired PlanCatalogSource must be non-nil,
-//     expose non-empty released buckets and protected entries, and stay consistent with the public catalog.
+//   - Without real ReleasedSource and PlanCatalogSource wired, ui_placements_plan_v1 must not be announced, and both
+//     GET /plan and PATCH apply_plan must return 503 ui_placements_unavailable.
+//   - Whenever ui_placements_plan_v1 is announced in production assembly, both ReleasedSource and PlanCatalogSource
+//     must be non-nil, with non-empty host released buckets and non-empty protected entries consistent with the catalog.
 func TestProductionAssemblyUIPlacementPlanCapabilityMatchesCatalog(t *testing.T) {
 	store := &platformtest.MemStore{}
 	svc, _ := navigationService(t, store)
@@ -43,29 +43,32 @@ func TestProductionAssemblyUIPlacementPlanCapabilityMatchesCatalog(t *testing.T)
 	bh.svc = svc
 	caps := bh.status.Hello().Capabilities
 	announced := slices.Contains(caps, assistantwire.CapabilityUIPlacementsPlanV1)
+	released := svc.uiPlacementsReleasedSource()
 	catalog := svc.uiPlacementsPlanCatalog()
 
 	if announced {
-		if catalog == nil {
-			t.Fatalf("production assembly announced %s without a PlanCatalogSource", assistantwire.CapabilityUIPlacementsPlanV1)
+		if released == nil || catalog == nil {
+			t.Fatalf("production assembly announced %s without both ReleasedSource and PlanCatalogSource", assistantwire.CapabilityUIPlacementsPlanV1)
 		}
-		released := catalog.ReleasedBuckets()
-		if len(released) == 0 {
-			t.Fatalf("production assembly announced %s with empty ReleasedBuckets", assistantwire.CapabilityUIPlacementsPlanV1)
-		}
-		protected := catalog.ProtectedEntries()
-		if len(protected) == 0 {
-			t.Fatalf("production assembly announced %s with empty ProtectedEntries", assistantwire.CapabilityUIPlacementsPlanV1)
-		}
-		// Every released bucket region must exist in the public recommendation baseline.
 		knownRegions := make(map[assistantwire.UIPlacementRegionID]bool, len(state.Recommendation.Baseline))
 		for _, bucket := range state.Recommendation.Baseline {
 			knownRegions[bucket.RegionID] = true
 		}
-		for _, bucket := range released {
-			if !knownRegions[bucket.RegionID] {
-				t.Fatalf("released bucket region %q is absent from public recommendation catalog", bucket.RegionID)
+		totalReleased := 0
+		for _, host := range assistantwire.UIPlacementHosts {
+			buckets := released.ReleasedForHost(host)
+			totalReleased += len(buckets)
+			for _, bucket := range buckets {
+				if !knownRegions[bucket.RegionID] {
+					t.Fatalf("released bucket region %q for host %q is absent from public recommendation catalog", bucket.RegionID, host)
+				}
 			}
+		}
+		if totalReleased == 0 {
+			t.Fatalf("production assembly announced %s with empty ReleasedSource", assistantwire.CapabilityUIPlacementsPlanV1)
+		}
+		if len(catalog.ProtectedEntries()) == 0 {
+			t.Fatalf("production assembly announced %s with empty ProtectedEntries", assistantwire.CapabilityUIPlacementsPlanV1)
 		}
 		return
 	}

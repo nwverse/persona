@@ -139,11 +139,11 @@ func TestPlanRapidInvariants(t *testing.T) {
 			uiplacements.PlanEntryPolicyProtected(),
 			opt.None[uiplacements.Label](),
 		))
-		var emptySheet uiplacements.Sheet
-		catalog, _ := outcome.Unpack(uiplacements.NewPlanCatalog(emptySheet, nil, []uiplacements.PlanEntryRule{protRule}))
-		input := uiplacements.NewPlanInput(webRegular, uiplacements.NewRecommendationSource(), uiplacements.NewPlanView(), opt.None[uiplacements.TimelinePosition]())
+		var emptyReleased uiplacements.ReleasedCatalog
+		catalog, _ := outcome.Unpack(uiplacements.NewPlanCatalog(nil, []uiplacements.PlanEntryRule{protRule}))
+		input := uiplacements.NewPlanInput(webRegular, uiplacements.NewRecommendationSource(), uiplacements.NewPlanView(), opt.None[uiplacements.TimelinePosition]()).WithCatalog(catalog)
 
-		plan, fail := outcome.Unpack(uiplacements.ProjectPlan(layout, rec, catalog, input))
+		plan, fail := outcome.Unpack(uiplacements.ProjectPlan(layout, rec, emptyReleased, input))
 		if fail != nil {
 			rt.Fatalf("ProjectPlan failed: %v", fail)
 		}
@@ -171,7 +171,7 @@ func TestPlanRapidInvariants(t *testing.T) {
 			rt.Fatalf("NewPlanSelection failed: %v", fail)
 		}
 
-		applied, fail := outcome.Unpack(uiplacements.DecidePlan(layout, rec, catalog,
+		applied, fail := outcome.Unpack(uiplacements.DecidePlan(layout, rec, emptyReleased,
 			uiplacements.NewApplyPlanRequest(owner, rev, cp.digest, input).WithSelected(sel).WithFreshRevision(fresh)))
 		if fail != nil {
 			rt.Fatalf("DecidePlan failed: %v", fail)
@@ -192,7 +192,7 @@ func TestPlanRapidInvariants(t *testing.T) {
 		}
 
 		// Invariant 3: Re-planning after applying selected changes must NOT re-emit any selected non-order change.
-		nextPlan, fail := outcome.Unpack(uiplacements.ProjectPlan(res.layout, rec, catalog, input))
+		nextPlan, fail := outcome.Unpack(uiplacements.ProjectPlan(res.layout, rec, emptyReleased, input))
 		if fail != nil {
 			rt.Fatalf("re-plan failed: %v", fail)
 		}
