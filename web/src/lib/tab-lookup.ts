@@ -1,13 +1,13 @@
 // A `/t/…` page whose tab is not among the rows the page has (a paged hub pushes only active and pinned summaries):
 // ask the hub once for that machine's sessions before saying the tab is gone.
-import { useCallback, useEffect, useRef, useState } from "react";
-import { api } from "./api";
+import { useEffect, useState } from "react";
+import { ApiError, api } from "./api";
 import { resolveTab } from "./herdr-tree";
 import type { Session } from "./types";
 
 export interface TabRoute { mid: string; space: string; slot: string; sid?: string }
 
-export type TabLookup = { state: "idle" } | { state: "asking" } | { state: "found"; mid: string; sid: string } | { state: "missing" } | { state: "failed" };
+export type TabLookup = { state: "idle" } | { state: "asking" } | { state: "found"; mid: string; sid: string } | { state: "missing" };
 
 export const tabLookupKey = (r: TabRoute) => `${r.mid}\u0000${r.space}\u0000${r.slot}\u0000${r.sid ?? ""}`;
 
@@ -33,39 +33,46 @@ export async function lookupTab(r: TabRoute, read: (r: TabRoute, cursor?: string
   return pane ? { state: "found", mid: pane.machine_id, sid: pane.session_id } : { state: "missing" };
 }
 
-/** While `need` (the list is in and the tab is not on it), the hub's answer for the route; idle otherwise. A request that
- *  fails says nothing about the tab (#42348): `failed`, asked again by `retry`, when the hub's connection (`connected`)
- *  or the network is back, and when the page is looked at again. */
-export function useTabLookup(route: TabRoute | undefined, need: boolean, connected = true): TabLookup & { retry: () => void } {
+/** Waits before asking again after a request that failed; the last one repeats. */
+const RETRY_MS = [1_000, 2_000, 5_000, 10_000, 15_000];
+
+/** The hub answered and would answer the same again. Any other failure (no network, a timeout, a hub that is busy or
+ *  restarting, a list that moved while it was read) says nothing about the tab. */
+const refused = (e: unknown) => e instanceof ApiError && [400, 403, 404, 410].includes(e.status);
+
+/** While `need` (the list is in and the tab is not on it), the hub's answer for the route; idle otherwise. A request
+ *  that fails is not an answer (#42348): it stays `asking` and is made again after a wait, or at once when the network is
+ *  back or the page is looked at again. */
+export function useTabLookup(route: TabRoute | undefined, need: boolean): TabLookup {
   const key = route ? tabLookupKey(route) : "";
   const [result, setResult] = useState<{ key: string; lookup: TabLookup }>({ key: "", lookup: { state: "idle" } });
-  const [attempt, setAttempt] = useState(0);
-  const retry = useCallback(() => setAttempt((n) => n + 1), []);
-  const held = useRef(connected); // the hub's connection has held since the last request was made
   useEffect(() => {
     if (!route || !need) return;
     let live = true;
-    held.current = connected;
-    setResult({ key, lookup: { state: "asking" } });
-    lookupTab(route).then((lookup) => live && setResult({ key, lookup }), () => live && setResult({ key, lookup: { state: "failed" } }));
-    return () => { live = false; };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [key, need, attempt]);
-  const failed = need && result.key === key && result.lookup.state === "failed";
-  useEffect(() => {
-    if (!failed) return;
-    const seen = () => { if (document.visibilityState === "visible") retry(); };
-    window.addEventListener("online", retry);
-    document.addEventListener("visibilitychange", seen);
-    return () => {
-      window.removeEventListener("online", retry);
-      document.removeEventListener("visibilitychange", seen);
+    let failures = 0;
+    let waiting: ReturnType<typeof setTimeout> | undefined;
+    const ask = () => {
+      clearTimeout(waiting);
+      waiting = undefined;
+      lookupTab(route).then((lookup) => live && setResult({ key, lookup }), (e) => {
+        if (!live) return;
+        if (refused(e)) setResult({ key, lookup: { state: "missing" } });
+        else waiting = setTimeout(ask, RETRY_MS[Math.min(failures++, RETRY_MS.length - 1)]);
+      });
     };
-  }, [failed, retry]);
-  useEffect(() => {
-    if (!connected) held.current = false;
-    else if (failed && !held.current) retry();
-  }, [connected, failed, retry]);
-  if (!route || !need) return { state: "idle", retry };
-  return result.key === key ? { ...result.lookup, retry } : { state: "asking", retry };
+    const back = () => { if (waiting !== undefined && document.visibilityState === "visible") ask(); };
+    setResult({ key, lookup: { state: "asking" } });
+    ask();
+    window.addEventListener("online", back);
+    document.addEventListener("visibilitychange", back);
+    return () => {
+      live = false;
+      clearTimeout(waiting);
+      window.removeEventListener("online", back);
+      document.removeEventListener("visibilitychange", back);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [key, need]);
+  if (!route || !need) return { state: "idle" };
+  return result.key === key ? result.lookup : { state: "asking" };
 }
