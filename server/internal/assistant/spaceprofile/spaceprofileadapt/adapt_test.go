@@ -129,6 +129,37 @@ func TestSpaceWorkdirRootGuard(t *testing.T) {
 	}
 }
 
+func TestContextSpaceDomainSingleSource(t *testing.T) {
+	cases := []struct {
+		name       string
+		slug       string
+		domain     string
+		wantDomain string
+	}{
+		{name: "main unset stays unscoped", slug: "", domain: "", wantDomain: ""},
+		{name: "built-in health unset stays health", slug: "health", domain: "", wantDomain: "health"},
+		{name: "named space unset defaults to work", slug: "team-ops", domain: "", wantDomain: "work"},
+		{name: "exact life slug unset defaults to work", slug: "life", domain: "", wantDomain: "work"},
+		{name: "life-prefixed slug unset defaults to work", slug: "life-space", domain: "", wantDomain: "work"},
+		{name: "slug containing life unset defaults to work", slug: "my-life-notes", domain: "", wantDomain: "work"},
+		{name: "explicit life domain wins on life-space", slug: "life-space", domain: "life", wantDomain: "life"},
+		{name: "explicit life domain wins on arbitrary slug", slug: "custom-space", domain: "life", wantDomain: "life"},
+		{name: "explicit work domain wins on life slug", slug: "life", domain: "work", wantDomain: "work"},
+		{name: "explicit general domain wins on named space", slug: "shared-space", domain: "general", wantDomain: "general"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := spaceprofileadapt.Context(spaceprofileadapt.Record{Slug: tc.slug, Domain: tc.domain}, "")
+			if err != nil {
+				t.Fatalf("Context(%q, %q) unexpected error: %v", tc.slug, tc.domain, err)
+			}
+			if got.Domain != tc.wantDomain {
+				t.Fatalf("Context(%q, %q).Domain = %q, want %q", tc.slug, tc.domain, got.Domain, tc.wantDomain)
+			}
+		})
+	}
+}
+
 func TestCatalogPreservesStateAlias(t *testing.T) {
 	home := t.TempDir()
 	state, alias := filepath.Join(home, compat.StateDir), filepath.Join(home, ".persona")

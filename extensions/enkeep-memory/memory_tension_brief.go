@@ -206,6 +206,7 @@ func (a *app) tensionBriefTool(ctx context.Context, raw json.RawMessage) (string
 }
 
 func (a *app) execTensionBrief(ctx context.Context, req analogy.TensionBriefRequest) (analogy.TensionBriefRunResult, error) {
+	a.observeSpaceDomain(req.Space, req.Domain)
 	cfg := curate.Defaults()
 	if a != nil && a.c != nil {
 		cfg = a.cfg()

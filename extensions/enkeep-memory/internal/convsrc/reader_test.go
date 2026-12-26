@@ -590,3 +590,72 @@ func TestHubSessionPlacesBatchingDedupeAndErrors(t *testing.T) {
 		}
 	})
 }
+
+func TestHubSpaceDomainPropagationAndOldHubFallback(t *testing.T) {
+	at := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	hub := hubFor(t, map[string]func(json.RawMessage) (any, error){
+		"assistant.conversations": func(json.RawMessage) (any, error) {
+			return map[string]any{
+				"items": []map[string]any{
+					{"id": "c-main", "title": "Main", "main": true, "origin": "user", "updated": at},
+					{"id": "c-life-unset", "title": "Life space", "origin": "extension", "space": "life-space", "space_domain": "work", "updated": at},
+					{"id": "c-custom-life", "title": "Custom space", "origin": "extension", "space": "custom-space", "space_domain": "life", "updated": at},
+					{"id": "c-old-hub", "title": "Legacy space", "origin": "extension", "space": "life-space", "updated": at},
+				},
+				"total": 4,
+			}, nil
+		},
+		"assistant.session_places": func(json.RawMessage) (any, error) {
+			return map[string]any{
+				"items": []map[string]any{
+					{"id": "c-main", "logical_id": "c-main", "found": true, "main": true},
+					{"id": "c-life-unset", "logical_id": "c-life-unset", "found": true, "space": "life-space", "space_domain": "work"},
+					{"id": "c-custom-life", "logical_id": "c-custom-life", "found": true, "space": "custom-space", "space_domain": "life"},
+					{"id": "c-old-hub", "logical_id": "c-old-hub", "found": true, "space": "life-space"},
+				},
+			}, nil
+		},
+	})
+
+	ctx := context.Background()
+	src := With(emptySource{}, Hub{H: hub}, time.UTC)
+	if _, err := src.Recent(ctx, at.Add(-time.Hour), time.Time{}); err != nil {
+		t.Fatalf("Recent: %v", err)
+	}
+	if got := src.SpaceDomainOf("persona-c-main"); got != "" {
+		t.Errorf("main space_domain = %q, want empty", got)
+	}
+	if got := src.SpaceDomainOf("persona-c-life-unset"); got != "work" {
+		t.Errorf("life-space space_domain = %q, want work", got)
+	}
+	if got := src.SpaceDomainOf("persona-c-custom-life"); got != "life" {
+		t.Errorf("custom-space space_domain = %q, want life", got)
+	}
+	if got := src.SpaceDomainOf("persona-c-old-hub"); got != "" {
+		t.Errorf("old hub space_domain = %q, want empty", got)
+	}
+
+	places, err := (Hub{H: hub}).ConversationPlaces(ctx, at.Add(-time.Hour))
+	if err != nil {
+		t.Fatalf("ConversationPlaces: %v", err)
+	}
+	byID := map[string]ConversationPlace{}
+	for _, p := range places {
+		byID[p.ID] = p
+	}
+	if byID["c-life-unset"].SpaceDomain != "work" || byID["c-custom-life"].SpaceDomain != "life" || byID["c-old-hub"].SpaceDomain != "" {
+		t.Fatalf("ConversationPlaces domains = %+v", byID)
+	}
+
+	sessPlaces, err := (Hub{H: hub}).SessionPlaces(ctx, []string{"c-main", "c-life-unset", "c-custom-life", "c-old-hub"})
+	if err != nil {
+		t.Fatalf("SessionPlaces: %v", err)
+	}
+	bySess := map[string]SessionPlace{}
+	for _, p := range sessPlaces {
+		bySess[p.ID] = p
+	}
+	if bySess["c-life-unset"].SpaceDomain != "work" || bySess["c-custom-life"].SpaceDomain != "life" || bySess["c-old-hub"].SpaceDomain != "" {
+		t.Fatalf("SessionPlaces domains = %+v", bySess)
+	}
+}

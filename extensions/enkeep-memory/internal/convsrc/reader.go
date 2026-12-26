@@ -17,11 +17,12 @@ import (
 
 // Conversation is one of the user's conversations with the assistant, as a reader lists it.
 type Conversation struct {
-	ID      string // the reader's own id; the chat is Prefix + ID
-	Title   string
-	Updated time.Time // its last activity
-	Origin  string    // hub conversation origin: user, channel, extension, spawned, task…
-	Space   string    // assistant space slug ("": main space, "health", "finance"…)
+	ID          string // the reader's own id; the chat is Prefix + ID
+	Title       string
+	Updated     time.Time // its last activity
+	Origin      string    // hub conversation origin: user, channel, extension, spawned, task…
+	Space       string    // assistant space slug ("": main space, "health", "finance"…)
+	SpaceDomain string    // Hub-resolved space domain ("work", "life", "health", "general"; "": unset/older hub)
 }
 
 // Reader is where the conversations come from: the hub (assistant.read, nwverse/persona#1292) or, offline, a copy of
@@ -123,6 +124,15 @@ func (s *Source) SpaceOf(chatID string) string {
 	return ""
 }
 
+// SpaceDomainOf returns the Hub-resolved memory domain for a persona conversation chatID
+// ("": main space or older hub that did not send space_domain).
+func (s *Source) SpaceDomainOf(chatID string) string {
+	if c, ok := s.ConversationMeta(chatID); ok {
+		return strings.ToLower(strings.TrimSpace(c.SpaceDomain))
+	}
+	return ""
+}
+
 // hubConversation embeds wire.AssistantConversation (which carries Space and
 // Project directly from the SDK) and retains optional legacy OriginSpace for
 // baseline Hub.Conversations space inference on older hubs.
@@ -137,12 +147,13 @@ type hubConversationsResult struct {
 	NextOffset *int              `json:"next_offset,omitempty"`
 }
 
-// ConversationPlace holds the hub's authoritative space and bound project slug
+// ConversationPlace holds the hub's authoritative space, space domain, and bound project slug
 // for one assistant conversation returned by assistant.conversations.
 type ConversationPlace struct {
-	ID      string
-	Space   string
-	Project string
+	ID          string
+	Space       string
+	SpaceDomain string
+	Project     string
 }
 
 // ConversationPlacesDefaultSince is the fixed early RFC 3339 lower bound
@@ -165,12 +176,13 @@ var ErrConversationPlacesTruncated = errors.New("assistant.conversations exceede
 // assistant.session_places verbatim without trimming, lowercasing, or
 // whitespace rewriting.
 type SessionPlace struct {
-	ID        string
-	LogicalID string
-	Found     bool
-	Main      bool
-	Space     string
-	Project   string
+	ID          string
+	LogicalID   string
+	Found       bool
+	Main        bool
+	Space       string
+	SpaceDomain string
+	Project     string
 }
 
 // maxSessionPlacesBatch bounds each assistant.session_places RPC request to
@@ -227,7 +239,11 @@ func (h Hub) Conversations(ctx context.Context, since, until time.Time) ([]Conve
 			default:
 				continue
 			}
-			out = append(out, Conversation{ID: c.ID, Title: c.Title, Updated: c.Updated, Origin: c.Origin, Space: space})
+			spaceDomain := ""
+			if space != "" {
+				spaceDomain = strings.ToLower(strings.TrimSpace(c.SpaceDomain))
+			}
+			out = append(out, Conversation{ID: c.ID, Title: c.Title, Updated: c.Updated, Origin: c.Origin, Space: space, SpaceDomain: spaceDomain})
 		}
 		if r.NextOffset == nil || *r.NextOffset <= p.Offset {
 			return out, nil
@@ -268,16 +284,18 @@ func (h Hub) ConversationPlaces(ctx context.Context, since time.Time) ([]Convers
 			seen[id] = true
 			project := c.Project
 			space := c.Space
+			spaceDomain := c.SpaceDomain
 			if c.Main {
-				space, project = "", ""
+				space, spaceDomain, project = "", "", ""
 			} else if project != "" {
 				// Direction-leader conversations always keep space empty.
-				space = ""
+				space, spaceDomain = "", ""
 			}
 			out = append(out, ConversationPlace{
-				ID:      id,
-				Space:   space,
-				Project: project,
+				ID:          id,
+				Space:       space,
+				SpaceDomain: spaceDomain,
+				Project:     project,
 			})
 		}
 		if r.NextOffset == nil || *r.NextOffset <= p.Offset {
@@ -331,6 +349,7 @@ func (h Hub) SessionPlaces(ctx context.Context, ids []string) ([]SessionPlace, e
 			if item.Found {
 				sp.Main = item.Main
 				sp.Space = item.Space
+				sp.SpaceDomain = item.SpaceDomain
 				sp.Project = item.Project
 			}
 			out = append(out, sp)

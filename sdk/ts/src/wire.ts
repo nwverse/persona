@@ -11469,6 +11469,11 @@ export interface AssistantConversation {
    */
   space?: string;
   /**
+   * The Hub-resolved memory domain of space (for example work, life, health, or general); omitted for the main
+   * conversation, direction-leader conversations, or older hubs.
+   */
+  space_domain?: string;
+  /**
    * The bound knowledge-base project slug of a direction-leader conversation; omitted for the main conversation and
    * ordinary conversations without that binding.
    */
@@ -11523,6 +11528,11 @@ export interface AssistantSessionPlace {
    * empty.
    */
   space?: string;
+  /**
+   * The Hub-resolved memory domain of space (for example work, life, health, or general); omitted when space is
+   * empty, not found, or on older hubs.
+   */
+  space_domain?: string;
   /** The bound knowledge-base project slug of a direction-leader conversation. */
   project?: string;
 }

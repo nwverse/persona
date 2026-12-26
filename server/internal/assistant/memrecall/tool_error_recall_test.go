@@ -156,8 +156,8 @@ func TestExecuteToolErrorRecallCapsDedupAndFailOpen(t *testing.T) {
 			own  memrecall.SpaceOwnership
 		}{
 			{name: "visitor in life", own: memrecall.NewSpaceOwnership("life", "life").WithOwnerPersonal(true).WithSpaceKnown(true).WithVisitor(true)},
-			{name: "guest in life empty domain", own: memrecall.NewSpaceOwnership("life", "").WithOwnerPersonal(true).WithSpaceKnown(true).WithGuest(true)},
-			{name: "outward in personal", own: memrecall.NewSpaceOwnership("personal", "").WithOwnerPersonal(true).WithSpaceKnown(true).WithOutward(true)},
+			{name: "guest in life-space explicit life", own: memrecall.NewSpaceOwnership("life-space", "life").WithOwnerPersonal(true).WithSpaceKnown(true).WithGuest(true)},
+			{name: "outward in personal domain", own: memrecall.NewSpaceOwnership("personal", "personal").WithOwnerPersonal(true).WithSpaceKnown(true).WithOutward(true)},
 			{name: "crossSpace in named personal", own: memrecall.NewSpaceOwnership("hobby", "personal").WithOwnerPersonal(true).WithSpaceKnown(true).WithCrossSpace(true)},
 			{name: "unknown space in life", own: memrecall.NewSpaceOwnership("life", "life").WithOwnerPersonal(true).WithSpaceKnown(false)},
 			{name: "non-owner in personal", own: memrecall.NewSpaceOwnership("hobby", "personal").WithOwnerPersonal(false).WithSpaceKnown(true)},

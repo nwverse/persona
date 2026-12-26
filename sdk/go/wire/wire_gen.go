@@ -11024,6 +11024,9 @@ type AssistantConversation struct {
 	// The non-main space slug for a space conversation; omitted for the main conversation and direction-leader
 	// conversations, whose space is empty even when they plan work for a space.
 	Space string `json:"space,omitempty"`
+	// The Hub-resolved memory domain of space (for example work, life, health, or general); omitted for the main
+	// conversation, direction-leader conversations, or older hubs.
+	SpaceDomain string `json:"space_domain,omitempty"`
 	// The bound knowledge-base project slug of a direction-leader conversation; omitted for the main conversation and
 	// ordinary conversations without that binding.
 	Project  string `json:"project,omitempty"`
@@ -11069,6 +11072,9 @@ type AssistantSessionPlace struct {
 	// The non-main space slug; omitted for the main conversation and direction-leader conversations, whose space is
 	// empty.
 	Space string `json:"space,omitempty"`
+	// The Hub-resolved memory domain of space (for example work, life, health, or general); omitted when space is empty,
+	// not found, or on older hubs.
+	SpaceDomain string `json:"space_domain,omitempty"`
 	// The bound knowledge-base project slug of a direction-leader conversation.
 	Project string `json:"project,omitempty"`
 }

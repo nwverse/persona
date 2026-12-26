@@ -90,6 +90,9 @@ type RecallIndexOptions struct {
 	IncludesSidecars bool
 	NowDay           string
 	HardRedlines     []string
+	// SpaceDomains optionally supplies Hub-resolved space->domain mappings so
+	// recall projection consumes the Hub single source of truth instead of slug guessing.
+	SpaceDomains map[string]string
 }
 
 // DefaultRecallIndexOptions returns the default broad-domain caps (60/40 hard
@@ -154,6 +157,7 @@ type RecallIndex struct {
 	builtAt          time.Time
 	day              string
 	includesSidecars bool
+	spaceDomainsFP   string
 }
 
 // ProjectRecallSource projects a single RecallSource through the exact same
@@ -180,7 +184,7 @@ func ProjectRecallSource(src RecallSource, opts RecallIndexOptions, day string) 
 	case RecallKindToolPitfall:
 		return projectTool(src, opts, day)
 	default:
-		return projectOther(src, kind)
+		return projectOther(src, kind, opts)
 	}
 }
 
@@ -224,6 +228,7 @@ func BuildRecallIndexCtx(ctx context.Context, sources []RecallSource, opts Recal
 		day:              day,
 		builtAt:          time.Now(),
 		includesSidecars: opts.IncludesSidecars,
+		spaceDomainsFP:   SpaceDomainsFingerprint(opts.SpaceDomains),
 	}
 
 	var workflows, tools []RecallItem
@@ -264,7 +269,7 @@ func BuildRecallIndexCtx(ctx context.Context, sources []RecallSource, opts Recal
 				idx.stats.ToolRejected[reason]++
 			}
 		default:
-			if it, reason, ok := projectOther(src, kind); ok {
+			if it, reason, ok := projectOther(src, kind, opts); ok {
 				k := NormalizeRecallKind(kind)
 				othersByKind[k] = append(othersByKind[k], it)
 			} else {
@@ -375,7 +380,7 @@ func BuildRecallIndexCtx(ctx context.Context, sources []RecallSource, opts Recal
 		}
 	}
 
-	idx.catalog = buildCatalogData(workflows, tools, sources)
+	idx.catalog = buildCatalogData(workflows, tools, sources, opts.SpaceDomains)
 	return idx
 }
 
@@ -431,6 +436,16 @@ func (i *RecallIndex) IncludesSidecars() bool {
 	i.mu.RLock()
 	defer i.mu.RUnlock()
 	return i.includesSidecars
+}
+
+// SpaceDomainsFP returns the SpaceDomainsFingerprint the index was built with.
+func (i *RecallIndex) SpaceDomainsFP() string {
+	if i == nil {
+		return ""
+	}
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	return i.spaceDomainsFP
 }
 
 // LookupToolErrorCandidates performs bounded O(1) hash lookups and returns all
@@ -519,8 +534,8 @@ var validTaskTypes = map[string]bool{
 }
 
 func projectWorkflow(s RecallSource, opts RecallIndexOptions) (RecallItem, string, bool) {
-	cls := ClassifyRecallSourcePrivacy(s)
-	dom := RecallPrivacyToWireDomain(s.Domain, cls)
+	cls := ClassifyRecallSourcePrivacyWithSpaceDomains(s, opts.SpaceDomains)
+	dom := RecallPrivacyToWireDomain(EffectiveEntryDomain(s.Domain, s.OriginSpace, opts.SpaceDomains), cls)
 	// Gate 1: structural completeness — >=2 ordered steps and a closed task type.
 	steps := deriveWorkflowSteps(s)
 	if len(steps) < 2 {
@@ -700,11 +715,11 @@ func projectTool(s RecallSource, opts RecallIndexOptions, day string) (RecallIte
 	if s.AssistantOnly && !s.UserCorrected && !s.UserEdited {
 		return RecallItem{}, "speaker_ai_only", false
 	}
-	cls := ClassifyRecallSourcePrivacy(s)
+	cls := ClassifyRecallSourcePrivacyWithSpaceDomains(s, opts.SpaceDomains)
 	if reason, blocked := recallPrivacyRejected(cls); blocked {
 		return RecallItem{}, reason, false
 	}
-	dom := RecallPrivacyToWireDomain(s.Domain, cls)
+	dom := RecallPrivacyToWireDomain(EffectiveEntryDomain(s.Domain, s.OriginSpace, opts.SpaceDomains), cls)
 	if containsSecretPattern(blob) {
 		return RecallItem{}, "privacy_secret", false
 	}
@@ -771,7 +786,7 @@ func againstRatio(s RecallSource) float64 {
 
 // projectOther applies the shared safety gates to the four remaining kinds.
 // It returns a machine-readable rejection reason so callers can count it.
-func projectOther(s RecallSource, kind string) (RecallItem, string, bool) {
+func projectOther(s RecallSource, kind string, opts RecallIndexOptions) (RecallItem, string, bool) {
 	text := strings.TrimSpace(s.Text)
 	if text == "" {
 		text = strings.TrimSpace(s.Choice)
@@ -785,11 +800,11 @@ func projectOther(s RecallSource, kind string) (RecallItem, string, bool) {
 	if s.AssistantOnly && !s.UserCorrected && !s.UserEdited && !s.Confirmed {
 		return RecallItem{}, "speaker_ai_only", false
 	}
-	cls := ClassifyRecallSourcePrivacy(s)
+	cls := ClassifyRecallSourcePrivacyWithSpaceDomains(s, opts.SpaceDomains)
 	if reason, blocked := recallPrivacyRejected(cls); blocked {
 		return RecallItem{}, reason, false
 	}
-	dom := RecallPrivacyToWireDomain(s.Domain, cls)
+	dom := RecallPrivacyToWireDomain(EffectiveEntryDomain(s.Domain, s.OriginSpace, opts.SpaceDomains), cls)
 	if containsSecretPattern(strings.ToLower(s.Text + " " + s.Choice + " " + s.Fix)) {
 		return RecallItem{}, "privacy_secret", false
 	}
@@ -929,7 +944,7 @@ type CatalogBucket struct {
 	Count int
 }
 
-func buildCatalogData(workflows, tools []RecallItem, sources []RecallSource) RecallCatalogData {
+func buildCatalogData(workflows, tools []RecallItem, sources []RecallSource, spaceDomains map[string]string) RecallCatalogData {
 	wb := map[string]int{}
 	for _, it := range workflows {
 		tt := it.TaskType
@@ -981,7 +996,7 @@ func buildCatalogData(workflows, tools []RecallItem, sources []RecallSource) Rec
 		if s.Tombstoned || s.Rejected {
 			continue
 		}
-		cls := ClassifyRecallSourcePrivacy(s)
+		cls := ClassifyRecallSourcePrivacyWithSpaceDomains(s, spaceDomains)
 		if _, blocked := recallPrivacyRejected(cls); blocked {
 			continue
 		}
@@ -1456,18 +1471,25 @@ func IsKnownPublicRecallDomain(dom string) bool {
 // cannot accidentally pass space names, tags, or dimensions as body text.
 type RecallPrivacyInput struct {
 	Domain       string
-	Categories   []string // categories, subjects, tags, portrait dimensions, relation predicates
-	OriginSpaces []string // origin space slugs/IDs/names (including stance Where places/reincluded)
-	Entities     []string // returnable entity, scope, and ref identifiers (clinical health phrase guard)
-	Texts        []string // body text fields only (clinical/biometric phrase guard)
+	Categories   []string          // categories, subjects, tags, portrait dimensions, relation predicates
+	OriginSpaces []string          // origin space slugs/IDs/names (including stance Where places/reincluded)
+	Entities     []string          // returnable entity, scope, and ref identifiers (clinical health phrase guard)
+	Texts        []string          // body text fields only (clinical/biometric phrase guard)
+	SpaceDomains map[string]string // optional Hub-resolved space->domain map (overrides slug guessing when present)
 }
 
 // ClassifyRecallPrivacy is the single source of truth for item-side privacy.
 // Precedence (fail-closed):
-//  1. Health in domain, origin spaces, categories, returnable entities, or text -> RecallPrivacyBlock.
-//  2. Non-public domain (life or unrecognized), life origin space, or sensitive life
-//     category (overrides work) -> RecallPrivacyOwnerPrivate.
-//  3. Empty or known work/general domain with no matches -> RecallPrivacyPublicOrWork.
+//  1. Health in domain, origin spaces (or their Hub space domains), categories,
+//     returnable entities, or text -> RecallPrivacyBlock.
+//  2. Hub-authoritative life space domain -> RecallPrivacyOwnerPrivate; legacy
+//     slug-based life-space matching runs only when Hub supplied no domain for
+//     that origin space.
+//  3. Non-public domain (life or unrecognized) -> RecallPrivacyOwnerPrivate,
+//     except a stale stored "life"/"personal" domain on an entry whose origin
+//     space(s) are authoritatively resolved to work/general by the Hub.
+//  4. Sensitive life category (overrides work) -> RecallPrivacyOwnerPrivate.
+//  5. Empty or known work/general domain with no matches -> RecallPrivacyPublicOrWork.
 func ClassifyRecallPrivacy(in RecallPrivacyInput) RecallPrivacyClass {
 	knownPublic := IsKnownPublicRecallDomain(in.Domain)
 	if !knownPublic {
@@ -1476,8 +1498,13 @@ func ClassifyRecallPrivacy(in RecallPrivacyInput) RecallPrivacyClass {
 		}
 	}
 	for _, sp := range in.OriginSpaces {
-		if sp != "" && (isHealthTag(sp) || (len(sp) >= 6 && matchesHealthText(sp))) {
-			return RecallPrivacyBlock
+		if sp != "" {
+			if isHealthTag(sp) || (len(sp) >= 6 && matchesHealthText(sp)) {
+				return RecallPrivacyBlock
+			}
+			if dom, auth := ResolveSpaceDomain(sp, in.SpaceDomains); auth && dom == WireDomainHealth {
+				return RecallPrivacyBlock
+			}
 		}
 	}
 	for _, c := range in.Categories {
@@ -1495,11 +1522,28 @@ func ClassifyRecallPrivacy(in RecallPrivacyInput) RecallPrivacyClass {
 			return RecallPrivacyBlock
 		}
 	}
-	if !knownPublic {
-		return RecallPrivacyOwnerPrivate
-	}
+	hasOrigin := false
+	allOriginAuthNonLife := true
 	for _, sp := range in.OriginSpaces {
-		if sp != "" && matchesAnyFoldOrCJK(sp, lifeSpaceASCIITags, lifeCJKTags) {
+		if sp == "" {
+			continue
+		}
+		hasOrigin = true
+		if dom, auth := ResolveSpaceDomain(sp, in.SpaceDomains); auth {
+			if dom == WireDomainLife {
+				return RecallPrivacyOwnerPrivate
+			}
+			continue
+		}
+		allOriginAuthNonLife = false
+		if matchesAnyFoldOrCJK(sp, lifeSpaceASCIITags, lifeCJKTags) {
+			return RecallPrivacyOwnerPrivate
+		}
+	}
+	if !knownPublic {
+		normDom := strings.ToLower(strings.TrimSpace(in.Domain))
+		overriddenByHubSpace := hasOrigin && allOriginAuthNonLife && (normDom == WireDomainLife || normDom == "personal")
+		if !overriddenByHubSpace {
 			return RecallPrivacyOwnerPrivate
 		}
 	}
@@ -1514,6 +1558,12 @@ func ClassifyRecallPrivacy(in RecallPrivacyInput) RecallPrivacyClass {
 // ClassifyRecallSourcePrivacy applies ClassifyRecallPrivacy to s with named
 // fields (never passing entity names or tags as body text or life tags).
 func ClassifyRecallSourcePrivacy(s RecallSource) RecallPrivacyClass {
+	return ClassifyRecallSourcePrivacyWithSpaceDomains(s, nil)
+}
+
+// ClassifyRecallSourcePrivacyWithSpaceDomains applies ClassifyRecallPrivacy to s
+// using Hub-resolved spaceDomains when available.
+func ClassifyRecallSourcePrivacyWithSpaceDomains(s RecallSource, spaceDomains map[string]string) RecallPrivacyClass {
 	spBuf := [1]string{s.OriginSpace}
 	var spaces []string
 	if s.OriginSpace != "" {
@@ -1527,7 +1577,7 @@ func ClassifyRecallSourcePrivacy(s RecallSource) RecallPrivacyClass {
 	texts := append(buf[:0], s.Text, s.Situation, s.Choice, s.Object, s.TaskHint, s.Pitfall, s.Fix)
 	texts = append(texts, s.Steps...)
 	texts = append(texts, s.AntiPatterns...)
-	return ClassifyRecallPrivacy(RecallPrivacyInput{Domain: s.Domain, Categories: s.Categories, OriginSpaces: spaces, Entities: ents, Texts: texts})
+	return ClassifyRecallPrivacy(RecallPrivacyInput{Domain: s.Domain, Categories: s.Categories, OriginSpaces: spaces, Entities: ents, Texts: texts, SpaceDomains: spaceDomains})
 }
 
 // RecallPrivacyToWireDomain maps a raw domain and unified privacy verdict to

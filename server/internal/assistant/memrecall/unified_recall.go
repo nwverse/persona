@@ -109,10 +109,7 @@ func isExplicitLifeSpace(space, domain string) bool {
 	if space == "health" || domain == "health" || domain == "work" || domain == "workspace" {
 		return false
 	}
-	if isLifeOrPersonalTag(domain) {
-		return true
-	}
-	return isLifeOrPersonalTag(space) && domain == ""
+	return isLifeOrPersonalTag(domain)
 }
 
 func (o SpaceOwnership) isVerifiedOwnerLifeSpace() bool {
@@ -430,7 +427,7 @@ func recallItemAllowed(it wire.MemoryRecallItem, isOwnerPrivate bool) bool {
 		return false
 	}
 	if !isOwnerPrivate {
-		if isLifeOrPersonalTag(dom) || isLifeOrPersonalTag(origin) {
+		if isLifeOrPersonalTag(dom) || ((dom == "" || dom == "general") && isLifeOrPersonalTag(origin)) {
 			return false
 		}
 		if strings.Contains(strings.ToLower(string(it.SubKind)), "private") {

@@ -206,8 +206,22 @@ func TestUnifiedRecallExplicitWorkDomainAndUnknownSpaceGuard(t *testing.T) {
 			wantPrivate: true,
 		},
 		{
-			name:        "verified owner life slug empty domain with projects stays life and private true",
+			name:        "life slug with empty domain defaults to work and private false",
 			own:         memrecall.NewSpaceOwnership("life", "").WithOwnerPersonal(true).WithSpaceKnown(true),
+			projects:    []string{"reading-list"},
+			wantDomain:  wire.MemoryBriefDomainWork,
+			wantPrivate: false,
+		},
+		{
+			name:        "life-space slug with empty domain defaults to work and private false",
+			own:         memrecall.NewSpaceOwnership("life-space", "").WithOwnerPersonal(true).WithSpaceKnown(true),
+			projects:    []string{"reading-list"},
+			wantDomain:  wire.MemoryBriefDomainWork,
+			wantPrivate: false,
+		},
+		{
+			name:        "life-space slug with explicit life domain stays life and private true",
+			own:         memrecall.NewSpaceOwnership("life-space", "life").WithOwnerPersonal(true).WithSpaceKnown(true),
 			projects:    []string{"reading-list"},
 			wantDomain:  wire.MemoryBriefDomainLife,
 			wantPrivate: true,
@@ -572,6 +586,7 @@ func TestUnifiedRecallDedupsStandingAndFiltersNonPrivateItems(t *testing.T) {
 					{ID: "personal-origin-ws", Text: "Personal uppercase space origin.", Status: wire.MemoryRecallItemStatusActive, Domain: wire.MemoryBriefDomainGeneral, OriginSpace: " PERSONAL ", Kind: wire.MemoryRecallKindEntityFact},
 					{ID: "health-1", Text: "Medical note.", Status: wire.MemoryRecallItemStatusActive, Domain: wire.MemoryBriefDomainHealth, Kind: wire.MemoryRecallKindEntityFact},
 					{ID: "work-1", Text: "Run targeted tests on remote CI.", Status: wire.MemoryRecallItemStatusActive, Domain: wire.MemoryBriefDomainWork, Kind: wire.MemoryRecallKindWorkflowCard},
+					{ID: "work-life-slug", Text: "Explicit work item from life slug space.", Status: wire.MemoryRecallItemStatusActive, Domain: wire.MemoryBriefDomainWork, OriginSpace: "life", Kind: wire.MemoryRecallKindWorkflowCard},
 					{ID: "oversize-1", Text: strings.Repeat("x", 300), Status: wire.MemoryRecallItemStatusActive, Domain: wire.MemoryBriefDomainWork, Kind: wire.MemoryRecallKindWorkflowCard},
 				},
 				TotalBytes: 400,
@@ -584,7 +599,7 @@ func TestUnifiedRecallDedupsStandingAndFiltersNonPrivateItems(t *testing.T) {
 	in := memrecall.NewUnifiedRecallInput(true, "sess-filter", "Coordinate build rollout in team space", workOwn).
 		WithMaxBytes(128)
 	out := memrecall.ExecuteUnifiedRecall(t.Context(), caller, memrecall.NewTurnRecallLedger(8), dedup, in, nil, nil)
-	if len(out.Lines()) != 1 || out.Lines()[0] != "Run targeted tests on remote CI." {
+	if len(out.Lines()) != 2 || out.Lines()[0] != "Run targeted tests on remote CI." || out.Lines()[1] != "Explicit work item from life slug space." {
 		t.Fatalf("unexpected filtered lines: %+v", out.Lines())
 	}
 
@@ -619,8 +634,7 @@ func TestUnverifiedOrIsolatedLifeSpaceWithoutProjectsFailsClosed(t *testing.T) {
 		domain string
 	}{
 		{name: "life/life", space: "life", domain: "life"},
-		{name: "life/empty", space: "life", domain: ""},
-		{name: "personal/empty", space: "personal", domain: ""},
+		{name: "life-space/life", space: "life-space", domain: "life"},
 		{name: "named/personal", space: "hobby-room", domain: "personal"},
 	}
 	modifiers := []struct {

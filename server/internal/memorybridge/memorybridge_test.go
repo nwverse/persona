@@ -221,6 +221,44 @@ func TestAuthorizeReadFailClosed(t *testing.T) {
 	}
 }
 
+func TestAuthorizeReadSpaceDomainSingleSource(t *testing.T) {
+	cases := []struct {
+		name        string
+		space       string
+		domain      string
+		wantDomain  string
+		wantPrivate bool
+		wantDenied  bool
+	}{
+		{name: "main unset defaults to general private", space: "", domain: "", wantDomain: "general", wantPrivate: true},
+		{name: "named space unset defaults to work", space: "team-ops", domain: "", wantDomain: "work", wantPrivate: false},
+		{name: "exact life slug unset defaults to work", space: "life", domain: "", wantDomain: "work", wantPrivate: false},
+		{name: "life-space slug unset defaults to work", space: "life-space", domain: "", wantDomain: "work", wantPrivate: false},
+		{name: "explicit life domain wins on life-space", space: "life-space", domain: "life", wantDomain: "life", wantPrivate: true},
+		{name: "explicit life domain wins on custom space", space: "custom-space", domain: "life", wantDomain: "life", wantPrivate: true},
+		{name: "explicit work domain wins on life slug", space: "life", domain: "work", wantDomain: "work", wantPrivate: false},
+		{name: "health slug denied", space: "health", domain: "", wantDenied: true},
+		{name: "health domain denied", space: "life-space", domain: "health", wantDenied: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			grant, err := AuthorizeRead(nil, tc.space, tc.domain, "conv-1", true, true, false, false, false)
+			if tc.wantDenied {
+				if !errors.Is(err, ErrSpaceDenied) || grant.valid {
+					t.Fatalf("got grant=%+v err=%v, want ErrSpaceDenied", grant, err)
+				}
+				return
+			}
+			if err != nil || !grant.valid {
+				t.Fatalf("unexpected refusal: %v", err)
+			}
+			if grant.domain != tc.wantDomain || grant.ownerPrivate != tc.wantPrivate {
+				t.Fatalf("got domain=%q private=%v, want domain=%q private=%v", grant.domain, grant.ownerPrivate, tc.wantDomain, tc.wantPrivate)
+			}
+		})
+	}
+}
+
 func TestAuthorizeSystemSpaceRejectsGuestsAndBackground(t *testing.T) {
 	if _, err := AuthorizeSystemSpace("work", "work", "conv-1", true, false, false, false); err != nil {
 		t.Fatalf("normal delayed trigger: %v", err)

@@ -91,8 +91,6 @@ func effectiveDomain(space, domain string) (string, bool) {
 		switch space {
 		case "":
 			domain = "general"
-		case "life", "health":
-			domain = space
 		default:
 			domain = "work"
 		}
