@@ -133,7 +133,7 @@ func (c *CardTimes) withdraw(peer *rpc.Peer, id string, at time.Time) {
 // connection ends. The caller defers the returned function so every end of the
 // request drops its kept time, except a cut-off ask (hooks.ErrDisconnected) or
 // an outcome whose reply did not reach the runtime. When a retry with a kept
-// time settles locally without calling hooks.Authorize, the waiting hub card is
+// time settles without asking for the waiting hub card again, that card is
 // withdrawn once the local reply reaches the runtime (or queued durably until
 // the hub reconnects).
 func (c *CardTimes) Ask(ctx context.Context, peer *rpc.Peer, runtime string, ix *proto.Interaction, now time.Time, gone <-chan struct{}) (context.Context, func()) {
@@ -147,20 +147,34 @@ func (c *CardTimes) Ask(ctx context.Context, peer *rpc.Peer, runtime string, ix 
 		at = now
 	}
 	ix.CreatedAt = at
+	// A request's second card (hooks.SecondCard) has an entry of its own. Once it went up it is the one that waits at
+	// the hub: the first was answered by then, or not needed.
+	second := hooks.SecondCard(*ix)
+	secondKey, waiting := cardKey(runtime, second), id
+	if secondAt, up := c.first.recall(secondKey); up && secondAt.Equal(at) {
+		waiting = second.ID
+	}
 	var (
 		mu       sync.Mutex
 		asked    bool
+		reasked  bool // the card that waited was asked for again
 		cutOff   bool
 		answered bool
 		ended    bool
 	)
-	ctx = hooks.WithWaiting(ctx, func() {
+	ctx = hooks.WithWaiting(ctx, func(card proto.Interaction) {
 		if p := peer; p != nil {
 			c.Flush(p)
 		} else {
 			c.Flush(c.currentPeer())
 		}
 		c.first.remember(key, at)
+		if card.ID == second.ID {
+			c.first.remember(secondKey, at)
+		}
+		mu.Lock()
+		reasked = reasked || card.ID == waiting
+		mu.Unlock()
 	}, func(ans bool, err error) {
 		mu.Lock()
 		asked = true
@@ -176,7 +190,7 @@ func (c *CardTimes) Ask(ctx context.Context, peer *rpc.Peer, runtime string, ix 
 		}
 		ended = true
 		keepCutOff := cutOff
-		withdrawOld := !asked && waits
+		withdrawOld := !reasked && waits
 		keepOnReplyFail := !asked || answered
 		mu.Unlock()
 		if keepCutOff {
@@ -194,8 +208,9 @@ func (c *CardTimes) Ask(ctx context.Context, peer *rpc.Peer, runtime string, ix 
 				}
 			}
 			if withdrawOld {
-				c.withdraw(peer, id, at)
+				c.withdraw(peer, waiting, at)
 			}
+			c.first.forgetAt(secondKey, at)
 			c.first.forgetAt(key, at)
 		}
 		if !rpc.AfterReplyErr(ctx, forget) {
