@@ -345,7 +345,8 @@ func (s *NodeState) CancelsActive(target Target) (Decision, bool) {
 
 // AllowSpoolInput filters offline spooled hooks and notifications against synced stop-loss directives.
 // Entries matching an active cancel directive are dropped so cancelled offline backlog never executes.
-func (s *NodeState) AllowSpoolInput(kind string, rawInput json.RawMessage, lookup func(session string) (workflow, direction, launcher, model string)) bool {
+// session is the one an entry is about when its input names none.
+func (s *NodeState) AllowSpoolInput(kind string, rawInput json.RawMessage, session string, lookup func(session string) (workflow, direction, launcher, model string)) bool {
 	f := s.Fence()
 	if f == nil {
 		return true
@@ -359,7 +360,7 @@ func (s *NodeState) AllowSpoolInput(kind string, rawInput json.RawMessage, looku
 			Todo     string `json:"todo_id"`
 		}
 		if json.Unmarshal(rawInput, &in) == nil {
-			sid := strings.TrimSpace(in.Session)
+			sid := cmp.Or(strings.TrimSpace(in.Session), session)
 			wf, dir, launcher, model := "", "", strings.TrimSpace(in.Launcher), strings.TrimSpace(in.Model)
 			if todo := strings.TrimSpace(in.Todo); todo != "" {
 				wf = "todo:" + todo

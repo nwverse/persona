@@ -78,9 +78,9 @@ type notice struct {
 }
 
 // Notify sends req for a command that waits as long as ctx. A command that goes away while it waits gives its
-// notification up, unless the manager has it already; once told "kept", the notification is the node's. allow says, as for
-// a replay, whether it may still be sent later than it was asked for.
-func (o *Observer) Notify(ctx context.Context, peer link, sp *Spool, req nodeclient.Request, call NotifyCall, allow func(kind string, req nodeclient.Request) bool) nodeclient.NotifyReply {
+// notification up, unless the manager has it already; once told "kept", the notification is the node's. r is the replay of
+// this connection: it makes the call, and says whether one may still be sent later than it was asked for.
+func (o *Observer) Notify(ctx context.Context, peer link, sp *Spool, req nodeclient.Request, r *Replay) nodeclient.NotifyReply {
 	if problem := NoticeProblem(req.Input); problem != "" {
 		return nodeclient.NotifyReply{Error: problem}
 	}
@@ -88,8 +88,11 @@ func (o *Observer) Notify(ctx context.Context, peer link, sp *Spool, req nodecli
 	if hc := hookCallOf(ctx); hc != nil {
 		e.Request = hc.sent // as it came: the replay resolves its pane again
 	}
-	n := &notice{sp: sp, entry: e, allow: allow, away: make(chan struct{}), done: make(chan nodeclient.NotifyReply, 1),
-		call: func(ctx context.Context) (nodeclient.NotifyReply, error) { return call(ctx, req, e.ID) }}
+	if r.paneSession != nil {
+		e.Request.SessionID = r.paneSession(req.Pane) // a stop may close the pane before the next try
+	}
+	n := &notice{sp: sp, entry: e, allow: r.Allows, away: make(chan struct{}), done: make(chan nodeclient.NotifyReply, 1),
+		call: func(ctx context.Context) (nodeclient.NotifyReply, error) { return r.notifyCall(ctx, req, e.ID) }}
 	own, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	o.noticeStarted()
 	sp.hold(e.ID)

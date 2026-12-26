@@ -18,7 +18,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/stoploss"
-	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 const never = time.Duration(-1)
@@ -36,6 +35,21 @@ type noticeRun struct {
 	replaced             bool          // the node's session ends a moment before its peer, as when a new connection takes over
 }
 
+// noticeStop is a stop by the user, and when it is lifted again (never: it is not). The notification comes from a session
+// of task "mine" (launcher "claude", model "opus") in a pane that is closed when something is stopped.
+type noticeStop struct {
+	at, lifted time.Duration
+	scope      proto.StopLossScope
+	target     string
+}
+
+var stopNothing = noticeStop{at: never}
+
+// holds says whether the notification is stopped, a time after the command asked.
+func (s noticeStop) holds(at time.Duration) bool {
+	return s.at != never && s.at <= at && (s.lifted == never || at < s.lifted) && s.target != "todo:other"
+}
+
 // noticeEnd is what came of it.
 type noticeEnd struct {
 	told    nodeclient.NotifyReply
@@ -45,9 +59,10 @@ type noticeEnd struct {
 	refused int
 	ids     map[string]bool // the ids the manager was given
 	kept    []spoolEntry
+	tries   int
+	late    []time.Duration // the tries after the first that were made although it was stopped
+	next    int             // how many the next connection's replay sent of what was kept
 }
-
-func always(string, nodeclient.Request) bool { return true }
 
 type runLink struct {
 	start time.Time
@@ -85,7 +100,7 @@ func (l *runLink) up(ctx context.Context) bool {
 	return !l.over() && ctx.Err() == nil
 }
 
-func (run noticeRun) play(t *testing.T) (end noticeEnd) {
+func (run noticeRun) play(t *testing.T, stop noticeStop) (end noticeEnd) {
 	t.Helper()
 	synctest.Test(t, func(t *testing.T) {
 		start := time.Now()
@@ -107,12 +122,15 @@ func (run noticeRun) play(t *testing.T) (end noticeEnd) {
 		}
 		sp := OpenSpool(filepath.Join(t.TempDir(), SpoolFile))
 		end.ids = map[string]bool{}
-		known, tries := map[string]bool{}, 0
+		known := map[string]bool{}
 		call := func(ctx context.Context, _ nodeclient.Request, id string) (nodeclient.NotifyReply, error) {
-			if n, live := ctx.Value(liveKey{}).(int); !live || n != tries { // only the first goes to an older manager without its id
-				t.Errorf("try %d says it is %v", tries, ctx.Value(liveKey{}))
+			if n, live := ctx.Value(liveKey{}).(int); !live || n != end.tries { // only the first goes to an older manager without its id
+				t.Errorf("try %d says it is %v", end.tries, ctx.Value(liveKey{}))
 			}
-			tries++
+			if at := time.Since(start); end.tries > 0 && at != stop.at && stop.holds(at) && !l.over() {
+				end.late = append(end.late, at)
+			}
+			end.tries++
 			gone := func() error {
 				if ctx.Err() != nil {
 					return ctx.Err()
@@ -143,10 +161,38 @@ func (run noticeRun) play(t *testing.T) (end noticeEnd) {
 			}
 			return nodeclient.NotifyReply{Sent: true}, nil
 		}
+		var state stoploss.NodeState
+		state.Reset()
+		state.ObserveManagerSync(true)
+		if stop.at != never {
+			time.AfterFunc(stop.at, func() {
+				state.ApplySync(proto.StopLossSnapshot{Revision: 1, MachineID: "box", Directives: []proto.StopLossDirective{
+					{ID: "sl-1", Scope: stop.scope, Target: stop.target, Action: proto.StopLossActionCancel, State: proto.StopLossStateActive, Revision: 1},
+				}})
+			})
+			if stop.lifted != never {
+				time.AfterFunc(stop.lifted, func() { state.ApplySync(proto.StopLossSnapshot{Revision: 2, MachineID: "box"}) })
+			}
+		}
+		replay := (&Replay{logf: t.Logf, ownPane: func(string) string { return "resolved" }, notifyCall: call}).WithStopLoss(&state,
+			func(session string) (workflow, direction, launcher, model string) {
+				if session != "s-mine" {
+					return "", "", "", ""
+				}
+				return "todo:mine", "", "claude", "opus"
+			}, func(p string) string {
+				if p != "resolved" {
+					t.Errorf("asked for the session of pane %q", p)
+				}
+				if stop.at != never && time.Since(start) > stop.at {
+					return ""
+				}
+				return "s-mine"
+			})
 		var o Observer
 		input := json.RawMessage(`{"title":"Build done"}`)
 		sent := nodeclient.Request{Kind: "notify", Input: input, Pane: "as it came"}
-		end.told = o.Notify(WithCall(command, sent), l, sp, nodeclient.Request{Kind: "notify", Input: input, Pane: "resolved"}, call, always)
+		end.told = o.Notify(WithCall(command, sent), l, sp, nodeclient.Request{Kind: "notify", Input: input, Pane: "resolved"}, replay)
 		end.toldAt = time.Since(start)
 		end.onDisk = len(sp.Load()) == 1
 		<-time.After(time.Hour) // whatever else was to happen has
@@ -155,11 +201,24 @@ func (run noticeRun) play(t *testing.T) (end noticeEnd) {
 		if !l.over() {
 			close(l.done)
 		}
+		replay.notifyCall = func(context.Context, nodeclient.Request, string) (nodeclient.NotifyReply, error) {
+			end.next++
+			return nodeclient.NotifyReply{Sent: true}, nil
+		}
+		if again := replay.RetryNotificationsOnce(t.Context(), sp); again || len(sp.Load()) != 0 {
+			t.Errorf("after the next connection's replay: again %t, %d kept", again, len(sp.Load()))
+		}
 	})
 	return end
 }
 
-func (e noticeEnd) check(fail func(string, ...any), run noticeRun) {
+func (e noticeEnd) check(fail func(string, ...any), run noticeRun, stop noticeStop) {
+	if len(e.late) > 0 {
+		fail("stopped after %s, and tried after %v", stop.at, e.late)
+	}
+	if want := len(e.kept); !stop.holds(time.Hour) && e.next != want || stop.holds(time.Hour) && e.next != 0 {
+		fail("the next connection sent %d of %d kept", e.next, want)
+	}
 	if len(e.kept) > 1 || len(e.ids) > 1 {
 		fail("kept %d times under %d ids", len(e.kept), len(e.ids))
 	}
@@ -167,7 +226,7 @@ func (e noticeEnd) check(fail func(string, ...any), run noticeRun) {
 	if e.told.Queued && !e.onDisk {
 		fail("told kept, and it was not on disk")
 	}
-	if e.taken == 0 && !kept && e.told.Queued && len(run.refuse) == 0 {
+	if e.taken == 0 && !kept && e.told.Queued && len(run.refuse) == 0 && !stop.holds(max(stop.at, 0)) {
 		fail("told kept, and nobody has it")
 	}
 	if kept && run.ended == never {
@@ -225,10 +284,45 @@ func TestNoticeOutlivesTheCommandAndTheConnection(t *testing.T) {
 		{"refused for good after it was told", noticeRun{0, 40 * s, never, s, slices.Repeat([]string{"muted"}, SpoolTriesMost), never, false}, queued, 0, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			end := tc.run.play(t)
-			end.check(t.Errorf, tc.run)
+			end := tc.run.play(t, stopNothing)
+			end.check(t.Errorf, tc.run, stopNothing)
 			if end.told != tc.told || end.taken != tc.taken || (len(end.kept) == 1) != tc.kept {
 				t.Fatalf("told %+v, taken %d times, kept %v; want %+v, %d, %t", end.told, end.taken, end.kept, tc.told, tc.taken, tc.kept)
+			}
+		})
+	}
+}
+
+// A notification that waits for its next try is not sent any more once the user stopped what it is about. The first try is
+// made whatever was stopped. When the connection ends first, the notification is left to the next one's replay, which
+// asks what is stopped by then.
+func TestAStoppedNotificationIsNotTriedAgain(t *testing.T) {
+	const s = time.Second
+	away := noticeRun{lost: never, resumed: never, ended: never, leave: never, refuse: []string{nodeproto.ErrHubAway}}
+	cut := away
+	cut.ended = 20 * s
+	all := noticeStop{10 * s, never, proto.StopLossScopeMachine, "*"}
+	for name, tc := range map[string]struct {
+		run                noticeRun
+		stop               noticeStop
+		tries, kept, later int
+	}{
+		"nothing":                      {away, stopNothing, 2, 0, 0},
+		"everything":                   {away, all, 1, 0, 0},
+		"everything, before":           {away, noticeStop{0, never, all.scope, all.target}, 1, 0, 0},
+		"everything, for a moment":     {away, noticeStop{10 * s, 20 * s, all.scope, all.target}, 2, 0, 0},
+		"its task":                     {away, noticeStop{10 * s, never, proto.StopLossScopeWorkflow, "todo:mine"}, 1, 0, 0},
+		"its launcher":                 {away, noticeStop{10 * s, never, proto.StopLossScopeLauncher, "claude"}, 1, 0, 0},
+		"its model":                    {away, noticeStop{10 * s, never, proto.StopLossScopeModel, "opus"}, 1, 0, 0},
+		"another task":                 {away, noticeStop{10 * s, never, proto.StopLossScopeWorkflow, "todo:other"}, 2, 0, 0},
+		"its task, then it is cut off": {cut, noticeStop{10 * s, never, proto.StopLossScopeWorkflow, "todo:mine"}, 2, 1, 0},
+		"its task, for a moment, then it is cut off": {cut, noticeStop{10 * s, 30 * s, proto.StopLossScopeWorkflow, "todo:mine"}, 2, 1, 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			end := tc.run.play(t, tc.stop)
+			end.check(t.Errorf, tc.run, tc.stop)
+			if !end.told.Queued || end.tries != tc.tries || len(end.kept) != tc.kept || end.next != tc.later {
+				t.Errorf("told %+v, %d tries, %d kept, %d sent later; want %d, %d, %d", end.told, end.tries, len(end.kept), end.next, tc.tries, tc.kept, tc.later)
 			}
 		})
 	}
@@ -251,8 +345,17 @@ func TestNoticeInAnyOrderOfEvents(t *testing.T) {
 		run.think = time.Duration(rapid.IntRange(0, 400).Draw(r, "think")) * 100 * time.Millisecond
 		run.replaced = run.ended != never && rapid.Bool().Draw(r, "replaced")
 		run.refuse = rapid.SliceOfN(rapid.SampledFrom([]string{nodeproto.ErrHubAway, nodeproto.ErrSpoolBusy, "muted", onThisSide}), 0, 3).Draw(r, "refuse")
-		end := run.play(t)
-		end.check(func(format string, args ...any) { r.Errorf(format+" (%+v)", append(args, end)...) }, run)
+		stop := noticeStop{at: at("stopped", 0)}
+		if stop.lifted = never; stop.at != never {
+			stop.lifted = at("lifted", stop.at)
+			stop.scope = rapid.SampledFrom([]proto.StopLossScope{proto.StopLossScopeMachine, proto.StopLossScopeWorkflow, proto.StopLossScopeLauncher, proto.StopLossScopeModel, "another task"}).Draw(r, "scope")
+			stop.target = map[proto.StopLossScope]string{proto.StopLossScopeMachine: "*", proto.StopLossScopeWorkflow: "todo:mine", proto.StopLossScopeLauncher: "claude", proto.StopLossScopeModel: "opus"}[stop.scope]
+			if stop.target == "" {
+				stop.scope, stop.target = proto.StopLossScopeWorkflow, "todo:other"
+			}
+		}
+		end := run.play(t, stop)
+		end.check(func(format string, args ...any) { r.Errorf(format+" (%+v)", append(args, end)...) }, run, stop)
 	})
 }
 
@@ -278,11 +381,11 @@ func TestNoticeThatCannotBeKept(t *testing.T) {
 	var o Observer
 	rep := o.Notify(t.Context(), l, OpenSpool(filepath.Join(folder, SpoolFile)),
 		nodeclient.Request{Kind: "notify", Input: json.RawMessage(`{"title":"x"}`)},
-		func(ctx context.Context, _ nodeclient.Request, _ string) (nodeclient.NotifyReply, error) {
+		&Replay{notifyCall: func(ctx context.Context, _ nodeclient.Request, _ string) (nodeclient.NotifyReply, error) {
 			<-ctx.Done()
 			close(stopped)
 			return nodeclient.NotifyReply{}, ctx.Err()
-		}, always)
+		}})
 	if rep.Queued || rep.Error == "" {
 		t.Fatalf("told %+v", rep)
 	}
@@ -350,10 +453,10 @@ func TestReplayLeavesANotificationToItsOwnCall(t *testing.T) {
 	link := &runLink{start: time.Now(), run: noticeRun{lost: 0, resumed: never, ended: never}, done: make(chan struct{})}
 	var o Observer
 	rep := o.Notify(t.Context(), link, sp, nodeclient.Request{Input: json.RawMessage(`{"title":"t"}`)},
-		func(context.Context, nodeclient.Request, string) (nodeclient.NotifyReply, error) {
+		&Replay{notifyCall: func(context.Context, nodeclient.Request, string) (nodeclient.NotifyReply, error) {
 			<-answer
 			return nodeclient.NotifyReply{Sent: true}, nil
-		}, always)
+		}})
 	kept := sp.Load()
 	if !rep.Queued || len(kept) != 1 {
 		t.Fatalf("%+v, %d kept", rep, len(kept))
@@ -365,65 +468,5 @@ func TestReplayLeavesANotificationToItsOwnCall(t *testing.T) {
 	o.Wait(time.Minute)
 	if got := r.ReplayNotify(t.Context(), sp, kept[0]); got != notifyDropped || sent != 0 || len(sp.Load()) != 0 {
 		t.Fatalf("delivered: %d, sent %d, %d kept", got, sent, len(sp.Load()))
-	}
-}
-
-// A notification that waits for its next try is not sent any more once the user stopped everything on the computer. The
-// first try is made whatever was stopped. When the connection ends first, the notification is left to the next one's
-// replay, which asks what is stopped by then.
-func TestAStoppedNotificationIsNotTriedAgain(t *testing.T) {
-	for name, tc := range map[string]struct {
-		before, after bool // stopped before the first try, after it
-		ends          bool // the connection, before the next try
-		tries, kept   int
-	}{
-		"not stopped":                       {false, false, false, 2, 0},
-		"stopped after it was kept":         {false, true, false, 1, 0},
-		"stopped before":                    {true, true, false, 1, 0},
-		"stopped, and the connection ended": {false, true, true, 2, 1},
-	} {
-		t.Run(name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				var state stoploss.NodeState
-				state.Reset()
-				state.ObserveManagerSync(true)
-				stop := func(revision int64) {
-					state.ApplyStateLoad(&proto.StopLossSnapshot{Revision: revision, MachineID: wireids.MachineID("box"), Directives: []proto.StopLossDirective{
-						{ID: "sl-all", Scope: proto.StopLossScopeMachine, Target: "*", Action: proto.StopLossActionCancel, State: proto.StopLossStateActive, Revision: revision},
-					}})
-				}
-				if tc.before {
-					stop(1)
-				}
-				sp := OpenSpool(filepath.Join(t.TempDir(), SpoolFile))
-				link := &runLink{start: time.Now(), run: noticeRun{lost: never, resumed: never, ended: never}, done: make(chan struct{})}
-				var o Observer
-				tries := 0
-				input, _ := json.Marshal(nodeclient.NotifyRequest{Title: "Build done"})
-				rep := o.Notify(t.Context(), link, sp, nodeclient.Request{Kind: "notify", Input: input},
-					func(context.Context, nodeclient.Request, string) (nodeclient.NotifyReply, error) {
-						if tries++; tries == 1 {
-							return nodeclient.NotifyReply{}, &rpc.Error{Code: nodeproto.ErrHubAway}
-						}
-						if link.over() {
-							return nodeclient.NotifyReply{}, rpc.ErrClosed
-						}
-						return nodeclient.NotifyReply{Sent: true}, nil
-					}, func(kind string, req nodeclient.Request) bool { return state.AllowSpoolInput(kind, req.Input, nil) })
-				if !rep.Queued || len(sp.Load()) != 1 {
-					t.Fatalf("%+v, %d kept", rep, len(sp.Load()))
-				}
-				if tc.after {
-					stop(2)
-				}
-				if tc.ends {
-					close(link.done)
-				}
-				o.Wait(time.Hour)
-				if tries != tc.tries || len(sp.Load()) != tc.kept {
-					t.Errorf("%d tries, %d still kept; want %d, %d", tries, len(sp.Load()), tc.tries, tc.kept)
-				}
-			})
-		})
 	}
 }

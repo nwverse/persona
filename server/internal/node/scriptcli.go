@@ -191,7 +191,7 @@ func cutRunes(s string, n int) string {
 // A resident node's outlives the command and the connection (hooks/notices.go).
 func (n *Node) handleNotify(ctx context.Context, req sockRequest) nodeclient.NotifyReply {
 	if n.spool != nil {
-		return n.hookOut.Notify(ctx, n.peer, n.spool, req, n.notifyCall, n.replay().Allows)
+		return n.hookOut.Notify(ctx, n.peer, n.spool, req, n.replay())
 	}
 	ctx, cancel := context.WithTimeout(ctx, notifyTimeout)
 	defer cancel()
