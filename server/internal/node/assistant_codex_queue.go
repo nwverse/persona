@@ -7,7 +7,6 @@ import (
 	"time"
 
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
-	"github.com/nwverse/persona/server/internal/node/codexqueue"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -64,13 +63,7 @@ func (n *Node) rememberAssistantCodexQueue(ctx context.Context, c *codexConn, th
 	if err != nil {
 		return
 	}
-	texts := make([]string, 0, len(entries))
-	for _, e := range entries {
-		if tx := e.Text(); codexqueue.Listed(tx) {
-			texts = append(texts, tx)
-		}
-	}
-	n.codexQueues.Remember(threadID, texts, time.Now())
+	n.codexQueues.Remember(threadID, nodeassistant.ListedCodexQueueTexts(entries), time.Now())
 }
 
 // refreshAssistantCodexQueue schedules a coalesced, generation-fenced wire

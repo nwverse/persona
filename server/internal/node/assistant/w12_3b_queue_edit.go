@@ -10,6 +10,17 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
+// ListedCodexQueueTexts is the wire text of each entry the session list shows.
+func ListedCodexQueueTexts(entries []CodexQueueEntry) []string {
+	texts := make([]string, 0, len(entries))
+	for _, e := range entries {
+		if text := e.Text(); codexqueue.Listed(text) {
+			texts = append(texts, text)
+		}
+	}
+	return texts
+}
+
 // PlanCodexQueueEdit projects the listed entries into display texts and images,
 // validates the keep list, which holds positions among those, and partitions
 // the edit into positions among all entries. An entry the session list leaves
