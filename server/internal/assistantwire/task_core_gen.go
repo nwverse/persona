@@ -342,6 +342,12 @@ type TaskSummary struct {
 	// What the task asks of the owner, on a needs_you task whose ask is known. Absent on other phases and from older
 	// managers: a client then shows the phase alone.
 	Needs *CoreTaskNeeds `json:"needs,omitempty"`
+	// Server-owned decision freshness group for an open owner decision: current or recheck
+	// (assistantwire.DecisionFreshness). Absent on closed or non-decision rows and from older managers; clients fall
+	// back to their local rule.
+	Freshness string `json:"freshness,omitempty"`
+	// Stable reason code behind freshness (needs_recheck_age, source_expired, lifecycle_state, aged).
+	FreshnessReason string `json:"freshness_reason,omitempty"`
 	// The collaboration-role pipeline projection while that Labs switch is on; absent while it is off.
 	RolePipeline *RolePipelineSummary `json:"role_pipeline,omitempty"`
 	// When the task was created. Absent when the stored row does not carry a creation time.
@@ -410,6 +416,14 @@ type TaskRuntimeName string
 // It is free text, not a closed set of values.
 type TaskModelName string
 
+// TaskPresetName: A preset or collaboration role handle by its id (dev, fast, review, ...), as the launch names it.
+// It is free text, not a closed set of values.
+type TaskPresetName string
+
+// TaskEffortName: A reasoning effort level (low, medium, high, ...), as the launch names it.
+// It is free text, not a closed set of values.
+type TaskEffortName string
+
 // TaskPlannedRun: who the plan names for a task no Agent has worked on: `planned_run` of the task on GET
 // /api/v1/tasks/{id}. The launch the manager worked out when it made the plan; placement may still move it. Absent
 // once an Agent works on the task, on a closed task, without a plan, for an extension's token and from older
@@ -420,6 +434,11 @@ type TaskPlannedRun struct {
 	Runtime   TaskRuntimeName   `json:"runtime"`
 	// Absent when the launch names none.
 	Model TaskModelName `json:"model,omitempty"`
+	// The preset or collaboration role handle resolved for the launch; absent when none is resolved.
+	Preset TaskPresetName `json:"preset,omitempty"`
+	// The reasoning effort level chosen or configured for the launch; absent when the launch uses its own default or
+	// names none.
+	Effort TaskEffortName `json:"effort,omitempty"`
 }
 
 // TaskWritten: the committed scalar row returned by a Core Task write (POST/PATCH/seen/Inbox commit/external-run),

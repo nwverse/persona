@@ -11,6 +11,7 @@ import { t } from "../../../i18n";
 import { NARROW, useMedia } from "../../../lib/viewport";
 import { reportBoundary } from "../../../lib/error-hook";
 import { isChunkError } from "../../PageBoundary";
+import { isOmittedBotHome, omitListedBotHomes } from "../../../lib/agent-bot";
 import { isBotmux } from "../../../lib/agent-filter";
 import { isExtensionPageGroupId, useActiveAgentsView, useAgentsSidebar } from "../../../lib/looks";
 import { useBotmuxHidden } from "../../../lib/agents-display";
@@ -65,6 +66,7 @@ import { buildDispatchedTasksModel, type DispatchedTaskItem } from "../../../lib
 import type { DerivedPopoverTarget } from "../../assistant/DerivedChatsPopover";
 import { POPOVER_POINTER_LEAVE_MS } from "../../assistant/usePopoverPointerLeave";
 import { AgentsAdd } from "../../agents/AgentsAdd";
+import { resolveBotLocateTarget, useSidebarBotHomes } from "../../agents/bot-homes";
 import { hasActiveDimensionFilters } from "../../../lib/agent-chatlist-filter";
 import { useAgentListFilters } from "../../../lib/agent-list-filters";
 import { indexDerivedByConversation } from "../../../lib/conversation-derived";
@@ -526,7 +528,12 @@ export function SidebarDerived({ route, onSearch: rawOnSearch, onNewAgent, onNav
   const needFullWork = primaryTab !== "chats" || hasDimFilter || Boolean(derivedPopover);
   const fullWorkTab = useFullAgentSessions(needFullWork, !hasDimFilter);
   const rawWorkSessions = fullWorkTab.loaded || fullWorkTab.sessions.length > 0 ? fullWorkTab.sessions : agentSessions;
-  const scopedWorkSessions = useScoped(rawWorkSessions);
+  const botHomeKeys = useSidebarBotHomes(true);
+  const scopedWorkSessionsRaw = useScoped(rawWorkSessions);
+  const scopedWorkSessions = useMemo(
+    () => omitListedBotHomes(scopedWorkSessionsRaw, botHomeKeys) as Session[],
+    [scopedWorkSessionsRaw, botHomeKeys],
+  );
   const dispatchedModel = useMemo(
     () => buildDispatchedTasksModel({ sessions: scopedWorkSessions, todos: scopedTodos }),
     [scopedWorkSessions, scopedTodos],
@@ -539,6 +546,7 @@ export function SidebarDerived({ route, onSearch: rawOnSearch, onNewAgent, onNav
     active,
     activeKey,
     routeIdentity: routePath(route),
+    resolveTarget: (req) => resolveBotLocateTarget(req, botHomeKeys),
     onStart: (req) => {
       if (req.key === "persona") return;
       if (req.key.startsWith("j:")) {
@@ -660,6 +668,7 @@ export function SidebarDerived({ route, onSearch: rawOnSearch, onNewAgent, onNav
     const entryHint = hint ?? (derived && derived.total > 0 ? String(derived.total) : undefined);
     const derivedOpenLabel = hint ?? t("sidebar.derived_open", { count: derived?.total ?? 0 });
     const isDir = isLeader(c.session_id);
+    const legacyDir = !orthogonal && isDir;
     const isPin = Boolean(opts?.pinned) || displayedPinIds.has(c.session_id);
     const title = opts?.label ?? conversationTitle(c);
     // Wide screens historically open the derived popover from the row click. The Labs sub-switch lets the owner opt
@@ -669,7 +678,7 @@ export function SidebarDerived({ route, onSearch: rawOnSearch, onNewAgent, onNav
     // With click-to-popover off, the trailing slot becomes the explicit opener and may show a bare total count.
     const rowHint = rowOpensPopover ? hint : entryHint;
     return <SessionRow key={c.session_id} s={c} k={`j:${c.session_id}`} reg={reg} hover={hover} active={activeKey === `j:${c.session_id}`} to={chatRoute(c)} go={go}
-      label={isDir && !opts?.label ? directionLabel(directionNames, c.session_id, title) : title} isDirection={orthogonal && isDir} arrangeId={!canArrangeRecent || isDir || isPin ? undefined : c.session_id} groupRowId={canArrangeRecent || !dropsInGroups || isDir || isPin ? undefined : c.session_id} hint={rowHint} hintFull keepTrailing={isDir || Boolean(rowHint)}
+      label={isDir && !opts?.label ? directionLabel(directionNames, c.session_id, title) : title} isDirection={orthogonal && isDir} arrangeId={!canArrangeRecent || legacyDir || isPin ? undefined : c.session_id} groupRowId={canArrangeRecent || !dropsInGroups || legacyDir || isPin ? undefined : c.session_id} hint={rowHint} hintFull keepTrailing={isDir || Boolean(rowHint)}
       showState={showState} directionId={isDir || conversationTrees.has(c.session_id) ? c.session_id : undefined} workingMark={Boolean(count?.running || (derived && derived.working > 0))} subtask={subtaskStatuses.get(c.session_id)} leading={opts?.leading} onMenu={onConvMenu} menuLabel={t("conversation-menu.actions")} noNativeDrag={opts?.noNativeDrag}
       background={background} taskChats={taskChats}
       onRowClick={rowOpensPopover ? onChatRowClick : undefined} hasPopover={rowOpensPopover} popoverOpen={rowOpensPopover && popoverOpen}
@@ -1250,7 +1259,11 @@ function PendingAgents({ route, reg, hover, go, onNewAgent, onNavigate, onShowAg
   const interactions = useScopedInteractions();
   const answered = useStore((s) => s.answered);
   const machines = useScopedMachines();
-  const rows = useMemo(() => sidebarPending(sessions, interactions, answered), [sessions, interactions, answered]);
+  const botHomeKeys = useSidebarBotHomes(true);
+  const rows = useMemo(() => sidebarPending(sessions, interactions, answered).filter((row) => {
+    const s = row.session ?? (row.to.name === "session" ? getSession(row.to.mid, row.to.sid) : undefined);
+    return !s || !isOmittedBotHome(s, botHomeKeys);
+  }), [sessions, interactions, answered, botHomeKeys]);
   const shellEntry = useShellEntry();
   const goShell = useGoShell(go, route);
   const [folded, toggle] = useFolded("work-pending", false, { all: false });

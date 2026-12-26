@@ -15,8 +15,8 @@ import (
 // BlockedSessionsFile is the node data file holding the blocked list.
 const BlockedSessionsFile = "herdr-sessions-blocked.json"
 
-// MaxBlockedIDs bounds remembered session-id -> named-session mappings.
-const MaxBlockedIDs = 2000
+// maxBlockedIDs bounds remembered session-id -> named-session mappings.
+const maxBlockedIDs = 2000
 
 // blockedSessionsDisk is the on-disk shape. The exported BlockedSessionsDisk
 // alias exposes it to the node adapter without adding a counted exported record.
@@ -28,15 +28,15 @@ type blockedSessionsDisk struct {
 // BlockedSessionsDisk is the node's persisted blocked-session record (alias).
 type BlockedSessionsDisk = blockedSessionsDisk
 
-// TrimBlockedIDs drops mappings until len(m) <= MaxBlockedIDs. The map is
+// TrimBlockedIDs drops mappings until len(m) <= maxBlockedIDs. The map is
 // mutated in place; the caller holds the node mutex.
 func TrimBlockedIDs(m map[string]string) {
-	if len(m) <= MaxBlockedIDs {
+	if len(m) <= maxBlockedIDs {
 		return
 	}
 	for k := range m {
 		delete(m, k)
-		if len(m) <= MaxBlockedIDs {
+		if len(m) <= maxBlockedIDs {
 			return
 		}
 	}

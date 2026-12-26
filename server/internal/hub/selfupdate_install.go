@@ -8,6 +8,7 @@ import (
 	"path"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
@@ -410,7 +411,7 @@ func (u *updater) installCandidate(parent context.Context, auto bool, candidate 
 			// One ceiling for automatic and manual updates: past it, give up this round with the busy notice instead of
 			// waiting forever. The next check tries again.
 			if time.Since(waitStarted) > u.manualIdle {
-				fail(errUpdateBusy)
+				fail(updateprogram.WaitEnded(shown, errUpdateBusy))
 				return
 			}
 			u.set("waiting_idle", "", "")
@@ -552,6 +553,19 @@ func (u *updater) installCandidate(parent context.Context, auto bool, candidate 
 				paused = false
 			}
 		}
+		// waitAgain goes back to waiting after a late refusal, with everything restored; the status shows refusal.
+		waitAgain := func(err, refusal error) bool {
+			if _, _, asked := updateprogram.IdleRefusalParts(err); swapped || !asked && !errors.Is(err, hubedge.ErrBusy) {
+				return false
+			}
+			if r.Development != nil {
+				update.ClearDevelopmentAdoption(u.dir, adoption)
+				adoption = update.Pending{}
+			}
+			u.h.logf("update: hub became busy before handover to %s; waiting for idle: %v", m.Version, err)
+			idleRefusal, retryBusy = refusal, true
+			return true
+		}
 		if !cutover.Empty() {
 			if err := u.prepareControlled(&p, cutover); err != nil {
 				fail(err)
@@ -566,11 +580,16 @@ func (u *updater) installCandidate(parent context.Context, auto bool, candidate 
 			paused = true // even on a drain timeout, rollback must release the admission gate
 			err := u.h.pauseForSwitch(pauseCtx)
 			if err == nil && needsLegacyTools {
-				err = u.h.pauseDevelopmentWriters(pauseCtx)
+				if err = u.askBeforeAssistantStops(); err == nil {
+					err = u.h.pauseDevelopmentWriters(pauseCtx)
+				}
 			}
 			cancel()
 			if err != nil {
 				restore()
+				if waitAgain(err, err) {
+					continue
+				}
 				fail(err)
 				return
 			}
@@ -633,15 +652,9 @@ func (u *updater) installCandidate(parent context.Context, auto bool, candidate 
 			// The edge is the watchdog too (it goes back when the new one does not confirm the update in time).
 			u.set("restarting", "", "")
 			u.h.logf("update: handing over to %s", m.Version)
-			if err := u.handover(ctx, p.RunPath(), m.Build); err != nil {
+			if refusal, err := u.frontWait.Handover(func() error { return u.handover(ctx, p.RunPath(), m.Build) }); err != nil {
 				restore()
-				if errors.Is(err, hubedge.ErrBusy) && !swapped {
-					if r.Development != nil {
-						update.ClearDevelopmentAdoption(u.dir, adoption)
-						adoption = update.Pending{}
-					}
-					u.h.logf("update: hub became busy before handover to %s; waiting for idle", m.Version)
-					retryBusy = true
+				if waitAgain(err, refusal) {
 					continue
 				}
 				fail(i18n.Err("hub-selfupdate.err_no_start", i18n.Args{"error": err.Error()}))
@@ -797,8 +810,24 @@ func (u *updater) nodeSigningConfigPath() string {
 	return update.MacSignPath()
 }
 
-// verifyIdleRoster checks the live fleet. Only the final check reserves admission.
+// verifyIdleRoster checks the live fleet. Only the final check reserves admission. The computers of a built-in
+// assistant that this update stopped have answered before (AssistantGate.Asked) and are left out.
 func (h *Hub) verifyIdleRoster(reserve bool) error {
+	return h.verifyIdleOf(reserve, func(owner string) bool { return owner != busAssistant || !h.assistantProc.Asked() })
+}
+
+// askBeforeAssistantStops is the last question to the built-in assistant's own computers, before the update stops it.
+func (u *updater) askBeforeAssistantStops() error {
+	if u.forceRequested() {
+		return nil
+	}
+	return u.h.assistantProc.Ask(func() error {
+		return u.h.verifyIdleOf(true, func(owner string) bool { return owner == busAssistant })
+	})
+}
+
+// verifyIdleOf checks the computers whose manager is asked.
+func (h *Hub) verifyIdleOf(reserve bool, asked func(owner string) bool) error {
 	roster := func() ([]*Machine, error) {
 		ms := h.machinesNow()
 		for _, entry := range h.knownEntries() {
@@ -806,10 +835,10 @@ func (h *Hub) verifyIdleRoster(reserve bool) error {
 				return nil, updateprogram.IdleRefusal(entry.ID, "missing_from_device_roster")
 			}
 		}
-		if len(ms) == 0 && !h.devicesUp() {
+		if len(ms) == 0 && asked(h.devicesOwner()) && !h.devicesUp() {
 			return nil, updateprogram.IdleRefusal("", "device_roster_unavailable")
 		}
-		return ms, nil
+		return slices.DeleteFunc(ms, func(m *Machine) bool { return !asked(m.ownerOrCarrier()) }), nil
 	}
 	return updateprogram.CheckIdleRoster(roster, func(m *Machine) updateprogram.IdleSource {
 		cards := updateprogram.UnwaitedCards(h.pendingInteractions())
@@ -892,13 +921,6 @@ func (u *updater) stageNodesFrom(ctx context.Context, m *update.Manifest, staged
 	}
 	return nodes, nil
 }
-
-type (
-	developmentBackupBrowseEntry = updateprogram.BackupBrowseEntry
-	developmentBackupTree        = updateprogram.BackupTree
-	developmentBackupScope       = updateprogram.BackupScope
-	developmentBackupEntries     = updateprogram.BackupEntries
-)
 
 func (u *updater) developmentBackupReadErr() error {
 	if !u.selectedDevelopment() {

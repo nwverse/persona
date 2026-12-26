@@ -63,6 +63,10 @@ type RoleSupervisorHandoffPrompt struct {
 	Language, TaskID, Title string
 	Index, Number, Total    int
 	StageID, Role, Note     string
+	// Round and what the stage's contract asks for, with the commit a review has to name (task_review's stage).
+	Round                     int
+	Verdict, Commit, Artifact bool
+	Head                      string
 }
 
 func RenderRoleSupervisorHandoff(p RoleSupervisorHandoffPrompt) string {

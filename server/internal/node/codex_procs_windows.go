@@ -12,6 +12,7 @@ import (
 	"golang.org/x/sys/windows"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
 	"github.com/nwverse/persona/server/internal/osproc"
 )
 
@@ -169,7 +170,7 @@ func processHandles(h windows.Handle) ([]processHandle, error) {
 		var e processHandleEntry
 		word0 := unsafe.Sizeof(uintptr(0))
 		step := unsafe.Sizeof(e)
-		n := word(buf, 0)
+		n := hostproc.WinWord(buf, 0)
 		var out []processHandle
 		for i := uintptr(0); i < n; i++ {
 			at := 2*word0 + i*step
@@ -177,7 +178,7 @@ func processHandles(h windows.Handle) ([]processHandle, error) {
 				break
 			}
 			out = append(out, processHandle{
-				handle:     windows.Handle(word(buf, at+unsafe.Offsetof(e.HandleValue))),
+				handle:     windows.Handle(hostproc.WinWord(buf, at+unsafe.Offsetof(e.HandleValue))),
 				objectType: binary.LittleEndian.Uint32(buf[at+unsafe.Offsetof(e.ObjectTypeIndex):]),
 			})
 		}

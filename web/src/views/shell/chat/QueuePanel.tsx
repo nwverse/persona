@@ -1153,9 +1153,10 @@ function QueueRow({
     if ([el, ...el.querySelectorAll("*")].some((c) => c.scrollWidth > c.clientWidth)) el.title = said;
     else el.removeAttribute("title");
   };
-  const buttons = (editable ? 2 : 0) + (takesNow ? 1 : 0);
-  const spacer = <span aria-hidden className="size-5 shrink-0" />;
+  // Only the queue head renders Send now because POST .../queue/send-now targets the head (or whole queue).
   const alwaysShowSendNow = primary && takesNow;
+  const buttons = (editable ? 2 : 0) + (alwaysShowSendNow ? 1 : 0);
+  const spacer = <span aria-hidden className="size-5 shrink-0" />;
   const editButtons = editable && (
     <>
       <button type="button" data-queue-edit disabled={editLocked} onClick={onEdit} aria-label={t("chat-queuepanel.edit_label", { n })} title={t("chat-queuepanel.edit")} className={ROUND}>
@@ -1251,7 +1252,7 @@ function QueueRow({
       )}
       {buttons > 0 &&
         (busy ? (
-          <span className={cx("flex h-6 shrink-0 items-center justify-end", alwaysShowSendNow ? "w-[120px]" : buttons === 3 ? "w-[80px]" : "w-[52px]")}>
+          <span className={cx("flex h-6 shrink-0 items-center justify-end", alwaysShowSendNow ? "w-[120px]" : "w-[52px]")}>
             <Spinner size={12} />
           </span>
         ) : alwaysShowSendNow ? (
@@ -1273,20 +1274,6 @@ function QueueRow({
           </div>
         ) : (
           <div data-queue-actions className={cx("flex shrink-0 items-center gap-1", !review && ON_ACTIVE)}>
-            {takesNow && (
-              <button
-                type="button"
-                data-send-now
-                disabled={locked}
-                onClick={onSendNow}
-                aria-label={sendNowTip}
-                aria-describedby={explainId}
-                title={`${sendNowTip}\n${explain}`}
-                className={ROUND}
-              >
-                <Icon name="arrowUp" size={12} stroke={2.25} />
-              </button>
-            )}
             {editButtons}
           </div>
         ))}

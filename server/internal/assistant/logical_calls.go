@@ -6,20 +6,16 @@ import (
 	"errors"
 	"slices"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/callerror"
 	"github.com/nwverse/persona/server/internal/assistant/convswitch"
 	"github.com/nwverse/persona/server/internal/assistant/histguard"
-	"github.com/nwverse/persona/server/internal/assistant/kernel/assembly"
 	"github.com/nwverse/persona/server/internal/assistant/larkagentmodel"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/maincompact"
 	"github.com/nwverse/persona/server/internal/assistant/managerhost"
 	"github.com/nwverse/persona/server/internal/assistant/models"
-	"github.com/nwverse/persona/server/internal/assistant/modruntime"
-	"github.com/nwverse/persona/server/internal/assistant/ports"
 	"github.com/nwverse/persona/server/internal/assistant/saved"
 	"github.com/nwverse/persona/server/internal/assistant/swarmboard"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp/roundbind"
@@ -31,7 +27,6 @@ import (
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/nodeproto"
-	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -242,11 +237,17 @@ func (s *Service) loadLogicalHighlightItemMeta(ctx context.Context, st conversat
 		}
 		found := loadPhysicalHighlightItemMeta(ctx, st, seg.MachineID, seg.SessionID, "", segIDs)
 		for rawID, summary := range found {
+			if seg.FrozenEnd != nil && summary.Seq > *seg.FrozenEnd {
+				continue
+			}
 			pubSeq, err := logread.Seq(seg, summary.Seq)
 			if err != nil {
 				continue
 			}
 			summary.Seq = pubSeq
+			if seg.Ordinal > 1 && summary.SourceFingerprint != "" && !strings.HasPrefix(summary.SourceFingerprint, "segment:") {
+				summary.SourceFingerprint = seg.ItemID(summary.SourceFingerprint)
+			}
 			out[rawToPublic[rawID]] = summary
 		}
 	}
@@ -971,6 +972,7 @@ func (s *Service) resolveLogicalSendModel(ctx context.Context, machine, session 
 	if a.Ordinal == 1 {
 		return false, nil
 	}
+	follows := followsSetting && !s.schedule().KeepsFollowupModel(ctx, machine, session, p)
 	inherited, _ := p[larkAgentInheritedModelKey].(bool)
 	askedLauncher, _ := p["launcher"].(string)
 	askedModel, _ := p["model"].(string)
@@ -984,7 +986,7 @@ func (s *Service) resolveLogicalSendModel(ctx context.Context, machine, session 
 				}
 			}
 		}
-		if followsSetting && !hasLeadPin && (strings.TrimSpace(a.Model) == "" || s.models().FollowsDefaults(ctx, machine, session)) {
+		if follows && !hasLeadPin && (strings.TrimSpace(a.Model) == "" || s.models().FollowsDefaults(ctx, machine, session)) {
 			_ = s.followHandoff(ctx, machine, session, p)
 		}
 	}
@@ -1000,10 +1002,7 @@ func (s *Service) resolveLogicalSendModel(ctx context.Context, machine, session 
 		}
 	}
 	purpose := s.conversationModelPurpose(ctx, machine, session)
-	launcher, done, err := s.models().ApplyLogicalSegmentDefault(ctx, purpose, machine, session, a.MachineID, a.Launcher, a.Engine, route.Runtime, route.Channel, a.Model, a.Effort, a.PermissionMode, askedLauncher, askedModel, inherited, p, func(l string) (string, error) {
-		t, err := s.logicalTarget(ctx, a.MachineID, l)
-		return t.Engine, err
-	})
+	launcher, done, err := s.models().ApplyLogicalSegmentDefault(ctx, purpose, machine, session, a.MachineID, a.Launcher, a.Engine, route.Runtime, route.Channel, a.Model, a.Effort, a.PermissionMode, askedLauncher, askedModel, inherited, follows, p, s.segmentEngine(ctx, a.MachineID))
 	if done {
 		return true, err
 	}
@@ -1033,7 +1032,9 @@ func (s *Service) resolveLogicalSendModel(ctx context.Context, machine, session 
 }
 
 func (s *Service) sendOnLogicalPin(ctx context.Context, machine, sid string, p map[string]any, a logwire.Segment, pin models.ModelPick, lang i18n.Lang) error {
-	if err := s.models().ModelPickRefusal(ctx, pin.MachineID, pin.Launcher, lang, true); err != nil {
+	if err := s.models().ModelPickRefusal(ctx, pin.MachineID, pin.Launcher, lang, true); err != nil && s.models().PickWaitsForSwitch(machine, sid, p, pin) {
+		return nil
+	} else if err != nil {
 		return err
 	}
 	if mode, _ := p["permission_mode"].(string); mode == "" {
@@ -1081,194 +1082,6 @@ func (s *Service) fingerprintSegmentTurn(ctx context.Context, params map[string]
 		params["model"] = "" // the launcher's own default, sent as before
 	}
 	return err
-}
-
-// logicalHistoryRef is the Service field that holds the component (Service.branches), made on first use.
-type logicalHistoryRef = atomic.Pointer[logicalhistory.Component]
-
-// logicalHistory is the Service's logical history component. A Service gets it at its first use, a Service a test
-// builds as a literal too, with the empty branch book the Service's own field had before the move.
-func (s *Service) logicalHistory() *logicalhistory.Component {
-	if c := s.branches.Load(); c != nil {
-		return c
-	}
-	c := assembly.NewLogicalHistory(s, s, assembly.LogicalHistoryPorts{
-		CachedFeed: func(conversation string, ids []proto.FeedID) []FeedItem {
-			want := make(map[string]bool, len(ids))
-			for _, id := range ids {
-				want[string(id)] = true
-			}
-			var items []FeedItem
-			s.tasks.mu.Lock()
-			for _, it := range s.tasks.feed[conversation] {
-				if want[it.ID] {
-					items = append(items, it)
-				}
-			}
-			s.tasks.mu.Unlock()
-			return items
-		},
-		Canonical:             s.canonical,
-		ConversationAvailable: s.conversationAvailable,
-		Handoff: func(summary string, recent []prompts.HandoffTurn, partial bool) (json.RawMessage, error) {
-			m := mainHandoff{Summary: summary, Partial: partial}
-			for _, t := range recent {
-				m.Recent = append(m.Recent, struct {
-					Role string `json:"role"`
-					Text string `json:"text"`
-				}{t.Role, t.Text})
-			}
-			return json.Marshal(boundLogicalHandoff(m))
-		},
-		HiddenFromExtension: s.feedHiddenFromExtension,
-		HistoryAnswer:       s.historyCall,
-		HistoryRewound: func(machine, sid string) {
-			s.historyChanged(machine, sid)
-			s.historyWake()
-		},
-		Hub: func() ports.Hub { return s.hub },
-		IsMain: func(ctx context.Context, machine string, sid string) bool {
-			cfg := s.settings(ctx)
-			return sid == cfg.Main && (machine == "" || machine == cfg.mainRouteMachine())
-		},
-		ListedSession:       s.historySession,
-		LogicalChanged:      func() { s.logicalHistory().LogicalChanged() },
-		LogicalConversation: s.physicalLogicalConversation,
-		LogicalRewind: func(ctx context.Context, machine string, call devicewire.NodeCall) (json.RawMessage, bool, error) {
-			return s.logicalCall(context.WithValue(ctx, logicalTransportKey{}, call), machine, call.Method, call.Params)
-		},
-		MissingTranscript: logicalhistory.IsMissingTranscriptErr,
-		PhysicalDevices: func() ports.Devices {
-			return s.logicalHistory().PhysicalDevices()
-		},
-		PresentFeed: func(ctx context.Context, items []FeedItem) {
-			for i, item := range items {
-				items[i] = s.presentFeedItem(ctx, readTaskNotice(item), nil)
-			}
-			s.settleCards(ctx, items)
-			s.fileCards(ctx, items)
-		},
-		RawFeed: s.rawFeed,
-		ReadPhysical: func(ctx context.Context, machine string, method string, params any) (json.RawMessage, error) {
-			return s.logicalPhysical(readOnlyPhysical(ctx), machine, method, params)
-		},
-		Refusal:         logicalRefusal,
-		SupersedeQuotes: s.supersedeQuotes,
-		Supervises:      s.supervises,
-		UnwrittenSegmentReadable: func(ctx context.Context, c *db.LogicalConversation, seg logwire.Segment) bool {
-			return s.logicalHistory().IsUnwrittenSegmentReadable(ctx, c, seg)
-		},
-
-		DeviceLayer:               func() ports.Devices { return s.devs },
-		Epoch:                     func() string { return s.epoch },
-		PhysicalSameMachine:       s.physicalSameMachine,
-		PhysicalAliases:           s.physicalAliases,
-		PhysicalLogicalIndex:      s.physicalLogicalIndex,
-		LogicalCall:               s.logicalCall,
-		LogicalCaller:             s.logicalCaller,
-		NodeRequest:               s.nodeRequest,
-		NodeAnswer:                s.nodeAnswer,
-		NodeEvent:                 s.nodeEvent,
-		Tool:                      s.tool,
-		ModuleRuntime:             func() *modruntime.Runtime { return &s.moduleRuntime },
-		Models:                    s.models,
-		Schedule:                  s.schedule,
-		ActiveSupervisor:          s.activeSupervisor,
-		SupervisionRoleOf:         s.supervisionRoleOf,
-		SupervisionRuntimeRefusal: s.supervisionRuntimeRefusal,
-		ElicitationReachable:      s.elicitationReachable,
-		PendingInteractions:       s.pendingInteractions,
-		SettingsMachineID:         s.settingsMachineID,
-		SegmentsEnabled:           s.segmentsEnabled,
-		GuestOf:                   s.guestOf,
-		Followed:                  s.followed,
-		MachinePhysicallyOffline:  s.machinePhysicallyOffline,
-		ReadNotedSpaces:           s.readNotedSpaces,
-		TrackStrictness: func(ctx context.Context, space string) int {
-			return s.trackPolicy(ctx, space).strictness()
-		},
-		DirectionClearFacts: func(ctx context.Context, id string) (outside, ended, loaded bool) {
-			d, _, loaded := s.directionSnapshot(ctx, id)
-			return d.Outside != nil, d.EndedAt != nil, loaded
-		},
-		LogicalTargetCheck: func(ctx context.Context, machine, launcher string) (supervisionPolicy bool, engine string, err error) {
-			target, err := s.logicalTarget(ctx, machine, launcher)
-			if err != nil {
-				return false, "", err
-			}
-			return target.SupervisionPolicy, target.Engine, nil
-		},
-		UnlistedSessionMissing: func(ctx context.Context, machine, session string, matchPrefix bool) bool {
-			return s.probeUnlistedSession(ctx, machine, session, matchPrefix) == sessionPresenceMissing
-		},
-		FleetInteraction: func(id string) (live proto.Interaction, local bool, graceEnded bool, exists bool) {
-			s.fleet.mu.Lock()
-			p := s.fleet.interactions[id]
-			s.fleet.mu.Unlock()
-			if p == nil {
-				return proto.Interaction{}, false, false, false
-			}
-			return p.ix, p.local != nil, p.graceEnded, true
-		},
-		FleetInteractionLive: func(id string) bool {
-			s.fleet.mu.Lock()
-			_, ok := s.fleet.interactions[id]
-			s.fleet.mu.Unlock()
-			return ok
-		},
-		PersistentOwnerProposal: persistentOwnerProposal,
-		ReservedCardError: func(ix proto.Interaction) error {
-			if reservedCard(ix) {
-				return errReservedCard
-			}
-			return nil
-		},
-		BusError:                 busError,
-		ConversationInputHandoff: convswitch.InputHandoff,
-		RelayReleaseUnstartedTurn: func(id, clientMsgID string) {
-			b := &s.relays
-			b.mu.Lock()
-			if turn, ok := b.ownerTurns[id]; ok && clientMsgID != "" && turn.clientMsgID == clientMsgID && !turn.working {
-				delete(b.ownerTurns, id)
-			}
-			b.mu.Unlock()
-		},
-		QueuedFor:                   s.queuedFor,
-		DrainIfIdle:                 s.drainIfIdle,
-		DrainLogicalInput:           s.drainLogicalInput,
-		WakeRelaysFor:               s.wakeRelaysFor,
-		AdoptLogicalSwitchSource:    s.adoptLogicalSwitchSource,
-		AdvanceLogicalSwitch:        s.advanceLogicalSwitch,
-		AfterLogicalSwitchCancel:    s.afterLogicalSwitchCancel,
-		ExpireLogicalSwitch:         s.expireLogicalSwitch,
-		LogicalSwitchTail:           s.logicalSwitchTail,
-		LogicalSwitchRejectedNotice: s.logicalSwitchRejectedNotice,
-		HistoryWake:                 s.historyWake,
-		HistorySignal:               s.historySignal,
-		PublishSoon:                 s.publishSoon,
-		AppendFeedItem:              s.appendFeedItem,
-		SetSessions:                 s.setSessions,
-		SetSessionsFromNode:         s.setSessionsFromNode,
-		InOrder:                     s.inOrder,
-		ForgetSearchRefusals: func() {
-			if search := s.search.Load(); search != nil {
-				search.ForgetRefusals()
-			}
-		},
-		PhysicalCall: s.logicalHistoryPhysicalCall,
-		Now: func() time.Time {
-			if s.logicalInputClock != nil {
-				return s.logicalInputClock()
-			}
-			return time.Now()
-		},
-	}, logicalhistory.WithPendingInteractions(s.pendingInteractionsForSession),
-		logicalhistory.WithOpenPlanIDs(s.openPlanIDsForSession),
-		logicalhistory.WithReplyMarks(s.mainBackgroundFolded, func(ctx context.Context) bool {
-			return s.settings(ctx).mainBackgroundToNotifications()
-		}))
-	s.branches.CompareAndSwap(nil, c)
-	return s.branches.Load()
 }
 
 // Tool is the assistant's assistant.tool entry point: the component first establishes logical authority, then runs

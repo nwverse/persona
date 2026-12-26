@@ -27,6 +27,7 @@ import (
 	"github.com/nwverse/persona/server/internal/hub/publicshare"
 	"github.com/nwverse/persona/server/internal/hub/sessioncache"
 	"github.com/nwverse/persona/server/internal/hub/taskcaps/phonefallback"
+	"github.com/nwverse/persona/server/internal/hub/updateprogram"
 	"github.com/nwverse/persona/server/internal/hubedge"
 	"github.com/nwverse/persona/server/internal/identity"
 	recoveryops "github.com/nwverse/persona/server/internal/operations/recovery"
@@ -77,7 +78,7 @@ type Hub struct {
 	// quiesce and assistantProc pause the hub's own writers for a Web
 	// development snapshot (quiesce.go).
 	quiesce       writeQuiescer
-	assistantProc assistantGate
+	assistantProc updateprogram.AssistantGate
 	healthMon     healthMonitor // readiness & four-threshold self-heal circuit (#18578)
 	// deviceFinishes: device sessions that ended while a snapshot paused
 	// writes, written on resume (devicesessions.go).
@@ -319,21 +320,22 @@ func Run(ctx context.Context, b update.Build) error {
 	claimInherited() // before anything can start a process: runHub starts the manager before it listens (listen.go)
 	logger := log.New(os.Stderr, "", log.LstdFlags)
 	// An update that keeps failing goes back before anything else can fail, the config included (selfupdate.go).
-	boot := newUpdater(&Hub{build: b, version: b.Version, logger: logger})
-	updating, err := boot.boot()
+	boot := newPreHubBoot(b, logger, nil)
+	updating, err := boot.Recover()
 	if err != nil {
 		return fmt.Errorf("update recovery: %w", err)
 	}
-	cfg, err := boot.loadStartupConfig()
+	controlled := boot.ControlledBoot()
+	cfg, err := loadStartupConfig(controlled)
 	if err != nil {
-		if boot.controlledBoot != nil {
-			return boot.failedControlledStart(*boot.controlledBoot, err)
+		if controlled != nil {
+			return boot.FailedControlledStart(*controlled, err)
 		}
 		return err
 	}
-	err = runConfigured(ctx, b, cfg, updating, nil, boot.controlledBoot)
-	if err != nil && boot.controlledBoot != nil {
-		return boot.failedControlledStart(*boot.controlledBoot, err)
+	err = runConfigured(ctx, b, cfg, updating, nil, controlled)
+	if err != nil && controlled != nil {
+		return boot.FailedControlledStart(*controlled, err)
 	}
 	return err
 }

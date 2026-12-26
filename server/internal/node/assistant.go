@@ -162,16 +162,12 @@ type assistantProc struct {
 	procKey string
 	// turnRecovery belongs to the turn currently answering on this process. A newer request may cancel the
 	// conversation-map entry, but must not rewrite this older turn's retry budget before its result arrives.
-	turnRecovery *assistantTurnRecovery
-	// instructions is the digest of the CLAUDE.md / AGENTS.md in cwd when it started (instructionsDigest): the agent
-	// reads them only at start, so once the hub rewrites them (new prompts, assistant.prepare) the next idle message
-	// resumes the conversation in a fresh process (instructionsStale).
-	instructions  string
+	turnRecovery  *assistantTurnRecovery
 	catalogDigest string // startup snapshot, protected by mu
 	mcpRevision   string // the prepared MCP configuration read at process startup
 	// noAskSkills and noAsk: the assistant's skills its no-ask rules came from (--allowedTools, assistantTools) and what
 	// those rules were (assistantskills.NoAskKey) when it started: they too are read only at start, so once a granted
-	// skill comes, changes or goes, the next idle message resumes it in a fresh process (instructionsStale).
+	// skill comes, changes or goes, the next idle message resumes it in a fresh process (noAskStale).
 	noAskSkills, noAsk string
 	canBypass          bool // started with --permission-mode bypassPermissions: only then can it switch there (needsRestartFor)
 	busy               bool
@@ -1266,9 +1262,8 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		execution.Fingerprint = "launcher-default"
 	}
 	execution.IsMain = isMain && guest == nil
-	isSupervision, adoptedSupervision := resume && ctx.Value(supervisionDeliveryKey{}) == true, false
+	isSupervision := resume && ctx.Value(supervisionDeliveryKey{}) == true
 	execution.supervision = isSupervision
-	requestedFollows, requestedSource := execution.FollowsSetting, execution.Source
 	protected := strictProtectedExecution(execution) || n.recoveryProtected(id)
 	if recovery == nil && id != "" && protected {
 		// Discard a pre-upgrade fallback hold/marker. The manager's current model choice is authoritative,
@@ -1309,7 +1304,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		execution.SessionProfile = assistantwire.SessionProfileRouter
 	}
 	if guest != nil || visitor {
-		execution.SupervisionInstructions = ""
+		execution.FixedInstructions, execution.SupervisionInstructions = "", ""
 		execution.SupervisionRole = assistantwire.SupervisionRoleNone
 		execution.StyleInstructions, execution.SystemPrompt, execution.SessionProfile = "", "", assistantwire.SessionProfileDefault
 		if visitor {
@@ -1390,6 +1385,20 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	if len(files) > 0 {
 		// An empty cwd would let a new send adopt a spare in any directory. Require the directory that was checked.
 		cwd = fileCwd
+	}
+	{
+		isolated := guest != nil || visitor
+		prepCwd := cmp.Or(cwd, fileCwd)
+		fixed, _ := nodeassistant.ReadPreparedInstructions(prepCwd, agent != "claude")
+		sup := execution.SupervisionInstructions
+		if !isolated && execution.IsMain && execution.Origin != originInbox && execution.External == nil && !n.preparedPrompt(prepCwd).direct {
+			sup = nodekit.GuidedMainPolicy(prepCwd, n.preparedPrompt(prepCwd).guidedReference, execution.SupervisionRole, sup)
+		}
+		eff, next, frozen := nodeassistant.ResolveExecutionOpening(resume, st.Opening, isolated, nodeassistant.NewOpeningInputs(
+			fixed, sup, execution.SupervisionRole, execution.StyleInstructions, execution.SystemPrompt,
+		))
+		execution.FixedInstructions, execution.SupervisionInstructions, execution.SupervisionRole, execution.StyleInstructions, execution.SystemPrompt = eff.Parts()
+		execution.OpeningFrozen, execution.opening = frozen, next
 	}
 	var p *assistantProc
 	var preStateWritten, spawnedHere bool
@@ -1656,11 +1665,11 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 			}
 		}
 	}
-	// Pin only a process this send can actually retain. A restart for tools, permissions, instructions, categories or recovery must
+	// Pin only a process this send can actually retain. A restart for tools, permissions, categories or recovery must
 	// use the manager's current revision, never the old process's binding in a new process.
 	categoriesStale := guest == nil && n.categoriesStale(p, cwd)
-	instructionsStale := p != nil && (p.instructionsStale() || p.agent == "claude" && p.mcpRevision != n.preparedMCPMounts(cwd).Revision)
-	if proto.IsExternalLauncher(launcher) && p != nil && p.alive() && !otherTools && !mcpSchemaStale && !restartForRecovery && !p.needsRestartFor(want) && !instructionsStale && !categoriesStale {
+	noAskStale := p != nil && (p.noAskStale() || p.agent == "claude" && p.mcpRevision != n.preparedMCPMounts(cwd).Revision)
+	if proto.IsExternalLauncher(launcher) && p != nil && p.alive() && !otherTools && !mcpSchemaStale && !restartForRecovery && !p.needsRestartFor(want) && !noAskStale && !categoriesStale {
 		execution = pinExternalExecution(p, launcher, execution)
 	}
 	writePolicyStale := false
@@ -1675,18 +1684,18 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		}
 		writePolicyStale = !p.writeLaunchPolicy.Equal(launchPolicy)
 	}
-	if !keepSettings && p != nil && !otherTools && !mcpSchemaStale && !restartForRecovery && !p.needsRestartFor(want) && !instructionsStale && !categoriesStale && !writePolicyStale && !n.toolSearchStale(p) {
+	if !keepSettings && p != nil && !otherTools && !mcpSchemaStale && !restartForRecovery && !p.needsRestartFor(want) && !noAskStale && !categoriesStale && !writePolicyStale && !n.toolSearchStale(p) {
 		n.liveSwitch(ctx, p, launcher, execution) // L0: only the model or effort changed, into the running process
 	}
 	executionChanged := p != nil && (p.launcher != launcher || p.fingerprint != n.executionFingerprint(launcher, execution) || n.tuiEffortStale(p, execution))
-	if p != nil && (!p.alive() || executionChanged || p.needsRestartFor(want) || instructionsStale || mcpSchemaStale || otherTools || n.toolSearchStale(p) || categoriesStale || writePolicyStale) {
+	if p != nil && (!p.alive() || executionChanged || p.needsRestartFor(want) || noAskStale || mcpSchemaStale || otherTools || n.toolSearchStale(p) || categoriesStale || writePolicyStale) {
 		// What makes it stale, read before anything below stops it: logged only if it is replaced.
 		var stale nodekit.RestartWhy
 		stale.When(!p.alive(), "dead")
 		stale.When(executionChanged, "execution")
 		stale.When(p.needsRestartFor(want), "mode")
 		stale.When(mcpSchemaStale, "mcp_schema")
-		stale.When(instructionsStale, "instructions")
+		stale.When(noAskStale, "no_ask")
 		stale.When(otherTools, "tools")
 		stale.When(n.toolSearchStale(p), "tool_search")
 		stale.When(categoriesStale, "categories")
@@ -1717,30 +1726,12 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		sameRoleRevision := prompts.SameRolePolicyRevision(p.model.SupervisionInstructions, execution.SupervisionInstructions, p.model.SupervisionRole, execution.SupervisionRole)
 		roleChanged := policyChanged && !sameRoleRevision && !(execution.SupervisionRole != assistantwire.SupervisionRoleNone && nodeassistant.FirstRegistrationBaseline(p.model.SupervisionRole, p.model.SupervisionInstructions))
 		styleWas := p.model.StyleInstructions
-		// A compaction is work of its own that sets neither p.busy nor a task inventory (the compaction's init is
-		// deliberately not a turn, see the system/init reader below). Count it here so a restart condition that
-		// would replace the process (stale instructions, start-only permission mode, stale tool search, execution
-		// change) keeps the compacting process: the message is written to it and Claude Code queues it behind the
-		// compaction, as the existing keep-and-wait path for busy turns does. Killing the compacting process instead
-		// leaves session.compaction=running on the replacement, which carries no compaction flags (#21579).
+		// Protect active compaction, turns, background tasks, and subagents from replacement (#21579).
 		active := p.busy || len(p.tasks) > 0 || runningSubagent || p.compacting || p.manual || p.releaseCompaction
-		if originChanged || visitorChanged {
-			// The old built-in policy must also survive compactions and accepted or queued input that has not started a turn.
+		if originChanged || visitorChanged || categoriesStale || writePolicyStale || proto.IsExternalLauncher(p.launcher) || proto.IsExternalLauncher(launcher) {
 			active = p.workingLocked() || runningSubagent
-		}
-		if categoriesStale || writePolicyStale {
-			// Do not interrupt active compactions or accepted/queued input when recycling for PERSONA_CATEGORIES.
-			active = p.workingLocked() || runningSubagent
-		}
-		if proto.IsExternalLauncher(p.launcher) || proto.IsExternalLauncher(launcher) {
-			active = p.workingLocked() || runningSubagent // compactions and accepted/unacknowledged queued input also belong to this process
 		}
 		if otherTools {
-			// A round's process is not replaced for its tools while anything in it would be lost (workingLocked): also
-			// a compaction, the user's included, which sets no busy flag, and a message Claude Code queued or started.
-			// It is what superviseRound calls busy, so a round it keeps as busy joins this process, as its answer says:
-			// also one kept because the process did not settle while stopSettled waited (it printed all along), which
-			// may have gone quiet by now. A round kept for another reason (no anchor) needs every tool like any message.
 			active = p.workingLocked() || runningSubagent || joins
 		}
 		if roleChanged && p.cx != nil && !p.busy && !p.compacting && !p.manual && !turnRunning && !pendingAsks && !slices.ContainsFunc(p.written, p.holdsLocked) && !(otherTools && joins) {
@@ -1825,31 +1816,21 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 				p.retiring.Store(true)
 				p.mu.Unlock()
 				n.logf("assistant %s: a supervision round's process is still working: the message goes in on the round's tools, and the process is let go once it settled", short(id))
-			} else if sameRoleRevision && recovery == nil {
-				// Only the supervision-policy prose changed for the same role (e.g. after a hub upgrade): deliver into
-				// the live process without blocking on background work, and recycle the process once it settles.
+			} else if (sameRoleRevision || restyled) && recovery == nil {
+				// Deliver on the active process and recycle once settled.
 				p.mu.Lock()
 				p.retire = true
 				p.retiring.Store(true)
 				p.mu.Unlock()
 				n.settleSoon(p)
-				n.logf("assistant %s: supervision policy text revised for the same role (%s) while active: the message goes in, and the process is let go once it settled", short(id), execution.SupervisionRole)
-			} else if restyled && recovery == nil {
-				// Only the tone card changed: as a same-role revision, the message goes in on the card the process
-				// runs, and the process is let go once it settled, so the next message starts on the new card.
-				p.mu.Lock()
-				p.retire = true
-				p.retiring.Store(true)
-				p.mu.Unlock()
-				n.settleSoon(p)
-				n.logf("assistant %s: tone card changed while active: the message goes in, and the process is let go once it settled", short(id))
+				n.logf("assistant %s: supervision/style revised while active: message delivered, retiring once settled", short(id))
 			}
 			// Answering, or running background tasks a new process would kill: the message goes to this process on
 			// what it runs, and the switch waits for the first message after it is idle. Refusing it left the user
 			// unable to send while the conversation kept starting tasks (#1554).
 			p.mu.Lock()
-			adoptedSupervision = p.model.supervision
 			launcher, execution = p.launcher, p.model
+			execution.opening = nil // active process kept its prior opening; defer any post-compaction refresh until replacement
 			if p.needsRestartForLocked(mode) {
 				mode = "" // start-only: noted as applied, it would never get its new process
 			}
@@ -1899,16 +1880,10 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 			}
 		}
 	}
-	// Carry origin and supervision decisions past model recovery or busy process adoption.
+	// Carry origin and supervision identity past model recovery or busy process adoption.
 	execution.Origin, execution.OriginKnown, execution.supervision = origin, originKnown || execution.OriginKnown, isSupervision
-	if adoptedSupervision && !isSupervision {
-		execution.FollowsSetting, execution.Source = requestedFollows, requestedSource
-	}
 	// Display the explicit effort or the one folded into the model ID without sending it twice.
 	noteEffort := cmp.Or(effort, modelswitch.FoldedSpecEffort(execution.Execution))
-	if execution.supervision {
-		noteEffort = ""
-	}
 	fresh := p == nil
 	if fresh {
 		if err := preDeliveryErr(); err != nil {
@@ -1924,13 +1899,12 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	}
 	if p != nil {
 		p.mu.Lock()
-		if !execution.supervision {
-			if p.model.supervision {
-				p.model.supervision = false
-				p.model.FollowsSetting, p.model.Source = execution.FollowsSetting, execution.Source
-			}
-		} else if !p.workingLocked() {
+		// The flag records the process's current delivery identity for busy/cancel and recovery protection; it never
+		// changes the conversation's persisted model or effort.
+		if execution.supervision && !p.workingLocked() {
 			p.model.supervision = true
+		} else if !execution.supervision {
+			p.model.supervision = false
 		}
 		p.mu.Unlock()
 	}
@@ -2957,19 +2931,19 @@ func (n *Node) forgetLostTasks(id string, told []string) {
 	})
 }
 
+func (p *assistantProc) noAskStale() bool {
+	return nodeassistant.NoAskStale(p.agent, p.cwd, p.noAskSkills, p.noAsk)
+}
+
 func (n *Node) persistAssistantSendMetadata(id, launcher, cwd string, execution modelExecution, fromRecovery, resume, hasInput bool) {
 	n.state.updateOrCreate(id, sessionState{}, func(st *sessionState) bool {
 		cwd := cmp.Or(cwd, st.Cwd)
-		// A supervision turn borrows this process, not the owner's saved model or profile.
-		if execution.supervision && st.Launcher != "" {
-			launcher, execution.ConfigDir, execution.Source, execution.FollowsSetting = st.Launcher, st.ConfigDir, st.ModelSource, st.FollowsSetting
-			execution.Model, execution.Fingerprint, execution.Effort, execution.PersistedModel = st.Model, st.ModelFingerprint, st.ModelEffort, true
-		}
 		launcherChanged := st.Launcher != launcher
 		modelChanged := !fromRecovery && (st.Model != execution.Model || st.ModelFingerprint != execution.Fingerprint ||
 			st.ModelEffort != execution.Effort || st.ModelFromRecovery && !execution.PersistedModel)
 		awaitingInput := !resume && !hasInput && !st.AwaitingFirstMessage
-		if !launcherChanged && !modelChanged && !awaitingInput && st.Cwd == cwd &&
+		mergedOpening := nodeassistant.PersistOpening(st.Opening, execution.opening, st.Guest != nil || execution.Visitor || st.Visitor)
+		if !launcherChanged && !modelChanged && !awaitingInput && st.Cwd == cwd && st.Opening.Equal(mergedOpening) &&
 			st.Origin == execution.Origin && st.OriginKnown == execution.OriginKnown && (st.Visitor || !execution.Visitor) && st.ModelSource == execution.Source &&
 			st.IsMain == execution.IsMain && st.IsLeader == execution.IsLeader && st.MainCompactWindow == execution.MainCompactWindow &&
 			st.ConfigDir == execution.ConfigDir && st.FollowsSetting == execution.FollowsSetting &&
@@ -2993,6 +2967,7 @@ func (n *Node) persistAssistantSendMetadata(id, launcher, cwd string, execution 
 		st.SupervisionInstructions = execution.SupervisionInstructions
 		st.SupervisionRole = execution.SupervisionRole
 		st.StyleInstructions, st.SystemPrompt = execution.StyleInstructions, execution.SystemPrompt
+		st.Opening = mergedOpening
 		if execution.IsRouter() {
 			st.SessionProfile = string(assistantwire.SessionProfileRouter)
 		}
@@ -3050,7 +3025,7 @@ func (n *Node) assistantSessionsIn(pass *codexListPass) []proto.Session {
 			queued = nodeassistant.W122QueueTexts(p.queuedLocked()) // typed while it works and not taken yet (assistant_queue.go)
 		}
 		liveTasks := p.backgroundTaskDetailsLocked()
-		procModel, procSupervision := p.model.Model, p.model.supervision
+		procModel := p.model.Model
 		p.mu.Unlock()
 		if !busy {
 			if st, ok := n.state.get(p.id); ok && st.AwaitingFirstMessage {
@@ -3124,8 +3099,10 @@ func (n *Node) assistantSessionsIn(pass *codexListPass) []proto.Session {
 			s.Capabilities.QueueEdit = proto.Bool(true)
 			s.Capabilities.QueueSendNow = proto.Bool(true)
 		}
-		st, hasState := n.state.get(p.id)
-		runtimeextras.ApplyIdleSupervisionSessionMask(&s, procSupervision, busy, p.launcher, procModel, hasState, st.Launcher, cmp.Or(n.pickedModel(p.id), st.Model))
+		if s.RequestedModel == nil {
+			requestedModel := procModel
+			s.RequestedModel = &requestedModel
+		}
 		out = append(out, s)
 	}
 	return out

@@ -38,7 +38,7 @@ import { Button, cx, EASE, IconButton, Loading, Menu, Pill, toast, useMenu } fro
 import { askConfirm } from "../ui/confirm";
 import { Icon } from "../ui/icons";
 import { NARROW, useMedia } from "../ui/media-query";
-import { Empty } from "./assistant/parts";
+import { Empty } from "./assistant/empty";
 import { lazyDialog, lazyOverlay } from "./LazyOverlay";
 import type { PendingComputer } from "./machines/AddComputer";
 import {
@@ -191,6 +191,14 @@ export function Machines({ onToggleSidebar }: { onToggleSidebar: () => void }) {
       toast(t("machines.reconnect_failed", { error: errorText(e) }), "error");
     }
   }, []);
+
+  // a rented computer may be powered off, where asking it to reconnect does nothing: its sheet has what brings it back
+  const cloudBindings = useRef(cloud);
+  cloudBindings.current = cloud;
+  const bringBack = useCallback((id: string) => {
+    if (bindingOf(cloudBindings.current, id)) openAlert(id, "offline");
+    else void reconnect(id);
+  }, [openAlert, reconnect]);
 
   // It is mine / Not mine for a computer waiting to be confirmed; the hub's next machines push shows the result.
   // Not mine / Remove asks first in the app's dialog (#18014, HIG-058): it ends the pairing at once, with no Undo.
@@ -371,7 +379,7 @@ export function Machines({ onToggleSidebar }: { onToggleSidebar: () => void }) {
                 route={routeText(m, machines)}
                 canAdd={canAdd}
                 answering={answering === m.id}
-                onReconnect={reconnect}
+                onReconnect={bringBack}
                 onAnswer={answer}
                 onAddAgain={addAgain}
                 managerOffline={offlineManagerOf(roster, m)?.name}

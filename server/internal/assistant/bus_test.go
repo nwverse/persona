@@ -37,13 +37,13 @@ func TestRoutesAreTheWireOnes(t *testing.T) {
 				r != "GET /api/v1/recordings/{id}/artifacts" && r != "GET /api/v1/recordings/{id}/artifacts/{n}"
 		})
 	}
-	if !s.healthOn() { // the Health module's routes likewise (health_layer.go); Tell Health and workouts stay in the core
+	if !s.healthOn() { // legacy Health module retired; compat routes are intercepted by serveHealthCompat in CLAIMED, while permanent history and workouts routes stay in Core
 		want = slices.DeleteFunc(want, func(r string) bool {
-			// Every /health route is the module's except the core's own Tell Health (assistant/healthtell) and workout
-			// upload (assistant/workouts); the archive routes (assistantwire/health_intake.go) go with the module too.
 			_, path, _ := strings.Cut(r, " ")
-			return strings.HasPrefix(path, "/api/v1/assistant/health/") &&
-				path != "/api/v1/assistant/health/tell" && path != "/api/v1/assistant/health/workouts"
+			if path == "/api/v1/assistant/health/workouts" || strings.HasPrefix(path, "/api/v1/assistant/health/history/") {
+				return false
+			}
+			return strings.HasPrefix(path, "/api/v1/assistant/health/") || path == "/api/v1/extensions/-health-intake/-/image/{token}"
 		})
 	}
 	if _, bundled := builtinext.LookupProgram("weekly-review"); !bundled {

@@ -38,7 +38,6 @@ import {
   imageOf,
   isCompactCommand,
   isProcessAlive,
-  isSupervisionUserText,
   lastText,
   loadBackgroundShells,
   loadBlobImage,
@@ -600,28 +599,24 @@ export function createOpencodeCompanion(options = {}) {
     return catalogFlight
   }
 
-  function applyConfigOptions(s, configOptions, { preserveMode = false, preserveModel = false, preserveEffort = preserveModel, allowDirtyModel = false, allowDirtyEffort = allowDirtyModel } = {}) {
+  function applyConfigOptions(s, configOptions, { preserveMode = false } = {}) {
     if (!Array.isArray(configOptions)) return
-    const keepModel = preserveModel || Boolean(s.temporaryModel) || (!allowDirtyModel && Boolean(s.tempModelDirty))
-    const keepEffort = preserveEffort || Boolean(s.temporaryModel) || (!allowDirtyEffort && Boolean(s.tempModelDirty))
     const { models: acpModels, currentModel } = parseAcpModelOptions(configOptions)
-    if (currentModel && !keepModel) s.model = currentModel
+    if (currentModel) s.model = currentModel
     const { configId: effortConfigId, currentEffort, efforts: acpEfforts } = parseAcpEffortOptions(configOptions)
-    if (!keepEffort) {
-      if (effortConfigId) {
-        const effortOpt = configOptions.find((c) => c && c.id === effortConfigId)
-        s.configOptionsKnown = true
-        s.effortConfigId = effortConfigId
-        s.acpEfforts = acpEfforts
-        s.effortOptionsKnown = Array.isArray(effortOpt?.options)
-        s.effort = currentEffort
-      } else if (currentModel || acpModels.length > 0) {
-        s.configOptionsKnown = true
-        s.effortConfigId = ''
-        s.acpEfforts = []
-        s.effortOptionsKnown = false
-        s.effort = ''
-      }
+    if (effortConfigId) {
+      const effortOpt = configOptions.find((c) => c && c.id === effortConfigId)
+      s.configOptionsKnown = true
+      s.effortConfigId = effortConfigId
+      s.acpEfforts = acpEfforts
+      s.effortOptionsKnown = Array.isArray(effortOpt?.options)
+      s.effort = currentEffort
+    } else if (currentModel || acpModels.length > 0) {
+      s.configOptionsKnown = true
+      s.effortConfigId = ''
+      s.acpEfforts = []
+      s.effortOptionsKnown = false
+      s.effort = ''
     }
     const modeOpt = configOptions.find((c) => c && (c.id === 'mode' || c.category === 'mode'))
     if (!preserveMode) {
@@ -700,7 +695,8 @@ export function createOpencodeCompanion(options = {}) {
 
   async function database(forceRetry = false) {
     if (db) return db
-    if (!forceRetry && dbFailedAt && now() - dbFailedAt < 60_000) return null
+    // One that is not there yet costs nothing to look for: OpenCode makes it with its first session.
+    if (!forceRetry && dbFailedAt && !dbMissing && now() - dbFailedAt < 60_000) return null
     try {
       const opened = await openDb()
       if (opened) {
@@ -716,9 +712,10 @@ export function createOpencodeCompanion(options = {}) {
         dbMissing = false
       }
     } catch (err) {
+      const missed = dbMissing
       dbFailedAt = now()
       dbMissing = isDbNotFoundError(err)
-      log(`persona: opencode db: ${err.message}`)
+      if (!missed || !dbMissing) log(`persona: opencode db: ${err.message}`)
     }
     return db ?? null
   }
@@ -832,43 +829,17 @@ export function createOpencodeCompanion(options = {}) {
       const rows = await queryRowsStrict('select id, seq, type, data, time_updated from session_message where session_id = ? order by seq', id)
       const hydrated = await hydrateSessionParts(queryRowsStrict, id, rows.map(fromRow), () => hasSessionPartTable(true), { wholeSession: true })
       let userOrdinal = 0
-      let supTurn = false
-      let ownerModel = ''
-      let hasSupervision = false
-      let trailingSupervision = false
-      let trailingSupervisionModel = ''
       const all = []
       const msgs = []
       for (let i = 0; i < rows.length; i++) {
         const r = rows[i]
         const msg = hydrated[i]
         msgs.push({ ...msg, seq: r.seq })
-        if (msg.type === 'user' && !(!(msg.files?.length) && isCompactCommand(msg.text))) {
-          userOrdinal++
-          supTurn = isSupervisionUserText(msg.text || '')
-        } else if (msg.type === 'assistant') {
-          const m = msg.model?.providerID && msg.model?.id
-            ? `${msg.model.providerID}/${msg.model.id}`
-            : (msg.model?.id || '')
-          if (m) {
-            if (supTurn) {
-              hasSupervision = true
-              trailingSupervision = true
-              trailingSupervisionModel = m
-            } else {
-              ownerModel = m
-              trailingSupervision = false
-              trailingSupervisionModel = ''
-            }
-          }
-        }
+        if (msg.type === 'user' && !(!(msg.files?.length) && isCompactCommand(msg.text))) userOrdinal++
         all.push(...messageItems(msg, r.seq, { clientMsgIdFor, userOrdinal }))
       }
       const toSeq = rows.at(-1)?.seq ?? 0
       const lastAssistant = [...msgs].reverse().find((m) => m.type === 'assistant')
-      const lastModel = lastAssistant?.model?.providerID && lastAssistant?.model?.id
-        ? `${lastAssistant.model.providerID}/${lastAssistant.model.id}`
-        : (lastAssistant?.model?.id || parseSessionModelJson(meta.model))
       const rawRevert = meta.revert ? String(meta.revert) : ''
       const revertHash = rawRevert ? `:r${createHash('sha256').update(rawRevert).digest('hex').slice(0, 8)}` : ''
       return {
@@ -879,11 +850,9 @@ export function createOpencodeCompanion(options = {}) {
         revert: appendRevertKey('', id, rawRevert),
         rawRevert,
         lastText: lastText(msgs),
-        model: ownerModel || (!hasSupervision ? lastModel : ''),
-        ownerModel,
-        hasSupervision,
-        trailingSupervision,
-        trailingSupervisionModel,
+        model: lastAssistant?.model?.providerID && lastAssistant?.model?.id
+          ? `${lastAssistant.model.providerID}/${lastAssistant.model.id}`
+          : (lastAssistant?.model?.id || parseSessionModelJson(meta.model)),
         tokens: contextTokens(lastAssistant),
         hasAssistant: !!lastAssistant,
         userCount: userOrdinal,
@@ -903,12 +872,6 @@ export function createOpencodeCompanion(options = {}) {
     const qualifiedModel = mapped.provider && mapped.model
       ? `${mapped.provider}/${mapped.model}`
       : (mapped.model || parseSessionModelJson(meta.model))
-    const ownerQualified = mapped.ownerProvider && mapped.ownerModel
-      ? `${mapped.ownerProvider}/${mapped.ownerModel}`
-      : mapped.ownerModel
-    const trailingSupQualified = mapped.trailingSupervisionProvider && mapped.trailingSupervisionModel
-      ? `${mapped.trailingSupervisionProvider}/${mapped.trailingSupervisionModel}`
-      : mapped.trailingSupervisionModel
     return {
       meta,
       items: mapped.items,
@@ -917,11 +880,7 @@ export function createOpencodeCompanion(options = {}) {
       revert: appendRevertKey('', id, rawRevert),
       rawRevert,
       lastText: mapped.lastText,
-      model: ownerQualified || (!mapped.hasSupervision ? qualifiedModel : ''),
-      ownerModel: ownerQualified,
-      hasSupervision: mapped.hasSupervision,
-      trailingSupervision: Boolean(mapped.trailingSupervision),
-      trailingSupervisionModel: trailingSupQualified || '',
+      model: qualifiedModel,
       tokens: mapped.tokens,
       hasAssistant: mapped.hasAssistant,
       userCount: mapped.userCount,
@@ -945,10 +904,7 @@ export function createOpencodeCompanion(options = {}) {
       for (const native of chain) {
         const ordinalBase = users
         const data = await readDbItems(native, clientMsgIdFor && ((ordinal, text) => clientMsgIdFor(ordinal + ordinalBase, text)))
-        if (!data) {
-          if (native === id && !isGiven(id)) return null
-          continue
-        }
+        if (!data) continue
         const items = data.items.map((it) => {
           const seq = (Number(it.seq) || 0) + offset
           const index = String(it.id ?? '').split('#')[1] ?? '0'
@@ -957,21 +913,14 @@ export function createOpencodeCompanion(options = {}) {
         if (!merged) {
           merged = { ...data, items, segments: [{ native, offset, toSeq: data.toSeq }], messages: data.messages ? [...data.messages] : undefined }
         } else {
+          if (!(data.meta.time_updated < merged.meta.time_updated)) merged.meta = data.meta // the newest, as it is listed (named)
           merged.items.push(...items)
           merged.segments.push({ native, offset, toSeq: data.toSeq })
           if (merged.messages && data.messages) merged.messages.push(...data.messages)
           if (data.partsByMessage && merged.partsByMessage) for (const [key, value] of data.partsByMessage) merged.partsByMessage.set(key, value)
           if (data.lastText) merged.lastText = data.lastText
-          if (data.ownerModel) merged.ownerModel = data.ownerModel
-          if (data.hasSupervision) merged.hasSupervision = true
-          if (data.ownerModel) merged.model = data.ownerModel
-          else if (!data.hasSupervision && data.model) merged.model = data.model
-          if (data.hasAssistant) {
-            merged.hasAssistant = true
-            merged.tokens = data.tokens
-            merged.trailingSupervision = Boolean(data.trailingSupervision)
-            merged.trailingSupervisionModel = data.trailingSupervisionModel || ''
-          }
+          if (data.model) merged.model = data.model
+          if (data.hasAssistant) { merged.hasAssistant = true; merged.tokens = data.tokens }
           merged.userCount = (merged.userCount ?? 0) + (data.userCount ?? 0)
         }
         offset += data.toSeq
@@ -1024,10 +973,7 @@ export function createOpencodeCompanion(options = {}) {
     try {
       for (const native of chain) {
         const meta = await readDbSessionSnapshotMeta(native)
-        if (!meta) {
-          if (native === id && !isGiven(id)) return null
-          continue
-        }
+        if (!meta) continue
         found = true
         toSeq += meta.toSeq
         revert = appendRevertKey(revert, native, meta.revert)
@@ -1041,11 +987,18 @@ export function createOpencodeCompanion(options = {}) {
 
   // ---- live session state ----
 
-  // rows of OpenCode's sessions, a visitor's conversation under the id it was given.
+  // rows of OpenCode's sessions, newest first, as conversations: one that has had several native sessions is its newest
+  // row, under its own id and with the time it began.
   function named(rows) {
-    const given = new Map()
-    for (const id of policyStore.absorbed().values()) if (isGiven(id)) given.set(policyStore.chainOf(id)[1], id)
-    return given.size ? rows.map((r) => (given.has(r.id) ? { ...r, id: given.get(r.id) } : r)) : rows
+    const absorbed = policyStore.absorbed()
+    if (!absorbed.size) return rows
+    const byId = new Map()
+    for (const r of rows) {
+      const id = absorbed.get(r.id) ?? r.id, newest = byId.get(id)
+      if (!newest) byId.set(id, { ...r, id })
+      else if (r.time_created < newest.time_created) newest.time_created = r.time_created
+    }
+    return [...byId.values()]
   }
 
   function createLiveState(id, cwd, { assistant = false, title = '', model = '', mode = 'default', effort = '', startedByPersona = false, liveMode = false } = {}) {
@@ -1064,9 +1017,6 @@ export function createOpencodeCompanion(options = {}) {
       memoryDir: '',
       startedByPersona,
       loadedGeneration: 0,
-      tempModelDirty: false,
-      dirtyTempModel: '',
-      dirtyTempEffort: '',
       worker: null,
       processFailure: false,
       interruptVersion: 0,
@@ -1235,7 +1185,7 @@ export function createOpencodeCompanion(options = {}) {
         rt.sessionsChanged()
         break
       case 'session_info_update': {
-        if (typeof upd.title === 'string' && upd.title.trim()) {
+        if (typeof upd.title === 'string' && upd.title.trim() && !s.renamed) {
           s.title = upd.title.trim()
           rt.sessionsChanged()
         }
@@ -1414,41 +1364,6 @@ export function createOpencodeCompanion(options = {}) {
     return rows
   }
 
-  async function supervisionNativeSessionIds(d) {
-    const ids = new Set()
-    const kind = schemaKind || await detectSchema()
-    if (!d || !kind) return ids
-    try {
-      if (kind === 'v2') {
-        for (const r of d.all(`select distinct session_id from session_message where type = 'user' and data like '%persona-context%' and data like '%supervision%'`)) {
-          if (r?.session_id) ids.add(r.session_id)
-        }
-        if (await hasSessionPartTable(false)) {
-          for (const r of d.all(`select distinct session_id from session_part where data like '%persona-context%' and data like '%supervision%'`)) {
-            if (r?.session_id) ids.add(r.session_id)
-          }
-        }
-      } else if (kind === 'v1') {
-        for (const r of d.all(`select distinct session_id from part where data like '%persona-context%' and data like '%supervision%'`)) {
-          if (r?.session_id) ids.add(r.session_id)
-        }
-      }
-    } catch {}
-    return ids
-  }
-
-  async function dbRowOwnerModel(r, supNativeIds) {
-    const rawModel = parseSessionModelJson(r.model)
-    if (!rawModel || !supNativeIds || supNativeIds.size === 0) return rawModel
-    const chain = policyStore.chainOf(r.id)
-    if (!chain.some((nativeId) => supNativeIds.has(nativeId))) return rawModel
-    try {
-      const data = await readChainItems(r.id)
-      if (data) return data.model || ''
-    } catch {}
-    return rawModel
-  }
-
   async function listSessions() {
     const rows = []
     const seenIds = new Set()
@@ -1458,13 +1373,11 @@ export function createOpencodeCompanion(options = {}) {
       rows.push(liveRow(s))
     }
     const absorbed = policyStore.absorbed()
-    const diskRows = await dbRows()
-    const supNativeIds = diskRows.length > 0 ? await supervisionNativeSessionIds(await database()) : null
-    for (const r of diskRows) {
+    for (const r of await dbRows()) {
       if (seenIds.has(r.id) || closedSessions.has(r.id) || checkSessions.has(r.id) || absorbed.has(r.id)) continue
       seenIds.add(r.id)
       const directory = r.directory || ''
-      const model = await dbRowOwnerModel(r, supNativeIds)
+      const model = parseSessionModelJson(r.model)
       // Sessions only on disk (not actively run by this companion) are reported as `offline` so a running
       // `opencode serve` plugin takes ownership via `prefer_running`.
       rows.push({
@@ -1480,9 +1393,12 @@ export function createOpencodeCompanion(options = {}) {
         ...(model ? { model } : {}),
       })
     }
+    // OpenCode keeps a command with the native session it was started in.
+    const nativesOf = new Map(rows.map((r) => [r.session_id, new Set([r.session_id, live.get(r.session_id)?.native || r.session_id])]))
+    for (const [native, id] of absorbed) nativesOf.get(id)?.add(native)
     const bgMap = await loadBackgroundShells(
       queryRows,
-      rows.map((r) => live.get(r.session_id)?.native || r.session_id),
+      [...nativesOf.values()].flatMap((natives) => [...natives]),
       hasJobTable,
       now(),
       {
@@ -1491,22 +1407,22 @@ export function createOpencodeCompanion(options = {}) {
         isPidAlive,
         probePtyPipes,
         includeRunning: (nativeId) => {
-          const id = ownerOf(nativeId)
-          return live.has(id) && !closedSessions.has(id)
+          const s = live.get(ownerOf(nativeId))
+          return s?.native === nativeId && !closedSessions.has(s.id)
         },
         sessionProcess: (nativeId) => {
           const s = live.get(ownerOf(nativeId))
-          if (!s || closedSessions.has(s.id)) return { alive: false, startedAt: 0 }
+          if (s?.native !== nativeId || closedSessions.has(s.id)) return { alive: false, startedAt: 0 }
           const acp = s.assistant ? s.worker?.acp : sharedAcp
           return { alive: Boolean(acp?.pid), startedAt: Number(acp?.startedAt) || 0 }
         },
       },
     )
     for (const r of rows) {
-      const bg = bgMap.get(live.get(r.session_id)?.native || r.session_id)
-      if (!bg) continue
-      if (r.status !== 'offline' && bg.running.length > 0) r.background = bg.running
-      if (bg.ended.length > 0) r.background_ended = bg.ended
+      const bg = [...nativesOf.get(r.session_id)].flatMap((native) => bgMap.get(native) ?? [])
+      const running = bg.flatMap((b) => b.running), ended = bg.flatMap((b) => b.ended)
+      if (r.status !== 'offline' && running.length > 0) r.background = running
+      if (ended.length > 0) r.background_ended = bg.length > 1 ? ended.sort((a, b) => Date.parse(a.ended_at) - Date.parse(b.ended_at)).slice(-20) : ended
     }
     return rt.recent(rows, {
       days: listDays,
@@ -1526,7 +1442,7 @@ export function createOpencodeCompanion(options = {}) {
     return Number.isFinite(n) && n > 0 ? n : 0
   }
 
-  function historyRowFromDb(r, modelOverride) {
+  function historyRowFromDb(r) {
     const directory = typeof r.directory === 'string' ? r.directory : ''
     const updatedMs = epochMs(r.time_updated) || epochMs(r.time_created)
     const createdMs = epochMs(r.time_created)
@@ -1543,7 +1459,7 @@ export function createOpencodeCompanion(options = {}) {
     if (updatedMs) row.updated_at = new Date(updatedMs).toISOString()
     if (createdMs) row.started_at = new Date(createdMs).toISOString()
     if (epochMs(r.time_archived) > 0) row.archived = true
-    const model = modelOverride !== undefined ? modelOverride : parseSessionModelJson(r.model)
+    const model = parseSessionModelJson(r.model)
     if (model) row.model = model
     return row
   }
@@ -1597,12 +1513,10 @@ export function createOpencodeCompanion(options = {}) {
         complete = false
       } else {
         const historyRows = named(historyDbRows(d))
-        const supNativeIds = historyRows.length > 0 ? await supervisionNativeSessionIds(d) : null
         for (const r of historyRows) {
           if (!r?.id || seenIds.has(r.id) || absorbed.has(r.id) || checkSessions.has(r.id)) continue
           seenIds.add(r.id)
-          const model = await dbRowOwnerModel(r, supNativeIds)
-          rows.push(historyRowFromDb(r, model))
+          rows.push(historyRowFromDb(r))
         }
       }
     } catch (err) {
@@ -2028,9 +1942,6 @@ export function createOpencodeCompanion(options = {}) {
       if (isCancelled?.()) return
     }
     const desired = { model: s.model, effort: s.effort, permission_mode: desiredMode }
-    const wasTempDirty = Boolean(s.tempModelDirty)
-    const dirtyTempModel = s.dirtyTempModel || ''
-    const dirtyTempEffort = s.dirtyTempEffort || ''
     const res = s.rotating ? await rotateNative(s, acp) : await (s.assistant ? withTools(s, acp) : acp.loadSession({
       sessionId: s.native, cwd: s.cwd, mcpServers: [s.mcpRoute.acpServer],
     }))
@@ -2041,82 +1952,14 @@ export function createOpencodeCompanion(options = {}) {
       throw new RpcError('opencode 会话已关闭', 'closed')
     }
     if (isCancelled?.()) return
-    const hasResConfig = Array.isArray(res?.configOptions)
-    const resumedModel = hasResConfig ? parseAcpModelOptions(res.configOptions).currentModel : ''
-    const resumedEffort = hasResConfig ? parseAcpEffortOptions(res.configOptions).currentEffort : ''
-    applyConfigOptions(s, res?.configOptions, { preserveMode: desiredMode !== 'default', preserveModel: wasTempDirty })
-    const canonicalOf = (m) => (m ? (resolveModel(m, catalog)?.id || m) : '')
-    const recoverDirtyDefault = async () => {
-      if (!wasTempDirty || desired.model) return
-      if (catalog.length === 0 && (dirtyTempModel || !displayDefaultModel)) {
-        try { await models() } catch {}
-        assertSessionOpen(s.id)
-        if (isCancelled?.()) return
-      }
-      const dirtyCanonical = canonicalOf(dirtyTempModel)
-      const defaultCanonical = canonicalOf(displayDefaultModel)
-      const modelIsDirty = Boolean(
-        dirtyCanonical && (!resumedModel || resumedModel === dirtyCanonical || resumedModel === dirtyTempModel),
-      )
-      const effortIsDirty = Boolean(
-        dirtyTempEffort && desired.effort !== dirtyTempEffort && (!hasResConfig || resumedEffort === dirtyTempEffort),
-      )
-      if (modelIsDirty) {
-        if (defaultCanonical && defaultCanonical !== resumedModel && defaultCanonical !== dirtyCanonical) {
-          try {
-            const applied = await applySessionConfig(s, {
-              model: defaultCanonical, forceModel: true, temporaryModel: true, isCancelled,
-            }, acp)
-            if (isCancelled?.()) return
-            const afterConfig = Array.isArray(applied?.configOptions)
-            const afterEffort = afterConfig ? parseAcpEffortOptions(applied.configOptions).currentEffort : ''
-            s.dirtyTempModel = ''
-            if (!dirtyTempEffort || desired.effort === dirtyTempEffort || (afterConfig && afterEffort !== dirtyTempEffort)) {
-              s.tempModelDirty = false
-              s.dirtyTempEffort = ''
-            }
-          } catch {}
-          return
-        }
-        if (defaultCanonical && resumedModel && defaultCanonical === resumedModel) {
-          s.dirtyTempModel = ''
-          if (!effortIsDirty) {
-            s.tempModelDirty = false
-            s.dirtyTempEffort = ''
-          }
-        }
-        return
-      }
-      s.dirtyTempModel = ''
-      if (!effortIsDirty) {
-        s.tempModelDirty = false
-        s.dirtyTempEffort = ''
-      }
-    }
-    const finalizeDirtyOwned = () => {
-      if (!wasTempDirty || !desired.model || !s.tempModelDirty) return
-      const dirtyCanonical = canonicalOf(dirtyTempModel)
-      const modelStillDirty = Boolean(
-        dirtyCanonical && (!resumedModel || resumedModel === dirtyCanonical || resumedModel === dirtyTempModel),
-      )
-      const effortStillDirty = Boolean(
-        dirtyTempEffort && desired.effort !== dirtyTempEffort && (!hasResConfig || resumedEffort === dirtyTempEffort),
-      )
-      if (!modelStillDirty) s.dirtyTempModel = ''
-      if (!effortStillDirty) s.dirtyTempEffort = ''
-      if (!modelStillDirty && !effortStillDirty) s.tempModelDirty = false
-    }
-    await recoverDirtyDefault()
-    if (isCancelled?.()) return
+    applyConfigOptions(s, res?.configOptions, { preserveMode: desiredMode !== 'default' })
     if (s.assistant) {
       try {
-        const cfgRes = await applySessionConfig(s, {
+        await applySessionConfig(s, {
           ...desired,
           forceModel: Boolean(desired.model),
           forceEffort: Boolean(desired.effort),
           forceMode: true,
-          preserveModel: wasTempDirty && !desired.model,
-          clearEffortOnModelRestore: wasTempDirty && !desired.effort,
           isCancelled,
         }, acp)
         assertSessionOpen(s.id)
@@ -2127,38 +1970,9 @@ export function createOpencodeCompanion(options = {}) {
           s.loadedGeneration = 0
           return
         }
-        if (!cfgRes?.modelApplied) finalizeDirtyOwned()
         s.loadedGeneration = acp.generation
         rt.assistantPid(s.id, acp.pid)
         return
-      } catch (err) {
-        s.model = desired.model
-        s.effort = desired.effort
-        s.mode = desiredMode
-        s.loadedGeneration = 0
-        throw err
-      }
-    }
-    if (wasTempDirty && (desired.model || desired.effort)) {
-      try {
-        const cfgRes = await applySessionConfig(s, {
-          model: desired.model,
-          effort: desired.effort,
-          forceModel: Boolean(desired.model),
-          forceEffort: Boolean(desired.effort),
-          preserveModel: !desired.model,
-          clearEffortOnModelRestore: !desired.effort,
-          isCancelled,
-        }, acp)
-        assertSessionOpen(s.id)
-        if (isCancelled?.()) {
-          s.model = desired.model
-          s.effort = desired.effort
-          s.mode = desiredMode
-          s.loadedGeneration = 0
-          return
-        }
-        if (!cfgRes?.modelApplied) finalizeDirtyOwned()
       } catch (err) {
         s.model = desired.model
         s.effort = desired.effort
@@ -2186,8 +2000,7 @@ export function createOpencodeCompanion(options = {}) {
     s.loadedGeneration = acp.generation
   }
 
-  async function applySessionConfig(s, { model, effort, permission_mode, forceModel = false, forceEffort = false, forceMode = false, strictEffort = false, temporaryModel = false, preserveModel = false, clearEffortOnModelRestore = false, isCancelled }, acp = s.worker?.acp || sharedAcp) {
-    const reqEffort = typeof effort === 'string' && effort.trim() ? effort.trim().toLowerCase() : ''
+  async function applySessionConfig(s, { model, effort, permission_mode, forceModel = false, forceEffort = false, forceMode = false, strictEffort = false, isCancelled }, acp = s.worker?.acp || sharedAcp) {
     if (permission_mode) {
       assertSessionOpen(s.id)
       if (isCancelled?.()) return
@@ -2208,18 +2021,11 @@ export function createOpencodeCompanion(options = {}) {
           throw new RpcError(`opencode 模式切换失败：${err.message}`, 'opencode')
         }
         assertSessionOpen(s.id)
-        applyConfigOptions(s, res?.configOptions, { preserveMode: true, preserveModel: temporaryModel || preserveModel })
+        applyConfigOptions(s, res?.configOptions, { preserveMode: true })
       }
       s.mode = permission_mode
       if (isCancelled?.()) return
     }
-    let activeModel = s.model
-    let activeConfigOptionsKnown = s.configOptionsKnown
-    let activeEffortConfigId = s.effortConfigId
-    let activeAcpEfforts = s.acpEfforts
-    let activeEffortOptionsKnown = s.effortOptionsKnown
-    let lastConfigOptions = null
-    let modelApplied = false
     if (model) {
       assertSessionOpen(s.id)
       if (isCancelled?.()) return
@@ -2230,7 +2036,6 @@ export function createOpencodeCompanion(options = {}) {
       }
       const resolved = resolveModel(model, catalog)
       if (resolved && (forceModel || resolved.id !== s.model)) {
-        if (temporaryModel && s.temporaryModel) s.temporaryModel.appliedModel = resolved.id
         let res
         try {
           res = await acp.setConfigOption(s.native, 'model', resolved.id)
@@ -2239,90 +2044,43 @@ export function createOpencodeCompanion(options = {}) {
           throw new RpcError(`opencode 切换模型失败（${resolved.id}）：${err.message}`, 'opencode')
         }
         assertSessionOpen(s.id)
-        if (Array.isArray(res?.configOptions)) lastConfigOptions = res.configOptions
-        if (temporaryModel) {
-          activeModel = resolved.id
-          if (Array.isArray(res?.configOptions)) {
-            const parsed = parseAcpEffortOptions(res.configOptions)
-            const effortOpt = parsed.configId ? res.configOptions.find((c) => c && c.id === parsed.configId) : null
-            activeConfigOptionsKnown = true
-            activeEffortConfigId = parsed.configId
-            activeAcpEfforts = parsed.efforts
-            activeEffortOptionsKnown = Array.isArray(effortOpt?.options)
-          } else {
-            activeConfigOptionsKnown = false
-            activeEffortConfigId = ''
-            activeAcpEfforts = []
-            activeEffortOptionsKnown = false
-          }
-        } else {
-          modelApplied = true
-          const prevModel = s.model || ''
-          const prevEffort = s.effort || ''
-          const prevDirtyEffort = s.dirtyTempEffort || ''
-          const hasConfig = Array.isArray(res?.configOptions)
-          const returnedEffort = hasConfig ? parseAcpEffortOptions(res.configOptions).currentEffort : ''
-          const residualDirtyEffort = Boolean(prevDirtyEffort && (clearEffortOnModelRestore || prevEffort !== prevDirtyEffort) && (!hasConfig || returnedEffort === prevDirtyEffort))
-          s.dirtyTempModel = ''
-          if (residualDirtyEffort) {
-            s.tempModelDirty = true
-            s.dirtyTempEffort = prevDirtyEffort
-          } else {
-            s.tempModelDirty = false
-            s.dirtyTempEffort = ''
-          }
-          if (!Array.isArray(res?.configOptions) && resolved.id !== s.model) {
-            s.configOptionsKnown = false
-            s.effortConfigId = ''
-            s.acpEfforts = []
-            s.effortOptionsKnown = false
-            s.effort = ''
-          }
-          applyConfigOptions(s, res?.configOptions, { preserveMode: true, allowDirtyModel: true, allowDirtyEffort: true })
-          s.model = resolved.id
-          if (clearEffortOnModelRestore || residualDirtyEffort) {
-            s.effort = (!clearEffortOnModelRestore && resolved.id === prevModel) ? prevEffort : ''
-          }
-          activeModel = s.model
-          activeConfigOptionsKnown = s.configOptionsKnown
-          activeEffortConfigId = s.effortConfigId
-          activeAcpEfforts = s.acpEfforts
-          activeEffortOptionsKnown = s.effortOptionsKnown
+        if (!Array.isArray(res?.configOptions) && resolved.id !== s.model) {
+          s.configOptionsKnown = false
+          s.effortConfigId = ''
+          s.acpEfforts = []
+          s.effortOptionsKnown = false
+          s.effort = ''
         }
+        applyConfigOptions(s, res?.configOptions, { preserveMode: true })
+        s.model = resolved.id
       }
       if (isCancelled?.()) return
     }
-    if (reqEffort) {
+    if (typeof effort === 'string' && effort.trim()) {
       assertSessionOpen(s.id)
       if (isCancelled?.()) return
-      const normalizedEffort = reqEffort
+      const normalizedEffort = effort.trim().toLowerCase()
       if (!VALID_EFFORTS.has(normalizedEffort)) {
         throw new RpcError(`不支持的思考深度 "${effort}"`, 'bad_request')
       }
-      if (temporaryModel || forceEffort || Boolean(s.dirtyTempEffort) || normalizedEffort !== s.effort) {
-        const probeState = temporaryModel
-          ? { model: activeModel, configOptionsKnown: activeConfigOptionsKnown, effortConfigId: activeEffortConfigId, acpEfforts: activeAcpEfforts, effortOptionsKnown: activeEffortOptionsKnown }
-          : s
-        const support = inspectEffortSupport(probeState, normalizedEffort)
+      if (forceEffort || normalizedEffort !== s.effort) {
+        const support = inspectEffortSupport(s, normalizedEffort)
         if (support.supported === false) {
           if (strictEffort) {
             throw new RpcError(
-              `OpenCode model "${activeModel || 'default'}" does not support reasoning effort "${normalizedEffort}" (${support.reason})`,
+              `OpenCode model "${s.model || 'default'}" does not support reasoning effort "${normalizedEffort}" (${support.reason})`,
               'unsupported',
             )
           }
-          if (!temporaryModel) {
-            if (!s.effortConfigId) {
-              s.effort = ''
-            } else if (s.effort && !s.acpEfforts.includes(s.effort)) {
-              s.effort = ''
-            }
+          if (!s.effortConfigId) {
+            s.effort = ''
+          } else if (s.effort && !s.acpEfforts.includes(s.effort)) {
+            s.effort = ''
           }
-          log(`persona: opencode skipping unsupported effort "${normalizedEffort}" for model "${activeModel || 'default'}": ${support.reason}`)
-          return { configOptions: lastConfigOptions, modelApplied }
+          log(`persona: opencode skipping unsupported effort "${normalizedEffort}" for model "${s.model || 'default'}": ${support.reason}`)
+          return
         }
-        const configId = activeEffortConfigId || 'variant'
-        if (temporaryModel && s.temporaryModel) s.temporaryModel.appliedEffort = normalizedEffort
+        const configId = s.effortConfigId || 'variant'
         let res
         try {
           res = await acp.setConfigOption(s.native, configId, normalizedEffort)
@@ -2330,38 +2088,30 @@ export function createOpencodeCompanion(options = {}) {
           assertSessionOpen(s.id)
           if (isUnsupportedEffortError(err)) {
             const detail = errorDetailText(err)
-            if (!temporaryModel) {
-              if (!s.effortConfigId || err.code === -32601 || UNSUPPORTED_OPTION_ID_RE.test(detail)) {
-                s.effortConfigId = ''
-                s.acpEfforts = []
-                s.effortOptionsKnown = false
-                s.effort = ''
-              } else if (s.effort === normalizedEffort || (s.acpEfforts.length > 0 && !s.acpEfforts.includes(s.effort))) {
-                s.effort = ''
-              }
+            if (!s.effortConfigId || err.code === -32601 || UNSUPPORTED_OPTION_ID_RE.test(detail)) {
+              s.effortConfigId = ''
+              s.acpEfforts = []
+              s.effortOptionsKnown = false
+              s.effort = ''
+            } else if (s.effort === normalizedEffort || (s.acpEfforts.length > 0 && !s.acpEfforts.includes(s.effort))) {
+              s.effort = ''
             }
             if (strictEffort) {
               throw new RpcError(
-                `OpenCode model "${activeModel || 'default'}" does not support reasoning effort "${normalizedEffort}": ${err.message}`,
+                `OpenCode model "${s.model || 'default'}" does not support reasoning effort "${normalizedEffort}": ${err.message}`,
                 'unsupported',
               )
             }
-            log(`persona: opencode effort "${normalizedEffort}" unsupported via ACP "${configId}" for model "${activeModel || 'default'}": ${err.message}; continuing without setting effort`)
-            return { configOptions: lastConfigOptions, modelApplied }
+            log(`persona: opencode effort "${normalizedEffort}" unsupported via ACP "${configId}" for model "${s.model || 'default'}": ${err.message}; continuing without setting effort`)
+            return
           }
           throw new RpcError(`opencode 切换思考深度失败（${normalizedEffort}）：${err.message}`, 'opencode')
         }
         assertSessionOpen(s.id)
-        if (Array.isArray(res?.configOptions)) lastConfigOptions = res.configOptions
-        if (!temporaryModel) {
-          s.dirtyTempEffort = ''
-          if (!s.dirtyTempModel) s.tempModelDirty = false
-          applyConfigOptions(s, res?.configOptions, { preserveMode: true, preserveModel: Boolean(s.tempModelDirty) || preserveModel, allowDirtyEffort: true })
-          s.effort = normalizedEffort
-        }
+        applyConfigOptions(s, res?.configOptions, { preserveMode: true })
+        s.effort = normalizedEffort
       }
     }
-    return { configOptions: lastConfigOptions, modelApplied }
   }
 
   async function start(params = {}, onSessionId) {
@@ -2523,10 +2273,6 @@ export function createOpencodeCompanion(options = {}) {
       mode: 'default',
     })
     syncIdleStateFromDb(s, dbData)
-    if (dbData.trailingSupervision) {
-      s.tempModelDirty = true
-      s.dirtyTempModel = dbData.trailingSupervisionModel || ''
-    }
     return s
   }
 
@@ -2617,17 +2363,10 @@ export function createOpencodeCompanion(options = {}) {
       if (stopped || closedSessions.has(id) || interruptVersion !== s.interruptVersion) {
         throw new RpcError('Input was interrupted before delivery', 'busy', { delivered: 'none' })
       }
-      const temporaryModel = params.temporary_model === true
-      if (temporaryModel) s.pendingTemporaryModel = (s.pendingTemporaryModel || 0) + 1
-      let tempCounted = temporaryModel
       let activeWorker = worker
       const turnDone = s.tail.catch(() => {}).then(async () => {
         s.queued = Math.max(0, s.queued - 1)
         if (stopped || closedSessions.has(id) || interruptVersion !== s.interruptVersion) {
-          if (tempCounted) {
-            tempCounted = false
-            s.pendingTemporaryModel = Math.max(0, (s.pendingTemporaryModel || 0) - 1)
-          }
           listCache.at = 0
           if (!stopped) rt.sessionsChanged(0)
           if (!activeWorker) scheduleAcpIdleStop()
@@ -2728,93 +2467,29 @@ export function createOpencodeCompanion(options = {}) {
             finishPrePromptCancel()
             return
           }
-          if (temporaryModel && s.modesModelDone) {
-            await s.modesModelDone.catch(() => {})
-            if (cancelledBeforePrompt()) {
-              finishPrePromptCancel()
-              return
-            }
+          await applySessionConfig(s, {
+            model: params.model, effort: reqEffort, permission_mode: reqMode, isCancelled: cancelledBeforePrompt,
+          }, turnAcp)
+          if (cancelledBeforePrompt()) {
+            finishPrePromptCancel()
+            return
           }
-          const savedModelState = temporaryModel
-            ? {
-                model: s.model,
-                effort: s.effort,
-                configOptionsKnown: s.configOptionsKnown,
-                effortConfigId: s.effortConfigId,
-                acpEfforts: s.acpEfforts.slice(),
-                effortOptionsKnown: s.effortOptionsKnown,
-                appliedModel: '',
-                appliedEffort: '',
-              }
-            : null
-          if (temporaryModel) s.temporaryModel = savedModelState
-          try {
-            await applySessionConfig(s, {
-              model: params.model, effort: reqEffort, permission_mode: reqMode, temporaryModel, isCancelled: cancelledBeforePrompt,
-            }, turnAcp)
-            if (cancelledBeforePrompt()) {
-              finishPrePromptCancel()
-              return
-            }
-            const promptBlocks = []
-            if (promptText) promptBlocks.push({ type: 'text', text: promptText })
-            for (const img of images) {
-              promptBlocks.push({
-                type: 'image',
-                data: img.data,
-                mimeType: img.mime || img.media_type || 'image/png',
-              })
-            }
-            const res = await turnAcp.prompt(s.native, promptBlocks, 0, s.abort?.signal)
-            flushLiveText(s)
-            if (res?.stopReason === 'cancelled' && !stopped && !closedSessions.has(id)) {
-              appendLiveItem(s, { role: 'system', kind: 'notice', text: '已中断' })
-            } else if (isCompact && !s.turnCompactionHandled && !stopped && !closedSessions.has(id)) {
-              s.contextTokens = 0
-              appendLiveItem(s, compactionNotice({ trigger: 'manual' }))
-            }
-          } finally {
-            if (savedModelState) {
-              const appliedTempModel = savedModelState.appliedModel || (params.model ? (resolveModel(params.model, catalog)?.id || params.model) : '')
-              const appliedTempEffort = savedModelState.appliedEffort || reqEffort
-              const appliedTemp = Boolean(appliedTempModel || appliedTempEffort)
-              const canRestore = Boolean(savedModelState.model) && (!appliedTempEffort || Boolean(savedModelState.effort))
-              let restored = !appliedTemp
-              if (appliedTemp && canRestore && !stopped && !closedSessions.has(id) && s.loadedGeneration === turnAcp.generation) {
-                try {
-                  await applySessionConfig(s, {
-                    model: savedModelState.model,
-                    effort: savedModelState.effort,
-                    forceModel: Boolean(appliedTempModel),
-                    forceEffort: Boolean(appliedTempEffort && savedModelState.effort),
-                    temporaryModel: true,
-                  }, turnAcp)
-                  restored = true
-                } catch {}
-              }
-              if (!restored) {
-                s.tempModelDirty = true
-                if (appliedTempModel) s.dirtyTempModel = appliedTempModel
-                if (appliedTempEffort) s.dirtyTempEffort = appliedTempEffort
-                if (!stopped && !closedSessions.has(id)) {
-                  await turnAcp.closeSession(s.native).catch(() => {})
-                  if (s.assistant && activeWorker) {
-                    const polluted = activeWorker
-                    activeWorker = null
-                    assistantWorkers.release(polluted)
-                    await assistantWorkers.discard(polluted).catch(() => {})
-                  }
-                }
-                s.loadedGeneration = -1
-              }
-              s.model = savedModelState.model
-              s.effort = savedModelState.effort
-              s.configOptionsKnown = savedModelState.configOptionsKnown
-              s.effortConfigId = savedModelState.effortConfigId
-              s.acpEfforts = savedModelState.acpEfforts
-              s.effortOptionsKnown = savedModelState.effortOptionsKnown
-              s.temporaryModel = null
-            }
+          const promptBlocks = []
+          if (promptText) promptBlocks.push({ type: 'text', text: promptText })
+          for (const img of images) {
+            promptBlocks.push({
+              type: 'image',
+              data: img.data,
+              mimeType: img.mime || img.media_type || 'image/png',
+            })
+          }
+          const res = await turnAcp.prompt(s.native, promptBlocks, 0, s.abort?.signal)
+          flushLiveText(s)
+          if (res?.stopReason === 'cancelled' && !stopped && !closedSessions.has(id)) {
+            appendLiveItem(s, { role: 'system', kind: 'notice', text: '已中断' })
+          } else if (isCompact && !s.turnCompactionHandled && !stopped && !closedSessions.has(id)) {
+            s.contextTokens = 0
+            appendLiveItem(s, compactionNotice({ trigger: 'manual' }))
           }
         } catch (err) {
           flushLiveText(s)
@@ -2828,10 +2503,6 @@ export function createOpencodeCompanion(options = {}) {
             appendLiveItem(s, { role: 'system', kind: 'notice', text: `出错了：${msg}` })
           }
         } finally {
-          if (tempCounted) {
-            tempCounted = false
-            s.pendingTemporaryModel = Math.max(0, (s.pendingTemporaryModel || 0) - 1)
-          }
           if (!stopped && !closedSessions.has(id)) rt.streamEnd(id)
           if (s.thoughtTimer) {
             clearTimeout(s.thoughtTimer)
@@ -2894,28 +2565,12 @@ export function createOpencodeCompanion(options = {}) {
   async function modes(params) {
     const s = await resolveSession(params.session_id)
     if (s.policyFlight) throw new RpcError('Follow-up instructions are changing; try again shortly', 'busy')
-    const hasModel = typeof params.model === 'string' && Boolean(params.model.trim())
-    const hasEffort = typeof params.effort === 'string' && Boolean(params.effort.trim())
-    const hasPermissionMode = typeof params.permission_mode === 'string' && Boolean(params.permission_mode.trim())
-    const changesModelOrEffort = hasModel || hasEffort
-    if (changesModelOrEffort && (s.temporaryModel || s.pendingTemporaryModel > 0)) {
-      throw new RpcError('Wait for the current turn to finish before changing the model', 'busy')
-    }
     if (!s.assistant) cancelAcpIdleStop()
-    let releaseModesModel
-    let myModesDone
-    if (changesModelOrEffort) {
-      const prevModesDone = s.modesModelDone
-      const nextDone = new Promise((resolve) => { releaseModesModel = resolve })
-      myModesDone = prevModesDone ? prevModesDone.catch(() => {}).then(() => nextDone) : nextDone
-      s.modesModelDone = myModesDone
-    }
+    const hasModel = typeof params.model === 'string' && Boolean(params.model.trim())
+    const hasPermissionMode = typeof params.permission_mode === 'string' && Boolean(params.permission_mode.trim())
     try {
       await withSessionWorker(s, async (acp) => {
         await ensureLoaded(s, acp)
-        if (changesModelOrEffort && (s.temporaryModel || s.pendingTemporaryModel > 0)) {
-          throw new RpcError('Wait for the current turn to finish before changing the model', 'busy')
-        }
         await applySessionConfig(s, {
           model: params.model,
           effort: params.effort,
@@ -2926,8 +2581,6 @@ export function createOpencodeCompanion(options = {}) {
       listCache.at = 0
       rt.sessionsChanged(0)
     } finally {
-      releaseModesModel?.()
-      if (myModesDone && s.modesModelDone === myModesDone) s.modesModelDone = null
       if (!s.assistant) scheduleAcpIdleStop()
     }
   }
@@ -3091,6 +2744,7 @@ export function createOpencodeCompanion(options = {}) {
     if (!title) throw new RpcError('名字是空的', 'bad_request')
     const s = await resolveSession(params.session_id)
     s.title = title
+    s.renamed = true // OpenCode's own title for its next native session does not take its place
     s.updatedAt = now()
     rt.sessionsChanged(0)
   }

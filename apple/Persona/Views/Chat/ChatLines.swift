@@ -52,7 +52,26 @@ struct ChatLines {
                 guard stripped != text else { return lines }
                 var out = lines
                 if stripped.isEmpty, item.fullSize == nil {
-                    out.remove(at: index)
+                    let removed = out.remove(at: index)
+                    for i in out.indices where out[i].pageOwnerID == item.id {
+                        out[i].pageOwnerID = nil
+                    }
+                    #if os(iOS)
+                    if let receipt = removed.questionRead {
+                        let remaining = out.indices.filter { out[$0].questionRead == receipt && out[$0].questionReadPart != nil }
+                        if remaining.isEmpty {
+                            for i in out.indices where out[i].questionRead == receipt {
+                                out[i].questionRead = nil
+                                out[i].questionReadSpan = nil
+                            }
+                        } else {
+                            let span: ChatQuestionReadSpan? = remaining.count > 1
+                                ? ChatQuestionReadSpan(firstID: out[remaining[0]].id, lastID: out[remaining[remaining.count - 1]].id)
+                                : nil
+                            for i in remaining { out[i].questionReadSpan = span }
+                        }
+                    }
+                    #endif
                 } else {
                     var shown = item
                     shown.text = stripped
@@ -162,7 +181,10 @@ struct ChatLines {
         // Agent chats and leader conversations keep their existing renderer; only Main needs a second projection and
         // the receipt index used to find it. Do not scan another whole transcript for every other chat.
         guard main else {
-            let grouped = Self.groupBackgroundActivity(placed, enabled: foldBackground, open: openSupervision, openAll: openAllSupervision)
+            let grouped = Self.groupBackgroundActivity(placed, enabled: foldBackground || timelinePolicy != nil,
+                                                       open: openSupervision, openAll: openAllSupervision,
+                                                       timelinePolicy: timelinePolicy,
+                                                       timelineEntries: timelineEntries)
             return Projection(timeline: showTimeline ? unfold(grouped, streaming: streaming) : [], activity: [], intervals: [])
         }
         let all = blocks.flatMap(Self.transcriptItems)
@@ -179,7 +201,8 @@ struct ChatLines {
                 continue
             }
             let quietRelay = foldRoutineRelayReplies && source?.kind == "conversation"
-            guard Supervision.completedSilent(trace.flatMap(Self.lineItems), results: results, live: running, showReply: { item in
+            // Reaction lines were admitted only after validating the complete raw round below.
+            guard source?.kind == "reaction" || Supervision.completedSilent(trace.flatMap(Self.lineItems), results: results, live: running, showReply: { item in
                 !quietRelay || item.id == attentionReply || APIErrorInfo.parse(item.text) != nil
             }, needsAttention: { item in
                 item.id == attentionReply || APIErrorInfo.parse(item.text) != nil
@@ -190,7 +213,10 @@ struct ChatLines {
             activity.append(line)
             if let interval = Self.activityInterval(trace: trace, all: all) { intervals.append(interval) }
         }
-        let timelineGrouped = Self.groupBackgroundActivity(timeline, enabled: foldBackground, open: openSupervision, openAll: openAllSupervision)
+        let timelineGrouped = Self.groupBackgroundActivity(timeline, enabled: foldBackground || timelinePolicy != nil,
+                                                           open: openSupervision, openAll: openAllSupervision,
+                                                           timelinePolicy: timelinePolicy,
+                                                           timelineEntries: timelineEntries)
         let activityGrouped = Self.groupBackgroundActivity(activity, enabled: foldBackground, open: openSupervision, openAll: openAllSupervision)
         return Projection(timeline: showTimeline ? unfold(timelineGrouped, streaming: streaming) : [],
                           activity: showActivity ? unfold(activityGrouped) : [], intervals: intervals)
@@ -234,6 +260,10 @@ struct ChatLines {
     var activePending: BackgroundFoldPending? = nil
     /// Session-memory expansion state of server background folds, keyed by `fold.id`.
     var backgroundFoldStates: [String: BackgroundFoldLoadState] = [:]
+    /// Active read-only timeline fold policy when contract §2.3 gates pass; nil preserves legacy background folding.
+    var timelinePolicy: UIPlacementTimelinePolicy? = nil
+    /// Authoritative server `timeline_entries` display metadata for the loaded conversation window.
+    var timelineEntries: [TimelineEntryMeta] = []
 
     /// Whether a chat folds background rounds: an assistant chat that is the main conversation or one of the hub's
     /// leader conversations, with the switch on.
@@ -283,6 +313,7 @@ struct ChatLines {
 
     /// A scheduled task's or a follow-up's input: its prompt is never shown while background rounds fold, only its line.
     static func hidesPrompt(_ item: Item) -> Bool {
+        if MessageSource.of(item)?.kind == "reaction" { return true }
         guard let kind = backgroundSource(item)?.kind else { return false }
         return kind == "followup" || kind == "patrol"
     }
@@ -336,12 +367,36 @@ struct ChatLines {
             let supervisionVisible = Supervision.visible(evidence, results: results, live: running, showReply: showsReply,
                                                          needsAttention: needsAttention, replyFallback: !(main && source == nil),
                                                          keepsFormalReply: keepsFormalReply)
-            let policy = foldBackground
+            let policy = (foldBackground || timelinePolicy != nil)
                 ? BackgroundFoldPolicy.evaluate(evidence, results: results, source: source, pending: activePending)
                 : BackgroundFoldPolicy.Evaluation(failVisible: false, forceFold: false, category: nil)
             let attentionHere = lastAnswerID != nil && evidence.contains { $0.id == lastAnswerID }
             let visible: Bool
-            if foldBackground {
+            var resolvedCategory: BackgroundFoldCategory? = source?.kind == "reaction" ? .notice : policy.category
+            var resolvedTimelineClass: TimelineEntryClass?
+            if source?.kind == "reaction" {
+                visible = running || attentionHere || !SilentReaction.completed(evidence, results: results, pending: activePending)
+            } else if let timelinePolicy {
+                if running || policy.failVisible || attentionHere
+                    || (keepsFormalReply && Supervision.hasVisibleFormalReply(evidence, results: results)) {
+                    // Running/incomplete turns, active pending cards, failures, owner content and formal replies
+                    // always remain independently visible outside any background group.
+                    visible = true
+                } else if let meta = Self.matchingTimelineMeta(for: evidence, in: timelineEntries) {
+                    switch timelinePolicy.assess(meta) {
+                    case .inside(let classId):
+                        visible = false
+                        resolvedTimelineClass = classId
+                        resolvedCategory = BackgroundFoldCategory(timelineClass: classId) ?? policy.category ?? .supervision
+                    case .outside:
+                        visible = true
+                    }
+                } else {
+                    // Fail closed when no authoritative timeline_entries metadata certifies this round (e.g., partial
+                    // fragments or disk-cached pages without metadata): keep the round independently visible.
+                    visible = true
+                }
+            } else if foldBackground {
                 if running || policy.failVisible || attentionHere {
                     // Running live tail, active cards, owner signals and terminal errors stay expanded (fail-visible).
                     visible = true
@@ -357,8 +412,10 @@ struct ChatLines {
             if visible {
                 out += trace
             } else {
-                var line = ChatLine.supervision(id: "sv-" + first.id, lines: trace, live: running, source: source)
-                line.backgroundCategory = policy.category ?? .supervision
+                let foldedTrace = timelinePolicy != nil ? trace.map(Self.hidingPrompt) : trace
+                var line = ChatLine.supervision(id: "sv-" + first.id, lines: foldedTrace, live: running, source: source)
+                line.backgroundCategory = resolvedCategory ?? .supervision
+                line.timelineClass = resolvedTimelineClass
                 if !running { line.backgroundSummary = Self.backgroundSummary(evidence, results: results, source: source) }
                 if collaborationRoles, source == nil, let input = trace.lazy.compactMap(\.supervisionActivity).first {
                     let stopped = evidence.last(where: { $0.role == "assistant" || isTurnInterrupt($0) }).map {
@@ -376,7 +433,7 @@ struct ChatLines {
         for (index, block) in blocks.enumerated() {
             let items = Self.transcriptItems(block)
             var lines = flatLines([block], live: liveID, streaming: streaming, following: blocks.dropFirst(index + 1).first)
-            if foldBackground { lines = lines.map(Self.hidingPrompt) }
+            if foldBackground && timelinePolicy == nil { lines = lines.map(Self.hidingPrompt) }
             if case .row(let row) = block, case .backgroundFold = row {
                 flush()
                 out += lines
@@ -386,12 +443,21 @@ struct ChatLines {
             if case .turn(let turn) = block { isLive = turn.id == liveID }
             if case .turn(let turn) = block, turn.ordered.contains(where: \.isUserInput) {
                 flush()
-                if items.contains(where: {
+                if let wake = items.first(where: { MessageSource.of($0)?.kind == "reaction" }) {
+                    // Inputs absorbed by the owner's unanswered turn stay in that turn, including its final reply.
+                    if items.first?.id != wake.id || turn.continued.contains(wake.id) || wake.queued == true {
+                        out += lines
+                        continue
+                    }
+                    source = MessageSource.of(wake)
+                    round = []
+                    lines = lines.map(Self.hidingPrompt)
+                } else if items.contains(where: {
                     !turn.continued.contains($0.id) &&
                         (Injected.of($0)?.isSupervision == true || (collaborationRoles && MessageSource.of($0)?.isCollaborationRole == true))
                 }) {
                     round = []
-                } else if foldBackground {
+                } else if foldBackground || timelinePolicy != nil {
                     // A turn can hold several inputs (a message queued while it ran joins it): each input decides
                     // where its own lines go, so a queued message of the user's never joins a background round.
                     for line in lines {
@@ -467,7 +533,8 @@ struct ChatLines {
                 if let summary = prose(candidate), summary != source?.name { return summary }
             }
         }
-        return prose(Supervision.backgroundReply(items)?.text)
+        let reply = Supervision.backgroundReply(items).map { $0.companionAnswerText(in: items) ?? $0 }
+        return prose(reply?.answerSummaryText)
     }
 
     /// Where a line starts an input: its transcript entry, and the input itself when the line is its text. A message's
@@ -613,8 +680,25 @@ struct ChatLines {
                     let needsAttention = latestReplyNeedsAttention && k == segments.count - 1
                         && blockIndex == blocks.count - 1 && following == nil
                     let holdsNarration = minimalReplies && live && !needsAttention
-                    let last = live && (streaming || holdsNarration) ? nil
-                        : seg.rows.lastIndex { if case .assistant = $0 { true } else { false } }
+                    let lastAnswer = live && (streaming || holdsNarration) ? nil : seg.rows.lastIndex(where: \.isAnswer)
+                    // Prefer the text row immediately preceding any trailing pages as `last` (so words+page keeps words
+                    // as `tail`, while a page-only answer leaves `last == nil` and uses `finalAnswerRows`, #41874).
+                    let last: Int?
+                    if let answerIndex = lastAnswer {
+                        if case .assistant = seg.rows[answerIndex] {
+                            last = answerIndex
+                        } else {
+                            var cursor = answerIndex
+                            while cursor > 0, case .page = seg.rows[cursor - 1] { cursor -= 1 }
+                            if cursor > 0, case .assistant = seg.rows[cursor - 1] {
+                                last = cursor - 1
+                            } else {
+                                last = nil
+                            }
+                        }
+                    } else {
+                        last = nil
+                    }
                     var tail = last
                     // An interrupted minimal reply keeps its narration in the trace too.
                     if let index = last, (minimalReplies && !needsAttention) || isOpen("w-" + anchor, live: live) {
@@ -625,17 +709,39 @@ struct ChatLines {
                             tail = nil
                         }
                     }
+                    // The contiguous answer rows at the end of the segment (final text + trailing pages, or trailing
+                    // page-only answer). Earlier pages before tool work stay outside this range.
+                    let finalAnswerRows: ClosedRange<Int>?
+                    if let answerIndex = lastAnswer {
+                        if let tail {
+                            var start = tail
+                            if case .assistant(let tailItem) = seg.rows[tail] {
+                                while start > 0, case .page(let p) = seg.rows[start - 1],
+                                      p.role == tailItem.role, p.seq == tailItem.seq {
+                                    start -= 1
+                                }
+                            }
+                            finalAnswerRows = start...answerIndex
+                        } else if last == nil {
+                            var start = answerIndex
+                            while start > 0, case .page = seg.rows[start - 1] { start -= 1 }
+                            finalAnswerRows = start...answerIndex
+                        } else {
+                            finalAnswerRows = nil
+                        }
+                    } else {
+                        finalAnswerRows = nil
+                    }
                     // Only an idle compaction with no later work belongs after the answer. A running turn's
                     // latest narration is not its final answer, and tools can follow it before compaction.
-                    let idleCompaction = !live && last.map { index in
+                    let idleCompaction = !live && lastAnswer.map { index in
                         seg.rows.dropFirst(index + 1).allSatisfy { row in
                             if case .notice(let item) = row { return item.compact != nil }
-                            if case .page = row { return true } // a page of those words
                             return false
                         }
                     } == true
                     let after = Set(seg.rows.indices.filter { n in
-                        guard idleCompaction, let l = last, n > l, case .notice(let i) = seg.rows[n] else { return false }
+                        guard idleCompaction, let l = lastAnswer, n > l, case .notice(let i) = seg.rows[n] else { return false }
                         return i.compact != nil
                     })
                     let work = seg.rows.enumerated().filter { $0.offset != tail && !after.contains($0.offset) }.map(\.element)
@@ -660,8 +766,9 @@ struct ChatLines {
                         let line = ChatLine.work(id: "w-" + anchor, items: items, live: live,
                                                  start: seg.user?.firstTS ?? (k == 0 ? wokeAt : nil) ?? seg.rows.first?.firstTS ?? t.startedAt,
                                                  end: Self.workEnd(ending) ?? seg.rows.last?.lastTS)
-                        if minimalReplies, !live, !needsAttention,
-                           let tail, APIErrorInfo.parse(seg.rows[tail].errorCandidate?.text) == nil {
+                        let hasFinalAnswer = tail != nil || (finalAnswerRows != nil && idleCompaction)
+                        if minimalReplies, !live, !needsAttention, hasFinalAnswer,
+                           APIErrorInfo.parse(tail.flatMap { seg.rows[$0].errorCandidate?.text }) == nil {
                             workBelowReply = line
                         } else {
                             out.insert(line, at: workIndex)
@@ -671,24 +778,58 @@ struct ChatLines {
                     // stays as items arrive so the row updates in place while the turn runs.
                     out += Self.viewed("vi-" + anchor, allItems)
                     out += Self.toolViews("tv-" + anchor, allItems)
-                    out += pages.filter { $0 < words }.map { .row(seg.rows[$0]) }
-                    if let tail {
-                        out.append(.row(seg.rows[tail]))
+                    let tailItem = tail.flatMap { seg.rows[$0].answerItem }
+                    #if os(iOS)
+                    var answerLineIndices: [Int] = []
+                    #endif
+                    func appendPage(at rowIndex: Int) {
+                        var line = ChatLine.row(seg.rows[rowIndex])
+                        if let tailItem, case .page(let page) = seg.rows[rowIndex],
+                           page.role == tailItem.role, page.seq == tailItem.seq {
+                            line.pageOwnerID = tailItem.id
+                        }
+                        let outIndex = out.count
+                        out.append(line)
                         #if os(iOS)
-                        if idleCompaction, case .assistant(let answer) = seg.rows[tail],
-                           let input = seg.user?.userInput ?? photos.first,
-                           let receipt = ChatQuestionReadTarget(inputID: input.id, answeredAt: answer.ts) {
-                            out[inputLine].questionRead = receipt
-                            out[out.count - 1].questionRead = receipt
+                        if let finalAnswerRows, finalAnswerRows.contains(rowIndex) {
+                            answerLineIndices.append(outIndex)
                         }
                         #endif
                     }
-                    out += pages.filter { $0 > words }.map { .row(seg.rows[$0]) }
-                    if let tail, includeTurnChanges, processLayout?.shows(.turnChanges) != false, !live, idleCompaction,
+                    for rowIndex in pages where rowIndex < words { appendPage(at: rowIndex) }
+                    if let tail {
+                        let outIndex = out.count
+                        out.append(.row(seg.rows[tail]))
+                        #if os(iOS)
+                        if let finalAnswerRows, finalAnswerRows.contains(tail) {
+                            answerLineIndices.append(outIndex)
+                        }
+                        #endif
+                    }
+                    for rowIndex in pages where rowIndex > words { appendPage(at: rowIndex) }
+                    #if os(iOS)
+                    if idleCompaction, let finalAnswerRows, !answerLineIndices.isEmpty,
+                       let input = seg.user?.userInput ?? photos.first {
+                        let answeredAt = seg.rows[finalAnswerRows].reversed().compactMap { $0.answerItem?.ts }.first
+                        if let receipt = ChatQuestionReadTarget(inputID: input.id, answeredAt: answeredAt) {
+                            out[inputLine].questionRead = receipt
+                            let span: ChatQuestionReadSpan? = answerLineIndices.count > 1
+                                ? ChatQuestionReadSpan(firstID: out[answerLineIndices[0]].id,
+                                                       lastID: out[answerLineIndices[answerLineIndices.count - 1]].id)
+                                : nil
+                            for outIndex in answerLineIndices {
+                                out[outIndex].questionRead = receipt
+                                out[outIndex].questionReadSpan = span
+                            }
+                        }
+                    }
+                    #endif
+                    if let finalAnswer = tail ?? (idleCompaction ? lastAnswer : nil),
+                       includeTurnChanges, processLayout?.shows(.turnChanges) != false, !live, idleCompaction,
                        seg.user != nil || seg.rows.first?.userInput != nil,
                        !(k == segments.count - 1 && !t.trailing.isEmpty),
-                       case .assistant(let answer) = seg.rows[tail],
-                       APIErrorInfo.parse(answer.text) == nil,
+                       let answer = seg.rows[finalAnswer].answerItem,
+                       APIErrorInfo.parse(tail.flatMap { seg.rows[$0].errorCandidate?.text }) == nil,
                        let changes = TurnChanges.of(items, cwd: turnChangesCwd) {
                         let id = "tc-" + (seg.user?.id ?? seg.rows.first?.userInput?.id ?? answer.id)
                         out.append(.turnChanges(id: id, changes: changes))
@@ -774,8 +915,18 @@ struct ChatLines {
         out.reserveCapacity(lines.count)
         #if os(iOS)
         var receiptInput: Int?
+        var clearedReceipts: Set<ChatQuestionReadTarget> = []
         #endif
-        for line in lines {
+        for original in lines {
+            #if os(iOS)
+            var line = original
+            if let receipt = line.questionRead, clearedReceipts.contains(receipt) {
+                line.questionRead = nil
+                line.questionReadSpan = nil
+            }
+            #else
+            let line = original
+            #endif
             guard case .row(let r) = line.content, let item = r.errorCandidate, let info = APIErrorInfo.parse(item.text) else {
                 #if os(iOS)
                 if line.questionRead != nil, line.questionReadPart == nil { receiptInput = out.count }
@@ -785,9 +936,11 @@ struct ChatLines {
             }
             #if os(iOS)
             // A model error replaces the answer. Its input is no longer an eligible jump target.
-            if let receipt = line.questionRead, let receiptInput, out.indices.contains(receiptInput),
-               out[receiptInput].questionRead == receipt {
-                out[receiptInput].questionRead = nil
+            if let receipt = line.questionRead {
+                clearedReceipts.insert(receipt)
+                if let receiptInput, out.indices.contains(receiptInput), out[receiptInput].questionRead == receipt {
+                    out[receiptInput].questionRead = nil
+                }
             }
             #endif
             if let last = out.lastIndex(where: { if case .apiError = $0.content { true } else { false } }),
@@ -838,12 +991,12 @@ struct ChatLines {
             if case .row(.thinking) = line.content, processLayout?.shows(.thinking) == false { continue }
             if case .supervision(let id, let trace, _, let source) = line.content {
                 out.append(line)
-                if openSupervision.contains(id) != openAllSupervision {
+                if openSupervision.contains(id) != defaultSupervisionOpen {
                     out += expandedRound(trace, source: source, activity: line.supervisionActivity, streaming: streaming)
                 }
             } else if case .backgroundGroup(let id, let members, _, _) = line.content {
                 out.append(line)
-                if openSupervision.contains(id) != openAllSupervision {
+                if openSupervision.contains(id) != defaultSupervisionOpen {
                     for member in members {
                         switch member {
                         case .round(let round):
@@ -865,7 +1018,7 @@ struct ChatLines {
                 }
             } else if case .backgroundFold(let item) = line.content {
                 out.append(line)
-                if openSupervision.contains(line.id) != openAllSupervision {
+                if openSupervision.contains(line.id) != defaultSupervisionOpen {
                     out += backgroundFoldChildren(item, streaming: streaming)
                 }
             } else {
@@ -903,6 +1056,8 @@ struct ChatLines {
                 var builder = self
                 builder.foldSupervision = false
                 builder.foldBackground = false
+                builder.timelinePolicy = nil
+                builder.timelineEntries = []
                 builder.main = false
                 builder.childPlaces = []
                 builder.childSessions = [:]
@@ -935,14 +1090,118 @@ struct ChatLines {
         }
     }
 
+    private var defaultSupervisionOpen: Bool {
+        openAllSupervision || timelinePolicy?.initialDisclosure == .expanded
+    }
+
+    /// Finds the authoritative transcript `TimelineEntryMeta` overlapping a candidate round's sequence span.
+    private static func matchingTimelineMeta(for evidence: [Item],
+                                             in entries: [TimelineEntryMeta]) -> TimelineEntryMeta? {
+        guard !entries.isEmpty, let minSeq = evidence.map(\.seq).min(),
+              let maxSeq = evidence.map({ max($0.seq, $0.fold?.throughSeq ?? $0.seq) }).max() else { return nil }
+        let low = Int64(minSeq)
+        let high = Int64(maxSeq)
+        // Prefer any locked_outside/protected/unknown record overlapping the span so fail-visible always wins.
+        var matchedMovable: TimelineEntryMeta?
+        for entry in entries where entry.anchor.sourceKind == .transcript {
+            let start = entry.anchor.seq ?? entry.anchor.throughSeq
+            let end = entry.anchor.throughSeq ?? entry.anchor.seq
+            guard let start, let end, start <= high && end >= low else { continue }
+            if entry.eligibility != .movable || entry.lockReason != nil
+                || entry.classId == .protected || entry.classId == .unknownValue {
+                return entry
+            }
+            if matchedMovable == nil { matchedMovable = entry }
+        }
+        return matchedMovable
+    }
+
+    /// Finds the authoritative feed `TimelineEntryMeta` matching `item.id`. Fails closed on locked/protected/unknown.
+    private static func matchingFeedTimelineMeta(for item: FeedItem,
+                                                 in entries: [TimelineEntryMeta]) -> TimelineEntryMeta? {
+        guard !entries.isEmpty else { return nil }
+        var matchedMovable: TimelineEntryMeta?
+        for entry in entries where entry.anchor.sourceKind == .feed && entry.anchor.itemId?.rawValue == item.id {
+            if entry.eligibility != .movable || entry.lockReason != nil
+                || entry.classId == .protected || entry.classId == .unknownValue {
+                return entry
+            }
+            if matchedMovable == nil { matchedMovable = entry }
+        }
+        return matchedMovable
+    }
+
     /// Coalesces consecutive non-user background activity between real user exchanges (and at the end) into one compact
     /// summary row with total count and category breakdown. Server background folds always group; client background
     /// rounds and automated inbox/routed feed receipts group when default background folding is on. Expanded group
     /// children (`inFoldedRound`) are carried along untouched.
     static func groupBackgroundActivity(_ lines: [ChatLine], enabled: Bool, open: Set<String> = [],
-                                        openAll: Bool = false) -> [ChatLine] {
+                                        openAll: Bool = false,
+                                        timelinePolicy: UIPlacementTimelinePolicy? = nil,
+                                        timelineEntries: [TimelineEntryMeta] = []) -> [ChatLine] {
+        let defaultOpen = openAll || timelinePolicy?.initialDisclosure == .expanded
         func isAutomatedFeed(_ item: FeedItem) -> Bool {
             item.sentByPersona && !item.relayedAnswer
+        }
+        func feedCategory(_ item: FeedItem) -> BackgroundFoldCategory {
+            item.inboxForwardStatus != nil || (item.text ?? "").hasPrefix("Inbox auto-forward (")
+                ? .autoForward : .autoRouted
+        }
+        func lineTimelineClass(_ line: ChatLine) -> TimelineEntryClass? {
+            switch line.content {
+            case .supervision:
+                return line.timelineClass ?? line.backgroundCategory?.timelineClass
+            case .backgroundFold(let item):
+                if let policy = timelinePolicy,
+                   let meta = matchingTimelineMeta(for: [item], in: timelineEntries) {
+                    return policy.assess(meta).classId
+                }
+                let categories = (item.fold?.categories ?? []).filter { $0.count > 0 }
+                if categories.count == 1, let only = categories.first {
+                    return BackgroundFoldCategory(kind: only.kind).timelineClass
+                }
+                return nil
+            case .feed(let item):
+                if let policy = timelinePolicy {
+                    return matchingFeedTimelineMeta(for: item, in: timelineEntries)
+                        .flatMap { policy.assess($0).classId }
+                }
+                return feedCategory(item).timelineClass
+            case .backgroundGroup(_, let members, _, _):
+                var shared: TimelineEntryClass?
+                for member in members {
+                    let memberClass: TimelineEntryClass?
+                    switch member {
+                    case .round(let r):
+                        memberClass = r.timelineClass ?? r.backgroundCategory?.timelineClass
+                    case .feed(let item):
+                        if let policy = timelinePolicy {
+                            memberClass = matchingFeedTimelineMeta(for: item, in: timelineEntries)
+                                .flatMap { policy.assess($0).classId }
+                        } else {
+                            memberClass = feedCategory(item).timelineClass
+                        }
+                    case .serverFold(let item):
+                        if let policy = timelinePolicy,
+                           let meta = matchingTimelineMeta(for: [item], in: timelineEntries) {
+                            memberClass = policy.assess(meta).classId
+                        } else {
+                            let categories = (item.fold?.categories ?? []).filter { $0.count > 0 }
+                            memberClass = categories.count == 1
+                                ? BackgroundFoldCategory(kind: categories[0].kind).timelineClass : nil
+                        }
+                    }
+                    guard let memberClass else { return nil }
+                    if let existing = shared {
+                        if existing != memberClass { return nil }
+                    } else {
+                        shared = memberClass
+                    }
+                }
+                return shared
+            default:
+                return nil
+            }
         }
         func isGroupable(_ line: ChatLine) -> Bool {
             guard !line.inFoldedRound else { return false }
@@ -950,8 +1209,26 @@ struct ChatLines {
             case .backgroundGroup: return true
             case .backgroundFold: return true
             case .supervision: return enabled && line.backgroundCategory != nil
-            case .feed(let item): return enabled && isAutomatedFeed(item)
+            case .feed(let item):
+                guard enabled && isAutomatedFeed(item) else { return false }
+                if let timelinePolicy {
+                    guard let meta = matchingFeedTimelineMeta(for: item, in: timelineEntries),
+                          case .inside = timelinePolicy.assess(meta) else { return false }
+                    return true
+                }
+                return true
             default: return false
+            }
+        }
+        func canJoin(_ candidate: ChatLine, run: [ChatLine]) -> Bool {
+            guard let first = run.first else { return true }
+            guard let grouping = timelinePolicy?.grouping else { return true }
+            switch grouping {
+            case .adjacent: return true
+            case .sameClass:
+                guard let a = lineTimelineClass(first), let b = lineTimelineClass(candidate) else { return false }
+                return a == b
+            case .single, .unknown: return false
             }
         }
         func members(of lines: [ChatLine]) -> [BackgroundFoldMember] {
@@ -982,7 +1259,7 @@ struct ChatLines {
         while index < lines.count {
             let line = lines[index]
             if case .backgroundGroup(let id, _, _, _) = line.content,
-               open.contains(id) != openAll {
+               open.contains(id) != defaultOpen {
                 // An open group's children follow it in the list; leave that unit intact.
                 out.append(line)
                 index += 1
@@ -998,7 +1275,7 @@ struct ChatLines {
                 continue
             }
             var run: [ChatLine] = []
-            while index < lines.count, isGroupable(lines[index]) {
+            while index < lines.count, isGroupable(lines[index]), canJoin(lines[index], run: run) {
                 run.append(lines[index])
                 index += 1
             }
@@ -1015,7 +1292,7 @@ struct ChatLines {
             let merged = members(of: run)
             let resolvedLive = merged.contains(where: isLive)
             let summary = BackgroundFoldSummary.make(members: merged, live: resolvedLive)
-            func isOpen(_ id: String) -> Bool { open.contains(id) != openAll }
+            func isOpen(_ id: String) -> Bool { open.contains(id) != defaultOpen }
             // Keep an existing group's id when a feed receipt beside it joins it, so the open state stays on the
             // same header and pass 1 expands the same id on every render.
             let existingIDs = run.compactMap { line -> String? in

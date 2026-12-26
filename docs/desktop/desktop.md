@@ -1,6 +1,8 @@
 # Desktop app and Persona Link
 
-The desktop experience for macOS and Windows is an Electron shell around the hub-hosted web app. It is not a second chat interface, a second design system or a replacement for the computer's node service.
+This guide covers the [Electron app](../../desktop/) for macOS and Windows. It loads the hub's web app.
+The [native macOS client](../../apple/Mac/Package.swift) uses Loom and has its own [design and parity plan](../plans/plan-loom-mac.md).
+Both are separate from [Persona Link](../operations/link.md), which connects a computer to the hub.
 
 ## Two independent installations
 
@@ -42,6 +44,43 @@ Preloads expose fixed operations, not arbitrary IPC, WebSocket messages, paths, 
 `spec/desktop-bridge.d.ts` is the single pure-type `DesktopBridge` contract shared by the web renderer and desktop preload. `web/` and `desktop/` remain separate build roots: both use `import type` and neither bundles a runtime module from that file. The hub-window preload annotates its complete implementation with `satisfies DesktopBridge`; web mocks use the same type. Runtime route validation and the local setup-window's separate privileged contract are not part of this type-only file.
 
 **Compatibility rule:** the desktop application may update more slowly than the hub-hosted web it loads. Version 1 therefore only adds capabilities. The web checks for an additive method or field before using it and keeps its browser fallback when an older desktop does not provide it. `openLocalSettings` is such an optional addition: without it, the Settings entry stays absent. A removed or incompatible method, parameter, return value or meaning requires incrementing `version` and an explicit migration, never silently changing the version-1 contract.
+
+The optional version-1 `switchHub(url)` bridge serves Assistant and Agents users who move between configured
+Persona servers (#42370). The existing switcher, Settings server list and sign-in list use it when available;
+custom navigation callbacks, browsers and older desktop shells keep their existing navigation behavior. No menu
+entry, layout or single-server default changes. Older Hub pages are not intercepted: their `will-navigate`
+behavior stays unchanged.
+
+The main process authorizes only the current window's attached main frame inside its Hub origin and path. It
+accepts bounded HTTP(S) addresses without credentials, normalizes the base path and carries only a nonempty,
+valid JSON-array `#hubs=` parameter. Query parameters, tokens and other fragment keys are dropped. Switching to
+the identical base address is a no-op. A native warning in English, Simplified Chinese or Japanese asks before
+ending an active call or meeting recording; Cancel leaves the existing window alive.
+
+Switches run serially inside one native `BaseWindow`. `HubViewManager` retains up to three Hub
+`WebContentsView` instances, each with its persistent `hubPartition`, TLS pin, page routes, Admin window,
+HTML sandbox, route controller and local terminal IPC. A retained Hub becomes foreground without navigation or
+reload, preserving DOM state, scroll position and live page connections. Detached sandbox views hide with their
+Hub and restore their requested visibility when it returns. Resize and fullscreen transitions fit the foreground
+view to the host content bounds. Liquid Glass uses transparent view backings as well as a transparent host;
+default surfaces use opaque theme colors. No new controls or single-Hub layout changes are introduced.
+
+A new Hub loads in a hidden provisional view. Only a successful load and save commits it to the foreground;
+failure disposes the candidate and leaves the current page and saved connection untouched. At capacity, the
+least recently foreground idle background view is suspended. The foreground and pages reporting live calls or
+recordings are protected; if no idle slot exists the switch is refused. Suspension closes in-memory resources
+without deleting the persistent login partition, so returning loads the Hub with its saved sign-in.
+
+Hub bridge channels bind to each `webContents.ipc`, with exact sender, attached main-frame and Hub path checks.
+Foreground pages own focus-bound actions, dictation, local transcription, file menus and display capture.
+Presence, theme, surface style, zoom and fullscreen changes reach retained views. Dock badges, notch island,
+tray live state and ringing remain foreground-owned in this first step; aggregation and background call
+continuation belong to later steps. The existing active-call/recording switch warning remains.
+
+Saved multi-address candidates are indexed by primary address in `desktop-state.json`'s optional `hubRoutes`
+map; legacy `hub` and active `hubRoute` fields remain readable and writable. Setup updates both, and switching
+consults the target's saved route before loading. No new runtime path is added. Local setup connection attempts
+and bridge switches cannot overlap.
 
 On macOS, the optional `terminalLocal` capability lets the Agents terminal read output from the local Node after the Hub authorizes the existing subscription. The main process checks ownership and POSIX permissions on the account's `~/.persona/node.sock` path and rejects symlinks. `prepare` checks the canonical machine ID with `ping` before opening the output socket and returns `not_local` for any other machine. `confirm` checks the socket proof against the Hub's commitment. Each handle binds the output to the exact subscription ID in main. `read` returns bounded batches with `epoch`, `seq`, `full`, `cols`, `rows` and `data`. `close` is idempotent. Reloading, leaving the Hub path, a renderer crash or closing the window releases the document's handles.
 
@@ -335,10 +374,9 @@ On macOS, `desktop/src/app-menu.ts` reproduces Electron's default application me
 
 # Acceptance evidence
 
-The complete acceptance checklist for the desktop migration is in
-[#6770](https://github.com/nwverse/persona/issues/6770). This section is its maintained evidence record: it names what was
-checked, where the result can be reproduced, and what remains unverified. "Implemented" is not the same as "accepted". The
-issue remains open until its installation, signed-release, physical-device and first-run requirements have actual evidence.
+This record covers the [original desktop migration](https://github.com/nwverse/persona/issues/6770).
+The findings and outstanding checks describe the snapshot below. They do not establish the status
+of subsequent releases or the separate Loom app.
 
 Snapshot: 2026-11-14, against `origin/main` at `b5561c9115`. The merged PRs below are the source of the implementation and
 its original verification claims. Their hosted runs were read back by head SHA, and their smoke/update artifacts were read
@@ -369,7 +407,7 @@ screenshot or release evidence.
 
 | Criterion | Merged implementation and evidence | Reproduce / inspect | Unresolved limits and verdict |
 | --- | --- | --- | --- |
-| Native `PersonaMac`, `apple/Mac/` and `apple/PersonaMacTests/` are gone; iOS, watchOS and visionOS still pass | [#7228](https://github.com/nwverse/persona/pull/7228), squash `dce8ed2f`: target/source removal; Xcode 27.1 generic iOS and watchOS builds, iOS test build and shared package tests | Inspect targets with `grep -n PersonaMac apple/project.yml` (no hits); reproduce supported Apple checks with `scripts/ci/apple.sh ios` on the repository's supported Mac/Xcode setup | **Not accepted.** visionOS reproduced existing main failures (`VNCScreenView.swift` / `WindowTextSize`); required iOS 26.0.x simulator tests were not executed and Xcode 26.0.x was not verified. Removal is merged; the platform pass criterion is not met |
+| Removal of the original `PersonaMac` Xcode target and its tests, with iOS, watchOS and visionOS regression checks | [#7228](https://github.com/nwverse/persona/pull/7228), squash `dce8ed2f`: target/source removal; Xcode 27.1 generic iOS and watchOS builds, iOS test build and shared package tests | Inspect targets with `grep -n PersonaMac apple/project.yml` (no hits); reproduce supported Apple checks with `scripts/ci/apple.sh ios` on the repository's supported Mac/Xcode setup | **Not accepted.** visionOS reproduced existing main failures (`VNCScreenView.swift` / `WindowTextSize`); required iOS 26.0.x simulator tests were not executed and Xcode 26.0.x was not verified. Removal is merged; the platform pass criterion is not met |
 | Installed macOS/Windows apps sign in to root/sub-path hubs and run chat, Agents, Inbox, to-dos and approval cards, with screenshots on both | [#7210](https://github.com/nwverse/persona/pull/7210), squash `ee4fabff`; [#7283](https://github.com/nwverse/persona/pull/7283), squash `30d5fb65`; [#7406](https://github.com/nwverse/persona/pull/7406), squash `0bd77c6b`; [#7464](https://github.com/nwverse/persona/pull/7464), squash `14f8fd8d`. Exact-head run [43567591329](https://github.com/nwverse/persona/actions/runs/43567591329) (`c2a4d4b57b`) passed both platforms, root 14/14 and prefix 12/12 | `scripts/ci/desktop-smoke.sh`; `gh run download 43567591329 -R nwverse/persona -n persona-desktop-macos-smoke -D /tmp/persona-desktop-macos-smoke`; repeat with `persona-desktop-windows-smoke` and a fresh output directory, then open `result.json` and the PNGs | **Not accepted.** Hosted screenshots are development builds against a synthetic hub. A waiting question is rendered, not answered/approved. The packaged clean-profile setup failure below blocks installation acceptance. No physical Windows or signed installation |
 | Closed-window Needs-you notification and Dock/taskbar badge; click opens the session | [#7162](https://github.com/nwverse/persona/pull/7162), squash `d916689d`; [#7210](https://github.com/nwverse/persona/pull/7210); [#7464](https://github.com/nwverse/persona/pull/7464). Run 43567591329 observed notification title/tag/route, badge 2→3 matching web, macOS Dock count 3 and the simulated click route | Same smoke/artifact command. `desktop/test/notifications.test.ts` checks prefixed routes; `web/src/lib/desktop-attention.test.tsx` checks the web/native boundary | **Not accepted.** Main-process calls and synthetic events only; no OS notification display/click, real Windows overlay or real tray interaction. macOS reads Dock's count, not its pixels |
 | `register_desktop` is sent and Phone Muted works while active | [#7162](https://github.com/nwverse/persona/pull/7162) plus [#7464](https://github.com/nwverse/persona/pull/7464). Both runners registered on the authenticated socket; synthetic lock withdrew via `unregister_desktop` (root) or socket close (older hub) and unlock registered again | `scripts/ci/desktop-smoke.sh`; `(cd server && go test ./internal/hub -run 'Desktop|MuteWhileDesktop')`; `desktop/test/presence.test.ts` | **Not accepted.** `server/internal/hub/desktops_test.go` tests the suppression policy and withdrawal; no physical phone received/suppressed a real push, and no real idle/lock occurred |
@@ -460,6 +498,6 @@ record; this audit does not backdate a new review or imply a prior one.
 
 ## Migration boundaries
 
-The retired `PersonaMac` target and native-Mac source directory are removed separately, with iOS, watchOS, visionOS and shared package checks. Persona Link keeps its own Mac menu bar App and Windows tray (`linktray`) for pairing and the connection, with no notifications; the CLI/service works without the desktop app; Mac uses launchd `com.persona.link`, Windows retains its scheduled task.
+The 2026 migration retired the Xcode target in `apple/project.yml`. The separate [Swift package](../../apple/Mac/Package.swift) now uses the same executable name. Persona Link keeps its own Mac menu bar App and Windows tray (`linktray`) for pairing and the connection, with no notifications; the CLI/service works without the desktop app; Mac uses launchd `com.persona.link`, Windows retains its scheduled task.
 
 Remaining platform acceptance, signed/notarized artifacts, Windows installation and a published auto-update belong to the migration issue (#6770), not to a claim that the shell or independent Link packaging completes the migration.

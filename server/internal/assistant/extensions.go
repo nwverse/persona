@@ -174,7 +174,7 @@ type domainTrackKinds interface {
 // extTranscribe makes the transcription component on the Service's current jobs and contributions. It holds no state
 // of its own, so each use makes it, also for a Service a test builds as a literal.
 func (s *Service) extTranscribe() *exttranscribe.Component {
-	return assembly.NewExtTranscribe(s, transcriptionInfoTimeout, assembly.ExtTranscribePorts{
+	return assembly.NewExtTranscribe(s, exttranscribe.InfoTimeout, assembly.ExtTranscribePorts{
 		Jobs:         func() *exttranscribe.Jobs { return &s.extTr },
 		Transcribers: func() exttranscribe.Transcribers { return s.trans },
 		TranscriptionTarget: func(ctx context.Context) (string, error) {
@@ -210,7 +210,7 @@ func (s *Service) SetExtensions(e ExtensionTools) {
 	if started, ok := e.(interface{ Started() <-chan struct{} }); ok && s.repoExt != nil {
 		s.repoStarted = started.Started()
 	}
-	s.transcriptionReadinessReset()
+	s.transcriptionReady.Reset()
 	s.setMemorySources(e) // the memory extensions' entries (memory_extension_source.go)
 	s.approvalDurable().SetExtensions(e)
 }

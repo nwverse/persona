@@ -762,6 +762,14 @@ struct ChatView: View {
         // the terminal): the cover goes, and the page showing again takes the bar away (`VoiceCalls.returnTo`).
         .onChange(of: model.voice?.isReturning(to: key) ?? false) { _, back in if back { closeCovers() } }
         .onChange(of: status) { _, st in if !st.isActive { Task { await loadGit() } } }
+        .onChange(of: activeTimelinePolicy?.fingerprint ?? "") { _, _ in
+            guard style == .assistant, !backgroundActivity, store.loadedOnce else { return }
+            let reloadKey = shownKey
+            Task { await model.reload(reloadKey) }
+            if activeTimelinePolicy != nil {
+                TasksStore.shared.refreshTimelineMeta(reloadKey.sessionID, api: model.api(reloadKey.group))
+            }
+        }
         .stackSegment()
     }
 
@@ -926,6 +934,9 @@ struct ChatView: View {
         .environment(\.jumpToCardLine, actions.jumpToCardLine)
         #if os(iOS)
         .environment(\.starredChat, starredChatContext)
+        .modifier(ReactionHost(hub: model.link(shownKey.group), key: shownKey, manager: feedManager,
+                               history: store.history, enabled: style == .assistant && viewing == nil &&
+                                   !backgroundActivity && !editBranches.viewingHistory && editBranches.activeEdit == nil))
         #endif
         #if os(iOS)
         .tabActiveTask(id: directionLinkRequest) {
@@ -1203,7 +1214,10 @@ struct ChatView: View {
                                        engineHistoryKey: engineHistoryKey, engineHistoryVersion: engineHistoryVersion,
                                        askedModel: askedModel, replyModelAgent: replyModelAgent,
                                        activeModelFallback: activeModelFallback,
-                                       backgroundFolds: backgroundFoldStateStem, activePending: activePendingStem)
+                                       backgroundFolds: backgroundFoldStateStem, activePending: activePendingStem,
+                                       timelinePolicyFingerprint: activeTimelinePolicy?.fingerprint ?? "",
+                                       timelineEntriesVersion: store.timelineEntriesVersion,
+                                       feedTimelineEntriesVersion: TasksStore.shared.timelineEntriesVersion(for: shownKey.sessionID))
         let scope = readingScope
         if scratch.linesKey == key, scratch.reading.scope == scope { return scratch.lines }
         var blocks = store.blocks
@@ -1217,6 +1231,8 @@ struct ChatView: View {
         builder.collaborationRoles = key.collaborationRoles
         builder.backgroundFoldStates = store.backgroundFoldStates
         builder.activePending = pendingBackgroundFold
+        builder.timelinePolicy = activeTimelinePolicy
+        builder.timelineEntries = store.timelineEntries
         var seen = model.childIndex.seen
         builder.childPlaces = ChildSessions.places(kids, seen: &seen)
         model.childIndex.seen = seen
@@ -1290,9 +1306,12 @@ struct ChatView: View {
                 // of hiding them as though a full task card still rendered them (#3711).
                 lines = ChatLines.mergeFeed(lines, feed, earliest: feedEarliest, compactBackgroundSources: key.compactBackgroundSources)
                 lines = ChatLines.daySections(ChatLines.quickResults(lines))
-                if foldsBackground {
-                    lines = ChatLines.groupBackgroundActivity(lines, enabled: true, open: openSupervision,
-                                                              openAll: Self.debugOpenSupervision)
+                if foldsBackground || activeTimelinePolicy != nil {
+                    lines = ChatLines.groupBackgroundActivity(lines, enabled: foldsBackground || activeTimelinePolicy != nil,
+                                                              open: openSupervision,
+                                                              openAll: Self.debugOpenSupervision,
+                                                              timelinePolicy: activeTimelinePolicy,
+                                                              timelineEntries: store.timelineEntries + TasksStore.shared.timelineEntries(for: shownKey.sessionID))
                 }
             }
         }
@@ -1301,7 +1320,7 @@ struct ChatView: View {
         if key.closeout { lines = ChatLines.hidingCloseout(lines) }
         if key.minimalReplies, frozen == nil, !historyActive, !scratch.lines.isEmpty,
            scratch.linesKey?.transcript.session == key.transcript.session, scratch.linesKey?.minimalReplies == true,
-           let answer = lines.last(where: { if case .row(.assistant) = $0.content { true } else { false } }),
+           let answer = lines.last(where: { if case .row(let r) = $0.content { r.isAnswer } else { false } }),
            !scratch.lines.reversed().contains(where: { $0.id == answer.id }) {
             scratch.revealingReply = (answer.id, .now.addingTimeInterval(Theme.Motion.revealTime))
         }
@@ -1333,6 +1352,13 @@ struct ChatView: View {
         ChatLines.foldsBackground(assistant: style == .assistant, conversation: shownKey.sessionID,
                                   main: model.assistantMain?.sessionID, on: model.backgroundFolded(for: shownKey.group),
                                   leaders: Set(model.assistantLeaders))
+    }
+
+    /// Read-only timeline policy when contract §2.3 gates pass; nil outside main/leader chats, in Background Activity
+    /// drawer, or when viewing branch history so existing logic remains untouched.
+    private var activeTimelinePolicy: UIPlacementTimelinePolicy? {
+        guard !backgroundActivity, style == .assistant, !editBranches.viewingHistory else { return nil }
+        return model.timelineFoldPolicy(for: shownKey)
     }
 
     private var latestReplyNeedsAttention: Bool {
@@ -2031,18 +2057,17 @@ struct ChatView: View {
             CollaborationRoleLine(collaboration: collaboration, parent: shownKey, pinKey: line.id)
         case .row(let r):
             if let activity = line.supervisionActivity {
-                SupervisionActivityCard(activity: activity, parent: shownKey, pinKey: "source-" + line.id)
-                    .messageActionBar(id: activity.item.id, text: activity.rawText, isUser: false, date: activity.item.ts,
-                                      from: MessageSource(kind: "supervision").displayLabel, starItem: activity.item)
+                SupervisionActivityMessage(activity: activity, parent: shownKey, pinKey: "source-" + line.id)
             } else if r.errorCandidate != nil, let card = turnErrorCard(line, raw: r.errorCandidate?.text) {
                 card
-            } else if minimalReplies, case .assistant = r {
-                rowView(r, isLatest: false, live: true, replyModel: line.replyModel)
+            } else if minimalReplies, r.isAnswer {
+                rowView(r, isLatest: false, live: true, replyModel: line.replyModel, showsPageShortcuts: line.pageOwnerID == nil)
                     .unfolding(Unfolding(revealing: scratch.revealingReply?.id == line.id
                                          && (scratch.revealingReply?.until ?? .distantPast) > .now))
             } else {
                 rowView(r, isLatest: false, live: true, showsSource: line.showsSource, hidesPrompt: line.hidesPrompt,
-                        compactSourceLabel: line.compactSourceLabel, replyModel: line.replyModel)
+                        compactSourceLabel: line.compactSourceLabel, replyModel: line.replyModel,
+                        showsPageShortcuts: line.pageOwnerID == nil)
             }
         case .answerPart(let item, let part, let index, let count):
             VStack(alignment: .leading, spacing: 0) {
@@ -3159,7 +3184,7 @@ struct ChatView: View {
     private var hiddenUsageAnswer: String? {
         guard let id = liveTurnID, session?.state != .needsYou,
               case .turn(let turn) = store.blocks.last, turn.id == id,
-              case .assistant(let item) = turn.answer else { return nil }
+              let item = turn.answer?.answerItem else { return nil }
         return item.id
     }
 
@@ -3611,14 +3636,17 @@ struct ChatView: View {
             guard store.hasMore, let first = store.items.first(where: { $0.seq > (store.clearFloorSeq ?? -1) }) else { break }
             store.isLoadingOlder = true
             do {
+                let foldQuery = model.historyFoldQuery(for: key)
                 let page = try await api.items(key, beforeSeq: first.seq, turns: ChatUserNavigation.initialCount,
-                                               foldBackground: model.requestsBackgroundFolds(key))
+                                               foldBackground: foldQuery.foldBackground,
+                                               timelineMeta: foldQuery.timelineMeta, foldClasses: foldQuery.foldClasses)
                 store.isLoadingOlder = false
                 guard jumpRun.generation == generation, !Task.isCancelled, shownKey == key, store.history == history,
                       model.api(key.group)?.config == api.config,
                       page.history == nil || page.history == history else { return }
                 guard let earlier = page.items.first, earlier.seq < first.seq else { break }
                 store.prepend(page.items, hasMore: page.hasMore)
+                store.recordTimelineEntries(page.timelineEntries)
                 loadedOlder = true
             } catch {
                 store.isLoadingOlder = false
@@ -6902,9 +6930,15 @@ struct ChatView: View {
                 Task {
                     try? await Task.sleep(for: .seconds(5))
                     let answer = model.chat(key).blocks.reversed().lazy.compactMap { b -> Item? in
-                        if case .turn(let t) = b, case .assistant(let i)? = t.answer { i } else { nil }
+                        if case .turn(let t) = b { t.answer?.answerItem } else { nil }
                     }.first
-                    if let a = answer { menu.sharing = menu.shareMessage(text: a.text ?? "", isUser: false, date: a.ts) }
+                    if let a = answer {
+                        let items = model.chat(key).items
+                        let text = a.kind == .visualization ? a.pageLabel : (a.text ?? "")
+                        let shared = ReplyPage.withPageNames(text, reply: a, in: items)
+                        menu.sharing = menu.shareMessage(text: text, isUser: false, date: a.ts,
+                                                         sharedText: shared == text ? nil : shared)
+                    }
                 }
             }
             #if os(iOS)
@@ -6912,7 +6946,7 @@ struct ChatView: View {
             if let what = UserDefaults.standard.string(forKey: "showExport") {
                 Task {
                     try? await Task.sleep(for: .seconds(5))
-                    let bars = currentLines().compactMap { Self.pickBar($0) }.filter { what == "all" || !$0.isUser }
+                    let bars = currentLines().filter { Self.pickMark($0) }.compactMap { Self.pickBar($0) }.filter { what == "all" || !$0.isUser }
                     guard let first = bars.first else { return }
                     pick.start(first.id)
                     for b in bars.dropFirst() { _ = pick.toggle(b.id) }
@@ -7010,7 +7044,7 @@ struct ChatView: View {
                     let from = UserDefaults.standard.integer(forKey: "showFromSeq")
                     let answers = model.chat(key).blocks.compactMap { b -> ChatRow? in if case .turn(let t) = b { t.answer } else { nil } }
                     let last = from > 0
-                        ? answers.first { if case .assistant(let i) = $0 { i.seq > from } else { false } }
+                        ? answers.first { $0.answerItem.map { $0.seq > from } ?? false }
                         : answers.last
                     menu.anchor = CGPoint(x: 160, y: 30)
                     menu.selected = last?.id
@@ -7200,16 +7234,7 @@ struct ChatView: View {
             withAnimation(Theme.Motion.reduced ? nil : Theme.Motion.state) { model.composerContexts[key] = quotes }
             model.composerFocus = key // ready to type the reply, as in Telegram
         }
-        // A message that led with comments puts them back over the box as cards, the words in it (iOS; the web does the same).
-        let putIntoComposer: (String) -> Void = { [model, key] text in
-            if let split = MessageComments.inBubble(text) {
-                model.composerComments[key] = split.comments
-                model.drafts[key] = [split.quote.map { $0.components(separatedBy: "\n").map { "> " + $0 }.joined(separator: "\n") }, split.rest]
-                    .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n\n")
-            } else {
-                model.drafts[key] = text
-            }
-        }
+        let putIntoComposer: (String) -> Void = { [model, key] in model.putIntoComposer(key, $0) }
         menu.edit = putIntoComposer
         menu.viewingHistory = { [editBranches, model, key] in editBranches.viewingHistory || model.latest(key)?.unlisted == true }
         let eligibility: (Item, [Item], ChatStore) -> RewindEditEligibility = { [model, key] item, items, chatStore in
@@ -7306,6 +7331,7 @@ struct ChatView: View {
             return RewindPoint.evaluate(session: session, item: item, entry: [item]).canRewind
         }
         menu.session = { [model, key] in model.session(key) }
+        menu.items = { [model, key] in model.chat(key).items }
         menu.source = { [model, key] in
             let s = model.session(key)
             return [s?.spaceName, s?.slotLabel].compactMap { $0 }.joined(separator: " › ")
@@ -7323,10 +7349,11 @@ struct ChatView: View {
         // Select Messages (#9468): the long-press bar's row starts selecting with the pressed message picked; a reply's
         // questions are its turn's messages from the user's side (Include Questions).
         menu.select = { [pick] id in
+            let target = Self.pickTargetID(for: id, in: currentLines()) ?? id
             Keyboard.dismiss()
-            withAnimation(Theme.Motion.standard) { pick.start(id) }
+            withAnimation(Theme.Motion.standard) { pick.start(target) }
         }
-        menu.selectable = { id in currentLines().contains { Self.pickBar($0)?.id == id } }
+        menu.selectable = { id in Self.pickTargetID(for: id, in: currentLines()) != nil }
         pick.readQuestions = { [model, key] in PickQuestions.map(model.chat(key).blocks) }
         #endif
     }
@@ -7335,7 +7362,8 @@ struct ChatView: View {
     /// when it goes, if cut), your own message's pictures, and the same message as a share card.
     static func forwardDraft(_ bar: MessageBarInfo, key: SessionKey, model: AppModel, menu: MessageMenu) -> ForwardDraft {
         let s = model.session(key)
-        let item = model.chat(key).items.first { $0.id == bar.id }
+        let items = model.chat(key).items
+        let item = items.first { $0.id == bar.id } ?? bar.starItem
         let role: ForwardMessage.Role = bar.isUser ? .user : bar.from != nil ? .other : s?.assistant == true ? .persona : .agent
         let author = bar.from ?? (role == .persona ? "Persona" : s?.agentLabel ?? "Claude")
         let preferTab = s.map { model.prefersHerdrTabName(for: $0) } ?? false
@@ -7346,7 +7374,17 @@ struct ChatView: View {
                                            time: bar.date ?? item?.ts)
         // The transcript's text, as the bubble or the source card reads it; what the bar has when the item is not loaded.
         let relayed = item.flatMap { MessageSource.of($0) } != nil
-        let raw = item.map { relayed ? MessageSource.body($0) : ($0.text ?? bar.text) } ?? bar.text
+        let baseRaw: String
+        if let item {
+            if item.kind == .visualization {
+                baseRaw = item.pageLabel
+            } else {
+                baseRaw = relayed ? MessageSource.body(item) : (item.text ?? bar.text)
+            }
+        } else {
+            baseRaw = bar.text
+        }
+        let raw = ReplyPage.withPageNames(baseRaw, reply: item, in: items)
         var full: (() async throws -> String)?
         if let item, item.fullSize != nil {
             full = { [model] in
@@ -7355,12 +7393,15 @@ struct ChatView: View {
                 whole.text = try await api.fullItem(key, id: item.id).text ?? ""
                 whole.fullSize = nil
                 whole.injected = nil
-                return relayed ? MessageSource.body(whole) : whole.text ?? ""
+                let fullRaw = relayed ? MessageSource.body(whole) : (whole.text ?? "")
+                return ReplyPage.withPageNames(fullRaw, reply: whole, in: model.chat(key).items)
             }
         }
         // A picked user row supplies transcript text to the single-message share card.
         let shareText = role == .user || role == .other ? ForwardMessage.body(bar.text, limit: .max) : bar.text
-        let share = menu.shareMessage(text: shareText, isUser: bar.isUser, date: bar.date)
+        let sharedText = ReplyPage.withPageNames(shareText, reply: item, in: items)
+        let share = menu.shareMessage(text: shareText, isUser: bar.isUser, date: bar.date,
+                                      sharedText: sharedText == shareText ? nil : sharedText)
         // A forwarded photo is decoded off the main actor and no larger than a picked one, as the composer will send it
         // (`MessagePhotos.payload`; docs/apple/performance.md, P8).
         let side = MessagePhotos.maxSide
@@ -7397,19 +7438,36 @@ struct ChatView: View {
 
     #if os(iOS)
     /// The message a line stands for while selecting (#3838); nil for lines that are not messages. A long answer's parts
-    /// (#4970) are each a line of the one answer.
-    private static func pickBar(_ line: ChatLine) -> MessageBarInfo? {
+    /// (#4970) and companion HTML pages (`pageOwnerID`, #41874) each stand for the one answer they belong to.
+    static func pickBar(_ line: ChatLine) -> MessageBarInfo? {
         switch line.content {
-        case .row(let r): r.pickBar
-        case .answerPart(let item, _, _, _): MessageBarInfo(id: item.id, text: item.text ?? "", isUser: false, date: item.ts, pending: false)
-        default: nil
+        case .row(.page(let item)):
+            if let ownerID = line.pageOwnerID {
+                return MessageBarInfo(id: ownerID, text: item.pageLabel, isUser: false, date: item.ts, pending: false, starItem: item)
+            }
+            return ChatRow.page(item).pickBar
+        case .row(let r): return r.pickBar
+        case .answerPart(let item, _, _, _):
+            return MessageBarInfo(id: item.id, text: item.text ?? "", isUser: false, date: item.ts, pending: false, starItem: item)
+        default: return nil
         }
     }
 
-    /// Whether a line shows its message's mark: all but an answer's later parts, which pick with it.
-    private static func pickMark(_ line: ChatLine) -> Bool {
+    /// Whether a line shows its message's mark: all but an answer's later parts and companion HTML pages, which pick with it.
+    static func pickMark(_ line: ChatLine) -> Bool {
         if case .answerPart(_, _, let index, _) = line.content { return index == 0 }
+        if case .row(.page) = line.content, line.pageOwnerID != nil { return false }
         return true
+    }
+
+    /// Resolves a pressed message id to the id Select Messages picks: a companion HTML page selects its owning reply.
+    static func pickTargetID(for id: String, in lines: [ChatLine]) -> String? {
+        for line in lines {
+            guard let bar = pickBar(line) else { continue }
+            if bar.id == id { return bar.id }
+            if case .row(.page(let item)) = line.content, item.id == id { return bar.id }
+        }
+        return nil
     }
 
     /// The footer, or while selecting the bar with Cancel, the count, Include Questions and Forward · Copy · Export Image in
@@ -7437,7 +7495,10 @@ struct ChatView: View {
     /// The picked messages as forwards, in the chat's order; with `questions`, with the questions they bring (#9468).
     private func pickedDrafts(questions: Bool) -> [ForwardDraft] {
         let ids = questions ? pick.ids.union(PickQuestions.brought(pick.ids, questions: pick.questions)) : pick.ids
-        let shown = Dictionary(currentLines().compactMap { Self.pickBar($0) }.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        let shown = Dictionary(
+            currentLines().compactMap { Self.pickBar($0) }.map { ($0.id, $0) },
+            uniquingKeysWith: { a, b in a.starItem?.kind == .visualization && b.starItem?.kind != .visualization ? b : a }
+        )
         return model.chat(key).items.compactMap { ids.contains($0.id) ? shown[$0.id] : nil }
             .map { Self.forwardDraft($0, key: key, model: model, menu: menu) }
     }
@@ -7448,7 +7509,8 @@ struct ChatView: View {
         let drafts = pickedDrafts(questions: pick.include)
         guard !drafts.isEmpty else { return }
         menu.forwarding = ForwardDraft(pieces: drafts.flatMap(\.pieces), loadImage: drafts[0].loadImage,
-                                       share: drafts.count == 1 ? drafts[0].share : nil)
+                                       // A picked row has only the start of a message the page cut: no card of that.
+                                       share: drafts.count == 1 && drafts[0].pieces.allSatisfy { $0.full == nil } ? drafts[0].share : nil)
     }
 
     /// Copy (#9468): the picked messages (and their questions) as text, each its whole, who wrote it over it; then
@@ -7650,7 +7712,7 @@ struct ChatView: View {
 
     @ViewBuilder private func rowView(_ row: ChatRow, isLatest: Bool, live: Bool, showsSource: Bool = true,
                                      hidesPrompt: Bool = false, compactSourceLabel: String? = nil,
-                                     replyModel: ReplyModel? = nil) -> some View {
+                                     replyModel: ReplyModel? = nil, showsPageShortcuts: Bool = true) -> some View {
         switch row {
         case .user(let i):
             userRow(i, showsSource: showsSource, hidesPrompt: hidesPrompt, compactSourceLabel: compactSourceLabel)
@@ -7673,7 +7735,12 @@ struct ChatView: View {
             AssistantToolsRow(steps: steps)
         case .notice(let i): NoticeRow(item: i)
         case .recap(let i): RecapCard(item: i)
-        case .page(let i): ReplyPageCard(item: i).equatable()
+        case .page(let i):
+            VStack(alignment: .leading, spacing: Theme.Space.flush) {
+                ReplyPageCard(item: i, showsShortcuts: showsPageShortcuts).equatable().chatMark("chat.answer." + i.id)
+                if let replyModel { ReplyModelLabel(model: replyModel, itemID: i.id).equatable() }
+                ReplyUsageFooter(item: i)
+            }
         case .backgroundFold: EmptyView()
         case .image(let i):
             if let p = i.image {
@@ -10173,6 +10240,8 @@ struct ChatLine: Identifiable {
     var backgroundSummary: String?
     /// Full-fold category of a collapsed background round (`ChatLines.backgroundCategory`), used by the unified group.
     var backgroundCategory: BackgroundFoldCategory?
+    /// Authoritative timeline class resolved from `timeline_entries`, used for `same_class` grouping without lossy category mapping.
+    var timelineClass: TimelineEntryClass?
     /// The server background fold this child line was expanded from, so inner work folds stay in session memory.
     var backgroundFoldParentID: String?
     var supervisionActivity: SupervisionActivity?
@@ -10194,8 +10263,12 @@ struct ChatLine: Identifiable {
     var liveReplyBefore = false
     /// A child revealed from a folded supervision/background round; still not a visible reply for model comparison.
     var inFoldedRound = false
+    /// Owning text reply item id when this line is a companion HTML page of that reply (`ChatLines.flatLines`, #41874).
+    var pageOwnerID: String?
     #if os(iOS)
     var questionRead: ChatQuestionReadTarget?
+    /// Explicit first/last line ids when an answer spans multiple rows (e.g. text + pages or multiple pages, #41874).
+    var questionReadSpan: ChatQuestionReadSpan?
     #endif
 
     indirect enum Content {
@@ -10306,8 +10379,10 @@ struct ChatLine: Identifiable {
     static func replacing(_ line: ChatLine, with row: ChatRow) -> Self {
         var replaced = Self(id: line.id, content: .row(row))
         replaced.replyModel = line.replyModel
+        replaced.pageOwnerID = line.pageOwnerID
         #if os(iOS)
         replaced.questionRead = line.questionRead
+        replaced.questionReadSpan = line.questionReadSpan
         #endif
         return replaced
     }
@@ -10371,6 +10446,11 @@ struct ChatLine: Identifiable {
         var copy = self
         copy.id = prefix + id
         copy.plan = plan?.prefixed(by: prefix)
+        #if os(iOS)
+        copy.questionReadSpan = questionReadSpan.map {
+            ChatQuestionReadSpan(firstID: prefix + $0.firstID, lastID: prefix + $0.lastID)
+        }
+        #endif
         return copy
     }
     static func viewed(id: String, images: [ViewedImage]) -> Self { Self(.viewed(id: id, images: images)) }
@@ -11656,6 +11736,9 @@ final class ChatScratch {
         var activeModelFallback: ModelRefusal? = nil
         var backgroundFolds: String = ""
         var activePending: String = ""
+        var timelinePolicyFingerprint: String = ""
+        var timelineEntriesVersion: Int = 0
+        var feedTimelineEntriesVersion: Int = 0
     }
     #if canImport(PersonaAgentSwitch)
     /// Next oldest `engine_history` window to load on scroll-up (`EngineTimeline.next`), kept unobserved in scratch.

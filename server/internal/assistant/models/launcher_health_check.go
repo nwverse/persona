@@ -366,13 +366,17 @@ func installedRuntimesOn(d assistantwire.Device, list []proto.Launcher) map[stri
 // CheckMachine checks machine d's launchers that are due (only: one by that name, at once); the records of launchers
 // it no longer has go. It returns the results and the launchers in scope for this check.
 func (c *Component) CheckMachine(ctx context.Context, d assistantwire.Device, cfg HealthConfig, cameOnline bool, only string) ([]LauncherHealth, []string) {
-	list, _, known, err := c.MachineLaunchersOn(ctx, d.ID, "")
+	// The lists leave out what the settings do not allow. One memo for them and for whether the settings were read: a
+	// launcher that is missing because they were not is not gone.
+	read := WithSettingsMemo(ctx)
+	_, settingsKnown := c.readDiscoveredRules(read)
+	list, _, known, err := c.MachineLaunchersOn(read, d.ID, "")
 	if err != nil {
 		c.host.Logf("launcher health: %s: launchers: %v", d.ID, err)
 		return nil, nil
 	}
 	installed := installedRuntimesOn(d, list)
-	names, whileFailing, runtimes := c.HealthLaunchersOf(ctx, d.ID, list, known)
+	names, whileFailing, runtimes := c.HealthLaunchersOf(read, d.ID, list, known)
 	// "Test again" of one runtime launcher the machine lists (#14534): a person asked for this check, so it runs
 	// whatever the launcher's record says, though rounds check a runtime's launcher only as whileFailing allows.
 	asked := only != "" && slices.Contains(runtimes, only)
@@ -399,7 +403,7 @@ func (c *Component) CheckMachine(ctx context.Context, d assistantwire.Device, cf
 	c.HealthLoadLocked(ctx)
 	removed := false
 	for key, r := range b.Recs {
-		if r.Machine != d.ID {
+		if r.Machine != d.ID || !settingsKnown {
 			continue
 		}
 		if len(r.Endpoints) > 0 {
@@ -888,21 +892,59 @@ func (c *Component) HealthDetour(ctx context.Context, m assistantwire.Device, la
 }
 
 // HealthLines are agents_list's lines about the launchers that are actively failing (machine: only there).
-// Neutral not_logged_in native channels are excluded.
+// Neutral not_logged_in native channels are excluded. AGY model quotas are only partial limits, not whole-launcher
+// outages, so they are listed separately with the affected models.
 func (c *Component) HealthLines(ctx context.Context, machine string) string {
 	var b strings.Builder
+	var unavailable, modelQuota []LauncherHealth
 	for _, r := range c.HealthRecords(ctx, "", machine) {
 		if !r.Failing() {
 			continue
 		}
-		if b.Len() == 0 {
-			b.WriteString("Launchers that do not work now (agent_start / task_plan move off them):\n")
+		if r.AgyQuota() {
+			modelQuota = append(modelQuota, r)
+		} else {
+			unavailable = append(unavailable, r)
 		}
-		fmt.Fprintf(&b, "- machine=%s launcher=%s · %s · %s: %s · checked %s", r.Machine, r.Launcher, r.State, r.Kind, textfmt.Clip(r.Error, 200), textfmt.Ago(r.CheckedAt))
-		if note := r.resetNote(); note != "" {
-			b.WriteString(" · " + note)
+	}
+	for _, group := range []struct {
+		header  string
+		records []LauncherHealth
+		partial bool
+	}{
+		{"Launchers that do not work now (agent_start / task_plan move off them):\n", unavailable, false},
+		{"Launchers with model-specific usage limits (not whole-launcher outages; other models are not blocked by these records):\n", modelQuota, true},
+	} {
+		if len(group.records) == 0 {
+			continue
 		}
-		b.WriteString("\n")
+		b.WriteString(group.header)
+		for _, r := range group.records {
+			kind := r.Kind
+			if group.partial {
+				kind = "partial usage_limit"
+			}
+			fmt.Fprintf(&b, "- machine=%s launcher=%s · %s · %s: %s · checked %s", r.Machine, r.Launcher, r.State, kind, textfmt.Clip(r.Error, 200), textfmt.Ago(r.CheckedAt))
+			if note := r.resetNote(); note != "" {
+				b.WriteString(" · " + note)
+			}
+			if group.partial {
+				models := make([]string, 0, len(r.LimitFamilies()))
+				for _, model := range r.LimitFamilies() {
+					model = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(model), "model:"))
+					if model != "" {
+						models = append(models, model)
+					}
+				}
+				slices.Sort(models)
+				models = slices.Compact(models)
+				if len(models) == 0 {
+					models = append(models, "unknown")
+				}
+				b.WriteString(" · limit_models=" + strings.Join(models, ","))
+			}
+			b.WriteString("\n")
+		}
 	}
 	return b.String()
 }

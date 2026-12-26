@@ -7,6 +7,7 @@
 // three pinned, two shown); the complete list the block reads comes first.
 import { useMemo } from "react";
 import { t } from "../../i18n";
+import { omitListedBotHomes } from "../../lib/agent-bot";
 import { sessionRowKey } from "../../lib/child-sessions";
 import { activityOf, sessionTitle, shortTime } from "../../lib/format";
 import { agentKey, pinnedSessions } from "../../lib/pins";
@@ -19,14 +20,18 @@ import { rowKey, useActiveKey } from "../SidebarParts";
 import { cx, Menu, useMenu, type MenuItem } from "../../ui/atoms";
 import { countUse } from "../../lib/ui-placement-activation";
 import { PinnedQuickChipFace } from "../SidebarLazyAtoms";
+import { useSidebarBotHomes } from "./bot-homes";
 
 export default function PinnedQuickChip({ onNavigate, sessions: complete, className, countClassName, placementId }: { onNavigate?: () => void; /** The complete list, where the block reads it: rows the store's paged ones may lack. */ sessions?: Session[]; /** The title row's icon button and its count (Sidebar.tsx PIN_BUTTON, TITLE_COUNT). */ className?: string; countClassName?: string; placementId?: string }) {
   const own = useAgentSessions();
+  const botHomeKeys = useSidebarBotHomes(true);
   const sessions = useMemo(() => {
-    if (!complete) return own;
-    const listed = new Set(complete.map(agentKey));
-    return [...complete, ...own.filter((s) => !listed.has(agentKey(s)))];
-  }, [complete, own]);
+    const merged = !complete ? own : (() => {
+      const listed = new Set(complete.map(agentKey));
+      return [...complete, ...own.filter((s) => !listed.has(agentKey(s)))];
+    })();
+    return omitListedBotHomes(merged, botHomeKeys);
+  }, [complete, own, botHomeKeys]);
   const pins = useStore((s) => s.pins);
   const pinned = useMemo(() => (pins ? pinnedSessions(sessions, pins) : []), [sessions, pins]);
   const menu = useMenu();

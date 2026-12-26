@@ -21,7 +21,7 @@ const (
 
 func SettingRiskTier(key, action string, hasFields, payloadGuardOK bool) RiskTier {
 	key = strings.TrimSpace(key)
-	if key == "" || hasFields || SensitiveKey(key) || !payloadGuardOK {
+	if key == "" || hasFields || SensitiveKey(key) || !payloadGuardOK || proto.IsExtensionSkipWriteApprovalKey(key) {
 		return Tier3HardRedLine
 	}
 	switch BatchConflictGroup(strings.ToLower(key)) {
@@ -29,7 +29,7 @@ func SettingRiskTier(key, action string, hasFields, payloadGuardOK bool) RiskTie
 	// previous data will be retained, so require the owner for every write.
 	case DeliveryGateKey, ParkWatchAutoApproveKey, OrchestrationPolicyKey, PermissionTierKey,
 		CrossSpaceBorrowKey, DiscoveredOptInKey, LaunchersHiddenKey, AutoApproveReversibleSettingsKey,
-		SpendingCapSettingToolKey, WorkflowBudgetSettingToolKey,
+		SpendingCapSettingToolKey, WorkflowBudgetSettingToolKey, RelayMaxHopsKey,
 		"assistant.outbound_privacy", "assistant.outbound_identity", OutboundUserConfirmKey, "assistant.outbound_compose_mode", "assistant.outbound_doc_brief_mode", "assistant.agent_communication",
 		"assistant.standing_authorizations", "assistant.modules", db.ModulesSettingKey, "assistant.recording_audio_days",
 		"assistant.recording_text_days", "assistant.minutes_days":
@@ -89,10 +89,11 @@ func SensitiveKey(key string) bool {
 	return false
 }
 
-// Keep automatic approval explicit even when the shared UI catalog grows.
+// Keep automatic approval explicit even when the shared UI catalog grows. HideDispatchedAgentsKey is not here: it takes
+// Agents out of the owner's list, so it is theirs to decide (autonomy.evaluatePersonaSettingsCard).
 func displaySetting(key string) bool {
 	switch key {
-	case UIPlacementsKey, HideDispatchedAgentsKey, "assistant.main_background_folded", "assistant.recent_task_chats", "assistant.briefing_waits",
+	case UIPlacementsKey, "assistant.main_background_folded", "assistant.recent_task_chats", "assistant.briefing_waits",
 		"labs.todo_detail_layout", "labs.verify_drawer", "labs.review_report", "labs.sidebar_keep_place",
 		"labs.code_projects", "labs.focused_directions", "labs.task_detail_tabs", "labs.rpg_role_icons",
 		"labs.kb_topic_tree", "labs.side_workspace", "labs.session_insights", "labs.selection_menu",

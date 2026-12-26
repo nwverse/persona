@@ -25,13 +25,9 @@ type awaitedSwitch struct {
 // AwaitedSwitch is the exported alias of awaitedSwitch.
 type AwaitedSwitch = awaitedSwitch
 
-// AwaitedDecision is the pure outcome of advancing one awaited switch. It is an
-// untyped int so the application package adds no named-primitive record.
-type AwaitedDecision = int
-
 const (
-	// AwaitedUnchanged keeps the current awaited record and check cursor.
-	AwaitedUnchanged AwaitedDecision = iota
+	// awaitedUnchanged keeps the current awaited record and check cursor.
+	awaitedUnchanged = iota
 	// AwaitedPromote records the switch as the active pick.
 	AwaitedPromote
 	// AwaitedDrop expires the switch.
@@ -43,16 +39,16 @@ const (
 // AdvanceAwaitedDecision decides how one awaited switch moves given the stat
 // size, whether the transcript tail was read, and whether the switch record was
 // found. The caller performs the file read and owns the mutable mode book.
-func AdvanceAwaitedDecision(a *AwaitedSwitch, now time.Time, size int64, read, recorded bool) (decision AwaitedDecision, checked int64, pick *ModePick) {
+func AdvanceAwaitedDecision(a *AwaitedSwitch, now time.Time, size int64, read, recorded bool) (decision int, checked int64, pick *ModePick) {
 	checked = a.Checked
 	expired := now.Sub(a.At) > AwaitedModelTTL
 	if !expired {
 		if size == a.Checked {
-			return AwaitedUnchanged, checked, nil
+			return awaitedUnchanged, checked, nil
 		}
 		if !read {
 			if size-a.Offset <= ModelRecordMost {
-				return AwaitedUnchanged, checked, nil
+				return awaitedUnchanged, checked, nil
 			}
 			expired = true
 		} else if recorded {

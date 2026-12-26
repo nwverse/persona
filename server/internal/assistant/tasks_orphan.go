@@ -124,8 +124,22 @@ func (s *Service) orphanOf(id string) (TodoOrphan, bool) {
 }
 
 // orphanAgents are open to-do t's active agents as their computers show them now; known is false when a computer that
-// is connected could not be asked, so nothing can be said of t this time.
-func (s *Service) orphanAgents(ctx context.Context, t Todo, reachable map[string]bool, lists map[string]map[string]proto.Session, failed map[string]bool) (agents []orphanAgent, known bool) {
+// is connected could not be asked, its snapshot is incomplete, or an unlisted session is not confirmed absent.
+func (s *Service) orphanAgents(ctx context.Context, t Todo, now time.Time, reachable map[string]bool, cache *taskapp.OrphanSessionCache) (agents []orphanAgent, known bool) {
+	fetch := func(machine string) ([]proto.Session, bool, error) {
+		got, _, complete, err := s.sessionsMutedWithCompleteness(ctx, machine)
+		if err != nil {
+			return nil, false, err
+		}
+		return s.deletionRows(ctx, machine, got, false), complete, nil
+	}
+	probe := func(machine, sid string, remaining time.Duration) (bool, bool, []proto.Session, bool, bool) {
+		if s.standalone() {
+			return true, false, nil, false, false
+		}
+		p, trip, fb, fbComplete, hasFB := s.probeUnlistedSessionOutcome(ctx, machine, sid, false, remaining)
+		return p == sessionPresenceMissing, trip, fb, fbComplete, hasFB
+	}
 	for _, a := range t.Agents {
 		if a.ReleasedAt != nil || a.DismissedAt != nil {
 			continue
@@ -135,22 +149,11 @@ func (s *Service) orphanAgents(ctx context.Context, t Todo, reachable map[string
 			if s.devs != nil {
 				oa.connected = s.devs.ConnectedAt(a.MachineID)
 			}
-			if _, asked := lists[a.MachineID]; !asked && !failed[a.MachineID] {
-				got, err := s.sessions(ctx, a.MachineID)
-				if err != nil {
-					failed[a.MachineID] = true
-				} else {
-					list := make(map[string]proto.Session, len(got))
-					for _, c := range got {
-						list[c.SessionID] = c
-					}
-					lists[a.MachineID] = list
-				}
-			}
-			if failed[a.MachineID] {
+			c, listed, ok := cache.Resolve(a.MachineID, a.SessionID, oa.connected, orphanReconnectWait, now, fetch, probe)
+			if !ok {
 				return nil, false
 			}
-			oa.c, oa.listed = lists[a.MachineID][a.SessionID]
+			oa.c, oa.listed = c, listed
 		}
 		agents = append(agents, oa)
 	}
@@ -236,7 +239,7 @@ func (s *Service) orphanWatch(ctx context.Context, now time.Time) {
 			reachable[d.ID] = d.Reachable
 		}
 	}
-	lists, failed := map[string]map[string]proto.Session{}, map[string]bool{}
+	cache := taskapp.NewOrphanSessionCache()
 	found, unknown := map[string]TodoOrphan{}, map[string]bool{}
 	listed := map[string][]orphanAgent{}
 	for _, t := range open {
@@ -244,7 +247,7 @@ func (s *Service) orphanWatch(ctx context.Context, now time.Time) {
 			unknown[t.ID] = true // an unavailable inventory says nothing about linked agents
 			continue
 		}
-		agents, known := s.orphanAgents(ctx, t, reachable, lists, failed)
+		agents, known := s.orphanAgents(ctx, t, now, reachable, cache)
 		if !known {
 			unknown[t.ID] = true
 			continue

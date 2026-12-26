@@ -570,7 +570,7 @@
     },
     {
       "name": "schedules",
-      "value": "计划任务"
+      "value": "定时任务"
     },
     {
       "name": "extensions",
@@ -14807,6 +14807,154 @@
     {
       "name": "conversation_layout_compact_restore",
       "value": "一起恢复上次更改的所有设置，包括其他设备上受影响的后台活动偏好。"
+    },
+    {
+      "name": "timeline_class_today_briefing",
+      "value": "今日简报"
+    },
+    {
+      "name": "timeline_class_active_task_card",
+      "value": "进行中任务卡"
+    },
+    {
+      "name": "timeline_class_answered_receipt",
+      "value": "已回复回执"
+    },
+    {
+      "name": "timeline_class_draft_suggestion",
+      "value": "草稿建议"
+    },
+    {
+      "name": "timeline_class_dynamic_view_report",
+      "value": "动态视图报告"
+    },
+    {
+      "name": "timeline_class_compaction_recap",
+      "value": "上下文压缩摘要"
+    },
+    {
+      "name": "timeline_class_mode_change",
+      "value": "模式切换"
+    },
+    {
+      "name": "timeline_class_device_handoff",
+      "value": "设备接力"
+    },
+    {
+      "name": "timeline_editor_position_inside",
+      "value": "折叠到时间线"
+    },
+    {
+      "name": "timeline_editor_position_outside",
+      "value": "单独显示"
+    },
+    {
+      "name": "timeline_editor_disclosure",
+      "value": "默认展开方式"
+    },
+    {
+      "name": "timeline_editor_disclosure_collapsed",
+      "value": "默认收起"
+    },
+    {
+      "name": "timeline_editor_disclosure_expanded",
+      "value": "默认展开"
+    },
+    {
+      "name": "timeline_editor_grouping",
+      "value": "合并方式"
+    },
+    {
+      "name": "timeline_editor_grouping_adjacent",
+      "value": "相邻合并"
+    },
+    {
+      "name": "timeline_editor_grouping_same_class",
+      "value": "同类合并"
+    },
+    {
+      "name": "timeline_editor_grouping_single",
+      "value": "逐条展示"
+    },
+    {
+      "name": "timeline_editor_style",
+      "value": "展示样式"
+    },
+    {
+      "name": "timeline_editor_style_compact",
+      "value": "紧凑"
+    },
+    {
+      "name": "timeline_editor_style_card",
+      "value": "卡片"
+    },
+    {
+      "name": "timeline_takeover_title",
+      "value": "启用统一时间线折叠"
+    },
+    {
+      "name": "timeline_takeover_all_assistants_notice",
+      "value": "将应用到所有助手。首次编辑时间线后，所有助手将按同一套公共时间线规则折叠后台活动。"
+    },
+    {
+      "name": "timeline_takeover_inactive_heading",
+      "value": "此前保存的未生效选择"
+    },
+    {
+      "name": "timeline_takeover_keep_inactive",
+      "value": "保留此前保存的未生效选择"
+    },
+    {
+      "name": "timeline_takeover_confirm",
+      "value": "应用到所有助手"
+    },
+    {
+      "name": "timeline_scope_global",
+      "value": "全局"
+    },
+    {
+      "name": "timeline_scope_compact",
+      "value": "所有小屏"
+    },
+    {
+      "name": "timeline_scope_regular",
+      "value": "所有大屏"
+    },
+    {
+      "name": "timeline_scope_harmony_compact",
+      "value": "HarmonyOS 手机"
+    },
+    {
+      "name": "timeline_scope_harmony_regular",
+      "value": "HarmonyOS 平板"
+    },
+    {
+      "name": "timeline_scope_android_compact",
+      "value": "Android 手机"
+    },
+    {
+      "name": "timeline_scope_android_regular",
+      "value": "Android 平板"
+    },
+    {
+      "name": "timeline_scope_ios_compact",
+      "value": "iPhone"
+    },
+    {
+      "name": "timeline_scope_ios_regular",
+      "value": "iPad"
+    },
+    {
+      "name": "timeline_scope_macos",
+      "value": "Mac"
+    },
+    {
+      "name": "timeline_scope_web_compact",
+      "value": "Web 手机端"
+    },
+    {
+      "name": "timeline_scope_web_regular",
+      "value": "Web 桌面端"
     }
   ]
 }

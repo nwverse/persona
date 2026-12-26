@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/durablehistory"
+	"github.com/nwverse/persona/server/internal/assistant/feedwindow"
 	"github.com/nwverse/persona/server/internal/assistant/histguard"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/ports"
@@ -390,7 +391,11 @@ func (b *rewoundBranch) itemIDs() []string {
 func (s *Component) keepPending(ctx context.Context, b *rewoundBranch) error {
 	var feedIDs []proto.FeedID
 	if b.assistant {
-		feedIDs = s.collectSupersededFeedIDs(ctx, b.sid, b.target.TS, b.anchor == "")
+		removed := map[string]bool{string(b.target.ID): true}
+		for _, id := range b.itemIDs() {
+			removed[id] = true
+		}
+		feedIDs = s.collectSupersededFeedIDs(ctx, b.sid, b.target.TS, b.anchor == "", removed)
 	}
 	kind := proto.BranchKindRewind
 	if b.req.Reason == proto.RewindReasonEdit {
@@ -510,6 +515,14 @@ type cutReport struct {
 	Cut    *assistantwire.RewindReport `json:"cut"`
 }
 
+// Node replies may already contain public IDs and positional fingerprints.
+func publicBranchID(segment, id string) string {
+	if _, _, already := proto.ParseSegmentItemID(id); id == "" || already {
+		return id
+	}
+	return proto.SegmentItemID(segment, id)
+}
+
 // readCutReport takes the report out of the answer. The point it was cut at stays in, by its public id.
 func readCutReport(out json.RawMessage, conv *db.LogicalConversation) (r cutReport, answer json.RawMessage) {
 	if json.Unmarshal(out, &r) != nil {
@@ -517,17 +530,14 @@ func readCutReport(out json.RawMessage, conv *db.LogicalConversation) (r cutRepo
 	}
 	if conv != nil {
 		if active, ok := conv.Active(); ok && active.Ordinal > 1 {
-			public := func(id string) string {
-				if _, _, already := proto.ParseSegmentItemID(id); id == "" || already {
-					return id
-				}
-				return proto.SegmentItemID(active.ID, id)
-			}
+			public := func(id string) string { return publicBranchID(active.ID, id) }
 			r.Target = proto.ItemID(public(string(r.Target)))
 			if r.Cut != nil {
 				r.Cut.After = proto.ItemID(public(string(r.Cut.After)))
 				for i := range r.Cut.Items {
-					r.Cut.Items[i].ID = public(r.Cut.Items[i].ID)
+					item := &r.Cut.Items[i]
+					item.ID = public(item.ID)
+					item.SourceFingerprint = public(item.SourceFingerprint)
 				}
 				for i, id := range r.Cut.Omitted {
 					r.Cut.Omitted[i] = proto.ItemID(public(string(id)))
@@ -752,7 +762,7 @@ func locateRewindTargetIndex(items []proto.Item, req rewindCallParams) int {
 	return -1
 }
 
-func (c *Component) collectSupersededFeedIDs(ctx context.Context, conversation string, targetTS time.Time, firstMessage bool) []proto.FeedID {
+func (c *Component) collectSupersededFeedIDs(ctx context.Context, conversation string, targetTS time.Time, firstMessage bool, removed map[string]bool) []proto.FeedID {
 	raw, err := c.host.RawFeed(ctx, conversation, time.Time{})
 	if err != nil || len(raw) == 0 {
 		return nil
@@ -761,6 +771,10 @@ func (c *Component) collectSupersededFeedIDs(ctx context.Context, conversation s
 	var ids []proto.FeedID
 	for _, it := range raw {
 		if it.ID == "" || archived[proto.FeedID(it.ID)] {
+			continue
+		}
+		if feedwindow.Retracts(it, removed, removed) {
+			ids = append(ids, proto.FeedID(it.ID))
 			continue
 		}
 		if !targetTS.IsZero() {
@@ -1452,7 +1466,7 @@ func (c *Component) branchFeedItems(ctx context.Context, conversation string, id
 			return []assistantwire.FeedItem{}
 		}
 		for _, r := range rows {
-			items = append(items, assistantwire.FeedItem{ID: r.ID, Conversation: r.Conversation, At: r.At, Kind: r.Kind, Ref: r.Ref, Body: r.Body})
+			items = append(items, feedwindow.FeedItemOfRow(r))
 		}
 	} else {
 		items = c.host.CachedFeed(conversation, ids)
@@ -1715,11 +1729,9 @@ func (s *Component) readNodeSubtree(ctx context.Context, mid, sid, rootUUID stri
 	out.items, out.partial = res.Items, res.Partial
 	if out.segment != "" {
 		for i := range out.items {
-			if out.items[i].ID != "" {
-				if _, _, prefixed := proto.ParseSegmentItemID(out.items[i].ID); !prefixed {
-					out.items[i].ID = proto.SegmentItemID(out.segment, out.items[i].ID)
-				}
-			}
+			item := &out.items[i]
+			item.ID = publicBranchID(out.segment, item.ID)
+			item.SourceFingerprint = publicBranchID(out.segment, item.SourceFingerprint)
 		}
 	}
 	return out, nil

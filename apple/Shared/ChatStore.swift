@@ -42,6 +42,16 @@ nonisolated extension ChatRow {
 
     var isUserInput: Bool { userInput != nil }
 
+    /// The item of an assistant answer row (words or HTML page, matching `ItemKind.answerKinds`, #41874).
+    var answerItem: Item? {
+        switch self {
+        case .assistant(let i), .page(let i): i
+        default: nil
+        }
+    }
+
+    var isAnswer: Bool { answerItem != nil }
+
     /// The transcript items the row was built from.
     var items: [Item] {
         switch self {
@@ -350,6 +360,7 @@ nonisolated enum ChatBlock: Identifiable, Hashable, Sendable {
               Supervision.lastFormalReply(items) == nil else { return false }
         let entry = opening.userInput?.entry
         let stretch = [opening] + rest.dropFirst().prefix { row in
+            if case .backgroundFold = row { return false }
             if case .notice(let item) = row { return item.wake != true }
             guard let input = row.userInput, input.entry != entry else { return true }
             return input.queued == true && isAutomatedInput(input)
@@ -374,9 +385,11 @@ nonisolated enum ChatBlock: Identifiable, Hashable, Sendable {
             ownerStart = nil
             guard var t = current else { return }
             // The answer is the last thing the assistant said; everything before it is process.
+            // Prefer the last text reply when a reply has companion pages, falling back to a page-only answer (#41874).
             // (Steps after the final words, rare trailing tool calls, stay in the process.)
             t.steps = t.process
-            if let i = t.process.lastIndex(where: { if case .assistant = $0 { true } else { false } }) {
+            if let i = t.process.lastIndex(where: { if case .assistant = $0 { true } else { false } })
+                ?? t.process.lastIndex(where: \.isAnswer) {
                 t.answer = t.process.remove(at: i)
             }
             blocks.append(.turn(t))
@@ -630,6 +643,9 @@ final class ChatStore {
     private(set) var anchored = false
     /// Session-memory expansion of server background folds keyed by `fold.id` (never written to the chat cache).
     private(set) var backgroundFoldStates: [String: BackgroundFoldLoadState] = [:]
+    /// Session-memory authoritative timeline display metadata keyed by `TimelineEntryMeta.id` (never cached on disk).
+    private(set) var timelineEntries: [TimelineEntryMeta] = []
+    private(set) var timelineEntriesVersion = 0
     /// Snapshot of transcript window flags matching the currently published `blocks`.
     private(set) var blocksWindow = BlocksWindowSnapshot()
     /// True when the latest committed page was a degraded fallback snapshot (`fallback == true`).
@@ -1414,6 +1430,10 @@ final class ChatStore {
         partial = false
         historyNotFound = false
         backgroundFoldStates = [:]
+        if !timelineEntries.isEmpty {
+            timelineEntries = []
+            timelineEntriesVersion &+= 1
+        }
         syncPromptMarkers()
         scheduleRebuild()
     }
@@ -2134,6 +2154,10 @@ final class ChatStore {
         opened = [:]
         branchGroupsByItemID = [:]
         backgroundFoldStates = [:]
+        if !timelineEntries.isEmpty {
+            timelineEntries = []
+            timelineEntriesVersion &+= 1
+        }
         newestFrom = latest.first.map { ($0.seq, $0.part) }
         if fallback {
             // Degraded fallback pages never claim authoritative anchor, clear page errors, or lock upward paging.
@@ -2219,6 +2243,35 @@ final class ChatStore {
     }
 
     // MARK: Server background fold expansion (session memory)
+
+    func recordTimelineEntries(_ entries: [TimelineEntryMeta]?, replace: Bool = false) {
+        if replace {
+            let next = entries ?? []
+            guard next != timelineEntries else { return }
+            timelineEntries = next
+            timelineEntriesVersion &+= 1
+            return
+        }
+        guard let entries, !entries.isEmpty else { return }
+        var byID = Dictionary(uniqueKeysWithValues: timelineEntries.map { ($0.id, $0) })
+        var order = timelineEntries.map(\.id)
+        var changed = false
+        for entry in entries {
+            if let existing = byID[entry.id] {
+                if existing != entry {
+                    byID[entry.id] = entry
+                    changed = true
+                }
+            } else {
+                byID[entry.id] = entry
+                order.append(entry.id)
+                changed = true
+            }
+        }
+        guard changed else { return }
+        timelineEntries = order.compactMap { byID[$0] }
+        timelineEntriesVersion &+= 1
+    }
 
     func setBackgroundFoldLoading(_ id: String) {
         if backgroundFoldStates[id] != .loading { backgroundFoldStates[id] = .loading }
@@ -2361,9 +2414,28 @@ final class ChatStore {
         var results: [String: [Item]] = [:]
         var images: [String: [ImagePayload]] = [:]
         var unpairedPlans: Set<String> = []
+        var uses = Set<String>()
+        var ambiguous = Set<String>()
+        var open = Set<String>()
+        var opening: String?
+        var incomplete = Set<String>()
         for it in items {
+            if it.isUserInput || it.kind == .fold {
+                open.removeAll(keepingCapacity: true)
+                opening = it.isUserInput ? it.id : nil
+            }
+            // Ordinary orphan results do not render a row. Preserve the missing pair on
+            // the opening input so projecting a truncated page cannot hide an escalation.
+            if it.kind == .toolResult, let opening, it.toolUseID.map(open.contains) != true {
+                incomplete.insert(opening)
+            }
             guard let tid = it.toolUseID else { continue }
+            if it.kind == .toolUse {
+                if !uses.insert(tid).inserted { ambiguous.insert(tid) }
+                open.insert(tid)
+            }
             if it.kind == .toolResult {
+                if open.remove(tid) == nil { ambiguous.insert(tid) }
                 results[tid, default: []].append(it)
                 if it.planSnapshot != nil { unpairedPlans.insert(tid) }
             }
@@ -2393,6 +2465,7 @@ final class ChatStore {
                 let agent = it.toolName == "Agent" || it.toolName == "Task"
                 var call = ToolCall(use: it, result: deliveries.last, results: agent ? deliveries : [],
                                     agentStatus: deliveries.last(where: { $0.task?.kind == "agent" }).map { $0.task?.status ?? "" })
+                if let id = it.toolUseID, ambiguous.contains(id) { call.use.ambiguousReactionPair = true }
                 call.images = it.toolUseID.flatMap { images[$0] } ?? []
                 call.toolViews = deliveries.flatMap { $0.toolViews ?? [] }
                 run.append(.call(call))
@@ -2421,7 +2494,10 @@ final class ChatStore {
             default:
                 if run.isEmpty { flushThoughts(asRows: true) } else { flushThoughts(asRows: false); flushRun() }
                 switch it.kind {
-                case .text: rows.append(it.role == "user" ? .user(it) : .assistant(it))
+                case .text:
+                    var item = it
+                    if incomplete.contains(item.id) { item.ambiguousReactionPair = true }
+                    rows.append(item.role == "user" ? .user(item) : .assistant(item))
                 case .notice: rows.append(.notice(it))
                 case .recap: rows.append(.recap(it))
                 case .image: rows.append(.image(it))

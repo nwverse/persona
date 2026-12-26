@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	light "github.com/nwverse/persona/server/internal/node/agentexec/light"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
@@ -195,6 +196,7 @@ func (n *Node) refreshHostInventoryWithFailures(ctx context.Context, strict bool
 		agyRaw map[string]string
 		full   bool
 		err    error
+		absent bool // the idle check found that no server of it runs (nodekit.NoServer)
 	}
 	outs := make([]outcome, len(targets))
 	var wg sync.WaitGroup
@@ -205,6 +207,7 @@ func (n *Node) refreshHostInventoryWithFailures(ctx context.Context, strict bool
 			o := &outs[i]
 			o.host, o.kind, o.seq = h, h.Kind(), seq
 			o.agents, o.agyRaw, o.full, o.err = n.lookAtSnapshotWithRaw(ctx, h, epoch, seq, strict, "")
+			o.absent = proof != nil && nodekit.NoServer(ctx, h, o.err)
 		}(i, h, seqs[i])
 	}
 	wg.Wait()
@@ -225,14 +228,8 @@ func (n *Node) refreshHostInventoryWithFailures(ctx context.Context, strict bool
 			return err
 		}
 		for _, o := range outs {
-			if o.err != nil && !errors.Is(o.err, host.ErrNotRunning) {
-				return fmt.Errorf("incomplete host inventory %s: %w", o.kind, o.err)
-			}
-			if proof != nil && slices.ContainsFunc(o.agents, nodekit.TerminalBlocksSwitch) {
-				return fmt.Errorf("terminal host %s has active or uncertain work", o.kind)
-			}
-			if o.err == nil && !o.full {
-				return fmt.Errorf("incomplete host inventory %s: full snapshot unavailable", o.kind)
+			if err := nodekit.StrictAnswer(o.kind, o.agents, o.full, o.err, proof != nil); err != nil && !o.absent {
+				return err
 			}
 		}
 	}
@@ -263,6 +260,10 @@ func (n *Node) refreshHostInventoryWithFailures(ctx context.Context, strict bool
 				return errors.New("host inventory target set differs from configured hosts")
 			}
 			continue // the host left the registry meanwhile: its answer is not written back (#20028)
+		}
+		if o.absent {
+			answered = true
+			continue // the check only looks: the rows, and what they say of a session cut off, stay as they are
 		}
 		if o.err != nil && errors.Is(o.err, host.ErrNotRunning) {
 			if kept := keptDown[o.kind]; len(kept) > 0 {
@@ -737,12 +738,12 @@ func (n *Node) setAgentsAtGen(agents []host.Agent, epoch, gen uint64, heard map[
 			}
 			if j, ok := parked[id]; ok {
 				// its claude sent the session to the background: the pane shows Claude's agents view, or the job
-				if bg := j.shownIn(a); bg != "" {
+				if bg := j.ShownIn(a.Title, validID); bg != "" {
 					if !liveTaken(m, bg) {
 						m[bg] = a
 					}
 				} else if !liveTaken(m, id) {
-					m[id], onList[id] = onAgentsList(a), true
+					m[id], onList[id] = claude.OnAgentsList(a), true
 				}
 				continue
 			}
@@ -819,12 +820,12 @@ func (n *Node) setAgentsAtGen(agents []host.Agent, epoch, gen uint64, heard map[
 			id = remembered
 		}
 		if j, ok := parked[id]; ok { // the same, as the pane's own claude tells it
-			if bg := j.shownIn(a); bg != "" {
+			if bg := j.ShownIn(a.Title, validID); bg != "" {
 				if !liveTaken(m, bg) {
 					m[bg] = a
 				}
 			} else if !liveTaken(m, id) {
-				m[id], onList[id] = onAgentsList(a), true
+				m[id], onList[id] = claude.OnAgentsList(a), true
 			}
 			continue
 		}
@@ -985,8 +986,12 @@ func (n *Node) setAgentsAtGen(agents []host.Agent, epoch, gen uint64, heard map[
 			continue
 		}
 		live[a.PaneID] = true
+		cursorUpgrade, cursorRebind := false, false
+		if a.Agent == cursorAgent {
+			cursorUpgrade, cursorRebind = cursor.ClassifyPaneTransition(was[a.PaneID], n.panes[a.PaneID], id)
+		}
 		if old := was[a.PaneID]; old != "" && old != id &&
-			(!validID(old) && light.IsPiFamily(a.Agent) || a.Agent == cursorAgent && !cursor.EIsCursorSessionID(old) && cursor.EIsCursorSessionID(id)) {
+			(!validID(old) && light.IsPiFamily(a.Agent) || cursorUpgrade) {
 			prevBound := n.panes[a.PaneID]
 			n.idAlias[old] = paneAlias{id: id, pane: a.PaneID}
 			// The pane is the session's now: herdr's restore and a later send find the real id (herdrresume.go stays
@@ -1044,7 +1049,7 @@ func (n *Node) setAgentsAtGen(agents []host.Agent, epoch, gen uint64, heard map[
 				}
 				n.launches[a.PaneID] = l
 			}
-		} else if a.Agent == cursorAgent && cursor.EIsCursorSessionID(id) && n.panes[a.PaneID] != id {
+		} else if cursorRebind {
 			// Keep n.panes and persisted pane binding pointing at the pane's current Cursor conversation (first link
 			// or /new / /resume). Never carry over task/model/history metadata from a different prior conversation.
 			prevBound := n.panes[a.PaneID]

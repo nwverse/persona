@@ -3,6 +3,9 @@ import {
   activeSegmentItems,
   buildContextInspector,
   formatToolPayload,
+  handoffPreview,
+  inspectorTurns,
+  recoveryPreview,
   parseContextBlock,
   payloadPreview,
   PREVIEW_LIMIT,
@@ -269,5 +272,53 @@ describe("active-segment scoping, runtime injections, formatting and send order"
     const truncatedJson = formatToolPayload('{"path":"notes.txt","body":"unterminated');
     expect(truncatedJson.isJson).toBe(false);
     expect(truncatedJson.text).toBe('{"path":"notes.txt","body":"unterminated');
+  });
+});
+
+describe("inspector reading views", () => {
+  it("names only the primary rule file for each scope and keeps other documents in order", () => {
+    const rules = ["GEMINI.md", "AGENTS.md", "Guide.md"].map(label => ({
+      label, id: label, estimated_tokens: 10, preview: label, scope: "assistant" as const, truncated: false,
+    }));
+    const data = buildContextInspector([], null, undefined, false, { rules });
+    expect(data.buckets[0].segments.map(s => [s.label, Boolean(s.primaryRule)])).toEqual([
+      ["GEMINI.md", false], ["AGENTS.md", true], ["Guide.md", false],
+    ]);
+  });
+
+  it.each([true, false])("keeps orphans and counts paired results once (split %s)", split => {
+    const data = buildContextInspector([
+      item("orphan", "earlier response", { role: "assistant" }),
+      item("q", "question"),
+      item("call", "input", { role: "assistant", kind: "tool_use", tool_use_id: "c" }),
+      item("out", "output", { kind: "tool_result", tool_use_id: "c" }),
+      item("a", "answer", { role: "assistant" }),
+      item("q2", "next"),
+    ], reported, 1000, split);
+    const turns = inspectorTurns(data.sendOrder);
+    expect(turns.map(t => t.question?.id)).toEqual([undefined, "q", "q2"]);
+    expect(turns[0].replies[0].id).toBe("orphan");
+    expect(turns[1].replies.map(r => r.id)).toEqual(split ? ["call", "out", "a"] : ["call", "a"]);
+    expect(turns.reduce((sum, turn) => sum + turn.tokens, 0)).toBe(700);
+  });
+
+  it("separates historical turns and keeps quoted role markers out of the transcript", () => {
+    const body = 'Previous sessions\n- engine · example · /example/session.jsonl\nuser: First\nassistant: Answer\nuser: &lt;persona-context kind="quote">\nassistant: quoted reply\n&lt;/persona-context>Next';
+    const raw = '<persona-context kind="context" title="接续对话">' + body + '</persona-context>';
+    const segment = buildContextInspector([item("q", raw + "Question")]).buckets[3].segments[0];
+    expect(segment.contextKind).toBe("handoff");
+    const parsed = handoffPreview(body);
+    expect(parsed.turns.map(turn => turn.text.trim())).toEqual(["First", "Answer", "Next"]);
+    expect(parsed.turns[2].quotes[0]).toContain("quoted reply");
+    expect(parsed.history).toContain("session.jsonl");
+    expect(segmentPreview(segment).text).toBe(raw);
+    expect(handoffPreview("unknown").turns).toEqual([]);
+  });
+
+  it("only presents explicitly marked recovery records as rules, tasks and past decisions", () => {
+    expect(recoveryPreview("intro\n[wait | ref]\nReview\nActive tasks\n[active | ref]\nCheck\n[rule | ref]\nRead\n[user decision | ref]\nEarlier choice\n[user quote | ref]\nQuoted")).toEqual({
+      pending: ["Review", "Check"], rules: ["Read"], decisions: ["Earlier choice"],
+    });
+    expect(recoveryPreview("Unknown format")).toEqual({ pending: [], rules: [], decisions: [] });
   });
 });

@@ -12,8 +12,6 @@ import { allTypes } from "../../lib/configuration/fixtures/shared";
 import type { ConfigurationUpdate } from "../../lib/configuration/contract";
 import { TERMINAL_LOCAL_OUTPUT_KEY, terminalLocalOutputEnabled } from "../../lib/labs";
 import { chooseManager, MANAGER_HEADER, resetManagerChoice, setRosterDefault } from "../../lib/manager-choice";
-import { HEALTH_DASHBOARD_KEY } from "../../lib/labs-health-dashboard";
-import { HEALTH_WORKSPACE_KEY } from "../../lib/labs-health-workspace";
 import { resetRoster } from "../../lib/managers";
 import { MODEL_ROLES_FEATURE } from "../../lib/model-profiles";
 import { COLLABORATION_ROLES_SETTINGS_ANCHOR } from "../../lib/settings-href";
@@ -88,9 +86,9 @@ describe("Settings › Labs", () => {
       ["kb-topic-tree"],
       ["assistant-collaboration-workspace", "assistant-covered-by-task", "review-report"],
       ["assistant-agents-highlights", "terminal-local-output"],
-      ["meeting-auto-join", "online-meetings", "health-main-chat", "health-workspace", "health-dashboard", "assistant-health-strength-atlas"],
+      ["meeting-auto-join", "online-meetings", "health-main-chat", "assistant-health-strength-atlas"],
     ]);
-    expect(host.querySelectorAll("[data-configuration]")).toHaveLength(29);
+    expect(host.querySelectorAll("[data-configuration]")).toHaveLength(27);
     expect(host.querySelectorAll("[data-configuration] h2")).toHaveLength(0);
     expect([...host.querySelectorAll("[data-configuration] h3")].map((heading) => heading.textContent)).toEqual([
       t("settings-labs.visual_answers_group"),
@@ -105,13 +103,18 @@ describe("Settings › Labs", () => {
     // Phase 3B retired the leader-timeline lab card and the hide-leader-view-bar card (#35466), removing two disclosures;
     // #36568 removed the terminal renderer and to-do detail cards, two more;
     // #40162 graduated staged_new_agent and removed its Labs card, one more;
-    // #41320 graduated sidebar_derived_nav and removed its Labs card, one more.
-    expect(disclosures).toHaveLength(33);
+    // #41320 graduated sidebar_derived_nav and removed its Labs card, one more;
+    // #41609 retired health_workspace and health_dashboard after built-in Web Health retirement, two more.
+    expect(disclosures).toHaveLength(31);
     expect(host.querySelector('[data-settings-group="staged-new-agent-lab"]')).toBeNull();
     expect(host.querySelector('[data-configuration="staged-new-agent"]')).toBeNull();
     expect(host.querySelector('[data-configuration="sidebar-derived-nav"]')).toBeNull();
+    expect(host.querySelector('[data-settings-group="health-workspace-lab"]')).toBeNull();
+    expect(host.querySelector('[data-settings-group="health-dashboard-lab"]')).toBeNull();
     expect(SEARCH_INDEX.some((group) => group.anchor === "staged-new-agent-lab")).toBe(false);
     expect(SEARCH_INDEX.some((group) => group.anchor === "configuration-sidebar-derived-nav-derived_nav")).toBe(false);
+    expect(SEARCH_INDEX.some((group) => group.anchor === "health-workspace-lab")).toBe(false);
+    expect(SEARCH_INDEX.some((group) => group.anchor === "health-dashboard-lab")).toBe(false);
     expect(disclosures.every((item) => item.querySelector('button[aria-expanded="false"]'))).toBe(true);
     expect(host.querySelector("details, [data-configuration] dl")).toBeNull();
     act(() => disclosures.forEach((item) => item.querySelector("button")!.click()));
@@ -199,64 +202,6 @@ describe("Settings › Labs", () => {
     const lab = host.querySelector('[data-settings-group="health-main-chat-lab"]')!;
     expect(lab.textContent).toContain(t("settings-labs.health_main_chat_unsupported"));
     expect(lab.querySelector<HTMLButtonElement>('[role="switch"]')!.disabled).toBe(true);
-  });
-
-  it("previews and saves the Health layout as a browser-only opt-in", async () => {
-    registerModule({ id: "health", title: () => "Health", description: () => "Health", load: async () => ({}) });
-    await render();
-    const lab = host.querySelector('[data-settings-group="health-workspace-lab"]')!;
-    const toggle = () => lab.querySelector<HTMLButtonElement>('[role="switch"]')!;
-    const preview = () => lab.querySelector('[data-settings-preview="health-workspace"]')!;
-    expect(toggle().getAttribute("aria-checked")).toBe("false");
-    expect(preview().getAttribute("data-preview-value")).toBe("off");
-    await click(detailsButton(lab));
-    expect(lab.textContent).toContain(t("settings-labs.scope_browser"));
-    expect(lab.textContent).toContain(t("settings-labs.health_workspace_activation"));
-    expect(lab.textContent).toContain(t("settings-labs.health_workspace_rollback"));
-    expect(localStorage.getItem(HEALTH_WORKSPACE_KEY)).toBeNull();
-
-    await click(toggle());
-    expect(localStorage.getItem(HEALTH_WORKSPACE_KEY)).toBe("1");
-    expect(toggle().getAttribute("aria-checked")).toBe("true");
-    expect(preview().getAttribute("data-preview-value")).toBe("on");
-    expect(preview().querySelector('[aria-current="true"]')?.textContent).toContain(t("settings-labs.graph_preview_after"));
-
-    await click(toggle());
-    expect(localStorage.getItem(HEALTH_WORKSPACE_KEY)).toBeNull();
-    expect(toggle().getAttribute("aria-checked")).toBe("false");
-    expect(preview().querySelector('[aria-current="true"]')?.textContent).toContain(t("settings-labs.graph_preview_before"));
-  });
-
-  it("previews the new Health dashboard and saves its choice independently of the workspace", async () => {
-    registerModule({ id: "health", title: () => "Health", description: () => "Health", load: async () => ({}) });
-    await render();
-    const lab = host.querySelector('[data-settings-group="health-dashboard-lab"]')!;
-    const toggle = () => lab.querySelector<HTMLButtonElement>('[role="switch"]')!;
-    const preview = () => lab.querySelector('[data-settings-preview="health-dashboard"]')!;
-    expect(toggle().disabled).toBe(true);
-    expect(lab.textContent).toContain(t("settings-labs.health_dashboard_requires_workspace"));
-    expect(localStorage.getItem(HEALTH_DASHBOARD_KEY)).toBeNull();
-    const workspace = host.querySelector<HTMLButtonElement>('[data-settings-group="health-workspace-lab"] [role="switch"]')!;
-    await click(workspace);
-    expect(toggle().disabled).toBe(false);
-    expect(preview().getAttribute("data-preview-value")).toBe("off");
-    expect(preview().textContent?.split(t("settings-labs.health_dashboard_sample_sets"))).toHaveLength(3);
-    await click(toggle());
-    expect(toggle().getAttribute("aria-checked")).toBe("true");
-    expect(preview().getAttribute("data-preview-value")).toBe("on");
-    expect(localStorage.getItem(HEALTH_DASHBOARD_KEY)).toBe("1");
-    await click(toggle());
-    expect(toggle().getAttribute("aria-checked")).toBe("false");
-    expect(preview().getAttribute("data-preview-value")).toBe("off");
-    expect(localStorage.getItem(HEALTH_DASHBOARD_KEY)).toBe("0");
-    expect(localStorage.getItem(HEALTH_WORKSPACE_KEY)).toBe("1");
-  });
-
-  it("explains where Health has to be enabled when its layout trial is unavailable", async () => {
-    await render();
-    const lab = host.querySelector('[data-settings-group="health-workspace-lab"]')!;
-    expect(lab.querySelector<HTMLButtonElement>('[role="switch"]')?.disabled).toBe(true);
-    expect(lab.textContent).toContain(t("settings-labs.health_workspace_requires_health"));
   });
 
   it("keeps shipped module switches out of Labs and its dialog", async () => {

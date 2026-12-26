@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/callerror"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -286,7 +287,14 @@ func (s *Service) KeepStart(ctx context.Context, root, from, machine, method str
 	}
 	launcher, _ := p["launcher"].(string)
 	kind, _ := p["agent_type"].(string)
-	agent, engine, ownID := runs(ctx, machine, launcher)
+	setting := models.PurposeLarkxGuestAgent
+	if method == assistantwire.DeviceAssistantSend {
+		setting = models.PurposeLarkxGuest
+	}
+	agent, engine, ownID := runs(models.WithVisitorStart(ctx, setting), machine, launcher)
+	if agent == models.UnreadLauncher {
+		return "", nil, unconfirmed("what %s is on that computer cannot be told now (its launchers cannot be read); nothing was started, try again shortly", launcher)
+	}
 	host, _ := p["host"].(string)
 	own := host == "" && !ownID && proto.RuntimeTakesSessionID(agent) // the launcher's own runtime, wherever others start
 	if method != assistantwire.DeviceAssistantSend && proto.RuntimeEngine(cmp.Or(host, engine)) && !own {
@@ -497,7 +505,7 @@ func (s *Service) KeepAnswer(ctx context.Context, root, machine, method string, 
 		}
 	}
 	if err != nil {
-		if wh, ok := s.host.(WorkspaceHost); !ok || !wh.StopGuestSession(context.WithoutCancel(ctx), machine, id) {
+		if wh, ok := s.workspaceHost(); !ok || !wh.StopGuestSession(context.WithoutCancel(ctx), machine, id) {
 			s.host.Logf("larkx dm: could not stop a failed visitor start on %s: %v", machine, err)
 		}
 		if pi {

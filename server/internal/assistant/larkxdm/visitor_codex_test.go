@@ -17,7 +17,7 @@ func TestVisitorCodexStarts(t *testing.T) {
 			store := &flakyStore{testStore: &testStore{}}
 			h := storeHost{stopHost{&testHost{store: store.testStore}, &[]string{}}, store}
 			s := &Service{newID: h.allocSessionID}
-			s.Bind(h)
+			s.Bind(h, WithWorkspaceHost(h))
 			var unread error
 			before := func(context.Context, string) (func(string) (bool, error), error) {
 				return func(id string) (bool, error) { return id == "existing", unread }, nil
@@ -85,7 +85,7 @@ func TestVisitorCodexStarts(t *testing.T) {
 				t.Fatalf("stopped %v", *h.stopped)
 			}
 			reboot := &Service{}
-			reboot.Bind(h)
+			reboot.Bind(h, WithWorkspaceHost(h))
 			for id, want := range map[string]string{"thread": "root", "existing": "", "ambiguous": "", "unrecorded": ""} {
 				if got, err := reboot.VisitorKept(ctx, id); got != want || err != nil {
 					t.Errorf("%s kept as %q after restart: %v", id, got, err)
@@ -103,7 +103,7 @@ func TestVisitorCodexStarts(t *testing.T) {
 func TestCodexConcurrentVisitorAnswers(t *testing.T) {
 	h := &stopHost{&testHost{store: &testStore{}}, &[]string{}}
 	s := &Service{}
-	s.Bind(h)
+	s.Bind(h, WithWorkspaceHost(h))
 	var gate, done sync.WaitGroup
 	gate.Add(2)
 	known := func(string) (bool, error) { gate.Done(); gate.Wait(); return false, nil }
@@ -124,7 +124,7 @@ func TestCodexBindingSaveFailure(t *testing.T) {
 	h := storeHost{stopHost{&testHost{store: store.testStore}, &[]string{}}, store}
 	h.startReturnID = func(testStartCall) string { store.unsaved = true; return "codex-thread" }
 	s := &Service{newID: h.allocSessionID}
-	s.Bind(h)
+	s.Bind(h, WithWorkspaceHost(h))
 	turn := basePhase1Turn()
 	turn.FullSession = true
 	if err := s.Start(t.Context(), turn); !errors.Is(err, errLost) || s.HasFullSession(t.Context(), "codex-thread") || !slices.Equal(*h.stopped, []string{"mac/codex-thread"}) {
@@ -135,7 +135,7 @@ func TestCodexBindingSaveFailure(t *testing.T) {
 func TestVisitorCodexRefusesBeforeDispatch(t *testing.T) {
 	h := &stopHost{&testHost{store: &testStore{}}, &[]string{}}
 	s := &Service{}
-	s.Bind(h)
+	s.Bind(h, WithWorkspaceHost(h))
 	before := func(context.Context, string) (func(string) (bool, error), error) {
 		return func(id string) (bool, error) { return id == "owner", nil }, nil
 	}

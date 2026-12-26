@@ -331,7 +331,7 @@ The `conversation*` tools in a chat only see chats in the same space (`server/in
 - Calls not made from a chat (no caller session id) count as the assistant's own space.
 
 - `kb_update` from a health chat fails outright: health information does not go into the knowledge base (`assistant/tools.go` `runTool`). Knowledge base reads (`kb_search` etc.) work as usual.
-- `health_intake` logs, lists and deletes only in a known Health conversation. `runTool` checks `agentCallerSpace` using the caller's machine and session, including Health subdirectories; main-space and unknown callers are refused before storage access. Health chats on another computer work too. `health_intake` and `health_strength` are listed only in Health conversations by both node `mcp.tools` and targeted hub `ToolsFor`, while the Health module is available. Discovery grants no access by itself. The first list before a session snapshot requires the node's attested `caller_cwd` (#14855); without directory evidence (older nodes, Windows or runtime-hosted sessions), the next discovery heartbeat, within 30 seconds after the snapshot arrives, adds the tools. The cursor includes the effective space, so an earlier list without Health tools cannot stay cached.
+- `health_intake` logs, lists and deletes only in a known Health conversation. `runTool` checks `agentCallerSpace` using the caller's machine and session, including Health subdirectories; main-space and unknown callers are refused before storage access. Health chats on another computer work too. `health_intake` and `health_strength` are listed only in Health conversations by both node `mcp.tools` and targeted hub `ToolsFor`, while the Health module is available. Discovery grants no access by itself. The first list before a session snapshot requires the node's attested `caller_cwd` (#14855). This includes runtime assistant workers whose process and session binding the node verifies. Without directory evidence (older nodes, Windows or unverified workers), the next discovery heartbeat adds the tools within 30 seconds after the snapshot arrives. The cursor includes the effective space, so an earlier list without Health tools cannot stay cached.
 - Scheduled follow-ups and scheduled tasks created in a health chat (`schedule_followup`, `schedule_routine`) record their space (`Task.space`); when one fires and needs a new chat, it opens in the Health space.
   The space owns the task's working directory: a nonempty task `cwd` is rejected when saving and before dispatch,
   including an older stored override. Clear it to restore the canonical Health directory. Launcher, model, effort
@@ -468,9 +468,8 @@ With the trial on, the overview offers an optional **Offline exercise library**.
 [Free Exercise DB archive](https://github.com/yuhonas/free-exercise-db/tree/583f22e9361376e76762d4bb95129254717a6cb5)
 (99,776,481 bytes). The default Manager checks the archive hash and installs the exercise index and JPEGs under
 `health-assets/catalog/` in its own data directory. The original [Unlicense text](https://github.com/yuhonas/free-exercise-db/blob/583f22e9361376e76762d4bb95129254717a6cb5/LICENSE.md)
-is saved as `UNLICENSE` alongside each version. The trusted release and reviewed exercise matches are listed in
-`server/internal/modules/health/offline_catalog_archive.go`. To update the release, verify the archive hash, entry count,
-unpacked size, license and reviewed matches together. Deep links, page reads and training messages never start a download.
+is saved as `UNLICENSE` alongside each version. The legacy in-process offline catalog implementation has been retired;
+live Health runs through the standalone `extensions/health/` package. Deep links, page reads and training messages never start a download.
 
 A matched exercise can show two static demonstration frames and the source's English instructions below personal
 settings. View version 15 supports a local frame switch and collapsible steps. Older clients have a server action
@@ -498,8 +497,9 @@ existing report prompt. Three scenarios in English, Simplified Chinese and Japan
 ## Water and protein
 
 Persona keeps water and protein entries in the default assistant manager's database (#13175).
-The server half is the Health module (`server/internal/modules/health`, docs/architecture/core-and-modules.md
-"Health"); a hub built or switched without it serves none of the routes below and announces no `health_intake`.
+The legacy built-in Health server module has been retired in favor of the standalone `extensions/health/` package
+(docs/architecture/core-and-modules.md "Health"), while Core retains permanent read-only history routes and X5-A claim migration;
+without a claimed Health extension, a hub serves none of the writable routes below and announces no `health_intake`.
 These are Persona's own records, counted independently of other apps' dietary samples below.
 An entry has a UUID, kind, amount (ml or g), measurement time and optional food note. Recording
 the same UUID again returns the original. Delete marks an entry as undone; it never revives on

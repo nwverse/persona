@@ -91,3 +91,33 @@ it("bounds old ID reads on an unchanged page and when the last reader releases i
   expect(pageReads).toBeLessThanOrEqual(2 * page.length);
   expect(list("indexed")).toBe(prior);
 });
+
+it("replaces a replayed card when only its causal metadata changes", () => {
+  const original: FeedItem = {
+    ...message("anchors", "card"),
+    turn_id: "turn-1", after_item_id: "first", causal_seq: 1, causal_epoch: 1,
+  };
+  receiveFeedItems([original]);
+  let current = original;
+  for (const change of [{ turn_id: "turn-2" }, { after_item_id: "second" }, { causal_seq: 2 }, { causal_epoch: 2 }]) {
+    const updated = { ...current, ...change };
+    expect(mergeInto([current], [updated])[0]).toBe(updated);
+    receiveFeedItems([updated]);
+    expect(list("anchors")[0]).toBe(updated);
+    current = updated;
+  }
+  const saved = list("anchors");
+  receiveFeedItems([{ ...current }]);
+  expect(list("anchors")).toBe(saved);
+});
+
+it("orders fresh cards by nanoseconds, breaks ties by ID and puts unknown times last", () => {
+  const card = (id: string, at: string) => ({ ...message("ordering", id), at });
+  const unknown = card("a", "");
+  const later = card("b", "2026-01-01T00:00:00.000000002Z");
+  const first = card("c", "2026-01-01T00:00:00.000000001Z");
+  const tied = card("d", "2026-01-01T01:00:00.000000001+01:00");
+  receiveFeedItems([unknown, later]);
+  receiveFeedItems([tied, first]);
+  expect(list("ordering")).toEqual([first, tied, later, unknown]);
+});

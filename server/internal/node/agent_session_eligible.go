@@ -34,6 +34,7 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/identity"
+	claudedesktop "github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
 
@@ -46,7 +47,7 @@ type eligCtx struct {
 	keep     map[string]bool   // the sessions always listed, however old or quiet (the kept conversations; fork's copies are "forked" below)
 	forked   map[string]bool   // "Branch to New Chat"'s copies (fork.go): spared the Agent-filter and one-shot-run checks
 	unlisted map[string]bool   // a runtime's own sessions it no longer lists (runtimeunlisted.go): spared the one-shot-run check
-	desktop  claudeDesktopIndex
+	desktop  claudedesktop.ClaudeDesktopIndex
 	persona  []string // personaProjectDirs: this node's state directory's projects-folder names, Claude's one-shot exemption
 	// ownedOnly is personaStartedSessionsOnly: it only widens scanOffline's small-file grace and its row caps for
 	// sessions this node started (n.state.ownsLaunch), both list-only concerns the checks below never ask.
@@ -56,7 +57,7 @@ type eligCtx struct {
 // newEligCtx builds the eligibility context for one scan of n's Claude transcripts: keep and forked are the sessions
 // scanOffline never leaves out for being quiet or small, unlisted is what a runtime no longer lists of its own, and
 // desktop is the Claude Desktop app's current session index (readClaudeDesktopIndex).
-func (n *Node) newEligCtx(keep, forked, unlisted map[string]bool, desktop claudeDesktopIndex) eligCtx {
+func (n *Node) newEligCtx(keep, forked, unlisted map[string]bool, desktop claudedesktop.ClaudeDesktopIndex) eligCtx {
 	return eligCtx{
 		own: n.lazyOwnPersona(), keep: keep, forked: forked, unlisted: unlisted, desktop: desktop,
 		persona: n.personaProjectDirs(), ownedOnly: n.personaStartedSessionsOnly.Load(),

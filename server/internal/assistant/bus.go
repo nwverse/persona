@@ -18,8 +18,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/dbpools"
-	"github.com/nwverse/persona/server/internal/assistant/infotag"
-	"github.com/nwverse/persona/server/internal/assistant/kernel/assembly"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/managerhost"
 	"github.com/nwverse/persona/server/internal/assistant/models"
@@ -28,7 +26,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/ownconfig"
 	"github.com/nwverse/persona/server/internal/assistant/reconcile"
 	"github.com/nwverse/persona/server/internal/assistant/reqbody"
-	"github.com/nwverse/persona/server/internal/assistant/scheduledrun"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projecttodo"
@@ -48,73 +45,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
-
-// viewsComp is the Service's views component (internal/assistant/views; not views(): Service.views held the managed
-// rulebooks' copies until they moved to internal/assistant/rulebooks). New makes it; a Service a test builds as a
-// literal gets one at its first use, with the empty books the Service's own fields had before the move (#23800).
-func (s *Service) viewsComp() *views.Component {
-	if c := s.viewsComponent.Load(); c != nil {
-		return c
-	}
-	s.viewsComponent.CompareAndSwap(nil, assembly.NewViews(s, s, s, assembly.ViewsPorts{
-		AgentCallerSpace:      s.agentCallerSpace,
-		AssistantID:           func() string { return s.id },
-		BroadcastFeedItem:     s.broadcastFeedItem,
-		CanonicalMachine:      s.canonical,
-		ConfirmOutboundOrErr:  s.confirmOutboundOrErr,
-		ConversationAvailable: s.conversationAvailable,
-		ConversationEvent:     s.conversationEvent,
-		ConversationSpace:     s.conversationSpace,
-		DashboardsSetting:     s.dashboardsSetting,
-		DenyMainRead:          s.denyMainRead,
-		DetachPendingApprovalsOnOwnerMessage: func(machine string, session string) {
-			clarifyFlow.DetachPendingOnOwnerMessage(clarifyPortFor(s), machine, session)
-		},
-		ExitRedacts:                  s.exitRedacts,
-		GuestOf:                      s.guestOf,
-		HealthCardAction:             s.healthTell().CardAction,
-		InfoTagFailure:               infotag.Failure,
-		IsBackground:                 s.isBackground,
-		IsTimelineImportanceEligible: s.isTimelineImportanceEligible,
-		LastTurnAPIError: func(ctx context.Context, machine string, sid string) string {
-			return s.schedule().LastTurnAPIError(ctx, machine, sid)
-		},
-		LoadHighlightItemMeta:         s.loadHighlightItemMeta,
-		MainChat:                      s.mainChat,
-		ModelPaused:                   modelPaused,
-		OpenTaskPlansForSession:       s.openTaskPlansForSession,
-		OutwardReader:                 s.outwardReader,
-		OwnerInterjects:               s.ownerInterjects,
-		OwnerWordsProgress:            s.ownerWordsProgress,
-		PageRoutines:                  func() views.PageRoutines { return guardedPageRoutines{Component: s.pageRoutine(), s: s} },
-		PendingInteractionsForSession: s.pendingInteractionsForSession,
-		PushPageAlert:                 s.pushPageAlert,
-		ReadTimelineImportanceItems:   s.readTimelineImportanceItems,
-		RedactedNotice:                s.redactedNotice,
-		RunTaskNow: func(ctx context.Context, id string, now time.Time) (proto.Session, error) {
-			return s.schedule().RunTaskNow(ctx, id, now)
-		},
-		SameMachine:   s.sameMachine,
-		SendModel:     s.sendModel,
-		SendOnce:      s.sendOnce,
-		ShowInSidebar: s.showInSidebar,
-		StartingPageScope: func(ctx context.Context, machine, session string) (outward, routine, starting bool) {
-			start, known, _ := s.startingToolCatalog(ctx, machine, session)
-			return known && (start.Outward() || s.visitor(ctx, machine, session) != ""), start.Origin() == OriginTask && known, known
-		},
-		SupervisionHoldKey:             s.supervisionHoldKey,
-		TimelineHighlightsEnabled:      s.timelineHighlightsEnabled,
-		TimelineImportanceFingerprint:  s.timelineImportanceFingerprint,
-		TimelineImportancePurposeModel: s.timelineImportancePurposeModel,
-		UserSpoke:                      s.UserSpoke,
-		ViewActionRetryable:            viewActionRetryable,
-		WaitTurnEndTracked: func(ctx context.Context, machine string, sid string, onReady func(), rebuilt bool, baselines ...scheduledrun.Baseline) (bool, bool) {
-			return s.schedule().WaitTurnEndTracked(ctx, machine, sid, onReady, rebuilt, baselines...)
-		},
-		ZoneName: s.zoneName,
-	}))
-	return s.viewsComponent.Load()
-}
 
 var (
 	decodeBody      = reqbody.Decode
@@ -377,7 +307,7 @@ func NewBusHub(o BusOptions) *BusHub {
 	capabilities = append(capabilities, assistantwire.CapabilityIntegrationsProjection, assistantwire.CapabilityCatalogV1, assistantwire.CapabilityFeedTail,
 		assistantwire.CapabilityNavigationTabs, assistantwire.CapabilityTodoListNotes,
 		assistantwire.CapabilityTodoRelatedConversation, assistantwire.CapabilityModelRoles, assistantwire.CapabilityModelOverrideWrites,
-		assistantwire.CapabilityModelSwitchAll, devicewire.CapabilityTerminalOutput, assistantwire.CapabilityFeatureChannels, assistantwire.CapabilityAgentForks)
+		assistantwire.CapabilityModelSwitchAll, devicewire.CapabilityTerminalOutput, assistantwire.CapabilityFeatureChannels, assistantwire.CapabilityAgentForks, assistantwire.CapabilityAssistantAsideImages)
 	b.status = bus.NewManagerStatusReporter(b.client, func() ([]string, []string) {
 		svc := b.service()
 		caps := withHealth(withRecording(withPools(slices.Clone(capabilities), svc), svc), svc)
@@ -1479,7 +1409,6 @@ func (b *BusHub) event(ctx context.Context, ev busEvent) error {
 		}
 		if p.ID != "" {
 			s.keptMessages().CredentialRevoked(ctx, p.ID)
-			s.healthCredentialRevoked(ctx, p.ID)
 			if b.opts.Devices != nil {
 				b.opts.Devices.Event(ev.name, ev.params)
 			}

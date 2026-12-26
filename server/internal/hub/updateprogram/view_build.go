@@ -31,6 +31,7 @@ type viewInput struct {
 	LastCheck              time.Time
 	NewestImage            string
 	Process                ProcessView
+	FrontWait              *FrontWaitView
 	Layers                 func() *assistantwire.RedactedUpdateLayers
 
 	DevelopmentProgress *update.DevelopmentProgress
@@ -71,7 +72,7 @@ func BuildStatusView(in ViewInput) StatusView {
 		AutoNotice: selfUpdates && !in.Settings.AutoNoticeSeen, HideUpdateNotice: in.Settings.HideUpdateNotice, Confirmed: in.Confirmed,
 		CheckIntervalMinutes: in.Settings.CheckIntervalMinutes,
 		AutoUpdateNodes:      in.NodesEnabled, UpdateURL: source.URL, UpdateFrom: source.From, UpdateProxy: ProxyShown(source.Proxy),
-		Process: in.Process}
+		Process: in.Process, FrontProcessWait: in.FrontWait}
 	if p := in.DevelopmentProgress; p != nil && p.Phase == in.State {
 		progress := *p
 		progress.ElapsedSeconds = max(progress.ElapsedSeconds, int64(time.Since(in.DevelopmentStarted)/time.Second))
