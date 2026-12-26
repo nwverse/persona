@@ -841,13 +841,15 @@ fun CompactFocusPresetItem(editor: UIPlacementEditor) {
     }
     if (!canPlan || plan == null) return
 
-    val allKeys = buildList {
-        plan.changes.forEach { add(it.key) }
-        plan.timelineChanges.orEmpty().forEach { add(it.key) }
+    val activeChanges = plan.changes.filter { it.state != UIPlacementPlanChangeState.Dormant }
+    val activeTimelineChanges = plan.timelineChanges.orEmpty().filter { it.state != UIPlacementPlanChangeState.Dormant }
+    val selectedKeys = buildList {
+        activeChanges.forEach { add(it.key) }
+        activeTimelineChanges.forEach { add(it.key) }
     }
-    val isEmpty = allKeys.isEmpty()
-    val hasGlobalChange = plan.changes.any { it.writeScope.raw == "global" } ||
-        !plan.timelineChanges.isNullOrEmpty()
+    val isEmpty = selectedKeys.isEmpty()
+    val hasGlobalChange = activeChanges.any { it.writeScope.raw == "global" } ||
+        activeTimelineChanges.isNotEmpty()
     val scope = rememberCoroutineScope()
     var saving by remember(editor) { mutableStateOf(false) }
     var confirmOpen by remember(editor) { mutableStateOf(false) }
@@ -902,7 +904,7 @@ fun CompactFocusPresetItem(editor: UIPlacementEditor) {
                     note = null
                     scope.launch {
                         try {
-                            val outcome = editor.edit(preview, UIPlacementApplyPlanEdit(plan, allKeys))
+                            val outcome = editor.edit(preview, UIPlacementApplyPlanEdit(plan, selectedKeys))
                             if (outcome == UIPlacementEditResult.Conflict) reloadNonce++
                             note = when (outcome) {
                                 UIPlacementEditResult.Saved -> null

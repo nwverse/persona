@@ -261,4 +261,89 @@ class CompactFocusPresetSettingsTest {
         rule.onNodeWithText("Apply Compact Focus?").assertDoesNotExist()
         assertEquals(0, patches.size)
     }
+
+    @Config(sdk = [35], qualifiers = "en-w360dp-h960dp-xhdpi")
+    @Test fun dormantPresetChangesAreExcludedFromSubmissionAndGlobalDisclosure() {
+        val patches = mutableListOf<UIPlacementPatch>()
+        val planWithDormant = UIPlacementPlan(
+            owner = owner,
+            revision = UIPlacementRevision("rev-1"),
+            scope = client,
+            source = UIPlacementPlanSource(UIPlacementPlanSourceKind.Preset, CompactFocusPresetId),
+            planDigest = "preset-plan-dormant",
+            changes = listOf(
+                UIPlacementPlanChange(
+                    key = "opaque-limit",
+                    regionId = headerRegion,
+                    leaf = UIPlacementLeaf.Limit,
+                    writeScope = client,
+                    current = UIPlacementPlanValue(limit = 4),
+                    target = UIPlacementPlanValue(limit = 2),
+                    state = UIPlacementPlanChangeState.Update,
+                ),
+                UIPlacementPlanChange(
+                    key = "opaque-dormant-global",
+                    regionId = processRegion,
+                    id = bgId,
+                    leaf = UIPlacementLeaf.Visibility,
+                    writeScope = global,
+                    current = UIPlacementPlanValue(visibility = UIPlacementVisibility.Pinned),
+                    target = UIPlacementPlanValue(visibility = UIPlacementVisibility.Hidden),
+                    state = UIPlacementPlanChangeState.Dormant,
+                ),
+            ),
+            timelineChanges = listOf(
+                UIPlacementTimelinePlanChange(
+                    key = "opaque-dormant-timeline",
+                    classId = UIPlacementTimelineClassID.ModeChange,
+                    writeScope = global,
+                    current = UIPlacementTimelinePosition.Outside,
+                    target = UIPlacementTimelinePosition.Inside,
+                    state = UIPlacementPlanChangeState.Dormant,
+                ),
+            ),
+        )
+        render(editorFor(snapshot(), patches, plan = planWithDormant))
+        rule.waitForIdle()
+
+        rule.onNodeWithText("Compact Focus").performClick()
+        rule.onNodeWithText("Apply Compact Focus?").assertExists()
+        // Dormant global/timeline entries are excluded from submission, so global disclosure is omitted.
+        rule.onNodeWithText("Background Activity is a global switch", substring = true).assertDoesNotExist()
+        rule.onNodeWithText("Apply").performClick()
+        rule.waitForIdle()
+
+        val applyOp = patches.single().operations.single() as UIPlacementApplyPlan
+        assertEquals(listOf("opaque-limit"), applyOp.selected)
+    }
+
+    @Config(sdk = [35], qualifiers = "en-w360dp-h960dp-xhdpi")
+    @Test fun dormantOnlyServerPlanMarksCompactFocusAlreadyAppliedWithoutOpeningDialog() {
+        val patches = mutableListOf<UIPlacementPatch>()
+        val dormantOnly = UIPlacementPlan(
+            owner = owner,
+            revision = UIPlacementRevision("rev-1"),
+            scope = client,
+            source = UIPlacementPlanSource(UIPlacementPlanSourceKind.Preset, CompactFocusPresetId),
+            planDigest = "preset-plan-dormant-only",
+            changes = listOf(
+                UIPlacementPlanChange(
+                    key = "opaque-dormant",
+                    regionId = headerRegion,
+                    id = filesId,
+                    leaf = UIPlacementLeaf.Visibility,
+                    writeScope = client,
+                    target = UIPlacementPlanValue(visibility = UIPlacementVisibility.More),
+                    state = UIPlacementPlanChangeState.Dormant,
+                ),
+            ),
+        )
+        render(editorFor(snapshot(), patches, plan = dormantOnly))
+        rule.waitForIdle()
+
+        rule.onNodeWithText("Compact Focus is already applied").assertExists()
+        rule.onNodeWithText("Compact Focus").performClick()
+        rule.onNodeWithText("Apply Compact Focus?").assertDoesNotExist()
+        assertEquals(0, patches.size)
+    }
 }
