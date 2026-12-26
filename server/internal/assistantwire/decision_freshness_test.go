@@ -3,6 +3,8 @@ package assistantwire
 import (
 	"testing"
 	"time"
+
+	"pgregory.net/rapid"
 )
 
 func TestDecisionFreshness(t *testing.T) {
@@ -98,4 +100,26 @@ func TestOwnerCheckValidityIsBoundedAndCannotOverruleExpiry(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSourceCheckCannotExtendAnEarlierDeadline(t *testing.T) {
+	at := time.Date(2026, 12, 26, 0, 0, 0, 0, time.UTC)
+	rapid.Check(t, func(r *rapid.T) {
+		since := at.Add(-time.Duration(rapid.IntRange(48, 600).Draw(r, "waiting hours")) * time.Hour)
+		expires := at.Add(time.Duration(rapid.IntRange(1, 48*60).Draw(r, "source minutes")) * time.Minute)
+		deadline := at.Add(24 * time.Hour)
+		if expires.Before(deadline) {
+			deadline = expires
+		}
+		c := DecisionCheck{At: at, Outcome: DecisionCheckValid}
+		for _, now := range []time.Time{at, deadline.Add(-time.Nanosecond), deadline, deadline.Add(time.Hour)} {
+			group, _ := c.DecisionFreshness(OverviewLifecycleNeedsRecheck, expires, since, true, now)
+			if (group == TodoFreshnessCurrent) != now.Before(deadline) {
+				r.Fatalf("%s at %s, deadline %s", group, now, deadline)
+			}
+			if next := c.DecisionFreshnessNextChange(OverviewLifecycleNeedsRecheck, expires, since, now, true); now.Before(deadline) && !next.Equal(deadline) {
+				r.Fatalf("next %s, want %s", next, deadline)
+			}
+		}
+	})
 }

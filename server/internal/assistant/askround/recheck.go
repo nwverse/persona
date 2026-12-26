@@ -3,6 +3,7 @@ package askround
 import (
 	"context"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"slices"
@@ -49,22 +50,22 @@ func (a AskTodo) CheckNote(machine, self string, outward bool) string {
 }
 
 func parseCheck(raw json.RawMessage, now time.Time) (*askroundwire.AskRecheck, error) {
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &fields); err != nil {
+	var fields map[string]string
+	if err := jsonv2.Unmarshal(raw, &fields); err != nil {
 		return nil, err
 	}
-	if len(fields) != 2 || fields["id"] == nil {
+	if len(fields) != 2 || strings.TrimSpace(fields["id"]) == "" {
 		return nil, errors.New("record a question check separately: id and either ask_valid or ask_unknown")
 	}
 	c := &askroundwire.AskRecheck{At: now.UTC()}
-	value := fields["ask_valid"]
-	if value != nil {
+	if value, ok := fields["ask_valid"]; ok {
+		c.Basis = value
 		c.Outcome = askroundwire.RecheckValid
 	} else {
-		value = fields["ask_unknown"]
+		c.Basis = fields["ask_unknown"]
 		c.Outcome = askroundwire.RecheckUnknown
 	}
-	if json.Unmarshal(value, &c.Basis) != nil || strings.TrimSpace(c.Basis) == "" || utf8.RuneCountInString(c.Basis) > 500 || strings.ContainsRune(c.Basis, 0) {
+	if strings.TrimSpace(c.Basis) == "" || utf8.RuneCountInString(c.Basis) > 500 || strings.ContainsRune(c.Basis, 0) {
 		return nil, errors.New("give the source checked or what prevented verification in 1 to 500 characters")
 	}
 	c.Basis = strings.TrimSpace(c.Basis)
