@@ -2155,9 +2155,9 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const settledHistory = useRef<{
     el: HTMLDivElement; session: string; scope: string; history: string; replaceEpoch: number; reconcileEpoch: number;
     front: ReturnType<typeof visibleHistoryFront>; items: Item[]; assistantLines: readonly DisplayLine[]; height: number;
+    /** A page of the hub's has been the newest one here, not just a saved copy. */
+    hub: boolean;
   } | null>(null);
-  // Whether a page of the hub's has been the newest one in this conversation.
-  const hubPage = useRef<{ session: string; seen: boolean }>(undefined);
   const restoreReadingAnchor = useCallback((el: HTMLDivElement, viewTop: number, changes?: SizeChange[]) => {
     const settled = settledHistory.current;
     const saved = readingAnchor.current;
@@ -3927,7 +3927,9 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     );
     // Older feed entries can become visible when paging reaches the start, or arrive separately from transcript items.
     const rowsChanged = sameView && (prevHistory.items !== tr.items || prevHistory.assistantLines !== assistantLines);
-    settledHistory.current = { el, session: sessionKey, scope: historyScope, history: historyNow, replaceEpoch: nextReplaceEpoch, reconcileEpoch: nextReconcileEpoch, front, items: tr.items, assistantLines, height };
+    settledHistory.current = { el, session: sessionKey, scope: historyScope, history: historyNow, replaceEpoch: nextReplaceEpoch, reconcileEpoch: nextReconcileEpoch, front, items: tr.items, assistantLines, height,
+      // changing to another conversation, `tr` is still the last one's in the first commit
+      hub: prevHistory && prevHistory.session !== sessionKey ? false : tr.anchored !== false || Boolean(prevHistory?.hub) };
     const saved = matchEarlierRead(el, scopeNow.current);
     const liveCommitted = Boolean(saved && projectedLivePage !== undefined && saved.pages.delete(projectedLivePage));
     const otherCommitted = Boolean(saved && projectedOtherPage !== undefined && saved.pages.delete(projectedOtherPage));
@@ -3945,7 +3947,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         timelineHasVisibleRows || shownPending.length > 0 || visibleOutbox.length > 0 || Boolean(bannerError);
       // With no page of the hub's before, this is the chat's first one: what it replaces is a saved copy, or nothing
       // when the main chat read it again the way it folds its rounds.
-      const guard = Boolean(hubPage.current?.seen) && replacementHasVisibleSurface;
+      const guard = prevHistory.hub && replacementHasVisibleSurface;
       suppressAutoEarlier.current = guard || !earlier.hasMore;
       rewriteGuardArmed.current = guard;
     }
@@ -4021,15 +4023,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     } else if (!readingAnchor.current || readingAnchor.current.session !== sessionKey) {
       captureReadingAnchor(el);
     }
-  }, [scrollEl, tr.items, assistant, assistantLines, collapsed, earlier.stretches, earlier.projectedLivePage, earlier.projectedOtherPage, earlier.hasMore, pending, shownPending.length, outbox, visibleOutbox.length, outgoing, replyPreview, streaming, streamEnded, lastLive, busySegment, lines, interactions.length, historyScope, historyNow, firstLiveSeq, hasStretches, sessionKey, tr.replaceEpoch, tr.reconcileEpoch, follow, land, holdLanding, captureReadingAnchor, keepReadingRow, setScrollTop, stopGlide, clearKeptPlace, opensAtMessage, isPersistentAssistant, live.firstRead]);
-
-  // After the effect above, which still has to know what was there before. Changing to another conversation, `tr` is
-  // still the last one's in the first commit.
-  useLayoutEffect(() => {
-    const last = hubPage.current, seen = tr.anchored !== false;
-    if (last?.session !== sessionKey) hubPage.current = { session: sessionKey, seen: !last && seen };
-    else if (seen) last.seen = true;
-  }, [tr.anchored, sessionKey]);
+  }, [scrollEl, tr.items, assistant, assistantLines, collapsed, earlier.stretches, earlier.projectedLivePage, earlier.projectedOtherPage, earlier.hasMore, pending, shownPending.length, outbox, visibleOutbox.length, outgoing, replyPreview, streaming, streamEnded, lastLive, busySegment, lines, interactions.length, historyScope, historyNow, firstLiveSeq, hasStretches, sessionKey, tr.replaceEpoch, tr.reconcileEpoch, tr.anchored, follow, land, holdLanding, captureReadingAnchor, keepReadingRow, setScrollTop, stopGlide, clearKeptPlace, opensAtMessage, isPersistentAssistant, live.firstRead]);
 
   const handoffGroupState = useMemo(() => new Map<string, boolean>(), [mid, sid]);
   const linesNow = useRef(lines);
