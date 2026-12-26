@@ -340159,29 +340159,6 @@
         }
       }
     },
-    "Style [Timeline Layout]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Style"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "スタイル"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "样式"
-          }
-        }
-      }
-    },
     "Shared Timeline Folding [Timeline Layout]": {
       "extractionState": "manual",
       "localizations": {
@@ -340500,52 +340477,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "逐条独立分组"
-          }
-        }
-      }
-    },
-    "Compact [Timeline Layout]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Compact"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "コンパクト"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "紧凑"
-          }
-        }
-      }
-    },
-    "Card [Timeline Layout]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Card"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "カード"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "卡片"
           }
         }
       }

@@ -935,7 +935,6 @@ final class AppController {
             "inactiveCount": .int(state.inactiveChoices.count),
             "disclosure": .string(state.disclosure.rawValue),
             "grouping": .string(state.grouping.rawValue),
-            "style": .string(state.style.rawValue),
             "entryIDs": .list(state.entries.map { .string($0.classId.rawValue) }),
             "entries": .list(state.entries.map { entry in
                 .record([
@@ -964,9 +963,6 @@ final class AppController {
         case "grouping":
             let grouping = UIPlacementTimelineGrouping(rawValue: value)
             _ = await uiPlacements.editTimeline([.setScene(grouping: grouping)], keepInactiveChoices: keep)
-        case "style":
-            let style = UIPlacementTimelineStyle(rawValue: value)
-            _ = await uiPlacements.editTimeline([.setScene(style: style)], keepInactiveChoices: keep)
         default:
             break
         }

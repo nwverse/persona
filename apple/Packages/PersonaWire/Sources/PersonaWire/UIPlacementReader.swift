@@ -162,10 +162,8 @@ public final class UIPlacementReader {
         public let entries: [TimelineEntryState]
         public let disclosure: UIPlacementTimelineDisclosure
         public let grouping: UIPlacementTimelineGrouping
-        public let style: UIPlacementTimelineStyle
         public let disclosures: [UIPlacementTimelineDisclosure]
         public let groupings: [UIPlacementTimelineGrouping]
-        public let styles: [UIPlacementTimelineStyle]
         public let hasAnyOverride: Bool
         public let inactiveChoices: [TimelineInactiveChoice]
         public var hasInactiveChoices: Bool { !inactiveChoices.isEmpty }
@@ -173,8 +171,8 @@ public final class UIPlacementReader {
         public static let unavailable = TimelineEditorState(
             available: false, adopted: false, status: .loading, feedback: nil,
             canEdit: false, canRetry: false, entries: [],
-            disclosure: .collapsed, grouping: .single, style: .card,
-            disclosures: [], groupings: [], styles: [],
+            disclosure: .collapsed, grouping: .single,
+            disclosures: [], groupings: [],
             hasAnyOverride: false, inactiveChoices: []
         )
     }
@@ -184,7 +182,6 @@ public final class UIPlacementReader {
         case setPosition(UIPlacementTimelineClassID, UIPlacementTimelinePosition, scope: UIPlacementScope? = nil)
         case setScene(initialDisclosure: UIPlacementTimelineDisclosure? = nil,
                       grouping: UIPlacementTimelineGrouping? = nil,
-                      style: UIPlacementTimelineStyle? = nil,
                       scope: UIPlacementScope? = nil)
         case clearOverride(leaf: UIPlacementTimelineLeaf, classId: UIPlacementTimelineClassID? = nil,
                            scope: UIPlacementScope? = nil)
@@ -572,10 +569,10 @@ public final class UIPlacementReader {
                 operations.append(.setTimelinePosition(UIPlacementSetTimelinePosition(
                     scope: customScope ?? defaultScope, classId: classId, position: position
                 )))
-            case .setScene(let disclosure, let grouping, let style, let customScope):
+            case .setScene(let disclosure, let grouping, let customScope):
                 operations.append(.setTimelineScene(UIPlacementSetTimelineScene(
                     scope: customScope ?? defaultScope,
-                    initialDisclosure: disclosure, grouping: grouping, style: style
+                    initialDisclosure: disclosure, grouping: grouping
                 )))
             case .clearOverride(let leaf, let classId, let customScope):
                 operations.append(.clearTimelineOverride(UIPlacementClearTimelineOverride(
@@ -608,7 +605,6 @@ public final class UIPlacementReader {
         }
         if bucket.initialDisclosure != nil { edits.append(.clearOverride(leaf: .initialDisclosure, scope: targetScope)) }
         if bucket.grouping != nil { edits.append(.clearOverride(leaf: .grouping, scope: targetScope)) }
-        if bucket.style != nil { edits.append(.clearOverride(leaf: .style, scope: targetScope)) }
         guard !edits.isEmpty else { return .saved }
         return await editTimeline(edits)
     }
@@ -883,8 +879,8 @@ public final class UIPlacementReader {
             return TimelineEditorState(
                 available: false, adopted: false, status: status, feedback: feedback,
                 canEdit: false, canRetry: status == .unavailable && canRead, entries: [],
-                disclosure: .collapsed, grouping: .single, style: .card,
-                disclosures: [], groupings: [], styles: [],
+                disclosure: .collapsed, grouping: .single,
+                disclosures: [], groupings: [],
                 hasAnyOverride: false, inactiveChoices: []
             )
         }
@@ -933,10 +929,8 @@ public final class UIPlacementReader {
         }
         let hasSceneOverride = scopeOverride?.initialDisclosure != nil
             || scopeOverride?.grouping != nil
-            || scopeOverride?.style != nil
         let disclosures = recommendation.disclosures.filter { if case .unknown = $0 { false } else { true } }
         let groupings = recommendation.groupings.filter { if case .unknown = $0 { false } else { true } }
-        let styles = recommendation.styles.filter { if case .unknown = $0 { false } else { true } }
         let available = !entries.isEmpty
         return TimelineEditorState(
             available: available,
@@ -948,10 +942,8 @@ public final class UIPlacementReader {
             entries: entries,
             disclosure: activeBucket?.initialDisclosure ?? disclosures.first ?? .collapsed,
             grouping: activeBucket?.grouping ?? groupings.first ?? .single,
-            style: activeBucket?.style ?? styles.first ?? .card,
             disclosures: disclosures,
             groupings: groupings,
-            styles: styles,
             hasAnyOverride: !overriddenClasses.isEmpty || hasSceneOverride,
             inactiveChoices: inactiveChoices
         )

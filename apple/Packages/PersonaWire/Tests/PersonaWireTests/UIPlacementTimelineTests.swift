@@ -74,13 +74,11 @@ import Testing
         #expect(fallbackGlobal.scope == UIPlacementScope("global"))
         #expect(fallbackGlobal.foldClassesQuery == "supervision")
 
-        // Unknown scene leaves fail closed (entire policy rejected).
+        // Unknown scene leaves supported by Apple fail closed (entire policy rejected).
         let badDisclosure = bucket(scope: "global", disclosure: .unknown("peek"))
         #expect(UIPlacementTimelinePolicy.resolve(bucket: badDisclosure) == nil)
         let badGrouping = bucket(scope: "global", grouping: .unknown("thread"))
         #expect(UIPlacementTimelinePolicy.resolve(bucket: badGrouping) == nil)
-        let badStyle = bucket(scope: "global", style: .unknown("pill"))
-        #expect(UIPlacementTimelinePolicy.resolve(bucket: badStyle) == nil)
     }
 
     @Test func historyQuerySwitchesCleanlyBetweenTimelineFoldClassesAndLegacyFoldBackground() throws {

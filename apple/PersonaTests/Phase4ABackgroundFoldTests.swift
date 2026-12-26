@@ -843,4 +843,51 @@ struct Phase4ABackgroundFoldTests {
         #expect(spoken?.id == answer.id)
     }
 
+    @Test func cachedSnapshotStaysVisibleOfflineAndReplacesWholePageWhenFoldModeChanges() async throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: "timeline-offline-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+
+        let oldFold = backgroundFold(10, through: 13, rounds: 1, categories: [FoldCategoryCount(kind: "patrol", count: 1)])
+        let ownerPrompt = item(14, role: "user", text: "Owner prompt")
+        let ownerReply = item(15, text: "Owner reply")
+        ChatCache.save(key, items: [oldFold, ownerPrompt, ownerReply], hasMore: true, history: "h1", covered: 15, in: folder)
+
+        let hub = FakeHub()
+        hub.on("GET", path) { _ in throw URLError(.notConnectedToInternet) }
+        let model = AppModel(stateFolder: folder, readHubRegistry: { .registry(HubRegistry()) })
+        model.forgetRestoredForTests()
+        model.apiForTests = hub.client
+
+        // Cold start restores the cached snapshot immediately and keeps it visible when offline.
+        let store = model.chat(key)
+        #expect(store.items.map(\.id) == [oldFold.id, ownerPrompt.id, ownerReply.id])
+        await model.loadInitial(key)
+        #expect(store.items.map(\.id) == [oldFold.id, ownerPrompt.id, ownerReply.id])
+
+        // When the first network page arrives with a new fold grouping, reload replaces the page wholesale without
+        // mixing the old background fold placeholder and the new grouping.
+        let newGroupingPage = """
+        {"items":[
+          {"id":"s10#0","seq":10,"role":"user","kind":"text","text":"Patrol prompt"},
+          {"id":"s11#0","seq":11,"role":"assistant","kind":"text","text":"Patrol reply"},
+          {"id":"s14#0","seq":14,"role":"user","kind":"text","text":"Owner prompt"},
+          {"id":"s15#0","seq":15,"role":"assistant","kind":"text","text":"Owner reply"}
+        ],"has_more":true,"history":"h1","to_seq":15,
+         "timeline_entries":[
+           {"id":"tx:10","class_id":"patrol_followup","eligibility":"movable","anchor":{"source_kind":"transcript","seq":10,"through_seq":11}}
+         ]}
+        """
+        hub.on("GET", path, json: newGroupingPage)
+        await model.reload(key)
+        #expect(store.items.map(\.id) == ["s10#0", "s11#0", "s14#0", "s15#0"])
+        #expect(!store.items.contains { $0.id == oldFold.id })
+        #expect(store.timelineEntries.map(\.id) == [TimelineEntryID("tx:10")])
+
+        // Going offline again during a later fold reload still preserves the existing snapshot instead of blanking out.
+        hub.on("GET", path) { _ in throw URLError(.notConnectedToInternet) }
+        await model.reload(key)
+        #expect(store.items.map(\.id) == ["s10#0", "s11#0", "s14#0", "s15#0"])
+        #expect(store.timelineEntries.map(\.id) == [TimelineEntryID("tx:10")])
+    }
+
 }

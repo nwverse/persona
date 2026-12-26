@@ -17,7 +17,7 @@ state recommendation = ["available": false, "summary": "", "reviewing": false, "
                         "undoBusy": false, "undoDisabled": true]
 state timelineLayout = ["available": false, "adopted": false, "status": "loading", "feedback": "",
                         "canEdit": false, "canRetry": false, "hasAnyOverride": false, "hasInactiveChoices": false,
-                        "inactiveCount": 0, "disclosure": "collapsed", "grouping": "single", "style": "card",
+                        "inactiveCount": 0, "disclosure": "collapsed", "grouping": "single",
                         "entryIDs": [], "entries": []]
 state pendingTimelineKind = ""
 state pendingTimelineID = ""

@@ -125,7 +125,7 @@ import Testing
         // First edit prepends take_over_timeline as operations[0], followed by the requested edits in one batch.
         let outcome = await reader.editTimeline([
             .setPosition(.supervision, .outside, scope: UIPlacementScope("global")),
-            .setScene(initialDisclosure: .expanded, grouping: .sameClass, style: .card),
+            .setScene(initialDisclosure: .expanded, grouping: .sameClass),
         ], keepInactiveChoices: true)
 
         #expect(outcome == .saved)
@@ -142,7 +142,7 @@ import Testing
         )))
         #expect(firstPatch.operations[2] == .setTimelineScene(UIPlacementSetTimelineScene(
             scope: UIPlacementScope("ios:compact"),
-            initialDisclosure: .expanded, grouping: .sameClass, style: .card
+            initialDisclosure: .expanded, grouping: .sameClass
         )))
 
         // Post-write reread installed adopted state and cleared inactive choices list.
@@ -152,7 +152,6 @@ import Testing
         #expect(reader.timelineEditor.entries.first(where: { $0.classId == .supervision })?.position == .outside)
         #expect(reader.timelineEditor.disclosure == .expanded)
         #expect(reader.timelineEditor.grouping == .sameClass)
-        #expect(reader.timelineEditor.style == .card)
 
         // Subsequent edit after adoption NEVER prepends take_over_timeline.
         let secondOutcome = await reader.editTimeline([

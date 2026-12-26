@@ -763,7 +763,7 @@ struct ChatView: View {
         .onChange(of: model.voice?.isReturning(to: key) ?? false) { _, back in if back { closeCovers() } }
         .onChange(of: status) { _, st in if !st.isActive { Task { await loadGit() } } }
         .onChange(of: activeTimelinePolicy?.fingerprint ?? "") { _, _ in
-            guard style == .assistant, !backgroundActivity, store.loadedOnce else { return }
+            guard style == .assistant, !backgroundActivity, store.loadedOnce || !store.items.isEmpty else { return }
             let reloadKey = shownKey
             Task { await model.reload(reloadKey) }
             if activeTimelinePolicy != nil {

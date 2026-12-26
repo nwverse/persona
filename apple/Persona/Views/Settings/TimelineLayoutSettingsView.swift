@@ -54,28 +54,17 @@ enum TimelineLayoutText {
         }
     }
 
-    static func styleTitle(_ style: UIPlacementTimelineStyle) -> String {
-        switch style {
-        case .compact: String(localized: "Compact [Timeline Layout]")
-        case .card: String(localized: "Card [Timeline Layout]")
-        case .unknown(let raw): raw
-        }
-    }
-
     static func previewLine(for edit: UIPlacementReader.TimelineEdit) -> String {
         switch edit {
         case .setPosition(let classId, let position, _):
             return "\(classTitle(classId)) → \(positionTitle(position))"
-        case .setScene(let disclosure, let grouping, let style, _):
+        case .setScene(let disclosure, let grouping, _):
             var parts: [String] = []
             if let disclosure {
                 parts.append("\(String(localized: "Initial State [Timeline Layout]")) → \(disclosureTitle(disclosure))")
             }
             if let grouping {
                 parts.append("\(String(localized: "Grouping [Timeline Layout]")) → \(groupingTitle(grouping))")
-            }
-            if let style {
-                parts.append("\(String(localized: "Style [Timeline Layout]")) → \(styleTitle(style))")
             }
             return parts.joined(separator: " · ")
         case .clearOverride(let leaf, let classId, _):
@@ -173,18 +162,6 @@ struct TimelineLayoutSettingsSheet: View {
                                           enabled: state.canEdit,
                                           id: "timeline-scene-grouping-\(choice.rawValue)") {
                                     confirm(.setScene(grouping: choice), state: state)
-                                }
-                            }
-                        }
-                    }
-                    if state.styles.count > 1 {
-                        Section("Style [Timeline Layout]") {
-                            ForEach(state.styles, id: \.self) { choice in
-                                choiceRow(title: TimelineLayoutText.styleTitle(choice),
-                                          selected: state.style == choice,
-                                          enabled: state.canEdit,
-                                          id: "timeline-scene-style-\(choice.rawValue)") {
-                                    confirm(.setScene(style: choice), state: state)
                                 }
                             }
                         }
