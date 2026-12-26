@@ -10,7 +10,7 @@
   "download": "下载 PNG",
   "download_n": "下载 {count} 张",
   "preparing": "正在生成…",
-  "png_ready": "图片已生成。若未下载，可右键点击或长按缩略图另存。",
+  "png_ready": "图片已生成，右键或长按缩略图也可保存。",
   "single_failed": "无法生成长图。请试试「自动分页」或少选几条消息。",
   "download_failed": "无法生成图片。请重试或少选几条消息。",
   "failed": "无法生成图片",
