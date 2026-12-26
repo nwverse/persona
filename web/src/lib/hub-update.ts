@@ -85,6 +85,9 @@ export interface HubUpdateStatus {
     updated_at?: string;
     branch?: string;
     backup_id?: string;
+    /** The built-in features this release still carries; absent when it does not say, and from pushed statuses
+     *  (lib/update-pauses.ts). */
+    builtin_extensions?: string[];
   };
   state: string;
   progress?: string;

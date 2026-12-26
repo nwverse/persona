@@ -782,6 +782,10 @@ func (h *Manager) extensionRoutes(api *http.ServeMux) {
 		}
 		r = h.installConsent(w, r, in.PreviewID, in.Digest, in.DiscardRetained)
 		if r != nil {
+			if err := h.saveConfirmedBuiltin(r.Context(), r.PathValue("id"), in.PreviewID, in.Digest, actorOr(r, "personad extension")); err != nil {
+				writeExtensionChangeError(w, r, http.StatusConflict, "upgrade_failed", err)
+				return
+			}
 			h.installRequest(w, r, r.PathValue("id"), in.PreviewID, in.Digest, in.Bundle, in.Async, "upgrade_failed")
 		}
 	})

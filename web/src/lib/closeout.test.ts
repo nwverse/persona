@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { closeoutClaim, closeoutContradicted, closeoutLine, closeoutSuffix, shownCloseout } from "./closeout";
 import { stripCloseout } from "./closeout-text";
 import { sessionPreview } from "./format";
-import { orphanedLine } from "./todos";
+import { orphanedLine } from "./todo-lines";
 import type { Closeout, Session } from "./types";
 
 const session = (o: Partial<Session>): Session => ({ machine_id: "m", session_id: "s", cwd: "/x", title: "修登录", status: "done", state: "idle", ...o }) as Session;

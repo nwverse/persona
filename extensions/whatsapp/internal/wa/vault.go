@@ -8,12 +8,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/nwverse/persona-extensions/extensions/whatsapp/internal/connector"
+	"github.com/nwverse/persona-extensions/pluginkit"
 	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	waLog "go.mau.fi/whatsmeow/util/log"
@@ -403,17 +403,12 @@ func gzipBytes(src []byte) ([]byte, error) {
 }
 
 func gunzipBounded(src []byte, limit int64) ([]byte, error) {
-	zr, err := gzip.NewReader(bytes.NewReader(src))
+	out, err := pluginkit.GunzipBytesBounded(src, limit)
 	if err != nil {
+		if errors.Is(err, pluginkit.ErrDecompressedTooLarge) {
+			return nil, fmt.Errorf("decompressed device state exceeds %d bytes", limit)
+		}
 		return nil, err
-	}
-	defer zr.Close()
-	out, err := io.ReadAll(io.LimitReader(zr, limit+1))
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(out)) > limit {
-		return nil, fmt.Errorf("decompressed device state exceeds %d bytes", limit)
 	}
 	return out, nil
 }
