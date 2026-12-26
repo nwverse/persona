@@ -464,9 +464,8 @@ describe("a hub without the route", () => {
 
   it("clears legacy 'health' omission when restoring 'p:health/home' via patchSidebarVisibility", async () => {
     const client = await load();
-    features = ["navigation_sidebar_visibility_v1"];
     hub = { sidebar_omitted: ["health"] };
-    await client.hello();
+    await client.hello({ features: ["navigation_sidebar_visibility_v1"] });
     const ops: Array<{ op: string; page: string }> = [];
     vi.mocked(fetch).mockImplementation(async (_url, init) => {
       const body = JSON.parse(String((init as RequestInit).body)) as { op: string; page: string };

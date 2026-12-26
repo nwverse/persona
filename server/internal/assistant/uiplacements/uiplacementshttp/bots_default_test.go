@@ -362,3 +362,81 @@ func TestLayoutSettingReadsAndHidesBotsShownByDefault(t *testing.T) {
 		t.Fatalf("after a reset the default is gone: %s", got)
 	}
 }
+
+// Hiding the section and taking that back through the settings tool are changes at every scope that reaches an Android
+// window, also where the edited scope itself reads hidden before and after (#42573).
+func TestLayoutSettingHidesBotsAtEveryScope(t *testing.T) {
+	for name, baseline := range map[string][]w.UIPlacementBucket{"untouched": nil, "recommendation accepted": publicRecommendation().Baseline} {
+		for scope, covers := range map[w.UIPlacementScope][2]bool{
+			"global": {true, true}, "compact": {true, false}, "regular": {false, true}, phone: {true, false}, wide: {false, true},
+		} {
+			t.Run(name+" "+string(scope), func(t *testing.T) {
+				ctx := t.Context()
+				client := botsFixture(t, baseline...)
+				client.listed = true
+				s := NewSetting("carrier", func(context.Context) w.Hello { return w.Hello{UIPlacementsOwner: client.owner} }, func() Store { return client.store },
+					func(context.Context, w.UIPlacementInvalidation) {}).WithBots(func() bool { return client.listed })
+				target := string(encode(t, botsTarget(scope)))
+				edit := func(action, value string, want [2]w.UIPlacementVisibility) {
+					t.Helper()
+					was := shown(client.get(t, presentationPath))
+					p, err := s.Prepare(ctx, action, json.RawMessage(value))
+					if err != nil || p == nil {
+						t.Fatalf("%s was dropped: %v", action, err)
+					}
+					named := map[w.UIPlacementScope]bool{}
+					for _, change := range p.changes {
+						if change.target.ID != agentsBots {
+							t.Errorf("%s lists a change of %s", action, change.target.ID)
+						}
+						named[change.target.Scope] = true
+					}
+					for i, window := range []w.UIPlacementScope{phone, wide} {
+						if named[window] != (was[i] != want[i]) {
+							t.Errorf("%s names %v, but %s goes from %s to %s", action, named, window, was[i], want[i])
+						}
+					}
+					if _, err := p.Apply(ctx); err != nil {
+						t.Fatal(err)
+					}
+					if got := shown(client.get(t, presentationPath)); got != want {
+						t.Fatalf("after %s: %v, want %v", action, got, want)
+					}
+					if again, err := s.Prepare(ctx, action, json.RawMessage(value)); err != nil || again != nil {
+						t.Fatalf("%s twice should be a no-op: %+v, %v", action, again, err)
+					}
+				}
+				both := [2]w.UIPlacementVisibility{pinned, pinned}
+				hiddenThere := both
+				for i := range hiddenThere {
+					if covers[i] {
+						hiddenThere[i] = hidden
+					}
+				}
+				edit("set", string(editValue(`{"op":"set_visibility","target":`+target+`,"visibility":"hidden"}`)), hiddenThere)
+				edit("reset", target, both)
+			})
+		}
+	}
+}
+
+// An edit of another entry lists the same changes with a bot as without one, at a wide scope and in a window.
+func TestLayoutSettingListsOtherEditsAsBefore(t *testing.T) {
+	for _, scope := range []w.UIPlacementScope{"global", "compact", phone} {
+		client := botsFixture(t, publicRecommendation().Baseline...)
+		s := NewSetting("carrier", func(context.Context) w.Hello { return w.Hello{UIPlacementsOwner: client.owner} }, func() Store { return client.store },
+			func(context.Context, w.UIPlacementInvalidation) {}).WithBots(func() bool { return client.listed })
+		value := editValue(`{"op":"set_visibility","target":` + string(encode(t, w.UIPlacementTarget{Scope: scope, RegionID: agentsDirectory, ID: "core/agents.directory-sort"})) + `,"visibility":"hidden"}`)
+		changes := func(listed bool) []layoutDiff {
+			client.listed = listed
+			p, err := s.Prepare(t.Context(), "set", value)
+			if err != nil || p == nil {
+				t.Fatalf("%s: %+v, %v", scope, p, err)
+			}
+			return p.changes
+		}
+		if without, with := changes(false), changes(true); !reflect.DeepEqual(with, without) || len(with) != 1 {
+			t.Errorf("%s: with a bot %+v, without %+v", scope, with, without)
+		}
+	}
+}
