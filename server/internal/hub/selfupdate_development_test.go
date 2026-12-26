@@ -430,9 +430,9 @@ func TestSavedVersionAsksBeforeTheAssistantStops(t *testing.T) {
 		waitsFor string // the computer that the status names while it is busy
 		want     []string
 	}{
-		"every computer is idle":          {want: append(slices.Clone(once), "Other takes no work")},
-		"work starts before it stops":     {waitsFor: "Box", want: append(slices.Clone(once), "Other takes no work")},
-		"another manager's computer busy": {waitsFor: "Other", want: append(slices.Concat(once, once), "Other takes no work")},
+		"every computer is idle":          {want: append(slices.Clone(once), "Other takes no work", "switched")},
+		"work starts before it stops":     {waitsFor: "Box", want: append(slices.Clone(once), "Other takes no work", "switched")},
+		"another manager's computer busy": {waitsFor: "Other", want: append(slices.Concat(once, once), "Other takes no work", "switched")},
 		"the switch fails":                {want: append(slices.Clone(once), "assistant runs")},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -508,6 +508,7 @@ func TestSavedVersionAsksBeforeTheAssistantStops(t *testing.T) {
 				if err != nil {
 					return fmt.Errorf("%w: %v", hubedge.ErrBusy, err)
 				}
+				say("switched")
 				return nil
 			}
 			saved := update.DevelopmentVersion{ID: "snapshot-old", Version: "web-dev-old", Build: 202611010001, Commit: strings.Repeat("b", 40)}
