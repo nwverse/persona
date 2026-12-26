@@ -103,7 +103,7 @@ func TestSwitchedConversationMissingLauncher(t *testing.T) {
 					}
 					continue
 				}
-				if want := i18n.T(i18n.Default, "assistant-start.launcher_no_substitute", i18n.Args{"launcher": "claude-work", "machine": "Server"}); err == nil || err.Error() != want {
+				if want := i18n.T(i18n.Default, "assistant-start.launcher_no_substitute_own", i18n.Args{"launcher": "claude-work", "machine": "Server"}); err == nil || err.Error() != want {
 					t.Fatalf("sent with %v (%v), want the refusal %q", p, err, want)
 				}
 			}
