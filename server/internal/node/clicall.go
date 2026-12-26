@@ -19,6 +19,7 @@ import (
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/nodecmd/localrpc"
 	"github.com/nwverse/persona/server/internal/nodeproto"
+	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -1078,6 +1079,15 @@ func (n *Node) verifiedCodexPaneCaller(ctx context.Context, line []int, reqPane,
 		if id := matchPane(reqPane); id != "" && n.paneMatchesHostProcesses(ctx, reqPane, line) {
 			return id
 		}
+	}
+	// HiShell denies other processes' environ. Classic herdr may report only
+	// the shell PID (tty_nr is zero), even with Codex running in the pane.
+	if osproc.IsHarmonyOS() && n.hosts != nil {
+		lookup, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		return n.harmonyCodexCaller(reqPane, thread, claimed, func(pane string) bool {
+			return n.harmonyCodexLineage(lookup, pane, line)
+		})
 	}
 	return ""
 }

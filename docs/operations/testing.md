@@ -1553,7 +1553,7 @@ unit tests and the core-only smoke test show each half alone, this shows the swi
 real web app.
 
 ```bash
-DOCKER=<docker client> python3 scripts/ci/module-e2e.py --modules voice,health,recording \
+DOCKER=<docker client> python3 scripts/ci/module-e2e.py --modules voice,recording \
     [--checkout <dir>] [--shots ~/persona-pr-shots/<pr>] [--evidence <file>] [--strict-before-hello]
 
 # The core alone against a client: build with -tags persona_core_only and check every module is off (#16243).

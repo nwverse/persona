@@ -13,6 +13,7 @@ import {
   resolvedRegionsOf,
   resolveRegionPlacements,
   type ReleasedRegionSpec,
+  type ResolvedUIPlacementEntry,
   type ResolvedUIPlacementRegion,
 } from "../../../lib/ui-placements-resolve";
 import type { UIPlacementVisibility } from "../../../lib/ui-placements-wire";
@@ -88,8 +89,7 @@ export function meterVariant(value?: string) {
 
 export function resolveComposerLayout(snapshot: PublicPlacements | undefined, factor: UIPlacementFormFactor, scene: ComposerScene = "agent") {
   const resolved = resolvedRegionsOf(snapshot);
-  const hasResolvedActions = Boolean(findResolvedRegion(resolved, webUIPlacementScope(factor), COMPOSER_ACTIONS_REGION));
-  return planComposerBuckets(shellPlacements(snapshot, factor), scene, Boolean(snapshot?.effective) || hasResolvedActions, resolved, factor);
+  return planComposerBuckets(shellPlacements(snapshot, factor), scene, Boolean(snapshot?.effective), resolved, factor);
 }
 
 // Only optional tools participate. Input, delivery, interruption and recovery belong to the host.
@@ -144,6 +144,7 @@ export function planComposerBuckets(
     ];
     const hasAdoptedStatus = scene === "assistant"
       || Boolean(resolvedActionsRegion?.entries.some((e) => e.source !== "released" && statusIds.includes(e.id as ComposerEntryID)))
+      || Boolean(resolvedStatusRegion?.entries.some((e) => e.source !== "released" && statusIds.includes(e.id as ComposerEntryID)))
       || mergedEntries.some((e) => e.binding?.hosts.includes("web") && e.visibility && statusIds.includes(e.id as ComposerEntryID));
     const baseOrder = hasAdoptedStatus ? adoptedOrder : originalOrder;
     const unifiedSpec: ReleasedRegionSpec<ComposerActionEntryID | ComposerStatusBarEntryID> = {
@@ -151,12 +152,45 @@ export function planComposerBuckets(
       countRule: "overflow",
       entries: baseOrder.map((id) => ({ id, visibility: defaultsById.get(id) ?? "pinned" })),
     };
+    let mergedResolvedRegion: ResolvedUIPlacementRegion | undefined;
+    if (resolvedActionsRegion || resolvedStatusRegion) {
+      const statusEntries = resolvedStatusRegion?.entries ?? [];
+      const actionEntries: readonly ResolvedUIPlacementEntry[] = resolvedActionsRegion
+        ? resolvedActionsRegion.entries
+        : actionsSpec.entries.map((e) => ({ id: e.id, visibility: e.visibility, source: "released" as const }));
+      const actionsHasStatus = actionEntries.some((e) => statusIds.includes(e.id as ComposerEntryID));
+      let combinedEntries: ResolvedUIPlacementEntry[];
+      if (actionsHasStatus) {
+        const seen = new Set(actionEntries.map((e) => e.id));
+        combinedEntries = [...actionEntries, ...statusEntries.filter((e) => !seen.has(e.id))];
+      } else if (hasAdoptedStatus) {
+        combinedEntries = [...statusEntries, ...actionEntries];
+      } else {
+        const workspaceEntry: ResolvedUIPlacementEntry =
+          statusEntries.find((e) => e.id === COMPOSER_STATUS_WORKSPACE) ?? {
+            id: COMPOSER_STATUS_WORKSPACE,
+            visibility: defaultsById.get(COMPOSER_STATUS_WORKSPACE) ?? "pinned",
+            source: "released",
+          };
+        const trailingStatus = statusEntries.filter((e) => e.id !== COMPOSER_STATUS_WORKSPACE);
+        combinedEntries = [workspaceEntry, ...actionEntries, ...trailingStatus];
+      }
+      mergedResolvedRegion = {
+        scope,
+        region_id: COMPOSER_ACTIONS_REGION,
+        count_rule: resolvedActionsRegion?.count_rule ?? "overflow",
+        limit: resolvedActionsRegion?.limit,
+        variant: resolvedActionsRegion?.variant,
+        indent: resolvedActionsRegion?.indent,
+        entries: combinedEntries,
+      };
+    }
     const mergedBucket = actionsBucket || statusBucket
       ? { region_id: COMPOSER_ACTIONS_REGION, entries: mergedEntries, limit: actionsBucket?.limit }
       : undefined;
     const applied = resolveRegionPlacements(undefined, formFactor, unifiedSpec, {
       bucket: mergedBucket,
-      resolvedRegion: resolvedActionsRegion,
+      resolvedRegion: mergedResolvedRegion,
       isAvailable: (id) => isAvailableInScene(id),
     });
     order = applied.order;
@@ -224,8 +258,8 @@ export function planComposerBuckets(
       continue;
     }
     visibility[id] = mode;
-    const slot = normalizeComposerSlot(id, unified && scene !== "standalone" ? meta?.slot : undefined);
-    if (unified && meta?.variant) variants[id] = meta.variant;
+    const slot = normalizeComposerSlot(id, unified && scene !== "standalone" && meta?.adopted ? meta.slot : undefined);
+    if (unified && meta?.adopted && meta.variant) variants[id] = meta.variant;
     const resolvedEntry: ComposerEntry = { id, visibility: mode, slot, variant: variants[id] };
     if (mode === "hidden") {
       if (!isCall || meta?.adopted) hidden.push(resolvedEntry);
@@ -245,7 +279,7 @@ export function planComposerBuckets(
   const needsOverflowTrigger = visibility[trigger] === "pinned" || overflow.some(({ id }) => visibility[trigger] === "more" || !isMenuAction(id));
   return {
     inComposerLeft, inComposerRight, inComposer, bottomBar, overflow, hidden, needsOverflowTrigger,
-    leadingPermission: visibility[permission] === "pinned" && (!unified || scene === "standalone" || !metaById.get(permission)?.slot),
+    leadingPermission: visibility[permission] === "pinned" && (!unified || scene === "standalone" || !(metaById.get(permission)?.adopted && metaById.get(permission)?.slot)),
     // Adopting only a new hidden action must not reorder the existing resource groups.
     live: COMPOSER_ACTIONS_ENTRY_IDS.some((id) => metaById.get(id)?.adopted && COMPOSER_ACTIONS_DEFAULTS[id] !== "hidden"),
     resourceKinds: fixedChatKeys(buckets, attachmentsMenuPlacementBinding, resolved, formFactor),

@@ -10,6 +10,7 @@ import {
   LARK_MODULE_FEATURE,
   MAIL_MODULE_FEATURE,
   RECORDING_MODULE_FEATURE,
+  SCREEN_SHARE_MODULE_FEATURE,
   WEEKLY_REVIEW_MODULE_FEATURE,
   extractPublishedModules,
   hasRegisteredPushRoute,
@@ -207,6 +208,7 @@ const {
   interactionResolution
 } = await import('../entry/src/main/ets/models/InteractionDecision.ets');
 const { ClientModel } = await import('../entry/src/main/ets/models/ClientModel.ets');
+const { ResourceRow } = await import('../entry/src/main/ets/models/Wire.ets');
 const createClient = testFixture(ClientModel, stopClientTimers);
 
 test('the active client opts into placement events and refreshes the public owner while another assistant is shown', async () => {
@@ -237,6 +239,39 @@ test('the active client opts into placement events and refreshes the public owne
   model.event(JSON.stringify({ type: 'ui_placements_changed', owner, revision: 'layout-2', scopes: ['global'] }));
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(model.publicPlacementRead?.layout.revision, 'layout-2');
+});
+
+test('the live screen follows module.screen-share, and an older hub without module flags keeps it', () => {
+  assert.equal(SCREEN_SHARE_MODULE_FEATURE, 'module.screen-share');
+  const client = createClient();
+  client.demo = false;
+  client.connected = true;
+  client.profile.id = 'sample-hub';
+  client.profile.manager = 'work';
+  client.machines = [ResourceRow.from({ id: 'mac', manager: 'work', online: true, trust: 'confirmed', os: 'mac' }, 'machine')];
+  client.selected = ResourceRow.from({ id: 's1', session_id: 's1', machine_id: 'mac', manager: 'work' }, 'session');
+  const offered = () => [client.screenShareModuleAllowed(), client.screenShareAllowedFor(client.machines[0]), !!client.selectedScreenMachine()];
+
+  client.features = ['modules', 'module.mail', SCREEN_SHARE_MODULE_FEATURE];
+  assert.deepEqual(offered(), [true, true, true]);
+  client.features = ['modules', 'module.mail'];
+  assert.deepEqual(offered(), [false, false, false], 'switched off: the chat, its menu and its handoff card offer no screen');
+  client.features = ['ws_notify', 'connectors'];
+  assert.deepEqual(offered(), [true, true, true], 'an older hub publishes no module flags');
+
+  // Before the first hello the last answer of this hub stands; a hub never heard from offers it.
+  client.features = [];
+  client.rememberedHubModules = ['module.mail'];
+  assert.deepEqual(offered(), [false, false, false]);
+  client.rememberedHubModules = null;
+  assert.deepEqual(offered(), [true, true, true]);
+
+  // A computer of another hub follows that hub, not the one shown.
+  const other = createClient();
+  other.features = ['modules'];
+  client.sessionStore.directoryOwnerFor = () => other;
+  assert.equal(client.screenShareAllowedFor(client.machines[0]), false);
+  assert.equal(client.screenShareModuleAllowed(), true);
 });
 
 test('HubModules constants and module flag checks align with iOS HubModules.allows', () => {

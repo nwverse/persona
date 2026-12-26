@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Signed catalog primitives. Signatures cover the UTF-8 payload, never reserialized JSON."""
 import base64
+import binascii
 import datetime
 import hashlib
 import json
@@ -44,8 +45,12 @@ DEFERRED_INITIAL_BASELINE = ""
 FULL_SHA_RE = re.compile(r"[0-9a-f]{40}")
 VERSION_MOST = 96
 PACKAGE_MOST = 200 * 1024 * 1024
+# Signed catalogs are small; the bound keeps a hostile file from being read whole into memory.
+MAX_CATALOG_BYTES = 16 * 1024 * 1024
 RELEASE_MOST = 16
 RELEASE_FIELDS = ("manifest", "packages", "l10n")
+# A detached signature only carries algorithm, key id and the raw signature bytes.
+SIGNATURE_FIELDS = frozenset({"alg", "key_id", "sig"})
 # First published Hub that understands permissions.secrets (nwverse/persona#31596, v0.19.0-beta.2).
 MANAGED_SECRETS_BUILD = 202612141557
 # First published Hub with the x-speech-provider configuration root key and speech.provide permission
@@ -417,9 +422,11 @@ def validate_generation(generation):
             or not GENERATION_FIELDS <= set(generation)
             or not set(generation) <= allowed_fields):
         raise ValueError("new catalog requires signed generation provenance")
-    if not any(generation["repository"] == repository and
-               generation["repository_id"] == repository_id
-               for repository, repository_id in CATALOG_REPOSITORIES):
+    repository_id = generation["repository_id"]
+    # bool is a subclass of int; require the exact integer type so true cannot stand in for an id.
+    if (type(repository_id) is not int or
+            not any(generation["repository"] == repository and repository_id == accepted
+                    for repository, accepted in CATALOG_REPOSITORIES)):
         raise ValueError("generation repository identity mismatch")
     if not isinstance(generation["source_commit"], str) or not FULL_SHA_RE.fullmatch(generation["source_commit"]):
         raise ValueError("generation source_commit must be a full SHA")
@@ -446,7 +453,12 @@ def invalid_constant(value):
 
 
 def loads(data):
-    return json.loads(data, object_pairs_hook=unique_object, parse_constant=invalid_constant)
+    if not isinstance(data, (str, bytes, bytearray)):
+        raise ValueError("catalog JSON must be text or bytes")
+    try:
+        return json.loads(data, object_pairs_hook=unique_object, parse_constant=invalid_constant)
+    except RecursionError as error:
+        raise ValueError("catalog JSON nesting exceeds limit") from error
 
 
 def encode(value):
@@ -456,7 +468,10 @@ def encode(value):
 def public_raw(line):
     if not isinstance(line, str) or not line.startswith("ed25519:"):
         raise ValueError("not an Ed25519 public key")
-    raw = base64.b64decode(line[8:], validate=True)
+    try:
+        raw = base64.b64decode(line[8:], validate=True)
+    except (binascii.Error, ValueError) as error:
+        raise ValueError("Ed25519 public key is not valid base64") from error
     if len(raw) != 32:
         raise ValueError("public key must be 32 bytes")
     return raw
@@ -467,20 +482,37 @@ def key_id(raw):
 
 
 def openssl(*args):
-    result = subprocess.run(["openssl", *map(str, args)], capture_output=True, timeout=30)
+    try:
+        result = subprocess.run(["openssl", *map(str, args)], capture_output=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        # Never surface process errors, diagnostics or key paths.
+        raise ValueError("OpenSSL operation failed: " + str(args[0])) from error
     if result.returncode:
         # Never include OpenSSL diagnostics or key paths in logs.
-        raise ValueError("OpenSSL operation failed: " + args[0])
+        raise ValueError("OpenSSL operation failed: " + str(args[0]))
     return result.stdout
 
 
 def verify_signature(payload, signature, public_key=None):
     raw = public_raw(public_key or APPROVED_PUBLIC_KEY)
-    if not isinstance(signature, dict) or signature.get("alg") != "ed25519":
+    if not isinstance(signature, dict):
+        raise ValueError("signature must be an object")
+    if set(signature) - SIGNATURE_FIELDS:
+        raise ValueError("signature contains unsupported fields")
+    if signature.get("alg") != "ed25519":
         raise ValueError("signature algorithm must be ed25519")
-    if signature.get("key_id") != key_id(raw):
+    signature_key_id = signature.get("key_id")
+    if not isinstance(signature_key_id, str) or not signature_key_id:
+        raise ValueError("signature key_id must be a non-empty string")
+    if signature_key_id != key_id(raw):
         raise ValueError("signature key does not match approved key")
-    sig = base64.b64decode(signature.get("sig", ""), validate=True)
+    encoded_signature = signature.get("sig")
+    if not isinstance(encoded_signature, str) or not encoded_signature:
+        raise ValueError("signature sig must be a non-empty base64 string")
+    try:
+        sig = base64.b64decode(encoded_signature, validate=True)
+    except (binascii.Error, ValueError) as error:
+        raise ValueError("signature sig is not valid base64") from error
     if len(sig) != 64:
         raise ValueError("signature must be 64 bytes")
     with tempfile.TemporaryDirectory() as directory:
@@ -493,8 +525,16 @@ def verify_signature(payload, signature, public_key=None):
                 "-in", d / "payload", "-sigfile", d / "signature")
 
 
+def require_nonnegative_integer(value, field):
+    # type(...) is int, not isinstance: True/False are int subclasses and must not count.
+    if type(value) is not int or value < 0:
+        raise ValueError(f"{field} must be a nonnegative integer")
+
+
 def validate_payload(payload):
-    if not isinstance(payload, dict) or payload.get("market_version") != 1:
+    if (not isinstance(payload, dict)
+            or type(payload.get("market_version")) is not int
+            or payload.get("market_version") != 1):
         raise ValueError("unsupported catalog payload")
     entries = payload.get("extensions")
     if not isinstance(entries, list):
@@ -523,8 +563,9 @@ def validate_payload(payload):
             else:
                 raise ValueError("icon_url must be an immutable official HTTPS URL")
         if ranked or "downloads" in entry:
-            if type(entry.get("downloads")) is not int or entry["downloads"] < 0:
-                raise ValueError("downloads must be a nonnegative integer")
+            require_nonnegative_integer(entry.get("downloads"), "downloads")
+        if "downloads_7d" in entry:
+            require_nonnegative_integer(entry["downloads_7d"], "downloads_7d")
         extension_id = entry["manifest"]["id"]
         try:
             validate_release(entry, extension_id, compatibility=True)
@@ -615,10 +656,17 @@ def envelope(payload, signatures):
 
 
 def verified(path=CATALOG, public_key=None):
-    return verified_data(pathlib.Path(path).read_bytes(), public_key)
+    # Read one byte past the cap so an oversized file is rejected without loading it whole.
+    with pathlib.Path(path).open("rb") as handle:
+        data = handle.read(MAX_CATALOG_BYTES + 1)
+    if len(data) > MAX_CATALOG_BYTES:
+        raise ValueError("catalog exceeds the maximum supported size")
+    return verified_data(data, public_key)
 
 
 def verified_data(data, public_key=None):
+    if not isinstance(data, (bytes, str)):
+        raise ValueError("catalog data must be UTF-8 text or bytes")
     wrapper = loads(data)
     if not isinstance(wrapper, dict) or set(wrapper) != {"payload", "signatures"}:
         raise ValueError("catalog must be a single signed envelope")
