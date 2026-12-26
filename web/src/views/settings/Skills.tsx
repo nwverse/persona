@@ -11,7 +11,7 @@ import { importSkill, readSkillZIP, skillImportError, skillImportList, type Skil
 import { Button, cx, Dialog, Loading, Switch } from "../../ui/atoms";
 import { ErrorNotice } from "../../ui/ErrorNotice";
 import { Icon } from "../../ui/icons";
-import type { CapabilityUsageEntry, PinnedSkillSummaries, PinnedSkillStatus } from "../settings-v2/capabilities-api";
+import type { CapabilityUsageEntry, PinnedSkillSummaries, PinnedSkillStatus, PinnedSkillSummary } from "../settings-v2/capabilities-api";
 import { Group, Pill, Row, RowFailed, SettingsHint } from "./SettingsParts";
 
 type Phase = "select" | "checking" | "preview" | "installing" | "success" | "undoing" | "undone";
@@ -109,6 +109,17 @@ function pinnedSummaryStatusLabel(status: PinnedSkillStatus): string {
     default:
       return t("settings-v2.cap_skill_summary_unavailable");
   }
+}
+
+// The summary list explains each kind of problem on its own: a byte-budget limit (truncated / over budget) and a
+// summary that could not be read (unavailable) are different causes, so they never share one sentence.
+type PinnedSummaryWarning = "budget" | "unavailable";
+
+function pinnedSummaryWarnings(items: readonly PinnedSkillSummary[]): PinnedSummaryWarning[] {
+  const warnings: PinnedSummaryWarning[] = [];
+  if (items.some((it) => it.status === "truncated" || it.status === "over_budget")) warnings.push("budget");
+  if (items.some((it) => it.status === "unavailable")) warnings.push("unavailable");
+  return warnings;
 }
 
 function SkillsForManager({
@@ -263,11 +274,15 @@ function SkillsForManager({
                 })}
               </span>
             </div>
-            {pinnedSummaries.items.some((it) => it.status !== "included") && (
-              <p className="mt-1 text-submeta text-orange" data-pinned-skill-warning="">
-                {t("settings-v2.cap_skill_summaries_truncated_hint")}
+            {pinnedSummaryWarnings(pinnedSummaries.items).map((kind) => (
+              <p
+                key={kind}
+                className={cx("mt-1 text-submeta", kind === "budget" ? "text-orange" : "text-ink-3")}
+                data-pinned-skill-warning={kind}
+              >
+                {t(kind === "budget" ? "settings-v2.cap_skill_summaries_truncated_hint" : "settings-v2.cap_skill_summaries_unavailable_hint")}
               </p>
-            )}
+            ))}
           </div>
         )}
         {list === null ? (
