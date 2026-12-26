@@ -361,6 +361,32 @@ function QueuePanelBody({
     const box = region.current?.closest("[data-composer-top]")?.parentElement ?? composerEl.current;
     focusComposerInput(box?.querySelector<HTMLElement>(COMPOSER_INPUT), { preventScroll: true });
   };
+  const withdrawById = (row: Row, del: boolean) => {
+    if (cancelQueued?.(row.id)) return void remove(row, del);
+    const target = session;
+    const targetDraftKey = draftKey;
+    const targetRestore = onRestoreQueued ?? restoreQueued;
+    const targetQueueRemoved = onQueueRemoved;
+    void run(row.id, async (ctx) => {
+      let result: QueueEditResult;
+      try {
+        // behind its own send, so the node has the message
+        result = await inSendOrder(outboxKey(target.machine_id, target.session_id), () =>
+          api<QueueEditResult>(`${sessionPath(target.machine_id, target.session_id)}/queue`, { method: "POST", json: { withdraw: row.id } }));
+      } catch (error) {
+        if (!(error instanceof ApiError) || error.code !== "queue_taken") throw error;
+        ctx.notifyIfSameSession(errorText(error), "error");
+        return false;
+      }
+      targetQueueRemoved?.([row.id]);
+      ctx.notifyIfSameSession(del ? t("chat-queuepanel.deleted") : t("chat-queuepanel.pulled_back"), "ok");
+      if (!del) {
+        const images = result.images?.[0] ?? [];
+        await targetRestore(targetDraftKey, target, parseQueued(result.queue?.[0] ?? row.raw, images.length), images);
+      }
+      return ctx.isMountedRun();
+    }).then((ok) => { if (ok) toBox(!del); });
+  };
   const holdFor = (mine: { order: number[]; queue: string }) => {
     if (holdTimer.current !== null) clearTimeout(holdTimer.current);
     holdTimer.current = setTimeout(() => {
@@ -488,32 +514,6 @@ function QueuePanelBody({
     }
     finishWithdraw();
   }, [withdraw, withdrawBlocked, waitForProjection]);
-  const withdrawById = (row: Row, del: boolean) => {
-    if (cancelQueued?.(row.id)) return void remove(row, del);
-    const target = session;
-    const targetDraftKey = draftKey;
-    const targetRestore = onRestoreQueued ?? restoreQueued;
-    const targetQueueRemoved = onQueueRemoved;
-    void run(row.id, async (ctx) => {
-      let result: QueueEditResult;
-      try {
-        // behind its own send, so the node has the message
-        result = await inSendOrder(outboxKey(target.machine_id, target.session_id), () =>
-          api<QueueEditResult>(`${sessionPath(target.machine_id, target.session_id)}/queue`, { method: "POST", json: { withdraw: row.id } }));
-      } catch (error) {
-        if (!(error instanceof ApiError) || error.code !== "queue_taken") throw error;
-        ctx.notifyIfSameSession(errorText(error), "error");
-        return false;
-      }
-      targetQueueRemoved?.([row.id]);
-      ctx.notifyIfSameSession(del ? t("chat-queuepanel.deleted") : t("chat-queuepanel.pulled_back"), "ok");
-      if (!del) {
-        const images = result.images?.[0] ?? [];
-        await targetRestore(targetDraftKey, target, parseQueued(result.queue?.[0] ?? row.raw, images.length), images);
-      }
-      return ctx.isMountedRun();
-    }).then((ok) => { if (ok) toBox(!del); });
-  };
   const reorder = (keep: number[] | null, id: string) => {
     if (!keep) return;
     const mine = { order: keep, queue: queueKey };
