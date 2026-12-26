@@ -2930,7 +2930,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       // Another assistant was chosen meanwhile, so nobody here hears how the send ended: it is unsure, and its receipt is
       // asked. After a change of account the message is the other one's, and only its bubble goes.
       const notHeard = () => {
-        if (!flight.unheard() || flight.settled()) return;
+        if (!flight.unheard() || flight.settled() || flight.queued()) return; // queued: the queue shows it, whatever the answer says
         if (flight.request.tokenOwner === credentialOwner()) keepFailed(mid, sid, pendingRecord(p), new ApiError(502, "", { delivered: "unknown" }));
         setPending((ps) => ps.filter((x) => x.id !== id));
       };

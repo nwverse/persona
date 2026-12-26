@@ -5,7 +5,7 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Item } from "../../lib/types";
+import type { Item, Session } from "../../lib/types";
 import { FakeSocket, SyncHub } from "./sync/fake-hub";
 
 vi.hoisted(() => {
@@ -483,6 +483,36 @@ describe("who keeps a message's id, a line or a page", () => {
     await answer("taken");
     if (!early) await words();
     await settled(1_000);
+    expect(shown()).toEqual([]);
+  });
+
+  it.each(["unsure", "refused", "down"] as const)("one that the hub has in the Agent's queue is only there, whatever answer comes late (%s)", async (how) => {
+    const row = (patch: Partial<Session>) => act(async () => {
+      store.upsertSession({ ...store.getState().sessions[MID]!.find((x) => x.session_id === SID)!, status: "working", state: "working", ...patch });
+    });
+    await open();
+    await row({});
+    await settled(200);
+    hub.expectSend("send", WORDS);
+    const box = host.querySelector<HTMLTextAreaElement>("[data-chat-dock] textarea")!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(box, WORDS);
+      box.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => { box.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true })); });
+    await settled(100);
+    expect(onItsWay()).toBe(true);
+    await row({ queued: [WORDS] });
+    await settled(500);
+    await act(async () => chooseManager("other"));
+    receipt = RECEIPTS["not sure"];
+    await answer(how);
+    await settled(20_000);
+    expect(shown()).toEqual([]);
+    expect(store.getState().outbox[`${MID}/${SID}`] ?? []).toEqual([]);
+    await words({ client_msg_id: sentId() });
+    await row({ queued: [] });
+    await settled(2_000);
     expect(shown()).toEqual([]);
   });
 
