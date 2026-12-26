@@ -14,13 +14,9 @@ import (
 // profileSnapshot returns the profile summary for the page without taking the store's lock.
 func (a *app) profileSnapshot(st *store.State) *profile.Summary {
 	if snap := a.c.Live.Snapshot(); snap != nil && snap.Profile != nil {
-		return snap.Profile
+		return a.c.ProfileForSnapshot(snap)
 	}
-	lang := a.cfg().Language
-	if lang == "" {
-		lang = a.c.Lang
-	}
-	return profile.BuildWith(st, a.c.ProfileInput, time.Now(), lang)
+	return profile.BuildWith(st, a.c.ProfileInput, time.Now(), a.prefLang())
 }
 
 // profileCard keeps the collaboration summary reachable from Topics.
@@ -41,7 +37,7 @@ const (
 // profilePage renders the mobile-friendly collaboration preferences & six-facet overview subpage (Open: "profile").
 func (a *app) profilePage(t tr, st *store.State, sum *profile.Summary) *wire.View {
 	if sum == nil {
-		sum = profile.BuildWith(st, a.c.ProfileInput, time.Now(), a.c.Lang)
+		sum = profile.BuildWith(st, a.c.ProfileInput, time.Now(), a.prefLang())
 	}
 	v := &wire.View{Title: t.s("协作偏好与六面概览", "Collaboration preferences & six-facet overview")}
 

@@ -12,16 +12,18 @@ import (
 	"github.com/nwverse/persona/server/internal/transcript"
 )
 
-// Thread titles (docs/integrations/engines.md "T3 Code", #26856). T3 Code titles a thread a caller launches with the
+// Thread titles (docs/integrations/engines.md "T3 Code", #26856, #42242). T3 Code titles a thread a caller launches with the
 // title the caller gives, else the message's first line, and keeps it as a name chosen on purpose unless the launch
 // asks it to name the thread itself. A to-do's New Agent opens its message with one of Persona's context blocks, so a
 // thread started from it was listed in both apps under the block's opening tag, never replaced. So the bridge:
 //
-//   - launches a thread under what its first message says (t3codeLaunchTitle), the way Persona titles other engines'
-//     sessions by their first prompt, never under a context block's tag;
-//   - asks T3 Code to name the thread with its own title model, as its app names the threads it starts: at launch where
-//     T3 Code takes that (namesAtLaunch), else with t3_thread_update's regenerate_title once the thread is launched,
-//     in the background so the start answers at once (nameLater);
+//   - when the caller gives an explicit title (t3codeExplicitTitle), launches the thread under that title and does not
+//     ask T3 Code to replace it, so Persona and T3 Code show the same title;
+//   - otherwise launches the thread under what its first message says (t3codeLaunchTitle), the way Persona titles other
+//     engines' sessions by their first prompt, never under a context block's tag, and asks T3 Code to name the thread
+//     with its own title model, as its app names the threads it starts: at launch where T3 Code takes that
+//     (namesAtLaunch), else with t3_thread_update's regenerate_title once the thread is launched, in the background so
+//     the start answers at once (nameLater);
 //   - renames the thread in T3 Code when it is renamed in Persona (t3_thread_update's rename).
 //
 // T3 Code's titles, a generated one or a rename made in T3 Code, reach Persona with its thread list. A rename and a
@@ -31,6 +33,27 @@ import (
 // t3codeNameWait is how long the background request for a thread's generated title may take, the full-access
 // sign-in included.
 var t3codeNameWait = time.Minute
+
+// t3codeExplicitTitle normalizes a caller-supplied thread title to one line cut to 80 runes (matching t3codeLaunchTitle).
+// Empty or whitespace-only input returns "", letting the launch fall back to t3codeLaunchTitle and T3 Code's naming.
+func t3codeExplicitTitle(title string) string {
+	line := strings.Join(strings.Fields(title), " ")
+	if line == "" {
+		return ""
+	}
+	if utf8.RuneCountInString(line) <= 80 {
+		return line
+	}
+	return strings.TrimSpace(string([]rune(line)[:79])) + "…"
+}
+
+// launchTitle is the title a thread launches with: the caller's explicit title when given, else t3codeLaunchTitle(text).
+func (st t3codeStart) launchTitle(text string) string {
+	if st.title != "" {
+		return st.title
+	}
+	return t3codeLaunchTitle(text)
+}
 
 // t3codeLaunchTitle is the title a thread is launched with: the first line of what its first message says, Persona's
 // context blocks and injected lines left out (transcript.Title; the title of a block when the message is only that),
@@ -53,7 +76,9 @@ func t3codeLaunchTitle(text string) string {
 // background, past the start's request; a failure is logged and the thread keeps its launch title.
 func (b *t3codeBridge) nameLater(ctx context.Context, th t3codeThreadListed) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), t3codeNameWait)
+	b.nameWG.Add(1)
 	go func() {
+		defer b.nameWG.Done()
 		defer cancel()
 		args := agentjson.Object{"threadId": th.ThreadID, "action": "regenerate_title"}
 		if err := b.actInMode(ctx, th.RuntimeMode, "title", "t3_thread_update", args, nil); err != nil {

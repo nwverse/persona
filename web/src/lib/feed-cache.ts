@@ -119,7 +119,7 @@ export function validItem(value: unknown): value is Item {
   if (!object(value) || typeof value.id !== "string" || !value.id || !Number.isSafeInteger(value.seq)) return false;
   if (!["user", "assistant", "system"].includes(String(value.role))) return false;
   if (typeof value.kind !== "string" || !value.kind) return false;
-  if (!strings(value, ["text", "ts", "tool_use_id", "tool_name", "from", "client_msg_id", "source_fingerprint"]) || !numbers(value, ["full_size"])) return false;
+  if (!strings(value, ["text", "ts", "tool_use_id", "tool_name", "from", "client_msg_id", "source_fingerprint", "turn_id", "after_item_id"]) || !numbers(value, ["full_size", "causal_seq", "causal_epoch"])) return false;
   if (["is_error", "queued", "wake"].some((field) => value[field] !== undefined && typeof value[field] !== "boolean")) return false;
   if (value.tool_input !== undefined && !object(value.tool_input)) return false;
   const sub = (key: string, check: (v: Record<string, unknown>) => boolean) =>

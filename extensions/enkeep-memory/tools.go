@@ -862,7 +862,9 @@ func (a *app) localDay() string {
 		if a.c.Now != nil {
 			now = a.c.Now
 		}
-		if a.c.Loc != nil {
+		if override := a.readLoc.Load(); override != nil {
+			loc = override
+		} else if a.c.Loc != nil {
 			loc = a.c.Loc
 		}
 	}

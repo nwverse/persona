@@ -554,8 +554,8 @@ public struct DirectionOKRMetricSeries: Decodable, Equatable, Identifiable, Send
 public struct DirectionOKRSeriesState: Decodable, Equatable, Sendable {
     public let series: DirectionOKRMetricSeries
     public let baseline: Double
-    public let current: Double
-    public let netChange: Double
+    public let current: Double?
+    public let netChange: Double?
     public let verifiedSelf: Double
     public let verifiedExternal: Double
     public let unverified: Double
@@ -574,9 +574,19 @@ public struct DirectionOKRSeriesState: Decodable, Equatable, Sendable {
     public let collectionState: DirectionOKRCollectionState?
     public let updatedAt: Date?
 
-    /// True when the series carries a real current measurement rather than a server baseline/zero fallback.
+    /// True only when the series carries a real current measurement rather than an absent value
+    /// (or an older server's baseline/zero fallback, including definition-migration fallbacks
+    /// without a backing current observation).
     public var hasCurrentMeasurement: Bool {
-        measurementTrust != .missing && targetStatus != .noMeasurement
+        guard let current, current.isFinite else { return false }
+        if measurementTrust == .missing || targetStatus == .noMeasurement || targetStatus == .noBaseline {
+            return false
+        }
+        if (measurementTrust == .untrusted || measurementTrust == .definitionChanged) &&
+            (currentObservationID == nil || currentObservationID?.isEmpty == true) {
+            return false
+        }
+        return true
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -607,8 +617,8 @@ public struct DirectionOKRSeriesState: Decodable, Equatable, Sendable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.series = try c.decode(DirectionOKRMetricSeries.self, forKey: .series)
         self.baseline = (try? c.decodeIfPresent(Double.self, forKey: .baseline)) ?? 0
-        self.current = (try? c.decodeIfPresent(Double.self, forKey: .current)) ?? 0
-        self.netChange = (try? c.decodeIfPresent(Double.self, forKey: .netChange)) ?? 0
+        self.current = try? c.decodeIfPresent(Double.self, forKey: .current)
+        self.netChange = try? c.decodeIfPresent(Double.self, forKey: .netChange)
         self.verifiedSelf = (try? c.decodeIfPresent(Double.self, forKey: .verifiedSelf)) ?? 0
         self.verifiedExternal = (try? c.decodeIfPresent(Double.self, forKey: .verifiedExternal)) ?? 0
         self.unverified = (try? c.decodeIfPresent(Double.self, forKey: .unverified)) ?? 0

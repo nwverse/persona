@@ -1,0 +1,252 @@
+// Centralized released-default specs for Web runtime placement resolution (#28869).
+// Temporarily references each region's existing constants until catalog task C lands generated constants.
+// Only regions the first screen draws: a region file that imports this one shares its chunk with every region named here,
+// used or not. On-demand regions (selection toolbar, Agents history, phone tab bar, sidebar conversation menu,
+// sidebar hover card) each keep their own spec.
+import type { UIPlacementFormFactor } from "./ui-placements-projection";
+import {
+  releasedSpecFromDefaults,
+  type ReleasedEntrySpec,
+  type ReleasedRegionSpec,
+} from "./ui-placements-resolve";
+import type { UIPlacementVisibility } from "./ui-placements-wire";
+import {
+  COMPOSER_ACTIONS_DEFAULTS,
+  COMPOSER_ACTIONS_ENTRY_IDS,
+  COMPOSER_ACTIONS_REGION,
+  type ComposerActionEntryID,
+} from "../views/chat/composer-actions-placements";
+import {
+  COMPOSER_DRAFT_PREVIEW,
+  COMPOSER_DRAFT_TOOLS,
+} from "../views/chat/composer-draft-placements";
+import {
+  COMPOSER_SAVED_PROMPTS_REGION,
+} from "../views/chat/composer-saved-prompt-placements";
+import {
+  COMPOSER_STATUS_BAR_REGION,
+  COMPOSER_STATUS_QUOTA,
+  COMPOSER_STATUS_SOURCE,
+  COMPOSER_STATUS_WORKSPACE,
+  type ComposerStatusBarEntryID,
+} from "../views/chat/composer-status-bar-placements";
+import {
+  CONVERSATION_CHROME_REGION,
+  conversationChromePlacementBinding,
+  type ConversationChromeEntryID,
+} from "../views/chat/conversation-chrome-placements";
+import {
+  CONVERSATION_HEADER_REGION,
+  type PlacementID as ConversationHeaderEntryID,
+} from "../views/chat/conversation-header-placements";
+import {
+  MESSAGE_FOOTER_DEFAULTS,
+  MESSAGE_FOOTER_ENTRY_IDS,
+  MESSAGE_FOOTER_REGION,
+  messageMorePlacementBinding,
+  type MessageFooterEntryID,
+} from "../views/chat/message-footer-placements";
+import {
+  DEFAULT_PROCESS_BLOCK_ORDER,
+  MESSAGE_BACKGROUND_ACTIVITY,
+  MESSAGE_PROCESS_BLOCKS_REGION,
+  messageProcessBlocksPlacementBinding,
+  type MessageProcessBlockID,
+} from "../views/chat/message-process-blocks-placements";
+import {
+  CONVERSATION_ACTION_IDS,
+  CONVERSATION_SECTION_IDS,
+  NAV_FULLSCREEN,
+  NAV_OPEN_SPLIT,
+  NAV_SEARCH_CHATS,
+  NAV_SIDEBAR_SPACES,
+  NAV_SIDEBAR_USAGE,
+  NAV_THEME,
+  SIDEBAR_AGENTS_REGION,
+  SIDEBAR_CONVERSATIONS_REGION,
+  SIDEBAR_FOOTER_REGION,
+  SIDEBAR_HEADER_REGION,
+  sidebarAgentsPlacementBinding,
+  sidebarConversationsPlacementBinding,
+  sidebarHeaderPlacementBinding,
+  type SidebarAgentsEntryID,
+  type SidebarConversationsEntryID,
+  type SidebarFooterEntryID,
+  type SidebarHeaderEntryID,
+} from "../views/sidebar-placements";
+
+export type MessageMoreEntryID = keyof typeof messageMorePlacementBinding.entries;
+export type MessageMoreMount = "desktop" | "context" | "side";
+
+export function releasedConversationHeaderSpec(
+  order: readonly ConversationHeaderEntryID[],
+  visibilityOf: (id: ConversationHeaderEntryID, formFactor: UIPlacementFormFactor) => UIPlacementVisibility,
+  formFactor: UIPlacementFormFactor,
+): ReleasedRegionSpec<ConversationHeaderEntryID> {
+  return {
+    regionId: CONVERSATION_HEADER_REGION,
+    countRule: "overflow",
+    entries: order.map((id) => ({ id, visibility: visibilityOf(id, formFactor) })),
+  };
+}
+
+export function releasedConversationChromeSpec(): ReleasedRegionSpec<ConversationChromeEntryID> {
+  const entries = (Object.entries(conversationChromePlacementBinding.entries) as [
+    ConversationChromeEntryID,
+    { readonly defaultVisibility: UIPlacementVisibility },
+  ][]).map(([id, spec]): ReleasedEntrySpec<ConversationChromeEntryID> => ({
+    id,
+    visibility: spec.defaultVisibility,
+  }));
+  return {
+    regionId: CONVERSATION_CHROME_REGION,
+    countRule: "none",
+    entries,
+  };
+}
+
+export function releasedComposerActionsSpec(): ReleasedRegionSpec<ComposerActionEntryID> {
+  return releasedSpecFromDefaults(
+    COMPOSER_ACTIONS_REGION,
+    "overflow",
+    COMPOSER_ACTIONS_ENTRY_IDS,
+    COMPOSER_ACTIONS_DEFAULTS,
+  );
+}
+
+export function releasedComposerStatusBarSpec(): ReleasedRegionSpec<ComposerStatusBarEntryID> {
+  return {
+    regionId: COMPOSER_STATUS_BAR_REGION,
+    countRule: "overflow",
+    entries: [
+      { id: COMPOSER_STATUS_SOURCE, visibility: "pinned" },
+      { id: COMPOSER_STATUS_WORKSPACE, visibility: "pinned" },
+      { id: COMPOSER_STATUS_QUOTA, visibility: "pinned" },
+    ],
+  };
+}
+
+export function releasedComposerDraftToolsSpec(): ReleasedRegionSpec<typeof COMPOSER_DRAFT_PREVIEW> {
+  return {
+    regionId: COMPOSER_DRAFT_TOOLS,
+    countRule: "none",
+    entries: [{ id: COMPOSER_DRAFT_PREVIEW, visibility: "hidden" }],
+  };
+}
+
+export function releasedComposerTrailingSpec(): ReleasedRegionSpec<"module/voice/call"> {
+  return {
+    regionId: "core/composer.trailing-actions",
+    countRule: "overflow",
+    entries: [{ id: "module/voice/call", visibility: "pinned" }],
+  };
+}
+
+export function releasedComposerSavedPromptsSpec(): ReleasedRegionSpec<string> {
+  return {
+    regionId: COMPOSER_SAVED_PROMPTS_REGION,
+    countRule: "truncate",
+    entries: [],
+    allowDynamicIds: true,
+  };
+}
+
+export function releasedMessageFooterSpec(): ReleasedRegionSpec<MessageFooterEntryID> {
+  return releasedSpecFromDefaults(
+    MESSAGE_FOOTER_REGION,
+    "overflow",
+    MESSAGE_FOOTER_ENTRY_IDS,
+    MESSAGE_FOOTER_DEFAULTS,
+  );
+}
+
+function messageMoreReleasedVisibility(id: MessageMoreEntryID, mount: MessageMoreMount): UIPlacementVisibility {
+  switch (id) {
+    case "core/message.send-to-parent": return mount === "desktop" ? "pinned" : "more";
+    case "core/message.promote-side-question": return mount === "desktop" ? "pinned" : "hidden";
+    case "core/message.pick-for-forward": return mount === "context" ? "more" : "hidden";
+    case "core/message.read-side-threads":
+    case "core/message.publish-review": return "more";
+  }
+}
+
+export function releasedMessageMoreSpec(mount: MessageMoreMount): ReleasedRegionSpec<MessageMoreEntryID> {
+  const ids = Object.keys(messageMorePlacementBinding.entries) as readonly MessageMoreEntryID[];
+  return {
+    regionId: messageMorePlacementBinding.region,
+    mount,
+    countRule: "none",
+    entries: ids.map((id) => ({ id, visibility: messageMoreReleasedVisibility(id, mount) })),
+  };
+}
+
+export function releasedMessageProcessBlocksSpec(): ReleasedRegionSpec<MessageProcessBlockID> {
+  return {
+    regionId: MESSAGE_PROCESS_BLOCKS_REGION,
+    countRule: "none",
+    entries: DEFAULT_PROCESS_BLOCK_ORDER.map((id) => ({
+      id,
+      visibility: messageProcessBlocksPlacementBinding.entries[id].defaultVisibility,
+    })),
+  };
+}
+
+export function releasedBackgroundActivitySpec(): ReleasedRegionSpec<typeof MESSAGE_BACKGROUND_ACTIVITY> {
+  return {
+    regionId: MESSAGE_PROCESS_BLOCKS_REGION,
+    countRule: "none",
+    entries: [{
+      id: MESSAGE_BACKGROUND_ACTIVITY,
+      visibility: messageProcessBlocksPlacementBinding.entries[MESSAGE_BACKGROUND_ACTIVITY].defaultVisibility,
+    }],
+  };
+}
+export function releasedSidebarHeaderSpec(): ReleasedRegionSpec<SidebarHeaderEntryID> {
+  return {
+    regionId: SIDEBAR_HEADER_REGION,
+    countRule: "overflow",
+    entries: [
+      { id: NAV_SEARCH_CHATS, visibility: sidebarHeaderPlacementBinding.entries[NAV_SEARCH_CHATS].defaultVisibility, variant: "icon" },
+      { id: NAV_OPEN_SPLIT, visibility: sidebarHeaderPlacementBinding.entries[NAV_OPEN_SPLIT].defaultVisibility, variant: "icon" },
+      { id: NAV_THEME, visibility: sidebarHeaderPlacementBinding.entries[NAV_THEME].defaultVisibility, variant: "icon" },
+      { id: NAV_FULLSCREEN, visibility: sidebarHeaderPlacementBinding.entries[NAV_FULLSCREEN].defaultVisibility, variant: "icon" },
+    ],
+  };
+}
+
+export function releasedSidebarConversationsSpec(): ReleasedRegionSpec<SidebarConversationsEntryID> {
+  const entries = (Object.entries(sidebarConversationsPlacementBinding.entries) as [
+    SidebarConversationsEntryID,
+    { readonly defaultVisibility: UIPlacementVisibility },
+  ][]).map(([id, spec]): ReleasedEntrySpec<SidebarConversationsEntryID> => ({
+    id,
+    visibility: spec.defaultVisibility,
+  }));
+  return {
+    regionId: SIDEBAR_CONVERSATIONS_REGION,
+    countRule: "content",
+    entries,
+    orderGroups: [CONVERSATION_ACTION_IDS, CONVERSATION_SECTION_IDS],
+  };
+}
+
+export function releasedSidebarAgentsSpec(): ReleasedRegionSpec<SidebarAgentsEntryID> {
+  // On Web, all 9 sidebar-agents entries shipped visible before adoption (including mark-all-seen & archives).
+  const ids = Object.keys(sidebarAgentsPlacementBinding.entries) as readonly SidebarAgentsEntryID[];
+  return {
+    regionId: SIDEBAR_AGENTS_REGION,
+    countRule: "none",
+    entries: ids.map((id) => ({ id, visibility: "pinned" })),
+  };
+}
+
+export function releasedSidebarFooterSpec(): ReleasedRegionSpec<SidebarFooterEntryID> {
+  return {
+    regionId: SIDEBAR_FOOTER_REGION,
+    countRule: "none",
+    entries: [
+      { id: NAV_SIDEBAR_SPACES, visibility: "pinned", variant: "icon-label" },
+      { id: NAV_SIDEBAR_USAGE, visibility: "pinned", variant: "summary" },
+    ],
+  };
+}

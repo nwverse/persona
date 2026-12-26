@@ -814,3 +814,88 @@ func TestToneSessionBlockDescribesTheConversation(t *testing.T) {
 		})
 	}
 }
+
+func TestPutInstructionsSideStartupSafetyAndExclusions(t *testing.T) {
+	wantSafety := prompts.RenderSupervisionSafety()
+	for _, tc := range []struct {
+		name      string
+		machine   string
+		params    map[string]any
+		wantText  string
+		wantRole  string
+		wantStart bool
+	}{
+		{
+			name:      "ordinary conversation on assistant machine carries side safety at creation",
+			machine:   home,
+			params:    map[string]any{"origin": "human"},
+			wantText:  wantSafety,
+			wantRole:  string(assistantwire.SupervisionRoleSide),
+			wantStart: true,
+		},
+		{
+			name:     "guest excluded at creation",
+			machine:  home,
+			params:   map[string]any{"guest": []string{"web_search"}},
+			wantText: "",
+			wantRole: string(assistantwire.SupervisionRoleNone),
+		},
+		{
+			name:     "visitor excluded at creation",
+			machine:  home,
+			params:   map[string]any{"visitor": true},
+			wantText: "",
+			wantRole: string(assistantwire.SupervisionRoleNone),
+		},
+		{
+			name:     "inbox conversation excluded at creation",
+			machine:  home,
+			params:   map[string]any{"origin": "inbox"},
+			wantText: "",
+			wantRole: string(assistantwire.SupervisionRoleNone),
+		},
+		{
+			name:     "scheduled task execution excluded at creation",
+			machine:  home,
+			params:   map[string]any{"origin": "task", "task_execution": true},
+			wantText: "",
+			wantRole: string(assistantwire.SupervisionRoleNone),
+		},
+		{
+			name:     "router session excluded at creation",
+			machine:  home,
+			params:   map[string]any{"session_profile": string(assistantwire.SessionProfileRouter)},
+			wantText: "",
+			wantRole: string(assistantwire.SupervisionRoleNone),
+		},
+		{
+			name:     "non-assistant machine excluded at creation",
+			machine:  away,
+			params:   map[string]any{"origin": "human"},
+			wantText: "",
+			wantRole: string(assistantwire.SupervisionRoleNone),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFake()
+			c := New(f)
+			p := maps.Clone(tc.params)
+			if err := c.PutInstructions(context.Background(), tc.machine, "", p, nil, ""); err != nil {
+				t.Fatalf("PutInstructions: %v", err)
+			}
+			if got, _ := p["supervision_instructions"].(string); got != tc.wantText {
+				t.Fatalf("supervision_instructions = %q, want %q", got, tc.wantText)
+			}
+			if got, _ := p["supervision_role"].(string); got != tc.wantRole {
+				t.Fatalf("supervision_role = %q, want %q", got, tc.wantRole)
+			}
+			role, ok := c.AcceptedStartRole(nil, p)
+			if ok != tc.wantStart {
+				t.Fatalf("AcceptedStartRole ok = %v, want %v", ok, tc.wantStart)
+			}
+			if tc.wantStart && role != supervisionrole.RoleSide() {
+				t.Fatalf("AcceptedStartRole = %v, want side", role)
+			}
+		})
+	}
+}

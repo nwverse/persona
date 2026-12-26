@@ -78,9 +78,9 @@ func (s *Service) claudeMD(ctx context.Context, here string, larkCLI bool) strin
 	return prompts.RenderAssistantClaudeMD(s.assistantPrompt(ctx, here, larkCLI, s.settings(ctx)))
 }
 
-func (s *Service) automaticCompactPolicy(ctx context.Context, language string) prompts.AutoCompact {
+func (s *Service) automaticCompactPolicy(ctx context.Context) prompts.AutoCompact {
 	c := assistantsettings.ReadCompact(ctx, s.store())
-	return prompts.AutoCompact{CompactMode: c.Mode, CompactCustom: c.Custom, CompactSizeClause: prompts.CompactSizeClause(language, c.MaxBytes)}
+	return prompts.AutoCompact{CompactMode: c.Mode, CompactCustom: c.Custom}
 }
 
 func (s *Service) assistantPrompt(ctx context.Context, here string, larkCLI bool, settings Settings) prompts.AssistantClaudeMD {
@@ -90,7 +90,7 @@ func (s *Service) assistantPrompt(ctx context.Context, here string, larkCLI bool
 		KnowledgeDir: s.knowledge.Dir(), LarkCLI: larkCLI, Language: answerLanguage(hello.Locale), VisualAnswersDensity: assistantsettings.VisualAnswersDensityMode(settings.VisualAnswersDensity),
 		BackgroundSupervisor: s.backgroundOn(settings), UrgentCall: s.urgentcall().Prompt(ctx),
 		CollaborationRoles: settings.collaborationRolesOn(), SOTAToolSurface: s.sotaToolSurfaceOn(ctx), WriteBoundary: !s.commandGate.Features().Boundary().IsZero(),
-		PromptRuntimeSlim: settings.promptRuntimeSlimOn(), Direct: settings.directPromptOn(), AutoMemoryOff: hello.Assistant.AutoMemoryOff, CompactMode: compact.Mode, CompactCustom: compact.Custom, CompactSizeClause: prompts.CompactSizeClause(answerLanguage(hello.Locale), compact.MaxBytes)}
+		PromptRuntimeSlim: settings.promptRuntimeSlimOn(), Direct: settings.directPromptOn(), AutoMemoryOff: hello.Assistant.AutoMemoryOff, CompactMode: compact.Mode, CompactCustom: compact.Custom}
 	phoneTools := s.phoneTools(ctx)
 	phoneNames := make([]string, len(phoneTools))
 	for i, tool := range phoneTools {
@@ -344,9 +344,7 @@ func (s *Service) prepareSpaceOnce(ctx context.Context, machine, space string, o
 	return prep.Cwd, true, nil
 }
 
-// preparedState is what prepareSpaceIf gave a node for a directory: the CLAUDE.md, the plugin skills (skillDigests),
-// built-in guide selection, denied track directories (trackDenyDirs, as JSON), and the track's kind and categories.
-// The node build and settings skill default can change even when the instructions stay the same.
+// preparedState is what prepareSpaceIf gave a node for a directory.
 type preparedState struct {
 	md, skills, deny, nodeVersion string
 	supervisionRef                string // Full main policy for direct or slim guided instructions.
@@ -370,7 +368,6 @@ func skillDigests(raw json.RawMessage) (string, bool) { return instprep.SkillDig
 const instructionsEvery = time.Minute
 
 // instructionsLoop refreshes instructions at startup and while conversations stay open (#3235).
-// The node reloads changed instructions on the next idle message (assistantProc.instructionsStale).
 func (s *Service) instructionsLoop(ctx context.Context) {
 	t := time.NewTicker(instructionsEvery)
 	defer t.Stop()
@@ -716,13 +713,9 @@ func (s *Service) startOnResult(ctx context.Context, machine string, p StartPara
 	} else if (p.Runtime != "" || p.Channel != "") && p.GuestTools == nil && !p.TaskExecution {
 		s.models().KeepStartRoutePick(ctx, &sess, p.Runtime, p.Channel, p.Model, p.Effort)
 	}
-	if startup := ctx.Value(supervisionStartup{}); startup != nil && sess.SessionID != "" {
-		if role, ok := startup.(supervisionrole.Role); ok {
-			// The node has accepted both the compact policy and this id. Record that exact baseline before any follow-up
-			// can find the new process working; a pre-id record could not identify the process it belonged to.
-			if err := s.recordAcceptedSupervisionRole(context.WithoutCancel(ctx), machine, sess.SessionID, role); err != nil {
-				s.logf("record accepted assistant supervision role: %v", err)
-			}
+	if role, ok := s.supervisionPolicyOf().AcceptedStartRole(ctx.Value(supervisionStartup{}), params); ok && sess.SessionID != "" {
+		if err := s.recordAcceptedSupervisionRole(context.WithoutCancel(ctx), machine, sess.SessionID, role); err != nil {
+			s.logf("record accepted assistant supervision role: %v", err)
 		}
 	}
 	if res.CodexTitle && p.GuestTools == nil && !p.Untitled && sess.SessionID != "" {
@@ -1993,7 +1986,7 @@ func (s *Service) sendParamsOwn(ctx context.Context, p SendParams) (map[string]a
 		return nil, false, err
 	}
 	if err := s.roomRefusesSend(ctx, p.MachineID, p.SessionID, p.Lang); err != nil {
-		return nil, false, err // an ended room: 409 meeting_ended (meeting_room.go)
+		return nil, false, err // a room whose recording is not ready: 400 with its words (meetingbook)
 	}
 	if s.isGuest(ctx, p.MachineID, p.SessionID) {
 		// A guest conversation keeps what it started on: no launcher, model or mode picked for a message (the node

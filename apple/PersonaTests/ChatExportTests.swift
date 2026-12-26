@@ -484,4 +484,192 @@ struct ChatExportTests {
             }
         }
     }
+
+    @Test func redactionFailureIdentifiesProblemMessageAndBlocksUnscannedExport() throws {
+        let messages = [
+            ExportMessage(id: "m1", role: .user, author: "Me", text: "First message"),
+            ExportMessage(id: "m2", role: .agent, author: "Claude", text: "Second message with sk-proj-SecretValue999999"),
+            ExportMessage(id: "m3", role: .user, author: "Me", text: "Third message"),
+        ]
+        let expireSecond: @Sendable (ExportRedactionTarget) -> ContinuousClock.Instant? = { target in
+            if case .message(let id, _, _, _) = target, id == "m2" {
+                return .now - .milliseconds(1)
+            }
+            return nil
+        }
+
+        for mode in ShareRedact.Mode.allCases {
+            var caught: ExportRedactionError?
+            do {
+                _ = try ChatExportRenderer.prepare(
+                    messages,
+                    title: "Audit",
+                    agent: "Claude",
+                    options: ExportOptions(questions: false, heading: true, dark: false, redactMode: mode),
+                    scanDeadline: expireSecond
+                )
+            } catch let error as ExportRedactionError {
+                caught = error
+            }
+            let error = try #require(caught, "mode \(mode) must block export when message 2 cannot be scanned")
+            #expect(error == ExportRedactionError(
+                target: .message(id: "m2", index: 2, total: 3, author: "Claude"),
+                reason: .scanTimedOut
+            ))
+            let description = try #require(error.shown)
+            #expect(!description.contains("ScanError"), "error should be user-readable, got: \(description)")
+            #expect(!description.contains("[Share Export]"), "catalog context must not leak into UI text: \(description)")
+            #expect(description.contains("2") && description.contains("3") && description.contains("Claude"),
+                    "error should identify message 2 of 3 (Claude), got: \(description)")
+            #expect(!description.contains("sk-proj-SecretValue999999"),
+                    "error must never echo unscanned message text")
+        }
+    }
+
+    @Test func singleMessageTimeoutAnonymizesAuthorWhenRequestedAndNeverLeaksText() throws {
+        let secret = "sk-proj-SoloSecretValue12345"
+        let messages = [
+            ExportMessage(id: "solo", role: .persona, author: "MyPrivateAssistant", text: "Secret \(secret)"),
+        ]
+        let expireAll: @Sendable (ExportRedactionTarget) -> ContinuousClock.Instant? = { _ in
+            .now - .milliseconds(1)
+        }
+        var caught: ExportRedactionError?
+        do {
+            _ = try ChatExportRenderer.prepare(
+                messages,
+                title: "",
+                agent: "MyPrivateAssistant",
+                options: ExportOptions(questions: false, heading: false, dark: false, anonymizeSenders: true),
+                scanDeadline: expireAll
+            )
+        } catch let error as ExportRedactionError {
+            caught = error
+        }
+        let error = try #require(caught)
+        #expect(error == ExportRedactionError(
+            target: .message(id: "solo", index: 1, total: 1, author: ExportRedactor.officialAssistantLabel),
+            reason: .scanTimedOut
+        ))
+        let description = try #require(error.shown)
+        #expect(description.contains("1") && description.contains(ExportRedactor.officialAssistantLabel))
+        #expect(!description.contains("MyPrivateAssistant"))
+        #expect(!description.contains(secret))
+        #expect(!description.contains("[Share Export]"))
+    }
+
+    @Test func titleScanTimeoutIdentifiesTitleAndRecoversWhenHeadingIsOff() throws {
+        let messages = [ExportMessage(id: "m1", role: .user, author: "Me", text: "Hello")]
+        let expireTitle: @Sendable (ExportRedactionTarget) -> ContinuousClock.Instant? = { target in
+            target == .title ? .now - .milliseconds(1) : nil
+        }
+
+        var caught: ExportRedactionError?
+        do {
+            _ = try ChatExportRenderer.prepare(
+                messages,
+                title: "Sensitive Title",
+                agent: "Claude",
+                options: ExportOptions(questions: false, heading: true, dark: false),
+                scanDeadline: expireTitle
+            )
+        } catch let error as ExportRedactionError {
+            caught = error
+        }
+        let error = try #require(caught)
+        #expect(error == ExportRedactionError(target: .title, reason: .scanTimedOut))
+        let description = try #require(error.shown)
+        #expect(!description.isEmpty && !description.contains("ScanError") && !description.contains("[Share Export]"))
+        #expect(!description.contains("Sensitive Title"))
+
+        let withoutHeading = try ChatExportRenderer.prepare(
+            messages,
+            title: "Sensitive Title",
+            agent: "Claude",
+            options: ExportOptions(questions: false, heading: false, dark: false),
+            scanDeadline: expireTitle
+        )
+        #expect(withoutHeading.title.isEmpty, "turning off Title and Date must drop the title rather than pass it unscanned")
+        #expect(withoutHeading.messages.map(\.text) == ["Hello"])
+    }
+
+    @Test func renderResultBlocksUnscannedExportAndSucceedsAfterExcludingFailingMessage() async throws {
+        let day = Date(timeIntervalSince1970: 1_800_000_000)
+        let m1 = ExportMessage(id: "m1", role: .user, author: "Me", text: "Safe note for alice@example.com", time: day)
+        let m2 = ExportMessage(id: "m2", role: .agent, author: "Claude", text: "Unscanned secret sk-proj-MustNeverLeak999", time: day)
+        let request = ExportRequest(
+            title: "Timeout Check",
+            agent: "Claude",
+            pieces: { _ in [] },
+            loadImage: { _ in nil },
+            width: 393
+        )
+        let expireSecond: @Sendable (ExportRedactionTarget) -> ContinuousClock.Instant? = { target in
+            if case .message(let id, _, _, _) = target, id == "m2" {
+                return .now - .milliseconds(1)
+            }
+            return nil
+        }
+
+        for mode in [ShareRedact.Mode.semantic, .off] {
+            var caught: ExportRedactionError?
+            do {
+                _ = try await ChatExportRenderer.renderResult(
+                    request,
+                    options: ExportOptions(questions: false, heading: true, dark: false, redactMode: mode),
+                    scale: 2,
+                    cachedMessages: [m1, m2],
+                    scanDeadline: expireSecond
+                )
+            } catch let error as ExportRedactionError {
+                caught = error
+            }
+            let error = try #require(caught, "renderResult in \(mode) must fail instead of exporting unscanned text")
+            #expect(error == ExportRedactionError(
+                target: .message(id: "m2", index: 2, total: 2, author: "Claude"),
+                reason: .scanTimedOut
+            ))
+        }
+
+        // Excluding the failing message lets the remaining selected messages export cleanly.
+        let excluded = try await ChatExportRenderer.renderResult(
+            request,
+            options: ExportOptions(questions: false, heading: true, dark: false, redactMode: .semantic),
+            scale: 2,
+            cachedMessages: [m1],
+            scanDeadline: expireSecond
+        )
+        #expect(excluded.pages.count == 1)
+        #expect(excluded.summary.totalByCategory[.pii] == 1)
+        let bytes = try Data(contentsOf: excluded.pages[0].file)
+        #expect(bytes.range(of: Data("alice@example.com".utf8)) == nil)
+        #expect(bytes.range(of: Data("sk-proj-MustNeverLeak999".utf8)) == nil)
+    }
+
+    @Test func longNoSpaceSlashHeavyMessageWithMaxCustomTermsPreparesCleanly() throws {
+        let customTerms = (0..<ExportPreferences.maxCustomTerms).map { "SecretTerm\($0)" }
+        let body = String(repeating: "中/a", count: 6_666)
+            + " https://example.test/download?token=abc999 alice@example.com SecretTerm49"
+        let prepared = try ChatExportRenderer.prepare(
+            [ExportMessage(id: "long", role: .agent, author: "Claude", text: body)],
+            title: "Long Slash Check",
+            agent: "Claude",
+            options: ExportOptions(
+                questions: false,
+                heading: true,
+                dark: false,
+                redactMode: .semantic,
+                enabledCategories: Set(ShareRedact.Category.allCases),
+                customTerms: customTerms
+            ),
+            scanDeadline: { _ in nil }
+        )
+        let text = try #require(prepared.messages.first?.text)
+        #expect(!text.contains("abc999"))
+        #expect(!text.contains("alice@example.com"))
+        #expect(!text.contains("SecretTerm49"))
+        #expect(prepared.summary.totalByCategory[.secrets] == 1)
+        #expect(prepared.summary.totalByCategory[.pii] == 1)
+        #expect(prepared.summary.totalByCategory[.custom] == 1)
+    }
 }

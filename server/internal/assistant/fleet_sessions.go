@@ -53,10 +53,6 @@ func (s *Service) conversationAttention() *convattention.Component {
 	s.convAttention.CompareAndSwap(nil, assembly.NewConvAttention(s, s, assembly.ConvAttentionPorts{
 		NodeLayer:       s.nodeLayer,
 		PublishSessions: s.publishSessions,
-		SettingsMainRoute: func(ctx context.Context) (session, machine string) {
-			cfg := s.settings(ctx)
-			return cfg.Main, cfg.mainRouteMachine()
-		},
 	}))
 	return s.convAttention.Load()
 }
@@ -532,6 +528,8 @@ func (s *Service) publishListAtArchiveMarkLocked(machine string, fixed ...uint64
 		return nil, false, false
 	}
 	tagsKnownBefore := f.rep.tagsKnown()
+	pubCtx := context.Background()
+	pubCfg := s.settings(pubCtx) // first: the decoration then has the profile this read caches (it takes no read of its own)
 	list = s.decorateSessionSnapshot(machine, list, complete, markPublishedStates)
 	f.told.Listed(toldHost{s}, machine, list)
 	var archived archiveread.Part
@@ -547,8 +545,6 @@ func (s *Service) publishListAtArchiveMarkLocked(machine string, fixed ...uint64
 	// A deleted conversation's row is the assistant's, never an archived one: it goes with the rows the apps see.
 	list = s.deletionRows(context.Background(), machine, list, true)
 	// A review's reviewer is no agent of the user's (supervise_autoreview.go): its result is on the task it reviewed. Forked background supervisor round branches and shadowed cross-machine copies are hidden from the published list.
-	pubCtx := context.Background()
-	pubCfg := s.settings(pubCtx)
 	hide := logicalrow.CloneHiddenKeys(s.reviewerSessions())
 	hide = logicalrow.MergeHiddenKeys(hide, s.hiddenBackgroundRoundForks(pubCtx, machine, list))
 	hide = logicalrow.MergeHiddenKeys(hide, s.shadowedAssistantKeys(pubCfg, machine, list))
@@ -692,11 +688,9 @@ func (s *Service) decorateInventory(machine string, list []proto.Session, comple
 	profile, shown, via := r.profile, r.sessions, r.marks
 	tagsKnown := r.got || r.seedComplete
 	r.mu.RUnlock()
-	var mainSession, mainMachine string
+	var mainSession, mainMachine string // unknown before the first cached profile: reading it here waits on the store
 	if profile != nil {
 		mainSession, mainMachine = profile.Main, cmp.Or(profile.MainMachineID, profile.MachineID)
-	} else {
-		mainSession, mainMachine = s.conversationAttention().MainRoute()
 	}
 	cutoffs := s.supersededCutoffs(opts...)
 	cutoffMachine := s.canonical(machine)
@@ -724,9 +718,13 @@ func (s *Service) decorateInventory(machine string, list []proto.Session, comple
 	if s.devs != nil {
 		held = s.devs.HeldMessages(machine, lang)
 	}
+	raw, cfgKnown := s.cachedSettingsRead()       // the settings as last read: the decoration waits on no store (#41936)
+	cfg := s.effective(context.Background(), raw) // with the manager's defaults (the assistant's computer), as settings() gives them
 	if complete {
 		list = s.addHeldRows(machine, list, held)
-		list = s.preserveOfflineConversations(context.Background(), s.settings(context.Background()), machine, list)
+		if cfgKnown { // before the first profile, offline conversations are not kept in this list (nor their marks pruned)
+			list = s.preserveOfflineConversations(context.Background(), cfg, machine, list)
+		}
 	}
 	// A done turn nobody has seen is Just finished when it ended after this (#9751).
 	finishedSince := time.Now().Add(-justFinishedFor(s.triageCfg(context.Background())))
@@ -736,7 +734,7 @@ func (s *Service) decorateInventory(machine string, list []proto.Session, comple
 	suggested := s.suggestNext().Suggestions(machine)
 	quiet := s.quietMarks(machine)       // turns of task Agents that had no output (silent_turns.go)
 	upstream := s.upstreamMarks(machine) // consecutive no-work upstream 5xx turns (fleet_upstream.go)
-	bgMatch := s.backgroundMatcher(context.Background(), machine)
+	bgMatch := s.backgroundMatchOf(context.Background(), machine, raw.BackgroundSupervisor, cmp.Or(raw.BackgroundSupervisorMachineID, raw.MachineID, cfg.MachineID), raw.Main)
 	startedMatch := s.startedAssistantMatcher(context.Background(), m)
 	if !slices.Contains(opts, resolvedAssistantSpaces) {
 		s.logicalHistory().FillPlaceholderSpaces(machine, list, nil)
@@ -864,7 +862,7 @@ func (s *Service) decorateInventory(machine string, list []proto.Session, comple
 		r.unknownTags.Mark(machine)
 		r.mu.Unlock()
 	}
-	s.fillStateMarks(machine, list, time.Now(), fleetstate.PublishMode(complete && publish, slices.Contains(opts, completeSessionSnapshot)))
+	s.fillStateMarks(machine, list, time.Now(), fleetstate.DecorationPublishMode(complete && publish, slices.Contains(opts, completeSessionSnapshot), cfgKnown))
 	if !complete {
 		s.foldSubset(machine, list) // a complete list is folded once its archive is applied (archivedInventory)
 		s.decorateConversationWork(machine, list)
@@ -1063,7 +1061,8 @@ func (s *Service) supervisedQuietUnreadEnabled() bool {
 	if p != nil {
 		return p.SupervisedTasksQuietUnread
 	}
-	return s.supervisedTasksQuietUnread(context.Background())
+	cfg, _ := s.cachedSettingsRead() // as last read, waiting on no store; before the first profile, off (its default)
+	return cfg.supervisedTasksQuietUnreadOn()
 }
 
 // supervisedSessionDigested reports whether (machine, session) belongs to an assistant/leader-dispatched supervised task under the opt-in supervised_tasks_quiet_unread mode and has not been replied to by the owner.

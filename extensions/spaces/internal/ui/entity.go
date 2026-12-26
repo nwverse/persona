@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/sdk/go/ext"
 	"github.com/nwverse/persona/sdk/go/wire"
 
+	"github.com/nwverse/persona-extensions/extensions/spaces/internal/travel"
 	"github.com/nwverse/persona-extensions/pluginkit/spaces/kernel"
 )
 
@@ -37,6 +38,9 @@ func (c *ctx) entityPage() (*wire.View, error) {
 		return nil, err
 	}
 	v := &wire.View{Title: cut(e.Title, maxTitle), Sections: []wire.Section{{Items: c.entityHead(t, e)}}}
+	if travel.Visible(c.sp, e) {
+		v.Sections = append(v.Sections, c.itineraryEntry(e))
+	}
 	if len(t.Flow) > 0 {
 		v.Sections = append(v.Sections, c.lifecycle(t, e))
 	}

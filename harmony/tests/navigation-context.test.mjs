@@ -7,7 +7,7 @@ import {registerHooks,stripTypeScriptTypes} from 'node:module';
 import {resolveArkTSImport} from './support/arkts-import.mjs';
 registerHooks({resolve(s,c,n){if(c.parentURL?.endsWith('NavigationContext.ets')&&s==='./Wire')return {url:new URL('./Wire.ets',c.parentURL).href,shortCircuit:true};return n(s,c);},load(u,c,n){if(u.endsWith('.ets'))return{format:'module',shortCircuit:true,source:stripTypeScriptTypes(readFileSync(new URL(u),'utf8').replace(/@ObservedV2\s*/g,'').replace(/@Trace\s+/g,''))};return n(u,c);}});
 registerHooks({resolve(s,c,n){
- if (s.startsWith('.') && /\/(ShellHosts|ConversationPlacements|SecondaryPlacements|UIPlacementProjection)\.ts$/.test(c.parentURL || '')) return resolveArkTSImport(s,c.parentURL);
+ if (s.startsWith('.') && /\/(ShellHosts|ConversationPlacements|SecondaryPlacements|UIPlacementProjection|UIPlacementResolve)\.ts$/.test(c.parentURL || '')) return resolveArkTSImport(s,c.parentURL);
  return n(s,c);
 }});
 const {ShellPlacements,compactWorkspacePlacementID}=await import('../entry/src/main/ets/core/ShellHosts.ts');

@@ -1,6 +1,7 @@
 package persona.core.domain.sort
 
 import java.time.Instant
+import kotlin.random.Random
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -18,6 +19,7 @@ import persona.core.contracts.Todo
 import persona.core.contracts.TodoAgent
 import persona.core.contracts.api.AgentBot
 import persona.core.contracts.api.AgentBotStatus
+import persona.core.contracts.api.SessionListCounts
 
 /** The Bots section's rows and words (#41195), the same rules as the web's and iOS's. */
 class AgentBotsTest {
@@ -224,5 +226,267 @@ class AgentBotsTest {
         assertTrue(shownAll.machines.any { it.machine.id == "laptop" })
         assertEquals(2, shownAll.counts[AgentQuickFilter.Working])
         assertEquals(1, shownAll.counts[AgentQuickFilter.NeedsYou])
+    }
+
+    /**
+     * Property test (#42034): across random machines, sessions, bots, filters, queries and groupings:
+     * 1. Quick-filter counts are identical whichever quick filter is selected.
+     * 2. Every Home Chat standing in the Bots section on the unfiltered (`All`) page is excluded from every count and from
+     *    drawn rows under `All` and every non-`NeedsYou` filter.
+     * 3. Each quick filter's count equals the number of rows that filter draws excluding the unfiltered Bots section rows.
+     * 4. A bot without a row in the Bots section keeps its chat in the list and is counted.
+     */
+    @Test fun quickFilterCountsStayEqualAcrossSelectedFiltersOverRandomSessionsAndBots() {
+        val groupings = listOf(
+            AgentGrouping.Repo, AgentGrouping.MachineSpace, AgentGrouping.State, AgentGrouping.Todo,
+            AgentGrouping.Machine, AgentGrouping.App, AgentGrouping.Recent, AgentGrouping.Direction, AgentGrouping.Space,
+        )
+        val liveStates = listOf("needs_you", "working", "unread", "idle")
+        val machinePool = listOf(
+            Machine("studio", "Mac Studio", online = true),
+            Machine("laptop", "Laptop", online = true),
+            Machine("server", "Build Server", online = true),
+        )
+        for (seed in 1..200) {
+            val rng = Random(seed)
+            val machines = machinePool.take(rng.nextInt(1, machinePool.size + 1))
+            val bots = mutableListOf<AgentBot>()
+            val sessions = mutableListOf<AgentSession>()
+            val pins = mutableListOf<String>()
+            var seq = 0
+
+            fun randomPaneId(): String? = when (rng.nextInt(5)) {
+                0 -> "herdr:1:${seq}"
+                1 -> "orca:1:${seq}"
+                2 -> "botmux:${seq}"
+                else -> null
+            }
+
+            fun makeSession(
+                machineId: String,
+                sessionId: String,
+                title: String,
+                bot: SessionBot? = null,
+                lastText: String = "plain text",
+            ): AgentSession {
+                val state = liveStates[rng.nextInt(liveStates.size)]
+                val bgWaiting = state == "working" && rng.nextInt(3) == 0
+                val pane = randomPaneId()
+                val idx = seq++
+                val cwd = "/home/example/work/repo-${idx % 3}"
+                val session = Session(
+                    machineId = machineId,
+                    sessionId = sessionId,
+                    title = title,
+                    state = state,
+                    agent = if (rng.nextBoolean()) "claude" else "codex",
+                    cwd = cwd,
+                    repoRoot = cwd,
+                    worktree = cwd,
+                    spaceId = "sp-${idx % 3}",
+                    spaceName = "space-${idx % 3}",
+                    spaceKind = if (pane?.startsWith("botmux:") == true) "botmux" else "orca",
+                    paneId = pane,
+                    backgroundWaiting = bgWaiting,
+                    lastText = lastText,
+                    bot = bot,
+                    updatedAt = now.minusSeconds(idx.toLong() * 15L).toString(),
+                )
+                if (rng.nextInt(5) == 0) pins += session.key.path
+                return AgentSession(session)
+            }
+
+            val botCount = rng.nextInt(1, 6)
+            for (i in 0 until botCount) {
+                val machine = machines[rng.nextInt(machines.size)]
+                val status = AgentBotStatus.entries[rng.nextInt(AgentBotStatus.entries.size)]
+                val needsYou = when {
+                    status == AgentBotStatus.NeedsYou -> rng.nextInt(0, 3)
+                    rng.nextInt(4) == 0 -> rng.nextInt(1, 3)
+                    else -> 0
+                }
+                val openChatId = if (rng.nextInt(5) == 0) null else "bot-home-$i"
+                val name = "Bot$i"
+                val botEntry = AgentBot(
+                    id = "bot-$i",
+                    name = name,
+                    machineId = machine.id,
+                    sessionId = openChatId,
+                    agent = "claude",
+                    status = status,
+                    needsYou = needsYou,
+                    activeAtMs = now.minusSeconds(i.toLong() * 60L).toEpochMilli(),
+                )
+                val listedInSection = rng.nextInt(5) != 0
+                if (listedInSection) bots += botEntry
+                val chatSessionId = openChatId ?: "bot-unlinked-$i"
+                val needle = if (rng.nextInt(3) == 0) "chat-only-needle" else "status update"
+                sessions += makeSession(
+                    machineId = machine.id,
+                    sessionId = chatSessionId,
+                    title = name,
+                    bot = SessionBot(botEntry.id, name, home = true),
+                    lastText = needle,
+                )
+                if (rng.nextInt(3) == 0) {
+                    sessions += makeSession(
+                        machineId = machine.id,
+                        sessionId = "bot-side-$i",
+                        title = "$name side",
+                        bot = SessionBot(botEntry.id, name, home = false),
+                    )
+                }
+            }
+
+            val ordinaryCount = rng.nextInt(0, 7)
+            for (i in 0 until ordinaryCount) {
+                val machine = machines[rng.nextInt(machines.size)]
+                val needle = if (rng.nextInt(3) == 0) "chat-only-needle" else "work item $i"
+                sessions += makeSession(machine.id, "ord-$i", "Task $i", lastText = needle)
+            }
+
+            val grouping = groupings[rng.nextInt(groupings.size)]
+            val machineFilter = if (rng.nextBoolean()) "" else machines[rng.nextInt(machines.size)].id
+            val query = when (rng.nextInt(4)) {
+                0 -> ""
+                1 -> "Bot0"
+                2 -> "chat-only-needle"
+                else -> "Task"
+            }
+            val machineName: (String) -> String? = { id -> machines.firstOrNull { it.id == id }?.name }
+            val prefPins = AgentPreferences(sessions = pins)
+            val base = AgentListSettings(grouping = grouping, machineFilter = machineFilter, query = query, now = now, hierarchy = true)
+            val allCovered = coveredBotHomesForList(bots, base.copy(quick = AgentQuickFilter.All), machineName)
+
+            val results = AgentQuickFilter.entries.associateWith { filter ->
+                val filterSettings = base.copy(quick = filter).withCoveredBotHomes(bots, machineName)
+                buildAgentList(
+                    sessions,
+                    machines,
+                    pins = prefPins,
+                    settings = filterSettings,
+                )
+            }
+
+            val expectedCounts = results.getValue(AgentQuickFilter.All).counts
+            for (selected in AgentQuickFilter.entries) {
+                val actual = results.getValue(selected)
+                assertEquals(
+                    "seed=$seed grouping=$grouping machineFilter='$machineFilter' query='$query' selected=$selected: counts must not depend on selected filter",
+                    expectedCounts,
+                    actual.counts,
+                )
+            }
+
+            for (filter in AgentQuickFilter.entries) {
+                val drawn = results.getValue(filter).groups.flatMap { it.rows }.distinctBy { it.id }
+                if (filter != AgentQuickFilter.NeedsYou) {
+                    assertTrue(
+                        "seed=$seed filter=$filter: no unfiltered Bots section Home Chat is drawn",
+                        drawn.none { it.session.isCoveredBotHome(allCovered) },
+                    )
+                }
+                if (filter != AgentQuickFilter.All) {
+                    val shownWithoutBotsSection = drawn.count { !it.isNestedSubtask && !it.session.isCoveredBotHome(allCovered) }
+                    assertEquals(
+                        "seed=$seed grouping=$grouping machineFilter='$machineFilter' query='$query' filter=$filter: count matches rows shown without Bots section rows",
+                        shownWithoutBotsSection,
+                        expectedCounts[filter],
+                    )
+                }
+            }
+
+            // A bot Home Chat without a row in the unfiltered Bots section stays drawn under All and under each filter it matches.
+            val allDrawnIds = results.getValue(AgentQuickFilter.All).groups.flatMap { it.rows }.map { it.id }.toSet()
+            val machineNamesMap = machines.associate { it.id to it.name }
+            for (row in sessions) {
+                if (row.session.bot?.home != true) continue
+                if (!base.admits(row.session, prefPins, machineNamesMap, now)) continue
+                val covered = row.session.isCoveredBotHome(allCovered)
+                assertEquals(
+                    "seed=$seed row=${row.id}: uncovered bot Home Chat stays in All list and covered one stays out",
+                    !covered,
+                    row.id in allDrawnIds,
+                )
+            }
+            // Under NeedsYou, drawn rows keep #42107's rule: a bot without a NeedsYou row in Bots keeps its chat if it needs you.
+            val needsYouCovered = coveredBotHomesForList(bots, base.copy(quick = AgentQuickFilter.NeedsYou), machineName)
+            val needsYouDrawnIds = results.getValue(AgentQuickFilter.NeedsYou).groups.flatMap { it.rows }.map { it.id }.toSet()
+            for (row in sessions) {
+                if (row.session.bot?.home != true) continue
+                if (!base.admits(row.session, prefPins, machineNamesMap, now)) continue
+                if (!AgentQuickFilter.NeedsYou.matches(row)) continue
+                assertEquals(
+                    "seed=$seed row=${row.id}: NeedsYou drawn membership matches quickCovered",
+                    !row.session.isCoveredBotHome(needsYouCovered),
+                    row.id in needsYouDrawnIds,
+                )
+            }
+        }
+    }
+
+    @Test fun coveredBotMachinesAndHubBotHomesSubtraction() {
+        val noChat = bot("Ghost", machine = "studio").copy(sessionId = null)
+        val bots = listOf(asking, working, paused, away, noChat)
+
+        // Unfiltered and every quick filter cover the exact same computers (based on All).
+        val allCovered = coveredBotMachinesForCounts(bots, AgentListSettings(now = now))
+        assertEquals(setOf("studio", "laptop"), allCovered)
+        for (filter in AgentQuickFilter.entries) {
+            assertEquals(filter.name, allCovered, coveredBotMachinesForCounts(bots, AgentListSettings(quick = filter, now = now)))
+        }
+
+        // Computer filter excludes the filtered-out computer.
+        assertEquals(setOf("laptop"), coveredBotMachinesForCounts(bots, AgentListSettings(machineFilter = "laptop", now = now)))
+
+        // Name search matching no bot covers no computer; matching only 1 of 2 bots on studio leaves studio uncovered.
+        assertEquals(emptySet<String>(), coveredBotMachinesForCounts(bots, AgentListSettings(query = "deploy", now = now)))
+        assertEquals(emptySet<String>(), coveredBotMachinesForCounts(bots, AgentListSettings(query = "mybot", now = now)))
+        assertEquals(setOf("studio"), coveredBotMachinesForCounts(listOf(working, noChat), AgentListSettings(query = "mybot", now = now)))
+
+        // Hub counts with bot_homes subtract every dimension when all machines with bot homes are covered.
+        val botHomes = SessionListCounts(
+            total = 2,
+            machine = mapOf("studio" to 2),
+            project = mapOf("/bots/a" to 1, "/shared" to 1),
+            group = mapOf("sp-bot" to 1, "sp-shared" to 1),
+            state = mapOf("needs_you" to 1, "working" to 1),
+            paneSource = mapOf("terminal" to 2),
+            backgroundWaiting = 0,
+            agentIntroducedUnread = 0,
+        )
+        val counts = SessionListCounts(
+            total = 5,
+            machine = mapOf("studio" to 5),
+            project = mapOf("/bots/a" to 1, "/shared" to 4),
+            group = mapOf("sp-bot" to 1, "sp-shared" to 4),
+            state = mapOf("needs_you" to 2, "working" to 2, "unread" to 1),
+            paneSource = mapOf("terminal" to 3, "feishu" to 1),
+            backgroundWaiting = 1,
+            agentIntroducedUnread = 1,
+            revision = "r1",
+            botHomes = botHomes,
+        )
+        val subtracted = counts.withoutCoveredBotHomes(setOf("studio"))
+        assertEquals(3, subtracted.total)
+        assertEquals(mapOf("studio" to 3), subtracted.machine)
+        assertEquals(mapOf("/shared" to 3), subtracted.project)
+        assertEquals(mapOf("sp-shared" to 3), subtracted.group)
+        assertEquals(mapOf("needs_you" to 1, "working" to 1, "unread" to 1), subtracted.state)
+        assertEquals(mapOf("terminal" to 1, "feishu" to 1), subtracted.paneSource)
+        assertEquals(1, subtracted.backgroundWaiting)
+        assertEquals(1, subtracted.agentIntroducedUnread)
+        assertNull(subtracted.botHomes)
+
+        // Uncovered computer or hub without bot_homes leaves counts untouched.
+        assertEquals(counts, counts.withoutCoveredBotHomes(emptySet()))
+        assertEquals(counts, counts.withoutCoveredBotHomes(setOf("laptop")))
+        val legacy = counts.copy(botHomes = null)
+        assertEquals(legacy, legacy.withoutCoveredBotHomes(setOf("studio")))
+
+        // Per-machine subtraction checks each computer independently.
+        assertEquals(2, counts.coveredMachineBotHomes("studio", setOf("studio")))
+        assertEquals(0, counts.coveredMachineBotHomes("studio", setOf("laptop")))
+        assertEquals(0, legacy.coveredMachineBotHomes("studio", setOf("studio")))
     }
 }

@@ -69,6 +69,13 @@ type execution struct {
 	// unmanaged launcher such as Codex or an external adapter, an older manager, the setting at 0) leaves the launcher's
 	// (assistantCompactionPolicy). Omitted when 0, so a fingerprint from before it stays the same.
 	MainCompactWindow int `json:",omitempty"`
+	// FixedInstructions is the conversation's frozen fixed assistant instructions (CLAUDE.md / AGENTS.md body)
+	// delivered through the runtime's per-conversation channel. Omitted when empty so non-assistant and legacy
+	// execution fingerprints stay unchanged.
+	FixedInstructions string `json:",omitempty"`
+	// OpeningFrozen marks that FixedInstructions/SupervisionInstructions/StyleInstructions/SystemPrompt were
+	// already resolved from a frozen OpeningRecord and must not be re-derived from disk at spawn time.
+	OpeningFrozen bool `json:"-"`
 	// SupervisionInstructions is manager-authorized role policy, never task or event data.
 	// It changes the execution fingerprint so a role change resumes in a fresh process.
 	SupervisionInstructions string                        `json:",omitempty"`

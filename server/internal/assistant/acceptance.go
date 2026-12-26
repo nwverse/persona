@@ -31,8 +31,9 @@ type acceptAsk struct {
 	// prepared is the complete conclusion behind an in-flight claim. Saves keep it instead of the empty claim,
 	// while this process still excludes the claim from retries and duplicate initial posts.
 	prepared  *acceptAsk
-	MessageID string   `json:"message_id"`         // the first card ("" while none went out, see NoCard)
-	Messages  []string `json:"messages,omitempty"` // every card asking it (the first and the reminders)
+	deciding  time.Time // the claim is the one of the decision asked at this time (questionStands, claimOf)
+	MessageID string    `json:"message_id"`         // the first card ("" while none went out, see NoCard)
+	Messages  []string  `json:"messages,omitempty"` // every card asking it (the first and the reminders)
 	// Earlier are the cards of the task's rounds before this one (#4853): dead, so a press or a reply on one is answered
 	// "already handled" and never accepts this round or reaches the chat.
 	Earlier    []string     `json:"earlier,omitempty"`
@@ -420,6 +421,18 @@ func acceptAskEndedForPolicy(a *acceptAsk, t Todo, policy string) bool {
 // owner-priority park still on top of its reviews makes a stale (withReviewsNow).
 func decisionOpen(a *acceptAsk, t Todo) bool {
 	return decideAsk(a) && !a.AskedAt.IsZero() && a.AcceptedAt.IsZero() && t.DoneAt == nil && !acceptAskStale(a, t)
+}
+
+// questionStands says that c, what the book has of t, is a decision being asked or still open: a "Please verify" that is
+// written or sent meanwhile gives way to it (#3804, #41890).
+func questionStands(c *acceptAsk, t Todo) bool {
+	return c != nil && (!c.deciding.IsZero() || decisionOpen(c, t))
+}
+
+// claimOf says that c is a claim ask a may take the place of. A decision takes its own, not that of another one asked
+// for the same to-do meanwhile.
+func claimOf(c, a *acceptAsk) bool {
+	return c != nil && c.AskedAt.IsZero() && (c.deciding.IsZero() || !decideAsk(a) || c.deciding.Equal(a.AskedAt))
 }
 
 // acceptAskStale says an ask belongs to an earlier round: the todo was reopened (PATCH done:false, change feedback

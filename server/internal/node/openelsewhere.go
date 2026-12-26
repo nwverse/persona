@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
 )
 
 // A Claude session already open in another client — Claude's desktop app, a terminal Persona does not drive — is not
@@ -231,7 +232,7 @@ func (n *Node) liveClaudeForPID(pid int) (claudeProc, bool) {
 	// A process in a child Linux PID namespace writes sessions/<inner-pid>.json using its container PID,
 	// never sessions/<host-pid>.json. Checking only the inner PID avoids reading a stale host-PID file.
 	filePID := pid
-	if inner := procInnerNSPID(pid); inner > 0 {
+	if inner := hostproc.ProcInnerNSPID(pid); inner > 0 {
 		filePID = inner
 	}
 	var dirs []string

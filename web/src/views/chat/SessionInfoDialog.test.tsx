@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 // Session info leaves out counts nobody gives (#8261): a runtime's session with no transcript on its computer says so
 // (`usage_unknown`, its zeros only standing in for older apps), and shows no "0 tokens" or "0" turns. A session that
-// lists its own permission modes runs in one of them: no mode reported is "Launcher default". The chat's header draws
+// lists its own permission modes runs in one of them: no mode reported is "Computer's setting". The chat's header draws
 // it from SessionDialogs, which loads it on its first open (its own chunk, off the first screen).
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";

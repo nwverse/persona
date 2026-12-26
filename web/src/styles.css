@@ -404,6 +404,8 @@
 /* Phones under 340 px wide (iPhone SE first generation, small Android phones): `max-xs:` is below 340 px, where the composer's mode chips turn into
    an icon and a short word (#4316). */
 @theme { --breakpoint-xs: 340px; }
+/* The composer's tools and chips, one height for all (docs/design/DESIGN_SYSTEM.md "Web bottom row"). */
+@theme { --spacing-composer-tool: 30px; }
 /* The task cards' type scale by role (docs/design/task-cards.md §4.1): the card and row title, the meta line, the chip / label, and secondary meta. The sizes the cards already used, now named; iOS Theme.Font bodyStrong / caption / label. */
 @theme { --text-card-title: 14.5px; --text-card-title--letter-spacing: -.01em; --text-meta: 13px; --text-tree-row: 12.5px; --text-label: 12px; --text-submeta: 11.5px; }
 @layer components {
@@ -1570,11 +1572,6 @@ a.path-link { text-decoration-color: transparent; }
  * Each reads on the surface in its theme (3:1 at least, as an icon); a tile that is on lays it at 14% under the ink. */
 :root { --hue-red: #e3474c; --hue-orange: #d25d04; --hue-amber: #b57a00; --hue-yellow: #9c8500; --hue-green: #189a4d; --hue-teal: #0f8a9c; --hue-blue: #0285ff; --hue-indigo: #5b5bd6; --hue-purple: #9a4fd0; --hue-pink: #d6407f; --hue-gray: #7c8087; }
 .dark { --hue-red: #ee5c61; --hue-orange: #f68f3c; --hue-amber: #f0b429; --hue-yellow: #e8d04a; --hue-green: #3dbb72; --hue-teal: #3fb8c8; --hue-blue: #3d9aff; --hue-indigo: #8b8ef0; --hue-purple: #c08af0; --hue-pink: #ef7aa8; --hue-gray: #9a9ea5; }
-/* Health's two rings (#13176, modules/health/HealthToday.tsx): water in a blue and protein in an amber, each at least 40 degrees of hue away from
- * the Activity rings' red #FA114F, green #A6FF00 and cyan #00FFF6 so that nothing here reads as one of them (Apple's guidelines keep those
- * colors for the Activity rings); 3:1 at least on the surface, as an icon (health-today.test.ts checks both). The track is the color at 14%. */
-:root { --health-water: #2457d6; --health-protein: #9a5900; }
-.dark { --health-water: #719bff; --health-protein: #f6b650; }
 
 /* A permission mode's tone (#3956; iOS Theme.ModeTone, Android ModeTone, docs/design/DESIGN_SYSTEM.md): how much a
  * mode lets an agent do without asking, on the header's mode button. None is an agent state's color (blue, orange, green).
@@ -1612,16 +1609,18 @@ a.path-link { text-decoration-color: transparent; }
   }
 }
 /* The composer's row of buttons (Composer.tsx) never wraps. From eight buttons on, its gaps give way before the row runs
-   out of the card: what is left after 30px a button, 18px more for the model's, and the words the meter and the follow-up
+   out of the card: what is left after a tool's width a button, 18px more for the model's, and the words the meter and the follow-up
    button have from 420px on, shared out. The file input and the stretching space are children too, so eight buttons are
    ten children. A finger's area then ends in the middle of the gap, so Stop and Send keep their whole width; in a row
    with room it ends 1px short of the next button, which 44px round Send would take a pixel of. Dictation hides the
    other buttons and has the row to itself. */
 [data-composer-toolbar] {
-  --tool-gap: clamp(1px, (100cqw - 18px - var(--tool-words)) / var(--tools, 1) - 30px, var(--tool-gap-max));
+  --tool-gap: clamp(1px, (100cqw - 18px - var(--tool-words)) / var(--tools, 1) - var(--spacing-composer-tool), var(--tool-gap-max));
   --tool-gap-max: 4px;
   --tool-words: 0px;
   gap: var(--tool-gap);
+  /* the +'s mark, inside its round button, starts where the words above it and the line below do */
+  > input + [data-composer-plus] { margin-inline-start: -2px; }
   @media (pointer: coarse) { --tool-gap-max: 8px; }
   @container composer (width >= 420px) { --tool-words: 56px; }
   .touch-hit::before { inset-inline: min(0px, max(50% - 22px, 1px - var(--tool-gap))); }
@@ -1632,7 +1631,17 @@ a.path-link { text-decoration-color: transparent; }
   }
   &:not([data-dictating]):has(> :nth-child(11)) { --tools: 9; }
   &:not([data-dictating]):has(> :nth-child(12)) { --tools: 10; }
-  &:not([data-dictating]):has(> :nth-child(13)) { --tools: 11; }
+  &:not([data-dictating]):has(> :nth-child(13)) {
+    --tools: 11;
+    /* the narrowest cards: the model button keeps its engine's mark whole, before a waiting change's clock, and what
+       follows only while it fits too */
+    @container composer (width < 356px) {
+      [data-ui-placement="core/composer.model"] { padding-inline: 2px; }
+      [data-ui-placement="core/composer.model"] > :last-child { flex-wrap: wrap; justify-content: center; }
+      [data-ui-placement="core/composer.model"] > :last-child > * { height: 100%; align-items: center; }
+      [data-ui-placement="core/composer.model"] [data-pill-engine] { order: -1; }
+    }
+  }
   &:not([data-dictating]):has(> :nth-child(14)) { --tools: 12; }
 }
 /* The same for a ✕ in a tile's top-right corner (an attachment's remove): the area grows out of the corner instead, up

@@ -89,6 +89,7 @@ type MeetingConfig struct {
 	CalendarAuthError      string    `json:"calendar_auth_error,omitempty"`
 	Greeting               string    `json:"greeting,omitempty"`
 	SummaryPrompt          string    `json:"summary_prompt,omitempty"`
+	SummaryChatID          string    `json:"summary_chat_id,omitempty"`
 
 	// Live wake-triggered in-meeting Q&A settings (opt-in, default disabled).
 	QAEnabled     bool     `json:"qa_enabled,omitempty"`
@@ -128,6 +129,10 @@ func (m *MeetingConfig) Validate() error {
 	m.CalendarAuthError = strings.TrimSpace(m.CalendarAuthError)
 	m.Greeting = strings.TrimSpace(m.Greeting)
 	m.SummaryPrompt = strings.TrimSpace(m.SummaryPrompt)
+	m.SummaryChatID = strings.TrimSpace(m.SummaryChatID)
+	if m.SummaryChatID != "" && !ValidChatID(m.SummaryChatID) {
+		return fmt.Errorf("invalid meeting_summary_chat_id %q: expected Feishu chat_id starting with oc_", m.SummaryChatID)
+	}
 	m.Space = strings.TrimSpace(m.Space)
 	m.Launcher = strings.TrimSpace(m.Launcher)
 	m.Model = strings.TrimSpace(m.Model)
@@ -322,7 +327,15 @@ func (r *TriggerRule) Validate() error {
 	return nil
 }
 
-var validID = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}$`)
+var (
+	validID     = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}$`)
+	validChatID = regexp.MustCompile(`^oc_[A-Za-z0-9_-]{1,125}$`)
+)
+
+// ValidChatID reports whether id is a valid Feishu group chat_id ("oc_" + 1..125 ASCII [A-Za-z0-9_-]).
+func ValidChatID(id string) bool {
+	return validChatID.MatchString(id)
+}
 
 // Redacted returns a copy of BotConfig with secrets stripped for display / tool output.
 func (b BotConfig) Redacted() BotConfig {
@@ -403,6 +416,7 @@ type MeetingRecord struct {
 	LastActivityAt time.Time `json:"last_activity_at,omitzero"`
 	LinesCount     int       `json:"lines_count,omitempty"`
 	PollPageToken  string    `json:"poll_page_token,omitempty"`
+	SummaryChatID  string    `json:"summary_chat_id,omitempty"`
 	Summary        string    `json:"summary,omitempty"`
 	Error          string    `json:"error,omitempty"`
 }
