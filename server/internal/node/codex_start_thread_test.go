@@ -1283,7 +1283,9 @@ func TestCodexStartRefusedItsFirstMessageLeavesNothing(t *testing.T) {
 			return before(method, p)
 		}
 	}
-	stuck := func(_ *testing.T, f *fakeHerdr, _ *remoteFixture, _ string) { f.reply("tab.close", herdrFail{Code: "unavailable", Message: "terminal unavailable"}) }
+	stuck := func(_ *testing.T, f *fakeHerdr, _ *remoteFixture, _ string) {
+		f.reply("tab.close", herdrFail{Code: "unavailable", Message: "terminal unavailable"})
+	}
 	for _, tc := range []struct {
 		name   string
 		before func(t *testing.T, f *fakeHerdr, rf *remoteFixture, rollout string) // the terminal is up, the message not sent
@@ -1346,10 +1348,9 @@ func TestCodexStartRefusedItsFirstMessageLeavesNothing(t *testing.T) {
 					made.close()
 				}
 				if tc.before != nil {
-					rollout := rolloutPath(home, remoteRaw)
 					rf.mu.Lock()
 					defer rf.mu.Unlock()
-					tc.before(t, f, rf, rollout)
+					tc.before(t, f, rf, rolloutPath(home, remoteRaw))
 				}
 			})
 			start := func() (*proto.Session, error) {
@@ -1373,9 +1374,8 @@ func TestCodexStartRefusedItsFirstMessageLeavesNothing(t *testing.T) {
 			}
 			f.reply("tab.close", map[string]any{"type": "ok"})
 			rf.mu.Lock()
-			rf.reject, rf.hangup, rf.drop = "", "", ""
 			unanswered := strings.HasSuffix(tc.name, "archive it either")
-			if unanswered {
+			if rf.reject, rf.hangup, rf.drop = "", "", ""; unanswered {
 				rf.archive, rf.drop = nil, "thread/archive"
 			}
 			rf.mu.Unlock()
