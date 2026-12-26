@@ -218,7 +218,7 @@ func FuseMainFacts(query string, local, semantic []Entry) []Entry {
 	covered := map[string]bool{}
 	var primary, additional []Entry
 	for _, e := range out {
-		key := strings.TrimRight(strings.ToLower(strings.Join(strings.Fields(e.evidenceText()), " ")), ".!?。！？")
+		key := strings.TrimRight(strings.ToLower(strings.Join(strings.Fields(e.evidenceText()), " ")), ".!?。！？") // i18n-ignore: sentence punctuation cutset, not copy
 		// For narrative summaries, collapse repeated word sets under the same
 		// source and query topic. Keep the order of accepted decisions intact:
 		// exchanging two arguments can reverse a constraint.

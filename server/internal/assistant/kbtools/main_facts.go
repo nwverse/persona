@@ -220,7 +220,11 @@ func RecentMainTurns(read func(context.Context, string, string) ([]string, strin
 
 // i18n-ignore: dependent clauses and names in the user's input.
 var followupIntent = lazyre.New(`^(?:.{1,14}(?:的时候|之后|以前|以后|了.{1,6}还|的能|的会|的要|的可不可以)|(?:之前|刚才|上次).{1,10}(?:如何|在哪|怎么|怎么办))`)
+
+// i18n-ignore: dependent-detail phrases in the user's input.
 var dependentDetail = lazyre.New(`^(?:重点|其中|需要|目前要|只要|接着|接下来|要区分|再确认|尤其|补充)`)
+
+// i18n-ignore: topic-switch phrases in the user's input.
 var topicSwitch = lazyre.New(`^(?:换个|换到|切换到|另外|另一个|转到|再看|改看|再说|接着看)`)
 var namedSubject = lazyre.New(`\b[A-Z][A-Za-z0-9_-]{2,}\b`)
 
