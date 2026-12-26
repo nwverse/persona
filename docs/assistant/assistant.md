@@ -1686,9 +1686,11 @@ By default (`assistant.compact_instructions_mode = default`, and the accepted al
 instructions and leaves summary writing to each runtime's native compaction: Claude and Antigravity receive a bare
 `/compact`, Codex receives no `compact_prompt`, and generated instruction files contain no compaction summary rules
 (#42266). Setting `custom` delivers `assistant.compact_instructions_custom` verbatim to `/compact`, Codex
-`compact_prompt`, and generated instruction files. The earlier `assistant.compact_summary_max_bytes` setting is retired
-and stored values are ignored. Discussion evidence capture, the `PreCompact` discussion ledger, and idle compaction
-depend only on the conversation's compaction profile, not on whether an instruction string is present.
+`compact_prompt`, and generated instruction files. Changes take effect on the next context load for Claude and
+Antigravity, and on the next process start for Codex (which reads `compact_prompt` at startup). The earlier
+`assistant.compact_summary_max_bytes` setting is retired and stored values are ignored. Discussion evidence capture,
+the `PreCompact` discussion ledger, and idle compaction depend only on the conversation's compaction profile, not on
+whether an instruction string is present.
 Claude SessionStart(compact) has a separate recovery handler, including headless Assistant conversations. It waits
 at most 1.5 seconds for the manager, using scoped records prepared asynchronously during regular context reads and
 fresh user quotes. Prepared records expire after two minutes; recovery on a platform input reads the source records

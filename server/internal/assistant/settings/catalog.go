@@ -279,13 +279,14 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_compact_instructions_mode"),
 			About: "default (default): add no compaction instructions and use each runtime's native compaction (bare /compact for Claude and Antigravity, no compact_prompt for Codex, no compaction paragraph in generated instruction files). " +
 				"custom: use assistant.compact_instructions_custom verbatim. none: accepted alias for default. " +
-				"Applies to all assistant conversations on the next context load",
+				"Applies on the next context load for Claude and Antigravity, and on the next process start for Codex",
 			Value: `"default" (default), "custom" or "none" (same as default)`,
 		},
 		CompactInstructionsCustomKey: {
 			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_compact_instructions_custom"),
 			About: "The owner's own additional compact instruction text, used only when assistant.compact_instructions_mode is custom. " +
-				"Up to 16 KiB; appended to /compact, passed as Codex compact_prompt, and embedded in generated instruction files verbatim",
+				"Up to 16 KiB; appended to /compact, passed as Codex compact_prompt, and embedded in generated instruction files verbatim. " +
+				"Applies on the next context load for Claude and Antigravity, and on the next process start for Codex",
 			Value: "a string up to 16384 bytes",
 		},
 		"assistant.conversation_topics_context": {
