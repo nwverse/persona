@@ -230,6 +230,7 @@ go server/internal/assistant/codexq core
 go server/internal/assistant/codexq/codexqtest core
 go server/internal/assistant/commandgate core
 go server/internal/assistant/convattention core
+go server/internal/assistant/conversation/mainchat core
 go server/internal/assistant/conversationhistory core
 go server/internal/assistant/conversationtopics core
 go server/internal/assistant/conversationtopics/conversationtopicsadapt core
@@ -658,6 +659,7 @@ go server/internal/assistant/turnrecovery/integration core
 go server/internal/assistant/turnresume core
 go server/internal/assistant/uiplacements core
 go server/internal/assistant/uiplacements/uiplacementsadapt core
+go server/internal/assistant/uiplacements/uiplacementscatalog core
 go server/internal/assistant/uiplacements/uiplacementshttp core
 go server/internal/assistant/uiplacements/usage core
 go server/internal/assistant/undelivered core
@@ -796,6 +798,7 @@ go server/internal/hub/artifactrules core
 go server/internal/hub/artifacts/app core
 go server/internal/hub/clientop core
 go server/internal/hub/clientop/clientoptest core
+go server/internal/hub/clientop/integration core
 go server/internal/hub/extterminal core
 go server/internal/hub/extterminal/extsocket core
 go server/internal/hub/extterminal/extsocket/extsockettest core
@@ -839,6 +842,7 @@ go server/internal/hub/storeguard core
 go server/internal/hub/swarmhttp core
 go server/internal/hub/swarmhttptest core
 go server/internal/hub/taskcaps core
+go server/internal/hub/taskcaps/livefeaturestest core
 go server/internal/hub/taskcaps/moduleholdtest core
 go server/internal/hub/taskcaps/phonefallback core
 go server/internal/hub/todoids core
@@ -1004,6 +1008,7 @@ go server/internal/node/hooks/readonlyguard core
 go server/internal/node/hooks/reportindex core
 go server/internal/node/hubwatch core
 go server/internal/node/imessageport core
+go server/internal/node/integration/sessionops core
 go server/internal/node/iphoneport core
 go server/internal/node/larkgate core
 go server/internal/node/larkgateport core
@@ -1027,6 +1032,7 @@ go server/internal/node/modelrunreg core
 go server/internal/node/netdiag core
 go server/internal/node/nodekit core
 go server/internal/node/nodekit/systemprompttest core
+go server/internal/node/openingfreezetest core
 go server/internal/node/orcachattest core
 go server/internal/node/peerrelaytest core
 go server/internal/node/planstarttest core
@@ -1045,6 +1051,7 @@ go server/internal/node/secgate/taskboundary core
 go server/internal/node/sessionexec core
 go server/internal/node/sessionexec/assistant core
 go server/internal/node/sessionexec/goalpause core
+go server/internal/node/sessionexec/panes core
 go server/internal/node/sessionexec/transcripttail core
 go server/internal/node/sessionsearch core
 go server/internal/node/startreceipt core

@@ -6,6 +6,7 @@ import { Suspense, lazy, useCallback, useEffect, useId, useMemo, useRef, useStat
 import { useTasksSlotSurface } from "../../core/tasks-slot-surface";
 import { formatDate, t } from "../../i18n";
 import { credentialOwner, errorText, subscribeCredentialOwner } from "../../lib/api";
+import { currentCountsHub, todosNeedsYouCount } from "../../lib/counts-view";
 import { ago } from "../../lib/format";
 import { defaultManager, useChosenManager, useShownManager } from "../../lib/manager-choice";
 import { multiManager, useRoster } from "../../lib/managers";
@@ -107,6 +108,7 @@ export function TasksBasicPage({ selectedId, manager: routeManager, standalone, 
   const { TasksPageSlot, useHasTasksSlot, useTasksSlot } = useTasksSlotSurface();
   const owner = useSyncExternalStore(subscribeCredentialOwner, credentialOwner, credentialOwner);
   const rolesOn = useStore((s) => s.assistant?.collaboration_roles === true);
+  const includeOwnerRows = useStore((s) => !s.readOnlySession);
   const roster = useRoster();
   const chosenManager = useChosenManager();
   const shownManager = useShownManager();
@@ -157,15 +159,15 @@ export function TasksBasicPage({ selectedId, manager: routeManager, standalone, 
   const cacheVersion = useSyncExternalStore(
     subscribeTaskCache,
     () => {
-      const entry = getCachedTaskList(listManager, filter, search);
+      const entry = getCachedTaskList(listManager, filter, search, includeOwnerRows);
       return `${listManager ?? ""}:${filter}:${search ?? ""}:${entry?.fetchedAt ?? 0}:${entry?.tasks.length ?? 0}:${entry?.nextCursor ?? ""}:${entry?.revision ?? ""}`;
     },
     () => "::0:0::",
   );
   void cacheVersion;
 
-  const cachedList = getCachedTaskList(listManager, filter, search);
-  const requestScope = `${owner}\u0000${listManager ?? ""}\u0000${filter}\u0000${search ?? ""}`;
+  const cachedList = getCachedTaskList(listManager, filter, search, includeOwnerRows);
+  const requestScope = `${owner}\u0000${includeOwnerRows}\u0000${listManager ?? ""}\u0000${filter}\u0000${search ?? ""}`;
   const [settledScope, setSettledScope] = useState<string>("");
   const [loading, setLoading] = useState(!cachedList);
   const [loadingMore, setLoadingMore] = useState(false);
@@ -246,7 +248,7 @@ export function TasksBasicPage({ selectedId, manager: routeManager, standalone, 
     }
 
     const ac = new AbortController();
-    const prev = getCachedTaskList(listManager, filter, search);
+    const prev = getCachedTaskList(listManager, filter, search, includeOwnerRows);
     setLoading(!prev);
     setScopedListError(null);
 
@@ -255,6 +257,7 @@ export function TasksBasicPage({ selectedId, manager: routeManager, standalone, 
         const res = await listTasks({
           manager: listManager,
           filter: apiFilter,
+          includeOwnerRows,
           limit: LIST_PAGE_LIMIT,
           search,
           etag: prev?.etag,
@@ -266,6 +269,7 @@ export function TasksBasicPage({ selectedId, manager: routeManager, standalone, 
           setCachedTaskList(
             listManager,
             {
+              includeOwnerRows,
               tasks: res.data.tasks,
               counts: res.data.counts,
               nextCursor: res.data.next_cursor,
@@ -308,10 +312,10 @@ export function TasksBasicPage({ selectedId, manager: routeManager, standalone, 
       loadMoreAbortRef.current = null;
       loadingMoreRef.current = false;
     };
-  }, [isStandaloneDetail, listManager, filter, apiFilter, search, owner, refreshTick, requestScope]);
+  }, [isStandaloneDetail, listManager, filter, apiFilter, includeOwnerRows, search, owner, refreshTick, requestScope]);
 
   const loadMore = useCallback(async () => {
-    const current = getCachedTaskList(listManager, filter, search);
+    const current = getCachedTaskList(listManager, filter, search, includeOwnerRows);
     if (!current?.nextCursor || loadingMoreRef.current) return;
     loadingMoreRef.current = true;
     setLoadingMore(true);
@@ -322,6 +326,7 @@ export function TasksBasicPage({ selectedId, manager: routeManager, standalone, 
       const res = await listTasks({
         manager: listManager,
         filter: apiFilter,
+        includeOwnerRows,
         limit: LIST_PAGE_LIMIT,
         cursor: current.nextCursor,
         search,
@@ -341,6 +346,7 @@ export function TasksBasicPage({ selectedId, manager: routeManager, standalone, 
         setCachedTaskList(
           listManager,
           {
+            includeOwnerRows,
             tasks: res.data.tasks,
             counts: res.data.counts,
             nextCursor,
@@ -371,7 +377,7 @@ export function TasksBasicPage({ selectedId, manager: routeManager, standalone, 
         setLoadingMore(false);
       }
     }
-  }, [listManager, filter, apiFilter, search, owner]);
+  }, [listManager, filter, apiFilter, includeOwnerRows, search, owner]);
 
   const listCapability = resolveTargetTasksCapability({ roster, selectedManager: listManager, readError: listError });
   const canWriteList = listCapability.canWrite;
@@ -428,7 +434,11 @@ export function TasksBasicPage({ selectedId, manager: routeManager, standalone, 
   };
 
   const tasks = useMemo(() => cachedList?.tasks ?? [], [cachedList]);
-  const counts = cachedList?.counts ?? getCachedTaskCounts(listManager) ?? { open: 0, closed: 0, needs_you: 0 };
+  const counts = cachedList?.counts ?? getCachedTaskCounts(listManager, includeOwnerRows) ?? { open: 0, closed: 0, needs_you: 0 };
+  // Filter totals cover every page. Only the color follows the current attention count.
+  const attention = useStore((s) => s.readOnlySession ? undefined : todosNeedsYouCount(s.countsViews, currentCountsHub(), s.features, roster, listManager));
+  const hasCurrentRequest = attention !== undefined ? attention > 0 :
+    tasks.some((task) => !task.quiet && parseCoreTaskPhase(task.phase) === "needs_you" && !recheckDecision(task));
   const visible = useMemo(() => filterTaskSummaries(tasks, filter, localWords), [tasks, filter, localWords]);
   const canLoadMore = useMemo(
     () =>
@@ -730,7 +740,7 @@ export function TasksBasicPage({ selectedId, manager: routeManager, standalone, 
                           label={item.label}
                           count={item.count}
                           selected={selected}
-                          highlight={item.id === "needs_you" && !tasks.some(recheckDecision)}
+                          highlight={item.id === "needs_you" && hasCurrentRequest}
                         />
                       </button>
                     );

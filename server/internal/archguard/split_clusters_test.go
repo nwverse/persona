@@ -203,6 +203,8 @@ var movedClusters = []struct {
 	// Goal-pause coordination (#33849/#33940) extracted from the retained codex_goal_sync.go. W8-2c (#33387) folded
 	// node/goalpause into sessionexec/goalpause; W10-2g moved it to node/sessionexec/goalpause.
 	{"node", "node/sessionexec/goalpause", nil, nil},
+	// The pane bindings (#33387) were a map field of the root's Node; the root keeps the calls, made under its lock.
+	{"node", "node/sessionexec/panes", nil, nil},
 	// Hub watch stdio-silence / transcript rendering (#30709); stdio_stop.go and node.go stay root.
 	{"node", "node/hubwatch", nil, nil},
 	// Checkpoint rewind (#32176) extracted from the retained checkpoint.go and its platform process files.
@@ -570,6 +572,14 @@ var movedClusters = []struct {
 	// config; kernel/assembly supplies the Host and registers the loop. None matches a prefix; the root's integration
 	// tests keep their files' names.
 	{"assistant", "assistant/autofresh", []string{"auto_fresh_segment.go"}, nil},
+	// The main conversation (#42495): its lock, the selection's rules, the handoff, the last execution observation, and
+	// the start, clear and idle-rotation flows. main_chat.go keeps the conversion of the settings' fields and one adapter
+	// of the root's providers; main_handover.go keeps the to-do transfer. The row lists the set's own top-level names
+	// that left, under which the package does not export them; its methods are read by TestMainSelectionHasOneWriter.
+	{"assistant", "assistant/conversation/mainchat", []string{"main_auto_rotate", "main_execution"}, []string{"mainBook",
+		"mainExecutionBook", "mainExecutionView", "mainHandoffKey", "mainExecutionKey", "maxFormerMains", "markMainAway",
+		"idleMainRotation", "mainRotationHistory", "rotationAgeReached", "externalMainStart", "externalMainStartKey",
+		"queuedMainVersion", "sameLocation"}},
 	// The independent session review (#7891, #1808): the book, its two routes, the tick, the reviewer's turn end and
 	// the result card's Send and Dismiss. sessionreview_wire.go (the accessor whose routes service.go binds, the Host,
 	// the two reads of the fleet's book that hold its locks, and the forwarders supervise_autoreview.go,
@@ -892,8 +902,8 @@ var movedClusters = []struct {
 	// The machine handoff (#7891): POST /api/v1/assistant/machine-handoffs and the loop that moves the owner's agents to
 	// another computer, a component whose typed ports and Host adapter are in kernel/assembly/machinehandoff.go and
 	// whose root accessor and forwarders are in service.go, beside the to-do book's read
-	// (machineHandoffOwnsAgent in agent_control.go) and the main conversation's reservation (handoffMain in start.go),
-	// which stay.
+	// (machineHandoffOwnsAgent in agent_control.go) and the main conversation's reservation (ReserveMain in
+	// conversation/mainchat).
 	// The prefix is the moved file's full name, so the root's machine_*.go files stay out of it. The row lists the set's
 	// own top-level names that left, which the package keeps unexported (it exports Store, which the root declares as
 	// its alias of platform.Store, and machineHandoffStore is the root's alias of it); the rest were Service methods,

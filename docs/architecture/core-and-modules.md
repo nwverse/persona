@@ -540,9 +540,12 @@ platform compiles cannot hide a violation (`TestModuleGuardsSeeEveryBuild` prove
 - **`TestExtensionGlueOnlyShrinks`**: remove retired `modapi.Host` methods and `builtinext` package exports from the
   corresponding lists in `server/internal/archguard/testdata` in the same change. Only the generic `Program` API and
   `StandardExtension`, `RegisterStandard` and `StandardExtensions` are exempt. Use these instead of a module-specific port.
-- **`TestRootPackageSizeOnlyShrinks`**: the hub and node root packages each have separate limits for source files,
+  `extmgr_business_files.txt` lists the `extmgr` files that serve one extension. The guard recognizes them by file name
+  (`extmgrBusinessFile`), so it does not see a single-extension bridge under a neutral name. A row may be added only for
+  a file that already exists at the merge base, when the guard learns to recognize it.
+- **`TestRootPackageSizeOnlyShrinks`**: the hub, node and extmgr root packages each have separate limits for source files,
   test files, source lines and test lines. Subpackages do not count. Move code into its component and run
-  `python3 scripts/ci/lower_baselines.py --only hub-root,node-root` to lower the limits.
+  `python3 scripts/ci/lower_baselines.py --only hub-root,node-root,extmgr-root` to lower the limits.
 - **`TestCoreImportsNoModule`**: no package outside `internal/modules` imports `internal/modules/…`, except the composition
   roots listed in `testdata/module_roots.txt`, which import only a list: `internal/modules/all` (the manager's) or
   `internal/modules/all/node` (the node's, imported by `internal/nodecmd`). A core package's tests may
@@ -1013,6 +1016,26 @@ serves the two archive reads after uninstall when the owner keeps the data. Only
 that history available to the next installation.
 
 ### How to add a module
+
+A built-in module may be added when it meets all three conditions below. They are the same for a new feature and for one
+moved out of the core. This is the only full statement of them; other documents link here.
+
+1. **A marketplace extension cannot do it.** The PR says which reason applies: it must write in the same transaction as
+   core tables; it must decide synchronously during dispatch; it must be compiled into the program; or it needs a
+   permission that is explicitly not open to extensions. A costly migration or a smaller diff is not a reason.
+2. **It can be removed.** It can be switched off at run time and left out at build time, the core does not reference it,
+   and its existing data stays readable while it is off.
+3. **Its boundary is clear.** Each dataset has exactly one writer.
+
+New business features, channels and vendor integrations still go to `extensions/<id>/` by default
+([Extension admission](../extensions/extensions.md#extension-admission)). The `internal_temp` inventory only shrinks,
+unrelated features do not go into an existing module, and the isolation rules, guards and baselines stay as they are.
+Which features are meant to move, and where, is in
+[the feature placement plan](../plans/plan-feature-placement.md).
+
+Registering a module (step 3) changes Core paths, so the PR carries `core-change`, answers Q1–Q3 and gets the Core
+owners' review. Q1 names the condition 1 reason; Q3 shows that Core gains only the registration and any domain-neutral
+port, not the module's own logic.
 
 These steps move a feature of this repository into an in-tree module, and step 3 changes Core paths (the
 registration in `server/internal/modules/all`, a `module <id>` line in `schema/module-classification.txt`). To add a

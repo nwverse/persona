@@ -11,6 +11,13 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
+// BoolChangeCard returns the standard localized before→after card formatter for assistant-settings_tool.<cardKey>.
+func BoolChangeCard(cardKey string) func(i18n.Lang, string, string) string {
+	return func(l i18n.Lang, before, after string) string {
+		return i18n.T(l, "assistant-settings_tool."+cardKey, i18n.Args{"before": before, "after": after})
+	}
+}
+
 // PrepareBoolSetting validates and prepares the standard boolean settings
 // used by the assistant profile. The root owns the profile type, persistence
 // and settings-change notification.
@@ -187,11 +194,4 @@ func PrepareBackgroundFoldSetting[S, Stored any](
 			customSave: autoSave,
 		},
 	}, batchEdit, nil
-}
-
-// ChangeCard builds the standard before -> after localized approval card text for a boolean setting.
-func ChangeCard(cardKey string) func(i18n.Lang, string, string) string {
-	return func(l i18n.Lang, before, after string) string {
-		return i18n.T(l, "assistant-settings_tool."+cardKey, i18n.Args{"before": before, "after": after})
-	}
 }

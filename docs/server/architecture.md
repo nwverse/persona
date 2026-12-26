@@ -2006,6 +2006,19 @@ stop ([Control-plane evolution](../architecture/control-plane-evolution.md), "Do
   `conversation_fanout.go` stays in the root: it reaches the relay book's types. The root's tests that run the scan
   through the session lists stay in the root and read a revision's verdict through `hooks.go`; the cache's, the
   scan's and the row decoration's own tests, which need no root production code, are the component's.
+- **The main conversation** is `assistant/conversation/mainchat` (#42495). `Selection` is a value: the main conversation
+  and its machine, the former ones, the rotated predecessor and the revision, with every change to it as a method,
+  the revision check included. `Chat` owns the lock, the handoff kept for the next main conversation (its own copy
+  without a database) and the last execution observation, and runs the start, clear and idle-rotation flows. The lock
+  is never handed out: a deletion and the inbox's hand-off keep the main conversation still through `Chat.Hold`. The
+  settings keep storing the selection under the same fields and own its commit; `main_chat.go` has the one conversion
+  (`setMain`, `mainSelection`), and archguard's `TestMainSelectionHasOneWriter` lists who may write those fields. The
+  same file adapts the root's providers to the package's narrow ports. A rotation still commits the profile, the
+  archive and the handoff in one write, in the adapter's `CommitArchived`, because the archive's book is the root's.
+  What stays in the root is not the main conversation's: the conversation start, the session lookup, the machine a
+  legacy selection is confirmed on (`confirmedMainMachine`, which many readers share), the rename and archive, and
+  the transfer of to-dos, schedules and grants (`main_handover.go`), which writes the to-do table. The start op
+  receipts serve every conversation's start and live in `sessionauth.Starts`.
 - **The idle fresh_segment rotation** is `assistant/autofresh` (#7891): the minute loop over the main conversation and
   the direction leaders the policy names, the fences a conversation passes before it rotates (idle long enough, no
   turn, card, queued input, compaction or switch), the probe of its active segment's compactions and items, the
@@ -2706,7 +2719,7 @@ stop ([Control-plane evolution](../architecture/control-plane-evolution.md), "Do
   `machineHandoffRoutes` and `machineHandoffsLoop` (which keep `service.go` and `service_run.go` unchanged), and the
   alias `machineHandoffStore` for `profile.go`. What stays in the root is the to-do an agent works on
   (`machineHandoffOwnsAgent` in `agent_control.go`, which `todo_continuation.go` calls too) and the main conversation's
-  reservation under the main book's lock (`handoffMain` in `start.go`, the name archguard's start paths opt out). Its
+  reservation (`ReserveMain` in `conversation/mainchat`, the name archguard's start paths opt out). Its
   `Host` embeds nothing: it names
   the `platform.Base` methods it uses rather than the whole base, the routes, a session row, the main conversation's
   feed, and the to-do handoff's run and record. The root's machine handoff tests move agents through a whole
@@ -3077,6 +3090,34 @@ stop ([Control-plane evolution](../architecture/control-plane-evolution.md), "Do
 - **Landing it**: `python3 scripts/test/assistant_root_pending.py pending --write` writes the rows and the baseline;
   it refuses unless the checkout's root package is `main`'s. A root file or field that lands on `main` between that
   run and the ratchet's merge is in neither, and fails `main`: run it again on the rebased branch right before merging.
+
+## The node root package
+
+Package `node`, `server/internal/node` without its subpackages, keeps the connection and the coordination between
+domains (#33387). Each domain owns its state in a package of its own. Moving a file out while its state stays behind
+does not count, so the ratchets measure state, not only files:
+
+- **State fields**: `TestNodeGlobalsOnlyShrinks` (`server/internal/archguard/node_globals_ratchet_test.go`) counts the
+  maps, slices and locks in every struct the root declares, so wrapping a `Node` field in another root struct changes
+  nothing. The same baseline, `server/internal/archguard/testdata/node_globals.txt`, holds the root's mutable package
+  variables.
+- **Interfaces back to the root**: `TestNodeInterfaceWidthOnlyShrinks` (`server/internal/archguard/node_interface_test.go`)
+  holds each interface that a package under `server/internal/node` declares and another package could implement to its
+  line in `node_interface_width.txt`. The number is the whole method set, embedded interfaces included. An interface no
+  line knows takes at most 10 methods. Which ones the root implements is not decided from the syntax, so a package's own
+  ports are held too.
+- **Borrowed locks and untyped state**: `TestNodeInterfaceEscapesOnlyShrink` refuses a method in those interfaces that
+  takes or releases a lock, has a `sync` lock in its signature or returns `any`, except the ones listed in
+  `node_interface_escapes.txt`. The list only loses lines.
+- **Catch-all packages**: `nodekit` and `runtimeextras` hold no domain. Their non-test files are counted in
+  `node_globals.txt` and only fall.
+
+With `CI_BASE_SHA` every count is also held to the merge base. `python3 scripts/ci/lower_baselines.py --only
+node-root,node-globals,node-interface-width,node-interface-escapes` lowers the baselines; nothing raises them.
+
+**New code goes into the domain package that owns its state**, such as `secgate` for permission gates,
+`agentexec/<runtime>` for one runtime, `sessionexec` for sessions or `machineops` for machine operations. When no package
+owns it yet, name the owner in the issue first. Never the root, `nodekit` or `runtimeextras`.
 
 ## Key flows
 

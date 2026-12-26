@@ -1,0 +1,1764 @@
+// Package httpguard enforces safe temporary-file and temporary-directory
+// handling across top-level extensions/ using Go's AST parser and a
+// shrink-only baseline ratchet. This file is the standalone tempguard
+// platform gate; every symbol introduced here carries the tempGuard/
+// TempGuard prefix so it cannot collide with the other httpguard guards.
+package httpguard
+
+import (
+	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+)
+
+// TempGuardBaselineFilename is the shrink-only baseline for this gate.
+const TempGuardBaselineFilename = "insecure_temp_baseline.json"
+
+const tempGuardBaselineDescription = "Shrink-only baseline of insecure temporary-file usage in extensions/ non-test Go code. Counts may stay the same or decrease, never increase; files not listed allow 0. It covers (1) predictable shared temporary paths derived from os.TempDir() or /tmp, /var/tmp literals passed to os.WriteFile, os.OpenFile with write/unknown flags, os.Create, os.Mkdir or os.MkdirAll, and (2) os.CreateTemp/os.MkdirTemp resources that are neither removed/renamed in the same function nor escaped to an owner. Prefer os.CreateTemp/os.MkdirTemp or the extension's private data directory for shared-path writes, and always defer os.Remove/os.RemoveAll or rename the temp file into place. Entries here are extensions deliberately left untouched (avoided directories, open-PR collisions or compatibility-justified code). Regenerate with UPDATE_TEMPGUARD_BASELINE=1 go -C tools test ./httpguard."
+
+// Finding kinds emitted by the tempguard gate. The identifiers are part of
+// the public gate contract; all other symbols in this file are prefixed.
+const (
+	KindPredictableTempPath FindingKind = "predictable_temp_path"
+	KindUnremovedTemp       FindingKind = "unremoved_temp_resource"
+)
+
+// tempGuardSinks lists the shared-path write/create calls and the argument
+// index holding the path.
+var tempGuardSinks = map[string]tempGuardSink{
+	"WriteFile": {pathIdx: 0, flagsIdx: -1},
+	"Create":    {pathIdx: 0, flagsIdx: -1},
+	"Mkdir":     {pathIdx: 0, flagsIdx: -1},
+	"MkdirAll":  {pathIdx: 0, flagsIdx: -1},
+	"OpenFile":  {pathIdx: 0, flagsIdx: 1},
+}
+
+type tempGuardSink struct {
+	pathIdx  int
+	flagsIdx int // -1 when the call has no flags argument
+}
+
+// tempGuardPathRoots are the shared temporary roots unsafe as fixed paths.
+var tempGuardPathRoots = []string{"/tmp", "/var/tmp"}
+
+// tempGuardOSFlagValues lists stable Unix open flags used to decide whether
+// a call is read-only or performs a write/create operation.
+var tempGuardOSFlagValues = map[string]int64{
+	"O_RDONLY": 0x0,
+	"O_WRONLY": 0x1,
+	"O_RDWR":   0x2,
+	"O_APPEND": 0x400,
+	"O_CREATE": 0x40,
+	"O_EXCL":   0x80,
+	"O_TRUNC":  0x200,
+	"O_SYNC":   0x1000,
+}
+
+// tempGuardWriteFlagBits are the flags that make an open a write/create sink.
+var tempGuardWriteFlagBits int64 = 0x1 | 0x2 | 0x40 | 0x200 | 0x400 // WRONLY|RDWR|CREATE|TRUNC|APPEND
+
+// tempGuardNonPropagatingCalls are string/path transformation or predicate
+// functions whose pattern/old/relative-path arguments must not infect the
+// result with a temp-root taint (e.g. TrimPrefix(clean, "/tmp/")).
+var tempGuardNonPropagatingCalls = map[string]bool{
+	"TrimPrefix": true, "TrimSuffix": true, "Trim": true, "TrimSpace": true,
+	"Replace": true, "ReplaceAll": true, "HasPrefix": true, "HasSuffix": true,
+	"Contains": true, "EqualFold": true, "Index": true, "IndexByte": true,
+	"IndexAny": true, "LastIndex": true, "Rel": true,
+}
+
+// tempGuardImportInfo records import aliases and package paths.
+type tempGuardImportInfo struct {
+	osAliases   map[string]bool
+	pathAliases map[string]bool // path/filepath or path
+	dotOS       bool
+	// qualifiers maps every explicit/default qualifier to its import path.
+	qualifiers map[string]string
+	// dotStdlib/dotExternal record dot-imported packages by stdlib status.
+	dotStdlib   bool
+	dotExternal bool
+}
+
+func tempGuardIsStdlibPath(path string) bool {
+	if path == "" {
+		return false
+	}
+	// Standard library paths never contain a dot in their first segment.
+	first := path
+	if i := strings.IndexByte(path, '/'); i >= 0 {
+		first = path[:i]
+	}
+	return !strings.Contains(first, ".")
+}
+
+func tempGuardParseImports(file *ast.File) tempGuardImportInfo {
+	info := tempGuardImportInfo{
+		osAliases:   map[string]bool{},
+		pathAliases: map[string]bool{},
+		qualifiers:  map[string]string{},
+	}
+	for _, spec := range file.Imports {
+		path, err := strconv.Unquote(spec.Path.Value)
+		if err != nil {
+			continue
+		}
+		isOS := path == "os"
+		isPath := path == "path/filepath" || path == "path"
+		switch {
+		case spec.Name == nil:
+			alias := path
+			if i := strings.LastIndex(path, "/"); i >= 0 {
+				alias = path[i+1:]
+			}
+			info.qualifiers[alias] = path
+			if isOS {
+				info.osAliases["os"] = true
+			} else if isPath {
+				if path == "path/filepath" {
+					info.pathAliases["filepath"] = true
+				} else {
+					info.pathAliases["path"] = true
+				}
+			}
+		case spec.Name.Name == ".":
+			if isOS {
+				info.dotOS = true
+			}
+			if tempGuardIsStdlibPath(path) {
+				info.dotStdlib = true
+			} else {
+				info.dotExternal = true
+			}
+		case spec.Name.Name == "_":
+			continue
+		default:
+			alias := spec.Name.Name
+			info.qualifiers[alias] = path
+			if isOS {
+				info.osAliases[alias] = true
+			} else if isPath {
+				info.pathAliases[alias] = true
+			}
+		}
+	}
+	return info
+}
+
+// tempGuardConstEntry is a package-level const expression with the import
+// info of the file that declares it.
+type tempGuardConstEntry struct {
+	expr ast.Expr
+	info tempGuardImportInfo
+}
+
+// tempGuardConstEval resolves package-level const expressions lazily.
+type tempGuardConstEval struct {
+	entries  map[string]tempGuardConstEntry
+	strCache map[string]string
+	intCache map[string]int64
+	busy     map[string]bool
+}
+
+func tempGuardNewConstEval(entries map[string]tempGuardConstEntry) *tempGuardConstEval {
+	return &tempGuardConstEval{
+		entries:  entries,
+		strCache: map[string]string{},
+		intCache: map[string]int64{},
+		busy:     map[string]bool{},
+	}
+}
+
+func (e *tempGuardConstEval) lookupString(name string) (string, bool) {
+	if v, ok := e.strCache[name]; ok {
+		return v, true
+	}
+	ent, ok := e.entries[name]
+	if !ok || e.busy[name] {
+		return "", false
+	}
+	e.busy[name] = true
+	defer delete(e.busy, name)
+	v, known := tempGuardEvalString(ent.expr, &ent.info, e, 0)
+	if known {
+		e.strCache[name] = v
+	}
+	return v, known
+}
+
+func (e *tempGuardConstEval) lookupInt(name string) (int64, bool) {
+	if v, ok := e.intCache[name]; ok {
+		return v, true
+	}
+	ent, ok := e.entries[name]
+	if !ok || e.busy[name] {
+		return 0, false
+	}
+	e.busy[name] = true
+	defer delete(e.busy, name)
+	v, known := tempGuardEvalInt(ent.expr, &ent.info, e, 0)
+	if known {
+		e.intCache[name] = v
+	}
+	return v, known
+}
+
+func tempGuardFileConstExprs(file *ast.File) map[string]ast.Expr {
+	out := map[string]ast.Expr{}
+	for _, decl := range file.Decls {
+		gen, ok := decl.(*ast.GenDecl)
+		if !ok || gen.Tok != token.CONST {
+			continue
+		}
+		for _, spec := range gen.Specs {
+			vs, ok := spec.(*ast.ValueSpec)
+			if !ok {
+				continue
+			}
+			for i, name := range vs.Names {
+				if i < len(vs.Values) && vs.Values[i] != nil {
+					out[name.Name] = vs.Values[i]
+				}
+			}
+		}
+	}
+	return out
+}
+
+func tempGuardFileConstEntries(file *ast.File, info tempGuardImportInfo) map[string]tempGuardConstEntry {
+	out := map[string]tempGuardConstEntry{}
+	for name, expr := range tempGuardFileConstExprs(file) {
+		out[name] = tempGuardConstEntry{expr: expr, info: info}
+	}
+	return out
+}
+
+func tempGuardEvalString(expr ast.Expr, info *tempGuardImportInfo, consts *tempGuardConstEval, depth int) (string, bool) {
+	if expr == nil || depth > 32 {
+		return "", false
+	}
+	switch e := expr.(type) {
+	case *ast.BasicLit:
+		if e.Kind != token.STRING {
+			return "", false
+		}
+		s, err := strconv.Unquote(e.Value)
+		return s, err == nil
+	case *ast.ParenExpr:
+		return tempGuardEvalString(e.X, info, consts, depth+1)
+	case *ast.BinaryExpr:
+		if e.Op != token.ADD {
+			return "", false
+		}
+		l, lok := tempGuardEvalString(e.X, info, consts, depth+1)
+		r, rok := tempGuardEvalString(e.Y, info, consts, depth+1)
+		if !lok || !rok {
+			return "", false
+		}
+		return l + r, true
+	case *ast.Ident:
+		if consts != nil {
+			return consts.lookupString(e.Name)
+		}
+	}
+	return "", false
+}
+
+func tempGuardEvalInt(expr ast.Expr, info *tempGuardImportInfo, consts *tempGuardConstEval, depth int) (int64, bool) {
+	if expr == nil || depth > 32 {
+		return 0, false
+	}
+	switch e := expr.(type) {
+	case *ast.BasicLit:
+		if e.Kind != token.INT {
+			return 0, false
+		}
+		v, err := strconv.ParseInt(e.Value, 0, 64)
+		return v, err == nil
+	case *ast.ParenExpr:
+		return tempGuardEvalInt(e.X, info, consts, depth+1)
+	case *ast.SelectorExpr:
+		id, ok := e.X.(*ast.Ident)
+		if !ok || id.Obj != nil {
+			return 0, false
+		}
+		if info.osAliases[id.Name] {
+			if v, known := tempGuardOSFlagValues[e.Sel.Name]; known {
+				return v, true
+			}
+		}
+		return 0, false
+	case *ast.Ident:
+		if consts != nil {
+			if v, ok := consts.lookupInt(e.Name); ok {
+				return v, true
+			}
+		}
+		if info.dotOS {
+			if v, known := tempGuardOSFlagValues[e.Name]; known {
+				return v, true
+			}
+		}
+	case *ast.BinaryExpr:
+		if e.Op != token.OR {
+			return 0, false
+		}
+		lv, lok := tempGuardEvalInt(e.X, info, consts, depth+1)
+		rv, rok := tempGuardEvalInt(e.Y, info, consts, depth+1)
+		if !lok || !rok {
+			return 0, false
+		}
+		return lv | rv, true
+	}
+	return 0, false
+}
+
+// tempGuardFileCtx holds lexical scope and initializer information for one
+// parsed file. Declaration positions are stored so a local binding only
+// shadows a package qualifier after its declaration point.
+type tempGuardFileCtx struct {
+	info       tempGuardImportInfo
+	consts     *tempGuardConstEval
+	parent     map[ast.Node]ast.Node
+	scopes     map[ast.Node]map[string]token.Pos
+	inits      map[ast.Node]map[string][]ast.Expr
+	scopeStack []ast.Node
+}
+
+func tempGuardBuildCtx(file *ast.File, info tempGuardImportInfo, consts *tempGuardConstEval) *tempGuardFileCtx {
+	ctx := &tempGuardFileCtx{
+		info:   info,
+		consts: consts,
+		parent: map[ast.Node]ast.Node{},
+		scopes: map[ast.Node]map[string]token.Pos{},
+		inits:  map[ast.Node]map[string][]ast.Expr{},
+	}
+	ast.Walk(&tempGuardScopeVisitor{ctx: ctx}, file)
+	return ctx
+}
+
+type tempGuardScopeVisitor struct {
+	ctx *tempGuardFileCtx
+}
+
+func (v *tempGuardScopeVisitor) Visit(n ast.Node) ast.Visitor {
+	if n == nil {
+		if len(v.ctx.scopeStack) > 0 {
+			v.ctx.scopeStack = v.ctx.scopeStack[:len(v.ctx.scopeStack)-1]
+		}
+		return nil
+	}
+	if len(v.ctx.scopeStack) > 0 {
+		v.ctx.parent[n] = v.ctx.scopeStack[len(v.ctx.scopeStack)-1]
+	}
+	switch node := n.(type) {
+	case *ast.FuncDecl:
+		scope := v.declareScope(node)
+		v.addFieldNames(scope, node.Recv, node.Pos())
+		if node.Type != nil && node.Type.Params != nil {
+			v.addFieldNames(scope, node.Type.Params, node.Pos())
+		}
+		if node.Type != nil && node.Type.Results != nil {
+			v.addFieldNames(scope, node.Type.Results, node.Pos())
+		}
+	case *ast.FuncLit:
+		scope := v.declareScope(node)
+		if node.Type != nil {
+			if node.Type.Params != nil {
+				v.addFieldNames(scope, node.Type.Params, node.Pos())
+			}
+			if node.Type.Results != nil {
+				v.addFieldNames(scope, node.Type.Results, node.Pos())
+			}
+		}
+	case *ast.BlockStmt, *ast.IfStmt, *ast.ForStmt,
+		*ast.SwitchStmt, *ast.TypeSwitchStmt, *ast.SelectStmt,
+		*ast.CaseClause, *ast.CommClause:
+		v.declareScope(node)
+	case *ast.ValueSpec:
+		scope := v.nearestScope()
+		if scope != nil {
+			for i, name := range node.Names {
+				if name.Name == "_" {
+					continue
+				}
+				// Keep the earliest declaration in a scope: later :=
+				// redeclarations reuse the same block binding and must not
+				// move the declaration point past earlier uses.
+				if _, exists := v.ctx.scopes[scope][name.Name]; !exists {
+					v.ctx.scopes[scope][name.Name] = name.Pos()
+				}
+				switch {
+				case i < len(node.Values) && node.Values[i] != nil:
+					v.ctx.addInit(scope, name.Name, node.Values[i])
+				case len(node.Values) == 1:
+					v.ctx.addInit(scope, name.Name, node.Values[0])
+				}
+			}
+		}
+	case *ast.AssignStmt:
+		scope := v.nearestScope()
+		if scope == nil {
+			break
+		}
+		for i, lhs := range node.Lhs {
+			id, ok := lhs.(*ast.Ident)
+			if !ok || id.Name == "_" {
+				continue
+			}
+			targetScope := scope
+			if node.Tok == token.DEFINE {
+				if _, exists := v.ctx.scopes[scope][id.Name]; !exists {
+					v.ctx.scopes[scope][id.Name] = id.Pos()
+				}
+			} else if owner := v.ownerScope(id.Name, id.Pos(), n); owner != nil {
+				targetScope = owner
+			}
+			switch {
+			case i < len(node.Rhs):
+				v.ctx.addInit(targetScope, id.Name, node.Rhs[i])
+			case len(node.Rhs) == 1:
+				v.ctx.addInit(targetScope, id.Name, node.Rhs[0])
+			}
+		}
+	case *ast.RangeStmt:
+		scope := v.declareScope(node)
+		if node.Tok == token.DEFINE {
+			v.addRangeName(scope, node.Key)
+			v.addRangeName(scope, node.Value)
+		}
+	}
+	v.ctx.scopeStack = append(v.ctx.scopeStack, n)
+	return v
+}
+
+func (v *tempGuardScopeVisitor) declareScope(n ast.Node) ast.Node {
+	if _, ok := v.ctx.scopes[n]; !ok {
+		v.ctx.scopes[n] = map[string]token.Pos{}
+	}
+	return n
+}
+
+func (v *tempGuardScopeVisitor) addFieldNames(scope ast.Node, fields *ast.FieldList, fallback token.Pos) {
+	if fields == nil {
+		return
+	}
+	for _, field := range fields.List {
+		for _, name := range field.Names {
+			if name.Name != "_" {
+				pos := name.Pos()
+				if pos == token.NoPos {
+					pos = fallback
+				}
+				v.ctx.scopes[scope][name.Name] = pos
+			}
+		}
+	}
+}
+
+func (v *tempGuardScopeVisitor) addRangeName(scope ast.Node, expr ast.Expr) {
+	if id, ok := expr.(*ast.Ident); ok && id.Name != "_" {
+		v.ctx.scopes[scope][id.Name] = id.Pos()
+	}
+}
+
+func (v *tempGuardScopeVisitor) nearestScope() ast.Node {
+	for i := len(v.ctx.scopeStack) - 1; i >= 0; i-- {
+		n := v.ctx.scopeStack[i]
+		if _, ok := v.ctx.scopes[n]; ok {
+			return n
+		}
+	}
+	return nil
+}
+
+func (v *tempGuardScopeVisitor) ownerScope(name string, pos token.Pos, from ast.Node) ast.Node {
+	n := from
+	for n != nil {
+		if declPos, ok := v.ctx.scopes[n][name]; ok && declPos <= pos {
+			return n
+		}
+		n = v.ctx.parent[n]
+	}
+	return nil
+}
+
+func (ctx *tempGuardFileCtx) addInit(scope ast.Node, name string, expr ast.Expr) {
+	if ctx.inits[scope] == nil {
+		ctx.inits[scope] = map[string][]ast.Expr{}
+	}
+	ctx.inits[scope][name] = append(ctx.inits[scope][name], expr)
+}
+
+// scopeChain returns the scope nodes visible from node, innermost first.
+func (ctx *tempGuardFileCtx) scopeChain(node ast.Node) []ast.Node {
+	var chain []ast.Node
+	n := node
+	for n != nil {
+		if _, ok := ctx.scopes[n]; ok {
+			chain = append(chain, n)
+		}
+		n = ctx.parent[n]
+	}
+	return chain
+}
+
+// shadowsNode is the exact lexical check: name must be declared in a scope
+// on the node's ancestor chain before the use position.
+func (ctx *tempGuardFileCtx) shadowsNode(name string, node ast.Node, usePos token.Pos) bool {
+	for _, scope := range ctx.scopeChain(node) {
+		if declPos, ok := ctx.scopes[scope][name]; ok && declPos < usePos {
+			return true
+		}
+	}
+	return false
+}
+
+// localInits returns initializers attached to name in the nearest scope that
+// declares it before usePos. Initializer expressions starting at or after
+// the use (including later same-block re-declarations) are ignored.
+func (ctx *tempGuardFileCtx) localInits(name string, node ast.Node, usePos token.Pos) []ast.Expr {
+	for _, scope := range ctx.scopeChain(node) {
+		declPos, ok := ctx.scopes[scope][name]
+		if !ok || !(declPos < usePos) {
+			continue
+		}
+		var out []ast.Expr
+		for _, init := range ctx.inits[scope][name] {
+			if init.Pos() < usePos {
+				out = append(out, init)
+			}
+		}
+		return out
+	}
+	return nil
+}
+
+// declarationScope returns the innermost scope declaring name before usePos,
+// so a declaration textually after the use can never shadow an outer binding.
+func (ctx *tempGuardFileCtx) declarationScope(name string, node ast.Node, usePos token.Pos) ast.Node {
+	for _, scope := range ctx.scopeChain(node) {
+		if declPos, ok := ctx.scopes[scope][name]; ok && declPos < usePos {
+			return scope
+		}
+	}
+	return nil
+}
+
+func (ctx *tempGuardFileCtx) nearestScopeNode(node ast.Node) ast.Node {
+	for _, scope := range ctx.scopeChain(node) {
+		return scope
+	}
+	return nil
+}
+
+// osCall resolves a call to an os function under the file's import aliases,
+// honoring local shadowing and dot imports.
+func (ctx *tempGuardFileCtx) osCall(call *ast.CallExpr) (string, bool) {
+	switch f := call.Fun.(type) {
+	case *ast.SelectorExpr:
+		id, ok := f.X.(*ast.Ident)
+		if !ok {
+			return "", false
+		}
+		if ctx.shadowsNode(id.Name, id, id.Pos()) {
+			return "", false
+		}
+		if ctx.info.osAliases[id.Name] {
+			return f.Sel.Name, true
+		}
+	case *ast.Ident:
+		if ctx.shadowsNode(f.Name, f, f.Pos()) {
+			return "", false
+		}
+		if ctx.info.dotOS {
+			return f.Name, true
+		}
+	}
+	return "", false
+}
+
+// calleeIsStdlib reports whether a call target is a standard-library
+// function/method. Local qualifiers and same-package/third-party functions
+// return false so argument passing is treated as possible takeover.
+func (ctx *tempGuardFileCtx) calleeIsStdlib(call *ast.CallExpr) bool {
+	switch f := call.Fun.(type) {
+	case *ast.SelectorExpr:
+		id, ok := f.X.(*ast.Ident)
+		if !ok {
+			return false
+		}
+		if ctx.shadowsNode(id.Name, id, id.Pos()) {
+			return false
+		}
+		path, ok := ctx.info.qualifiers[id.Name]
+		return ok && tempGuardIsStdlibPath(path)
+	case *ast.Ident:
+		if ctx.shadowsNode(f.Name, f, f.Pos()) {
+			return false
+		}
+		// A dot-imported stdlib package provides this bare name.
+		return ctx.info.dotStdlib
+	}
+	return false
+}
+
+// pathTainted reports whether expr's value is derived from a shared temp
+// root (os.TempDir or a /tmp, /var/tmp literal).
+func (ctx *tempGuardFileCtx) pathTainted(expr ast.Expr, node ast.Node, depth int) bool {
+	if expr == nil || depth > 32 {
+		return false
+	}
+	switch e := expr.(type) {
+	case *ast.BasicLit:
+		if e.Kind != token.STRING {
+			return false
+		}
+		s, err := strconv.Unquote(e.Value)
+		if err != nil {
+			return false
+		}
+		return tempGuardIsSharedTempRoot(s)
+	case *ast.ParenExpr:
+		return ctx.pathTainted(e.X, node, depth+1)
+	case *ast.BinaryExpr:
+		return ctx.pathTainted(e.X, node, depth+1) || ctx.pathTainted(e.Y, node, depth+1)
+	case *ast.Ident:
+		if ctx.shadowsNode(e.Name, e, e.Pos()) {
+			for _, init := range ctx.localInits(e.Name, e, e.Pos()) {
+				if ctx.pathTainted(init, e, depth+1) {
+					return true
+				}
+			}
+			return false
+		}
+		if ctx.consts != nil {
+			if s, ok := ctx.consts.lookupString(e.Name); ok {
+				return tempGuardIsSharedTempRoot(s)
+			}
+		}
+		return false
+	case *ast.SelectorExpr:
+		return ctx.pathTainted(e.X, node, depth+1)
+	case *ast.CallExpr:
+		if name, ok := ctx.osCall(e); ok {
+			switch name {
+			case "TempDir":
+				return true
+			case "CreateTemp", "MkdirTemp":
+				// Private unpredictable resource; not a fixed shared path.
+				return false
+			}
+		}
+		if ctx.isNonPropagatingTransform(e) {
+			return false
+		}
+		for _, arg := range e.Args {
+			if ctx.pathTainted(arg, node, depth+1) {
+				return true
+			}
+		}
+		return false
+	case *ast.IndexExpr:
+		return ctx.pathTainted(e.X, node, depth+1) || ctx.pathTainted(e.Index, node, depth+1)
+	case *ast.IndexListExpr:
+		if ctx.pathTainted(e.X, node, depth+1) {
+			return true
+		}
+		for _, idx := range e.Indices {
+			if ctx.pathTainted(idx, node, depth+1) {
+				return true
+			}
+		}
+	case *ast.SliceExpr:
+		return ctx.pathTainted(e.X, node, depth+1) ||
+			ctx.pathTainted(e.Low, node, depth+1) ||
+			ctx.pathTainted(e.High, node, depth+1) ||
+			ctx.pathTainted(e.Max, node, depth+1)
+	case *ast.StarExpr:
+		return ctx.pathTainted(e.X, node, depth+1)
+	case *ast.UnaryExpr:
+		return ctx.pathTainted(e.X, node, depth+1)
+	case *ast.KeyValueExpr:
+		return ctx.pathTainted(e.Value, node, depth+1)
+	case *ast.CompositeLit:
+		for _, elt := range e.Elts {
+			if ctx.pathTainted(elt, node, depth+1) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// isNonPropagatingTransform reports a strings/path transform or predicate
+// call whose pattern/relative arguments must not propagate temp-root taint.
+func (ctx *tempGuardFileCtx) isNonPropagatingTransform(call *ast.CallExpr) bool {
+	// The deny set is keyed by bare function name; qualify by import path.
+	var bare string
+	switch f := call.Fun.(type) {
+	case *ast.SelectorExpr:
+		bare = f.Sel.Name
+	case *ast.Ident:
+		bare = f.Name
+	default:
+		return false
+	}
+	if !tempGuardNonPropagatingCalls[bare] {
+		return false
+	}
+	// Only apply to the standard string/path packages; user functions with
+	// the same method name keep normal propagation.
+	switch f := call.Fun.(type) {
+	case *ast.SelectorExpr:
+		id, ok := f.X.(*ast.Ident)
+		if !ok || ctx.shadowsNode(id.Name, id, id.Pos()) {
+			return false
+		}
+		pkg := ctx.info.qualifiers[id.Name]
+		base := pkg
+		if i := strings.LastIndex(pkg, "/"); i >= 0 {
+			base = pkg[i+1:]
+		}
+		return base == "strings" || base == "path" || base == "filepath"
+	case *ast.Ident:
+		return ctx.info.dotStdlib
+	}
+	return false
+}
+
+func tempGuardIsSharedTempRoot(p string) bool {
+	p = strings.ReplaceAll(p, "\\", "/")
+	for _, root := range tempGuardPathRoots {
+		if p == root || strings.HasPrefix(p, root+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+// flagsRisk resolves whether OpenFile flags perform a write/create operation.
+// known=false means the flags could not be resolved, in which case the caller
+// conservatively reports. Only a fully resolved pure O_RDONLY set is safe.
+func (ctx *tempGuardFileCtx) flagsRisk(expr ast.Expr, node ast.Node, depth int) (risk bool, known bool) {
+	if expr == nil || depth > 32 {
+		return false, false
+	}
+	switch e := expr.(type) {
+	case *ast.BasicLit:
+		if e.Kind != token.INT {
+			return false, false
+		}
+		v, err := strconv.ParseInt(e.Value, 0, 64)
+		if err != nil {
+			return false, false
+		}
+		return v&tempGuardWriteFlagBits != 0, true
+	case *ast.ParenExpr:
+		return ctx.flagsRisk(e.X, node, depth+1)
+	case *ast.BinaryExpr:
+		if e.Op != token.OR {
+			return false, false
+		}
+		r1, k1 := ctx.flagsRisk(e.X, node, depth+1)
+		r2, k2 := ctx.flagsRisk(e.Y, node, depth+1)
+		return r1 || r2, k1 && k2
+	case *ast.SelectorExpr:
+		id, ok := e.X.(*ast.Ident)
+		if !ok || ctx.shadowsNode(id.Name, id, id.Pos()) || !ctx.info.osAliases[id.Name] {
+			return false, false
+		}
+		v, ok := tempGuardOSFlagValues[e.Sel.Name]
+		if !ok {
+			return false, false
+		}
+		return v&tempGuardWriteFlagBits != 0, true
+	case *ast.Ident:
+		if ctx.shadowsNode(e.Name, e, e.Pos()) {
+			inits := ctx.localInits(e.Name, e, e.Pos())
+			if len(inits) == 0 {
+				return false, false
+			}
+			// Every reachable initializer must be known and read-only. A
+			// single known-write initializer is a definite risk; any unknown
+			// one (e.g. reassignment to a function call) fails closed.
+			allKnownSafe := true
+			for _, init := range inits {
+				r, k := ctx.flagsRisk(init, e, depth+1)
+				if k && r {
+					return true, true
+				}
+				if !k || r {
+					allKnownSafe = false
+				}
+			}
+			if allKnownSafe {
+				return false, true
+			}
+			return false, false
+		}
+		if ctx.consts != nil {
+			if v, ok := ctx.consts.lookupInt(e.Name); ok {
+				return v&tempGuardWriteFlagBits != 0, true
+			}
+		}
+		if ctx.info.dotOS {
+			if v, ok := tempGuardOSFlagValues[e.Name]; ok {
+				return v&tempGuardWriteFlagBits != 0, true
+			}
+		}
+		return false, false
+	}
+	return false, false
+}
+
+// tempGuardResource identifies one CreateTemp/MkdirTemp call by position.
+type tempGuardResource struct {
+	pos   token.Pos
+	scope ast.Node
+	name  string
+	line  int
+	kind  string // "file" or "dir"
+}
+
+// tempGuardAlias is a derived path variable such as tmpName := f.Name().
+type tempGuardAlias struct {
+	name  string
+	scope ast.Node
+	pos   token.Pos
+	res   *tempGuardResource
+}
+
+// tempGuardLeakAnalysis collects ownership evidence for one function body,
+// including nested function literals (deferred closures included).
+type tempGuardLeakAnalysis struct {
+	ctx     *tempGuardFileCtx
+	fset    *token.FileSet
+	relPath string
+
+	bindings []*tempGuardResource
+	aliases  []tempGuardAlias
+	// carriers maps a root local variable name (including struct/slice
+	// carriers such as cur, chunks or tail) to resource positions stored in
+	// it, directly or inside a composite literal / append / index alias.
+	carriers map[string]map[token.Pos]bool
+	cleaned  map[token.Pos]bool
+	escaped  map[token.Pos]bool
+	orphans  []int
+}
+
+func tempGuardAnalyzeLeak(fset *token.FileSet, relPath string, fn *ast.FuncDecl, ctx *tempGuardFileCtx) []Finding {
+	a := &tempGuardLeakAnalysis{
+		ctx:      ctx,
+		fset:     fset,
+		relPath:  relPath,
+		carriers: map[string]map[token.Pos]bool{},
+		cleaned:  map[token.Pos]bool{},
+		escaped:  map[token.Pos]bool{},
+	}
+
+	// Pass 1: bind every CreateTemp/MkdirTemp call independently by position.
+	ast.Inspect(fn.Body, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		name, isOS := ctx.osCall(call)
+		if !isOS || (name != "CreateTemp" && name != "MkdirTemp") {
+			return true
+		}
+		lhs, ok := tempGuardRawLHS(call, ctx)
+		if !ok || len(lhs) == 0 {
+			// A creator call directly returned escapes its lifecycle.
+			if tempGuardParentIsReturn(call, ctx) {
+				return true
+			}
+			// Unbound call result: the temp resource is discarded immediately.
+			a.orphans = append(a.orphans, fset.Position(call.Pos()).Line)
+			return true
+		}
+		first := lhs[0]
+		switch id := first.(type) {
+		case *ast.Ident:
+			if id.Name == "_" {
+				// Blank first LHS discards the handle/path and cannot be cleaned.
+				a.orphans = append(a.orphans, fset.Position(call.Pos()).Line)
+				return true
+			}
+			scope := ctx.declarationScope(id.Name, call, call.Pos())
+			if scope == nil {
+				scope = ctx.nearestScopeNode(call)
+			}
+			kind := "file"
+			if name == "MkdirTemp" {
+				kind = "dir"
+			}
+			a.bindings = append(a.bindings, &tempGuardResource{
+				pos:   call.Pos(),
+				scope: scope,
+				name:  id.Name,
+				line:  fset.Position(call.Pos()).Line,
+				kind:  kind,
+			})
+		case *ast.SelectorExpr, *ast.IndexExpr, *ast.IndexListExpr:
+			// s.f, err = os.CreateTemp(...): the first result is stored into a
+			// field/index, i.e. ownership escapes immediately; no local binding.
+			return true
+		}
+		return true
+	})
+
+	// Pass 2: derived path aliases such as tmpName := f.Name().
+	ast.Inspect(fn.Body, func(n ast.Node) bool {
+		assign, ok := n.(*ast.AssignStmt)
+		if !ok {
+			return true
+		}
+		for i, rhs := range assign.Rhs {
+			id := tempGuardNameCallReceiver(rhs)
+			if id == nil {
+				continue
+			}
+			res := a.resolveIdent(id, rhs)
+			if res == nil {
+				continue
+			}
+			targetIdx := i
+			if len(assign.Lhs) == 1 {
+				targetIdx = 0
+			}
+			if targetIdx >= len(assign.Lhs) {
+				continue
+			}
+			lhs, ok := assign.Lhs[targetIdx].(*ast.Ident)
+			if !ok || lhs.Name == "_" {
+				continue
+			}
+			scope := ctx.declarationScope(lhs.Name, rhs, rhs.Pos())
+			if scope == nil {
+				scope = ctx.nearestScopeNode(assign)
+			}
+			a.aliases = append(a.aliases, tempGuardAlias{
+				name:  lhs.Name,
+				scope: scope,
+				pos:   lhs.Pos(),
+				res:   res,
+			})
+		}
+		return true
+	})
+
+	// Pass 2b: track resources stored into local carriers (struct fields,
+	// slices and index aliases), e.g. cur = chunkInfo{path: tmp.Name()} or
+	// chunks = append(chunks, cur). Later os.Remove(cur.path) /
+	// os.Rename(tail.path, ...) must resolve back to those resources.
+	ast.Inspect(fn.Body, func(n ast.Node) bool {
+		assign, ok := n.(*ast.AssignStmt)
+		if !ok {
+			return true
+		}
+		for i, lhs := range assign.Lhs {
+			id, ok := lhs.(*ast.Ident)
+			if !ok || id.Name == "_" {
+				continue
+			}
+			rhs := tempGuardRHSAt(assign, i)
+			for _, res := range a.expressionResources(rhs, assign) {
+				a.addCarrier(id.Name, res.pos)
+			}
+		}
+		return true
+	})
+	ast.Inspect(fn.Body, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		id, ok := call.Fun.(*ast.Ident)
+		if !ok || id.Name != "append" || len(call.Args) < 2 {
+			return true
+		}
+		slice, ok := call.Args[0].(*ast.Ident)
+		if !ok {
+			return true
+		}
+		for _, arg := range call.Args[1:] {
+			for _, res := range a.expressionResources(arg, call) {
+				a.addCarrier(slice.Name, res.pos)
+			}
+		}
+		return true
+	})
+
+	// Pass 3: cleanup, transfer and escape evidence.
+	ast.Inspect(fn.Body, func(n ast.Node) bool {
+		switch node := n.(type) {
+		case *ast.CallExpr:
+			osName, isOS := ctx.osCall(node)
+			if isOS && (osName == "Remove" || osName == "RemoveAll") && len(node.Args) >= 1 {
+				for _, res := range a.cleanupResources(node.Args[0], node) {
+					a.cleaned[res.pos] = true
+				}
+			}
+			if isOS && osName == "Rename" && len(node.Args) >= 1 {
+				for _, res := range a.cleanupResources(node.Args[0], node) {
+					a.cleaned[res.pos] = true
+				}
+			}
+			// append stores the value into a slice. Only a slice owned outside
+			// the function (parameter/result/receiver or package global) takes
+			// ownership; appending to a body-local slice is not an escape, and
+			// Pass 2b keeps the carrier so field/index cleanup still resolves.
+			if id, ok := node.Fun.(*ast.Ident); ok &&
+				!ctx.shadowsNode(id.Name, id, id.Pos()) && id.Name == "append" {
+				nonLocal := true
+				if slice, ok := node.Args[0].(*ast.Ident); ok {
+					nonLocal = a.isNonLocalSlice(slice)
+				}
+				if nonLocal {
+					for _, arg := range node.Args[1:] {
+						for _, res := range a.expressionResources(arg, node) {
+							a.escaped[res.pos] = true
+						}
+					}
+				}
+				return true
+			}
+			// A method call on the resource itself (f.Write, f.Close, ...) is
+			// ordinary use; its receiver is not an argument.
+			var receiver *ast.Ident
+			if sel, ok := node.Fun.(*ast.SelectorExpr); ok {
+				if id, ok := sel.X.(*ast.Ident); ok {
+					receiver = id
+				}
+			}
+			// Standard-library calls (filepath.Join, os.Chmod, io.Copy, fmt,
+			// log, json/gob encoders, ...) only consume the resource and do not
+			// take over its lifecycle; they must not suppress the leak.
+			if ctx.calleeIsStdlib(node) {
+				return true
+			}
+			for _, arg := range node.Args {
+				for _, res := range a.references(arg, node) {
+					if receiver != nil && a.sameResource(receiver, res, node) {
+						continue
+					}
+					// User-defined or third-party callees are treated as takeover.
+					a.escaped[res.pos] = true
+				}
+			}
+		case *ast.ReturnStmt:
+			for _, result := range node.Results {
+				for _, res := range a.returnResources(result, node) {
+					a.escaped[res.pos] = true
+				}
+			}
+		case *ast.AssignStmt:
+			// Short declarations introduce new locals; they cannot escape by
+			// themselves and the creator binding is recorded in Pass 1.
+			if node.Tok == token.DEFINE {
+				break
+			}
+			for i, lhs := range node.Lhs {
+				id, isIdent := lhs.(*ast.Ident)
+				if isIdent && id.Name == "_" {
+					continue
+				}
+				store := tempGuardIsStoreTarget(lhs)
+				if !store {
+					// A bare identifier not bound in this function is a
+					// package-level variable assignment: an escape.
+					if !isIdent || ctx.shadowsNode(id.Name, id, id.Pos()) {
+						continue
+					}
+				}
+				rhs := tempGuardRHSAt(node, i)
+				for _, res := range a.deepResources(rhs, node) {
+					a.escaped[res.pos] = true
+				}
+				// global, _ = os.CreateTemp(...): match the binding created at
+				// this exact creator call (the LHS precedes the call textually).
+				if isIdent {
+					if call, ok := rhs.(*ast.CallExpr); ok {
+						if res := a.bindingAt(call.Pos()); res != nil {
+							a.escaped[res.pos] = true
+						}
+					}
+				}
+			}
+		}
+		return true
+	})
+
+	var findings []Finding
+	for _, line := range a.orphans {
+		findings = append(findings, Finding{
+			File:   relPath,
+			Line:   line,
+			Kind:   KindUnremovedTemp,
+			Detail: "os.CreateTemp/os.MkdirTemp result is discarded without binding; the temporary resource leaks and cannot be cleaned (use defer os.Remove/os.RemoveAll or bind and rename it)",
+		})
+	}
+	for _, res := range a.bindings {
+		if a.cleaned[res.pos] || a.escaped[res.pos] {
+			continue
+		}
+		word := "temporary file"
+		if res.kind == "dir" {
+			word = "temporary directory"
+		}
+		findings = append(findings, Finding{
+			File: relPath,
+			Line: res.line,
+			Kind: KindUnremovedTemp,
+			Detail: fmt.Sprintf("os.%s bound to %q is neither removed/renamed nor escaped in this function; %s leaks after the function returns (use defer os.Remove/os.RemoveAll, os.Rename, or transfer ownership)",
+				tempGuardCreateName(res.kind), res.name, word),
+		})
+	}
+	sort.Slice(findings, func(i, j int) bool {
+		if findings[i].Line != findings[j].Line {
+			return findings[i].Line < findings[j].Line
+		}
+		return findings[i].Kind < findings[j].Kind
+	})
+	return findings
+}
+
+func tempGuardCreateName(kind string) string {
+	if kind == "dir" {
+		return "MkdirTemp"
+	}
+	return "CreateTemp"
+}
+
+func tempGuardNameCallReceiver(expr ast.Expr) *ast.Ident {
+	if call, ok := expr.(*ast.CallExpr); ok {
+		if sel, ok := call.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "Name" {
+			if id, ok := sel.X.(*ast.Ident); ok {
+				return id
+			}
+		}
+	}
+	if sel, ok := expr.(*ast.SelectorExpr); ok && sel.Sel.Name == "Name" {
+		if id, ok := sel.X.(*ast.Ident); ok {
+			return id
+		}
+	}
+	return nil
+}
+
+func tempGuardRHSAt(stmt *ast.AssignStmt, i int) ast.Expr {
+	if i < len(stmt.Rhs) {
+		return stmt.Rhs[i]
+	}
+	if len(stmt.Rhs) == 1 {
+		return stmt.Rhs[0]
+	}
+	return nil
+}
+
+func tempGuardIsCreatorCall(expr ast.Expr, ctx *tempGuardFileCtx) bool {
+	call, ok := expr.(*ast.CallExpr)
+	if !ok {
+		return false
+	}
+	name, isOS := ctx.osCall(call)
+	return isOS && (name == "CreateTemp" || name == "MkdirTemp")
+}
+
+// tempGuardRawLHS returns the raw LHS identifiers of an assignment/value spec
+// wrapping the creator call, preserving positions (the first LHS may be a
+// field selector rather than an identifier).
+func tempGuardRawLHS(call *ast.CallExpr, ctx *tempGuardFileCtx) ([]ast.Expr, bool) {
+	parent := ctx.parent[call]
+	for parent != nil {
+		switch p := parent.(type) {
+		case *ast.AssignStmt:
+			for _, rhs := range p.Rhs {
+				if rhs == call {
+					return p.Lhs, true
+				}
+			}
+			return nil, false
+		case *ast.ValueSpec:
+			for _, val := range p.Values {
+				if val == call {
+					out := make([]ast.Expr, len(p.Names))
+					for i, name := range p.Names {
+						out[i] = name
+					}
+					return out, true
+				}
+			}
+			return nil, false
+		case *ast.ExprStmt:
+			return nil, false
+		}
+		parent = ctx.parent[parent]
+	}
+	return nil, false
+}
+
+func tempGuardIsStoreTarget(expr ast.Expr) bool {
+	switch expr.(type) {
+	case *ast.SelectorExpr, *ast.IndexExpr, *ast.IndexListExpr:
+		return true
+	}
+	return false
+}
+
+// tempGuardParentIsReturn reports whether call is directly returned without
+// an assignment (e.g. return os.CreateTemp(...)).
+func tempGuardParentIsReturn(call *ast.CallExpr, ctx *tempGuardFileCtx) bool {
+	for parent := ctx.parent[call]; parent != nil; parent = ctx.parent[parent] {
+		switch parent.(type) {
+		case *ast.ReturnStmt:
+			return true
+		case *ast.AssignStmt, *ast.ValueSpec, *ast.ExprStmt:
+			return false
+		}
+	}
+	return false
+}
+
+// bindingAt returns the resource bound by the creator call at pos.
+func (a *tempGuardLeakAnalysis) bindingAt(pos token.Pos) *tempGuardResource {
+	for _, res := range a.bindings {
+		if res.pos == pos {
+			return res
+		}
+	}
+	return nil
+}
+
+// resolveIdent finds the latest binding/alias visible at useNode whose
+// declaration precedes the identifier use.
+func (a *tempGuardLeakAnalysis) resolveIdent(id *ast.Ident, node ast.Node) *tempGuardResource {
+	usePos := id.Pos()
+	for _, scope := range a.ctx.scopeChain(node) {
+		// Latest resource bound directly in this scope before use.
+		var best *tempGuardResource
+		for _, res := range a.bindings {
+			if res.scope == scope && res.name == id.Name && res.pos < usePos {
+				if best == nil || res.pos > best.pos {
+					best = res
+				}
+			}
+		}
+		if best != nil {
+			return best
+		}
+		var bestAlias *tempGuardAlias
+		for i := range a.aliases {
+			al := &a.aliases[i]
+			if al.scope == scope && al.name == id.Name && al.pos < usePos {
+				if bestAlias == nil || al.pos > bestAlias.pos {
+					bestAlias = al
+				}
+			}
+		}
+		if bestAlias != nil {
+			return bestAlias.res
+		}
+	}
+	return nil
+}
+
+func (a *tempGuardLeakAnalysis) resolveExpr(expr ast.Expr, node ast.Node) *tempGuardResource {
+	switch e := expr.(type) {
+	case *ast.Ident:
+		return a.resolveIdent(e, node)
+	case *ast.SelectorExpr:
+		if e.Sel.Name == "Name" {
+			if id, ok := e.X.(*ast.Ident); ok {
+				return a.resolveIdent(id, node)
+			}
+		}
+	case *ast.CallExpr:
+		if id := tempGuardNameCallReceiver(e); id != nil {
+			return a.resolveIdent(id, node)
+		}
+	}
+	return nil
+}
+
+func (a *tempGuardLeakAnalysis) sameResource(receiver *ast.Ident, res *tempGuardResource, node ast.Node) bool {
+	got := a.resolveIdent(receiver, node)
+	return got != nil && got.pos == res.pos
+}
+
+func (a *tempGuardLeakAnalysis) addCarrier(name string, pos token.Pos) {
+	if a.carriers[name] == nil {
+		a.carriers[name] = map[token.Pos]bool{}
+	}
+	a.carriers[name][pos] = true
+}
+
+// expressionResources collects every resource referenced directly or stored
+// in a local carrier anywhere within expr (including constructor calls and
+// composite literals).
+func (a *tempGuardLeakAnalysis) expressionResources(expr ast.Expr, node ast.Node) []*tempGuardResource {
+	var out []*tempGuardResource
+	seen := map[token.Pos]bool{}
+	add := func(res *tempGuardResource) {
+		if res != nil && !seen[res.pos] {
+			seen[res.pos] = true
+			out = append(out, res)
+		}
+	}
+	ast.Inspect(expr, func(n ast.Node) bool {
+		switch e := n.(type) {
+		case *ast.Ident:
+			add(a.resolveIdent(e, node))
+			for _, root := range a.carrierRoots(e) {
+				for pos := range a.carriers[root] {
+					add(a.bindingAt(pos))
+				}
+			}
+		case *ast.SelectorExpr:
+			if e.Sel.Name == "Name" {
+				if id, ok := e.X.(*ast.Ident); ok {
+					add(a.resolveIdent(id, node))
+				}
+			}
+		case *ast.CallExpr:
+			if id := tempGuardNameCallReceiver(e); id != nil {
+				add(a.resolveIdent(id, node))
+			}
+		}
+		return true
+	})
+	return out
+}
+
+// carrierRoots returns the root local identifier names for path expressions
+// such as cur.path, chunks[i].path or tail.path.
+func (a *tempGuardLeakAnalysis) carrierRoots(expr ast.Expr) []string {
+	var roots []string
+	switch e := expr.(type) {
+	case *ast.Ident:
+		roots = append(roots, e.Name)
+	case *ast.SelectorExpr:
+		switch x := e.X.(type) {
+		case *ast.Ident:
+			roots = append(roots, x.Name)
+		case *ast.IndexExpr:
+			if id, ok := x.X.(*ast.Ident); ok {
+				roots = append(roots, id.Name)
+			}
+		}
+	case *ast.IndexExpr:
+		if id, ok := e.X.(*ast.Ident); ok {
+			roots = append(roots, id.Name)
+		}
+	}
+	return roots
+}
+
+// isNonLocalSlice reports whether an append target is owned outside the
+// analyzed function: a parameter/result/receiver (declared on the FuncDecl or
+// FuncLit scope) or a package-level variable (no function-scope declaration).
+// Body-local declarations live in a block/statement scope and are local.
+func (a *tempGuardLeakAnalysis) isNonLocalSlice(id *ast.Ident) bool {
+	scope := a.ctx.declarationScope(id.Name, id, id.Pos())
+	if scope == nil {
+		return true
+	}
+	switch scope.(type) {
+	case *ast.FuncDecl, *ast.FuncLit:
+		return true
+	default:
+		return false
+	}
+}
+
+// carrierResources returns every resource stored in a carrier root named by
+// expr (e.g. s for `return s`, cur for cur.path, chunks for chunks[i].path).
+func (a *tempGuardLeakAnalysis) carrierResources(expr ast.Expr) []*tempGuardResource {
+	var out []*tempGuardResource
+	seen := map[token.Pos]bool{}
+	for _, root := range a.carrierRoots(expr) {
+		for pos := range a.carriers[root] {
+			if res := a.bindingAt(pos); res != nil && !seen[pos] {
+				seen[pos] = true
+				out = append(out, res)
+			}
+		}
+	}
+	return out
+}
+
+// references resolves a direct handle/path reference plus any resources held
+// in a carrier root referenced by expr.
+func (a *tempGuardLeakAnalysis) references(expr ast.Expr, node ast.Node) []*tempGuardResource {
+	var out []*tempGuardResource
+	seen := map[token.Pos]bool{}
+	add := func(res *tempGuardResource) {
+		if res != nil && !seen[res.pos] {
+			seen[res.pos] = true
+			out = append(out, res)
+		}
+	}
+	add(a.resolveExpr(expr, node))
+	for _, res := range a.carrierResources(expr) {
+		add(res)
+	}
+	return out
+}
+
+// cleanupResources resolves a Remove/RemoveAll/Rename path argument, which may
+// be a direct name or a field/index carrier such as cur.path.
+func (a *tempGuardLeakAnalysis) cleanupResources(expr ast.Expr, node ast.Node) []*tempGuardResource {
+	return a.references(expr, node)
+}
+
+// returnResources collects resources directly returned or nested inside a
+// returned composite/pointer/index expression, including resources carried
+// by a local struct/slice (e.g. `s := &S{f: f}; return s`), but does not
+// descend into call arguments (callee provenance handles those).
+func (a *tempGuardLeakAnalysis) returnResources(expr ast.Expr, node ast.Node) []*tempGuardResource {
+	var out []*tempGuardResource
+	seen := map[token.Pos]bool{}
+	add := func(res *tempGuardResource) {
+		if res != nil && !seen[res.pos] {
+			seen[res.pos] = true
+			out = append(out, res)
+		}
+	}
+	ast.Inspect(expr, func(n ast.Node) bool {
+		switch e := n.(type) {
+		case *ast.CallExpr:
+			return false // handled by call-argument escape logic
+		case *ast.Ident:
+			add(a.resolveIdent(e, node))
+			for _, res := range a.carrierResources(e) {
+				add(res)
+			}
+		case *ast.SelectorExpr:
+			if e.Sel.Name == "Name" {
+				if id, ok := e.X.(*ast.Ident); ok {
+					add(a.resolveIdent(id, node))
+				}
+			}
+			for _, res := range a.carrierResources(e) {
+				add(res)
+			}
+		}
+		return true
+	})
+	return out
+}
+
+// deepResources finds every resource reference anywhere inside an expression,
+// including constructor call arguments, composite literals and carrier roots
+// (used when the whole value is stored into a field/index/global).
+func (a *tempGuardLeakAnalysis) deepResources(expr ast.Expr, node ast.Node) []*tempGuardResource {
+	var out []*tempGuardResource
+	seen := map[token.Pos]bool{}
+	add := func(res *tempGuardResource) {
+		if res != nil && !seen[res.pos] {
+			seen[res.pos] = true
+			out = append(out, res)
+		}
+	}
+	ast.Inspect(expr, func(n ast.Node) bool {
+		switch e := n.(type) {
+		case *ast.Ident:
+			add(a.resolveIdent(e, node))
+			for _, res := range a.carrierResources(e) {
+				add(res)
+			}
+		case *ast.SelectorExpr:
+			if e.Sel.Name == "Name" {
+				if id, ok := e.X.(*ast.Ident); ok {
+					add(a.resolveIdent(id, node))
+				}
+			}
+			for _, res := range a.carrierResources(e) {
+				add(res)
+			}
+		}
+		return true
+	})
+	return out
+}
+
+// ScanTempGuardFile parses a single Go source buffer and returns every
+// temporary-file security finding.
+func ScanTempGuardFile(relPath string, src []byte) ([]Finding, error) {
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, relPath, src, 0)
+	if err != nil {
+		return nil, fmt.Errorf("parse %s: %w", relPath, err)
+	}
+	info := tempGuardParseImports(file)
+	if len(info.osAliases) == 0 && !info.dotOS {
+		return nil, nil
+	}
+	consts := tempGuardNewConstEval(tempGuardFileConstEntries(file, info))
+	ctx := tempGuardBuildCtx(file, info, consts)
+	return tempGuardScanParsedFile(fset, relPath, file, ctx), nil
+}
+
+func tempGuardScanParsedFile(fset *token.FileSet, relPath string, file *ast.File, ctx *tempGuardFileCtx) []Finding {
+	var findings []Finding
+
+	for _, decl := range file.Decls {
+		gen, ok := decl.(*ast.GenDecl)
+		if !ok || gen.Tok != token.VAR {
+			continue
+		}
+		for _, spec := range gen.Specs {
+			vs, ok := spec.(*ast.ValueSpec)
+			if !ok {
+				continue
+			}
+			for _, val := range vs.Values {
+				findings = append(findings, tempGuardScanSinkCalls(fset, relPath, val, ctx)...)
+			}
+		}
+	}
+
+	for _, decl := range file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Body == nil {
+			continue
+		}
+		findings = append(findings, tempGuardScanSinkCalls(fset, relPath, fn.Body, ctx)...)
+		findings = append(findings, tempGuardAnalyzeLeak(fset, relPath, fn, ctx)...)
+	}
+
+	sort.Slice(findings, func(i, j int) bool {
+		if findings[i].Line != findings[j].Line {
+			return findings[i].Line < findings[j].Line
+		}
+		if findings[i].Kind != findings[j].Kind {
+			return findings[i].Kind < findings[j].Kind
+		}
+		return findings[i].Detail < findings[j].Detail
+	})
+	return findings
+}
+
+// tempGuardScanSinkCalls walks node and reports predictable-temp-path sinks.
+func tempGuardScanSinkCalls(fset *token.FileSet, relPath string, node ast.Node, ctx *tempGuardFileCtx) []Finding {
+	var findings []Finding
+	ast.Inspect(node, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		name, isOS := ctx.osCall(call)
+		if !isOS {
+			return true
+		}
+		sink, ok := tempGuardSinks[name]
+		if !ok || sink.pathIdx >= len(call.Args) {
+			return true
+		}
+		pathArg := call.Args[sink.pathIdx]
+		if !ctx.pathTainted(pathArg, call, 0) {
+			return true
+		}
+		if name == "OpenFile" && sink.flagsIdx < len(call.Args) {
+			risk, known := ctx.flagsRisk(call.Args[sink.flagsIdx], call, 0)
+			if known && !risk {
+				// Fully resolved pure O_RDONLY: no create/write on the path.
+				return true
+			}
+			// Unknown or write/create flags are reported conservatively.
+		}
+		findings = append(findings, Finding{
+			File: relPath,
+			Line: fset.Position(call.Pos()).Line,
+			Kind: KindPredictableTempPath,
+			Detail: fmt.Sprintf("%s(%s) writes/creates at a predictable shared temporary path; use os.MkdirTemp/os.CreateTemp or a private extension data directory",
+				name, tempGuardExprSource(pathArg)),
+		})
+		return true
+	})
+	return findings
+}
+
+func tempGuardExprSource(expr ast.Expr) string {
+	switch e := expr.(type) {
+	case *ast.BasicLit:
+		return e.Value
+	case *ast.Ident:
+		return e.Name
+	case *ast.CallExpr:
+		if name := tempGuardCallName(e); name != "" {
+			return name + "(...)"
+		}
+		return "path expression"
+	case *ast.BinaryExpr:
+		return "path concatenation"
+	}
+	return "path expression"
+}
+
+func tempGuardCallName(call *ast.CallExpr) string {
+	switch f := call.Fun.(type) {
+	case *ast.SelectorExpr:
+		if id, ok := f.X.(*ast.Ident); ok {
+			return id.Name + "." + f.Sel.Name
+		}
+		return f.Sel.Name
+	case *ast.Ident:
+		return f.Name
+	}
+	return ""
+}
+
+// ScanTempGuardExtensionsDir walks repoRoot/extensions and returns findings
+// for all non-test Go files. Package-level constants in the same directory
+// and package are shared for path/flag resolution.
+func ScanTempGuardExtensionsDir(repoRoot string) ([]Finding, int, error) {
+	extRoot := filepath.Join(repoRoot, "extensions")
+
+	type parsed struct {
+		rel  string
+		dir  string
+		pkg  string
+		file *ast.File
+		fset *token.FileSet
+	}
+	var files []parsed
+	checked := 0
+
+	err := filepath.WalkDir(extRoot, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() {
+			if skipDirs[d.Name()] {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		name := d.Name()
+		if !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			return nil
+		}
+		rel, err := filepath.Rel(repoRoot, p)
+		if err != nil {
+			return err
+		}
+		rel = filepath.ToSlash(rel)
+		src, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		fset := token.NewFileSet()
+		file, err := parser.ParseFile(fset, rel, src, 0)
+		if err != nil {
+			return fmt.Errorf("parse %s: %w", rel, err)
+		}
+		checked++
+		files = append(files, parsed{
+			rel:  rel,
+			dir:  filepath.ToSlash(filepath.Dir(rel)),
+			pkg:  file.Name.Name,
+			file: file,
+			fset: fset,
+		})
+		return nil
+	})
+	if err != nil {
+		return nil, checked, err
+	}
+
+	type pkgKey struct{ dir, pkg string }
+	constEntries := map[pkgKey]map[string]tempGuardConstEntry{}
+	for _, pf := range files {
+		key := pkgKey{pf.dir, pf.pkg}
+		if constEntries[key] == nil {
+			constEntries[key] = map[string]tempGuardConstEntry{}
+		}
+		info := tempGuardParseImports(pf.file)
+		for name, expr := range tempGuardFileConstExprs(pf.file) {
+			if _, exists := constEntries[key][name]; !exists {
+				constEntries[key][name] = tempGuardConstEntry{expr: expr, info: info}
+			}
+		}
+	}
+
+	var findings []Finding
+	for _, pf := range files {
+		key := pkgKey{pf.dir, pf.pkg}
+		consts := tempGuardNewConstEval(constEntries[key])
+		info := tempGuardParseImports(pf.file)
+		if len(info.osAliases) == 0 && !info.dotOS {
+			continue
+		}
+		ctx := tempGuardBuildCtx(pf.file, info, consts)
+		findings = append(findings, tempGuardScanParsedFile(pf.fset, pf.rel, pf.file, ctx)...)
+	}
+
+	sort.Slice(findings, func(i, j int) bool {
+		if findings[i].File != findings[j].File {
+			return findings[i].File < findings[j].File
+		}
+		if findings[i].Line != findings[j].Line {
+			return findings[i].Line < findings[j].Line
+		}
+		if findings[i].Kind != findings[j].Kind {
+			return findings[i].Kind < findings[j].Kind
+		}
+		return findings[i].Detail < findings[j].Detail
+	})
+	return findings, checked, nil
+}
+
+// tempGuardEvaluateBaseline compares findings against the shrink-only
+// baseline. Over-baseline files block; files that improved below baseline
+// also block until the baseline is tightened.
+func tempGuardEvaluateBaseline(findings []Finding, baseline map[string]int) []string {
+	actual := CountByFile(findings)
+	byFile := map[string][]Finding{}
+	for _, f := range findings {
+		byFile[f.File] = append(byFile[f.File], f)
+	}
+
+	seen := map[string]bool{}
+	var files []string
+	for f := range actual {
+		seen[f] = true
+		files = append(files, f)
+	}
+	for f := range baseline {
+		if !seen[f] {
+			files = append(files, f)
+		}
+	}
+	sort.Strings(files)
+
+	var problems []string
+	for _, file := range files {
+		got := actual[file]
+		limit := baseline[file]
+		switch {
+		case got > limit:
+			var details []string
+			for _, f := range byFile[file] {
+				details = append(details, f.String())
+			}
+			problems = append(problems, fmt.Sprintf(
+				"%s: found %d insecure temporary-file finding(s), baseline allows %d (%s); prefer CreateTemp/MkdirTemp or a private data directory and always clean up temp resources",
+				file, got, limit, strings.Join(details, "; "),
+			))
+		case got < limit:
+			problems = append(problems, fmt.Sprintf(
+				"%s: improved below baseline (%d -> %d); tighten %s with UPDATE_TEMPGUARD_BASELINE=1 go -C tools test ./httpguard",
+				file, limit, got, TempGuardBaselineFilename,
+			))
+		}
+	}
+	return problems
+}
