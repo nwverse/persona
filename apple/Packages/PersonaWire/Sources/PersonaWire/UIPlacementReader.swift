@@ -5,6 +5,7 @@ import Observation
 public struct UIPlacementHello: Decodable, Sendable {
     public static let feature = "ui_placements_v1"
     public static let entryPresentationFeature = "ui_placements_entry_presentation_v1"
+    public static let resolvedFeature = "ui_placements_resolved_v1"
     public static let invalidationType = "ui_placements_changed"
     public static let path = "/api/v1/navigation/placements"
 
@@ -20,6 +21,9 @@ public struct UIPlacementHello: Decodable, Sendable {
     public let owner: UIPlacementOwnerRef?
     public let advertisesPlacements: Bool
     public let publicView: String?
+    /// True only when both `ui_placements_entry_presentation_v1` and `ui_placements_resolved_v1` are advertised
+    /// (`?resolved=<host>` may only be sent alongside `?view=ui_placements_entry_presentation_v1`).
+    public let advertisesResolved: Bool
     public var canRead: Bool { owner != nil && advertisesPlacements }
 
     public init(features: [String], owner: UIPlacementOwnerRef?) {
@@ -28,6 +32,7 @@ public struct UIPlacementHello: Decodable, Sendable {
         }
         advertisesPlacements = features.contains(Self.feature)
         publicView = advertisesPlacements && features.contains(Self.entryPresentationFeature) ? Self.entryPresentationFeature : nil
+        advertisesResolved = publicView != nil && features.contains(Self.resolvedFeature)
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -147,6 +152,8 @@ public final class UIPlacementReader {
     /// The whole-layout recommendation diff for every registered region in this client's scope. Derived from the
     /// current snapshot by the pure planner; unavailable before a snapshot or on older Hubs without a digest.
     public private(set) var recommendationUpdatePlan: UIPlacementRecommendationPlan
+    /// Server-resolved layout buckets for this host, present when negotiated via `?resolved=<host>`.
+    public private(set) var resolvedBuckets: [UIPlacementResolvedBucket] = []
     private var projections: [UIPlacementRegionID: UIPlacementProjection] = [:]
     @ObservationIgnored public var onProjectionChanged: (() -> Void)?
     @ObservationIgnored public var onEditorChanged: (() -> Void)?
@@ -174,6 +181,7 @@ public final class UIPlacementReader {
     @ObservationIgnored private var write: Write?
     @ObservationIgnored private var canRead = false
     @ObservationIgnored private var entryPresentation = false
+    @ObservationIgnored private var resolvedNegotiated = false
     @ObservationIgnored private var refresh: Task<Void, Never>?
     @ObservationIgnored private var save: Task<CommitOutcome, Never>?
     @ObservationIgnored private var generation = 0
@@ -206,6 +214,14 @@ public final class UIPlacementReader {
         hasCurrentProjection ? projection(in: region) : nil
     }
 
+    /// Returns the server-resolved bucket for `region` (and optional `mount`) in this reader's scope when available.
+    public func resolvedBucket(in region: UIPlacementRegionID,
+                               mount: UIPlacementMountID? = nil) -> UIPlacementResolvedBucket? {
+        resolvedBuckets.first {
+            $0.scope.rawValue == scope.rawValue && $0.regionId == region && $0.mount == mount
+        }
+    }
+
     @discardableResult
     public func hello(_ hello: UIPlacementHello, privateManager: UIPlacementManagerID? = nil,
                       write: Write? = nil, read: @escaping Read) -> Task<Void, Never>? {
@@ -220,8 +236,10 @@ public final class UIPlacementReader {
         refresh?.cancel()
         // An answer or pending save for a different view cannot be reused after a downgrade.
         let presentation = privateManager == nil && hello.publicView != nil
-        if owner != target || presentation != entryPresentation { reset() }
+        let resolved = privateManager == nil && hello.advertisesResolved
+        if owner != target || presentation != entryPresentation || resolved != resolvedNegotiated { reset() }
         entryPresentation = presentation
+        resolvedNegotiated = resolved
         owner = target
         self.read = owner == nil ? nil : read
         self.write = owner == nil ? nil : write
@@ -266,6 +284,7 @@ public final class UIPlacementReader {
         write = nil
         canRead = false
         entryPresentation = false
+        resolvedNegotiated = false
         pendingRevisions.removeAll()
         readAfterSave = false
         feedback = nil
@@ -624,6 +643,9 @@ public final class UIPlacementReader {
         if presetsChanged { self.presets = presets }
         let undoChanged = protectedUndo != answer?.document.protectedUndo
         if undoChanged { protectedUndo = answer?.document.protectedUndo }
+        let nextResolved = answer?.document.resolved ?? []
+        let resolvedChanged = resolvedBuckets != nextResolved
+        if resolvedChanged { resolvedBuckets = nextResolved }
         let nextPlan = answer.map {
             UIPlacementProjection.planRecommendationUpdate(
                 layout: $0.document.layout, recommendation: $0.document.recommendation,
@@ -633,22 +655,28 @@ public final class UIPlacementReader {
         let planChanged = recommendationUpdatePlan != nextPlan
         if planChanged { recommendationUpdatePlan = nextPlan }
         let value = answer?.projections ?? [:]
-        if value != projections {
+        if value != projections || resolvedChanged {
             projections = value
             onProjectionChanged?()
         }
-        if presetsChanged || undoChanged || planChanged { onEditorChanged?() }
+        if presetsChanged || undoChanged || planChanged || resolvedChanged { onEditorChanged?() }
     }
 
     private struct Document: Decodable, Sendable {
         let layout: UIPlacementLayout
         let recommendation: UIPlacementRecommendation
+        let effective: [UIPlacementBucket]?
+        let resolved: [UIPlacementResolvedBucket]?
         let protectedUndo: UIPlacementProtectedUndo?
 
         init(layout: UIPlacementLayout, recommendation: UIPlacementRecommendation,
+             effective: [UIPlacementBucket]? = nil,
+             resolved: [UIPlacementResolvedBucket]? = nil,
              protectedUndo: UIPlacementProtectedUndo? = nil) {
             self.layout = layout
             self.recommendation = recommendation
+            self.effective = effective
+            self.resolved = resolved
             // A stale marker never binds to a different revision.
             self.protectedUndo = protectedUndo.flatMap { $0.revision == layout.revision ? $0 : nil }
         }
@@ -656,6 +684,8 @@ public final class UIPlacementReader {
         enum CodingKeys: String, CodingKey {
             case layout
             case recommendation
+            case effective
+            case resolved
             case protectedUndo = "protected_undo"
         }
 
@@ -663,8 +693,11 @@ public final class UIPlacementReader {
             let c = try decoder.container(keyedBy: CodingKeys.self)
             let layout = try c.decode(UIPlacementLayout.self, forKey: .layout)
             let recommendation = try c.decode(UIPlacementRecommendation.self, forKey: .recommendation)
+            let effective: [UIPlacementBucket]? = try? c.decodeIfPresent([UIPlacementBucket].self, forKey: .effective)
+            let resolved: [UIPlacementResolvedBucket]? = try? c.decodeIfPresent([UIPlacementResolvedBucket].self, forKey: .resolved)
             let protectedUndo: UIPlacementProtectedUndo? = try? c.decodeIfPresent(UIPlacementProtectedUndo.self, forKey: .protectedUndo)
-            self.init(layout: layout, recommendation: recommendation, protectedUndo: protectedUndo)
+            self.init(layout: layout, recommendation: recommendation, effective: effective, resolved: resolved,
+                      protectedUndo: protectedUndo)
         }
     }
 
@@ -697,8 +730,31 @@ public final class UIPlacementReader {
         var projections: [UIPlacementRegionID: UIPlacementProjection] = [:]
         var entries: [UIPlacementRegionID: [UIPlacementID: UIPlacementProjection.EditEntry]] = [:]
         for region in regions {
-            let projection = UIPlacementProjection(layout: document.layout, recommendation: document.recommendation,
+            let projection: UIPlacementProjection
+            if let resolved = document.resolved?.first(where: {
+                $0.scope.rawValue == scope.rawValue && $0.regionId == region.id && $0.mount == nil
+            }) ?? document.resolved?.first(where: {
+                $0.scope.rawValue == scope.rawValue && $0.regionId == region.id
+            }) {
+                projection = UIPlacementProjection(resolved: resolved, layout: document.layout,
+                                                   recommendation: document.recommendation,
                                                    scope: scope, region: region, entryPresentation: entryPresentation)
+            } else if !region.released.isEmpty {
+                let effectiveBucket = document.effective?.first {
+                    $0.scope.rawValue == scope.rawValue && $0.regionId == region.id
+                } ?? UIPlacementProjection.effectiveBucket(from: document.layout, scope: scope, region: region)
+                let merged = UIPlacementProjection.mergeReleasedWithEffective(
+                    released: region.released, effective: effectiveBucket,
+                    overrides: document.layout.overrides.filter { $0.regionId == region.id },
+                    scope: scope, region: region, entryPresentation: entryPresentation
+                )
+                projection = UIPlacementProjection(resolved: merged, layout: document.layout,
+                                                   recommendation: document.recommendation,
+                                                   scope: scope, region: region, entryPresentation: entryPresentation)
+            } else {
+                projection = UIPlacementProjection(layout: document.layout, recommendation: document.recommendation,
+                                                   scope: scope, region: region, entryPresentation: entryPresentation)
+            }
             projections[region.id] = projection
             entries[region.id] = projection.editEntries(layout: document.layout, recommendation: document.recommendation,
                                                         scope: scope, region: region)
