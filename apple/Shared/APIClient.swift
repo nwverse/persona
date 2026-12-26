@@ -2766,6 +2766,16 @@ nonisolated struct APIClient: Sendable {
         var manager: String?
         /// The permission for new non-guest conversations without an explicit mode; existing conversations keep theirs.
         var defaultPermissionMode: String?
+        /// Unified global permission tier (`"default"`, `"acceptEdits"`, `"auto"`, `"bypassPermissions"`); nil from an older manager.
+        var permissionTier: String?
+        /// Whether the manager has an explicitly persisted unified permission tier; nil from older 3-tier or legacy managers.
+        var permissionTierExplicit: Bool?
+        /// Canonical global permission tiers advertised by the manager; nil from older 3-tier or intermediate 4-tier managers.
+        var permissionTiers: [String]?
+        /// Opt-in plain-language AI explanations for hard-to-summarize approval requests; nil from an older manager.
+        var approvalPlainExplain: Bool?
+        /// Whether Tier 1 internal reversible settings auto-approve; nil from an older manager.
+        var autoApproveReversibleSettings: Bool?
         // Settings › Assistant Profile › Agent Follow-Up (#7005; the web's Settings › Assistant, "Starting tasks" and
         // "Agent follow-up"): each the value in effect, nil from a hub without it, which hides its row.
         /// Start what the owner asked for in a chat right away (#2559). On by default.
@@ -2860,6 +2870,11 @@ nonisolated struct APIClient: Sendable {
         enum CodingKeys: String, CodingKey {
             case launcher, cwd, conversations, timezone, main, leaders, manager, dashboards, sidebar
             case defaultPermissionMode = "default_permission_mode"
+            case permissionTier = "permission_tier"
+            case permissionTierExplicit = "permission_tier_explicit"
+            case permissionTiers = "permission_tiers"
+            case approvalPlainExplain = "approval_plain_explain"
+            case autoApproveReversibleSettings = "auto_approve_reversible_settings"
             case agentCardSupervision = "agent_card_supervision"
             case agentCardsToOwner = "agent_cards_to_owner"
             case machineID = "machine_id", mainMachineID = "main_machine_id", notes = "notes_effective", mainTasksQuiet = "main_tasks_quiet"
@@ -3143,6 +3158,11 @@ nonisolated struct APIClient: Sendable {
         var meetingGlossary: [String]?
         var meetingTranscriptionExtension: String?
         var defaultPermissionMode: String?
+        /// Unified global permission tier (`"default"`, `"acceptEdits"`, `"auto"`, `"bypassPermissions"`).
+        /// Escalating to `"bypassPermissions"` requires `confirmAutonomous = true`.
+        var permissionTier: String?
+        /// Opt-in plain-language AI explanations for approval cards.
+        var approvalPlainExplain: Bool?
         var nextSuggestions: Bool?
         var startRequestedTasks: Bool?
         var taskWorkspacePreference: String?
@@ -3211,6 +3231,8 @@ nonisolated struct APIClient: Sendable {
             case meetingTranscriptionDefault = "meeting_transcription_default", meetingGlossary = "meeting_glossary"
             case meetingTranscriptionExtension = "meeting_transcription_extension"
             case defaultPermissionMode = "default_permission_mode"
+            case permissionTier = "permission_tier"
+            case approvalPlainExplain = "approval_plain_explain"
             case agentCardSupervision = "agent_card_supervision"
             case agentCardsToOwner = "agent_cards_to_owner"
             case nextSuggestions = "next_suggestions", kbTopics = "kb_topics"

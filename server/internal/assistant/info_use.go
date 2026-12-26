@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/ownconfig"
 	"github.com/nwverse/persona/server/internal/assistant/privacy"
+	"github.com/nwverse/persona/server/internal/assistant/sceneuse"
 )
 
 // What usage is told of a piece of information on its way somewhere (#13246, docs/assistant/health.md "Using
@@ -180,7 +181,7 @@ func (s *Service) exitUseTagged(ctx context.Context, text, sid, space string) (i
 func (s *Service) privacyDecide(ctx context.Context, text, sid, space string, boundary privacy.Boundary) (privacy.Verdict, infoUse) {
 	floor, known := s.trackFloor(ctx, space)
 	defaultConfirm := privacy.ConfirmNone()
-	if s.trackPolicy(ctx, space).ConfirmOutbound {
+	if s.trackPolicy(ctx, space).ConfirmsOutbound() {
 		defaultConfirm = privacy.ConfirmRequired()
 	}
 	if known && defaultConfirm == privacy.ConfirmNone() && boundary == privacy.BoundaryInside() {
@@ -198,7 +199,7 @@ func (s *Service) privacyDecide(ctx context.Context, text, sid, space string, bo
 		trackKnown = privacy.TrackRegistered()
 	}
 	tagConfirm := privacy.ConfirmNone()
-	if policyOf(info).ConfirmOutbound {
+	if usageTables.PolicyOf(info).ConfirmsOutbound() {
 		tagConfirm = privacy.ConfirmRequired()
 	}
 	verdict := privacy.Decide(
@@ -218,19 +219,19 @@ func infoTagClip(text string) string {
 }
 
 // exitPolicy is the policy of text leaving conversation sid of track space (exitUse).
-func (s *Service) exitPolicy(ctx context.Context, text, sid, space string) TrackPolicy {
-	return policyOf(s.exitUse(ctx, text, sid, space))
+func (s *Service) exitPolicy(ctx context.Context, text, sid, space string) sceneuse.TrackPolicy {
+	return usageTables.PolicyOf(s.exitUse(ctx, text, sid, space))
 }
 
 // exitRedacts: text leaving conversation sid of space is redacted on the way out (exitPolicy's Redact).
 func (s *Service) exitRedacts(ctx context.Context, text, sid, space string) bool {
-	return s.exitPolicy(ctx, text, sid, space).Redact
+	return s.exitPolicy(ctx, text, sid, space).Redacts()
 }
 
 // conversationPolicy is the policy of conversation sid as a whole (conversationUse). The extension side and the
 // main chat's reads still hide by track; they switch to this in the next step (#13246).
-func (s *Service) conversationPolicy(ctx context.Context, sid string) TrackPolicy {
-	return policyOf(s.conversationUse(ctx, sid))
+func (s *Service) conversationPolicy(ctx context.Context, sid string) sceneuse.TrackPolicy {
+	return usageTables.PolicyOf(s.conversationUse(ctx, sid))
 }
 
 // putConversationCategories attaches conversation sid's accumulated information categories to an assistant.send,

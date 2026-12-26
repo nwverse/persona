@@ -340018,6 +340018,535 @@
           }
         }
       }
+    },
+    "Permission level [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Permission level"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "権限レベル"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "权限等级"
+          }
+        }
+      }
+    },
+    "One global permission level for Agents and Assistant. Read-only tasks, passwords, sign-in forms, physical locks, and guest/inbox isolation always stay protected. [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "One global permission level for Agents and Assistant. Read-only tasks, passwords, sign-in forms, physical locks, and guest/inbox isolation always stay protected."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Agent とアシスタント全体に適用される単一のグローバル権限レベルです。読み取り専用タスク、パスワード、ログインフォーム、物理ロック、ゲスト／受信トレイ隔離は常に保護されます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "统一控制所有 Agent 与助手的全局权限等级。只读任务、密码与登录表单、物理门锁及访客/收件箱防注入边界始终强制保留。"
+          }
+        }
+      }
+    },
+    "Agents ask before editing files or running commands; Assistant proceeds step-by-step and confirms sensitive, reversible, outward, or irreversible actions. [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Agents ask before editing files or running commands; Assistant proceeds step-by-step and confirms sensitive, reversible, outward, or irreversible actions."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Agent はファイル編集やコマンド実行の前に確認し、アシスタントは手順に沿って進め、機密操作・可逆設定・外部送信・不可逆操作の前に確認します。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Agent 改文件和执行命令前均按规则向你确认；助手按步骤推进，敏感操作、可逆设置、外发与不可逆操作均需确认。"
+          }
+        }
+      }
+    },
+    "Agents automatically allow file edits while still asking before running commands (engines without Auto accept edits fall back safely to Ask per request); Assistant keeps step-by-step confirmations. [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Agents automatically allow file edits while still asking before running commands (engines without Auto accept edits fall back safely to Ask per request); Assistant keeps step-by-step confirmations."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Agent はファイル編集を自動で許可し、コマンド実行の前に引き続き確認します（非対応エンジンは安全にリクエストごとの確認へフォールバック）。アシスタントは手順どおり確認を続けます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Agent 自动允许编辑文件，执行命令前仍会向你确认（不支持「允许编辑」的引擎会安全回退到「逐项确认」）；助手保持按步骤推进并确认可逆设置、外发与不可逆操作。"
+          }
+        }
+      }
+    },
+    "Agents evaluate risk and auto-approve safe operations (engines without Auto-review fall back safely to Ask per request); Assistant auto-approves low-risk internal reversible settings while still confirming outward, irreversible, and login/credential actions. [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Agents evaluate risk and auto-approve safe operations (engines without Auto-review fall back safely to Ask per request); Assistant auto-approves low-risk internal reversible settings while still confirming outward, irreversible, and login/credential actions."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Agent がリスクを評価して安全な操作を自動許可します（自動レビュー非対応エンジンは安全にリクエストごとの確認へフォールバック）。アシスタントは低リスクな内部可逆設定を自動許可し、外部送信・不可逆・ログイン資格情報は確認します。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Agent 自动评估风险并放行安全操作（不支持自动审批的引擎会安全回退到逐项确认）；助手自动放行低风险内部可逆设置，外发、不可逆及密码登录仍需确认。"
+          }
+        }
+      }
+    },
+    "Agents edit files and run commands without prompts, and Assistant enters high-autonomy mode. Passwords, sign-in forms, physical locks, read-only tasks, and untrusted-origin boundaries remain enforced. [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Agents edit files and run commands without prompts, and Assistant enters high-autonomy mode. Passwords, sign-in forms, physical locks, read-only tasks, and untrusted-origin boundaries remain enforced."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Agent は確認なしでファイル編集とコマンド実行を行い、アシスタントも高自律モードになります。パスワード、ログインフォーム、物理ロック、読み取り専用タスク、外部入力の隔離境界は維持されます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Agent 编辑文件和执行命令全部免确认直接执行，助手同步进入高自主模式。密码、登录表单、物理门锁、只读任务及外部来源防注入边界仍强制生效。"
+          }
+        }
+      }
+    },
+    "Not yet saved to this assistant. Legacy launcher defaults (such as Cursor) may still apply until you save a level. [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Not yet saved to this assistant. Legacy launcher defaults (such as Cursor) may still apply until you save a level."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "まだこのアシスタントに保存されていません。保存するまでは Cursor などの従来のランチャー既定が適用される場合があります。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "尚未保存全局权限等级；保存前，旧启动器默认配置（如 Cursor）可能仍按原规则生效。"
+          }
+        }
+      }
+    },
+    "Apply %@ [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apply %@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "「%@」を適用"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "应用「%@」"
+          }
+        }
+      }
+    },
+    "Permission level saved [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Permission level saved"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "権限レベルを保存しました"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已保存权限等级"
+          }
+        }
+      }
+    },
+    "The assistant did not confirm the permission level. Reload and try again. [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The assistant did not confirm the permission level. Reload and try again."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "アシスタントが権限レベルの変更を確認できませんでした。再読み込みしてやり直してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "助手未确认这次权限等级更改，请重新加载后再试。"
+          }
+        }
+      }
+    },
+    "Enable Full access? [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Enable Full access?"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "フルアクセスを有効にしますか？"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "开启「完全访问」？"
+          }
+        }
+      }
+    },
+    "Enable Full access [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Enable Full access"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "フルアクセスを有効にする"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "开启完全访问"
+          }
+        }
+      }
+    },
+    "Agents will edit files and run commands without confirmation prompts, and Assistant will handle most task decisions automatically. [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Agents will edit files and run commands without confirmation prompts, and Assistant will handle most task decisions automatically."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Agent は確認なしでファイル編集とコマンド実行を行い、アシスタントもほとんどのタスク判断を自動で進めます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Agent 将免确认编辑文件和执行命令，助手也会自动推进大多数任务决策。"
+          }
+        }
+      }
+    },
+    "• Passwords, sign-in forms, 2FA challenges, and physical locks always require your confirmation. [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "• Passwords, sign-in forms, 2FA challenges, and physical locks always require your confirmation."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "• パスワード、ログインフォーム、二段階認証、物理ロックは常に本人の確認が必要です。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "• 密码、登录表单、二次验证和物理门锁仍始终需要你本人确认。"
+          }
+        }
+      }
+    },
+    "• Read-only tasks, guest/inbox isolation, and anti-self-escalation checks stay enforced. [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "• Read-only tasks, guest/inbox isolation, and anti-self-escalation checks stay enforced."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "• 読み取り専用タスク、ゲスト／受信トレイ隔離、自己昇格防止ガードは維持されます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "• 只读任务限制、访客/收件箱隔离和防自升级守卫保持强制生效。"
+          }
+        }
+      }
+    },
+    "• You can switch back to Ask per request, Auto accept edits, or Auto-review anytime. [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "• You can switch back to Ask per request, Auto accept edits, or Auto-review anytime."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "• いつでも「リクエストごとに確認」「編集を自動承認」「自動レビュー」に戻せます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "• 你可以随时切回「逐项确认」「允许编辑」或「自动审批」。"
+          }
+        }
+      }
+    },
+    "Enabling Full access requires explicit confirmation. [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Enabling Full access requires explicit confirmation."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "フルアクセスを有効にするには明示的な確認が必要です。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "开启「完全访问」需要显式确认。"
+          }
+        }
+      }
+    },
+    "Managed by Permission level in Settings → Permissions [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Managed by Permission level in Settings → Permissions"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "「設定 → 権限」の権限レベルで一元管理されています"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已统一由「设置 → 权限」中的权限等级控制"
+          }
+        }
+      }
+    },
+    "Follows your global Permission level in Settings → Permissions (Auto-review maps safely to Ask per request on Cursor). [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Follows your global Permission level in Settings → Permissions (Auto-review maps safely to Ask per request on Cursor)."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "「設定 → 権限」のグローバル権限レベルに従います（Cursor は自動レビュー非対応のため安全にリクエストごとの確認へフォールバックします）。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "跟随「设置 → 权限」中的全局权限等级（Cursor 原生支持「逐项确认」「允许编辑」「完全访问」，「自动审批」安全回退为「逐项确认」）。"
+          }
+        }
+      }
+    },
+    "Open tool approval settings [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open tool approval settings"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ツール承認設定を開く"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "前往工具审批设置"
+          }
+        }
+      }
+    },
+    "AI explanations for approvals [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "AI explanations for approvals"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "承認リクエストのAI解説"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "AI 辅助解读审批"
+          }
+        }
+      }
+    },
+    "For requests that are hard to summarize, send the tool name and arguments to your Sorting model for an explanation. [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "For requests that are hard to summarize, send the tool name and arguments to your Sorting model for an explanation."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "要約が難しいリクエストでは、ツール名と引数を設定済みの振り分けモデルに送って解説を生成します。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "对于难以概括的审批，将工具名称和参数发给你配置的分拣模型辅助解读。"
+          }
+        }
+      }
+    },
+    "Safety & approvals [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Safety & approvals"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "安全と承認"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "安全与审批"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

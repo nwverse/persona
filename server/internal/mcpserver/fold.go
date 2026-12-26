@@ -417,7 +417,7 @@ func foldSearchRoute(ctx context.Context, rawArgs json.RawMessage, alias bool) f
 	}
 	searched := st
 	if len(in.Names) > 0 || strings.TrimSpace(in.Query) != "" {
-		searched = withSearchableCore(st, snap.Tools)
+		searched = withSearchableCore(st, snap.direct())
 	}
 	result := renderFoldSearch(searched, in.Query, in.Names, in.Limit, compact)
 	stageSearch(ctx, result, snap.SOTA != nil)
@@ -695,7 +695,7 @@ func foldCallRoute(ctx context.Context, metaName string, rawArgs json.RawMessage
 				inner+" is a discovery or dispatch meta-tool and cannot be invoked through persona_tool_call; call it directly.", true))}
 		}
 		if hasAdvertisedTool(snap.Tools, inner) {
-			return foldRoute{matched: true, inner: inner, args: innerArgs, schema: advertisedSchema(snap.Tools, inner), via: assistantwire.MCPCallViaFold,
+			return foldRoute{matched: true, inner: inner, args: innerArgs, schema: advertisedSchema(snap.direct(), inner), via: assistantwire.MCPCallViaFold,
 				compactSurface: snap.SOTA != nil}
 		}
 		return foldRoute{matched: true, answer: toolResult(proto.TextResult(
@@ -704,7 +704,7 @@ func foldCallRoute(ctx context.Context, metaName string, rawArgs json.RawMessage
 	if inner == "" {
 		searched := st
 		if strings.TrimSpace(env.Query) != "" {
-			searched = withSearchableCore(st, snap.Tools)
+			searched = withSearchableCore(st, snap.direct())
 		}
 		result := renderFoldSearch(searched, env.Query, nil, 0, true)
 		stageSearch(ctx, result, snap.SOTA != nil)
@@ -722,7 +722,7 @@ func foldCallRoute(ctx context.Context, metaName string, rawArgs json.RawMessage
 			inner+" is a core tool advertised directly in tools/list; call "+inner+" directly instead of through persona_tool_call. "+
 				"Search results mark it \"direct\": true; a wrapper retry is refused again.", true))}
 	} else if st.core[inner] {
-		return foldRoute{matched: true, inner: inner, args: innerArgs, schema: advertisedSchema(snap.Tools, inner), via: assistantwire.MCPCallViaFold,
+		return foldRoute{matched: true, inner: inner, args: innerArgs, schema: advertisedSchema(snap.direct(), inner), via: assistantwire.MCPCallViaFold,
 			compactSurface: snap.SOTA != nil}
 	}
 	// ③ The inner name must be in this session's permitted folded set.

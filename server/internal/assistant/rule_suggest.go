@@ -610,7 +610,7 @@ func (s *Service) ruleTodoScope(ctx context.Context, t Todo, plans map[string]*T
 			}
 		}
 	}
-	if machineID == "" || !validStandingDirectory(directory) || s.trackPolicy(ctx, identity.SpaceAt(directory)).ConfirmOutbound {
+	if machineID == "" || !validStandingDirectory(directory) || s.trackPolicy(ctx, identity.SpaceAt(directory)).ConfirmsOutbound() {
 		return "", "", false
 	}
 	return machineID, directory, true
@@ -680,7 +680,7 @@ func (s *Service) planWithSuggestion(ctx context.Context, p *TaskPlan, l i18n.La
 			continue
 		}
 		if sg := s.ruleFor(ctx, ruleSuggestionID(ruleKindPlanStart, trustKey(t)), l); sg != nil {
-			if s.selfPolicy(ctx, p.Conversation).ConfirmOutbound {
+			if s.selfPolicy(ctx, p.Conversation).ConfirmsOutbound() {
 				return p
 			}
 			cp := *p

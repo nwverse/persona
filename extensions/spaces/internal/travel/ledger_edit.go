@@ -23,6 +23,7 @@ type ExpenseEdit struct {
 
 type LedgerEdit struct {
 	Setup       *LedgerSetup    `json:"setup,omitempty"`
+	Travelers   *TravelerEdit   `json:"travelers,omitempty"`
 	Assignments []ExpenseEdit   `json:"assignments,omitempty"`
 	Repayment   *settle.Payment `json:"repayment,omitempty"`
 	Void        int             `json:"void_payment,omitempty"`
@@ -39,18 +40,20 @@ type LedgerPreview struct {
 	After          CostSummary     `json:"after"`
 	Changes        []ExpenseChange `json:"changes,omitempty"`
 	InstallsFields bool            `json:"installs_fields"`
+	Roster         *RosterImpact   `json:"roster_impact,omitempty"`
 	Token          string          `json:"preview"`
 }
 
 type LedgerReceipt struct {
 	CostSummary
-	Revision string `json:"revision"`
-	Adjusted int    `json:"adjusted_plans"`
+	Revision string        `json:"revision"`
+	Adjusted int           `json:"adjusted_plans"`
+	Roster   *RosterImpact `json:"roster_impact,omitempty"`
 }
 
 func (e LedgerEdit) valid() bool {
 	n := 0
-	for _, present := range []bool{e.Setup != nil, e.Assignments != nil, e.Repayment != nil, e.Void != 0, e.Visible != nil} {
+	for _, present := range []bool{e.Setup != nil, e.Travelers != nil, e.Assignments != nil, e.Repayment != nil, e.Void != 0, e.Visible != nil} {
 		if present {
 			n++
 		}
@@ -96,6 +99,8 @@ func (t *Trip) stageCosts(state ledgerSnapshot, change LedgerEdit, now time.Time
 	}
 	var err error
 	switch {
+	case change.Travelers != nil:
+		cfg, err = t.reviseTravelers(&next, cfg, *change.Travelers, now)
 	case change.Assignments != nil:
 		if err := t.assignExpenses(&next, cfg, change.Assignments, now); err != nil {
 			return nil, Ledger{}, err
@@ -201,6 +206,9 @@ func (t *Trip) PreviewCosts(change LedgerEdit, now time.Time) (LedgerPreview, er
 		return LedgerPreview{}, err
 	}
 	preview := LedgerPreview{Before: state.report.CostSummary, After: after.CostSummary, Token: ledgerToken(state.report.Revision, change)}
+	if change.Travelers != nil {
+		preview.Roster = rosterImpact(state.report, after)
+	}
 	if preview.Token == "" {
 		return LedgerPreview{}, ErrLedgerData
 	}
@@ -249,6 +257,10 @@ func (t *Trip) ApplyCosts(change LedgerEdit, preview string, now time.Time) (Led
 	if err != nil {
 		return LedgerReceipt{}, err
 	}
+	receipt := LedgerReceipt{CostSummary: after.CostSummary, Revision: after.Revision, Adjusted: len(change.Assignments)}
+	if change.Travelers != nil {
+		receipt.Roster = rosterImpact(state.report, after)
+	}
 	*t.space = *next
-	return LedgerReceipt{CostSummary: after.CostSummary, Revision: after.Revision, Adjusted: len(change.Assignments)}, nil
+	return receipt, nil
 }

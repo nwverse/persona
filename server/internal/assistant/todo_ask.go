@@ -279,7 +279,7 @@ func (s *Service) pushDecisionAbout(ctx context.Context, id string, overdueRound
 	if a.OutsideID != "" && sessionID == "" {
 		sessionID = s.settings(ctx).Main // a standalone decision opens the main chat's Needs you
 	}
-	if s.muted(here, sessionID) || s.selfPolicy(ctx, sessionID).Redact {
+	if s.muted(here, sessionID) || s.selfPolicy(ctx, sessionID).Redacts() {
 		return false, nil
 	}
 	l := s.lang(ctx)
@@ -317,7 +317,7 @@ func (s *Service) pushDecisionAbout(ctx context.Context, id string, overdueRound
 	// there is news, and a tap opens it, with no answer to give from there (exitPolicy; a track that redacts is not
 	// pushed, above). The recommended label stays in the payload for the app, which the lock screen does not show.
 	space, _ := s.selfSpace(ctx, sessionID)
-	if s.exitPolicy(ctx, n.Title+"\n"+n.Body+"\n"+strings.Join(n.Todo.Options, "\n"), sessionID, space).Redact {
+	if s.exitPolicy(ctx, n.Title+"\n"+n.Body+"\n"+strings.Join(n.Todo.Options, "\n"), sessionID, space).Redacts() {
 		n.Title, n.Body = s.redactedNotice(ctx, l, space)
 		n.Todo.Options, n.Todo.Lockscreen, n.Todo.Link = nil, assistantwire.OwnerAskLockscreenOpenOnly, ""
 	}

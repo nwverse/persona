@@ -1165,6 +1165,7 @@ func (n *Node) fetchState(ctx context.Context) bool {
 	}, func(v sessionState) bool { return v.Guest != nil && len(v.Guest) == 0 },
 		func(id string, v sessionState, ver, epoch uint64) { _ = n.notifyStateVer(id, v, ver, epoch) })
 	n.state.persistMu.Unlock()
+	n.replayAssistantRestarts()
 	n.state.rememberOlderStarts(res.OlderStarts)
 	if applied, _ := n.stopLoss.ApplyStateLoad(res.StopLoss); applied {
 		n.stopLoss.ScheduleInterrupt(ctx, func() { _ = n.interruptStopLossMatches() })
@@ -1254,6 +1255,11 @@ func (n *Node) recoveryExecution(ctx context.Context, id string) (string, modelE
 	}
 	if n.isVisitorSession(id) {
 		execution.Visitor = true
+	}
+	if !answered || (execution.Categories == nil && !execution.CategoriesUnknown) {
+		// Recovery without a fresh manager categories attestation (unavailable/older hub or empty scope answer)
+		// must fail closed rather than falling back to the directory's default general categories.
+		n.failClosedUnattestedSessionCategories(id)
 	}
 	execution.OriginDecisionRequired = true
 	return launcher, execution, nil
@@ -4557,14 +4563,17 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		return n.sessionSwarm(ctx, p.SessionID, params)
 	case "session.queue.edit":
 		var a struct {
-			Keep []int `json:"keep"`
+			Keep     []int    `json:"keep"`
+			Expected []string `json:"expected_queue"`
 		}
 		_ = json.Unmarshal(params, &a)
 		if n.isAssistantSession(p.SessionID) { // a Persona conversation's queue is claude's, over stream-json (#4342)
-			return n.assistantEditQueue(ctx, p.SessionID, a.Keep)
+			return n.assistantEditQueue(ctx, p.SessionID, a.Keep, a.Expected)
 		}
-		queue, err := n.editQueue(ctx, p.SessionID, a.Keep)
+		queue, err := n.editQueue(ctx, p.SessionID, a.Keep, a.Expected)
 		return map[string]any{"queue": queue}, err
+	case proto.MethodSessionQueueWithdraw:
+		return n.assistantWithdraw(ctx, p.SessionID, tuisubmit.Withdrawal(params))
 	case "session.queue.send_now": // #6088
 		send := n.sendQueuedNow
 		if n.isAssistantSession(p.SessionID) {

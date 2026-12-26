@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/sceneuse"
 	"github.com/nwverse/persona/server/internal/assistant/turnread"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/db"
@@ -363,8 +364,8 @@ func (s *Service) workerOutcomeModelText(ctx context.Context, machine, session, 
 
 // workerOutcomeBlocked reports whether a track's policy forbids writing worker outcomes into shared project
 // memory.jsonl: any track hidden from extensions or denying shared KB writes (sceneKBWrite).
-func workerOutcomeBlocked(p TrackPolicy) bool {
-	return p.HideFromExtensions || p.NoKBWrite
+func workerOutcomeBlocked(p sceneuse.TrackPolicy) bool {
+	return p.HidesFromExtensions() || p.DeniesKBWrite()
 }
 
 // workerOutcomeStaticHidden reports whether the worker's directory or any pinned agent directory on t already belongs

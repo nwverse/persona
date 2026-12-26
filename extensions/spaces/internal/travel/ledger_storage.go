@@ -58,28 +58,25 @@ func (t *Trip) costSchema() (bool, error) {
 				return true, nil
 			}
 		}
-		// Deleting the last configured trip leaves the installed fields.
-		// Accept the exact original definitions only if no trip has an
-		// unrecognized stored value. Keep unrelated custom fields visible.
+		// A field's display name is owner-editable. After deleting the last
+		// group, use the complete key/kind set, never a translated label.
+		// Old plans may retain an allocation after losing their trip link.
+		// Do not claim columns containing unrelated text.
 		for _, e := range t.space.Entities {
-			if e != nil && e.Type == "trip" && (text(e, ledgerField) != "" || text(e, paymentsField) != "") {
+			if e == nil {
+				continue
+			}
+			if e.Type == "trip" && (text(e, ledgerField) != "" || text(e, paymentsField) != "") {
 				return false, ErrLedgerFields
 			}
-		}
-		for _, locale := range []string{"en", "ja", "zh-Hans"} {
-			matches := true
-			for _, field := range costFields {
-				prop, _ := lookup(t.types[field.kind], field.key)
-				if prop.Name != Label(locale, "field."+field.key) {
-					matches = false
-					break
+			if e.Type == "plan" && text(e, assignmentField) != "" {
+				var allocation savedAssignment
+				if !decodeCost(text(e, assignmentField), &allocation) || allocation.PlanID != e.ID || len(allocation.GroupID) != 64 {
+					return false, ErrLedgerFields
 				}
 			}
-			if matches {
-				return true, nil
-			}
 		}
-		return false, ErrLedgerFields
+		return true, nil
 	}
 	return false, nil
 }
@@ -125,7 +122,17 @@ func LedgerField(sp *kernel.Space, typ *kernel.Type, key string) bool {
 		return false
 	}
 	present, err := (&Trip{space: sp, types: types}).costSchema()
-	return present && err == nil
+	if err != nil || !present {
+		return false
+	}
+	// A matching but empty custom schema stays usable in the ordinary
+	// editor until an owner has confirmed setup.
+	for _, e := range sp.Entities {
+		if e != nil && (e.Type == "trip" && text(e, ledgerField) != "" || e.Type == "plan" && text(e, assignmentField) != "") {
+			return true
+		}
+	}
+	return false
 }
 
 type savedGroup struct {

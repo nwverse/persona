@@ -24,7 +24,7 @@ import (
 const (
 	protocolVersion = "2025-06-18"
 	serverName      = "spaces"
-	serverVersion   = "0.7.0" // equal to the manifest version; TestServerVersionMatchesManifest holds it there
+	serverVersion   = "0.8.0" // equal to the manifest version; TestServerVersionMatchesManifest holds it there
 )
 
 // JSON-RPC 2.0 error codes.
@@ -92,9 +92,11 @@ var table = []Tool{
 	{Name: "trip_expenses", Read: true, Input: expensesInput, Run: runExpenses,
 		About: "Read one enabled trip's group cost ledger, allocation coverage and a page of plans. Use member numbers from the group. Positive net means money to receive. Only give repayment suggestions when ready. Keep names and amounts private."},
 	{Name: "trip_split_preview", Read: true, Input: func() map[string]any { return splitInput(false) }, Run: runSplitPreview,
-		About: "Preview group setup, plan allocations, one reimbursement or correction, or visibility in Costs. Explain affected prices, travelers and balances in the owner's language. Nothing is saved. Never infer a payment was made."},
+		About: "Preview group setup, a traveler name correction or addition, plan allocations, one reimbursement or correction, or visibility in Costs. Explain affected prices, travelers and balances in the owner's language. Earlier splits keep the original participants. Nothing is saved."},
 	{Name: "trip_split_apply", Input: func() map[string]any { return splitInput(true) }, Run: runSplitApply,
 		About: "After owner approval save the exact trip_split_preview change to Spaces. This only updates trip records. No payment is sent. On a lost reply read trip_expenses before proposing another change."},
+	{Name: "trip_statement", Read: true, Input: statementInput, Run: runStatement,
+		About: "Read one traveler's statement by stable member number. Only related, reviewed rows appear. A positive net means money to receive. If ready is false report incomplete totals without proposing a settlement. Voided receipts have no effect. Follow next_offset with the traveler-specific revision. Keep this report private."},
 }
 
 // Tools returns the tools in the order the server lists them.

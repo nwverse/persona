@@ -225,7 +225,7 @@ func (h larkHost) ReminderTodo(ctx context.Context, todoID string) *prompts.BotT
 		h.s.logf("bots: reminder reply: todo %s: %v", todoID, err)
 		return nil
 	}
-	if !ok || h.s.todoPolicy(ctx, todo).Redact {
+	if !ok || h.s.todoPolicy(ctx, todo).Redacts() {
 		return nil
 	}
 	return &prompts.BotTodo{ID: todo.ID, Title: clip(todo.Title, 500), Notes: clip(todo.Notes, 4000)}
@@ -661,7 +661,7 @@ func (h larkHost) WaitHubConnected(ctx context.Context) error {
 func (h larkHost) AlertLarkUndelivered(ctx context.Context, chatID, threadID, messageID, space, code string) {
 	s, main := h.s, h.s.settings(ctx).Main
 	devicelist.AlertUndelivered(s.lang(ctx), main, chatID, threadID, messageID, space, code,
-		space != "" && s.trackPolicy(ctx, space).Redact, s.logf,
+		space != "" && s.trackPolicy(ctx, space).Redacts(), s.logf,
 		func(body string) error {
 			_, err := s.appendFeed(ctx, main, feedNotice, messageID, noticeBody{Text: body})
 			return err

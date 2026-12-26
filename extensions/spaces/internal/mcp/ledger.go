@@ -19,6 +19,15 @@ func expensesInput() map[string]any {
 	}, "trip_id")
 }
 
+func statementInput() map[string]any {
+	return object(map[string]any{
+		"trip_id":  tripID(),
+		"member":   map[string]any{"type": "integer", "minimum": 1, "maximum": settle.MaxMembers, "description": "Traveler number from this trip's group."},
+		"offset":   offset(),
+		"revision": str("Statement revision for the same traveler. Required when continuing."),
+	}, "trip_id", "member")
+}
+
 func splitInput(apply bool) map[string]any {
 	member := func(desc string) map[string]any {
 		return map[string]any{"type": "integer", "minimum": 1, "maximum": settle.MaxMembers, "description": desc}
@@ -51,14 +60,25 @@ func splitInput(apply bool) map[string]any {
 		"amount": str("Positive decimal amount already paid."),
 	}, "from", "to", "amount")
 	repayment["description"] = "Record a payment that already happened. Never send money."
+	rename := object(map[string]any{
+		"member": member("Existing traveler number. Earlier shares and receipts keep that number."),
+		"name":   str("Corrected short name for this same traveler."),
+	}, "member", "name")
+	rename["description"] = "Correct one name without changing anyone's position."
+	travelers := object(map[string]any{
+		"rename": rename,
+		"append": list(str("New short name."), 1, settle.MaxMembers-2, "Append to the end of the roster. Earlier splits keep their original participants."),
+	})
+	travelers["description"] = "Choose either rename or append. Never use a name change to replace one person with another."
 	change := object(map[string]any{
 		"setup":            setup,
+		"travelers":        travelers,
 		"assignments":      list(assignment, 1, travel.MaxAssignments, "Update selected plans only. A negative price is a refund."),
 		"repayment":        repayment,
 		"void_payment":     map[string]any{"type": "integer", "minimum": 1, "maximum": settle.MaxPayments, "description": "Correct a saved receipt by its permanent number."},
 		"visible_in_costs": visible,
 	})
-	change["description"] = "Exactly one of setup, assignments, repayment, void_payment or visible_in_costs."
+	change["description"] = "Exactly one of setup, travelers, assignments, repayment, void_payment or visible_in_costs."
 	fields := map[string]any{"trip_id": tripID(), "change": change}
 	if apply {
 		fields["preview"] = str("Preview token for this exact change returned by trip_split_preview.")
@@ -181,6 +201,33 @@ func runExpenses(b *kernel.Base, _ time.Time, raw json.RawMessage) (any, error) 
 		travel.Ledger
 		Next int `json:"next_offset,omitempty"`
 	}{ledger, next}, nil
+}
+
+func runStatement(b *kernel.Base, _ time.Time, raw json.RawMessage) (any, error) {
+	var q struct {
+		tripPage
+		Member int `json:"member"`
+	}
+	if err := readCostArgs(raw, statementInput(), &q); err != nil {
+		return nil, err
+	}
+	trip, err := tripFor(b, q.ID)
+	if err != nil {
+		return nil, err
+	}
+	result, err := trip.Statement(q.Member)
+	if err != nil {
+		return nil, err
+	}
+	first, end, next, err := q.bounds(result.Count, result.Revision)
+	if err != nil {
+		return nil, err
+	}
+	result.Rows = result.Rows[first:end]
+	return struct {
+		travel.MemberStatement
+		Next int `json:"next_offset,omitempty"`
+	}{result, next}, nil
 }
 
 type splitArgs struct {

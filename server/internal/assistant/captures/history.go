@@ -1,6 +1,7 @@
 package captures
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -87,39 +88,48 @@ func parsePosition(raw string) (captureswire.Position, bool) {
 	return captureswire.Position{CreatedAt: time.UnixMicro(micros).UTC(), ID: captureswire.CaptureID(id)}, true
 }
 
-// captureExport writes every capture as one JSON line, newest first, in the list's shape.
+// captureExportMost bounds an export. The hub gets it as one bus message (bus.MaxMessage) with the body in base64.
+const captureExportMost = 45 << 20
+
+// captureExport writes every capture as one JSON line, newest first, in the list's shape. The answer is built before it
+// is sent, as the relay to the hub does anyway: a failed read or too large a history is a plain error, never a partial
+// file.
 func (c *Component) captureExport(w http.ResponseWriter, r *http.Request) {
 	st, f, ok := c.historyRequest(w, r)
 	if !ok {
 		return
 	}
-	ctx := r.Context()
-	// Read before writing headers, so a store that is down is still a plain error.
-	rows, next, err := readPage(ctx, st, f)
-	if err != nil {
-		apierr.Write(w, http.StatusInternalServerError, err)
-		return
+	var out bytes.Buffer
+	encoder := json.NewEncoder(&out)
+	for {
+		rows, next, err := readPage(r.Context(), st, f)
+		if err != nil {
+			apierr.Write(w, http.StatusInternalServerError, err)
+			return
+		}
+		for _, row := range c.wireCaptures(r.Context(), rows) {
+			if err := encoder.Encode(row); err != nil {
+				apierr.Write(w, http.StatusInternalServerError, err)
+				return
+			}
+			if out.Len() > captureExportMost {
+				apierr.WriteCode(w, http.StatusRequestEntityTooLarge, "capture_export_too_large",
+					errors.New("too many captures to export at once: read them in pages with limit and before on GET /api/v1/assistant/captures"))
+				return
+			}
+		}
+		if next == "" {
+			break
+		}
+		if f.Before, ok = parsePosition(next); !ok {
+			apierr.Write(w, http.StatusInternalServerError, fmt.Errorf("captures: unreadable position %q", next))
+			return
+		}
 	}
 	header := w.Header()
 	header.Set("Content-Type", "application/x-ndjson; charset=utf-8")
 	header.Set("Cache-Control", "no-store")
 	header.Set("X-Content-Type-Options", "nosniff")
 	header.Set("Content-Disposition", `attachment; filename="captures.ndjson"`)
-	encoder := json.NewEncoder(w)
-	for {
-		for _, row := range c.wireCaptures(ctx, rows) {
-			if err := encoder.Encode(row); err != nil {
-				return // the client is gone
-			}
-		}
-		if next == "" {
-			return
-		}
-		_ = http.NewResponseController(w).Flush()
-		f.Before, _ = parsePosition(next)
-		if rows, next, err = readPage(ctx, st, f); err != nil {
-			c.host.Logf("captures: export: %v", err)
-			panic(http.ErrAbortHandler) // cut the response off: a partial export must not look complete
-		}
-	}
+	_, _ = w.Write(out.Bytes())
 }

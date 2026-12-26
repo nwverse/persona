@@ -37,8 +37,8 @@ func TestPrivacyDecideSpaceTimeoutAndCustodyBoundary(t *testing.T) {
 	checks := platformtest.OutboundChecks{
 		Confirm: s.confirmOutboundTo, Mutate: s.confirmCrossSpaceMutation, Send: s.toolConversationSend, RunTool: s.runTool, Action: s.Action,
 		PlanConfirm: func(ctx context.Context, m, caller, tm, cwd, title, prompt string) bool {
-			p, _ := s.applyPlanPrivacy(ctx, m, caller, []PlanTask{{Title: title, Machine: tm, Cwd: cwd, Prompt: prompt}})
-			return p.ConfirmOutbound
+			_, confirm, _ := s.applyPlanPrivacy(ctx, m, caller, []PlanTask{{Title: title, Machine: tm, Cwd: cwd, Prompt: prompt}})
+			return confirm
 		},
 		Pending: s.pendingQuestions, TagCalls: f.infoTagCalls, Await: func() (proto.Interaction, bool) { return awaitCard(s) },
 		Kept: func(to, from, text string) bool { return hasRelayFrom(s, to, from, text) }, Main: func(t *testing.T, id string) { setSettings(t, s, func(v *Settings) { v.Main = id }) },
@@ -53,7 +53,7 @@ func TestPrivacyDecideSpaceTimeoutAndCustodyBoundary(t *testing.T) {
 	checks.CheckLocalTask(t, ctx, s.confirmOutbound, store.AddInfoCategories)
 	checks.CheckTrackPolicies(t, func(slug string) (bool, bool, bool) {
 		p := s.trackPolicy(ctx, slug)
-		return p.ConfirmOutbound, p.Redact, p.DenyMainRead
+		return p.ConfirmsOutbound(), p.Redacts(), p.DeniesMainRead()
 	})
 	platformtest.RegisterRelayReaders(t, ctx, s.guestSet, s.originSet, OriginExtension)
 	s.noteConversationSpaces(ctx, platformtest.RelayNotes())

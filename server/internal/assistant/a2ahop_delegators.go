@@ -430,7 +430,7 @@ func newA2AHopPorts(s *Service) assembly.A2AHopPorts {
 		},
 		TrackPolicy: func(ctx context.Context, space string) a2ahop.TrackPolicyView {
 			p := s.trackPolicy(ctx, space)
-			return a2ahop.TrackPolicyView{ConfirmOutbound: p.ConfirmOutbound, DenyMainRead: p.DenyMainRead}
+			return a2ahop.TrackPolicyView{ConfirmOutbound: p.ConfirmsOutbound(), DenyMainRead: p.DeniesMainRead()}
 		},
 		SpaceTrack: func(ctx context.Context, slug string) (a2ahop.TrackInfo, bool) {
 			te, ok := s.spaceTrack(ctx, slug)
