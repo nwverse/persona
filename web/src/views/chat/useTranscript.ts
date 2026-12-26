@@ -445,7 +445,8 @@ export function useTranscript(mid: string, sid: string, opts: {
   // The latest page's read is unanswered or said its computer can't find this history (#11450): no older page is read,
   // which would answer an empty one, end paging and take the error away.
   const historyMissing = useRef(false);
-  /** The read of the newest page under way, and whether that page is in. `came`: it came, by whatever way. */
+  /** The read of the newest page under way, and whether that page is in. `came`: it came, by whatever way, and nobody
+   *  waits for the read any longer. */
   const newestRead = useRef<{ over?: Promise<void>; anchored: boolean; came?: () => void }>({ anchored: false }).current;
   const [hasMore, setHasMore] = useState(initial?.hasMore ?? false);
   const hasMoreRef = useRef(hasMore);
@@ -655,6 +656,7 @@ export function useTranscript(mid: string, sid: string, opts: {
 
   useLayoutEffect(() => {
     clearedWhileNonMain.current = false;
+    landed.current = undefined;
     let dead = false;
     let pageRequest = 0;
     let firstPageRead = true;
@@ -877,13 +879,13 @@ export function useTranscript(mid: string, sid: string, opts: {
     };
     let ready = false; // the newest read has settled
     let authoritative = false; // a newest page was actually received for this history
-    // What came in last can still wait to be drawn as a rewrite begins: `unread` has it.
+    // What came in last can still wait to be drawn as the page is read anew: `unread` has it until rows are there again.
     let unread: Item[] = [];
     const setAuthoritative = (next: boolean) => {
       authoritative = next;
       if (!dead) setAnchored(newestRead.anchored = next);
       if (next) {
-        unread = [];
+        newestRead.over = undefined;
         newestRead.came?.();
       }
     };
@@ -1008,6 +1010,10 @@ export function useTranscript(mid: string, sid: string, opts: {
       if (!(holed || shownHoled && !reading) || fallback || !page.length) return "";
       return !(itemsRef.current[0]?.seq < page[0].seq) ? "covers" : reading ? "keep" : "replace";
     };
+    const holdLatest = () => {
+      if (latest.length) unread = latest;
+      latest = [];
+    };
     const saveShown = () => {
       latest = mergeItems(itemsRef.current, unread);
       apply(unread.filter((row) => row.seq >= itemsRef.current[0].seq)); // the ones above are there to be paged to
@@ -1104,7 +1110,7 @@ export function useTranscript(mid: string, sid: string, opts: {
       trimAfterPush.current = false;
       if (!ready || !authoritative || partialPage || replacing.current || earlierInFlight.current || foldReads.current.size || expandedClear.current ||
           !following.current?.() || pendingGapFill || gapTimer.current !== undefined || pageHub.reading.size) return;
-      if (!followingWindowStart) void loadReconcile(); // the next push cuts it
+      if (!followingWindowStart && rows.length > 128) void loadReconcile(); // the next push cuts it
       const start = followingWindowStart?.(rows, expanded.current, viewsDown.current);
       if (!start) return;
       const tail = withoutOldest(rows, start);
@@ -1152,8 +1158,7 @@ export function useTranscript(mid: string, sid: string, opts: {
       setReplacing(true);
       setAuthoritative(false);
       ready = false;
-      if (latest.length) unread = latest;
-      latest = [];
+      holdLatest();
       prefixReplay = undefined;
       clearPending(nextHistory);
       void preloadReconcile();
@@ -2279,7 +2284,10 @@ export function useTranscript(mid: string, sid: string, opts: {
         if (autoRetryCtl === pageCtl) autoRetryCtl = undefined;
         return false;
       }
-      if (!catchUpSignal) newestRead.over = over;
+      if (!catchUpSignal) {
+        newestRead.over = over;
+        newestRead.came = isOver;
+      }
       if (replacing.current || history.current) void preloadReconcile();
       let autoAborted = false;
       let receivedItems = false;
@@ -2334,6 +2342,7 @@ export function useTranscript(mid: string, sid: string, opts: {
               seedItems = []; latest = []; latestMore = false;
               history.current = ""; clearFloor.current = undefined; covered.current = 0;
               disownReads();
+              comes();
               setItems([]); updateHasMore(false);
               setAuthoritative(false); // a page that came over the socket meanwhile is gone with it
             } else {
@@ -2490,7 +2499,7 @@ export function useTranscript(mid: string, sid: string, opts: {
       cancelSave();
       itemCoalescer.cancel();
       setReplacing(true);
-      latest = [];
+      holdLatest();
       clearPending(history.current);
       pendingGapFill = false;
       pullCtl?.abort();
@@ -2698,12 +2707,8 @@ export function useTranscript(mid: string, sid: string, opts: {
       try {
         if (delay > 0) await waitForEarlierRetry(delay, signal);
         if (waits) { // the newest page is being read and can change what is there: ask for what comes before it
-          let free = false;
-          const freed = new Promise<void>((resolve) => {
-            newestRead.came = () => { free = true; resolve(); };
-            signal.addEventListener("abort", newestRead.came, { once: true });
-          });
-          while (newestRead.over && !free) await Promise.race([newestRead.over, freed]);
+          const gone = new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
+          while (newestRead.over && !signal.aborted) await Promise.race([newestRead.over, gone]);
           read.waits = false;
           if (signal.aborted || !newestRead.anchored || !canAsk()) return;
           setLoadingEarlier(true); // what took the place of the rows has put it out

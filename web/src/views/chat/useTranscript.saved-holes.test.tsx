@@ -484,6 +484,20 @@ it("older messages of rows that are gone do not come back with the history after
   expect(ids()).toBe(names(20, 21));
 });
 
+it("older messages of one chat do not come into another one", async () => {
+  await import("../../lib/transcript-reconcile");
+  await open();
+  await until(() => calls.length === 1);
+  await answer(newest(13, 14));
+  await older();
+  await answer({ history: "h", items: turns(11, 12), to_seq: 121, has_more: true });
+  await open("other");
+  await until(() => calls.length === 1);
+  await answer({ ...newest(13, 14), history: "o" });
+  await act(async () => listener!.items!({ ...newest(13, 14), history: "o2" } as never));
+  expect(ids()).toBe(names(13, 14));
+});
+
 it("older messages asked for before the history starts over do not come in", async () => {
   await leave(turns(3, 4), "agent");
   await open("agent");
@@ -516,14 +530,31 @@ it("saved older messages that are not drawn yet stay as a new history goes on", 
   expect([ids(), shown.hasMore]).toEqual([names(1, 2, 3, 4, 5, 6, 7, 8, 9), false]);
 });
 
-it("what is not drawn yet as a new history comes stays, on screen and in what is saved, when that cannot be read", async () => {
+it("saved older messages do not come back once the history has started over", async () => {
+  await import("../../lib/transcript-reconcile");
+  const whole: FeedCache = { machineID: "m", sessionID: "main", manager: "", items: turns(7, 8), hasMore: true, history: "h", coveredSeq: 81, updatedAt: Date.now(), timelineKey: "r", whole: true };
+  writeFeedCache(scope, whole);
+  clearMemoryPages();
+  const run = feedCacheRunner.run!;
+  vi.spyOn(feedCacheRunner as Required<typeof feedCacheRunner>, "run").mockImplementation((op: number, ...args: unknown[]) => op === 5 ? Promise.resolve({ ...whole, items: turns(4, 5, 6, 7, 8), hasMore: false }) : run(op, ...args));
+  await open();
+  await until(() => calls.length === 1 && ids() === names(4, 5, 6, 7, 8));
+  await answer({ history: "h2", items: turns(9), from_seq: 81, to_seq: 91 });
+  await until(() => calls.length === 1);
+  await answer({ ...newest(7, 8), history: "h2" });
+  expect([ids(), shown.hasMore]).toEqual([names(7, 8), true]);
+  await act(async () => listener!.items!({ ...newest(7, 8), history: "h3" } as never));
+  expect([ids(), shown.hasMore]).toEqual([names(7, 8), true]);
+});
+
+it.each([1, 2])("what is not drawn yet as a new history comes stays, on screen and in what is saved, when that cannot be read (%i)", async (histories) => {
   await open();
   await until(() => calls.length === 1);
   await answer(newest(13, 14));
   await act(async () => {
     listener!.items!({ history: "h", items: turns(15), from_seq: 141, to_seq: 151 } as never);
     listener!.items!({ history: "h", items: [item("more", 152)], from_seq: 151, to_seq: 152 } as never); // held back for a moment
-    listener!.items!({ history: "h2", items: [], from_seq: 1, to_seq: 1 } as never);
+    for (let n = 1; n <= histories; n++) listener!.items!({ history: `h${n + 1}`, items: [], from_seq: 1, to_seq: 1 } as never);
     for (let i = 0; i < 30; i++) await Promise.resolve();
     calls.pop()!.reject(new Error("offline"));
     for (let i = 0; i < 30; i++) await Promise.resolve();
@@ -531,6 +562,39 @@ it("what is not drawn yet as a new history comes stays, on screen and in what is
   expect(ids()).toBe(`${names(13, 14, 15)} more`);
   await act(async () => listener!.items!({ history: "h", items: turns(16), from_seq: 152, to_seq: 161 } as never));
   await savesOnly(`${names(13, 14, 15)} more ${names(16)}`);
+});
+
+it("what is not drawn yet stays when the page is read another way and cannot be", async () => {
+  await open();
+  await until(() => calls.length === 1);
+  await answer(newest(13, 14));
+  await act(async () => {
+    listener!.items!({ history: "h", items: turns(15), from_seq: 141, to_seq: 151 } as never);
+    listener!.items!({ history: "h", items: [item("more", 152)], from_seq: 151, to_seq: 152 } as never); // held back for a moment
+    folded = true;
+    root.render(<Probe sid="main" />);
+  });
+  await until(() => calls.length === 1);
+  await fail();
+  expect(ids()).toBe(`${names(13, 14, 15)} more`);
+  await act(async () => listener!.items!({ history: "h", items: turns(16), from_seq: 152, to_seq: 161 } as never));
+  expect(ids()).toBe(`${names(13, 14, 15)} more ${names(16)}`);
+});
+
+it("what a page of no named history replaced does not come back either", async () => {
+  await open();
+  await until(() => calls.length === 1);
+  await answer(newest(11, 12, 13, 14));
+  await act(async () => listener!.items!({ history: "h2", items: [], from_seq: 1, to_seq: 1 } as never));
+  await until(() => calls.length === 1);
+  const after = [item("n13", 135, "user"), item("n14", 145)];
+  await answer({ items: after, to_seq: 145, has_more: true, fallback: true } as never);
+  expect(ids()).toBe(row(after));
+  folded = true;
+  await open();
+  await until(() => calls.length > 0);
+  await fail();
+  expect(ids()).toBe(row(after));
 });
 
 it("what a new history replaced does not come back when the page is read another way and cannot be", async () => {
@@ -586,6 +650,21 @@ it("a caller that waits goes on with a page from the socket while the read hangs
   await act(async () => listener!.items!({ ...newest(20, 21), history: "h2" } as never));
   await until(() => calls.length === 2);
   expect(calls[1].path).toContain("before_seq=200");
+});
+
+it("a caller that waits does not wait again for the next page while that read still hangs", async () => {
+  await open();
+  await until(() => calls.length === 1);
+  await answer(newest(8, 9));
+  act(() => { void shown.refresh!(); });
+  await act(async () => listener!.items!({ ...newest(20, 21), history: "h2" } as never));
+  for (const [line, page] of [[200, turns(18, 19)], [180, turns(16, 17)]] as const) {
+    act(() => { void shown.loadEarlier({ afterNewest: true }); });
+    await until(() => calls.length === 2);
+    expect(calls[1].path).toContain(`before_seq=${line}`);
+    await answer({ history: "h2", items: page, to_seq: page.at(-1)!.seq, has_more: true });
+  }
+  expect(ids()).toBe(names(16, 17, 18, 19, 20, 21));
 });
 
 it("older messages that were asked for before the rows were replaced do not come in", async () => {
