@@ -420,6 +420,7 @@ extension AppModel {
     func saveSent() {
         saveOutbox()
         outboxWriter.flush()
+        CacheWrites.hurry()
     }
 
     /// The first dispatch and debounced saves must reach disk in order, even for a large outbox.
