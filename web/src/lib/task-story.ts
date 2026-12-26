@@ -74,7 +74,7 @@ export interface TaskStoryInput {
   merges?: readonly PRFacts[];
 }
 
-function instant(value: string | undefined): number {
+function instant(value: string | null | undefined): number {
   const parsed = Date.parse(value ?? "");
   return Number.isFinite(parsed) ? parsed : Number.NEGATIVE_INFINITY;
 }
@@ -183,7 +183,7 @@ function summaryClaim(todo: Todo): StoryClaim | undefined {
   };
 }
 
-function criterionChanges(criteria: StoryCriterion[], now: number, reopenedAt?: string): StoryClaim[] {
+function criterionChanges(criteria: StoryCriterion[], now: number, reopenedAt?: string | null): StoryClaim[] {
   const candidates: StoryClaim[] = [];
   for (const [index, criterion] of criteria.entries()) {
     const { entry } = criterion;
