@@ -89,6 +89,17 @@ export function commandLeft(tasks: number[], services: number[], running: number
 }
 
 /**
+ * What a cut turn left, from the starts of its commands: those it waited for, those of which its record does not say whether
+ * it did (unsure), and the services. undefined: nothing that somebody has to know. A turn whose record is cut off may have
+ * waited for a command, so one that may still run is said to, as unknown; one that is gone needs no word.
+ */
+export function cutTurnLeft(waited: number[], unsure: number[], services: number[], running: number[] | undefined, hidden: number[] = []): CommandLeft | undefined {
+  const left = waited.length ? commandLeft(waited, services, running, hidden) : undefined;
+  if (left && left !== "ended" || !unsure.length) return left;
+  return commandLeft(unsure, services.concat(waited), running, hidden) === "ended" ? left : "unknown";
+}
+
+/**
  * What the row of a session says whose process ended while it waited for a background command. The manager says it in the
  * reader's language (server/internal/i18n/locales, agy_cut_running and the others, which it finds by these words).
  */

@@ -2,7 +2,7 @@ import { isMemoryNote, memoryPrompt } from "../../runtime-sdk/lib/assistant-memo
 import { AGY_RULE_MAX_BYTES } from "./policy.js";
 import { execFile } from "node:child_process";
 import { createQueuedInputs, queueNotice } from "./queued-inputs.js";
-import { agyProcesses, askSparingly, bootedAt, commandLeft, createDeadConversations, cutCommandText } from "./dead-conversations.js";
+import { agyProcesses, askSparingly, bootedAt, createDeadConversations, cutCommandText, cutTurnLeft } from "./dead-conversations.js";
 import { CONVERSATION_ID, createWorkProgress, CUT_TURN, exportProgress, FOREGROUND_LIMIT_MS, ownedTasks, parseStaleWorking, promptProbeMs, STALE_WORKING, unknownOutcomeText } from "./work-progress.js";
 import { atOrAfter, buildPromptBlocks, capturePendingInput, comparableInput, createPromptRetries, EMPTY_RESPONSE, exportedWork, observePromptTool, promptWork, PromptSession } from "./prompt-session.js";
 import { promptTextDigest, readPromptNotices, readPromptRetries, writePromptNotices, writePromptRetries } from "./prompt-notice.js";
@@ -893,12 +893,15 @@ async function lookAtCutTurn(rawId, mark, before) {
     if (Number(readCutTurn(rawId)) !== mark || !still()) return;
     const tasks = backgroundTasks(rawId, exportedTranscriptOf(rawId).steps);
     const fresh = !before && settleSubagents(tasks.allSubagents, fileMtimeMs(join(brainDirOf(rawId), STALE_WORKING)));
-    const startsOf = service => tasks.running.filter(task => task.kind === "shell" && !task[nonDaemonShell] === service).map(task => Date.parse(task.started_at));
-    const waited = startsOf(false);
-    if (!waited.length) return void (fresh || writePrivate(brainDirOf(rawId), CUT_TURN, "")); // the next companion settles fresh ones
+    // true: the turn waited for it; false: it was started as a service; undefined: the record does not say which
+    const startsOf = foreground => tasks.running.filter(task => task.kind === "shell" && task[nonDaemonShell] === foreground).map(task => Date.parse(task.started_at));
+    const waited = startsOf(true), unsure = startsOf(undefined);
+    const settled = () => void (fresh || writePrivate(brainDirOf(rawId), CUT_TURN, "")); // the next companion settles fresh ones
+    if (!waited.length && !unsure.length) return settled();
     const commands = (await processes())?.commands; // null: it cannot be told here; undefined: not this time
-    const left = commandLeft(waited, startsOf(true), commands && (commands[rawId.toLowerCase()] ?? []), commands?.[""]);
+    const left = cutTurnLeft(waited, unsure, startsOf(false), commands && (commands[rawId.toLowerCase()] ?? []), commands?.[""]);
     if (!still()) return;
+    if (!left) return settled();
     if (left !== before) {
       cutCommands.set(rawId, left);
       if ((promptFailures.get(rawId) ?? { cut: true }).cut) promptFailures.set(rawId, { cut: true, input: inputKey(rawId), fields: {

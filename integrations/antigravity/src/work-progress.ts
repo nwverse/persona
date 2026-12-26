@@ -16,7 +16,7 @@ interface Task {
   kind: string;
   started_at?: string;
   command?: string;
-  [nonDaemonShell]?: true;
+  [nonDaemonShell]?: boolean;
 }
 
 interface Inventory {

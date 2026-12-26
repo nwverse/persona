@@ -1275,7 +1275,8 @@ Antigravity does not correct a status when the process that worked on the conver
   (`foreground_unconfirmed`) that says that the session stopped, and whether the command still runs, is gone, or may still
   run (`cutCommandText`; the list says it in the reader's language, `fleetview.LocalizeSession`). On Linux it is found by
   the conversation ID in its environment and its start time; a process that started with it and whose environment cannot
-  be read leaves that open. A service (`IsDaemon`) does not count, and an error of the turn's own stays. A task's
+  be read leaves that open. A service (`IsDaemon`) does not count, and an error of the turn's own stays. A command whose
+  record does not say whether it was one may be what the turn waited for: while it runs the row says so, as open. A task's
   supervisor gets these words, so that it does not start the command twice. `.persona-cut-turn` tells the next companion
   that the turn was cut there.
 

@@ -1148,13 +1148,14 @@ for (const status of ['RUNNING', 'IDLE']) {
 }
 
 // The transcript of a turn that started a command in the background and has not heard of its end.
-function startsBackgroundCommand(fx, args = {}) {
+// kept: which of its steps the record still has.
+function startsBackgroundCommand(fx, args = {}, kept = (steps) => steps) {
   const at = new Date().toISOString()
-  appendFileSync(join(fx.brainDir, '.system_generated/logs/transcript_full.jsonl'), [
+  appendFileSync(join(fx.brainDir, '.system_generated/logs/transcript_full.jsonl'), kept([
     { step_index: 4, type: 'USER_INPUT', status: 'DONE', created_at: at, content: 'Run the long check' },
     { step_index: 5, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: at, content: 'It runs in the background.', tool_calls: [{ name: 'run_command', args: { CommandLine: 'make check', ...args } }] },
     { step_index: 6, type: 'GENERIC', status: 'RUNNING', created_at: at, content: `Created At: ${at}\nTool is running as a background task with task id: ${RAW}/task-6\nTask Description: make check` },
-  ].map((step) => JSON.stringify(step)).join('\n') + '\n')
+  ]).map((step) => JSON.stringify(step)).join('\n') + '\n')
 }
 
 const deadOwner = { isPidDead: (pid) => pid === 999991 || pid === 999992 }
@@ -1195,6 +1196,27 @@ test('a session cut while a background command runs says so, and says when the c
   await until('the next message takes the words away', () => fx.row()?.turn_error === undefined, SLOW)
   assert.equal(readFileSync(join(fx.brainDir, CUT_TURN), 'utf8').trim(), '')
 })
+
+for (const [name, kept] of Object.entries({
+  'lost the step that started it': (steps) => steps.filter((step) => step.type !== 'PLANNER_RESPONSE'),
+  'cut its calls off': (steps) => steps.map((step) => step.type === 'PLANNER_RESPONSE' ? { ...step, tool_calls: [], truncated_fields: ['tool_calls'] } : step),
+})) {
+  test(`a cut turn may have waited for a command when its record ${name}: it is said while something runs, and not after`, async (t) => {
+    const fx = await setupSession(t, { triggerStale: 'none', summaryStatus: 'CASCADE_RUN_STATUS_IDLE' })
+    startsBackgroundCommand(fx, {}, kept)
+    nativeState(fx, 'IDLE', 7)
+    writeFileSync(join(fx.brainDir, STALE_WORKING), 'p:999991:999992\n')
+    let running = commandsOf(Date.now())
+    const opts = { ...deadOwner, processes: () => running(), cutCommandMs: 40 }
+    await fx.restart(opts)
+    await until('it says that a command may still run', () => fx.row()?.turn_error === cutCommandText.unknown, SLOW)
+    assert.notEqual(fx.row().status, 'working')
+    running = commandsOf()
+    await fx.restart(opts)
+    await until('nothing is left to look after', () => readFileSync(join(fx.brainDir, CUT_TURN), 'utf8').trim() === '', SLOW)
+    assert.equal(fx.row()?.turn_error, undefined)
+  })
+}
 
 for (const [name, setup] of Object.entries({
   'the user stopped it': async (t) => { const fx = await setupSession(t); startsBackgroundCommand(fx); return fx },
