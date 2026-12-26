@@ -1,4 +1,4 @@
-// Claude Code's ultracode mark on model pills, Agent rows and to-dos, and the plan card's chip.
+// Claude Code's ultracode mark on model pills, Agent rows and to-dos. The plan card's chip is in UltracodeChip.tsx.
 // New Agent and model-panel controls are in UltracodeControls.tsx. The rules and requests are in lib/ultracode.ts.
 import { t } from "../../i18n";
 import { cx } from "../../ui/atoms";

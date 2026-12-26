@@ -1,5 +1,5 @@
 // The Ultracode mark on a plan card, which loads on demand.
-// Kept apart so that the first screen, which reads only the other file, does not carry it.
+// Kept apart so that the first screen, which reads only Ultracode.tsx, does not carry it.
 import { t } from "../../i18n";
 import { cx } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
