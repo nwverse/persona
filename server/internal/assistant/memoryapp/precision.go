@@ -27,6 +27,16 @@ func inferencePrefix(refs []string) string {
 // just the first two groups of three using distinct query terms. Preserve the
 // provider order on ties and leave the long tail in semantic order.
 func (m Merged) RankedRecall(query string) []Entry {
+	return m.rankedRecall(query, FactCandidates)
+}
+
+// MainRecall looks beyond the automatic shortlist for corroborated direct
+// evidence. The caller still checks live sources and gates the visible results.
+func (m Merged) MainRecall(query string) []Entry {
+	return m.rankedRecall(query, 64)
+}
+
+func (m Merged) rankedRecall(query string, window int) []Entry {
 	ids := recallNumber.FindAllString(query, -1)
 	var facts, observations []Entry
 	for _, e := range m.entries {
@@ -43,9 +53,10 @@ func (m Merged) RankedRecall(query string) []Entry {
 		}
 	}
 	terms := sceneTerms(query)
-	head := facts[:min(len(facts), 6)]
+	lower := strings.ToLower(query)
+	head := facts[:min(len(facts), window)]
 	scores := make(map[string]int, len(head))
-	for _, e := range head {
+	for i, e := range head {
 		// Standing instructions are not direct answers.
 		if e.IsStanding() {
 			continue
@@ -58,6 +69,12 @@ func (m Merged) RankedRecall(query string) []Entry {
 			}
 			return false
 		})
+		// A single incidental word cannot promote a distant result.
+		if window > FactCandidates && e.matchesRecallSubject(lower) {
+			scores[e.ID()] += relevantTerms
+		} else if i >= FactCandidates && scores[e.ID()] < relevantTerms {
+			delete(scores, e.ID())
+		}
 	}
 	slices.SortStableFunc(head, func(a, b Entry) int { return scores[b.ID()] - scores[a.ID()] })
 	return append(facts, observations...)
@@ -83,17 +100,21 @@ func MainFactCandidates(query string, entries []Entry) []Entry {
 		if scanTerms(e.evidenceText(), true, match) {
 			return false
 		}
-		// AutoFact admits only a single project for scoped records.
-		if e.where != nil && len(e.where.Places) == 1 {
-			if _, ok := memrecall.MatchEntityInQuery(lower, string(e.where.Places[0].ID)); ok {
-				return false
-			}
-		}
-		for _, subject := range e.subjects() {
-			if _, ok := memrecall.MatchEntityInQuery(lower, subject); ok {
-				return false
-			}
-		}
-		return true
+		return !e.matchesRecallSubject(lower)
 	})
+}
+
+func (e Entry) matchesRecallSubject(lower string) bool {
+	// AutoFact admits only a single project for scoped records.
+	if e.where != nil && len(e.where.Places) == 1 {
+		if _, ok := memrecall.MatchEntityInQuery(lower, string(e.where.Places[0].ID)); ok {
+			return true
+		}
+	}
+	for _, subject := range e.subjects() {
+		if _, ok := memrecall.MatchEntityInQuery(lower, subject); ok {
+			return true
+		}
+	}
+	return false
 }

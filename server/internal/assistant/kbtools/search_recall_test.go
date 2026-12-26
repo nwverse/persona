@@ -851,3 +851,45 @@ func TestMainFactsWeakRelevance(t *testing.T) {
 		}
 	}
 }
+
+func TestMainFactsDeepEvidence(t *testing.T) {
+	testLateMainFact(t, "When did the orchard irrigation schedule change?", "Orchard irrigation changed on Thursday.", nil)
+}
+
+func TestMainFactsLateSubject(t *testing.T) {
+	testLateMainFact(t, "Which transport did we use last summer?", "We went by rail.", []string{"summer"})
+}
+
+func testLateMainFact(t *testing.T, query, answer string, subjects []string) {
+	t.Helper()
+	h := newHost(t)
+	_, ref := archiveSemanticChat(t, h)
+	var rows []wire.MemoryEntry
+	for i := 0; i < 9; i++ {
+		rows = append(rows, wire.MemoryEntry{ID: fmt.Sprint(i), Rank: 900 - i, Layer: "fact", Status: "active", SourceRef: ref, Text: fmt.Sprintf("Review schedule item %d.", i)})
+	}
+	rows = append(rows, wire.MemoryEntry{ID: "answer", Rank: 800, Layer: "fact", Status: "active", SourceRef: ref, Text: answer, Subjects: subjects})
+	c := NewWithSync(h, semanticReadFunc(func(wire.MemoryEntriesParams, bool) []wire.MemoryEntriesResult {
+		return []wire.MemoryEntriesResult{{Tagged: true, Entries: rows}}
+	}))
+	got := c.MainFacts(t.Context(), query, nil)
+	if len(got) == 0 || got[0].Assistant("").Text != answer {
+		t.Fatalf("late answer did not lead %d candidates", len(got))
+	}
+}
+
+func TestMainFactsLateIncidentalWord(t *testing.T) {
+	h := newHost(t)
+	_, ref := archiveSemanticChat(t, h)
+	var rows []wire.MemoryEntry
+	for i := 0; i < 8; i++ {
+		rows = append(rows, wire.MemoryEntry{ID: fmt.Sprint(i), Rank: 900 - i, Layer: "fact", Status: "active", SourceRef: ref, Text: fmt.Sprintf("Check inventory item %d.", i)})
+	}
+	rows = append(rows, wire.MemoryEntry{ID: "tail", Rank: 800, Layer: "fact", Status: "active", SourceRef: ref, Text: "Release the summer catalog."})
+	c := NewWithSync(h, semanticReadFunc(func(wire.MemoryEntriesParams, bool) []wire.MemoryEntriesResult {
+		return []wire.MemoryEntriesResult{{Tagged: true, Entries: rows}}
+	}))
+	if got := c.MainFacts(t.Context(), "Which transport did we use last summer?", nil); len(got) != 0 {
+		t.Fatal("incidental word promoted an unrelated tail result")
+	}
+}

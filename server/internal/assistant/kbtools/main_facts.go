@@ -78,7 +78,7 @@ func (c *Component) MainFacts(ctx context.Context, query string, screen func(con
 	}
 	var chats map[kbwire.SourceID]string
 	var out []memoryapp.Entry
-	for _, entry := range merged.RankedRecall(query) {
+	for _, entry := range merged.MainRecall(query) {
 		if ctx.Err() != nil {
 			return nil
 		}
