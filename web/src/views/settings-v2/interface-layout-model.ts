@@ -1078,6 +1078,24 @@ export function buildAdoptEntryOps(
   return ops;
 }
 
+function storedVisibilityEntryIdsAt(
+  snapshot: PublicPlacements,
+  regionId: UIPlacementRegionID,
+  scope: UIPlacementScope,
+): Set<UIPlacementID> {
+  const applicableScopes = new Set<string>(scopeLayers(scope));
+  const ids = new Set<UIPlacementID>();
+  for (const sheet of [snapshot.layout.baseline, snapshot.layout.overrides]) {
+    for (const bucket of sheet) {
+      if (bucket.region_id !== regionId || !applicableScopes.has(bucket.scope)) continue;
+      for (const entry of bucket.entries ?? []) {
+        if (entry.visibility !== undefined) ids.add(entry.id);
+      }
+    }
+  }
+  return ids;
+}
+
 /** Build an atomic adoption + reorder batch when reordering a region that still contains adoptable entries. */
 export function buildAdoptAndReorderOps(
   snapshot: PublicPlacements,
@@ -1098,15 +1116,18 @@ export function buildAdoptAndReorderOps(
   const needed = participants.filter((id) => pending.has(id));
   if (!needed.length) return placementOrderEdits(regionId, participants, desired);
   const liveOrder = participants.filter((id) => !pending.has(id));
-  // Reordering only changes order: when binding adoption would write a different recommended visibility than
-  // what the user currently sees at this scope, preserve the current displayed visibility explicitly.
+  // Reordering only changes order: skip `set_visibility` only when the recommended visibility matches what
+  // the user sees AND no applicable layer (`baseline` or `overrides` across `scopeLayers(scope)`) already
+  // stores a dormant visibility that adopting the binding would activate (`uiplacements/edit.go` preserves
+  // existing stored visibility on binding adoption).
   const ops = [adoptBindings(snapshot, regionId, needed)];
   if (scope && currentVisibilities) {
     const recEntries = recommendedEntriesAt(snapshot, regionId, scope);
+    const storedVisIds = storedVisibilityEntryIdsAt(snapshot, regionId, scope);
     for (const id of needed) {
       const currentVis = currentVisibilities.get(id);
       const seededVis = recEntries.get(id)?.visibility;
-      if (currentVis && seededVis !== currentVis) {
+      if (currentVis && (seededVis !== currentVis || storedVisIds.has(id))) {
         ops.push({ op: "set_visibility", target: { region_id: regionId, id }, visibility: currentVis });
       }
     }
