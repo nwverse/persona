@@ -793,13 +793,15 @@ func (s *Service) raiseRewound(ctx context.Context, _ string, raw json.RawMessag
 	return loaded && !waits && s.signalReplacing(nil, g)
 }
 
-// agentAway says the Agent g names is still one of t's, and its computer does not answer.
+// agentAway says the Agent g names is still one of t's, and its computer does not answer. What was listed before it went off is no answer.
 func (s *Service) agentAway(ctx context.Context, t Todo, g superviseSignal) bool {
 	if !slices.ContainsFunc(t.Agents, func(a TodoAgent) bool { return a.active() && a.SessionID == g.Session }) {
 		return false
 	}
 	list, _, complete, err := s.sessionsMutedWithCompleteness(ctx, g.Machine)
-	return !complete && !errors.Is(err, ErrNoDevice) && !slices.ContainsFunc(list, func(c proto.Session) bool { return c.SessionID == g.Session })
+	return !complete && !errors.Is(err, ErrNoDevice) && !slices.ContainsFunc(list, func(c proto.Session) bool {
+		return c.SessionID == g.Session && c.Status != proto.StatusUnknown && c.Status != proto.StatusOffline
+	})
 }
 
 // rewoundEntry is a signal whose message was rewound away, while it stands: the task's title, the signal and the link.

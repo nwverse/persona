@@ -33,19 +33,39 @@ type rewoundWorld struct {
 	fails map[string]bool // the settings that cannot be read or written now
 	links []db.TodoAgentRow
 	off   string // the computer that does not answer
+	left  string // what its sessions are listed as meanwhile, "" when nothing is listed
+	part  string // the computer that answers with a part of its list
 }
 
-// failingHub is the hub while a computer does not answer.
+// failingHub is the hub while a computer does not answer. It lists what that one had before, as devices.Devices does.
 type failingHub struct {
 	*backlogHub
-	off string
+	off, left, part string
 }
 
 func (h failingHub) DeviceCall(ctx context.Context, call assistant.DeviceCall) (json.RawMessage, error) {
-	if call.Device == h.off {
+	off := call.Device == h.off
+	if off && (h.left == "" || call.Method != assistant.DeviceSessionsList) {
 		return nil, errors.New("the computer does not answer")
 	}
-	return h.backlogHub.DeviceCall(ctx, call)
+	raw, err := h.backlogHub.DeviceCall(ctx, call)
+	if err != nil || call.Method != assistant.DeviceSessionsList || !off && call.Device != h.part {
+		return raw, err
+	}
+	var list struct {
+		Sessions   []proto.Session `json:"sessions"`
+		Incomplete bool            `json:"incomplete"`
+	}
+	if err := json.Unmarshal(raw, &list); err != nil {
+		return nil, err
+	}
+	list.Incomplete = true
+	for i := range list.Sessions {
+		if off {
+			list.Sessions[i].Status, list.Sessions[i].State = h.left, map[string]string{proto.StatusUnknown: proto.StateUnknown, proto.StatusOffline: proto.StateOffline}[h.left]
+		}
+	}
+	return json.Marshal(list)
 }
 
 // failingStore is the store while the database does not answer for some settings.
@@ -105,7 +125,7 @@ func newRewoundWorld(t *testing.T, tasks map[string]string) *rewoundWorld {
 
 // manager starts a manager, which knows the store alone.
 func (w *rewoundWorld) manager() *assistant.Service {
-	return assistant.New(assistant.Options{Hub: failingHub{w.hub, w.off}, Store: func() assistant.Store { return failingStore{w.st, w.fails, w.links} }})
+	return assistant.New(assistant.Options{Hub: failingHub{w.hub, w.off, w.left, w.part}, Store: func() assistant.Store { return failingStore{w.st, w.fails, w.links} }})
 }
 
 // live is the life of a manager: its first look at everything, and the message that comes of it.
@@ -788,78 +808,99 @@ func TestARewoundSignalOfAnAgentWhoseComputerIsOff(t *testing.T) {
 		"it was cut off, and goes off later":  {"interrupted", "", "agent-b", false, "raised", 1},
 		"it asked, and goes off later":        {"report", "question", "agent-b", false, "raised", 1},
 	} {
-		t.Run(name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				w := newRewoundWorld(t, map[string]string{"todo_task": ""})
-				w.agent("todo_task", "agent-a", "overloaded")
-				w.agent("todo_task", "agent-b", "")
-				w.links[0].MachineID, w.hub.sessions[2].MachineID = "laptop", "laptop"
-				if c.first == "agent-b" {
-					w.links[1].LinkedAt = w.links[0].LinkedAt.Add(-time.Minute)
-				} else {
-					w.links[1].LinkedAt = w.links[0].LinkedAt.Add(time.Minute)
-				}
-				g := signalOf("todo_task", c.kind, c.report)
-				g["Machine"], g["Session"], g["Key"] = "laptop", "agent-a", "placeholder@turn-1"
-				w.raise(g)
-				w.live()
-				if w.about("todo_task", 0) != 1 {
-					t.Fatalf("told at first: %q", w.sentSince(0))
-				}
-				waiting := func() string {
-					var relay struct {
-						Pending map[string]json.RawMessage `json:"supervise_pending"`
+		for left, listed := range map[string]string{"": "nothing", proto.StatusUnknown: "unknown", proto.StatusOffline: "offline"} {
+			t.Run(name+"/listed "+listed, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					w := newRewoundWorld(t, map[string]string{"todo_task": ""})
+					w.left = left
+					w.agent("todo_task", "agent-a", "overloaded")
+					w.agent("todo_task", "agent-b", "")
+					w.links[0].MachineID, w.hub.sessions[2].MachineID = "laptop", "laptop"
+					if c.first == "agent-b" {
+						w.links[1].LinkedAt = w.links[0].LinkedAt.Add(-time.Minute)
+					} else {
+						w.links[1].LinkedAt = w.links[0].LinkedAt.Add(time.Minute)
 					}
-					_ = json.Unmarshal(w.st.rawSetting(relaySettingKey), &relay)
-					return strings.Join(slices.Collect(maps.Keys(relay.Pending)), " ")
-				}
-				if c.away == "raised" {
-					w.rewind(rewoundChat)
-					w.gather()
-					w.liveFor(1, func(*assistant.Service) {})
-					if waiting() == "" {
-						t.Fatal("not raised")
-					}
-				}
-				w.off = "laptop"
-				now := time.Now().UTC()
-				b := &w.hub.sessions[3]
-				b.Status, b.State, b.UpdatedAt = proto.StatusWorking, proto.StateWorking, now
-				if c.kind == "report" {
-					w.supervise("todo_task", func(r *db.TodoSupervisionRow) { r.FollowedUpAt = &now })
-				}
-				if c.away == "raised" {
-					w.liveFor(9, func(*assistant.Service) {})
-				} else {
-					w.rewind(rewoundChat)
+					g := signalOf("todo_task", c.kind, c.report)
+					g["Machine"], g["Session"], g["Key"] = "laptop", "agent-a", "placeholder@turn-1"
+					w.raise(g)
 					w.live()
-					if n, raised := w.about("todo_task", 1), waiting(); n != 0 || raised != "" || w.unsettled() == "" {
-						t.Fatalf("while its computer is off: told %d times, raised %q, still to settle %q", n, raised, w.unsettled())
+					if w.about("todo_task", 0) != 1 {
+						t.Fatalf("told at first: %q", w.sentSince(0))
 					}
-				}
-				if c.away == "before" {
-					time.Sleep(31 * 24 * time.Hour) // sleep-ok: advances only the synctest virtual clock
+					waiting := func() string {
+						var relay struct {
+							Pending map[string]json.RawMessage `json:"supervise_pending"`
+						}
+						_ = json.Unmarshal(w.st.rawSetting(relaySettingKey), &relay)
+						return strings.Join(slices.Collect(maps.Keys(relay.Pending)), " ")
+					}
+					if c.away == "raised" {
+						w.rewind(rewoundChat)
+						w.gather()
+						w.liveFor(1, func(*assistant.Service) {})
+						if waiting() == "" {
+							t.Fatal("not raised")
+						}
+					}
+					w.off = "laptop"
+					now := time.Now().UTC()
+					b := &w.hub.sessions[3]
+					b.Status, b.State, b.UpdatedAt = proto.StatusWorking, proto.StateWorking, now
+					if c.kind == "report" {
+						w.supervise("todo_task", func(r *db.TodoSupervisionRow) { r.FollowedUpAt = &now })
+					}
+					if c.away == "raised" {
+						w.liveFor(9, func(*assistant.Service) {})
+					} else {
+						w.rewind(rewoundChat)
+						w.live()
+						if n, raised := w.about("todo_task", 1), waiting(); n != 0 || raised != "" || w.unsettled() == "" {
+							t.Fatalf("while its computer is off: told %d times, raised %q, still to settle %q", n, raised, w.unsettled())
+						}
+					}
+					if c.away == "before" {
+						time.Sleep(31 * 24 * time.Hour) // sleep-ok: advances only the synctest virtual clock
+						w.live()
+						if left := w.unsettled(); left != "" {
+							t.Errorf("not given up: %s", left)
+						}
+					} else if c.away == "" {
+						w.off = "none"
+					}
+					if a := &w.hub.sessions[2]; c.moved {
+						a.UpdatedAt, a.TurnError = now.Add(time.Second), ""
+					}
 					w.live()
-					if left := w.unsettled(); left != "" {
-						t.Errorf("not given up: %s", left)
+					w.live()
+					if raised := waiting(); raised != "" {
+						t.Errorf("still raised: %s", raised)
 					}
-				} else if c.away == "" {
-					w.off = "none"
-				}
-				if a := &w.hub.sessions[2]; c.moved {
-					a.UpdatedAt, a.TurnError = now.Add(time.Second), ""
-				}
-				w.live()
-				w.live()
-				if raised := waiting(); raised != "" {
-					t.Errorf("still raised: %s", raised)
-				}
-				if n := strings.Count(strings.Join(w.sentSince(1), "\n"), "signal="+c.kind); n != c.want {
-					t.Fatalf("told %d times at the end, want %d: %q", n, c.want, w.sentSince(1))
-				}
+					if n := strings.Count(strings.Join(w.sentSince(1), "\n"), "signal="+c.kind); n != c.want {
+						t.Fatalf("told %d times at the end, want %d: %q", n, c.want, w.sentSince(1))
+					}
+				})
 			})
-		})
+		}
 	}
+}
+
+// A computer that answers with a part of its list has answered for the sessions in it.
+func TestARewoundSignalOfAnAgentWhoseComputerListsInPart(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w := newRewoundWorld(t, map[string]string{"todo_task": ""})
+		w.agent("todo_task", "agent-a", "overloaded")
+		w.links[0].MachineID, w.hub.sessions[2].MachineID, w.part = "laptop", "laptop", "laptop"
+		g := signalOf("todo_task", "interrupted", "")
+		g["Machine"], g["Session"] = "laptop", "agent-a"
+		w.raise(g)
+		w.live()
+		w.rewind(rewoundChat)
+		w.live()
+		if n := strings.Count(strings.Join(w.sentSince(1), "\n"), "signal=interrupted"); n != 1 || w.unsettled() != "" {
+			t.Fatalf("told %d times, still to settle %q: %q", n, w.unsettled(), w.sentSince(1))
+		}
+	})
 }
 
 // One Agent's signal waits to be told once more, raised or in the queue, when another Agent of the task has one of the same kind. That one is
