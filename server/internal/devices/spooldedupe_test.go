@@ -488,6 +488,7 @@ func TestSpoolDedupeRealPostgresRestartAndExpiry(t *testing.T) {
 type hungStore struct {
 	fakeSpoolDedupeStore
 	release chan struct{}
+	written chan struct{} // a write is done
 }
 
 func (h *hungStore) ListActiveNodeSpoolDedupe(ctx context.Context, machine string, limit int) ([]db.NodeSpoolDedupeEntry, error) {
@@ -502,13 +503,14 @@ func (h *hungStore) HasActiveNodeSpoolDedupe(ctx context.Context, machine, key, 
 
 func (h *hungStore) RecordNodeSpoolDedupe(ctx context.Context, machine, key, category string, ttl time.Duration) (bool, error) {
 	<-h.release
+	defer func() { h.written <- struct{}{} }()
 	return h.fakeSpoolDedupeStore.RecordNodeSpoolDedupe(ctx, machine, key, category, ttl)
 }
 
 // A notification sent for its command does not wait for the database: it may say that the database is down. Its id gets
 // there all the same, so that the next manager drops the replay of one whose answer was lost.
 func TestLiveNotifyDoesNotWaitForTheDatabase(t *testing.T) {
-	st := &hungStore{release: make(chan struct{})}
+	st := &hungStore{release: make(chan struct{}), written: make(chan struct{}, 4)}
 	forwarded := 0
 	manager := func() *Machine {
 		d := newTestDevices(t)
@@ -535,14 +537,10 @@ func TestLiveNotifyDoesNotWaitForTheDatabase(t *testing.T) {
 	}
 	replay := json.RawMessage(`{"title":"t","spool_id":"n1"}`)
 	close(st.release)
-	written := func() bool {
-		seen, err := st.HasActiveNodeSpoolDedupe(t.Context(), "box", "n1", db.SpoolDedupeKindNotify)
-		return err == nil && seen
-	}
-	for deadline := time.Now().Add(10 * time.Second); !written(); time.Sleep(time.Millisecond) { // sleep-ok: polls the write
-		if time.Now().After(deadline) {
-			t.Fatal("its id did not get to the database")
-		}
+	select {
+	case <-st.written:
+	case <-time.After(10 * time.Second):
+		t.Fatal("its id did not get to the database")
 	}
 	for name, m := range map[string]*Machine{"the same manager": m, "the next manager": manager()} {
 		out, err := m.onRequest(t.Context(), "notify", replay)

@@ -86,14 +86,11 @@ func (run noticeRun) play(t *testing.T) (end noticeEnd) {
 		defer endSession()
 		session := WithNodeLife(life, life)
 		if run.ended != never {
-			time.AfterFunc(run.ended, func() {
-				if run.replaced {
-					endSession()
-					time.Sleep(5 * time.Millisecond)
-				}
-				close(l.done)
-				endSession()
-			})
+			over := func() { close(l.done); endSession() } // as Node.Serve: the peer first
+			if run.replaced {
+				over = func() { endSession(); time.AfterFunc(5*time.Millisecond, func() { close(l.done) }) }
+			}
+			time.AfterFunc(run.ended, over)
 		}
 		command, leave := context.WithCancel(session)
 		defer leave()
@@ -138,7 +135,7 @@ func (run noticeRun) play(t *testing.T) (end noticeEnd) {
 		end.told = o.Notify(WithCall(command, sent), l, sp, nodeclient.Request{Kind: "notify", Input: input, Pane: "resolved"}, call)
 		end.toldAt = time.Since(start)
 		end.onDisk = len(sp.Load()) == 1
-		time.Sleep(time.Hour) // whatever else was to happen has
+		<-time.After(time.Hour) // whatever else was to happen has
 		o.Wait(time.Second)
 		end.kept = sp.Load()
 		if !l.over() {
