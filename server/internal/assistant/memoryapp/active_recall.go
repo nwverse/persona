@@ -1,28 +1,67 @@
 package memoryapp
 
 import (
+	"context"
 	"strings"
 
+	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/assistant/memrecall"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
+// ActiveRecallProjects resolves the effective project list for an active
+// decisions_query(query=...) call while enforcing Scene.Narrow isolation for
+// named spaces bound to fixed projects. Outside a named space, session-bound
+// projects are merged with explicitProject. Results are capped at
+// memrecall.ActiveRecallProjectsMost (16).
+func (s Scene) ActiveRecallProjects(domain, explicitProject string) ([]string, bool) {
+	if s.InSpace() {
+		narrowed := s
+		if !narrowed.Narrow(domain, nil, explicitProject) {
+			return nil, false
+		}
+		return memrecall.MergeRecallProjects(narrowed.Projects(), ""), true
+	}
+	return memrecall.MergeRecallProjects(s.Projects(), explicitProject), true
+}
+
+// RecallByQuery executes active decisions_query(query=...) memory.recall after
+// enforcing Scene.Narrow project/domain isolation and converts accepted items
+// into proto.AssistantEntry records attributed to the authenticated provider ID.
+func RecallByQuery(
+	ctx context.Context,
+	enabled bool,
+	caller memrecall.RecallCaller,
+	ledger *memrecall.TurnRecallLedger,
+	scene Scene,
+	session, project string,
+	q memrecall.Query,
+	ownership memrecall.SpaceOwnership,
+	isUnsupported func(error) bool,
+	norm func(string) string,
+) ([]proto.AssistantEntry, string) {
+	projects, ok := scene.ActiveRecallProjects(q.Domain(), project)
+	if !ok {
+		return nil, ""
+	}
+	in := memrecall.NewActiveRecallInput(enabled, wire.MemoryBriefSessionID(session), q.Query(), ownership).
+		WithProjects(projects).
+		WithDomain(q.Domain())
+	out := memrecall.ExecuteActiveRecall(ctx, caller, ledger, in, isUnsupported, norm)
+	return ActiveRecallEntries(out.Items(), out.Extension()), out.Omitted()
+}
+
 // ActiveRecallEntries converts accepted active memory.recall items into
-// proto.AssistantEntry records carrying the extension ID prefix and owning
-// extension name (when available) so decisions_query rendering and
-// JournalMemory stay consistent with legacy extension recalls.
-func ActiveRecallEntries(items []memrecall.ActiveRecallItem, extNames func() []string) []proto.AssistantEntry {
+// proto.AssistantEntry records carrying the extension ID prefix and the
+// authenticated extension ID returned by memory.recall so decisions_query
+// rendering and JournalMemory stay consistent with legacy extension recalls.
+func ActiveRecallEntries(items []memrecall.ActiveRecallItem, extensionID string) []proto.AssistantEntry {
 	if len(items) == 0 {
 		return nil
 	}
-	ext := ""
-	if extNames != nil {
-		if names := extNames(); len(names) > 0 {
-			ext = strings.TrimSpace(names[0])
-		}
-	}
+	ext := strings.TrimSpace(extensionID)
 	out := make([]proto.AssistantEntry, 0, len(items))
 	for _, it := range items {
 		id := it.ID()

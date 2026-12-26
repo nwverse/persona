@@ -447,9 +447,7 @@ func (s *Service) recallExtensionMemoryByQuery(ctx context.Context, machine, ses
 		return nil, ""
 	}
 	f := s.assembleForConversation(ctx, session, memoryapp.RoleRecall)
-	in := memrecall.NewActiveRecallInput(wire.MemoryBriefSessionID(session), q.Query(), s.recallOwnership(ctx, machine, session, f)).WithProjects(memrecall.MergeRecallProjects(f.Scene.Projects(), project)).WithDomain(q.Domain())
-	out := memrecall.ExecuteActiveRecall(ctx, s.memoryRecallCaller(), &s.live.turnRecall, in, func(err error) bool {
+	return memoryapp.RecallByQuery(ctx, memrecall.ActiveRecallEnabled(os.Getenv), s.memoryRecallCaller(), &s.live.turnRecall, f.Scene, session, project, q, s.recallOwnership(ctx, machine, session, f), func(err error) bool {
 		return errors.Is(err, extmgr.ErrMemoryMethodUndeclared) || errors.Is(err, extmgr.ErrMemoryMethodUnknown) || errors.Is(err, extmgr.ErrMemoryProviderMissing)
 	}, normalizeMemoryLine)
-	return memoryapp.ActiveRecallEntries(out.Items(), func() []string { return s.cachedExtensionMemoryBatch(ctx).Names }), out.Omitted()
 }

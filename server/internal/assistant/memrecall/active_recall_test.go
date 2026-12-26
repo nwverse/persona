@@ -41,11 +41,85 @@ func (f *fakeActiveCaller) snapshot() []wire.MemoryRecallParams {
 	return append([]wire.MemoryRecallParams(nil), f.calls...)
 }
 
+func TestActiveRecallEnabledKillSwitch(t *testing.T) {
+	env := func(pairs ...string) func(string) string {
+		m := map[string]string{}
+		for i := 0; i+1 < len(pairs); i += 2 {
+			m[pairs[i]] = pairs[i+1]
+		}
+		return func(k string) string { return m[k] }
+	}
+	cases := []struct {
+		name   string
+		getenv func(string) string
+		want   bool
+	}{
+		{"nil getenv fails closed", nil, false},
+		{"both unset follows master off", env(), false},
+		{"unset active follows master on", env(EnvMemoryRecall, "1"), true},
+		{"blank active follows master on", env(EnvMemoryRecall, "true", EnvMemoryActiveRecall, "   "), true},
+		{"unset active follows master off", env(EnvMemoryRecall, "0"), false},
+		{"explicit active 1 overrides master off", env(EnvMemoryRecall, "0", EnvMemoryActiveRecall, "1"), true},
+		{"explicit active true overrides master unset", env(EnvMemoryActiveRecall, "true"), true},
+		{"explicit active 0 kill-switches master on", env(EnvMemoryRecall, "1", EnvMemoryActiveRecall, "0"), false},
+		{"explicit active false kill-switches master on", env(EnvMemoryRecall, "true", EnvMemoryActiveRecall, "false"), false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ActiveRecallEnabled(tc.getenv); got != tc.want {
+				t.Fatalf("ActiveRecallEnabled = %v, want %v", got, tc.want)
+			}
+		})
+	}
+
+	t.Run("disabled input short-circuits with recall_unsupported and zero RPC", func(t *testing.T) {
+		caller := &fakeActiveCaller{}
+		own := NewSpaceOwnership("", "").WithOwnerPersonal(true).WithSpaceKnown(true).WithRole("main")
+		out := ExecuteActiveRecall(t.Context(), caller, NewTurnRecallLedger(16), NewActiveRecallInput(false, "sess-off", "deploy rule", own), nil, nil)
+		if out.Called() || len(out.Items()) != 0 || out.Omitted() != ActiveRecallOmittedUnsupported || len(caller.snapshot()) != 0 {
+			t.Fatalf("disabled outcome = %+v calls=%d", out, len(caller.snapshot()))
+		}
+	})
+}
+
+type fakeProviderActiveCaller struct {
+	fakeActiveCaller
+	extID string
+}
+
+func (f *fakeProviderActiveCaller) MemoryRecallWithProvider(ctx context.Context, provider string, params wire.MemoryRecallParams) (wire.MemoryRecallResult, string, error) {
+	res, err := f.MemoryRecall(ctx, provider, params)
+	if err != nil {
+		return wire.MemoryRecallResult{}, "", err
+	}
+	return res, f.extID, nil
+}
+
+func TestExecuteActiveRecallProviderExtensionID(t *testing.T) {
+	caller := &fakeProviderActiveCaller{
+		extID: "verified-ext-id",
+		fakeActiveCaller: fakeActiveCaller{
+			fn: func(_ context.Context, _ string, _ wire.MemoryRecallParams) (wire.MemoryRecallResult, error) {
+				return wire.MemoryRecallResult{
+					Items: []wire.MemoryRecallItem{
+						{ID: "p-1", Text: "provider verified rule", Status: wire.MemoryRecallItemStatusActive},
+					},
+				}, nil
+			},
+		},
+	}
+	own := NewSpaceOwnership("", "").WithOwnerPersonal(true).WithSpaceKnown(true).WithRole("main")
+	out := ExecuteActiveRecall(t.Context(), caller, NewTurnRecallLedger(16), NewActiveRecallInput(true, "sess-prov", "rule", own), nil, nil)
+	if !out.Called() || out.Extension() != "verified-ext-id" || len(out.Items()) != 1 {
+		t.Fatalf("outcome = items=%v ext=%q called=%v", out.Items(), out.Extension(), out.Called())
+	}
+}
+
 func TestExecuteActiveRecallContractAndLimits(t *testing.T) {
 	t.Run("whitespace query skips RPC", func(t *testing.T) {
 		caller := &fakeActiveCaller{}
 		own := NewSpaceOwnership("", "").WithOwnerPersonal(true).WithSpaceKnown(true).WithRole("main")
-		out := ExecuteActiveRecall(t.Context(), caller, NewTurnRecallLedger(16), NewActiveRecallInput("sess-empty", "   \t\n ", own), nil, nil)
+		out := ExecuteActiveRecall(t.Context(), caller, NewTurnRecallLedger(16), NewActiveRecallInput(true, "sess-empty", "   \t\n ", own), nil, nil)
 		if out.Called() || len(out.Items()) != 0 || out.Omitted() != "" || len(caller.snapshot()) != 0 {
 			t.Fatalf("unexpected outcome for blank query: %+v calls=%d", out, len(caller.snapshot()))
 		}
@@ -67,7 +141,7 @@ func TestExecuteActiveRecallContractAndLimits(t *testing.T) {
 		// Build a multi-byte UTF-8 string exceeding 1024 bytes with leading/trailing spaces.
 		longQuery := "  " + strings.Repeat("αβγ ", 300) + "  "
 		own := NewSpaceOwnership("eng-space", "work").WithOwnerPersonal(true).WithSpaceKnown(true)
-		in := NewActiveRecallInput("sess-main", longQuery, own).
+		in := NewActiveRecallInput(true, "sess-main", longQuery, own).
 			WithProjects(MergeRecallProjects([]string{"proj-a", "proj-b"}, "  Proj-C  "))
 		out := ExecuteActiveRecall(t.Context(), caller, NewTurnRecallLedger(16), in, nil, nil)
 		if !out.Called() || out.Omitted() != "" {
@@ -114,7 +188,7 @@ func TestExecuteActiveRecallContractAndLimits(t *testing.T) {
 			},
 		}
 		own := NewSpaceOwnership("", "").WithOwnerPersonal(true).WithSpaceKnown(true).WithRole("main")
-		out := ExecuteActiveRecall(t.Context(), caller, NewTurnRecallLedger(16), NewActiveRecallInput("sess-cap", "deploy", own), nil, nil)
+		out := ExecuteActiveRecall(t.Context(), caller, NewTurnRecallLedger(16), NewActiveRecallInput(true, "sess-cap", "deploy", own), nil, nil)
 		items := out.Items()
 		if len(items) != 2 || items[0].ID() != "big-1" || items[1].ID() != "fits-2" {
 			t.Fatalf("byte-capped items = %+v, want [big-1, fits-2]", items)
@@ -131,11 +205,19 @@ func TestMergeRecallProjectsOrderAndDedup(t *testing.T) {
 	if !slices.Equal(got2, []string{"alpha", "beta", "gamma"}) {
 		t.Fatalf("merged = %v, want [alpha beta gamma]", got2)
 	}
+	many := make([]string, 0, 20)
+	for i := range 20 {
+		many = append(many, fmt.Sprintf("proj-%02d", i))
+	}
+	capped := MergeRecallProjects(many, "proj-extra")
+	if len(capped) != ActiveRecallProjectsMost || capped[0] != "proj-00" || capped[15] != "proj-15" {
+		t.Fatalf("capped projects = len %d (%v), want 16 items proj-00..proj-15", len(capped), capped)
+	}
 }
 
 func TestExecuteActiveRecallFailureReasonCodes(t *testing.T) {
 	own := NewSpaceOwnership("", "").WithOwnerPersonal(true).WithSpaceKnown(true).WithRole("main")
-	in := NewActiveRecallInput("sess-fail", "release checklist", own)
+	in := NewActiveRecallInput(true, "sess-fail", "release checklist", own)
 
 	t.Run("nil caller returns recall_unsupported", func(t *testing.T) {
 		out := ExecuteActiveRecall(t.Context(), nil, NewTurnRecallLedger(16), in, nil, nil)
@@ -195,22 +277,24 @@ func TestTurnRecallLedgerBidirectionalDedup(t *testing.T) {
 	seed.Add("memory-extension:stand-1", "standing note alpha")
 	seed.Add("memory-extension:overlap-1", "overlap note")
 	ledger.BeginTurn(session, seed)
-	ledger.CommitUnifiedRecall(session, []wire.MemoryRecallItemID{"uni-1", "overlap-1"})
+	ledger.CommitUnifiedRecall(session, []wire.MemoryRecallItemID{"uni-1", "overlap-1", "memory-extension:prefixed-uni"})
 
-	// Pre-call: ExcludeIds must atomically merge both ledgers with prefix stripped and deduplicated.
+	// Pre-call: ExcludeIds prioritizes current-turn slot.delivered, then fills from
+	// unified.injectedOrder in reverse (most-recent-first) order with prefix stripped.
 	gotExcludes := ledger.ActiveRecallExcludeIDs(session)
-	wantExcludes := []wire.MemoryRecallItemID{"uni-1", "overlap-1", "stand-1"}
+	wantExcludes := []wire.MemoryRecallItemID{"overlap-1", "stand-1", "prefixed-uni", "uni-1"}
 	if !slices.Equal(gotExcludes, wantExcludes) {
 		t.Fatalf("ActiveRecallExcludeIDs = %v, want %v", gotExcludes, wantExcludes)
 	}
 
-	// Extension ignores ExcludeIds and echoes prior items + duplicate normalized text + fresh item.
+	// Extension ignores ExcludeIds and echoes prior items (including prefixed unified ID) + duplicate normalized text + fresh item.
 	caller := &fakeActiveCaller{
 		fn: func(_ context.Context, _ string, _ wire.MemoryRecallParams) (wire.MemoryRecallResult, error) {
 			return wire.MemoryRecallResult{
 				Items: []wire.MemoryRecallItem{
 					{ID: "stand-1", Text: "different text same id", Status: wire.MemoryRecallItemStatusActive},
 					{ID: "uni-1", Text: "unified echo", Status: wire.MemoryRecallItemStatusActive},
+					{ID: "prefixed-uni", Text: "prefixed unified echo", Status: wire.MemoryRecallItemStatusActive},
 					{ID: "new-dup-text", Text: "  STANDING   NOTE alpha  ", Status: wire.MemoryRecallItemStatusActive},
 					{ID: "active-1", Text: "Fresh active rule", Status: wire.MemoryRecallItemStatusActive},
 					{ID: "active-2", Text: "fresh active rule", Status: wire.MemoryRecallItemStatusActive}, // same norm text in response
@@ -219,7 +303,7 @@ func TestTurnRecallLedgerBidirectionalDedup(t *testing.T) {
 		},
 	}
 	own := NewSpaceOwnership("", "").WithOwnerPersonal(true).WithSpaceKnown(true).WithRole("main")
-	out := ExecuteActiveRecall(t.Context(), caller, ledger, NewActiveRecallInput(wire.MemoryBriefSessionID(session), "rules", own), nil, nil)
+	out := ExecuteActiveRecall(t.Context(), caller, ledger, NewActiveRecallInput(true, wire.MemoryBriefSessionID(session), "rules", own), nil, nil)
 	if len(out.Items()) != 1 || out.Items()[0].ID() != "active-1" {
 		t.Fatalf("accepted = %+v, want only active-1", out.Items())
 	}
@@ -247,7 +331,7 @@ func TestTurnRecallLedgerBidirectionalDedup(t *testing.T) {
 
 	// Dual-write check 3: unopened session does not prematurely flip unified.opened.
 	unopened := "sess-unopened"
-	out2 := ExecuteActiveRecall(t.Context(), caller, ledger, NewActiveRecallInput(wire.MemoryBriefSessionID(unopened), "rules", own), nil, nil)
+	out2 := ExecuteActiveRecall(t.Context(), caller, ledger, NewActiveRecallInput(true, wire.MemoryBriefSessionID(unopened), "rules", own), nil, nil)
 	if len(out2.Items()) == 0 {
 		t.Fatalf("expected items on unopened session")
 	}
@@ -258,23 +342,66 @@ func TestTurnRecallLedgerBidirectionalDedup(t *testing.T) {
 }
 
 func TestActiveRecallExcludeIDsBoundedTo64(t *testing.T) {
-	ledger := NewTurnRecallLedger(16)
-	session := "sess-many"
-	seed := NewTurnDedup()
-	for i := range 50 {
-		seed.Add(fmt.Sprintf("memory-extension:del-%02d", i), "")
-	}
-	ledger.BeginTurn(session, seed)
-	var unified []wire.MemoryRecallItemID
-	for i := range 40 {
-		unified = append(unified, wire.MemoryRecallItemID(fmt.Sprintf("uni-%02d", i)))
-	}
-	ledger.CommitUnifiedRecall(session, unified)
+	t.Run("prioritizes current-turn delivered and fills remaining from injectedOrder newest-first", func(t *testing.T) {
+		ledger := NewTurnRecallLedger(16)
+		session := "sess-many"
+		seed := NewTurnDedup()
+		for i := range 50 {
+			seed.Add(fmt.Sprintf("memory-extension:del-%02d", i), "")
+		}
+		ledger.BeginTurn(session, seed)
+		var unified []wire.MemoryRecallItemID
+		for i := range 40 {
+			unified = append(unified, wire.MemoryRecallItemID(fmt.Sprintf("uni-%02d", i)))
+		}
+		ledger.CommitUnifiedRecall(session, unified)
 
-	got := ledger.ActiveRecallExcludeIDs(session)
-	if len(got) != maxUnifiedSessionIDs {
-		t.Fatalf("ExcludeIds len = %d, want cap %d", len(got), maxUnifiedSessionIDs)
-	}
+		got := ledger.ActiveRecallExcludeIDs(session)
+		if len(got) != maxUnifiedSessionIDs {
+			t.Fatalf("ExcludeIds len = %d, want cap %d", len(got), maxUnifiedSessionIDs)
+		}
+		for i := range 50 {
+			want := wire.MemoryRecallItemID(fmt.Sprintf("del-%02d", i))
+			if got[i] != want {
+				t.Fatalf("got[%d] = %q, want current-turn delivered %q", i, got[i], want)
+			}
+		}
+		for i := range 14 {
+			want := wire.MemoryRecallItemID(fmt.Sprintf("uni-%02d", 39-i))
+			if got[50+i] != want {
+				t.Fatalf("got[%d] = %q, want newest unified %q", 50+i, got[50+i], want)
+			}
+		}
+		if slices.Contains(got, wire.MemoryRecallItemID("uni-00")) || slices.Contains(got, wire.MemoryRecallItemID("uni-25")) {
+			t.Fatalf("stale unified IDs were not evicted: %v", got)
+		}
+	})
+
+	t.Run("full 64-entry history never evicts current-turn delivered entries", func(t *testing.T) {
+		ledger := NewTurnRecallLedger(16)
+		session := "sess-full-history"
+		var unified []wire.MemoryRecallItemID
+		for i := range maxUnifiedSessionIDs {
+			unified = append(unified, wire.MemoryRecallItemID(fmt.Sprintf("hist-%02d", i)))
+		}
+		ledger.CommitUnifiedRecall(session, unified)
+		seed := NewTurnDedup()
+		seed.Add("memory-extension:turn-a", "")
+		seed.Add("memory-extension:turn-b", "")
+		seed.Add("memory-extension:turn-c", "")
+		ledger.BeginTurn(session, seed)
+
+		got := ledger.ActiveRecallExcludeIDs(session)
+		if len(got) != maxUnifiedSessionIDs {
+			t.Fatalf("len = %d, want %d", len(got), maxUnifiedSessionIDs)
+		}
+		if !slices.Equal(got[:3], []wire.MemoryRecallItemID{"turn-a", "turn-b", "turn-c"}) {
+			t.Fatalf("head = %v, want current-turn delivered first", got[:3])
+		}
+		if got[3] != "hist-63" || got[63] != "hist-03" {
+			t.Fatalf("tail bounds = (%q, %q), want (hist-63, hist-03)", got[3], got[63])
+		}
+	})
 }
 
 func TestExecuteActiveRecallConcurrentZeroDuplicates(t *testing.T) {
@@ -300,7 +427,7 @@ func TestExecuteActiveRecallConcurrentZeroDuplicates(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			out := ExecuteActiveRecall(t.Context(), caller, ledger, NewActiveRecallInput(wire.MemoryBriefSessionID(session), "shared rule", own), nil, nil)
+			out := ExecuteActiveRecall(t.Context(), caller, ledger, NewActiveRecallInput(true, wire.MemoryBriefSessionID(session), "shared rule", own), nil, nil)
 			mu.Lock()
 			for _, it := range out.Items() {
 				counts[it.ID()]++
@@ -319,8 +446,11 @@ func TestExecuteActiveRecallVisibilityZeroRelaxation(t *testing.T) {
 		Items: []wire.MemoryRecallItem{
 			{ID: "h1", Text: "health domain", Domain: wire.MemoryBriefDomainHealth, Status: wire.MemoryRecallItemStatusActive},
 			{ID: "h2", Text: "health origin", OriginSpace: "health", Status: wire.MemoryRecallItemStatusActive},
+			{ID: "h3", Text: "health subject", Domain: wire.MemoryBriefDomainGeneral, Subjects: []string{"Track:Health"}, Status: wire.MemoryRecallItemStatusActive},
 			{ID: "l1", Text: "life item", Domain: wire.MemoryBriefDomainLife, Status: wire.MemoryRecallItemStatusActive},
 			{ID: "p1", Text: "private subkind", SubKind: "private_note", Status: wire.MemoryRecallItemStatusActive},
+			{ID: "p2", Text: "private origin", Domain: wire.MemoryBriefDomainGeneral, OriginSpace: "private", Status: wire.MemoryRecallItemStatusActive},
+			{ID: "p3", Text: "life subject", Domain: wire.MemoryBriefDomainGeneral, Subjects: []string{"track:life"}, Status: wire.MemoryRecallItemStatusActive},
 			{ID: "w1", Text: "work item", Domain: wire.MemoryBriefDomainWork, Status: wire.MemoryRecallItemStatusActive},
 			{ID: "g1", Text: "general item", Domain: wire.MemoryBriefDomainGeneral, Status: wire.MemoryRecallItemStatusActive},
 		},
@@ -351,7 +481,7 @@ func TestExecuteActiveRecallVisibilityZeroRelaxation(t *testing.T) {
 			{"work asking health", workOwn, "health"},
 		} {
 			caller := makeCaller()
-			out := ExecuteActiveRecall(t.Context(), caller, NewTurnRecallLedger(16), NewActiveRecallInput(wire.MemoryBriefSessionID("s-"+tc.name), "labs", tc.own).WithDomain(tc.dom), nil, nil)
+			out := ExecuteActiveRecall(t.Context(), caller, NewTurnRecallLedger(16), NewActiveRecallInput(true, wire.MemoryBriefSessionID("s-"+tc.name), "labs", tc.own).WithDomain(tc.dom), nil, nil)
 			if len(out.Items()) != 0 || len(caller.snapshot()) != 0 {
 				t.Fatalf("%s: got items=%v calls=%d, want 0", tc.name, out.Items(), len(caller.snapshot()))
 			}
@@ -361,14 +491,14 @@ func TestExecuteActiveRecallVisibilityZeroRelaxation(t *testing.T) {
 	t.Run("work space blocks life and private items and refuses domain widening to life", func(t *testing.T) {
 		// Work space trying to widen to life -> blocked before RPC.
 		callerWiden := makeCaller()
-		outWiden := ExecuteActiveRecall(t.Context(), callerWiden, NewTurnRecallLedger(16), NewActiveRecallInput("s-widen", "notes", workOwn).WithDomain("life"), nil, nil)
+		outWiden := ExecuteActiveRecall(t.Context(), callerWiden, NewTurnRecallLedger(16), NewActiveRecallInput(true, "s-widen", "notes", workOwn).WithDomain("life"), nil, nil)
 		if len(outWiden.Items()) != 0 || len(callerWiden.snapshot()) != 0 {
 			t.Fatalf("work widening to life must not call RPC: items=%v calls=%d", outWiden.Items(), len(callerWiden.snapshot()))
 		}
 
-		// Work space normal active query -> open, IsOwnerPrivateSpace=false, drops health/life/private.
+		// Work space normal active query -> open, IsOwnerPrivateSpace=false, drops health/life/private/track:health.
 		callerWork := makeCaller()
-		outWork := ExecuteActiveRecall(t.Context(), callerWork, NewTurnRecallLedger(16), NewActiveRecallInput("s-work", "notes", workOwn), nil, nil)
+		outWork := ExecuteActiveRecall(t.Context(), callerWork, NewTurnRecallLedger(16), NewActiveRecallInput(true, "s-work", "notes", workOwn), nil, nil)
 		calls := callerWork.snapshot()
 		if len(calls) != 1 || calls[0].IsOwnerPrivateSpace || calls[0].Domain != wire.MemoryBriefDomainWork {
 			t.Fatalf("work params = %+v", calls)
@@ -382,27 +512,42 @@ func TestExecuteActiveRecallVisibilityZeroRelaxation(t *testing.T) {
 		}
 	})
 
-	t.Run("owner private space allows life but always drops health", func(t *testing.T) {
+	t.Run("owner private space allows life and private origin but always drops health and track:health", func(t *testing.T) {
 		caller := makeCaller()
-		out := ExecuteActiveRecall(t.Context(), caller, NewTurnRecallLedger(16), NewActiveRecallInput("s-life", "notes", lifeOwn), nil, nil)
+		out := ExecuteActiveRecall(t.Context(), caller, NewTurnRecallLedger(16), NewActiveRecallInput(true, "s-life", "notes", lifeOwn), nil, nil)
 		calls := caller.snapshot()
 		if len(calls) != 1 || !calls[0].IsOwnerPrivateSpace || calls[0].Domain != wire.MemoryBriefDomainLife {
 			t.Fatalf("life params = %+v", calls)
 		}
 		for _, it := range out.Items() {
-			if it.ID() == "h1" || it.ID() == "h2" {
+			if it.ID() == "h1" || it.ID() == "h2" || it.ID() == "h3" {
 				t.Fatalf("health item leaked into private space: %+v", it)
 			}
 		}
 		if len(out.Items()) == 0 || out.Items()[0].ID() != "l1" {
 			t.Fatalf("life items = %+v, want l1 included", out.Items())
 		}
+		// Verify OriginSpace=private is allowed in private space while track:health is still dropped.
+		callerPriv := &fakeActiveCaller{
+			fn: func(context.Context, string, wire.MemoryRecallParams) (wire.MemoryRecallResult, error) {
+				return wire.MemoryRecallResult{
+					Items: []wire.MemoryRecallItem{
+						{ID: "h3", Text: "health subject", Domain: wire.MemoryBriefDomainGeneral, Subjects: []string{"track:health"}, Status: wire.MemoryRecallItemStatusActive},
+						{ID: "p2", Text: "private origin", Domain: wire.MemoryBriefDomainGeneral, OriginSpace: "private", Status: wire.MemoryRecallItemStatusActive},
+					},
+				}, nil
+			},
+		}
+		outPriv := ExecuteActiveRecall(t.Context(), callerPriv, NewTurnRecallLedger(16), NewActiveRecallInput(true, "s-life-priv", "notes", lifeOwn), nil, nil)
+		if len(outPriv.Items()) != 1 || outPriv.Items()[0].ID() != "p2" {
+			t.Fatalf("private-space defense-in-depth items = %+v, want only [p2]", outPriv.Items())
+		}
 	})
 
 	t.Run("domain only narrows never widens", func(t *testing.T) {
 		// Main narrowing to work -> IsOwnerPrivateSpace=false, drops life/private/health.
 		callerMainWork := makeCaller()
-		outMainWork := ExecuteActiveRecall(t.Context(), callerMainWork, NewTurnRecallLedger(16), NewActiveRecallInput("s-mw", "notes", mainOwn).WithDomain("work"), nil, nil)
+		outMainWork := ExecuteActiveRecall(t.Context(), callerMainWork, NewTurnRecallLedger(16), NewActiveRecallInput(true, "s-mw", "notes", mainOwn).WithDomain("work"), nil, nil)
 		calls := callerMainWork.snapshot()
 		if len(calls) != 1 || calls[0].IsOwnerPrivateSpace || calls[0].Domain != wire.MemoryBriefDomainWork {
 			t.Fatalf("main+work params = %+v", calls)
@@ -417,7 +562,7 @@ func TestExecuteActiveRecallVisibilityZeroRelaxation(t *testing.T) {
 
 		// Work narrowing to general -> drops work, life, private, health; keeps only general.
 		callerWorkGen := makeCaller()
-		outWorkGen := ExecuteActiveRecall(t.Context(), callerWorkGen, NewTurnRecallLedger(16), NewActiveRecallInput("s-wg", "notes", workOwn).WithDomain("general"), nil, nil)
+		outWorkGen := ExecuteActiveRecall(t.Context(), callerWorkGen, NewTurnRecallLedger(16), NewActiveRecallInput(true, "s-wg", "notes", workOwn).WithDomain("general"), nil, nil)
 		var wgIDs []string
 		for _, it := range outWorkGen.Items() {
 			wgIDs = append(wgIDs, it.ID())
@@ -428,14 +573,14 @@ func TestExecuteActiveRecallVisibilityZeroRelaxation(t *testing.T) {
 
 		// Life space asking work -> disjoint, blocked before RPC.
 		callerLifeWork := makeCaller()
-		outLifeWork := ExecuteActiveRecall(t.Context(), callerLifeWork, NewTurnRecallLedger(16), NewActiveRecallInput("s-lw", "notes", lifeOwn).WithDomain("work"), nil, nil)
+		outLifeWork := ExecuteActiveRecall(t.Context(), callerLifeWork, NewTurnRecallLedger(16), NewActiveRecallInput(true, "s-lw", "notes", lifeOwn).WithDomain("work"), nil, nil)
 		if len(outLifeWork.Items()) != 0 || len(callerLifeWork.snapshot()) != 0 {
 			t.Fatalf("life+work must not call RPC: items=%v calls=%d", outLifeWork.Items(), len(callerLifeWork.snapshot()))
 		}
 
-		// Life space narrowing to general -> keeps only general, drops life/health/work.
+		// Life space narrowing to general -> keeps only general, drops life/private/health/work.
 		callerLifeGen := makeCaller()
-		outLifeGen := ExecuteActiveRecall(t.Context(), callerLifeGen, NewTurnRecallLedger(16), NewActiveRecallInput("s-lg", "notes", lifeOwn).WithDomain("general"), nil, nil)
+		outLifeGen := ExecuteActiveRecall(t.Context(), callerLifeGen, NewTurnRecallLedger(16), NewActiveRecallInput(true, "s-lg", "notes", lifeOwn).WithDomain("general"), nil, nil)
 		var lgIDs []string
 		for _, it := range outLifeGen.Items() {
 			lgIDs = append(lgIDs, it.ID())
@@ -453,7 +598,7 @@ func TestExecuteActiveRecallVisibilityZeroRelaxation(t *testing.T) {
 			mainOwn.WithOwnerPersonal(false),
 		} {
 			caller := makeCaller()
-			out := ExecuteActiveRecall(t.Context(), caller, NewTurnRecallLedger(16), NewActiveRecallInput("s-deny", "notes", own), nil, nil)
+			out := ExecuteActiveRecall(t.Context(), caller, NewTurnRecallLedger(16), NewActiveRecallInput(true, "s-deny", "notes", own), nil, nil)
 			if len(out.Items()) != 0 || len(caller.snapshot()) != 0 {
 				t.Fatalf("blocked ownership called RPC: %+v", own)
 			}

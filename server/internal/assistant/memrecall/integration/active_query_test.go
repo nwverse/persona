@@ -63,14 +63,54 @@ func (s *activeQueryTestStore) DeleteAssistantMemoryDeliveriesBefore(context.Con
 	return nil
 }
 
-func (s *activeQueryTestStore) deliveryIDs() []string {
+func (s *activeQueryTestStore) deliveryRecords() []struct {
+	extID   string
+	entries []string
+	row     proto.AssistantMemoryDelivery
+} {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	var out []string
-	for _, d := range s.deliveries {
-		out = append(out, d.entries...)
-	}
+	out := make([]struct {
+		extID   string
+		entries []string
+		row     proto.AssistantMemoryDelivery
+	}, len(s.deliveries))
+	copy(out, s.deliveries)
 	return out
+}
+
+func (s *activeQueryTestStore) resetDeliveries() {
+	s.mu.Lock()
+	s.deliveries = nil
+	s.mu.Unlock()
+}
+
+type activeQueryTestExtensions struct {
+	*recallTestExtensions
+	extMu     sync.Mutex
+	extID     string
+	readCalls int
+}
+
+func (e *activeQueryTestExtensions) MemorySourceReads(ctx context.Context, b extmgr.MemoryReadBounds) []extmgr.MemorySourceRead {
+	e.extMu.Lock()
+	e.readCalls++
+	e.extMu.Unlock()
+	return e.recallTestExtensions.MemorySourceReads(ctx, b)
+}
+
+func (e *activeQueryTestExtensions) MemoryRecallWithProvider(ctx context.Context, provider string, p wire.MemoryRecallParams) (wire.MemoryRecallResult, string, error) {
+	res, err := e.recallTestExtensions.MemoryRecall(ctx, provider, p)
+	if err != nil {
+		return wire.MemoryRecallResult{}, "", err
+	}
+	return res, e.extID, nil
+}
+
+func (e *activeQueryTestExtensions) snapshotReadCalls() int {
+	e.extMu.Lock()
+	defer e.extMu.Unlock()
+	return e.readCalls
 }
 
 func decodeDecisionsQueryResult(t *testing.T, res proto.ToolResult) (ids []string, omitted string) {
@@ -146,18 +186,21 @@ func TestDecisionsQueryActiveMemoryRecallEndToEnd(t *testing.T) {
 		},
 	}
 
-	ext := &recallTestExtensions{
-		reads: []extmgr.MemorySourceRead{{
-			Extension: "qa-memory",
-			Name:      "qa-memory",
-			Pages: []wire.MemoryEntriesResult{{
-				Tagged: true,
-				Entries: []wire.MemoryEntry{
-					{ID: "stand-1", Text: "qa: always verify rollback plan", Standing: true, Status: "active", Rank: 900},
-					{ID: "legacy-only", Text: "qa: legacy channel fallback item", Status: "active", Rank: 800, Subjects: []string{"deploy"}},
-				},
+	ext := &activeQueryTestExtensions{
+		extID: "qa-memory-ext-id",
+		recallTestExtensions: &recallTestExtensions{
+			reads: []extmgr.MemorySourceRead{{
+				Extension: "qa-memory-ext-id",
+				Name:      "QA Memory Display Name",
+				Pages: []wire.MemoryEntriesResult{{
+					Tagged: true,
+					Entries: []wire.MemoryEntry{
+						{ID: "stand-1", Text: "qa: always verify rollback plan", Standing: true, Status: "active", Rank: 900},
+						{ID: "legacy-only", Text: "qa: legacy channel fallback item", Status: "active", Rank: 800, Subjects: []string{"deploy"}},
+					},
+				}},
 			}},
-		}},
+		},
 	}
 
 	svc := assistant.New(assistant.Options{
@@ -180,20 +223,88 @@ func TestDecisionsQueryActiveMemoryRecallEndToEnd(t *testing.T) {
 		return decodeDecisionsQueryResult(t, res)
 	}
 
+	t.Run("kill switch defaults to PERSONA_MEMORY_RECALL and supports explicit override", func(t *testing.T) {
+		ext.resetCalls()
+		ext.mu.Lock()
+		ext.handle = func(_ context.Context, _ string, _ wire.MemoryRecallParams) (wire.MemoryRecallResult, error) {
+			return wire.MemoryRecallResult{
+				Items: []wire.MemoryRecallItem{
+					{ID: "sw-1", Text: "switch check item", Status: wire.MemoryRecallItemStatusActive},
+				},
+			}, nil
+		}
+		ext.mu.Unlock()
+
+		// Both unset -> disabled (recall_unsupported), zero RPC, no fallback to legacy.
+		t.Setenv(memrecall.EnvMemoryRecall, "")
+		t.Setenv(memrecall.EnvMemoryActiveRecall, "")
+		if ids, omitted := callQuery("qa-main", `{"query":"deploy"}`); len(ids) != 0 || omitted != memrecall.ActiveRecallOmittedUnsupported || len(ext.snapshotCalls()) != 0 {
+			t.Fatalf("both unset = ids=%v omitted=%q calls=%d", ids, omitted, len(ext.snapshotCalls()))
+		}
+
+		// Master on + active explicit 0/false -> kill-switched immediately, zero RPC.
+		t.Setenv(memrecall.EnvMemoryRecall, "1")
+		for _, off := range []string{"0", "false"} {
+			t.Setenv(memrecall.EnvMemoryActiveRecall, off)
+			if ids, omitted := callQuery("qa-main", `{"query":"deploy"}`); len(ids) != 0 || omitted != memrecall.ActiveRecallOmittedUnsupported || len(ext.snapshotCalls()) != 0 {
+				t.Fatalf("active=%q kill switch = ids=%v omitted=%q calls=%d", off, ids, omitted, len(ext.snapshotCalls()))
+			}
+		}
+
+		// Master off + active explicit 1 -> enabled on cold cache without triggering memory.entries read;
+		// JournalMemory must attribute the authenticated extension ID (never the display name).
+		st.resetDeliveries()
+		t.Setenv(memrecall.EnvMemoryRecall, "0")
+		t.Setenv(memrecall.EnvMemoryActiveRecall, "1")
+		ids, omitted := callQuery("qa-main", `{"query":"switch check"}`)
+		if omitted != "" || !slices.Equal(ids, []string{"sw-1"}) {
+			t.Fatalf("cold-cache explicit on = ids=%v omitted=%q", ids, omitted)
+		}
+		if gotReads := ext.snapshotReadCalls(); gotReads != 0 {
+			t.Fatalf("cold-cache active recall unexpectedly triggered %d memory.entries reads", gotReads)
+		}
+		recs := st.deliveryRecords()
+		if len(recs) != 1 || recs[0].extID != "qa-memory-ext-id" || !slices.Equal(recs[0].entries, []string{"sw-1"}) {
+			t.Fatalf("cold-cache journal records = %+v, want extID=qa-memory-ext-id entries=[sw-1]", recs)
+		}
+
+		// Master on + active unset -> follows master on.
+		t.Setenv(memrecall.EnvMemoryRecall, "1")
+		t.Setenv(memrecall.EnvMemoryActiveRecall, "")
+		ext.mu.Lock()
+		ext.handle = func(_ context.Context, _ string, _ wire.MemoryRecallParams) (wire.MemoryRecallResult, error) {
+			return wire.MemoryRecallResult{
+				Items: []wire.MemoryRecallItem{
+					{ID: "sw-2", Text: "follow master item", Status: wire.MemoryRecallItemStatusActive},
+				},
+			}, nil
+		}
+		ext.mu.Unlock()
+		if ids, omitted := callQuery("qa-main", `{"query":"follow master"}`); omitted != "" || !slices.Equal(ids, []string{"sw-2"}) {
+			t.Fatalf("follow master on = ids=%v omitted=%q", ids, omitted)
+		}
+	})
+
+	// Enable active recall for the remaining behavioral subtests.
+	t.Setenv(memrecall.EnvMemoryActiveRecall, "1")
+
 	// Warm the memory extension batch cache via the legacy no-query path and verify
 	// omitting query keeps the legacy batch behavior intact.
 	if legacyIDs, legacyOmitted := callQuery("qa-main", `{"tag":"deploy"}`); legacyOmitted != "" || !slices.Contains(legacyIDs, "legacy-only") {
 		t.Fatalf("legacy no-query warmup = ids=%v omitted=%q, want legacy-only", legacyIDs, legacyOmitted)
 	}
 
-	t.Run("work space merges bound project with explicit project and isolates life and health", func(t *testing.T) {
+	t.Run("work space enforces bound project isolation and isolates life and health", func(t *testing.T) {
+		st.resetDeliveries()
 		ext.resetCalls()
 		ext.mu.Lock()
 		ext.handle = func(_ context.Context, _ string, _ wire.MemoryRecallParams) (wire.MemoryRecallResult, error) {
 			return wire.MemoryRecallResult{
 				Items: []wire.MemoryRecallItem{
 					{ID: "h-1", Text: "health secret", Domain: wire.MemoryBriefDomainHealth, Status: wire.MemoryRecallItemStatusActive},
+					{ID: "h-sub", Text: "health track subject", Domain: wire.MemoryBriefDomainGeneral, Subjects: []string{"track:health"}, Status: wire.MemoryRecallItemStatusActive},
 					{ID: "l-1", Text: "life note", Domain: wire.MemoryBriefDomainLife, Status: wire.MemoryRecallItemStatusActive},
+					{ID: "p-orig", Text: "private origin note", Domain: wire.MemoryBriefDomainGeneral, OriginSpace: "private", Status: wire.MemoryRecallItemStatusActive},
 					{ID: "w-1", Text: "ops rollout rule one", Domain: wire.MemoryBriefDomainWork, Status: wire.MemoryRecallItemStatusActive},
 					{ID: "w-2", Text: "ops rollout rule two", Domain: wire.MemoryBriefDomainWork, Status: wire.MemoryRecallItemStatusActive},
 					{ID: "w-3", Text: "ops rollout rule three", Domain: wire.MemoryBriefDomainWork, Status: wire.MemoryRecallItemStatusActive},
@@ -203,7 +314,14 @@ func TestDecisionsQueryActiveMemoryRecallEndToEnd(t *testing.T) {
 		}
 		ext.mu.Unlock()
 
-		ids, omitted := callQuery("qa-work", `{"query":"ops rollout","project":"payments"}`)
+		// Out-of-scope explicit project in a project-bound named space must be blocked before RPC.
+		crossIDs, crossOmitted := callQuery("qa-work", `{"query":"ops rollout","project":"payments"}`)
+		if len(crossIDs) != 0 || crossOmitted != "" || len(ext.snapshotCalls()) != 0 {
+			t.Fatalf("cross-project escape in bound space = ids=%v omitted=%q calls=%d", crossIDs, crossOmitted, len(ext.snapshotCalls()))
+		}
+
+		// In-scope project in bound space succeeds and journals authenticated extID.
+		ids, omitted := callQuery("qa-work", `{"query":"ops rollout","project":"ops-core"}`)
 		if omitted != "" {
 			t.Fatalf("omitted = %q, want empty", omitted)
 		}
@@ -217,12 +335,23 @@ func TestDecisionsQueryActiveMemoryRecallEndToEnd(t *testing.T) {
 		if calls[0].Trigger != wire.MemoryRecallTriggerTurnOpen || calls[0].MaxBytes != 1400 || calls[0].IsOwnerPrivateSpace {
 			t.Fatalf("unexpected params: %+v", calls[0])
 		}
-		if !slices.Equal(calls[0].Projects, []string{"ops-core", "payments"}) {
-			t.Fatalf("projects = %v, want [ops-core payments]", calls[0].Projects)
+		if !slices.Equal(calls[0].Projects, []string{"ops-core"}) {
+			t.Fatalf("projects = %v, want [ops-core]", calls[0].Projects)
 		}
-		// Verify JournalMemory persisted the delivered IDs.
-		if delivered := st.deliveryIDs(); !slices.Contains(delivered, "w-1") || !slices.Contains(delivered, "w-3") {
-			t.Fatalf("journaled deliveries = %v, want w-1..w-3", delivered)
+		// Verify JournalMemory persisted the delivered IDs under authenticated extension ID (not display name).
+		recs := st.deliveryRecords()
+		if len(recs) != 1 || recs[0].extID != "qa-memory-ext-id" || !slices.Contains(recs[0].entries, "w-1") || !slices.Contains(recs[0].entries, "w-3") {
+			t.Fatalf("journaled deliveries = %+v, want extID=qa-memory-ext-id with w-1..w-3", recs)
+		}
+
+		// Unspaced main session accepts explicit project and scopes recall to work.
+		ext.resetCalls()
+		mainProjIDs, mainProjOmitted := callQuery("qa-main", `{"query":"payments rollout","project":"payments"}`)
+		if mainProjOmitted != "" || !slices.Equal(mainProjIDs, []string{"w-1", "w-2", "w-3"}) {
+			t.Fatalf("main explicit project = ids=%v omitted=%q", mainProjIDs, mainProjOmitted)
+		}
+		if mainCalls := ext.snapshotCalls(); len(mainCalls) != 1 || !slices.Equal(mainCalls[0].Projects, []string{"payments"}) || mainCalls[0].IsOwnerPrivateSpace {
+			t.Fatalf("main explicit project calls = %+v", mainCalls)
 		}
 
 		// Work space attempting domain=life widening returns empty without RPC.

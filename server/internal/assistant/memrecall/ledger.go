@@ -143,6 +143,9 @@ func (l *TurnRecallLedger) CommitUnifiedRecall(session string, ids []wire.Memory
 // already delivered in session's current turn (slot.delivered with any
 // "memory-extension:" prefix stripped) and IDs injected by unified recall
 // (slot.unified.injectedOrder), bounded to maxUnifiedSessionIDs (64).
+// Current-turn delivered IDs take priority so long-session history never evicts
+// items already shown in this turn; remaining slots are filled from
+// slot.unified.injectedOrder in reverse (most-recent-first) order.
 func (l *TurnRecallLedger) ActiveRecallExcludeIDs(session string) []wire.MemoryRecallItemID {
 	session = strings.TrimSpace(session)
 	if l == nil || session == "" {
@@ -171,10 +174,7 @@ func (l *TurnRecallLedger) ActiveRecallExcludeIDs(session string) []wire.MemoryR
 		out = append(out, id)
 		return true
 	}
-	for _, id := range slot.unified.injectedOrder {
-		add(string(id))
-	}
-	if len(slot.delivered) > 0 && len(out) < maxUnifiedSessionIDs {
+	if len(slot.delivered) > 0 {
 		delivered := make([]string, 0, len(slot.delivered))
 		for raw := range slot.delivered {
 			id := strings.TrimPrefix(strings.TrimSpace(raw), unifiedRecallEntryIDPrefix)
@@ -186,6 +186,9 @@ func (l *TurnRecallLedger) ActiveRecallExcludeIDs(session string) []wire.MemoryR
 		for _, id := range delivered {
 			add(id)
 		}
+	}
+	for i := len(slot.unified.injectedOrder) - 1; i >= 0 && len(out) < maxUnifiedSessionIDs; i-- {
+		add(string(slot.unified.injectedOrder[i]))
 	}
 	if len(out) == 0 {
 		return nil
@@ -262,7 +265,7 @@ func (l *TurnRecallLedger) SelectAndCommitActiveRecall(
 			if slot.normTexts[key] {
 				continue
 			}
-			if rawID != "" && (slot.delivered[rawID] || slot.delivered[prefixedID] || slot.unified.injectedSet[wire.MemoryRecallItemID(rawID)]) {
+			if rawID != "" && (slot.delivered[rawID] || slot.delivered[prefixedID] || slot.unified.injectedSet[wire.MemoryRecallItemID(rawID)] || slot.unified.injectedSet[wire.MemoryRecallItemID(prefixedID)]) {
 				continue
 			}
 		}

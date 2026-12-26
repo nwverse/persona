@@ -8,19 +8,29 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/assistant/memorycontrols"
 )
+
+// EnvMemoryActiveRecall independently enables or disables active
+// decisions_query(query=...) memory.recall passthrough. An explicit non-empty
+// value overrides EnvMemoryRecall so operators can kill-switch active recall
+// immediately without disabling automatic turn recall; when unset or blank,
+// active recall follows EnvMemoryRecall.
+const EnvMemoryActiveRecall = "PERSONA_MEMORY_ACTIVE_RECALL"
 
 const (
 	// ActiveRecallMaxBytes caps active decisions_query(query=...) memory.recall output.
 	ActiveRecallMaxBytes = UnifiedRecallTurnOpenMaxBytes
 	// ActiveRecallMaxItems caps the items returned by one active decisions_query(query=...) call.
 	ActiveRecallMaxItems = 3
+	// ActiveRecallProjectsMost matches the memory.recall schema maxItems ceiling for projects.
+	ActiveRecallProjectsMost = 16
 	// ActiveRecallTimeout relaxes explicit tool-call recall beyond the 250ms first-token cap.
 	ActiveRecallTimeout = 2 * time.Second
 	// ActiveRecallQueryBytesMost matches the wire protocol query byte ceiling.
 	ActiveRecallQueryBytesMost = unifiedRecallQueryBytesMost
 
-	// ActiveRecallOmittedUnsupported reports that no extension supports memory.recall.
+	// ActiveRecallOmittedUnsupported reports that active recall is disabled or no extension supports memory.recall.
 	ActiveRecallOmittedUnsupported = "recall_unsupported"
 	// ActiveRecallOmittedTimeout reports that the active memory.recall RPC timed out.
 	ActiveRecallOmittedTimeout = "recall_timeout"
@@ -28,9 +38,32 @@ const (
 	ActiveRecallOmittedError = "recall_error"
 )
 
+// RecallProviderCaller is optionally implemented by RecallCaller values (such
+// as extmgr.Manager) that report the authenticated extension ID answering
+// memory.recall so delivery journals attribute items to the verified provider.
+type RecallProviderCaller interface {
+	MemoryRecallWithProvider(ctx context.Context, provider string, params wire.MemoryRecallParams) (wire.MemoryRecallResult, string, error)
+}
+
+// ActiveRecallEnabled reports whether explicit decisions_query(query=...)
+// memory.recall is enabled. An explicit non-empty EnvMemoryActiveRecall takes
+// precedence ("1"/"true"/"on"/"yes" enables; "0"/"false" or any other non-empty
+// value disables immediately as a kill switch). When unset or blank, it follows
+// MemoryRecallEnabled(getenv).
+func ActiveRecallEnabled(getenv func(string) string) bool {
+	if getenv == nil {
+		return false
+	}
+	if raw := strings.TrimSpace(getenv(EnvMemoryActiveRecall)); raw != "" {
+		return memorycontrols.RecallSwitchOn(raw)
+	}
+	return MemoryRecallEnabled(getenv)
+}
+
 // ActiveRecallInput holds the verified session context and explicit query
 // parameters for one decisions_query(query=...) memory.recall call.
 type ActiveRecallInput struct {
+	enabled         bool
 	sessionID       wire.MemoryBriefSessionID
 	query           string
 	projects        []string
@@ -42,8 +75,9 @@ type ActiveRecallInput struct {
 }
 
 // NewActiveRecallInput constructs an ActiveRecallInput for explicit keyword recall.
-func NewActiveRecallInput(sessionID wire.MemoryBriefSessionID, query string, ownership SpaceOwnership) ActiveRecallInput {
+func NewActiveRecallInput(enabled bool, sessionID wire.MemoryBriefSessionID, query string, ownership SpaceOwnership) ActiveRecallInput {
 	return ActiveRecallInput{
+		enabled:   enabled,
 		sessionID: sessionID,
 		query:     query,
 		ownership: ownership,
@@ -80,25 +114,31 @@ type ActiveRecallItem struct {
 func (it ActiveRecallItem) ID() string   { return it.id }
 func (it ActiveRecallItem) Text() string { return it.text }
 
-// ActiveRecallOutcome reports the bounded items and any explicit omission reason
-// produced by an active decisions_query(query=...) recall call.
+// ActiveRecallOutcome reports the bounded items, the authenticated provider
+// extension ID, and any explicit omission reason produced by an active
+// decisions_query(query=...) recall call.
 type ActiveRecallOutcome struct {
-	items   []ActiveRecallItem
-	omitted string
-	called  bool
+	items     []ActiveRecallItem
+	extension string
+	omitted   string
+	called    bool
 }
 
 func (o ActiveRecallOutcome) Items() []ActiveRecallItem { return slices.Clone(o.items) }
+func (o ActiveRecallOutcome) Extension() string         { return o.extension }
 func (o ActiveRecallOutcome) Omitted() string           { return o.omitted }
 func (o ActiveRecallOutcome) Called() bool              { return o.called }
 
 // MergeRecallProjects merges session-bound projects with an optional explicit
-// project argument, normalizing via NormalizeProject while preserving order and
-// removing duplicates.
+// project argument, normalizing via NormalizeProject while preserving order,
+// removing duplicates, and capping the result at ActiveRecallProjectsMost (16).
 func MergeRecallProjects(sessionProjects []string, explicitProject string) []string {
 	var out []string
-	seen := make(map[string]bool, len(sessionProjects)+1)
+	seen := make(map[string]bool, min(ActiveRecallProjectsMost, len(sessionProjects)+1))
 	add := func(raw string) {
+		if len(out) >= ActiveRecallProjectsMost {
+			return
+		}
 		slug := NormalizeProject(raw)
 		if slug == "" || seen[slug] {
 			return
@@ -191,7 +231,7 @@ func ExecuteActiveRecall(
 	if !allowed {
 		return ActiveRecallOutcome{}
 	}
-	if caller == nil {
+	if !in.enabled || caller == nil {
 		return ActiveRecallOutcome{omitted: ActiveRecallOmittedUnsupported}
 	}
 
@@ -231,7 +271,16 @@ func ExecuteActiveRecall(
 		BudgetMs:            budgetMS,
 	}
 
-	res, err := caller.MemoryRecall(callCtx, "", params)
+	var (
+		res   wire.MemoryRecallResult
+		extID string
+		err   error
+	)
+	if pc, ok := caller.(RecallProviderCaller); ok {
+		res, extID, err = pc.MemoryRecallWithProvider(callCtx, "", params)
+	} else {
+		res, err = caller.MemoryRecall(callCtx, "", params)
+	}
 	if err != nil {
 		switch {
 		case isUnsupported != nil && isUnsupported(err):
@@ -244,5 +293,5 @@ func ExecuteActiveRecall(
 	}
 
 	items := ledger.SelectAndCommitActiveRecall(session, res.Items, isPrivate, in.requestedDomain, maxItems, maxBytes, norm)
-	return ActiveRecallOutcome{items: items, called: true}
+	return ActiveRecallOutcome{items: items, extension: strings.TrimSpace(extID), called: true}
 }
