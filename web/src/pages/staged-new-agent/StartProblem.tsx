@@ -54,7 +54,7 @@ export function StartProblem({ code, reason, moveTo, onMove, ways, onWay }: Star
         <div className="px-2 pt-0.5 pb-1 text-submeta font-medium text-ink-3">{t("execution.alternatives")}</div>
         {ways.map((way, i) => (
           <button
-            key={way}
+            key={`${i} ${way}`}
             type="button"
             data-testid={`new-agent-way-${i}`}
             onClick={() => { setOpen(false); onWay(i); }}

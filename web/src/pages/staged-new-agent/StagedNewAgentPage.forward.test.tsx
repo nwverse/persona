@@ -61,6 +61,8 @@ let bestFor: Record<string, string>;
 let full: string[];
 /** The hub knows engines and channels, and blocks Antigravity with Cursor as the way out. */
 let blocksAgy: boolean;
+let blockCode: string;
+let cursorRuns: boolean;
 /** Holds the hub's answers about Auto back until it is called. */
 let answer: Promise<void> | undefined;
 
@@ -136,6 +138,8 @@ beforeEach(() => {
   bestFor = {};
   full = [];
   blocksAgy = false;
+  blockCode = "runtime_not_ready";
+  cursorRuns = true;
   answer = undefined;
   launched.length = 0;
   localStorage.clear();
@@ -156,8 +160,8 @@ beforeEach(() => {
     } : null);
     if (url.includes("/execution/validate")) {
       const spec = JSON.parse(String(init?.body)).spec;
-      return json(blocksAgy && spec.runtime !== "cursor" && JSON.parse(String(init?.body)).machine === "tower"
-        ? { spec: { ...spec, runtime: "agy", channel: "native:agy" }, level: "blocked", recommended: false, reasons: [{ code: "runtime_not_ready", text: "Tower doesn't have agy." }], alternatives: [{ runtime: "cursor", channel: "native:cursor" }] }
+      return json(blocksAgy && !(cursorRuns && spec.runtime === "cursor") && JSON.parse(String(init?.body)).machine === "tower"
+        ? { spec: { ...spec, runtime: "agy", channel: "native:agy" }, level: "blocked", recommended: false, reasons: [{ code: blockCode, text: "Tower doesn't have agy." }], alternatives: [{ runtime: "cursor", channel: "native:cursor" }] }
         : { spec, level: "allowed", recommended: true });
     }
     const list = /\/machines\/([^/]+)\/launchers\/([^/?]+)\/models/.exec(url);
@@ -235,6 +239,57 @@ describe("the computer Auto picks", () => {
     expect(box().value).toBe("Look at the retries");
     expect(document.activeElement).toBe(box());
     expect(send().disabled).toBe(false);
+  });
+
+  it("asks which account after the offered move when one had been picked by hand", async () => {
+    blocksAgy = true;
+    offers.mini = ["claude", "agy", "agy@work"];
+    await open({ machineId: "mini", launcher: "agy@work" });
+    await chooseComputer("tower");
+    await vi.waitFor(async () => { await flush(); expect(problem()).not.toBeNull(); });
+    await act(async () => q<HTMLButtonElement>('[data-testid="new-agent-machine-rec-switch"]')!.click());
+    await vi.waitFor(async () => { await flush(); expect(q('[data-blocker-code="account_required"]')).not.toBeNull(); });
+    expect(computer()).toContain("Mini");
+  });
+
+  it("offers no computer for a route picked by hand, which the move would drop", async () => {
+    blocksAgy = true;
+    cursorRuns = false;
+    await open({ machineId: "tower" });
+    await vi.waitFor(async () => { await flush(); expect(problem()?.querySelector('[data-testid="new-agent-machine-rec-switch"]')).toBeTruthy(); });
+    act(() => q<HTMLButtonElement>('[data-testid="new-agent-other-ways"]')!.click());
+    await act(async () => q<HTMLButtonElement>('[data-testid="new-agent-way-0"]')!.click());
+    await new Promise((r) => setTimeout(r, 400)); // the new combination is asked about once it holds still
+    await flush();
+    expect(problem()).not.toBeNull();
+    expect(q('[data-testid="new-agent-machine-rec-switch"]')).toBeNull();
+  });
+
+  it("offers no computer for a block that moving can't lift", async () => {
+    blocksAgy = true;
+    blockCode = "model_not_offered";
+    await open({ machineId: "tower" });
+    await vi.waitFor(async () => { await flush(); expect(problem()).not.toBeNull(); });
+    expect(problem()!.textContent).toContain("Tower doesn't have agy."); // the hub's own words
+    expect(q('[data-testid="new-agent-machine-rec-switch"]')).toBeNull();
+    act(() => q<HTMLButtonElement>('[data-testid="new-agent-other-ways"]')!.click());
+    await act(async () => q<HTMLButtonElement>('[data-testid="new-agent-way-0"]')!.click());
+    await vi.waitFor(async () => { await flush(); expect(problem()).toBeNull(); });
+    expect(q('[data-testid="new-agent-machine-rec-switch"]')).toBeNull(); // nor beside a start that can go
+  });
+
+  it("keeps the permission mode shown here, not the one the next computer remembers", async () => {
+    follows = "claude";
+    offers = { tower: [], mini: ["claude"], studio: ["claude"] };
+    localStorage.setItem("new.mode.tower", "plan");
+    localStorage.setItem("new.mode.mini", "bypassPermissions");
+    state.machines = state.machines.map((m) => (m.id === "tower" ? { ...m, online: false } : m));
+    await open({ machineId: "tower" });
+    expect(problem()?.textContent).toContain(t("newagent.start_blocked_machine_offline"));
+    await act(async () => q<HTMLButtonElement>('[data-testid="new-agent-machine-rec-switch"]')!.click());
+    await vi.waitFor(async () => { await flush(); expect(q('[data-testid="new-agent-permission-trigger"]')).not.toBeNull(); });
+    expect(computer()).toContain("Mini");
+    expect(q('[data-testid="new-agent-permission-trigger"]')?.textContent).toContain(modeTitle("plan"));
   });
 
   it("says nothing of an engine for a launcher that is an account's or the owner's own", async () => {

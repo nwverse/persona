@@ -19,12 +19,13 @@ export function specText(catalog: ExecutionCatalog | null | undefined, spec: Exe
   ].filter(Boolean).join(" · ");
 }
 
-/** Why the combination is blocked: the hub's words, but an engine the computer lacks by its product name. */
-export function blockedText(catalog: ExecutionCatalog | null | undefined, verdict: CombinationVerdict, machine?: string): string {
+/** Why the combination is blocked: the hub's words, but an engine the computer lacks by its product name, with `model`,
+ *  which can't run for that. */
+export function blockedText(catalog: ExecutionCatalog | null | undefined, verdict: CombinationVerdict, machine?: string, model?: string): string {
   const first = verdict.reasons?.[0], name = catalog?.machines.find((m) => m.machine === machine)?.name;
   if (first?.code === "runtime_not_ready" && verdict.spec.runtime && name) {
     const what = { machine: name, runtime: runtimeLabel(verdict.spec.runtime) };
-    return verdict.spec.model ? t("execution.runtime_missing_model", { ...what, model: modelLabel(catalog, verdict.spec.model) }) : t("execution.runtime_missing", what);
+    return model ? t("execution.runtime_missing_model", { ...what, model: modelLabel(catalog, model) }) : t("execution.runtime_missing", what);
   }
   return first?.text || t("execution.blocked_generic");
 }

@@ -21,10 +21,10 @@ export interface AutoComputer {
 /** Whether a computer was ruled out because the launcher asked about was not found there. */
 export const lacksLauncher = (rec: PlacementRecommendation | undefined) => Boolean(rec?.exclusions?.some((x) => x.key === "launcher_missing"));
 
-/** Whether none of the online computers has the launcher that was asked about. */
-export function foundNowhere(recs: readonly PlacementRecommendation[] | undefined): boolean {
+/** Whether none of the online computers, at least `least` of them, has the launcher that was asked about. */
+export function foundNowhere(recs: readonly PlacementRecommendation[] | undefined, least = 1): boolean {
   const online = (recs ?? []).filter((r) => !r.exclusions?.some((x) => x.key === "offline"));
-  return online.length > 0 && online.every(lacksLauncher);
+  return online.length >= least && online.every(lacksLauncher);
 }
 
 export function useAutoComputer({ enabled, launcher, headers, scope, online, stayOn }: {

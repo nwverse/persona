@@ -658,8 +658,10 @@ const RUNTIME_NAMES: Record<string, string> = { claude: "Claude Code", codex: "C
 /** Whether a launcher's name is an engine's own, not one the owner gave or an account's. */
 export const plainEngine = (launcher: string | undefined) => Boolean(launcher && Object.hasOwn(RUNTIME_NAMES, launcher));
 
-/** The launcher a route starts, "" for a gateway's, whose name says nothing of the engine. */
-export const routeLauncher = (route: Pick<ExecutionSpec, "channel">) => /^(?:native|shell):(.+)$/.exec(route.channel ?? "")?.[1] ?? "";
+/** Whether a block is about the computer, so that another one can lift it: not about the model, the channel or the two
+ *  not fitting together. */
+export const blockedByComputer = (verdict: CombinationVerdict | null) =>
+  ["runtime_not_ready", "channel_not_ready", "channel_out_of_scope", "machine_offline"].includes(verdict?.reasons?.[0]?.code ?? "");
 
 /** A runtime's product name (not translated). */
 export const runtimeLabel = (runtime: string | undefined) => (runtime ? (RUNTIME_NAMES[runtime] ?? runtime) : "");

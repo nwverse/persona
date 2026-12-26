@@ -15,7 +15,7 @@ import { useScopedMachines } from "../../lib/current-assistant";
 import { CODEX_APP_SOURCE, projectsFolder, startsInDesktopApp } from "../../lib/desktop-start";
 import type { DraftImage } from "../../lib/drafts";
 import { currentHosts, engineName, startHosts } from "../../lib/engines";
-import { pickOfSpec, plainEngine, routeLauncher, runtimeLabel, type CombinationVerdict, type ExecutionSpec } from "../../lib/execution";
+import { blockedByComputer, pickOfSpec, plainEngine, runtimeLabel, type CombinationVerdict, type ExecutionSpec } from "../../lib/execution";
 import { isWindowsDriveRoot, normalizeWindowsFolder, orderRecentFolders, pathBreadcrumbs } from "../../lib/folder-picker";
 import { baseName, shortPath } from "../../lib/format";
 import { MAX_PICTURE_SOURCE } from "../../lib/image-limits";
@@ -321,13 +321,17 @@ export function StagedNewAgentPage({
   const [newAgentLauncher, setNewAgentLauncher] = useState<string>();
   const askedLauncher = useRef<string | undefined>(undefined);
   if (askedLauncher.current === undefined || (launchersOf === mid && !loadingModels)) {
-    askedLauncher.current = (explicitRoute ? agySpecAccount(executionRoute) || routeLauncher(executionRoute) : unified && launcher) || newAgentLauncher;
+    askedLauncher.current = (explicitRoute ? agySpecAccount(executionRoute) : unified && launcher) || newAgentLauncher;
   }
-  // A gateway's route names no launcher the hub could be asked about: its answer is then about another engine.
-  const askedForThis = !explicitRoute || Boolean(agySpecAccount(executionRoute) || routeLauncher(executionRoute));
+  // Of a route picked by hand the hub is not asked: its answer is about another engine, and a move would drop the route.
+  const askedForThis = !explicitRoute || Boolean(agySpecAccount(executionRoute));
   const [autoStaysOn, setAutoStaysOn] = useState("");
   /** The computer was changed by the person, not by Auto (choosing Auto, or the link to its computer, is the person's). */
   const changedByHand = useRef(false);
+  /** An Antigravity account was picked by hand: a move to another computer asks for one there. */
+  const pickedAccount = useRef(isAgyAccount(preset?.launcher));
+  /** The permission mode a move the page offers takes along, whatever the next computer remembers. */
+  const modeCarry = useRef<string | null>(null);
   /** Something was chosen for this computer: Auto, whose answer can take seconds, no longer leaves it. */
   const holdAuto = () => { if (autoMachine) setAutoStaysOn(mid); };
   const { state: dispatchState, recommendations: dispatchRecs, answeredFor, best: bestMachineId, target: autoTargetId } = useAutoComputer({
@@ -772,7 +776,8 @@ export function StagedNewAgentPage({
       setCwdAuto(mid, fromSession ? "session" : machineHome ? "home" : "empty");
       followFilled("");
     }
-    setMode(card?.agent_type === "claude" ? card.mode : (localStorage.getItem(`new.mode.${mid}`) ?? ""));
+    setMode(card?.agent_type === "claude" ? card.mode : modeCarry.current ?? localStorage.getItem(`new.mode.${mid}`) ?? "");
+    modeCarry.current = null;
     setCwdFor(mid);
     setDirsSettledFor("");
     setNaming(false);
@@ -877,6 +882,7 @@ export function StagedNewAgentPage({
 
   const pickModel = (c: ModelChoice, tierPreset: PickerTier | null = null) => {
     touched.current = true;
+    pickedAccount.current = usesAgyAccount(c);
     holdAuto();
     carrying.current = null;
     hostCarry.current = null;
@@ -1223,6 +1229,7 @@ export function StagedNewAgentPage({
     if (!up || !online.some((m) => m.id === setup.machine)) return;
     setConfirmedAccount(isAgyAccount(setup.launcher) ? { machine: setup.machine, launcher: setup.launcher } : undefined);
     if (setup.launcher && !isAgyAccount(setup.launcher)) setAccountIntent(undefined);
+    pickedAccount.current = isAgyAccount(setup.launcher);
     setPickedSetup(setupKey(setup));
     setTier(null);
     presetModeRestore.current = null;
@@ -1347,22 +1354,30 @@ export function StagedNewAgentPage({
   const selectedRecSummary = recommendationText(selectedRec);
   const showMachineRecommendation = !(workspace && !workspacePicked);
   // This start can't run on this computer: said once, right under the send button (StartProblem), in place of the notes
-  // each part of the page has of it.
+  // each part of the page has of it. `execBlock` is null while the combination is checked again: the reason is then plain.
   const { catalog: executionCatalog } = useExecutionCatalog(mid || undefined, active);
-  const cannotRun = !presetUnavailable && (startBlocker?.code === "machine_offline" || startBlocker?.code === "execution_blocked" && execBlock !== null);
-  const waysHere = startBlocker?.code === "execution_blocked" ? execBlock?.alternatives ?? [] : [];
-  const blockReason = execBlock ? blockedText(executionCatalog, { ...execBlock, spec: { ...execBlock.spec, model: execBlock.spec.model || startEffectiveModel } }, mid) : "";
-  const nowhere = Boolean(answeredEngine) && dispatchState.status === "ready" && foundNowhere(dispatchRecs);
-  const problemReason = startBlocker?.code !== "execution_blocked" ? startBlockerText : nowhere ? t("newagent.found_nowhere_else", { reason: blockReason }) : blockReason;
-  const canMove = Boolean(showMachineRecommendation && askedForThis && dispatchState.status === "ready" && bestMachineId && bestMachineId !== mid);
+  const blocked = startBlocker?.code === "execution_blocked";
+  const cannotRun = !presetUnavailable && (blocked || startBlocker?.code === "machine_offline");
+  const waysHere = blocked ? execBlock?.alternatives ?? [] : [];
+  const answered = dispatchState.status === "ready";
+  // the model is named as what can't run, unless one of the other ways runs it
+  const lostModel = waysHere.some((way) => (way.model ?? model) === startEffectiveModel) ? "" : startEffectiveModel;
+  const blockReason = blocked && execBlock ? blockedText(executionCatalog, execBlock, mid, lostModel) : startBlockerText;
+  const nowhere = Boolean(blocked && answered && answeredEngine) && execBlock?.reasons?.[0]?.code === "runtime_not_ready" && foundNowhere(dispatchRecs, 2);
+  const problemReason = nowhere ? t("newagent.found_nowhere_else", { reason: blockReason }) : blockReason;
+  const canMove = Boolean(showMachineRecommendation && askedForThis && answered && bestMachineId && bestMachineId !== mid && (!blocked || blockedByComputer(execBlock)));
   const pickExecution = (spec: ExecutionSpec) => {
     const p = pickOfSpec(spec);
     pickModel({ ...p, model: p.model ?? "", effort: p.effort ?? "" });
   };
+  /** The page's own offer. It keeps the permission mode shown here. From a computer without any Antigravity account none
+   *  is left behind, so the next computer opens as it does by itself, unless an account was picked on the way here. */
   const useBestComputer = () => {
     if (workspacePicked) clearWorkspace();
     resetDriveChoices();
+    modeCarry.current = mode;
     setMid(AUTO_MACHINE);
+    changedByHand.current = pickedAccount.current || launchersOf !== mid || launchers.some((l) => isAgyAccount(l.name));
   };
 
   const start = (opts?: { empty?: boolean }) => {
@@ -2058,11 +2073,7 @@ export function StagedNewAgentPage({
               code={startBlocker.code}
               reason={problemReason}
               moveTo={canMove ? resolveAutoMachineName(bestMachineId, undefined, dispatchRecs, machines) : ""}
-              onMove={() => {
-                useBestComputer();
-                changedByHand.current = false; // the page's own offer, as when Auto moves: no account was left behind here, unless one was picked
-                firstMessage.current?.focus({ preventScroll: true });
-              }}
+              onMove={() => { useBestComputer(); firstMessage.current?.focus({ preventScroll: true }); }}
               ways={waysHere.map((spec) => specText(executionCatalog, spec) || t("execution.model_default"))}
               onWay={(i) => { pickExecution({ ...waysHere[i]!, model: waysHere[i]!.model ?? model, effort: waysHere[i]!.effort ?? effort }); firstMessage.current?.focus({ preventScroll: true }); }}
             />
@@ -2130,7 +2141,7 @@ export function StagedNewAgentPage({
             )}
           </div>
 
-          {showMachineRecommendation && !cannotRun && (
+          {showMachineRecommendation && (!cannotRun || dispatchState.status === "error") && (askedForThis || bestMachineId && !lacksLauncher(selectedRec)) && (
             <MachineRecommendationStrip
               dispatchState={dispatchState}
               showAutoChoice={showAutoChoice}
