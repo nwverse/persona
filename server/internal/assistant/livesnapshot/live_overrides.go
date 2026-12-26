@@ -3,16 +3,17 @@ package livesnapshot
 import "github.com/nwverse/persona/server/internal/prompts"
 
 // ApplyLiveOverrides populates the live snapshot's deduplicated ToneCard and DirectionNotes
-// override sections (including explicit cleared notices when a previously configured tone card
-// or direction note is empty) so removals supersede frozen opening instructions even after a
-// node restart resets the per-conversation snapshot diff baseline.
-func ApplyLiveOverrides(c *prompts.AssistantContext, background, cleanRound, toneCarries bool, toneBlock, toneOwner string, hasDirection, notesActive bool, notes prompts.DirectionNotes) {
+// override sections (including explicit cleared notices when an owner-facing conversation has
+// no active tone card after a set was saved, or when direction records loaded cleanly and hold
+// no active notes). When direction records fail to load, the direction-notes section is omitted
+// rather than issuing a spurious retraction.
+func ApplyLiveOverrides(c *prompts.AssistantContext, background, cleanRound bool, toneOwner string, toneOwnerCleared, directionsLoaded, hasDirection, notesActive bool, notes prompts.DirectionNotes) {
 	c.ToneCard = toneOwner
 	if background || cleanRound {
 		return
 	}
-	c.ToneCardCleared = toneCarries && toneBlock == "" && toneOwner == ""
-	if c.Leader || hasDirection {
+	c.ToneCardCleared = toneOwnerCleared && toneOwner == ""
+	if directionsLoaded && (c.Leader || hasDirection) {
 		if c.Leader || notesActive {
 			c.DirectionNotes = prompts.RenderDirectionNotes(notes)
 		}

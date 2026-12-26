@@ -465,8 +465,8 @@ function pageTarget(s: State, route: Route): PageTarget | undefined {
     // A stored Health parent whose module is off opens its read-only archive even for a message or standalone link:
     // the subagent panel has no writer to embed there.
     if (parentRow?.assistant && parentRow.space && healthReadOnly(parentRow.space)) return go(routePath(spacePage(parentRow.space, sub.parent, route.at)));
-    // Cold start with the module off: wait for the parent row rather than mount the writer chat on a full-UUID link.
-    if (!parentRow && !s.loaded && healthModuleOff(true)) return go("");
+    // Cold start: wait for the parent row rather than mount the writer chat on a full-UUID link.
+    if (!parentRow && !s.loaded && healthModuleOff()) return go("");
     if (route.at || route.standalone) return exact();
     const dest = parentRow?.assistant
       ? conversationRoute(route.mid, sub.parent, s.sessions, s.assistant, parentRow)
@@ -475,9 +475,9 @@ function pageTarget(s: State, route: Route): PageTarget | undefined {
   }
   const rows = pageRows(s, route.mid);
   const row = rows.find((r) => r.session_id === route.sid);
-  // Cold start with the Health module off: a full-UUID link settles "exact" below and would mount the writer chat
+  // Cold start: a full-UUID link settles "exact" below and would mount the writer chat
   // before the row that proves it a stored Health conversation arrives. Wait for the rows first (#13403).
-  if (!row && !s.loaded && healthModuleOff(true)) return go("");
+  if (!row && !s.loaded && healthModuleOff()) return go("");
   // a Persona conversation's side chat (lib/side-chat.ts): the conversation it was asked from, the side in its Side
   // sessions panel (landed at a message link's message), as an Agent's side session opens (sideTarget)
   const asideParent = row && isAside(row) && !route.standalone ? row.folded_under || row.origin_ref : undefined;
@@ -502,7 +502,7 @@ function pageTarget(s: State, route: Route): PageTarget | undefined {
     const parentRow = pageRows(s, parentMid).find((r) => r.session_id === parent);
     // A Health parent whose module is off keeps the read-only archive even through a folded child's message link.
     if (parentRow?.assistant && parentRow.space && healthReadOnly(parentRow.space)) return go(routePath(spacePage(parentRow.space, parent, route.at)), parentMid);
-    if (!parentRow && !s.loaded && healthModuleOff(true)) return go("");
+    if (!parentRow && !s.loaded && healthModuleOff()) return go("");
     if (route.at || route.standalone) return exact();
     const dest = parentRow?.assistant
       ? conversationRoute(parentMid, parent, s.sessions, s.assistant, parentRow)

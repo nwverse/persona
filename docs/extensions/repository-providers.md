@@ -22,11 +22,17 @@ GitHub and GitLab stay built in and work exactly as before (`server/internal/ass
 ```
 
 - `name` (1–80 characters) is what the apps show for the source and for each repository saved from it.
-- `hosts`: 1 to 16 exact lowercase host names, no wildcard, port or IP address. `github.com`, `gitlab.com` and the
-  aliases the built-in rules map to them (`www.github.com`, `api.github.com`, `ssh.github.com`, `altssh.gitlab.com`;
-  `extension.ReservedRepositoryHosts`) are refused. A host another installed extension claims, switched on or off, fails
-  the preview and the install, and one manifest cannot claim a host twice: an address names its provider by its host
-  alone.
+- `hosts`: 1 to 16 exact lowercase host names, no wildcard, port or IP address. A host another installed extension
+  claims, switched on or off, fails the preview and the install, and one manifest cannot claim a host twice: an address
+  names its provider by its host alone.
+- **Reserved hosts**: the hosts the built-in rules read (`extension.ReservedRepositoryHosts`) are only for the official
+  packages: `github.com`, `www.github.com`, `api.github.com` and `ssh.github.com` for the extension `github`,
+  `gitlab.com` and `altssh.gitlab.com` for `gitlab`. A manifest with another id does not validate. The preview, the
+  commit and a development install also need the official market's current signature, so an upload, a local or
+  development directory, a running program or a private market's package with the same id is refused. A stored
+  installation keeps its hosts while its row carries the current or a retired official key; any other row loads with a
+  problem and claims none of them. A package that holds one cannot be attached to a running program. A claim only
+  registers the provider: Persona still reads addresses on these hosts with its built-in rules.
 - `link_kinds` only relabels the two kinds every client knows, `issue` and `pull_request` (at most one label each, 1–24
   characters): there are no new kinds.
 - `capabilities` (optional) names the optional answers beyond `repo.describe`: `pr_status`, the program answers

@@ -234,6 +234,9 @@ func (c *ctx) planRow(p travel.Plan) (wire.Component, string) {
 		badge = &wire.Badge{Text: c.tr("checking"), Tone: wire.ToneCaution}
 	} else {
 		timing = c.tr("date_only")
+		if p.EndDate != "" && p.EndDate != p.Date {
+			timing = parts(timing, dateRange(p.Date, p.EndDate))
+		}
 	}
 	if p.Outside {
 		timing = parts(timing, c.tr(string(travel.Outside)))

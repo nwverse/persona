@@ -294,10 +294,11 @@ func newPreHubBoot(b update.Build, logger *log.Logger, slot *hubedge.Slot) *upda
 		execFn = func(path string) error { return execPreHubSlot(slot, logger, path) }
 	}
 	return updateprogram.NewBoot(updateprogram.BootOptions{
-		Dir:   update.Dir(),
-		Build: b.Number,
-		Logf:  logger.Printf,
-		Exec:  execFn,
+		Dir:     update.Dir(),
+		Build:   b.Number,
+		Standby: slot != nil && slot.Standby,
+		Logf:    logger.Printf,
+		Exec:    execFn,
 	})
 }
 
@@ -649,10 +650,6 @@ func (u *updater) recordWithProofLocked(ctx context.Context, r updateRecord, pro
 	}
 	(*updateprogram.Settings)(&u.settings).Record(r, proof)
 	return u.saveLocked(ctx)
-}
-
-func (u *updater) markRolledBack(p update.Pending, reason string) {
-	updateprogram.MarkRolledBack(u.dir, p, reason, u.h.logf)
 }
 
 // recordRolledBack puts an update that went back into the history and the bad builds, once the database is there.

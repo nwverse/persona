@@ -418,6 +418,30 @@ func TestDevelopmentAppliesOlderProgramBackupThroughSharedInstaller(t *testing.T
 	}
 }
 
+// savedVersionHelper answers the development helper's phases for installing the saved version, whose snapshot was made
+// under backup policy version policy.
+func savedVersionHelper(t *testing.T, u *updater, saved update.DevelopmentVersion, policy int) func(context.Context, *update.DevelopmentConfig, string, string, map[string]any, any, func(), func(update.DevelopmentProgress)) error {
+	return func(_ context.Context, _ *update.DevelopmentConfig, _, operation string, _ map[string]any, result any, _ func(), _ func(update.DevelopmentProgress)) error {
+		var response any
+		switch operation {
+		case "backups":
+			response = map[string]any{"backups": []update.DevelopmentVersion{saved}}
+		case "prepare_backup":
+			artifacts := filepath.Join(u.dir, "development", "prepare_backup-fixture", "artifacts")
+			requireNoError(t, os.MkdirAll(artifacts, 0o700))
+			script := fmt.Appendf(nil, "#!/bin/sh\necho %s\necho 'channel release, build %d'\n", saved.Version, saved.Build)
+			requireNoError(t, os.WriteFile(filepath.Join(artifacts, "personad-"+runtime.GOOS+"-"+runtime.GOARCH+".gz"), gz(script), 0o600))
+			response = map[string]any{"artifacts": artifacts, "backup_policy_version": policy}
+		case "backup":
+			response = update.DevelopmentBackup{ID: "snapshot-now", Retained: 3}
+		default:
+			return nil
+		}
+		encoded, err := json.Marshal(response)
+		return errors.Join(err, json.Unmarshal(encoded, result))
+	}
+}
+
 // A version saved before backup policy 11 needs the built-in assistant stopped before the switch, and its computers
 // can only be asked through it (#42150): they answer and take no new work first. Whatever goes wrong afterwards, the
 // assistant runs again.
@@ -512,25 +536,7 @@ func TestSavedVersionAsksBeforeTheAssistantStops(t *testing.T) {
 				return nil
 			}
 			saved := update.DevelopmentVersion{ID: "snapshot-old", Version: "web-dev-old", Build: 202611010001, Commit: strings.Repeat("b", 40)}
-			u.devRun = func(_ context.Context, _ *update.DevelopmentConfig, _, operation string, _ map[string]any, result any, _ func(), _ func(update.DevelopmentProgress)) error {
-				var response any
-				switch operation {
-				case "backups":
-					response = map[string]any{"backups": []update.DevelopmentVersion{saved}}
-				case "prepare_backup":
-					artifacts := filepath.Join(u.dir, "development", "prepare_backup-fixture", "artifacts")
-					requireNoError(t, os.MkdirAll(artifacts, 0o700))
-					script := fmt.Appendf(nil, "#!/bin/sh\necho %s\necho 'channel release, build %d'\n", saved.Version, saved.Build)
-					requireNoError(t, os.WriteFile(filepath.Join(artifacts, "personad-"+runtime.GOOS+"-"+runtime.GOARCH+".gz"), gz(script), 0o600))
-					response = map[string]any{"artifacts": artifacts}
-				case "backup":
-					response = update.DevelopmentBackup{ID: "snapshot-now", Retained: 3}
-				default:
-					return nil
-				}
-				encoded, err := json.Marshal(response)
-				return errors.Join(err, json.Unmarshal(encoded, result))
-			}
+			u.devRun = savedVersionHelper(t, u, saved, 0)
 			waitFor(t, "the assistant", runs.Load)
 			if w := admissionRequest(h.routes(), http.MethodPost, "/api/v1/hub/update/backups/"+saved.ID+"/apply", h.cfg.Token, nil); w.Code != http.StatusOK {
 				t.Fatal(w.Body.String())

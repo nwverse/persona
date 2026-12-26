@@ -522,6 +522,8 @@ func TestPreparedSettingAutonomousSecondarySecurityMatrix(t *testing.T) {
 		{"cross_space_borrow_batch", proto.Interaction{ID: "ix_deny_26", Kind: proto.IxPermission, ToolName: "persona_settings", ToolInput: json.RawMessage(`{"changes":[{"action":"set","key":"assistant.cross_space_borrow","value":true}]}`)}},
 		{"discovered_opt_in", proto.Interaction{ID: "ix_deny_27", Kind: proto.IxPermission, ToolName: "persona_settings", ToolInput: json.RawMessage(`{"action":"set","key":"execution.discovered_opt_in","value":{"enabled":true}}`)}},
 		{"park_watch_auto_approve", proto.Interaction{ID: "ix_deny_28", Kind: proto.IxPermission, ToolName: "persona_settings", ToolInput: json.RawMessage(`{"action":"set","key":"assistant.park_watch_auto_approve","value":true}`)}},
+		{"extension_skip_write_approval_single", proto.Interaction{ID: "ix_deny_30", Kind: proto.IxPermission, ToolName: "persona_settings", ToolInput: json.RawMessage(`{"action":"set","key":"extension.mcptest.skip_write_approval","value":true}`)}},
+		{"extension_skip_write_approval_batch", proto.Interaction{ID: "ix_deny_31", Kind: proto.IxPermission, ToolName: "persona_settings", ToolInput: json.RawMessage(`{"action":"batch","changes":[{"action":"set","key":"assistant.task_lessons","value":true},{"action":"set","key":"extension.mcptest.skip_write_approval","value":true}]}`)}},
 		{"direction_secret_key", proto.Interaction{ID: "ix_deny_29", Kind: proto.IxPermission, ToolName: "persona_settings", ToolInput: json.RawMessage(`{"action":"set","key":"direction.token_refresh.secret","value":"x"}`)}},
 	}
 	for _, tc := range deniedCases {

@@ -45,13 +45,12 @@ data class TimelineAssessment(
  * 3. Target conversation's history manager supports `fold_classes` (`assistant_timeline_v1`);
  * 4. An exact effective timeline bucket exists for the host scope chain (no client-side inheritance merge).
  *
- * When [valid] is false (for example, an unknown future scene leaf), [insideClasses] and [foldClasses] are empty so
+ * When [valid] is false (for example, an unknown future scene leaf), [insideClasses] is empty so
  * every entry fails visible without reverting to legacy `fold_background=1`.
  */
 data class TimelineReadPolicy(
     val scope: UIPlacementScope,
     val insideClasses: Set<TimelineEntryClass>,
-    val foldClasses: String,
     val disclosure: UIPlacementTimelineDisclosure = UIPlacementTimelineDisclosure.Collapsed,
     val grouping: UIPlacementTimelineGrouping = UIPlacementTimelineGrouping.Single,
     val style: UIPlacementTimelineStyle = UIPlacementTimelineStyle.Card,
@@ -92,7 +91,7 @@ fun resolveTimelineReadPolicy(
 
 internal fun resolveTimelineBucket(bucket: UIPlacementTimelineBucket): TimelineReadPolicy {
     if (bucket.scope.raw.isBlank()) {
-        return TimelineReadPolicy(bucket.scope, emptySet(), "", valid = false)
+        return TimelineReadPolicy(bucket.scope, emptySet(), valid = false)
     }
     var valid = true
     val disclosure = when (val value = bucket.initialDisclosure) {
@@ -130,11 +129,9 @@ internal fun resolveTimelineBucket(bucket: UIPlacementTimelineBucket): TimelineR
             if (isMovableTimelineClass(classId)) inside += classId
         }
     }
-    val foldClasses = inside.map { it.raw }.sorted().joinToString(",")
     return TimelineReadPolicy(
         scope = bucket.scope,
         insideClasses = inside,
-        foldClasses = foldClasses,
         disclosure = disclosure,
         grouping = grouping,
         style = style,
@@ -199,16 +196,4 @@ fun assessTimelineEntry(
         return TimelineAssessment(TimelineDisposition.Outside, TimelineSafetyReason.PositionOutside, classId)
     }
     return TimelineAssessment(TimelineDisposition.Inside, TimelineSafetyReason.Movable, classId)
-}
-
-/** Map a client-projected unified background round category to its canonical timeline class, or null if unknown. */
-internal fun timelineClassForUnifiedCategory(category: String?): TimelineEntryClass? = when (category) {
-    BackgroundFoldCategories.SUPERVISION -> TimelineEntryClass.Supervision
-    BackgroundFoldCategories.CONVERSATION -> TimelineEntryClass.ConversationRelay
-    BackgroundFoldCategories.PATROL -> TimelineEntryClass.PatrolFollowup
-    BackgroundFoldCategories.SCHEDULED_TASK -> TimelineEntryClass.ScheduledTask
-    BackgroundFoldCategories.SETTLED_APPROVAL -> TimelineEntryClass.SettledApproval
-    BackgroundFoldCategories.EXTENSION -> TimelineEntryClass.ExtensionInfo
-    BackgroundFoldCategories.NOTICE -> TimelineEntryClass.TaskDoneNotice
-    else -> null
 }

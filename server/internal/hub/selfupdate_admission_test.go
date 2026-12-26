@@ -142,7 +142,7 @@ func TestEdgeControlledRollbackBoundary(t *testing.T) {
 			} else if phase == "ordinary" && claimErr != nil || phase != "ordinary" && !errors.Is(claimErr, installupgrade.ErrInstallState) {
 				t.Fatalf("Edge activation rollback in %s: %v", phase, claimErr)
 			}
-			path, rolledBack, err := restoreUpdateIn(dir, p.ToBuild, nil)
+			path, rolledBack, err := updateprogram.RestoreEdgeUpdate(dir, p.ToBuild, nil, t.Logf)
 			data, readErr := os.ReadFile(p.Target)
 			switch phase {
 			case "ordinary", "prepared":

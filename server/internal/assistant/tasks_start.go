@@ -1703,6 +1703,7 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 		if t.Readonly {
 			st.ReadonlyOrigin, st.ReadonlyAt = true, t.startSince.UTC()
 		}
+		st.NoReportChannelSessions = taskapp.RecordNoReportChannel(st.NoReportChannelSessions, s.canonical(mid), sid, t.verifiedReportChannel)
 	}
 	if launched {
 		// The start's own context can be spent already: an unanswered start whose session was just reconciled
