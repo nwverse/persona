@@ -79,8 +79,12 @@ func written(t *testing.T, program string) (l look) {
 
 func eventually(t *testing.T, what string, ok func() bool) {
 	t.Helper()
-	for deadline := time.Now().Add(10 * time.Second); !ok(); time.Sleep(50 * time.Millisecond) {
-		if time.Now().After(deadline) {
+	again, deadline := time.NewTicker(50*time.Millisecond), time.After(10*time.Second)
+	defer again.Stop()
+	for !ok() {
+		select {
+		case <-again.C:
+		case <-deadline:
 			t.Fatal(what)
 		}
 	}
@@ -92,7 +96,7 @@ const sleeps = "AGYPROCS_TEST_SLEEPS="
 // is one program for many commands does not run under another name.
 func TestWriteFindsTheProgram(t *testing.T) {
 	if os.Getenv(strings.TrimSuffix(sleeps, "=")) != "" {
-		time.Sleep(time.Minute)
+		<-t.Context().Done() // until it is killed, or its own time is up
 		return
 	}
 	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
@@ -109,7 +113,7 @@ func TestWriteFindsTheProgram(t *testing.T) {
 	if err := os.Symlink(self, program); err != nil {
 		t.Fatal(err)
 	}
-	agy := start(t, sleeps+"1", program, "-test.run=^TestWriteFindsTheProgram$")
+	agy := start(t, sleeps+"1", program, "-test.run=^TestWriteFindsTheProgram$", "-test.timeout=1m")
 	eventually(t, "it is not found", func() bool {
 		all, commands, err := read()
 		if err != nil {
