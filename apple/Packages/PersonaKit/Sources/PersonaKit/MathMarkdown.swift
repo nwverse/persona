@@ -44,15 +44,16 @@ public nonisolated enum MathMarkdown {
                 }
                 fence = nil
             }
+            let goesOn = written == nil ? nil : blocks.goesOn(line)
+            let read = blocks.read(line, inTable: inTable)
             if let end = written {
-                if t.isEmpty || blocks.inside(line) != nil {
-                    if t == end { written = nil }
+                if let goesOn {
+                    if goesOn == end { written = nil }
                     out.append(line)
                     continue
                 }
                 written = nil
             }
-            let read = blocks.read(line, inTable: inTable)
             if read.kind != .code, let f = MarkdownFence.opening(read.text) {
                 fence = (f, MarkdownFence.opening(t) == nil)
                 inTable = false
@@ -281,6 +282,14 @@ public nonisolated enum MathMarkdown {
         func inside(_ line: String) -> String? {
             var at = Cursor(line)
             return at.enter(open) == open.count ? at.rest : nil
+        }
+
+        /// `line`'s text while it is still in the open item or quote, or a line of the open paragraph; nil when that is over.
+        func goesOn(_ line: String) -> String? {
+            if !open.isEmpty, let text = inside(line) { return text }
+            var after = self
+            let next = after.read(line, inTable: false)
+            return inParagraph && next.kind == .paragraph && after.open == open ? next.text : nil
         }
 
         private func isRule(_ text: String) -> Bool { "-*_".contains(text.first ?? " ") && AnswerParts.isThematicBreak(text) }

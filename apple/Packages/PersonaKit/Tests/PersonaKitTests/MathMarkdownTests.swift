@@ -90,6 +90,12 @@ struct MathMarkdownTests {
         for whole in ["- $$\n  x = $a$\n  $$\n\nSo", "- a\n    $$\n    x = $a$\n    $$\n\nSo", "- a\n    $$f = \\text{if $x$}$$\n\nSo", "> \\[\n> x\n> \\]\n\nSo"] {
             #expect(MathMarkdown.rewrite(whole + " $y$ holds.") == whole + " \(img("y")) holds.", "\(whole)")
         }
+        // It ends in a quote too, and with the paragraph where it stands left of its item.
+        let quote = "> $$\n> E = mc^2\n> $$\n> where "
+        #expect(MathMarkdown.rewrite(quote + "$m$ is\n>\n> and $c$") == quote + "\(img("m")) is\n>\n> and \(img("c"))")
+        let left = "1. a\n  1. b\n    $$\n    x\n    $$\n\n    so $z$ holds"
+        #expect(MathMarkdown.rewrite(left) == left)
+        #expect(MathMarkdown.rewrite("words\n    $$\nnever closed\n\nso $z$ holds").hasSuffix("so \(img("z")) holds"))
         // Less deep it is a fence as before, and the list is over: four columns are code then.
         #expect(MathMarkdown.rewrite("- a\n  $$x$$\n\n    so $y$") == "- a\n```math\nx\n```\n\n    so $y$")
     }
