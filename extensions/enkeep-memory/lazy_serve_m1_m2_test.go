@@ -100,6 +100,13 @@ func TestServeLazyMode_ZeroEvidenceDiskReadsOnPagingAndGraphHotIndex(t *testing.
 		t.Fatalf("expected header-only Runs in serve mode")
 	}
 
+	// Wait for startup publish refresh and initial recall index build to complete
+	// before sampling EvidenceDiskReads: the background recall builder resolves
+	// entry evidence once during startup projection, whereas steady-state
+	// memory.entries paging must perform zero evidence disk lookups.
+	a.DrainPublish()
+	a.waitRecallIndexBuild()
+
 	// Regular memory.entries paging must execute with ZERO evidence sidecar disk lookups.
 	beforeLookups := a.c.St.S.EvidenceDiskReads()
 	page, _, err := a.memoryPage(memsrc.Params{
