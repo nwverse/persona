@@ -296,10 +296,11 @@ func newPreHubBoot(b update.Build, logger *log.Logger, slot *hubedge.Slot) *upda
 		execFn = func(path string) error { return execPreHubSlot(slot, logger, path) }
 	}
 	return updateprogram.NewBoot(updateprogram.BootOptions{
-		Dir:   update.Dir(),
-		Build: b.Number,
-		Logf:  logger.Printf,
-		Exec:  execFn,
+		Dir:     update.Dir(),
+		Build:   b.Number,
+		Standby: slot != nil && slot.Standby,
+		Logf:    logger.Printf,
+		Exec:    execFn,
 	})
 }
 

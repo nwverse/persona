@@ -1,5 +1,12 @@
 # Lessons: testing and validation
 
+- A test that runs a deploy, switch or service-install script builds that script's environment from an allow list
+  (#42438): `environment()` in `scripts/test/test_persona_script_identity.py`, or `hub_environment()` in
+  `test_hub_switch_deploy.py` for `hub-systemd.sh`. Starting from `os.environ` and removing names misses some:
+  `PERSONA_HOME`, its former spelling, `_PERSONA_HUB_UNIT` and `XDG_CONFIG_HOME` each choose the program or the unit
+  directory the script uses, and the CI runner clears most of them, so only a developer's shell shows the leak.
+  Test the isolation with a decoy root whose program records that it was called.
+
 - When an upgrade drill goes back to an older release, compare the owner's settings, not the whole assistant profile
   (#42316). Each Manager rewrites `feature_seen_stage` and `feature_kept_previous` for its own version when it starts,
   so a whole-row comparison fails between releases even though nothing was lost. A recovery route can also answer 409

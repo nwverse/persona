@@ -30,6 +30,7 @@ import type {
 import { effectiveTimelineForFormFactor } from './TimelinePolicy';
 import { harmonyPlacementScope, placementEditorWritable } from './UIPlacementProjection';
 import type { UIPlacementFormFactor } from './UIPlacementProjection';
+import { placementEditorNoticeKey } from './UIPlacementReads';
 import type { UIPlacementEditorStatus } from './UIPlacementReads';
 import type { UIPlacementRead } from './UIPlacementsLegacyCompat';
 
@@ -311,30 +312,36 @@ export interface HarmonyTimelineTakeoverOutcome {
   readonly errorKey: string;
 }
 
-/** Localized failure notice key for an unsuccessful timeline takeover submission. */
-export function timelineTakeoverFailureKey(status: UIPlacementEditorStatus): string {
-  return status === 'unavailable' || status === 'offline'
-    ? 'conversation_layout_offline'
-    : 'conversation_layout_unconfirmed';
+/** Whether a live timeline editor still matches the scope, revision, and recommendation captured when the sheet opened. */
+export function timelineTakeoverStillCurrent(
+  editor: HarmonyTimelineEditor | undefined,
+  expectedScope: UIPlacementScope,
+  expectedRevision: string,
+  expectedDigest: string,
+): boolean {
+  return !!editor &&
+    editor.needsTakeover &&
+    editor.scope === expectedScope &&
+    editor.revision === expectedRevision &&
+    editor.recommendationDigest === expectedDigest;
 }
 
 /**
- * Resolve whether the first-edit takeover sheet should close or stay open with an inline error after
+ * Resolve whether the first-edit takeover sheet should close or stay open with an inline notice after
  * `editTimelinePlacement` returns. Preserves the pending edit and `keep_inactive_choices` toggle on failure
- * while the layout revision and recommendation digest remain unchanged; closes on success or stale state.
+ * while the scope, layout revision, and recommendation digest remain unchanged; closes on success or stale state.
  */
 export function resolveTimelineTakeoverOutcome(
   saved: boolean,
   latestEditor: HarmonyTimelineEditor | undefined,
+  expectedScope: UIPlacementScope,
   expectedRevision: string,
   expectedDigest: string,
   status: UIPlacementEditorStatus,
 ): HarmonyTimelineTakeoverOutcome {
   if (saved) return { close: true, errorKey: '' };
-  if (latestEditor && latestEditor.needsTakeover &&
-    latestEditor.revision === expectedRevision &&
-    latestEditor.recommendationDigest === expectedDigest) {
-    return { close: false, errorKey: timelineTakeoverFailureKey(status) };
+  if (timelineTakeoverStillCurrent(latestEditor, expectedScope, expectedRevision, expectedDigest)) {
+    return { close: false, errorKey: placementEditorNoticeKey(status) };
   }
   return { close: true, errorKey: '' };
 }

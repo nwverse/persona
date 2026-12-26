@@ -43,10 +43,26 @@ class UpgradeCutoverDrillTest(unittest.TestCase):
             with self.subTest(bad=bad), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 drill.parse_args(bad)
 
-    def test_protocol_3_needs_a_bridge_binary_once_the_checkout_refuses_protocol_2(self):
-        with patch.object(drill, "client_floor", return_value=3), \
-                self.assertRaisesRegex(drill.DrillError, "--bridge-bin"):
-            drill.prepare(Path("/drill"), drill.parse_args(["--scenario", "client-protocol-3"]), ("client-protocol-3",))
+    def test_protocol_3_uses_the_checkout_as_the_bridge_only_at_floor_2(self):
+        class Building(Exception):
+            """prepare got past its checks."""
+
+        scenario = ["--scenario", "client-protocol-3"]
+        supplied = scenario + ["--bridge-bin", "bridge"]
+        for floor, argv, stops in ((0, scenario, True), (1, scenario, True), (2, scenario, False), (3, scenario, True),
+                                   (0, supplied, False), (3, supplied, False)):
+            expected = (drill.DrillError, f"client floor is {floor}.*--bridge-bin") if stops else (Building, "")
+            with self.subTest(floor=floor, argv=argv), patch.object(drill, "client_floor", return_value=floor), \
+                    patch.object(drill, "clean_environment", side_effect=Building), self.assertRaisesRegex(*expected):
+                drill.prepare(Path("/drill"), drill.parse_args(argv), ("client-protocol-3",))
+
+    def test_a_readmitted_app_is_recorded_once_its_new_protocol_is_saved(self):
+        lab = drill.Lab.__new__(drill.Lab)
+        saved = ["", '{"other": {"client_protocol": 2}}', '{"phone": {"client_protocol": 3}}',
+                 '{"phone": {"client_protocol": 2}}']
+        with patch.object(lab, "sql", side_effect=saved) as read, patch.object(drill.time, "sleep"):
+            lab.wait_recorded({"id": "phone"}, 2)
+        self.assertEqual(read.call_count, len(saved))
 
     def test_a_supplied_release_must_be_the_build_of_its_own_stable_tag(self):
         commit = "a" * 40
