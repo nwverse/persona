@@ -94,6 +94,32 @@ class OrcaWorktreePinsTest {
         assertNull(occupied.single { it.rows.isNotEmpty() }.worktree?.emptyPin)
     }
 
+    @Test fun aDifferentWorkspaceAtTheSameFolderCannotTakeThePinOrItsMenu() {
+        val pin = orca("pinned", 1)
+        val other = orca("other").copy(cwd = pin.cwd)
+        val tree = agentRepos(listOf(session("other-session", other)), listOf(pin, other)).single().worktrees
+        assertEquals(2, tree.size)
+        assertEquals(pin, tree.first().workspace)
+        assertTrue(tree.first().members.isEmpty())
+        assertNull(tree.last().pin)
+        assertEquals("other-session", tree.last().members.single().session.sessionId)
+        assertNotEquals(tree.first().id, tree.last().id)
+    }
+
+    @Test fun theFolderFallbackIsOnlyForPinsWithoutAnExactSession() {
+        val pin = orca("feature", 1)
+        val legacy = pin.copy(sourceId = "")
+        val old = session("old", legacy)
+        val oldOnly = agentRepos(listOf(old), listOf(pin)).single().worktrees.single()
+        assertEquals(pin.nativePin, oldOnly.pin)
+
+        // The catalog and the session can disagree on the placement during a move.
+        val moved = session("moved", pin.copy(cwd = "/code/other-checkout"))
+        val trees = agentRepos(listOf(old, moved), listOf(pin)).single().worktrees
+        assertEquals(2, trees.size)
+        assertEquals("moved", trees.single { it.pin != null }.members.single().session.sessionId)
+    }
+
     @Test fun aLonePinnedMainCheckoutKeepsItsOwnRowWithThePinMark() {
         val main = orca("main", 1, main = true).copy(branch = null) // unnamed: drawn as one level unless pinned
         val list = buildAgentList(listOf(session("agent", main)), listOf(machine),

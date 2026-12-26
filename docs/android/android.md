@@ -534,7 +534,8 @@ Android yet.
 - **Empty pins** (#42023). A pinned worktree with no sessions shows **No sessions**. When the existing menu
   has visible actions, tapping or holding the row opens it. The target comes from the pin's machine, source ID
   and folder. A failed refresh keeps the pin visible for reference and suspends changes until a successful read.
-  Two workspaces can share a folder. Duplicate source IDs cannot authorize mutations.
+  Two workspaces can share a folder. Duplicate source IDs cannot authorize mutations. Only a session group
+  without a workspace identity may borrow an unambiguous folder pin, and only if no group names its exact target.
 - **The menu** (`OrcaWorktreeUi.kt`): New child worktree…, Rename worktree…, Copy worktree name, Copy folder path, and
   Delete worktree… (Check status once a deletion was sent and not confirmed). `WorktreeGates.resolve` gates them as the
   web's `resolveWorktreeAction`: the catalog row found exactly once at the same folder, the computer online, Orca enabled

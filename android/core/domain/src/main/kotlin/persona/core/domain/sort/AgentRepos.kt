@@ -301,12 +301,23 @@ internal fun Session.paseoWorkspaceKey(): Pair<String, String>? = workspaceId?.t
  */
 private fun inferredAgentRepos(rows: List<AgentSession>, homes: Map<String, String?>,
                                orcaPins: List<AgentWorkspace> = emptyList()): List<AgentRepo> {
-    val pinByWorktree = orcaPins.associateBy { it.machineId to it.sourceId }
+    val pinByWorktree = orcaPins.associateBy { it.repoWorkspaceKey }
     val pinByPath = orcaPins.groupBy { it.machineId to it.cwd.trimEnd('/') }
+    // A path is only a fallback for older rows without an identity. Never move the pin to another
+    // workspace at that path, or lend it again at its old path if a session already names it.
+    val named = if (orcaPins.isEmpty()) emptySet() else rows.mapNotNullTo(mutableSetOf()) { row ->
+        row.session.repoWorkspaceKey()?.takeIf { it in pinByWorktree }
+    }
     val lent = mutableSetOf<AgentWorkspace>()
-    fun pinOf(machine: String, path: String, inTree: List<AgentSession>): NativePin? =
-        (inTree.firstNotNullOfOrNull { m -> m.session.orcaWorktree?.let { pinByWorktree[machine to it] } }
-            ?: pinByPath[machine to path]?.singleOrNull())?.also { lent += it }?.nativePin
+    fun pinOf(machine: String, path: String, inTree: List<AgentSession>): NativePin? {
+        if (orcaPins.isEmpty()) return null
+        val exact = inTree.firstNotNullOfOrNull { it.session.repoWorkspaceKey()?.let(pinByWorktree::get) }
+        val pin = exact ?: pinByPath[machine to path]?.singleOrNull()?.takeIf { candidate ->
+            candidate.repoWorkspaceKey !in named && inTree.none { it.session.repoWorkspaceKey() != null }
+        } ?: return null
+        lent += pin
+        return pin.nativePin
+    }
     val repos = rows.groupBy { it.session.machineId to it.place.repo }.map { (key, members) ->
         val (machine, repo) = key
         val place = members.first().place
