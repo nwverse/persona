@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
-	"sync/atomic"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -16,9 +16,10 @@ import (
 
 // A resident node's notification (`personad notify`) does not end with the command that asked for it (#42030). The
 // node makes the call itself: while the transport under the connection is lost the call waits, and once the manager
-// resumes it the answer comes. The command is told "kept" as soon as the connection is known to be lost, or after
-// NoticeWait without an answer. If the connection ends first, the notification goes to the spool under the id the
-// manager was given, and the next connection's Node replays it (spool_replay.go); a manager that had it drops the repeat.
+// resumes it the answer comes. The command is told "kept" when the connection is known to be lost, when the manager
+// cannot take it now, or after NoticeWait without an answer. By then it is in the spool, as standby keeps one, so that
+// it outlives the node too; it leaves the spool once the manager answered. If the connection ends first, the next
+// connection's Node replays it (spool_replay.go). Every try has the same id, by which a manager drops a repeat.
 
 // NoticeWait bounds how long a command waits for the manager's answer.
 var NoticeWait = 15 * time.Second
@@ -36,6 +37,12 @@ type link interface {
 // connection's end; what is wrong with the notification itself is in the reply.
 type NotifyCall func(ctx context.Context, req nodeclient.Request, id string) (nodeclient.NotifyReply, error)
 
+type liveKey struct{}
+
+// IsLive says whether ctx is that of a notification the node sends for its command, not of a replay: the manager then
+// need not ask its database whether it is a repeat.
+func IsLive(ctx context.Context) bool { return ctx.Value(liveKey{}) != nil }
+
 // NoticeProblem says why input is no notification anybody can send; "" when it is one.
 func NoticeProblem(input json.RawMessage) string {
 	var nr nodeclient.NotifyRequest
@@ -48,8 +55,21 @@ func NoticeProblem(input json.RawMessage) string {
 	return ""
 }
 
-// Notify sends req for a command that waits as long as ctx. A command that goes away while it waits takes its
-// notification with it; once it was told "kept", the notification is the node's.
+// notice is one notification on its way. Whoever comes first decides: the command going away (gone), the command
+// being told "kept" (kept, with the entry in the spool), or the manager's answer (settled).
+type notice struct {
+	sp    *Spool
+	entry spoolEntry
+	call  func(context.Context) (nodeclient.NotifyReply, error)
+	away  chan struct{} // closed when the manager first cannot take it now
+	done  chan nodeclient.NotifyReply
+
+	mu                  sync.Mutex
+	gone, kept, settled bool
+}
+
+// Notify sends req for a command that waits as long as ctx. A command that goes away while it waits gives its
+// notification up, unless the manager has it already; once told "kept", the notification is the node's.
 func (o *Observer) Notify(ctx context.Context, peer link, sp *Spool, req nodeclient.Request, call NotifyCall) nodeclient.NotifyReply {
 	if problem := NoticeProblem(req.Input); problem != "" {
 		return nodeclient.NotifyReply{Error: problem}
@@ -58,46 +78,128 @@ func (o *Observer) Notify(ctx context.Context, peer link, sp *Spool, req nodecli
 	if hc := hookCallOf(ctx); hc != nil {
 		e.Request = hc.sent // as it came: the replay resolves its pane again
 	}
-	own, cancel := context.WithCancel(context.WithoutCancel(ctx))
-	var gone atomic.Bool // the command went away before it was told anything
-	done := make(chan nodeclient.NotifyReply, 1)
+	n := &notice{sp: sp, entry: e, away: make(chan struct{}), done: make(chan nodeclient.NotifyReply, 1),
+		call: func(ctx context.Context) (nodeclient.NotifyReply, error) { return call(ctx, req, e.ID) }}
+	own, cancel := context.WithCancel(context.WithValue(context.WithoutCancel(ctx), liveKey{}, true))
 	o.noticeStarted()
 	go func() {
 		defer o.noticeEnded()
 		defer cancel()
-		rep, err := handOver(own, peer, req, e, call)
-		switch {
-		case err == nil || gone.Load():
-		case ended(peer, err):
-			rep = sp.keepNotice(e)
-		default:
-			sp.log("spool: notification %s not sent: %v", e.ID, err)
-		}
-		done <- rep
+		n.done <- n.handOver(own, peer)
 	}()
 	look, late := time.NewTicker(lostCheck), time.NewTimer(NoticeWait)
 	defer look.Stop()
 	defer late.Stop()
 	for !peer.Lost() {
 		select {
-		case rep := <-done:
+		case rep := <-n.done:
 			return rep
 		case <-look.C:
 			continue
+		case <-n.away:
 		case <-late.C:
 		case <-ctx.Done():
-			select {
-			case <-peer.Done(): // the connection ended, not the command: where the notification went decides
-				return <-done
-			default:
+			if !nodeLifeOver(ctx) { // the command went away, not the connection
+				return n.giveUp(cancel, ctx.Err())
 			}
-			gone.Store(true)
-			cancel()
-			return nodeclient.NotifyReply{Error: ctx.Err().Error()}
 		}
 		break
 	}
+	return n.keep(cancel)
+}
+
+// keep puts the notification in the spool and says so, unless the manager answered meanwhile.
+func (n *notice) keep(cancel context.CancelFunc) nodeclient.NotifyReply {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.settled {
+		return <-n.done
+	}
+	rep := n.keepLocked()
+	if !n.kept {
+		n.gone = true
+		cancel()
+	}
+	return rep
+}
+
+func (n *notice) keepLocked() nodeclient.NotifyReply {
+	dropped, err := n.sp.Add(n.entry)
+	if err != nil {
+		return nodeclient.NotifyReply{Error: "could not keep it for the manager: " + err.Error()}
+	}
+	if dropped > 0 {
+		n.sp.log("spool: full, dropped the %d oldest", dropped)
+	}
+	n.kept = true
 	return nodeclient.NotifyReply{Queued: true}
+}
+
+func (n *notice) giveUp(cancel context.CancelFunc, why error) nodeclient.NotifyReply {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.settled {
+		return <-n.done
+	}
+	n.gone = true
+	cancel()
+	return nodeclient.NotifyReply{Error: why.Error()}
+}
+
+// handOver makes the call until the manager took the notification, refused it, or the connection ended. "Not now" (the
+// manager cannot reach the hub, or still sends an earlier try) is asked again after the waits of a replay's retries.
+// So is a refusal of one the command was told is kept, SpoolTriesMost times in all.
+func (n *notice) handOver(ctx context.Context, peer link) nodeclient.NotifyReply {
+	for tries, i := 0, 0; ; i++ {
+		rep, err := n.call(ctx)
+		if rep, settled := n.settle(peer, rep, err, &tries); settled {
+			return rep
+		}
+		t := time.NewTimer(RetryWait(i))
+		select {
+		case <-t.C:
+		case <-peer.Done():
+		case <-ctx.Done():
+		}
+		t.Stop()
+	}
+}
+
+// settle decides what a try's answer means; false: it is tried again. When the connection ends, the notification is in
+// the spool for the next one: already, or now.
+func (n *notice) settle(peer link, rep nodeclient.NotifyReply, err error, tries *int) (nodeclient.NotifyReply, bool) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	var refused *rpc.Error
+	switch {
+	case n.gone:
+	case err != nil && ended(peer, err):
+		if !n.kept {
+			rep = n.keepLocked()
+		}
+	case errors.As(err, &refused) && (refused.Code == nodeproto.ErrHubAway || refused.Code == nodeproto.ErrSpoolBusy) &&
+		time.Since(n.entry.At) < SpoolMaxAge:
+		select {
+		case <-n.away:
+		default:
+			close(n.away)
+		}
+		return rep, false
+	case refused != nil && n.kept && *tries+1 < SpoolTriesMost:
+		*tries++
+		return rep, false
+	default:
+		if n.kept {
+			if err != nil || rep.Error != "" {
+				n.sp.log("spool: notification %s not sent: %s", n.entry.ID, rep.Error)
+			}
+			if err := n.sp.remove(n.entry.ID); err != nil {
+				n.sp.log("spool: %v", err)
+			}
+		}
+	}
+	n.settled = true
+	return rep, true
 }
 
 // ended says whether a call failed because the connection ended. Its error may be the cause of the end.
@@ -108,42 +210,6 @@ func ended(peer link, err error) bool {
 	default:
 		return errors.Is(err, rpc.ErrClosed)
 	}
-}
-
-// handOver makes the call until the manager took or refused the notification. "Not now" (the manager cannot reach the
-// hub, or still sends an earlier try) is asked again after the waits of a replay's retries, on this connection.
-func handOver(ctx context.Context, peer link, req nodeclient.Request, e spoolEntry, call NotifyCall) (nodeclient.NotifyReply, error) {
-	for i := 0; ; i++ {
-		rep, err := call(ctx, req, e.ID)
-		var refused *rpc.Error
-		if !errors.As(err, &refused) || refused.Code != nodeproto.ErrHubAway && refused.Code != nodeproto.ErrSpoolBusy ||
-			time.Since(e.At) > SpoolMaxAge {
-			return rep, err
-		}
-		t := time.NewTimer(RetryWait(i))
-		select {
-		case <-t.C:
-		case <-peer.Done():
-			t.Stop()
-			return rep, rpc.ErrClosed
-		case <-ctx.Done():
-			t.Stop()
-			return rep, ctx.Err()
-		}
-	}
-}
-
-// keepNotice puts a notification the connection ended with in the spool, as standby keeps one, and says so.
-func (sp *Spool) keepNotice(e spoolEntry) nodeclient.NotifyReply {
-	dropped, err := sp.Add(e)
-	if err != nil {
-		sp.log("spool: keep a notification: %v", err)
-		return nodeclient.NotifyReply{Error: "could not keep it for the manager: " + err.Error()}
-	}
-	if dropped > 0 {
-		sp.log("spool: full, dropped the %d oldest", dropped)
-	}
-	return nodeclient.NotifyReply{Queued: true}
 }
 
 func (o *Observer) noticeStarted() {

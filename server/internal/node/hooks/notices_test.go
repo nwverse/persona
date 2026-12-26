@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"path/filepath"
+	"slices"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -25,13 +26,15 @@ type noticeRun struct {
 	think                time.Duration // how long the manager takes to answer
 	refuse               []string      // the codes the manager answers first, one a try
 	leave                time.Duration // when the command goes away
+	replaced             bool          // the node's session ends a moment before its peer, as when a new connection takes over
 }
 
 // noticeEnd is what came of it.
 type noticeEnd struct {
 	told    nodeclient.NotifyReply
 	toldAt  time.Duration
-	taken   int // how often the manager took it as new
+	onDisk  bool // in the spool when the command was told
+	taken   int  // how often the manager took it as new
 	refused int
 	ids     map[string]bool // the ids the manager was given
 	kept    []spoolEntry
@@ -78,10 +81,18 @@ func (run noticeRun) play(t *testing.T) (end noticeEnd) {
 	synctest.Test(t, func(t *testing.T) {
 		start := time.Now()
 		l := &runLink{start: start, run: run, done: make(chan struct{})}
-		session, endSession := context.WithCancel(t.Context())
+		life, endSession := context.WithCancel(t.Context())
 		defer endSession()
+		session := WithNodeLife(life, life)
 		if run.ended != never {
-			time.AfterFunc(run.ended, func() { close(l.done); endSession() }) // as Node.Serve: the peer first
+			time.AfterFunc(run.ended, func() {
+				if run.replaced {
+					endSession()
+					time.Sleep(5 * time.Millisecond)
+				}
+				close(l.done)
+				endSession()
+			})
 		}
 		command, leave := context.WithCancel(session)
 		defer leave()
@@ -125,6 +136,7 @@ func (run noticeRun) play(t *testing.T) (end noticeEnd) {
 		sent := nodeclient.Request{Kind: "notify", Input: input, Pane: "as it came"}
 		end.told = o.Notify(WithCall(command, sent), l, sp, nodeclient.Request{Kind: "notify", Input: input, Pane: "resolved"}, call)
 		end.toldAt = time.Since(start)
+		end.onDisk = len(sp.Load()) == 1
 		time.Sleep(time.Hour) // whatever else was to happen has
 		o.Wait(time.Second)
 		end.kept = sp.Load()
@@ -140,11 +152,17 @@ func (e noticeEnd) check(fail func(string, ...any), run noticeRun) {
 		fail("kept %d times under %d ids", len(e.kept), len(e.ids))
 	}
 	kept := len(e.kept) == 1
+	if e.told.Queued && !e.onDisk {
+		fail("told kept, and it was not on disk")
+	}
 	if e.taken == 0 && !kept && e.told.Queued && len(run.refuse) == 0 {
 		fail("told kept, and nobody has it")
 	}
 	if kept && run.ended == never {
-		fail("kept although the connection goes on")
+		fail("still in the spool although the connection goes on")
+	}
+	if e.told.Error == context.Canceled.Error() && e.toldAt != run.leave {
+		fail("a command that did not leave was told %+v after %s", e.told, e.toldAt)
 	}
 	if kept && !e.told.Queued {
 		fail("kept, and the command was told %+v", e.told)
@@ -169,6 +187,7 @@ func (e noticeEnd) check(fail func(string, ...any), run noticeRun) {
 // What becomes of a notification in each situation around a dropped connection.
 func TestNoticeOutlivesTheCommandAndTheConnection(t *testing.T) {
 	const s = time.Second
+	queued := nodeclient.NotifyReply{Queued: true}
 	for _, tc := range []struct {
 		name  string
 		run   noticeRun
@@ -176,18 +195,21 @@ func TestNoticeOutlivesTheCommandAndTheConnection(t *testing.T) {
 		taken int
 		kept  bool
 	}{
-		{"answered", noticeRun{never, never, never, s, nil, never}, nodeclient.NotifyReply{Sent: true}, 1, false},
-		{"refused", noticeRun{never, never, never, s, []string{"muted"}, never}, nodeclient.NotifyReply{Error: "refused"}, 0, false},
-		{"lost before, taken back", noticeRun{0, 40 * s, never, s, nil, never}, nodeclient.NotifyReply{Queued: true}, 1, false},
-		{"lost before, not taken back", noticeRun{0, never, 60 * s, s, nil, never}, nodeclient.NotifyReply{Queued: true}, 0, true},
-		{"lost with the answer on its way, taken back", noticeRun{2 * s, 40 * s, never, 3 * s, nil, never}, nodeclient.NotifyReply{Queued: true}, 1, false},
-		{"lost with the answer on its way, not taken back", noticeRun{2 * s, never, 60 * s, 3 * s, nil, never}, nodeclient.NotifyReply{Queued: true}, 1, true},
-		{"replaced at once", noticeRun{never, never, 2 * s, 3 * s, nil, never}, nodeclient.NotifyReply{Queued: true}, 1, true},
-		{"the manager is slow", noticeRun{never, never, never, 5 * time.Minute, nil, never}, nodeclient.NotifyReply{Queued: true}, 1, false},
-		{"the command leaves", noticeRun{never, never, 60 * s, 30 * s, nil, 2 * s}, nodeclient.NotifyReply{Error: context.Canceled.Error()}, 1, false},
-		{"the command leaves after it was told", noticeRun{0, 40 * s, never, s, nil, 2 * s}, nodeclient.NotifyReply{Queued: true}, 1, false},
-		{"the hub is away for a moment", noticeRun{never, never, never, s, []string{nodeproto.ErrHubAway, nodeproto.ErrSpoolBusy}, never}, nodeclient.NotifyReply{Queued: true}, 1, false},
-		{"the hub is away, then the connection ends", noticeRun{never, never, 20 * s, s, []string{nodeproto.ErrHubAway}, never}, nodeclient.NotifyReply{Queued: true}, 0, true},
+		{"answered", noticeRun{never, never, never, s, nil, never, false}, nodeclient.NotifyReply{Sent: true}, 1, false},
+		{"refused", noticeRun{never, never, never, s, []string{"muted"}, never, false}, nodeclient.NotifyReply{Error: "refused"}, 0, false},
+		{"lost before, taken back", noticeRun{0, 40 * s, never, s, nil, never, false}, queued, 1, false},
+		{"lost before, not taken back", noticeRun{0, never, 60 * s, s, nil, never, false}, queued, 0, true},
+		{"lost with the answer on its way, taken back", noticeRun{2 * s, 40 * s, never, 3 * s, nil, never, false}, queued, 1, false},
+		{"lost with the answer on its way, not taken back", noticeRun{2 * s, never, 60 * s, 3 * s, nil, never, false}, queued, 1, true},
+		{"ended without a loss", noticeRun{never, never, 2 * s, 3 * s, nil, never, false}, queued, 1, true},
+		{"replaced by a new connection", noticeRun{never, never, 2 * s, 3 * s, nil, never, true}, queued, 1, true},
+		{"the manager is slow", noticeRun{never, never, never, 5 * time.Minute, nil, never, false}, queued, 1, false},
+		{"the command leaves", noticeRun{never, never, 60 * s, 30 * s, nil, 2 * s, false}, nodeclient.NotifyReply{Error: context.Canceled.Error()}, 1, false},
+		{"the command leaves after it was told", noticeRun{0, 40 * s, never, s, nil, 2 * s, false}, queued, 1, false},
+		{"the hub is away for a moment", noticeRun{never, never, never, s, []string{nodeproto.ErrHubAway, nodeproto.ErrSpoolBusy}, never, false}, queued, 1, false},
+		{"the hub is away, then the connection ends", noticeRun{never, never, 20 * s, s, []string{nodeproto.ErrHubAway}, never, false}, queued, 0, true},
+		{"refused after it was told, then taken", noticeRun{0, 40 * s, never, s, []string{"unavailable"}, never, false}, queued, 1, false},
+		{"refused for good after it was told", noticeRun{0, 40 * s, never, s, slices.Repeat([]string{"muted"}, SpoolTriesMost), never, false}, queued, 0, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			end := tc.run.play(t)
@@ -214,6 +236,7 @@ func TestNoticeInAnyOrderOfEvents(t *testing.T) {
 			run.ended = run.lost + time.Minute // the window ran out
 		}
 		run.think = time.Duration(rapid.IntRange(0, 400).Draw(r, "think")) * 100 * time.Millisecond
+		run.replaced = run.ended != never && rapid.Bool().Draw(r, "replaced")
 		run.refuse = rapid.SliceOfN(rapid.SampledFrom([]string{nodeproto.ErrHubAway, nodeproto.ErrSpoolBusy, "muted"}), 0, 3).Draw(r, "refuse")
 		end := run.play(t)
 		end.check(func(format string, args ...any) { r.Errorf(format+" (%+v)", append(args, end)...) }, run)
@@ -228,4 +251,23 @@ func TestNoticeProblem(t *testing.T) {
 			t.Errorf("%s: %q, want %q", input, got, want)
 		}
 	}
+}
+
+// A notification the spool cannot take is not called kept, and the manager is not asked for it any more.
+func TestNoticeThatCannotBeKept(t *testing.T) {
+	l := &runLink{start: time.Now(), run: noticeRun{lost: 0, resumed: never, ended: never}, done: make(chan struct{})}
+	defer close(l.done)
+	stopped := make(chan struct{})
+	var o Observer
+	rep := o.Notify(t.Context(), l, OpenSpool(filepath.Join(t.TempDir(), "no", "such", "folder", SpoolFile)),
+		nodeclient.Request{Kind: "notify", Input: json.RawMessage(`{"title":"x"}`)},
+		func(ctx context.Context, _ nodeclient.Request, _ string) (nodeclient.NotifyReply, error) {
+			<-ctx.Done()
+			close(stopped)
+			return nodeclient.NotifyReply{}, ctx.Err()
+		})
+	if rep.Queued || rep.Error == "" {
+		t.Fatalf("told %+v", rep)
+	}
+	<-stopped
 }

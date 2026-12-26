@@ -483,3 +483,37 @@ func TestSpoolDedupeRealPostgresRestartAndExpiry(t *testing.T) {
 		t.Fatalf("stale manager lease: staleCount=%d hooks=%d, want 1 and 2", staleCount.Load(), hooks)
 	}
 }
+
+// A notification sent for its command does without the database: it may say that the database is down. It is written
+// there when its connection ended before the answer, for the node sends that one again, maybe to the next manager.
+func TestLiveNotifyDoesNotNeedTheDatabase(t *testing.T) {
+	st := &fakeSpoolDedupeStore{rows: map[string]time.Time{}, listErr: errors.New("db down"), hasErr: errors.New("db down")}
+	d := newTestDevices(t)
+	d.opts.Store = st
+	connection, end := context.WithCancel(t.Context())
+	defer end()
+	forwarded, last := 0, false
+	d.opts.Hub.(*fakeHost).request = func(context.Context, devicewire.NodeCall) (json.RawMessage, error) {
+		forwarded++
+		if last {
+			end()
+		}
+		return json.RawMessage(`{"sent":true}`), nil
+	}
+	m := newMachine(d, MachineConfig{ID: "box", Name: "Box", Kind: "ssh", SSHHost: "box.invalid"})
+	live := func(id string) (any, error) {
+		return m.onRequest(connection, "notify", json.RawMessage(`{"title":"t","spool_live":true,"spool_id":"`+id+`"}`))
+	}
+	if _, err := live("n1"); err != nil || forwarded != 1 || st.hasCalls+st.recordCalls != 0 {
+		t.Fatalf("live: %v, forwarded %d, the database asked %d times, written %d", err, forwarded, st.hasCalls, st.recordCalls)
+	}
+	out, err := m.onRequest(connection, "notify", json.RawMessage(`{"title":"t","spool_id":"n1"}`))
+	if r, _ := out.(map[string]any); err != nil || r["duplicate"] != true || forwarded != 1 {
+		t.Fatalf("its replay on the same manager: %v %v, forwarded %d", out, err, forwarded)
+	}
+	last = true
+	_, _ = live("n2")
+	if forwarded != 2 || st.recordCalls != 1 {
+		t.Fatalf("its connection ended: forwarded %d, written %d times, want 2 and 1", forwarded, st.recordCalls)
+	}
+}
