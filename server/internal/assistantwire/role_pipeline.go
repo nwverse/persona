@@ -260,7 +260,7 @@ func (e *NoReadonlyAgentError) Error() string { return e.Refusal.Error() }
 func (e *NoReadonlyAgentError) Unwrap() error { return e.Refusal }
 
 // ReadonlySearchCutError is the refusal of read-only work when the search for another Agent on its computer was cut short:
-// a read failed, or the time was up. Trying again may find one.
+// a read failed, the time was up, or it is not sure that one may be looked for. Trying again may find one.
 type ReadonlySearchCutError struct {
 	Refusal error `json:"-"`
 }
