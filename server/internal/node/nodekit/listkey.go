@@ -380,6 +380,9 @@ func (w *keyWriter) caps(c *proto.SessionCapabilities) {
 	if c.EditInPlace {
 		w.b.WriteString(" edit_in_place=true")
 	}
+	if c.QueueExpected {
+		w.b.WriteString(" queue_expected=true")
+	}
 	if c.PluginInput {
 		w.b.WriteString(" plugin_input=true")
 	}
