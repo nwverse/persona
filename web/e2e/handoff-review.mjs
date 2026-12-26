@@ -86,7 +86,7 @@ async function scenario(browser, width, theme, language) {
     const card = page.getByTestId("handoff-review-card");
     const dialog = page.getByRole("dialog").last();
 
-    // Settings › Extensions: one card, one list, one confirmation.
+    // Settings › Integrations: one card, one list, one confirmation.
     await page.goto("/settings?tab=integrations");
     await expect(card).toBeVisible({ timeout: 30_000 });
     await fits(card);

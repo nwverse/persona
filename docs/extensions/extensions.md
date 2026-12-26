@@ -3403,7 +3403,7 @@ With a marketplace version on offer it is that version's `upgrade.state`. Withou
 
 A client shows an unknown value as "built in". Code: `server/internal/extmgr/extension_autohandoff_rules.go` (`autoHandoffHold`, the same rule that decides the move).
 
-**One list, one confirmation (#42544).** The built-ins in use that only the owner can move, `not_saved` and `needs_permission`, are in `handoff_review` of `GET /api/v1/extensions/-/upgrades`, so nobody is asked once per extension. The web shows them behind one card, on Settings › Extensions and on the server's update page, only while something waits.
+**One list, one confirmation (#42544).** The built-ins in use that only the owner can move, `not_saved` and `needs_permission`, are in `handoff_review` of `GET /api/v1/extensions/-/upgrades`, so nobody is asked once per extension. The web shows them behind one card, on Settings › Integrations and on the server's update page, only while something waits.
 
 - Each line has `id`, `name`, `reason` and `ready`. A ready one also has `market`, `version`, `permissions`, `added_permissions` and `permissions_digest`. One that is not ready has `detail`: the marketplace cannot be read (try again later), does not list it, or has a package that cannot take its place. It keeps running either way.
 - Reading the list downloads, installs, grants and saves nothing. A switched-off built-in is never in it.
