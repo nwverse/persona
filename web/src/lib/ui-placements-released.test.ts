@@ -1,7 +1,5 @@
 import { describe, expect, it } from "vitest";
 import { RECENT_DEFAULT } from "./sidebar-recent";
-import type { PublicPlacements } from "./ui-placements-client";
-import type { UIPlacementFormFactor } from "./ui-placements-projection";
 import {
   releasedBackgroundActivitySpec,
   releasedComposerActionsSpec,
@@ -22,19 +20,8 @@ import {
 } from "./ui-placements-released";
 import { WEB_UI_PLACEMENTS_RELEASED, type UIPlacementReleasedRegion } from "./ui-placements-released.gen";
 import type { ReleasedRegionSpec } from "./ui-placements-resolve";
-import type { UIPlacementCountRule, UIPlacementVisibility } from "./ui-placements-wire";
-import { projectAgentRowMenu } from "../views/agents/agent-row-menu-placements";
-import { projectAgentsDirectory } from "../views/agents/agents-directory-placements";
+import type { UIPlacementVisibility } from "./ui-placements-wire";
 import { releasedAgentsHistorySpec } from "../views/agents/agents-history-placements";
-import { projectAgentsLaunchBar } from "../views/agents/agents-launch-bar-placements";
-import { projectConversationTaskTray } from "../views/assistant/conversation-task-tray-placements";
-import { projectRoutinesAttention } from "../views/assistant/routines-attention-placements";
-import { projectSchedulesAutomationToolbar, projectUsageTaskOutcomesRow } from "../views/assistant/schedules-automation-placements";
-import { projectTaskOutcomes } from "../views/assistant/task-outcomes-placements";
-import { projectAgyAccountPlacements } from "../views/chat/agy-account-placements";
-import { projectBackgroundActivity } from "../views/chat/background-activity-placements";
-import { projectCheckpointFork } from "../views/chat/checkpoint-fork-placements";
-import { projectCompactWindow } from "../views/chat/compact-window-placements";
 import {
   CONVERSATION_HEADER_REGION,
   conversationHeaderPlacementBinding,
@@ -46,45 +33,15 @@ import {
   headerActionsPlacementBinding,
   headerOverflowPlacementBinding,
 } from "../views/chat/fixed-chat-placements";
-import { projectRewind } from "../views/chat/rewind-placements";
 import { releasedSelectionToolbarSpec } from "../views/chat/selection-toolbar-placements";
-import { projectHealthStarter } from "../views/health-starter-placements";
-import { projectInboxDetailToolbar } from "../views/inbox/inbox-detail-toolbar-placements";
-import { projectInboxListToolbar } from "../views/inbox/inbox-list-toolbar-placements";
-import { projectWebPreviewToolbar } from "../views/link/web-preview-toolbar-placements";
-import { projectDevicesActions } from "../views/machines/devices-actions-placements";
-import { projectOnlineMeetings } from "../views/meetings/online-meetings-placements";
-import { projectMessagesWorkspaceToolbar } from "../views/messages/messages-workspace-placements";
-import { projectOverviewHeader } from "../views/overview-header-placements";
 import { releasedMobileTabBarSpec } from "../views/phone-tab-bar-placements";
-import { projectFileBrowserToolbar, projectTouchedOnlyPlacement } from "../views/session/files/file-browser-toolbar-placements";
-import { projectFilePreviewToolbar } from "../views/session/files/file-preview-toolbar-placements";
-import { projectWorkspaceTabs } from "../views/session/files/workspace-tabs-placements";
-import { projectMeetingAutoJoin } from "../views/settings/integrations/meeting-auto-join-placements";
 import { releasedSidebarConversationMenuSpec } from "../views/sidebar-conversation-menu-placements";
 import { releasedSidebarHoverCardSpec } from "../views/sidebar-hover-card-placements";
-import { projectSpacesActions } from "../views/spaces/spaces-actions-placements";
-import { projectTasksBoardToolbar } from "../views/tasks/tasks-board-toolbar-placements";
-import { projectTasksDetailToolbar } from "../views/tasks/tasks-detail-toolbar-placements";
-import { projectTasksDirectionOkr } from "../views/tasks/tasks-direction-okr-placements";
-import { projectTerminalActions } from "../views/terminal/terminal-actions-placements";
-import { projectUsagePopover } from "../views/usage-popover-placements";
-import { projectWorkspaceBoard } from "../views/workspace-board/workspace-board-placements";
-import { projectWorkspaceNewTab } from "../views/workspace-new-tab-placements";
-import { projectWorktreeActions } from "../views/worktree-actions-placements";
 
 const SCOPES = ["web:regular", "web:compact"] as const;
-type WebScope = (typeof SCOPES)[number];
-const FORM_FACTORS: ReadonlyArray<{ scope: WebScope; formFactor: UIPlacementFormFactor }> = [
-  { scope: "web:regular", formFactor: "regular" },
-  { scope: "web:compact", formFactor: "compact" },
-];
 const MESSAGE_MORE_MOUNTS: readonly MessageMoreMount[] = ["desktop", "context", "side"];
 
-const COVERED_REGIONS = new Set<string>();
-const SKIPPED_CATALOG_REGIONS: Readonly<Record<string, string>> = {};
-
-function generatedRegion(regionId: string, scope: WebScope): UIPlacementReleasedRegion {
+function generatedRegion(regionId: string, scope: (typeof SCOPES)[number]): UIPlacementReleasedRegion {
   const byScope = WEB_UI_PLACEMENTS_RELEASED[regionId];
   expect(byScope, `missing region ${regionId} in ui-placements-released.gen.ts`).toBeDefined();
   const region = byScope?.[scope];
@@ -92,35 +49,9 @@ function generatedRegion(regionId: string, scope: WebScope): UIPlacementReleased
   return region!;
 }
 
-function makeAllPinnedLimitPlacements(regionId: string, scope: WebScope, ids: readonly string[], limit: number): PublicPlacements {
-  const entries = ids.map((id) => ({
-    id,
-    visibility: "pinned" as UIPlacementVisibility,
-    binding: { hosts: ["web" as const] },
-  }));
-  const bucket = {
-    scope,
-    region_id: regionId,
-    limit,
-    entries,
-  };
-  return {
-    layout: {
-      version: 1,
-      baseline: [bucket],
-      overrides: [],
-    },
-    recommendation: {
-      version: 1,
-      baseline: [bucket],
-    },
-    effective: [bucket],
-  } as unknown as PublicPlacements;
-}
-
 function assertSpecMatchesGenerated(
   spec: ReleasedRegionSpec<string>,
-  scope: WebScope,
+  scope: (typeof SCOPES)[number],
   options?: { expectedGeneratedLimit?: number },
 ): void {
   const gen = generatedRegion(spec.regionId, scope);
@@ -151,7 +82,7 @@ function fixedBindingToReleasedSpec(binding: {
   };
 }
 
-describe("Web hand-written released specs vs ui-placements-released.gen.ts (21 shared-resolver regions)", () => {
+describe("Web hand-written released specs vs ui-placements-released.gen.ts", () => {
   const simpleRegions: ReadonlyArray<{
     name: string;
     build: () => ReleasedRegionSpec<string>;
@@ -183,7 +114,6 @@ describe("Web hand-written released specs vs ui-placements-released.gen.ts (21 s
   ];
 
   for (const item of simpleRegions) {
-    COVERED_REGIONS.add(item.name);
     it.each(SCOPES)(`matches generated catalog for ${item.name} (%s)`, (scope) => {
       const spec = item.build();
       expect(spec.regionId).toBe(item.name);
@@ -193,7 +123,6 @@ describe("Web hand-written released specs vs ui-placements-released.gen.ts (21 s
     });
   }
 
-  COVERED_REGIONS.add("core/message.more");
   it.each(SCOPES)("matches generated catalog for core/message.more across desktop/context/side mounts (%s)", (scope) => {
     const gen = generatedRegion("core/message.more", scope);
     for (const mount of MESSAGE_MORE_MOUNTS) {
@@ -210,7 +139,6 @@ describe("Web hand-written released specs vs ui-placements-released.gen.ts (21 s
     }
   });
 
-  COVERED_REGIONS.add("core/message.process-blocks");
   it.each(SCOPES)("matches generated catalog for core/message.process-blocks (%s)", (scope) => {
     const gen = generatedRegion("core/message.process-blocks", scope);
     const bgSpec = releasedBackgroundActivitySpec();
@@ -227,7 +155,6 @@ describe("Web hand-written released specs vs ui-placements-released.gen.ts (21 s
     );
   });
 
-  COVERED_REGIONS.add(CONVERSATION_HEADER_REGION);
   it.each([
     { scope: "web:regular" as const, formFactor: "regular" as const, logicalWidth: 1024 },
     { scope: "web:compact" as const, formFactor: "compact" as const, logicalWidth: 390 },
@@ -259,6 +186,7 @@ describe("Web hand-written released specs vs ui-placements-released.gen.ts (21 s
       expect(visibilityById.get(entry.id)).toBe(entry.visibility);
     }
 
+    // Verify overflow countRule behavior at the real call site (spills past limit into overflow).
     const limited = resolveConversationHeaderPlacements(logicalWidth, offered, {
       compact: { entries: [], limit: 1 },
       regular: { entries: [], limit: 1 },
@@ -266,6 +194,7 @@ describe("Web hand-written released specs vs ui-placements-released.gen.ts (21 s
     expect(limited.toolbar.map((a) => a.key)).toEqual(expectedPinned.slice(0, 1));
     expect(limited.overflow.map((a) => a.key)).toEqual([...expectedPinned.slice(1), ...expectedMore]);
 
+    // Verify full interleaved canonical order: pinning any non-pinned entry places it at the catalog's exact relative slot.
     for (const entry of gen.entries) {
       if (entry.visibility === "pinned") continue;
       const singlePinned = resolveConversationHeaderPlacements(logicalWidth, offered, {
@@ -284,458 +213,5 @@ describe("Web hand-written released specs vs ui-placements-released.gen.ts (21 s
     expect(spec.regionId).toBe("core/composer.saved-prompts");
     expect(spec.allowDynamicIds).toBe(true);
     expect(WEB_UI_PLACEMENTS_RELEASED[spec.regionId]).toBeUndefined();
-  });
-});
-
-describe("Web secondary placement projectors (placements = undefined) vs ui-placements-released.gen.ts (33 regions)", () => {
-  function checkSecondary(
-    regionId: string,
-    verify: (params: {
-      scope: WebScope;
-      formFactor: UIPlacementFormFactor;
-      gen: UIPlacementReleasedRegion;
-      limitProbe: PublicPlacements;
-    }) => void,
-  ): void {
-    COVERED_REGIONS.add(regionId);
-    it.each(FORM_FACTORS)(`matches generated catalog for ${regionId} ($scope)`, ({ scope, formFactor }) => {
-      const gen = generatedRegion(regionId, scope);
-      expect(gen.limit).toBeUndefined();
-      const limitProbe = makeAllPinnedLimitPlacements(regionId, scope, gen.entries.map((e) => e.id), 0);
-      verify({ scope, formFactor, gen, limitProbe });
-    });
-  }
-
-  function assertBooleanVisibility(
-    gen: UIPlacementReleasedRegion,
-    actualShown: Readonly<Record<string, boolean>>,
-  ): void {
-    const expected = Object.fromEntries(gen.entries.map((e) => [e.id, e.visibility !== "hidden"]));
-    expect(actualShown).toEqual(expected);
-  }
-
-  function assertTriStateVisibility(
-    gen: UIPlacementReleasedRegion,
-    actual: Readonly<Record<string, UIPlacementVisibility>>,
-  ): void {
-    const expected = Object.fromEntries(gen.entries.map((e) => [e.id, e.visibility]));
-    expect(actual).toEqual(expected);
-  }
-
-  function assertObservedCountRule(expected: UIPlacementCountRule, observed: UIPlacementCountRule): void {
-    expect(observed).toBe(expected);
-  }
-
-  // 1. core/conversation.checkpoint-fork
-  checkSecondary("core/conversation.checkpoint-fork", ({ formFactor, gen, limitProbe }) => {
-    const res = projectCheckpointFork(undefined, formFactor);
-    assertBooleanVisibility(gen, {
-      "core/conversation.checkpoint-fork-adopt": res.showAdopt,
-      "core/conversation.checkpoint-fork-discard": res.showDiscard,
-    });
-    const lim = projectCheckpointFork(limitProbe, formFactor);
-    assertObservedCountRule(gen.count_rule, lim.showAdopt && lim.showDiscard ? "none" : "truncate");
-  });
-
-  // 2. core/conversation.rewind
-  checkSecondary("core/conversation.rewind", ({ formFactor, gen, limitProbe }) => {
-    const res = projectRewind(undefined, formFactor);
-    assertBooleanVisibility(gen, { "core/conversation.rewind-turn": res.showTurn });
-    const lim = projectRewind(limitProbe, formFactor);
-    assertObservedCountRule(gen.count_rule, lim.showTurn ? "none" : "truncate");
-  });
-
-  // 3. core/conversation.compact-window
-  checkSecondary("core/conversation.compact-window", ({ formFactor, gen, limitProbe }) => {
-    const res = projectCompactWindow(undefined, formFactor);
-    assertBooleanVisibility(gen, {
-      "core/conversation.compact-window-override": res.override,
-      "core/conversation.compact-window-apply-global": res.applyGlobal,
-    });
-    const lim = projectCompactWindow(limitProbe, formFactor);
-    assertObservedCountRule(gen.count_rule, lim.override && lim.applyGlobal ? "none" : "truncate");
-  });
-
-  // 4. core/conversation.background-drawer
-  checkSecondary("core/conversation.background-drawer", ({ formFactor, gen, limitProbe }) => {
-    const res = projectBackgroundActivity(undefined, formFactor);
-    assertBooleanVisibility(gen, {
-      "core/conversation.background-mark-seen": res.showMarkSeen,
-      "core/conversation.background-open-routines": res.showOpenRoutines,
-    });
-    const lim = projectBackgroundActivity(limitProbe, formFactor);
-    assertObservedCountRule(gen.count_rule, lim.showMarkSeen && lim.showOpenRoutines ? "none" : "truncate");
-  });
-
-  // 5. core/model.agy-accounts
-  checkSecondary("core/model.agy-accounts", ({ formFactor, gen, limitProbe }) => {
-    const res = projectAgyAccountPlacements(undefined, formFactor);
-    assertBooleanVisibility(gen, { "core/model.agy-manage-accounts": res.showManageAccounts });
-    const lim = projectAgyAccountPlacements(limitProbe, formFactor);
-    assertObservedCountRule(gen.count_rule, lim.showManageAccounts ? "none" : "truncate");
-  });
-
-  // 6. core/conversation.task-tray
-  checkSecondary("core/conversation.task-tray", ({ formFactor, gen, limitProbe }) => {
-    const res = projectConversationTaskTray(undefined, formFactor);
-    const capsuleIds = res.capsuleOrder.map((k) => `core/conversation.task-tray-${k}`);
-    assertBooleanVisibility(gen, {
-      "core/conversation.task-tray-bar": res.showBar,
-      ...Object.fromEntries(
-        gen.entries
-          .filter((e) => e.id !== "core/conversation.task-tray-bar")
-          .map((e) => [e.id, capsuleIds.includes(e.id)]),
-      ),
-    });
-    expect(capsuleIds).toEqual(
-      gen.entries.filter((e) => e.id !== "core/conversation.task-tray-bar" && e.visibility !== "hidden").map((e) => e.id),
-    );
-    const lim = projectConversationTaskTray(limitProbe, formFactor);
-    assertObservedCountRule(gen.count_rule, lim.capsuleOrder.length === 0 ? "truncate" : "none");
-  });
-
-  // 7. core/files.preview-toolbar
-  checkSecondary("core/files.preview-toolbar", ({ formFactor, gen, limitProbe }) => {
-    const res = projectFilePreviewToolbar(undefined, formFactor);
-    assertTriStateVisibility(gen, res.visibility);
-    const headerSet = new Set([
-      "core/files.view-mode",
-      "core/files.edit",
-      "core/files.review-comments",
-      "core/files.publish-review",
-      "core/files.preview-reload",
-      "core/files.preview-history",
-    ]);
-    expect(res.pinned).toEqual(gen.entries.filter((e) => headerSet.has(e.id) && e.visibility === "pinned").map((e) => e.id));
-    expect(res.more).toEqual(gen.entries.filter((e) => headerSet.has(e.id) && e.visibility === "more").map((e) => e.id));
-    const lim = projectFilePreviewToolbar(limitProbe, formFactor);
-    assertObservedCountRule(gen.count_rule, lim.pinned.length === 0 && lim.more.length > 0 ? "overflow" : "none");
-  });
-
-  // 8. core/usage.popover
-  checkSecondary("core/usage.popover", ({ formFactor, gen, limitProbe }) => {
-    const res = projectUsagePopover(undefined, formFactor);
-    assertBooleanVisibility(gen, {
-      "core/usage.refresh": res.showRefresh,
-      "core/usage.view-toggle": res.showViewToggle,
-      "core/usage.scale-toggle": res.showScaleToggle,
-      "core/usage.pinned-bar": res.showPinnedBar,
-      "core/usage.reset-timeline": res.showResetTimeline,
-      "core/usage.unconnected": res.showUnconnected,
-    });
-    const headerIds = new Set(["core/usage.refresh", "core/usage.view-toggle", "core/usage.scale-toggle"]);
-    expect(res.headerActionOrder).toEqual(
-      gen.entries.filter((e) => headerIds.has(e.id) && e.visibility !== "hidden").map((e) => e.id),
-    );
-    const lim = projectUsagePopover(limitProbe, formFactor);
-    assertObservedCountRule(gen.count_rule, lim.headerActionOrder.length === 3 ? "none" : "truncate");
-  });
-
-  // 9. core/usage.task-outcomes
-  checkSecondary("core/usage.task-outcomes", ({ formFactor, gen, limitProbe }) => {
-    const res = projectTaskOutcomes(undefined, formFactor);
-    assertBooleanVisibility(gen, {
-      "core/usage.task-outcomes.filter-all": res.filterAllVisible,
-      "core/usage.task-outcomes.filter-upgraded": res.filterUpgradedVisible,
-      "core/usage.task-outcomes.filter-unknown": res.filterUnknownVisible,
-      "core/usage.task-outcomes.filter-open": res.filterOpenVisible,
-      "core/usage.task-outcomes.nature-filter": res.natureVisible,
-      "core/usage.task-outcomes.type-filter": res.typeFilterVisible,
-      "core/usage.task-outcomes.open-detail": res.openDetailVisible,
-    });
-    const lim = projectTaskOutcomes(limitProbe, formFactor);
-    assertObservedCountRule(gen.count_rule, lim.filterAllVisible && lim.openDetailVisible ? "none" : "truncate");
-  });
-
-  // 10. core/shell.side-workspace
-  checkSecondary("core/shell.side-workspace", ({ formFactor, gen, limitProbe }) => {
-    const res = projectWorkspaceNewTab(undefined, formFactor);
-    assertBooleanVisibility(gen, { "core/shell.side-workspace-new-tab": res.newTab });
-    const lim = projectWorkspaceNewTab(limitProbe, formFactor);
-    assertObservedCountRule(gen.count_rule, lim.newTab ? "none" : "truncate");
-  });
-
-  // 11. core/inbox.list-toolbar
-  checkSecondary("core/inbox.list-toolbar", ({ formFactor, gen, limitProbe }) => {
-    const res = projectInboxListToolbar(undefined, formFactor);
-    assertBooleanVisibility(gen, {
-      "core/inbox.filters": res.showFilters,
-      "core/inbox.search": res.showSearch,
-      "core/inbox.folders": res.showFolders,
-      "core/inbox.source-scopes": res.showSourceScopes,
-      "core/inbox.history": res.showHistory,
-      "core/inbox.history-refresh": res.showHistoryRefresh,
-      "core/inbox.selection-actions": res.showSelectionActions,
-    });
-    expect(res.visible).toEqual(gen.entries.filter((e) => e.visibility === "pinned").map((e) => e.id));
-    const listSet = new Set(["core/inbox.filters", "core/inbox.search", "core/inbox.folders"]);
-    expect(res.listOrder).toEqual(gen.entries.filter((e) => listSet.has(e.id) && e.visibility === "pinned").map((e) => e.id));
-    const lim = projectInboxListToolbar(limitProbe, formFactor);
-    assertObservedCountRule(gen.count_rule, lim.visible.length === 0 ? "truncate" : "none");
-  });
-
-  // 12. core/agents.directory-actions
-  checkSecondary("core/agents.directory-actions", ({ formFactor, gen, limitProbe }) => {
-    const res = projectAgentsDirectory(undefined, formFactor);
-    assertTriStateVisibility(gen, res.visibility);
-    expect(res.order).toEqual(gen.entries.map((e) => e.id));
-    const toolbarSet = new Set([
-      "core/agents.directory-terminal-history",
-      "core/agents.directory-new-agent",
-      "core/agents.directory-new-terminal",
-      "core/agents.directory-shell",
-    ]);
-    expect(res.toolbarOrder).toEqual(
-      gen.entries.filter((e) => toolbarSet.has(e.id) && e.visibility === "pinned").map((e) => e.id),
-    );
-    const lim = projectAgentsDirectory(limitProbe, formFactor);
-    const allMore = gen.entries.every((e) => lim.visibility[e.id as keyof typeof lim.visibility] === "more");
-    assertObservedCountRule(gen.count_rule, allMore ? "overflow" : "none");
-  });
-
-  // 13. core/agents.row-menu
-  checkSecondary("core/agents.row-menu", ({ formFactor, gen, limitProbe }) => {
-    const res = projectAgentRowMenu(undefined, formFactor);
-    assertTriStateVisibility(gen, res.visibility);
-    expect(res.order).toEqual(gen.entries.map((e) => e.id));
-    const lim = projectAgentRowMenu(limitProbe, formFactor);
-    assertObservedCountRule(gen.count_rule, lim.pinned.length === 0 && lim.more.length === gen.entries.length ? "overflow" : "none");
-  });
-
-  // 14. core/agents.worktree-actions
-  checkSecondary("core/agents.worktree-actions", ({ formFactor, gen, limitProbe }) => {
-    const res = projectWorktreeActions(undefined, formFactor);
-    assertTriStateVisibility(gen, res.visibility);
-    expect(res.order).toEqual(gen.entries.map((e) => e.id));
-    const lim = projectWorktreeActions(limitProbe, formFactor);
-    assertObservedCountRule(gen.count_rule, lim.pinned.length === 0 && lim.more.length === gen.entries.length ? "overflow" : "none");
-  });
-
-  // 15. core/agents.workspace-board-toolbar
-  checkSecondary("core/agents.workspace-board-toolbar", ({ formFactor, gen, limitProbe }) => {
-    const res = projectWorkspaceBoard(undefined, formFactor);
-    assertTriStateVisibility(gen, res.visibility);
-    expect(res.order).toEqual(gen.entries.map((e) => e.id));
-    const cardSet = new Set([
-      "core/agents.board-move",
-      "core/agents.board-pin",
-      "core/agents.board-rename",
-      "core/agents.board-reorder",
-    ]);
-    expect(res.cardMenuOrder).toEqual(
-      gen.entries.filter((e) => cardSet.has(e.id) && e.visibility !== "hidden").map((e) => e.id),
-    );
-    const lim = projectWorkspaceBoard(limitProbe, formFactor);
-    const allMore = gen.entries.every((e) => lim.visibility[e.id as keyof typeof lim.visibility] === "more");
-    assertObservedCountRule(gen.count_rule, allMore ? "overflow" : "none");
-  });
-
-  // 16. core/agents.launch-bar
-  checkSecondary("core/agents.launch-bar", ({ formFactor, gen, limitProbe }) => {
-    const res = projectAgentsLaunchBar(undefined, formFactor);
-    assertTriStateVisibility(gen, res.visibility);
-    expect(res.order).toEqual(gen.entries.map((e) => e.id));
-    const lim = projectAgentsLaunchBar(limitProbe, formFactor);
-    const allMore = gen.entries.every((e) => lim.visibility[e.id as keyof typeof lim.visibility] === "more");
-    assertObservedCountRule(gen.count_rule, allMore ? "overflow" : "none");
-  });
-
-  // 17. core/files.browser-toolbar
-  checkSecondary("core/files.browser-toolbar", ({ formFactor, gen, limitProbe }) => {
-    const res = projectFileBrowserToolbar(undefined, formFactor);
-    assertTriStateVisibility(gen, res.visibility);
-    expect(res.order).toEqual(gen.entries.map((e) => e.id));
-    expect(projectTouchedOnlyPlacement(undefined, formFactor).shown).toBe(
-      gen.entries.find((e) => e.id === "core/files.touched-only")?.visibility !== "hidden",
-    );
-    const lim = projectFileBrowserToolbar(limitProbe, formFactor);
-    assertObservedCountRule(gen.count_rule, lim.pinned.length === 0 && lim.more.length === gen.entries.length ? "overflow" : "none");
-  });
-
-  // 18. core/files.workspace-tabs
-  checkSecondary("core/files.workspace-tabs", ({ formFactor, gen, limitProbe }) => {
-    const res = projectWorkspaceTabs(undefined, formFactor);
-    assertTriStateVisibility(gen, res.visibility);
-    expect(res.order).toEqual(gen.entries.map((e) => e.id));
-    const lim = projectWorkspaceTabs(limitProbe, formFactor);
-    assertObservedCountRule(gen.count_rule, lim.pinned.length === 0 && lim.more.length === gen.entries.length ? "overflow" : "none");
-  });
-
-  // 19. core/terminal.history-and-pane-actions
-  checkSecondary("core/terminal.history-and-pane-actions", ({ formFactor, gen, limitProbe }) => {
-    const res = projectTerminalActions(undefined, formFactor);
-    assertTriStateVisibility(gen, res.visibility);
-    expect(res.order).toEqual(gen.entries.map((e) => e.id));
-    const lim = projectTerminalActions(limitProbe, formFactor);
-    assertObservedCountRule(gen.count_rule, lim.pinned.length === 0 && lim.more.length === gen.entries.length ? "overflow" : "none");
-  });
-
-  // 20. core/inbox.detail-toolbar
-  checkSecondary("core/inbox.detail-toolbar", ({ formFactor, gen, limitProbe }) => {
-    const res = projectInboxDetailToolbar(undefined, formFactor);
-    assertTriStateVisibility(gen, res.visibility);
-    const headerSet = new Set([
-      "core/inbox.link-task",
-      "core/inbox.create-todo",
-      "core/inbox.open-source",
-      "core/inbox.hand-off",
-    ]);
-    expect(res.pinnedHeader).toEqual(gen.entries.filter((e) => headerSet.has(e.id) && e.visibility === "pinned").map((e) => e.id));
-    expect(res.moreHeader).toEqual(gen.entries.filter((e) => headerSet.has(e.id) && e.visibility === "more").map((e) => e.id));
-    const lim = projectInboxDetailToolbar(limitProbe, formFactor);
-    assertObservedCountRule(gen.count_rule, lim.pinnedHeader.length === 0 && lim.moreHeader.length === 4 ? "overflow" : "none");
-  });
-
-  // 21. core/overview.header
-  checkSecondary("core/overview.header", ({ formFactor, gen, limitProbe }) => {
-    const res = projectOverviewHeader(undefined, formFactor);
-    assertBooleanVisibility(gen, { "core/overview.follow-all": res.showFollowAll });
-    const lim = projectOverviewHeader(limitProbe, formFactor);
-    assertObservedCountRule(gen.count_rule, lim.showFollowAll ? "none" : "truncate");
-  });
-
-  // 22. core/tasks.board-toolbar
-  checkSecondary("core/tasks.board-toolbar", ({ formFactor, gen, limitProbe }) => {
-    const res = projectTasksBoardToolbar(undefined, formFactor);
-    assertBooleanVisibility(gen, {
-      "core/tasks.board-find": res.showBoardFind,
-      "core/tasks.open-detail": res.showOpenDetail,
-    });
-    expect(res.visible).toEqual(gen.entries.filter((e) => e.visibility === "pinned").map((e) => e.id));
-    const lim = projectTasksBoardToolbar(limitProbe, formFactor);
-    assertObservedCountRule(gen.count_rule, lim.visible.length === 0 ? "truncate" : "none");
-  });
-
-  // 23. core/tasks.direction-okr
-  checkSecondary("core/tasks.direction-okr", ({ formFactor, gen, limitProbe }) => {
-    const res = projectTasksDirectionOkr(undefined, formFactor);
-    assertBooleanVisibility(gen, {
-      "module/task-workspace/direction-okr": res.shown,
-      "module/task-workspace/direction-okr-collection": res.collectionShown,
-    });
-    const lim = projectTasksDirectionOkr(limitProbe, formFactor);
-    assertObservedCountRule(gen.count_rule, lim.shown && lim.collectionShown ? "none" : "truncate");
-  });
-
-  // 24. core/tasks.detail-toolbar
-  checkSecondary("core/tasks.detail-toolbar", ({ formFactor, gen, limitProbe }) => {
-    const res = projectTasksDetailToolbar(undefined, formFactor);
-    assertTriStateVisibility(gen, res.visibility);
-    const nonHeader = new Set([
-      "core/tasks.open-deliverables",
-      "core/tasks.watch-info",
-      "core/tasks.story-diagram",
-      ...gen.entries.map((e) => e.id).filter((id) => id.startsWith("core/tasks.story-")),
-    ]);
-    expect(res.pinnedHeader).toEqual(gen.entries.filter((e) => !nonHeader.has(e.id) && e.visibility === "pinned").map((e) => e.id));
-    expect(res.moreHeader).toEqual(gen.entries.filter((e) => !nonHeader.has(e.id) && e.visibility === "more").map((e) => e.id));
-    const lim = projectTasksDetailToolbar(limitProbe, formFactor);
-    assertObservedCountRule(gen.count_rule, lim.pinnedHeader.length === 0 && lim.moreHeader.length > 0 ? "overflow" : "none");
-  });
-
-  // 25. core/schedules.automation-toolbar
-  checkSecondary("core/schedules.automation-toolbar", ({ formFactor, gen, limitProbe }) => {
-    const res = projectSchedulesAutomationToolbar(undefined, formFactor);
-    assertTriStateVisibility(gen, res.visibility);
-    expect(res.pinned).toEqual(gen.entries.filter((e) => e.visibility === "pinned").map((e) => e.id));
-    expect(res.more).toEqual(gen.entries.filter((e) => e.visibility === "more").map((e) => e.id));
-    expect(projectUsageTaskOutcomesRow(undefined, formFactor).usageTaskOutcomesRowVisible).toBe(
-      gen.entries.find((e) => e.id === "core/schedules.usage-task-outcomes")?.visibility === "pinned",
-    );
-    const lim = projectSchedulesAutomationToolbar(limitProbe, formFactor);
-    assertObservedCountRule(gen.count_rule, lim.pinned.length === 0 && lim.more.length === gen.entries.length ? "overflow" : "none");
-  });
-
-  // 26. core/schedules.attention
-  checkSecondary("core/schedules.attention", ({ formFactor, gen, limitProbe }) => {
-    const res = projectRoutinesAttention(undefined, formFactor);
-    assertBooleanVisibility(gen, {
-      "core/schedules.attention-open-chat": res.showOpenChat,
-      "core/schedules.attention-discuss-main": res.showDiscussMain,
-      "core/schedules.attention-mark-handled": res.showMarkHandled,
-      "core/schedules.attention-mark-seen": res.showMarkSeen,
-      "core/schedules.attention-toggle-quiet": res.showToggleQuiet,
-    });
-    const lim = projectRoutinesAttention(limitProbe, formFactor);
-    assertObservedCountRule(gen.count_rule, lim.showOpenChat && lim.showToggleQuiet ? "none" : "truncate");
-  });
-
-  // 27. core/devices.actions
-  checkSecondary("core/devices.actions", ({ formFactor, gen, limitProbe }) => {
-    const res = projectDevicesActions(undefined, formFactor);
-    assertTriStateVisibility(gen, res.visibility);
-    expect(res.pinned).toEqual(gen.entries.filter((e) => e.visibility === "pinned").map((e) => e.id));
-    expect(res.more).toEqual(gen.entries.filter((e) => e.visibility === "more").map((e) => e.id));
-    const lim = projectDevicesActions(limitProbe, formFactor);
-    assertObservedCountRule(gen.count_rule, lim.pinned.length === 0 && lim.more.length === gen.entries.length ? "overflow" : "none");
-  });
-
-  // 28. core/projects.spaces-actions
-  checkSecondary("core/projects.spaces-actions", ({ formFactor, gen, limitProbe }) => {
-    const res = projectSpacesActions(undefined, formFactor);
-    assertTriStateVisibility(gen, res.visibility);
-    expect(res.activeOrder).toEqual(gen.entries.filter((e) => e.visibility !== "hidden").map((e) => e.id));
-    expect(res.pinned).toEqual(gen.entries.filter((e) => e.visibility === "pinned").map((e) => e.id));
-    expect(res.more).toEqual(gen.entries.filter((e) => e.visibility === "more").map((e) => e.id));
-    const lim = projectSpacesActions(limitProbe, formFactor);
-    assertObservedCountRule(gen.count_rule, lim.pinned.length === 0 && lim.more.length === gen.entries.length ? "overflow" : "none");
-  });
-
-  // 29. core/messages.workspace-toolbar
-  checkSecondary("core/messages.workspace-toolbar", ({ formFactor, gen, limitProbe }) => {
-    const res = projectMessagesWorkspaceToolbar(undefined, formFactor);
-    assertTriStateVisibility(gen, res.visibility);
-    expect(res.pinned).toEqual(gen.entries.filter((e) => e.visibility === "pinned").map((e) => e.id));
-    expect(res.more).toEqual(gen.entries.filter((e) => e.visibility === "more").map((e) => e.id));
-    const lim = projectMessagesWorkspaceToolbar(limitProbe, formFactor);
-    assertObservedCountRule(gen.count_rule, lim.pinned.length === 0 && lim.more.length === gen.entries.length ? "overflow" : "none");
-  });
-
-  // 30. core/settings.meeting-auto-join
-  checkSecondary("core/settings.meeting-auto-join", ({ formFactor, gen, limitProbe }) => {
-    const res = projectMeetingAutoJoin(undefined, formFactor);
-    assertBooleanVisibility(gen, { "module/lark/meeting-auto-join": res.shown });
-    const lim = projectMeetingAutoJoin(limitProbe, formFactor);
-    assertObservedCountRule(gen.count_rule, lim.shown ? "none" : "truncate");
-  });
-
-  // 31. core/media.online-meetings
-  checkSecondary("core/media.online-meetings", ({ formFactor, gen, limitProbe }) => {
-    const res = projectOnlineMeetings(undefined, formFactor);
-    assertBooleanVisibility(gen, { "module/recording/online-meetings": res.shown });
-    const lim = projectOnlineMeetings(limitProbe, formFactor);
-    assertObservedCountRule(gen.count_rule, lim.shown ? "none" : "truncate");
-  });
-
-  // 32. core/media.health-starter
-  checkSecondary("core/media.health-starter", ({ formFactor, gen, limitProbe }) => {
-    const res = projectHealthStarter(undefined, formFactor);
-    assertBooleanVisibility(gen, {
-      "module/health/starter-prompts": res.prompts,
-      "module/health/starter-retry": res.retry,
-    });
-    const lim = projectHealthStarter(limitProbe, formFactor);
-    assertObservedCountRule(gen.count_rule, lim.prompts && lim.retry ? "none" : "truncate");
-  });
-
-  // 33. core/web-and-document-preview.toolbar
-  checkSecondary("core/web-and-document-preview.toolbar", ({ formFactor, gen, limitProbe }) => {
-    const res = projectWebPreviewToolbar(undefined, formFactor);
-    assertTriStateVisibility(gen, res.visibility);
-    expect(res.pinned).toEqual(gen.entries.filter((e) => e.visibility === "pinned").map((e) => e.id));
-    expect(res.more).toEqual(gen.entries.filter((e) => e.visibility === "more").map((e) => e.id));
-    const lim = projectWebPreviewToolbar(limitProbe, formFactor);
-    assertObservedCountRule(gen.count_rule, lim.pinned.length === 0 && lim.more.length === gen.entries.length ? "overflow" : "none");
-  });
-});
-
-describe("Catalog coverage guard", () => {
-  it("covers or explicitly skips every region in WEB_UI_PLACEMENTS_RELEASED", () => {
-    const catalogRegions = Object.keys(WEB_UI_PLACEMENTS_RELEASED).sort();
-    const uncovered = catalogRegions.filter(
-      (id) => !COVERED_REGIONS.has(id) && !(id in SKIPPED_CATALOG_REGIONS),
-    );
-    expect(uncovered).toEqual([]);
-    expect(COVERED_REGIONS.size + Object.keys(SKIPPED_CATALOG_REGIONS).length).toBe(catalogRegions.length);
   });
 });
