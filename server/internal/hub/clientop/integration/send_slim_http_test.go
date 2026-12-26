@@ -175,7 +175,7 @@ func (m *mockSlimAssistantNode) connect(t *testing.T, baseURL string) func() {
 					Text:   text,
 					At:     time.Now().UTC(),
 					State:  proto.UndeliveredWaiting,
-					Reason: req.Code,
+					Reason: proto.UndeliveredReason(req.Code),
 				}
 				return assistantwire.KeepUndeliveredResult{Undelivered: &kept}, nil
 
@@ -407,10 +407,14 @@ func postSlimSend(t *testing.T, baseURL, sid, opID string, payload map[string]an
 
 func setupSlimHarness(t *testing.T) (baseURL, hubDSN string, mock *mockSlimAssistantNode) {
 	t.Helper()
-	hubDSN = upgradetest.FreshDatabase(t)
+	pgBase := os.Getenv("PERSONA_TEST_DATABASE_URL")
+	if pgBase == "" {
+		t.Skip("PERSONA_TEST_DATABASE_URL not set")
+	}
+	hubDSN, _ = upgradetest.Database(t, pgBase, db.HubSet)
 	seedSlimHubDB(t, hubDSN)
 	home := t.TempDir()
-	addr := upgradetest.FreeAddr(t)
+	addr := upgradetest.Address(t)
 	baseURL, _ = startSlimHub(t, home, addr, hubDSN)
 	mock = &mockSlimAssistantNode{}
 	mock.connect(t, baseURL)
