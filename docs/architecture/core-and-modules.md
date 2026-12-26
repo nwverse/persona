@@ -1014,6 +1014,22 @@ that history available to the next installation.
 
 ### How to add a module
 
+A built-in module may be added when it meets all three conditions below. They are the same for a new feature and for one
+moved out of the core. This is the only full statement of them; other documents link here.
+
+1. **A marketplace extension cannot do it.** The PR says which reason applies: it must write in the same transaction as
+   core tables; it must decide synchronously during dispatch; it must be compiled into the program; or it needs a
+   permission that is explicitly not open to extensions. A costly migration or a smaller diff is not a reason.
+2. **It can be removed.** It can be switched off at run time and left out at build time, the core does not reference it,
+   and its existing data stays readable while it is off.
+3. **Its boundary is clear.** Each dataset has exactly one writer.
+
+New business features, channels and vendor integrations still go to `extensions/<id>/` by default
+([Extension admission](../extensions/extensions.md#extension-admission)). The `internal_temp` inventory only shrinks,
+unrelated features do not go into an existing module, and the isolation rules, guards and baselines stay as they are.
+Which features are meant to move, and where, is in
+[the feature placement plan](../plans/plan-feature-placement.md).
+
 These steps move a feature of this repository into an in-tree module, and step 3 changes Core paths (the
 registration in `server/internal/modules/all`, a `module <id>` line in `schema/module-classification.txt`). To add a
 feature to a core-only install without changing Core code, write an extension instead:
