@@ -151,6 +151,7 @@ func (e *Engine) DeleteProject(slug string, now time.Time) (TrashEntry, error) {
 		return TrashEntry{}, err
 	}
 	e.unindex(KindProject, append([]string{p.Slug}, entry.Merged...))
+	st.bumpCountsVersion()
 	st.notify(KindProject, p.Slug, "metadata")
 	st.syncIndexIfRelevant()
 	return entry, nil
@@ -265,6 +266,7 @@ func (e *Engine) RestoreProject(id string) (TrashEntry, error) {
 		return TrashEntry{}, err
 	}
 	e.index(KindProject, p.Slug, p.Name, p.Tagging, p.OneLine, p.Updated)
+	st.bumpCountsVersion()
 	st.notify(KindProject, p.Slug, "metadata")
 	st.syncIndexIfRelevant()
 	return entry, nil

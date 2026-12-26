@@ -3,6 +3,9 @@ package knowledge
 import (
 	"context"
 	"errors"
+	"io/fs"
+	"os"
+	"path/filepath"
 	"sync"
 	"time"
 
@@ -14,8 +17,11 @@ import (
 // Entry counts are scanned like disk use: a request gets the latest completed snapshot in O(1) and never repeats a
 // scan that is already running. The first snapshot starts in the background; until it completes, KBStats says so
 // explicitly because its numeric fields still have their zero values and zero must not be mistaken for a real count.
+// Once ready, refreshes are driven by Store.CountsVersion() for in-process mutations and a lightweight periodic
+// 8-directory stat check for external filesystem changes, avoiding per-minute full-store rescans in steady state.
 const (
-	// kbStatsCountsEvery is how long a completed entry-count snapshot is used again.
+	// kbStatsCountsEvery is how often an unchanged entry-count snapshot checks the top-level kind directories
+	// for external filesystem additions or removals.
 	kbStatsCountsEvery = time.Minute
 	// kbStatsCountsRetry is the cooldown before retrying a failed count scan.
 	kbStatsCountsRetry = 30 * time.Second
@@ -26,12 +32,54 @@ const (
 	kbStatsCountsMaxYield = 15 * time.Second
 )
 
+var kbCountedKinds = [8]string{
+	kb.KindProject, kb.KindTopic, kb.KindChat, kb.KindPerson,
+	kb.KindDoc, kb.KindMeeting, kb.KindEvent, kb.KindRecording,
+}
+
+type kbDirStamp struct {
+	exists  bool
+	modUnix int64
+	err     bool
+}
+
+type kbKindDirsStamp [8]kbDirStamp
+
+func (a kbKindDirsStamp) matches(b kbKindDirsStamp) bool {
+	for i := range a {
+		if a[i].err || b[i].err || a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func readKBKindDirsStamp(dir string) kbKindDirsStamp {
+	var st kbKindDirsStamp
+	for i, kind := range kbCountedKinds {
+		info, err := os.Stat(filepath.Join(dir, kind))
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
+			st[i].err = true
+			continue
+		}
+		st[i] = kbDirStamp{exists: true, modUnix: info.ModTime().UnixNano()}
+	}
+	return st
+}
+
 // kbCountsSnapshot holds the latest completed entry counts. mu is held only for O(1) reads and state transitions,
 // never while scanning the store.
 type kbCountsSnapshot struct {
 	mu         sync.Mutex
+	store      *kb.Store
 	dir        string // the data directory counted
 	at         time.Time
+	checkedAt  time.Time
+	version    uint64
+	dirStamp   kbKindDirsStamp
 	counts     assistantwire.KBEntryCounts
 	ready      bool
 	refreshing bool
@@ -46,11 +94,15 @@ type kbCountsSnapshot struct {
 	maxYield  time.Duration
 }
 
-func (u *kbCountsSnapshot) staleLocked(dir string, now time.Time) bool {
-	if u.dir != dir || u.at.IsZero() || !u.ready {
+func (u *kbCountsSnapshot) dirtyLocked(store *kb.Store) bool {
+	if store == nil || u.store != store || u.dir != store.Dir || u.at.IsZero() || !u.ready {
 		return true
 	}
-	return now.Sub(u.at) >= kbStatsCountsEvery || now.Before(u.at)
+	return store.CountsVersion() != u.version
+}
+
+func (u *kbCountsSnapshot) dirCheckDueLocked(now time.Time) bool {
+	return u.checkedAt.IsZero() || now.Sub(u.checkedAt) >= kbStatsCountsEvery || now.Before(u.checkedAt)
 }
 
 func (u *kbCountsSnapshot) coolingLocked(now time.Time) bool {
@@ -60,15 +112,15 @@ func (u *kbCountsSnapshot) coolingLocked(now time.Time) bool {
 	return !u.lastBusy.IsZero() && !now.Before(u.lastBusy) && now.Sub(u.lastBusy) < kbStatsCountsBusyRetry
 }
 
-// snapshot returns the latest completed counts and whether a refresh is due. ready false means no completed count
-// exists for dir yet; the returned numeric fields are zero in that case.
-func (u *kbCountsSnapshot) snapshot(dir string, now time.Time) (counts assistantwire.KBEntryCounts, ready, needRefresh bool) {
+// snapshot returns the latest completed counts and whether a refresh or steady-state directory check is due.
+// ready false means no completed count exists for store.Dir yet; the returned numeric fields are zero in that case.
+func (u *kbCountsSnapshot) snapshot(store *kb.Store, now time.Time) (counts assistantwire.KBEntryCounts, ready, needRefresh bool) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	if u.dir == dir && u.ready {
+	if store != nil && u.dir == store.Dir && u.ready {
 		counts, ready = u.counts, true
 	}
-	needRefresh = u.staleLocked(dir, now) && !u.refreshing && !u.coolingLocked(now)
+	needRefresh = !u.refreshing && !u.coolingLocked(now) && (u.dirtyLocked(store) || u.dirCheckDueLocked(now))
 	return counts, ready, needRefresh
 }
 
@@ -92,12 +144,14 @@ func (u *kbCountsSnapshot) waitRefresh() <-chan struct{} {
 	return u.done
 }
 
-// maybeRefreshKBCounts starts at most one background count scan when the snapshot is missing or stale. It never
-// blocks the caller and returns the in-flight completion channel (or nil when no refresh is needed).
+// maybeRefreshKBCounts starts at most one background count scan when the snapshot is missing, a count-affecting
+// store mutation occurred, or a periodic top-level directory stat detects external filesystem changes. It never
+// blocks the caller on a full scan and returns the in-flight completion channel (or nil when no refresh is needed).
 func (c *Component) maybeRefreshKBCounts(parent context.Context, e *kb.Engine, now time.Time) <-chan struct{} {
 	if e == nil || e.Store == nil {
 		return nil
 	}
+	store := e.Store
 	u := &c.kbCounts
 	u.mu.Lock()
 	if u.refreshing {
@@ -105,9 +159,39 @@ func (c *Component) maybeRefreshKBCounts(parent context.Context, e *kb.Engine, n
 		u.mu.Unlock()
 		return done
 	}
-	if !u.staleLocked(e.Store.Dir, now) || u.coolingLocked(now) {
+	if u.coolingLocked(now) {
 		u.mu.Unlock()
 		return nil
+	}
+	dirty := u.dirtyLocked(store)
+	dirCheckDue := !dirty && u.dirCheckDueLocked(now)
+	if !dirty && !dirCheckDue {
+		u.mu.Unlock()
+		return nil
+	}
+	if dirCheckDue {
+		savedDir := u.dir
+		savedVer := u.version
+		savedDirStamp := u.dirStamp
+		u.mu.Unlock()
+
+		curDirStamp := readKBKindDirsStamp(savedDir)
+
+		u.mu.Lock()
+		if u.refreshing {
+			done := u.done
+			u.mu.Unlock()
+			return done
+		}
+		if u.coolingLocked(now) {
+			u.mu.Unlock()
+			return nil
+		}
+		if !u.dirtyLocked(store) && u.version == savedVer && savedDirStamp.matches(curDirStamp) {
+			u.checkedAt = now
+			u.mu.Unlock()
+			return nil
+		}
 	}
 	if parent == nil {
 		parent = context.Background()
@@ -177,6 +261,10 @@ func (c *Component) runKBCountsRefresh(
 	}
 	defer session.End()
 	wctx := heavydisk.WithSession(ctx, session)
+	// Capture the store's count version and kind-directory mtimes before scanning so any mutation
+	// landing concurrently during the scan leaves the snapshot dirty for the next refresh.
+	startVer := e.Store.CountsVersion()
+	startDirStamp := readKBKindDirsStamp(e.Store.Dir)
 	var (
 		raw map[string]int
 		err error
@@ -217,8 +305,12 @@ func (c *Component) runKBCountsRefresh(
 	counts.Total = counts.Projects + counts.Topics + counts.Chats + counts.People + counts.Docs +
 		counts.Meetings + counts.Events + counts.Recordings
 	u.mu.Lock()
+	u.store = e.Store
 	u.dir = e.Store.Dir
 	u.at = countedAt
+	u.checkedAt = countedAt
+	u.version = startVer
+	u.dirStamp = startDirStamp
 	u.counts = counts
 	u.ready = true
 	u.lastFailed = time.Time{}
