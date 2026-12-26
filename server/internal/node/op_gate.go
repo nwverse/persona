@@ -21,6 +21,7 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/node/larkgate"
 	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/shellcmd"
 	"mvdan.cc/sh/v3/syntax"
@@ -394,7 +395,7 @@ func opAnalyzeCallWords(words []string, serviceAccount bool, depth int) (calls [
 		return remaining, true
 	}
 	for {
-		for len(words) > 0 && isAssignment(words[0]) {
+		for len(words) > 0 && larkgate.IsAssignment(words[0]) {
 			if k, v, _ := strings.Cut(words[0], "="); k == opServiceAccountEnv {
 				segmentServiceAccount = v != ""
 			}
@@ -413,7 +414,7 @@ func opAnalyzeCallWords(words []string, serviceAccount bool, depth int) (calls [
 				if w == "--" {
 					break
 				}
-				isLookup, valid := isCommandLookupFlag(w)
+				isLookup, valid := larkgate.IsCommandLookupFlag(w)
 				if !valid {
 					allValid = false
 				} else if isLookup {
@@ -533,7 +534,7 @@ func opAnalyzeCallWords(words []string, serviceAccount bool, depth int) (calls [
 				words = words[1:] // the duration before the program
 			}
 		case "env":
-			for len(words) > 0 && isAssignment(words[0]) {
+			for len(words) > 0 && larkgate.IsAssignment(words[0]) {
 				if k, v, _ := strings.Cut(words[0], "="); k == opServiceAccountEnv {
 					segmentServiceAccount = v != ""
 				}

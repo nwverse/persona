@@ -14,38 +14,45 @@ import (
 
 const (
 	// Every is how often the loop pulls. The hub's own rollup is coarser than this, so nothing is missed.
-	Every = 10 * time.Minute
-	// recentRange is what steady-state pulls ask for; backfillRange is what each machine asks for until its first
-	// pull and merge succeeds in this process, to fill the week the hub still has.
+	Every         = 10 * time.Minute
 	recentRange   = "24h"
 	backfillRange = "7d"
+	// The hub's 24h series includes the current ten-minute step, so it covers
+	// only 143 complete steps before that one.
+	recentCoverage = 24*time.Hour - 10*time.Minute
 )
 
+func pullRange(last, now time.Time) string {
+	if last.IsZero() || now.Before(last) || now.Sub(last) >= recentCoverage {
+		return backfillRange
+	}
+	return recentRange
+}
+
 // Loop pulls every machine's usage into st and sends the alerts, once soon after it starts and then every `Every`,
-// until ctx ends. Each machine asks for 7 days until a pull and merge for it succeeds; later pulls for that machine
-// ask for 24 hours, which is enough to catch a minute the hub corrected. loc is the hub's time zone.
+// until ctx ends. Each machine asks for the available week on startup and after a gap too long for the 24h series.
+// loc is the hub's time zone.
 func Loop(ctx context.Context, c *hub.Client, st *store.Store, bf *budget.File, loc *time.Location, every time.Duration) {
 	if !c.Usable() {
 		return
 	}
 	t := time.NewTimer(time.Second)
 	defer t.Stop()
-	backfilled := map[string]bool{}
+	lastSuccess := map[string]time.Time{}
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.C:
 		}
-		pull(ctx, c, st, bf, loc, backfilled)
+		pull(ctx, c, st, bf, loc, lastSuccess)
 		t.Reset(every)
 	}
 }
 
-// pull reads every machine once and merges what it got, then sends the alerts. Each machine asks for backfillRange
-// until a pull and merge for it has succeeded in backfilled, and recentRange after that. A machine that fails is
-// logged and skipped; the next round tries it again. How the round ended (nothing read, or which computers failed) is reported to c for the page.
-func pull(ctx context.Context, c *hub.Client, st *store.Store, bf *budget.File, loc *time.Location, backfilled map[string]bool) {
+// pull records when each successful read started, so a slow read or save cannot mask a gap.
+// A failed read or merge leaves that machine's previous time intact for the next round.
+func pull(ctx context.Context, c *hub.Client, st *store.Store, bf *budget.File, loc *time.Location, lastSuccess map[string]time.Time) {
 	machines, err := c.Machines(ctx)
 	if err != nil {
 		log.Printf("token-usage: 读取机器列表失败：%s", hub.LogText(err))
@@ -58,11 +65,8 @@ func pull(ctx context.Context, c *hub.Client, st *store.Store, bf *budget.File, 
 		if name == "" {
 			name = m.ID
 		}
-		rng := backfillRange
-		if backfilled[m.ID] {
-			rng = recentRange
-		}
-		buckets, err := c.Pull(ctx, m.ID, rng)
+		started := time.Now().UTC() // Use wall time so time asleep counts toward the gap.
+		buckets, err := c.Pull(ctx, m.ID, pullRange(lastSuccess[m.ID], started))
 		if err != nil {
 			log.Printf("token-usage: 读取机器 %s 的用量失败：%s", m.ID, hub.LogText(err))
 			report.Failed = append(report.Failed, hub.FailedMachine{Name: name, Err: err})
@@ -73,8 +77,8 @@ func pull(ctx context.Context, c *hub.Client, st *store.Store, bf *budget.File, 
 			report.Failed = append(report.Failed, hub.FailedMachine{Name: name, Err: err})
 			continue
 		}
-		if backfilled != nil {
-			backfilled[m.ID] = true
+		if lastSuccess != nil {
+			lastSuccess[m.ID] = started
 		}
 	}
 	report.At = time.Now()

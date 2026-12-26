@@ -46,6 +46,17 @@
 - "Did not have to move" and "could not be placed" are different answers. Only the second may fall back to the
   difference in height.
 
+## With reduced motion, a new height counts only from the next frame (#42002)
+
+- `styles.css` shortens every transition to 1 ms with reduced motion, and it says so for every element. One that has no
+  transition of its own gets one on all its properties, so a height set in a commit is still the old one when a layout
+  effect measures it or scrolls by it. The scroll that keeps the reader's place was cut at the old end and stayed there.
+- What script lays out and measures in one step sets `transition: "none"` itself, on the box and on what is placed in it.
+  With the box alone, a message jumped to moved by all that the row above it grew. With the rows alone, the scroll was
+  still cut.
+- The chat's window cases ran without reduced motion, and the one that ran with it failed only on a busy machine. Run a
+  case for anything measured in a commit with reduced motion on (`e2e/ui/chat-virtual-scroll.spec.ts`).
+
 ## Saving a chat copies what is new (#39469)
 
 - A chat at work is saved for switching back about once a second. The save sent all of it (up to 2,000 items) through

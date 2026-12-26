@@ -19,7 +19,7 @@ Only the hub's existing endpoints, nothing added for this extension:
 - `GET /api/v1/machines` for the computers, and `GET /api/v1/machines/{id}/usage?range=1h|24h|7d` for each one's usage per minute, model and launcher (the `machines.read` scope).
 - `usage.gateway_accounts` for the account-pool gateways' quota, shown on the overview when the hub provides it and hidden when it does not (the `usage_gateways` permission).
 
-On startup the program pulls the last 7 days once, then the last 24 hours every 10 minutes. A bucket is one minute of one model and launcher on one machine and carries that minute's whole total, so pulling it again replaces it rather than counting it twice.
+The extension checks each computer every 10 minutes. It asks for the last 7 days on startup and normally reads the last 24 hours after that. If a computer has gone too long without a successful sync for the 24-hour window to cover the gap, the extension asks for the available week again. Other computers keep their usual schedule. Each minute's total for a model and launcher replaces the previous value, so repeated pulls do not count it twice.
 
 ## What is stored
 

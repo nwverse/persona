@@ -3831,9 +3831,12 @@ upstream name one step away. The shared rules and the server side are in `docs/a
   no effort of its own: no effort shows, as before one was set. An Agent's pill and panel do the same
   (`lib/session-models.ts` `sessionDisplayModel`: `requested_model` first, "" naming the launcher's default by the
   model it runs, the echo only from a node that sends no `requested_model`); the launcher's name stays in front.
-- **Picker rows** (`ui/model-panel/Row.tsx`): the name, a one-line description (the list's, less a gateway's "From
-  gateway"; the context size the id carries, "1M context"; else the thinking efforts it takes), and the real model id in
-  small monospace under them (the model a Default row runs; none when the id is the name but for its letters' case).
+- **Picker rows** (`ui/model-panel/Row.tsx`): at most two lines — the model name and a one-line source/description (the
+  list's, less a gateway's "From gateway"; the context size the id carries, "1M context"; else the thinking efforts it
+  takes). List rows do not render a third monospace model-id line (#42079); when the real model id differs from the
+  display name (the model a Default row runs, case-insensitively), it stays inspectable in the row/name tooltip (without
+  overriding higher-priority hints such as a block reason or description), the Customize flyout (`ui/model-panel/Flyout.tsx`),
+  and the effort column's model header tooltip (`ui/model-panel/Columns.tsx`).
   The left column sets an engine's launchers apart with a hairline, never a heading that repeats a launcher's name. The
   effort column's title is on a line of its own with the model under it; a model with levels and no recommended one
   lists **Default** first, ticked while no effort is set. The footer says **Advanced** and **By provider / By model**.

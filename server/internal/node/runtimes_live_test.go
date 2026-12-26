@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -116,7 +117,7 @@ func TestRuntimeLiveForwardSanitizeAndCleanup(t *testing.T) {
 	}
 
 	// Sanitization: negative counts clamped, whole-second timestamp gets .000Z, long verb clipped.
-	longVerb := strings.Repeat("x", maxRuntimeLiveVerbRunes+20)
+	longVerb := strings.Repeat("x", runtimereg.MaxLiveVerbRunes+20)
 	sendLive("agy-1", map[string]any{
 		"verb":        longVerb,
 		"elapsed_s":   -5,
@@ -148,8 +149,8 @@ func TestRuntimeLiveForwardSanitizeAndCleanup(t *testing.T) {
 	if evs[0].SessionID != "agy-1" || evs[0].Live == nil {
 		t.Fatalf("unexpected first event: %+v", evs[0])
 	}
-	if len([]rune(evs[0].Live.Verb)) != maxRuntimeLiveVerbRunes {
-		t.Fatalf("verb len=%d want %d", len([]rune(evs[0].Live.Verb)), maxRuntimeLiveVerbRunes)
+	if len([]rune(evs[0].Live.Verb)) != runtimereg.MaxLiveVerbRunes {
+		t.Fatalf("verb len=%d want %d", len([]rune(evs[0].Live.Verb)), runtimereg.MaxLiveVerbRunes)
 	}
 	if evs[0].Live.ElapsedS != 0 || evs[0].Live.TokensDown != 120 || !evs[0].Live.Thinking {
 		t.Fatalf("unexpected sanitized fields: %+v", evs[0].Live)

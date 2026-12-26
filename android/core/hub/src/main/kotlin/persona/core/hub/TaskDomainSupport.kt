@@ -58,6 +58,7 @@ internal data class CoreTaskRowWire(
     @SerialName("created_at") val createdAt: String? = null,
     @SerialName("updated_at") val updatedAt: String? = null,
     @SerialName("done_at") val doneAt: String? = null,
+    @SerialName("seen_at") val seenAt: String? = null,
     @SerialName("cancelled_at") val cancelledAt: String? = null,
     @SerialName("due_at") val dueAt: String? = null,
     val project: String? = null,
@@ -100,6 +101,9 @@ internal fun CoreTaskRowWire.sectionValue(previous: Todo?): TodoListSection {
 
 internal fun CoreTaskRowWire.needsBoundedDetail(previous: Todo?): Boolean {
     if (askPending == true && previous?.ask == null) return true
+    // Undo leaves updated_at alone. Older summaries also omit seen_at, so confirm a disappearing mark
+    // against the detail before clearing it, within the existing limit on detail reads.
+    if (seenAt == null && previous?.seenAt != null) return true
     if (previous == null || previous.updatedAt == updatedAt) return false
     // A changed rich row can have changed dependencies, images, plan fields or delivery state that TaskSummary does
     // not carry. Refresh a small bounded number below instead of replacing those fields with empty defaults.
@@ -133,6 +137,7 @@ internal fun CoreTaskRowWire.mergeInto(previous: Todo?, owner: String?): Todo {
         createdAt = createdAt ?: base.createdAt,
         updatedAt = updatedAt ?: base.updatedAt,
         doneAt = doneAt,
+        seenAt = seenAt ?: base.seenAt,
         cancelledAt = cancelledAt,
         doneBy = if (!closed || staleCancellation) null else base.doneBy,
         doneReason = if (!closed || staleCancellation) null else base.doneReason,
@@ -186,7 +191,7 @@ internal fun mergeCoreTaskDetail(previous: Todo?, raw: JsonObject, owner: String
         JsonCodec.encodeToJsonElement(Todo.serializer(), previous).jsonObject.toMutableMap().apply {
             // Core detail uses a different wait projection, and its omitted lifecycle/v2 scalars are authoritative.
             remove("wait")
-            for (key in listOf("done_at", "cancelled_at", "due_at", "project", "priority")) remove(key)
+            for (key in listOf("done_at", "seen_at", "cancelled_at", "due_at", "project", "priority")) remove(key)
         }
     }
     fields.remove("idle")
@@ -228,7 +233,7 @@ internal fun mergeTodoWrite(previous: Todo?, raw: JsonObject, id: String, owner:
     val fields = JsonCodec.encodeToJsonElement(Todo.serializer(), base).jsonObject.toMutableMap()
     fields.remove("wait")
     fields.remove("idle")
-    for (key in listOf("done_at", "cancelled_at", "due_at", "project", "priority")) {
+    for (key in listOf("done_at", "seen_at", "cancelled_at", "due_at", "project", "priority")) {
         // TaskWritten uses omitzero/omitempty for these authoritative scalars: absence means cleared, not "keep".
         fields.remove(key)
     }

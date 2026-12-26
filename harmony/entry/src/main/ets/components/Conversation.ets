@@ -2406,9 +2406,9 @@ export struct Conversation {
   }
   @Builder composerRound(size: number = 44, inline: boolean = false) {
     Stack() {
-      Circle().width(inline ? size * 36 / 44 : 40).height(inline ? size * 36 / 44 : 40).fill(this.roundInk())
-      if (IconActions.busy(this.dock.primaryActionKey())) LoadingProgress().width(size * 20 / 44).height(size * 20 / 44).color(this.roundSymbol())
-      else SymbolGlyph(this.dock.primaryStop() ? Symbols.stop : Symbols.send).fontSize(String(inline ? this.dock.readingSize.shellPoints : 22) + 'vp').fontWeight(FontWeight.Bold).fontColor([this.roundSymbol()])
+      Circle().width(inline ? size * 36 / 44 : 36).height(inline ? size * 36 / 44 : 36).fill(this.roundInk())
+      if (IconActions.busy(this.dock.primaryActionKey())) LoadingProgress().width(size * 18 / 44).height(size * 18 / 44).color(this.roundSymbol())
+      else SymbolGlyph(this.dock.primaryStop() ? Symbols.stop : Symbols.send).fontSize(String(inline ? this.dock.readingSize.shellPoints : 19) + 'vp').fontWeight(FontWeight.Bold).fontColor([this.roundSymbol()])
     }.width(size).height(size)
   }
   private pageToolbarSize(): number {
@@ -2610,24 +2610,29 @@ export struct Conversation {
       if (this.dock.sessionIdentity.speed && this.dock.sessionIdentity.effort) Text('·').fontSize(Tokens.caption).minFontScale(Tokens.typeMinScaleFor(Tokens.caption)).maxFontScale(Tokens.interfaceScaleFor(Tokens.caption)).fontColor(Colors.secondary)
       if (this.dock.sessionIdentity.speed) Text(this.dock.sessionIdentity.speed).fontSize(Tokens.caption).minFontScale(Tokens.typeMinScaleFor(Tokens.caption)).maxFontScale(Tokens.interfaceScaleFor(Tokens.caption)).fontColor(Colors.secondary)
         .maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis}).flexShrink(1)
-    }.constraintSize({ maxWidth:'48%' })
+    }.constraintSize({ maxWidth:'48%' }).flexShrink(1)
   }
   @Builder composerIdentity() {
     Row({space:Tokens.gap}) {
-      if (this.dock.sessionIdentity.agent) {
-        if (agentBrand(this.dock.sessionIdentity.brand)) {
-          Image(agentBrand(this.dock.sessionIdentity.brand)).width(Tokens.page).height(Tokens.page).objectFit(ImageFit.Contain)
-            .fillColor(agentBrandColor(this.dock.sessionIdentity.brand))
-            .accessibilityText(this.dock.sessionIdentity.agent)
-        } else {
-          SymbolGlyph(Symbols.agents).fontSize(String(Tokens.page) + 'vp').fontColor([Colors.teal]).accessibilityText(this.dock.sessionIdentity.agent)
+      Row({space:Tokens.fine}) {
+        if (this.dock.sessionIdentity.agent) {
+          if (agentBrand(this.dock.sessionIdentity.brand)) {
+            Image(agentBrand(this.dock.sessionIdentity.brand)).width(Tokens.page).height(Tokens.page).objectFit(ImageFit.Contain)
+              .fillColor(agentBrandColor(this.dock.sessionIdentity.brand))
+              .accessibilityText(this.dock.sessionIdentity.agent)
+          } else {
+            SymbolGlyph(Symbols.agents).fontSize(String(Tokens.page) + 'vp').fontColor([Colors.teal]).accessibilityText(this.dock.sessionIdentity.agent)
+          }
         }
-      }
-      if (this.dock.sessionIdentity.model) {
-        Text(this.dock.sessionIdentity.model).fontSize(Tokens.caption).minFontScale(Tokens.typeMinScaleFor(Tokens.caption)).maxFontScale(Tokens.interfaceScaleFor(Tokens.caption)).fontColor(Colors.secondary)
-          .maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis}).layoutWeight(1)
-      } else { Blank().layoutWeight(1) }
-      if (this.dock.sessionIdentity.effort || this.dock.sessionIdentity.speed) this.identityOptions()
+        if (this.dock.sessionIdentity.model) {
+          Text(this.dock.sessionIdentity.model).fontSize(Tokens.caption).minFontScale(Tokens.typeMinScaleFor(Tokens.caption)).maxFontScale(Tokens.interfaceScaleFor(Tokens.caption)).fontColor(Colors.secondary)
+            .maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis}).flexShrink(1)
+        }
+        if (this.dock.sessionIdentity.model && (this.dock.sessionIdentity.effort || this.dock.sessionIdentity.speed)) {
+          Text('·').fontSize(Tokens.caption).minFontScale(Tokens.typeMinScaleFor(Tokens.caption)).maxFontScale(Tokens.interfaceScaleFor(Tokens.caption)).fontColor(Colors.secondary)
+        }
+        if (this.dock.sessionIdentity.effort || this.dock.sessionIdentity.speed) this.identityOptions()
+      }.layoutWeight(1).alignItems(VerticalAlign.Center)
       if (this.dock.unifiedContextUsage || this.dock.contextWithoutWindow) {
         ContextUsagePill({
           model: this.model, active: this.active && !this.viewingHistory, usage: this.dock.unifiedContextUsage,
@@ -2982,6 +2987,7 @@ export struct Conversation {
                   Text(this.dock.composerPlaceholder()).width('100%').maxLines(1)
                     .minFontSize(String(this.dock.restingSize.promptPoints / 2) + 'vp').maxFontSize(String(this.dock.restingSize.promptPoints) + 'vp')
                     .textOverflow({overflow:TextOverflow.Ellipsis}).fontColor(Colors.tertiary)
+                    .padding({ left: Tokens.gap, right: Tokens.gap })
                     .hitTestBehavior(HitTestMode.None).accessibilityLevel('no')
                 }
               }

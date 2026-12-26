@@ -23,6 +23,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/osproc"
@@ -181,7 +182,7 @@ type runtimeHello struct {
 type runtimeConn struct {
 	serial    int
 	peer      *rpc.Peer
-	readSched runtimeReadGate // per-runtime foreground read/watch priority over bulk backfill
+	readSched runtimereg.ReadGate // per-runtime foreground read/watch priority over bulk backfill
 
 	mu sync.Mutex
 	// drop ends the connection (RuntimeHost.serve's); nil in tests that make connections by hand.
@@ -248,7 +249,7 @@ type runtimeConn struct {
 	workspaces     []runtimeWorkspace
 	workspacesSaid bool
 	// pools are its worker pools as its last runtime.pools said (runtime_pools.go).
-	pools []runtimePoolReport
+	pools []runtimereg.PoolReport
 	// daemon is its id in daemons.json when the node dialed it (daemons.go), "" for a socket runtime.
 	daemon string
 	// relayExt is the trusted extension id when this conn entered via a per-plugin runtimerelay upstream; "" for direct/daemon/bridge conns. It is node-set from the relay's grant, never from hello.

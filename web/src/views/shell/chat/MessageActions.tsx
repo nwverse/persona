@@ -14,7 +14,7 @@
 // checkbox over it (Picking.tsx PickRow, which comes with Forward to): a click anywhere on it picks it or unpicks it, the
 // tick before it; its menus and bars are off. Not picking, the row is drawn as it always was.
 import { MESSAGE_REACT, projectMessageReactions } from "../../chat/message-reaction-placements";
-import { lazy, Suspense, useContext, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useContext, useEffect, useRef, useState } from "react";
 import { withUse, wrapUseItem } from "../../../lib/ui-placement-activation";
 import { t } from "../../../i18n";
 import { clock } from "../../../lib/format";
@@ -22,7 +22,6 @@ import { sendDraft, type QuotedTask } from "../../../lib/drafts";
 import type { ForwardPick } from "../../../lib/forward";
 import { useDirectionOutlineLab } from "../../../lib/labs";
 import { addContext, newContext } from "../../../lib/links";
-import { useReactionCanWrite } from "../../../lib/message-reactions";
 import type { StarOrigin } from "../../../lib/starred-rows";
 import type { MessagePinSource } from "../../../lib/message-pins";
 import type { UserMessage } from "../../../lib/turns";
@@ -300,10 +299,19 @@ export function MessageActions({
   const picking = Boolean(picker);
   const reactions = projectMessageReactions(footerPlacements);
   const reactionSource = reactions.visible && interactive && !picking && chat?.assistant && !chat.viewingHistory ? starSource : undefined;
-  const canWriteReactions = useReactionCanWrite(reactionSource, chat?.history, chat?.sourceManager, Boolean(chat?.canCompose));
+  // The reactions under the message say whether the person can react (their code is not on the first screen). Only an open
+  // menu is drawn again for it; every other message keeps the answer for when its menu opens.
+  const reactionsWritable = useRef(false);
+  const menuShown = useRef(false);
+  const [, redrawMenu] = useState(0);
+  const noteWritable = useCallback((writable: boolean) => {
+    reactionsWritable.current = writable;
+    if (menuShown.current) redrawMenu((n) => n + 1);
+  }, []);
+  const canWriteReactions = Boolean(reactionSource) && reactionsWritable.current;
   const reactionForm = (menuClose?: () => void) => reactions.visible && reactionSource ? (
     <Suspense fallback={null}>
-      <MessageReactionForm placementId={MESSAGE_REACT} source={reactionSource} footer={footerPlacements} menuClose={menuClose} />
+      <MessageReactionForm placementId={MESSAGE_REACT} source={reactionSource} footer={footerPlacements} menuClose={menuClose} onWritable={noteWritable} />
     </Suspense>
   ) : undefined;
   // whether the bar's usage has a cost card (TurnUsage), for the words above it: undefined until the bar says
@@ -312,6 +320,7 @@ export function MessageActions({
   const PickRow = picker && pick && text.trim() ? pickParts.Row : null;
   // Right-click and the side bar's More are entries to the same overlay, never two menus.
   const [menu, setMenu] = useState<{ anchor: HTMLElement | { x: number; y: number }; more?: boolean } | null>(null);
+  menuShown.current = Boolean(menu);
   const moreAnchor = menu?.more;
   const canFork = Boolean(itemId && chat?.fork && !itemId.startsWith("line") && itemId.includes("#"));
   const canRewindHere = Boolean(isUser && messageId && !chat?.viewingHistory && chat?.rewind && ((editText ?? text).trim() || (imageOnly && chat.rewind.editInPlace)));

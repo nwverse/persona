@@ -35,6 +35,20 @@ func (c *Component) HasOwnModel(ctx context.Context, t Task) (bool, error) {
 	return def.Binding != (assistantwire.ModelBinding{}), err
 }
 
+// KeepsFollowupModel is FollowupKeepsModel for message p, as it is sent or as the queue kept it. One that can't be told
+// keeps its own.
+func (c *Component) KeepsFollowupModel(ctx context.Context, machine, sid string, p map[string]any) bool {
+	msg, ok := p["message_source"].(*proto.MessageSource)
+	if !ok && p["message_source"] != nil {
+		raw, err := json.Marshal(p["message_source"])
+		if err != nil || json.Unmarshal(raw, &msg) != nil {
+			return true
+		}
+	}
+	keep, err := c.FollowupKeepsModel(ctx, machine, sid, msg)
+	return keep || err != nil
+}
+
 // FollowupKeepsModel covers task conversations created before pick seeding. The task identifies
 // the exception to following defaults. The session supplies what actually ran, even after a task edit.
 func (c *Component) FollowupKeepsModel(ctx context.Context, machine, sid string, msg *proto.MessageSource) (bool, error) {

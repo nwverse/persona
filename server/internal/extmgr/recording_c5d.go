@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/meetingbook"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/extension/host"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
@@ -261,17 +262,25 @@ func (h *Manager) activateRecordingRun(hp *hubExtension, runID string) {
 	if onReady := h.opts.TranscriptionChanged; onReady != nil {
 		onReady()
 	}
-	runCtx, cancelRun, ok := hp.proc.BindRun(context.Background())
-	if !ok {
-		cancelRun()
+	h.closeRecordingWithRun(hp.proc, runtime, runID, generation)
+}
+
+// closeRecordingWithRun closes recording again when proc's run ends, and at once when it ended since it was checked.
+func (h *Manager) closeRecordingWithRun(proc *host.Proc, runtime *meetingbook.RecordingRuntime, runID string, generation uint64) {
+	closed := func() {
+		runtime.SetCandidateReady(runID, generation, false)
+		runtime.ClearCandidateCapture(runID, generation)
+		h.notifyRecordingRuntimeChanged()
+	}
+	runCtx, cancelRun, ok := proc.BindRun(context.Background())
+	if !ok { // cancelRun is nil
+		closed()
 		return
 	}
 	go func() {
 		defer cancelRun()
 		<-runCtx.Done()
-		runtime.SetCandidateReady(runID, generation, false)
-		runtime.ClearCandidateCapture(runID, generation)
-		h.notifyRecordingRuntimeChanged()
+		closed()
 	}()
 }
 

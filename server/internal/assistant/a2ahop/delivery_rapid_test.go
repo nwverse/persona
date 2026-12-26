@@ -397,11 +397,11 @@ func TestRapidHopRoundTripBound(t *testing.T) {
 // raises it.
 func TestHopCapPolicyPinned(t *testing.T) {
 	for _, policy := range []string{"", "guided", "model_led"} {
-		if got := autonomy.RelayMaxHops(policy, relayMaxHops); got != 3 {
+		if got := autonomy.EffectiveRelayMaxHops(policy, 0); got != 3 {
 			t.Fatalf("policy %q: default hop cap=%d, want 3", policy, got)
 		}
 	}
-	if got := autonomy.RelayMaxHops("autonomous", relayMaxHops); got != 5 {
+	if got := autonomy.EffectiveRelayMaxHops("autonomous", 0); got != 5 {
 		t.Fatalf("autonomous hop cap=%d, want 5", got)
 	}
 }
