@@ -154,7 +154,12 @@ func TestTodoWindowReopenHTTP(t *testing.T) {
 	st.closed(t, "todo_reopen")
 	st.closed(t, "todo_other")
 	const pr = "https://github.com/example/project/pull/7"
-	mustSeedSetting(t, st.PutSetting(t.Context(), db.TodoStagesKey, map[string]any{"todo_reopen": map[string]string{"stage": "review", "pr": pr}, "todo_other": map[string]string{"stage": "plan"}}))
+	// Clearing a check on reopen reads the promoted report book and writes
+	// that stage back. A restored task row alone cannot clear this marker.
+	mustSeedSetting(t, st.PutSetting(t.Context(), db.TodoStagesKey, map[string]any{
+		"todo_reopen": map[string]any{"stage": "review", "pr": pr, "check": map[string]string{"verdict": "done"}},
+		"todo_other":  map[string]string{"stage": "plan"},
+	}))
 	svc := newStopGateService(t, newStopGateHub(t), st, nil, nil)
 	counts := func(open, closed int) {
 		t.Helper()
@@ -184,7 +189,7 @@ func TestTodoWindowReopenHTTP(t *testing.T) {
 	}
 	var stages map[string]map[string]any
 	mustSeedSetting(t, st.TodoStagesByID(t.Context(), []string{"todo_reopen", "todo_other"}, &stages))
-	if stages["todo_reopen"]["pr"] != pr || stages["todo_other"]["stage"] != "plan" {
+	if stages["todo_reopen"]["check"] != nil || stages["todo_reopen"]["pr"] != pr || stages["todo_other"]["stage"] != "plan" {
 		t.Fatal("lost stages", stages)
 	}
 }

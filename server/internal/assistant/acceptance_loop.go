@@ -146,7 +146,7 @@ func (s *Service) finishAskSweepLocked(ctx context.Context, id string, found boo
 	if !found {
 		delete(b.asks, id)
 		s.saveAcceptLocked(ctx)
-	} else if s.currentStore() == nil {
+	} else if !s.todos.window.Enabled() && s.currentStore() == nil {
 		delete(b.asks, id)
 	}
 	b.mu.Unlock()
