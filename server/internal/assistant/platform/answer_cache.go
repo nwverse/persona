@@ -179,6 +179,17 @@ func (c *AnswerCache[T]) Kept(now time.Time, key string) (val T, ok bool) {
 	return entry.val, true
 }
 
+// Since is when key's answer came, while it is fresh.
+func (c *AnswerCache[T]) Since(now time.Time, key string) (at time.Time, ok bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry, ok := c.entries[key]
+	if !ok || !now.Before(entry.exp) {
+		return time.Time{}, false
+	}
+	return entry.exp.Add(-AnswerTTL), true
+}
+
 // Alias records alias under key's kept answer, without extending its time.
 func (c *AnswerCache[T]) Alias(now time.Time, key, alias string) {
 	c.mu.Lock()

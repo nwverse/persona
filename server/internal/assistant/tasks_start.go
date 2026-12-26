@@ -176,23 +176,19 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 		}
 	}
 	supervisors := make([]string, len(p.Tasks))
-	checked, news := ctx, make([]*repoNews, len(p.Tasks)) // the review's context, not longer than a card may take
+	checked, silent := ctx, func(PlanTask) bool { return false } // the review's context, not longer than a card may take
 	if opts.permissions != nil {
 		if !ownerStarts(ctx) || automatic != nil {
 			return nil, planInvalid{i18n.Err("assistant-tasks.review_permissions")}
 		}
 		checked = s.tasks.checks.Start(ctx, s.cardChoices(ctx, p, edits, opts))
-		news = s.askReposAhead(ctx, checked, p.Tasks, edits)
-		if err := s.confirmPlanPermissions(checked, p, edits, &opts); err != nil {
+		silent = s.askReposAhead(platform.Unhurried(checked), p.Tasks, edits)
+		again := permconfirm.NewAgain(ctx, s.logf)
+		if err := s.confirmPlanPermissions(again.In(checked), p, edits, &opts); err != nil {
 			return nil, err
 		}
-		for i, n := range news {
-			if n == nil || opts.excluded[i] || slices.Contains(opts.skipIndices, i) {
-				continue
-			}
-			if <-n.done; n.changed {
-				return nil, s.planChanged(permconfirm.SettlingFolder(checked), id, edits, opts)
-			}
+		if again.Changed() {
+			return nil, s.planChanged(permconfirm.SettlingFolder(checked), id, edits, opts)
 		}
 	} else {
 		for i := range min(len(edits), len(p.Tasks)) {
@@ -336,7 +332,7 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 			if err := s.resolveTaskWorkspace(folder, &p.Tasks[i]); err != nil {
 				return nil, planInvalid{err}
 			}
-			if repoSilent(news[i], p.Tasks[i]) {
+			if silent(p.Tasks[i]) {
 				platform.PassOver(folder, p.Tasks[i].Machine)
 			}
 			s.resolveTaskRepo(folder, &p.Tasks[i]) // where it runs after the card's edits (its workspace, not the plan's cwd)

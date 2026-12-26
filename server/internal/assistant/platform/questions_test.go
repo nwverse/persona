@@ -263,31 +263,40 @@ func TestHowLongAnAnswerServes(t *testing.T) {
 	}
 }
 
-// A kept answer can be told and dropped, and then the question goes out again.
-func TestForgettingAKeptAnswer(t *testing.T) {
+// Whoever is about to go by a kept answer can see when it came, and put a new one in its place.
+func TestRenewingAKeptAnswer(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c := &computers{after: map[string]time.Duration{"box": time.Second}}
 		var q Questions
 		ctx, params := WithQuestions(t.Context(), &q, time.Minute, 0), map[string]any{"a": 1}
-		told := func(want bool) {
+		told := func(want time.Time) {
 			t.Helper()
-			if Kept(ctx, "box", folder, params) != want || Kept(ctx, "box", folder, nil) || Kept(t.Context(), "box", folder, params) {
-				t.Errorf("kept is not %t", want)
+			if at, ok := Kept(ctx, "box", folder, params); !at.Equal(want) || ok == want.IsZero() {
+				t.Errorf("kept from %s, want %s", at, want)
+			}
+			if _, ok := Kept(ctx, "box", folder, nil); ok {
+				t.Error("another question")
+			}
+			if _, ok := Kept(t.Context(), "box", folder, params); ok {
+				t.Error("in no check")
 			}
 		}
-		told(false)
+		told(time.Time{})
 		go func() { _, _ = c.question(ctx, "box", folder) }()
 		synctest.Wait()
-		told(false) // it is on its way
+		told(time.Time{}) // it is on its way
 		synctest.Sleep(time.Second)
-		told(true)
-		Forget(ctx, "box", folder, params)
-		told(false)
-		if _, err := c.question(ctx, "box", folder); err != nil || c.asked.Load() != 2 {
-			t.Errorf("%v, asked %d times", err, c.asked.Load())
+		came := time.Now()
+		synctest.Sleep(time.Second)
+		told(came)
+		Renew(ctx, "box", folder, params, "another")
+		told(time.Now())
+		if got, err := c.question(ctx, "box", folder); err != nil || got != "another" || c.asked.Load() != 1 {
+			t.Errorf("%q, %v, asked %d times", got, err, c.asked.Load())
 		}
 		synctest.Sleep(answerKept)
-		told(false)
+		told(time.Time{})
+		Renew(t.Context(), "box", folder, params, "in no check")
 	})
 }
 

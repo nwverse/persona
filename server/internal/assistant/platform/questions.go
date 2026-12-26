@@ -47,7 +47,7 @@ func timed(method string) bool {
 
 // shared: everyone who asks the same in a card's checks gets one answer, for answerKept. It says how a computer is set up.
 // Its launchers and their models are asked for again before that when the assistant hears that they changed (AsOf). Which
-// repository a folder is in it does not hear of, so a start asks that once more beside its check (Kept, Forget). The
+// repository a folder is in it does not hear of, so a start asks that once more beside its check (Kept, Renew). The
 // scratch folder is the task's own. All that decides which worktree a task gets or is confirmed for (git.status,
 // worktree.prepare, the naming) is asked each time, and so are Claude Code's settings.
 func shared(method string) bool {
@@ -316,33 +316,38 @@ func questionKey(ctx context.Context, machine, method string, body []byte) strin
 	return machine + "\x00" + method + "\x00" + string(body) + "\x00" + revision
 }
 
-// Kept: the check that ctx belongs to has an answer to this question from before, and will not ask it. Forget drops it.
-func Kept(ctx context.Context, machine, method string, params any) bool {
-	return kept(ctx, machine, method, params, false)
-}
-
-// Forget drops the answer that Kept speaks of, because it does not hold any more.
-func Forget(ctx context.Context, machine, method string, params any) {
-	kept(ctx, machine, method, params, true)
-}
-
-func kept(ctx context.Context, machine, method string, params any, forget bool) bool {
+// Kept: the check that ctx belongs to has an answer to this question from before, and will not ask it. at is when it came.
+func Kept(ctx context.Context, machine, method string, params any) (at time.Time, ok bool) {
 	q, _ := ctx.Value(questionsKey{}).(*Questions)
 	body, err := json.Marshal(params)
 	if q == nil || err != nil {
-		return false
+		return time.Time{}, false
 	}
-	key := questionKey(ctx, machine, method, body)
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	it := q.sent[key]
+	it := q.sent[questionKey(ctx, machine, method, body)]
 	if it == nil || !it.over() || time.Since(it.at) >= answerKept {
-		return false
+		return time.Time{}, false
 	}
-	if forget {
-		delete(q.sent, key)
+	return it.at, true
+}
+
+// Renew keeps answer, which has just come, in place of the one that Kept speaks of.
+func Renew(ctx context.Context, machine, method string, params, answer any) {
+	q, _ := ctx.Value(questionsKey{}).(*Questions)
+	body, err := json.Marshal(params)
+	raw, bad := json.Marshal(answer)
+	if q == nil || err != nil || bad != nil {
+		return
 	}
-	return true
+	it := &question{done: make(chan struct{}), raw: raw, at: time.Now()}
+	close(it.done)
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.sent == nil {
+		q.sent = map[string]*question{}
+	}
+	q.sent[questionKey(ctx, machine, method, body)] = it
 }
 
 func (q *Questions) send(ctx context.Context, key string, it *question, machine, method string, params any, ask func(context.Context, string, string, any, any) error) {
