@@ -53,23 +53,19 @@ function partitionAgentsRegion(
   const allShown = region.items.filter((e) => e.visibility !== "hidden" || showHidden);
   const limit = region.limit;
   const protectedShown = allShown.filter((e) => e.item.hostProtected);
-  const optionalShown = allShown.filter((e) => !e.item.hostProtected);
-  // Only pinned actions spend the exposed-prefix budget, matching projectAgentsDirectory.
+  const exemptShown = region.region.id === DIR_REGION
+    ? allShown.filter((e) => !e.item.hostProtected && e.visibility === "pinned" && DIR_LIMIT_EXEMPT_IDS.has(e.item.id))
+    : [];
+  const optionalShown = allShown.filter((e) => !e.item.hostProtected && !exemptShown.includes(e));
+  // Only non-exempt pinned actions spend the exposed-prefix budget, matching projectAgentsDirectory (#42331).
   // Entries explicitly in More keep their own visibility and never crowd out a pinned item;
-  // an explicit zero (unlike an absent limit) spills the whole pinned prefix, except
-  // limit-exempt controls such as `directory-terminal-history` which never collapse under limit.
+  // an explicit zero (unlike an absent limit) spills the whole pinned prefix, while
+  // `directory-terminal-history` neither collapses under limit nor spends a limit slot.
   let pinnedSeen = 0;
   const exposedOptional = optionalShown.filter((entry) => {
     if (entry.visibility !== "pinned") return true;
     return limit === undefined || pinnedSeen++ < limit;
   });
-  if (region.region.id === DIR_REGION) {
-    for (const entry of optionalShown) {
-      if (entry.visibility === "pinned" && DIR_LIMIT_EXEMPT_IDS.has(entry.item.id) && !exposedOptional.includes(entry)) {
-        exposedOptional.push(entry);
-      }
-    }
-  }
   const overflowCount = limit === undefined
     ? 0
     : optionalShown.filter((e) => e.visibility === "pinned").length
@@ -78,10 +74,11 @@ function partitionAgentsRegion(
   const exposed: ResolvedWorkbenchItem[] = [...protectedShown];
   const spilled: ResolvedWorkbenchItem[] = [];
   const more: ResolvedWorkbenchItem[] = [];
-  for (const entry of optionalShown) {
+  for (const entry of allShown) {
+    if (entry.item.hostProtected) continue;
     if (entry.visibility === "more") {
       more.push(entry);
-    } else if (exposedOptional.includes(entry)) {
+    } else if (exemptShown.includes(entry) || exposedOptional.includes(entry)) {
       exposed.push(entry);
     } else {
       spilled.push(entry);

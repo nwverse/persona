@@ -804,7 +804,7 @@ describe("Toolbar limit overflow parity across secondary scenes", () => {
     expect(host.querySelector(`[data-uil-slot="${overviewRegionId}"]`)?.textContent).not.toContain("+");
   });
 
-  it("keeps directory-terminal-history visible in AgentsScene at limit 0 and preserves projectAgentsDirectory counting, while explicit hidden hides it", () => {
+  it("keeps directory-terminal-history visible in AgentsScene without spending a limit slot, while explicit hidden hides it", () => {
     const onSelectZone = vi.fn();
     const onSelectItem = vi.fn();
     const render = (node: ReactElement) => act(() => root.render(node));
@@ -832,17 +832,41 @@ describe("Toolbar limit overflow parity across secondary scenes", () => {
     expect(host.querySelector('[data-ui-placement="core/agents.directory-filters"]')).toBeNull();
     expect(host.querySelector('[data-testid="uil-agents-dir-more"]')?.textContent).toContain("+2");
 
-    // 2. Limit 1 keeps the first pinned item plus directory-terminal-history (which never spills past limit),
-    //    matching projectAgentsDirectory (#42371) counting rules for the remaining items.
-    const oneRegions = withVisibility(buildRegions(agentsRegionId, [], "regular", 1), agentsRegionId, [
+    // 2. Wide limit 5 with directory-terminal-history reordered ahead of other pinned items:
+    //    terminal-history does not spend a slot, so all 5 non-exempt pinned controls (including New Agent)
+    //    and terminal-history stay exposed, and only the 6th non-exempt pinned item spills (+1).
+    const baseFive = buildRegions(agentsRegionId, [
+      { id: "core/agents.directory-terminal-history", visibility: "pinned" },
       { id: "core/agents.directory-search", visibility: "pinned" },
       { id: "core/agents.directory-filters", visibility: "pinned" },
-      { id: "core/agents.directory-terminal-history", visibility: "pinned" },
-    ], 1);
+      { id: "core/agents.directory-grouping", visibility: "pinned" },
+      { id: "core/agents.directory-sort", visibility: "pinned" },
+      { id: "core/agents.directory-new-agent", visibility: "pinned" },
+      { id: "core/agents.directory-new-in-group", visibility: "pinned" },
+    ], "regular", 5);
+    const fiveRegion = baseFive.get(agentsRegionId)!;
+    const fiveOrderedIds = [
+      "core/agents.directory-terminal-history",
+      "core/agents.directory-search",
+      "core/agents.directory-filters",
+      "core/agents.directory-grouping",
+      "core/agents.directory-sort",
+      "core/agents.directory-new-agent",
+      "core/agents.directory-new-in-group",
+    ];
+    const fiveById = new Map<string, (typeof fiveRegion.items)[number]>(
+      fiveRegion.items.map((entry) => [entry.item.id, entry]),
+    );
+    const fiveRegions = new Map(baseFive);
+    fiveRegions.set(agentsRegionId, {
+      ...fiveRegion,
+      limit: 5,
+      items: fiveOrderedIds.map((id) => ({ ...fiveById.get(id)!, visibility: "pinned" as const })),
+    });
     render(
       <AgentsScene
         formFactor="regular"
-        regionsById={oneRegions}
+        regionsById={fiveRegions}
         activeRegionId={agentsRegionId}
         focusedItemId={null}
         showHidden={false}
@@ -850,9 +874,9 @@ describe("Toolbar limit overflow parity across secondary scenes", () => {
         onSelectItem={onSelectItem}
       />,
     );
-    expect(host.querySelector('[data-ui-placement="core/agents.directory-search"]')).not.toBeNull();
     expect(host.querySelector('[data-ui-placement="core/agents.directory-terminal-history"]')).not.toBeNull();
-    expect(host.querySelector('[data-ui-placement="core/agents.directory-filters"]')).toBeNull();
+    expect(host.querySelector('[data-ui-placement="core/agents.directory-new-agent"]')).not.toBeNull();
+    expect(host.querySelector('[data-ui-placement="core/agents.directory-new-in-group"]')).toBeNull();
     expect(host.querySelector('[data-testid="uil-agents-dir-more"]')?.textContent).toContain("+1");
 
     // 3. Explicit hidden still hides directory-terminal-history.
