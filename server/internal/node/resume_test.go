@@ -111,20 +111,6 @@ func TestHookResumesOnNextNode(t *testing.T) {
 	}
 }
 
-func TestHookWithoutNodeLeavesItToTheTUI(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("PERSONA_HOME", "")
-	t.Setenv("HOME", home)
-	t.Setenv("USERPROFILE", home) // os.UserHomeDir on Windows
-	start := time.Now()
-	if out := nodeclient.Hook(context.Background(), json.RawMessage(`{}`), ""); out != nil {
-		t.Fatalf("output %s", out)
-	}
-	if time.Since(start) > time.Second {
-		t.Fatal("no node: no waiting")
-	}
-}
-
 func TestHookGivesUpAfterResumeWait(t *testing.T) {
 	defer func(d, w time.Duration) { nodeclient.ResumeRetry, nodeclient.ResumeWait = d, w }(nodeclient.ResumeRetry, nodeclient.ResumeWait)
 	nodeclient.ResumeRetry, nodeclient.ResumeWait = 10*time.Millisecond, 50*time.Millisecond

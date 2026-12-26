@@ -1,7 +1,13 @@
-# Assistant (the "Persona" tab, formerly "Chat")
+<a id="assistant-the-persona-tab-formerly-chat"></a>
+# Assistant
 
-Persona in the "Persona" tab is Claude Code running **headlessly** in `~/.persona/assistant` on the hub machine (`claude -p` + stream-json; see
-`docs/integrations/claude-integration.md` ("Headless assistant")). A Codex launcher uses `codex app-server` instead ("Codex" below); a launcher for an assistant-capable Agent runtime (DSH) runs in that runtime ("Agent runtime (DSH)" below). This doc covers what it can do, how it works, and the trade-offs behind its design; what it lacked before the 2026-10-26 capability upgrade is in `docs/archive/assistant/assistant-records.md`.
+The **Assistant** view opens the main conversation. The assistant manager coordinates it with the
+[computer running the conversation](#assistant-machine-authorization). The configured launcher determines
+the runtime. Claude Code uses
+[headless mode](../integrations/claude-integration.md) (`claude -p` with stream-json), Codex uses
+[app-server](../integrations/codex-app-server.md), and an assistant-capable runtime such as
+[DSH](../integrations/dsh.md) uses its own integration. See the [earlier capability record](../archive/assistant/assistant-records.md)
+for the state before the October 2026 upgrade.
 
 ## Scoped outward messages (#9762)
 
@@ -1037,13 +1043,10 @@ Rules for the hub-made one:
 
 ## Side chats
 
-Assistant side questions may explicitly relay a concise handover to their recorded source with `conversation_send` and `wake: true`, on user request or when the source clearly needs to take over. The relay preserves the side sender and wakes the source through the ordinary conversation relay flow. Other side messages stay private to the side; the existing Send to main chat button remains available.
-
-The owner can ask a question beside an assistant chat (the main chat, a direction's lead, an ordinary chat) without
-interrupting it: **Ask on the side…** in the chat's menu opens a side chat that knows the chat and answers in the chat's
-Side sessions panel. The chat itself is untouched: nothing is written to its transcript, a turn it is running goes on,
-and its compaction, follow-ups, unread marks and counts do not change. The wire and the node's part are in
-[protocol.md](../protocol/protocol.md) "Assistant side chats"; this is the assistant's part.
+Choose **Ask on the side…** in the main chat, a direction lead's chat or an ordinary chat. The side session
+answers in its own panel. Opening it leaves the original turn, transcript, compaction, follow-ups and unread counts
+untouched. Messages stay in the side session unless the owner uses **Send to main chat** or the side assistant
+[explicitly relays a handover](../protocol/protocol.md#assistant-side-chats-assistant_aside) to its source.
 
 - **Same permissions, read-only by default.** A side inherits its source's launcher, model, effort, configuration
   directory and permission mode. Claude uses the same built-ins and configured MCP servers; Codex uses the same
@@ -1076,7 +1079,7 @@ and its compaction, follow-ups, unread marks and counts do not change. The wire 
 Prompts live in `server/internal/prompts/assistant/` (`docs/assistant/prompts.md`): CLAUDE.md is `claude_md.md`, snapshots `snapshot.md` (main-chat sentence in `context.md`), due-task messages `task_run.md`, default morning briefing / evening review `routine_*.md`.
 
 
-- **Main chat**: the first chat becomes main chat (assistant settings `assistant.main`), opened by default in the Persona tab. Snapshot begins "This is the main chat"; prompts require continuing prior work.
+- **Main chat**: the first chat becomes main chat (assistant settings `assistant.main`), opened by default in Assistant. Snapshot begins "This is the main chat"; prompts require continuing prior work.
   node offline lists only the latest 80 sessions within 7 days; on a busy machine, a main chat quiet for two days was crowded out, removing "Main chat" from the sidebar (2026-11-01).
   The assistant reports these sessions in profile `keep`; its device layer (hub before 2026-11-04) supplies `node.configure` with `keep_sessions` on node connection and changes, listing them regardless of age.
   Handoffs from other pages (Agents long-press "Hand to Persona", knowledge "Ask Persona") enter main chat as `<persona-context>`.
@@ -3406,17 +3409,22 @@ Assistant MCP tools (`assistant/conversations.go`, descriptions `prompts/mcp/ass
   strip works as in an Agent chat: take back to edit, delete and move withdraw them (`cancel_async_message`, the moved ones written again in
   the new order, never one that went in meanwhile), and Send now is Claude Code's own (`interrupt` with `send_now`). A Codex chat has no
   queue (`turn/steer`).
-  - **Loop prevention**: each chat tracks the current message's hops from the user's input (user 0, a request +1, expires after 1 hour); don't send beyond 3 hops.
+  - **Loop prevention**. Each chat tracks hops from the owner's input for one hour. The owner's message starts at 0.
+    The default limit is 3 hops, or 5 under autonomous orchestration. Owners can use `persona_settings` to read the effective
+    limit with `{"action":"get","key":"assistant.relay_max_hops"}` or request a change with
+    `{"action":"set","key":"assistant.relay_max_hops","value":4}`. The manager accepts integers from 1 through 10,
+    matching the upper bound for rework rounds. Set `value` to `"default"` to follow the current policy again.
+    Once approved, an explicit value overrides either policy, even if it equals today's default. The manager saves it in
+    the Assistant profile and uses it for subsequent conversation and A2A checks and relay prompts without clearing hop history.
     A hop is a request, not a message (#7391, `hopLocked`): a chat's first message back to the chat whose request it works on is the answer and keeps
     that hop; a second message back, a message to a third chat, the message after an answer and `conversation_new` cost one. An answer to a question
-    of its own leaves the answer it owes free. So a main chat that hands work to others goes back and forth with each of them three times
-    (main → worker at hop 1, its answer at 1, … the third request and its answer at 3); counting every message refused the worker's second answer
-    (hop 4). Two chats that keep writing to each other still stop after 2 × 3 messages however slowly they write, which the rate limit alone would not do.
+    of its own leaves the answer it owes free. Two peers exchanging requests and replies can send up to twice the hop limit
+    in messages (six at the usual default). The separate hourly round-trip guard can stop them earlier.
     Per chat, at most 20 sends to the same target and 30 total within 10 minutes, a cost cap only (memory only, reset on hub restart). User messages reset hops to 0.
   - **The main chat dispatches** (#10099, `relayAllowedOn`): the limits above guard against loops (per pair), spread (hops) and fan-out (per
     sender); none of them should leave the owner's dispatch center stuck. So a request from the main chat is never refused for its hop: past
-    3 it goes at hop 3, where the receiver may answer it but sends nothing further. Requests *to* the main chat cost hops as before, so a
-    leader can't keep the main chat going (leader ↔ main still stops after 2 × 3 messages). The main chat's sends to its leader chats count
+    the limit it goes at the last allowed hop, where the receiver may answer it but sends nothing further. Requests *to* the main chat
+    still cost hops, so a leader can't keep the main chat going. The main chat's sends to its leader chats count
     per pair (20 per leader in 10 minutes) but not against its 30-per-sender cap, which stays for every other target.
   - **Rates queue, loops are round trips, the owner's words are free** (#10400, `relayAdmit`). A fixed 3 per pair in 10 minutes refused
     one-way traffic (the main chat forwarding the owner's requests one after another) while a slow ping-pong never tripped it. Now:

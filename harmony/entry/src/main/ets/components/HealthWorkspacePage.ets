@@ -19,6 +19,8 @@ import { HealthReadOnlyHistorySection } from './health/HealthReadOnlyHistorySect
 import { HealthSyncSettingsCard } from './health/HealthSyncSettingsCard';
 import { PhoneDictationControl } from './PhoneDictationControl';
 import { PhoneStyle } from '../design/PhoneStyle';
+import { Symbols } from '../design/Symbols';
+import { SmoothstepScrim } from './EdgeFade';
 import { Motion } from '../design/Motion';
 import { PhoneOutlineIcon } from '../design/PhoneOutlineIcon';
 import { Haptics } from '../platform/Haptics';
@@ -319,7 +321,7 @@ export struct HealthWorkspacePage {
   @Builder memorySection() {
     Column({ space: Tokens.gap }) {
       Text(tr('health_memory')).fontSize(Tokens.typeSize('cardTitle', this.listCompact())).minFontScale(Tokens.typeMinScale('cardTitle')).maxFontScale(Tokens.typeMaxScale('cardTitle')).fontWeight(600).fontColor(Colors.ink).width('100%')
-      if (this.workspace.loading && !this.workspace.memories.length) LoadingProgress().width(Tokens.touch).height(Tokens.touch)
+      if (this.workspace.loading && !this.workspace.memories.length) LoadingProgress().width(20).height(20).color(Colors.secondary)
       else if (!this.workspace.memoryEntries().length && !this.workspace.indexMemory()) Text(tr('health_no_memory'))
         .fontSize(Tokens.typeSize('secondary', this.listCompact())).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor($r('sys.color.font_secondary')).width('100%')
       ForEach(this.memoryRowBindings, (binding: BoundRow<HealthMemoryFile>) => Button({ type: ButtonType.Normal }) { Row({ space: Tokens.inset }) { Text(binding.value.name).fontSize(Tokens.typeSize('bodyUi', this.listCompact())).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi')).fontColor(Colors.ink).layoutWeight(1); SymbolGlyph($r('sys.symbol.chevron_right')).fontSize('14vp').fontColor([Colors.secondary]) }.width('100%').constraintSize({ minHeight: Tokens.touch }) }.buttonStyle(ButtonStyleMode.TEXTUAL).backgroundColor(Color.Transparent).padding({ left: Tokens.page, right: Tokens.page }).width('100%')
@@ -337,7 +339,7 @@ export struct HealthWorkspacePage {
   @Builder reportsSection() {
     Column({ space: Tokens.gap }) {
       Text(tr('health_checkup_reports')).fontSize(Tokens.typeSize('cardTitle', this.listCompact())).minFontScale(Tokens.typeMinScale('cardTitle')).maxFontScale(Tokens.typeMaxScale('cardTitle')).fontWeight(600).fontColor(Colors.ink).width('100%')
-      if (this.workspace.loading && !this.workspace.reports.length) LoadingProgress().width(Tokens.touch).height(Tokens.touch)
+      if (this.workspace.loading && !this.workspace.reports.length) LoadingProgress().width(20).height(20).color(Colors.secondary)
       else if (!this.workspace.reports.length && !this.workspace.error) Text(tr('health_no_reports'))
         .fontSize(Tokens.typeSize('secondary', this.listCompact())).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor($r('sys.color.font_secondary')).width('100%')
       ForEach(this.reportRowBindings, (binding: BoundRow<HealthReport>) => {
@@ -377,9 +379,12 @@ export struct HealthWorkspacePage {
           PhoneOutlineIcon({name:'sparkles',iconScale:PhoneStyle.formSize(1,4/3,this.environment.fontScale),color:this.reportTint()})
         }
       }.width(PhoneStyle.formSize(24,32,this.environment.fontScale))
-      Text(tr(key)).fontSize(Tokens.typeSize('cardTitle', this.listCompact())).minFontScale(Tokens.typeMinScale('cardTitle')).maxFontScale(Tokens.typeMaxScale('cardTitle')).fontColor(upload ? this.reportTint() : Colors.ink)
-        .layoutWeight(1).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
-    }.width('100%').padding({left:20,right:20})
+      Text(tr(key)).fontSize(Tokens.typeSize('cardTitle', this.listCompact())).minFontScale(Tokens.typeMinScale('cardTitle')).maxFontScale(Tokens.typeMaxScale('cardTitle')).fontColor(Colors.ink)
+        .layoutWeight(1).maxLines(2).textOverflow({overflow:TextOverflow.Ellipsis})
+      if (upload) {
+        SymbolGlyph(Symbols.expand).fontSize('12vp').fontColor([Colors.tertiary]).flexShrink(0).accessibilityLevel('no')
+      }
+    }.width('100%').padding({left:20,right:20,top:10,bottom:10}).alignItems(VerticalAlign.Center)
   }
 
   @Builder suggestionDivider(key: string) {
@@ -404,7 +409,7 @@ export struct HealthWorkspacePage {
           .minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
           .fontColor(Colors.secondary).width('100%').padding({left:20,right:20})
         if (this.pickerBusy || this.workspace.reportUploadState === 'sending') Row({space:Tokens.gap}) {
-          LoadingProgress().width(Tokens.touch).height(Tokens.touch)
+          LoadingProgress().width(20).height(20).color(Colors.secondary)
           Text(tr('health_report_uploading')).fontSize(Tokens.typeSize('secondary', this.listCompact()))
             .minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor(Colors.secondary)
         }.width('100%').padding({left:20,right:20})
@@ -453,6 +458,18 @@ export struct HealthWorkspacePage {
       .shadow(PhoneStyle.cardElevation(this.environment.dark)).id('health.privacy')
   }
 
+  @Builder healthBottomScrim() {
+    if (!Colors.stylePage) {
+      SmoothstepScrim({
+        edge: 'bottom',
+        color: Colors.grouped,
+        scrimHeight: 20,
+        solidFraction: 0.1,
+        identity: 'health.composer.scrim'
+      })
+    }
+  }
+
   @Builder home() {
     Refresh({ refreshing: $$this.refreshing }) {
     Scroll() {
@@ -489,14 +506,14 @@ export struct HealthWorkspacePage {
           this.healthSettingsEntrySection()
           this.privacy()
         }
-      }.padding({left:this.healthSidePadding(),right:this.healthSidePadding(),bottom:Tokens.page,top:PhoneStyle.formSize(4,0,this.environment.fontScale)})
+      }.padding({left:this.healthSidePadding(),right:this.healthSidePadding(),bottom:Tokens.spaceXl,top:PhoneStyle.formSize(4,0,this.environment.fontScale)})
         .width('100%').alignItems(HorizontalAlign.Start)
-    }.scrollable(ScrollDirection.Vertical).scrollBar(BarState.Auto).height('100%').width('100%')
+    }.scrollable(ScrollDirection.Vertical).scrollBar(BarState.Off).height('100%').width('100%')
     }.layoutWeight(1).width('100%').onRefreshing(() => {
       this.refreshing = true;
       (this.model.connected ? this.workspace.refresh().catch(() => undefined) : Promise.resolve())
         .finally(() => { this.refreshing = false; });
-    })
+    }).overlay(this.healthBottomScrim(), { align: Alignment.Bottom })
   }
 
   private draftOwner(): string {

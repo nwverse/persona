@@ -140,11 +140,11 @@ func (s *Service) projectTodoReads(ctx context.Context, list []listedTodo, now t
 	b.mu.Unlock()
 	manager, lang := s.taskManagerID(), string(i18n.From(ctx).Or(s.lang(ctx)))
 	visitTask := func(i int, view assistantwire.TodoSummary, wait *assistantwire.TodoWait, _ string, blocker assistantwire.TodoBlockerID) {
-		task := taskview.Summary(manager, &facts[i], view, wait, blocker != "")
+		task := taskview.SummaryAt(manager, &facts[i], view, wait, blocker != "", now)
 		task.RolePipeline = rolepipeline.ReconciledSummaryIn(p.tasks[i].summary.RolePipeline, view, wait, lang)
 		taskview.ApplyPipelineAttention(&task, task.RolePipeline)
 		task.Wait = taskview.NameBlockedBy(task.Wait, list[i].ActiveBlockers, nil)
-		p.tasks[i].summary, p.tasks[i].view, p.tasks[i].wait, p.tasks[i].nextChangeAt = task, view, wait, view.NextChangeAt
+		p.tasks[i].summary, p.tasks[i].view, p.tasks[i].wait, p.tasks[i].nextChangeAt = task, view, wait, projection.NextChangeBoundary(view.NextChangeAt, &facts[i], now)
 	}
 	projection.VisitReadRows(facts, now, legacy, func(i int, view assistantwire.TodoSummary, wait *assistantwire.TodoWait, section string, blocker assistantwire.TodoBlockerID) {
 		list[i].RolePipeline = rolepipeline.ReconciledSummaryIn(list[i].RolePipeline, view, wait, lang)
@@ -699,7 +699,9 @@ func (s *Service) todoRunsForRows(ctx context.Context, list []listedTodo) todoRu
 	}
 	runs := s.readTodoRunInputs(ctx, want)
 	if len(want) != 0 {
-		observeTodoListInput(ctx, runs, func(ctx context.Context) todoRunInputs { return s.readTodoRunInputs(ctx, want) })
+		observeTodoListInput(ctx, todolist.RunInputsDigest(ctx, runs.sessions, runs.failed, runs.cards), todolist.RunInputsDigestOf(func(ctx context.Context) todoRunInputs { return s.readTodoRunInputs(ctx, want) }, func(r todoRunInputs) (map[[2]string]proto.Session, map[string]bool, map[[2]string][]proto.Interaction) {
+			return r.sessions, r.failed, r.cards
+		}))
 	}
 	return runs
 }
@@ -911,7 +913,7 @@ func projectionFacts(t listedTodo, sessions map[[2]string]proto.Session, loc *ti
 		CancelledAt: t.CancelledAt, CancelledReason: t.CancelledReason, DirectCancel: t.directCancel, Quiet: t.Quiet, PRURL: t.PRURL, WaitingKind: t.WaitingKind,
 		Phase: t.Phase, WaitState: t.WaitState, RuntimeAt: t.runtimeAt, ObservedDeploymentWait: t.observedDeploymentWait(),
 		DueAt: t.DueAt, DueDate: t.DueDate, Priority: t.Priority, OwnerRequested: t.OwnerRequested, OwnerPriorityOverride: t.OwnerPriorityOverride, Project: t.Project, Kind: t.Kind, SeenAt: t.SeenAt,
-		PartOf: t.PartOf, After: slices.Clone(t.After), ExternalRun: cloneExternalRun(t.ExternalRun), StateRevision: t.StateRevision, Loc: loc, WaitingOn: t.WaitingOn}
+		PartOf: t.PartOf, After: slices.Clone(t.After), ExternalRun: cloneExternalRun(t.ExternalRun), StateRevision: t.StateRevision, Loc: loc, WaitingOn: t.WaitingOn, LifecycleState: t.LifecycleState, ExpiresAt: t.ExpiresAt, AskTodo: isAskTodo(t.ID)}
 	f.RepoGate = repoGateProjection(t.RepoGate)
 	if o := t.Orphaned; o != nil {
 		f.OrphanReason, f.OrphanSince = o.Reason, o.Since

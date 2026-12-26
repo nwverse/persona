@@ -1259,6 +1259,7 @@ final class AppModel {
                     let boundary: StaticString = name == UIApplication.didEnterBackgroundNotification ? "Background flush" : "Termination flush"
                     let flush = ChatBaseline.begin(boundary)
                     #endif
+                    self.outboxWriter.flush() // a message deleted just now would come back at the next launch
                     self.flushSnapshot()
                     self.flushDraftCaches()
                     self.flushChatCaches()
@@ -5001,6 +5002,7 @@ final class AppModel {
                         }
                         if sourceObservedAt >= (interactionSourceObservedAt[ix.uid] ?? .distantPast) {
                             updated.terminalOnly = ix.terminalOnly
+                            updated.answerIn = ix.answerIn
                             updated.questionSourceUnavailable = ix.questionSourceUnavailable
                             interactionSourceObservedAt[ix.uid] = sourceObservedAt
                         }
@@ -6113,6 +6115,45 @@ final class AppModel {
     /// session's source allows. Every place that answers or greys a card asks this.
     func canAnswer(_ ix: Interaction) -> Bool { ix.canAnswer(session: session(ix.sessionKey)) }
 
+    /// Whether the app may act on a pending card (`resolve`, web publish/decline, screen stepping, rule suggestions):
+    /// checks the latest copy in `interactions` so a card that became supervisor-held, delivery-locked, or unanswerable
+    /// is refused even when the caller holds an earlier value (#42000).
+    func canActOnCard(_ ix: Interaction) -> Bool {
+        let current = interactions[ix.uid] ?? ix
+        return current.answerableHere && !current.answerLocked && canAnswer(current)
+    }
+
+    /// Publishes a `web_publish` card's draft only when the app may answer that card (`canActOnCard`, #42000).
+    /// Returns nil without contacting the hub when the card is locked, supervisor-held, or disconnected.
+    func publishArtifactDraft(
+        for ix: Interaction,
+        id: WebPublishing.DraftID,
+        expectedRevision: Int64,
+        contentSHA256: String,
+        lifetime: WebPublishing.Lifetime? = nil,
+        autoUpdate: Bool
+    ) async throws -> WebPublishing.Artifact? {
+        guard canActOnCard(ix), let client = api(ix.group) else { return nil }
+        return try await client.publishArtifactDraft(
+            id: id,
+            expectedRevision: expectedRevision,
+            contentSHA256: contentSHA256,
+            lifetime: lifetime,
+            autoUpdate: autoUpdate
+        )
+    }
+
+    /// Declines a `web_publish` card's draft only when the app may answer that card (`canActOnCard`, #42000).
+    /// Returns nil without contacting the hub when the card is locked, supervisor-held, or disconnected.
+    func declineArtifactDraft(
+        for ix: Interaction,
+        id: WebPublishing.DraftID,
+        expectedRevision: Int64
+    ) async throws -> WebPublishing.Draft? {
+        guard canActOnCard(ix), let client = api(ix.group) else { return nil }
+        return try await client.declineArtifactDraft(id: id, expectedRevision: expectedRevision)
+    }
+
     /// Why the app can't answer the card, said under it (#6868); nil where it can.
     func answerBlock(_ ix: Interaction) -> AnswerBlock? { ix.answerBlock(session: session(ix.sessionKey)) }
 
@@ -6140,7 +6181,8 @@ final class AppModel {
         // To the hub of the interaction's own group (docs/protocol/multi-hub.md「Connections and routing」).
         // A stopped Agent's work card still takes the answers that send it nothing: put off, or dismissed (#6839).
         let current = interactions[ix.uid] ?? ix
-        guard !current.answerLocked, canAnswer(current) || current.isLocalResolution(r),
+        guard current.answerableHere, !current.answerLocked,
+              canAnswer(current) || (current.codexSourceBlock == nil && current.isLocalResolution(r)),
               let api = api(ix.group) else { return }
         if let phrase = r.ownerApprovalPhrase {
             guard ix.ownerApprovalPhrase == phrase else { return }

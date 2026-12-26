@@ -6,6 +6,8 @@
   "no_machine_detail": "Persona 要在你的一台电脑上干活，现在还没接上电脑。",
   "node_unreachable_title": "{machine} 不在线",
   "node_unreachable_detail": "{machine} 现在不在线，可能睡着了或 Persona Link 没开。",
+  "node_reconnecting_title": "{machine} 正在重连",
+  "node_reconnecting_detail": "正在重新连接 {machine}，恢复连接后会自动刷新模型入口。",
   "node_outdated_title": "{machine} 上的 Persona 版本太旧",
   "node_outdated_detail": "更新 {machine} 上的 Persona Link 后，主对话才能在上面运行。",
   "claude_missing_title": "还没装 Claude Code",

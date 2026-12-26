@@ -794,3 +794,41 @@ func TestFingerprintCoversAdditiveFields(t *testing.T) {
 		t.Error("fingerprint is not deterministic")
 	}
 }
+
+func TestSummaryAtCarriesDecisionFreshness(t *testing.T) {
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	asked := func(age time.Duration) todoview.Facts {
+		return todoview.Facts{ID: "todo_ask_fresh", LifecycleState: assistantwire.OverviewLifecycleNeedsRecheck,
+			Ask: &todoview.Ask{AskedAt: now.Add(-age)}}
+	}
+	view := assistantwire.TodoSummary{Phase: assistantwire.TodoPhaseNeedsYou}
+	for _, tc := range []struct {
+		name       string
+		facts      todoview.Facts
+		wantGroup  string
+		wantReason string
+	}{
+		{"fresh decision is current", todoview.Facts{ID: "todo_ask_fresh", LifecycleState: assistantwire.OverviewLifecycleActive, Ask: &todoview.Ask{AskedAt: now.Add(-2 * time.Hour)}}, "current", ""},
+		{"needs_recheck inside 48h stays current", asked(30 * time.Hour), "current", ""},
+		{"needs_recheck past 48h is recheck", asked(49 * time.Hour), "recheck", "needs_recheck_age"},
+		{"week-old decision is recheck", todoview.Facts{ID: "todo_ask_old", LifecycleState: assistantwire.OverviewLifecycleActive, Ask: &todoview.Ask{AskedAt: now.Add(-8 * 24 * time.Hour)}}, "recheck", "aged"},
+		{"non-decision has no freshness", todoview.Facts{ID: "todo_plain", LifecycleState: assistantwire.OverviewLifecycleActive}, "", ""},
+		{"closed decision has no freshness", todoview.Facts{ID: "todo_ask_done", LifecycleState: assistantwire.OverviewLifecycleNeedsRecheck, DoneAt: &now, Ask: &todoview.Ask{AskedAt: now.Add(-72 * time.Hour)}}, "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			task := SummaryAt("assistant", &tc.facts, view, nil, false, now)
+			if task.Freshness != tc.wantGroup || task.FreshnessReason != tc.wantReason {
+				t.Fatalf("freshness = %q/%q, want %q/%q", task.Freshness, task.FreshnessReason, tc.wantGroup, tc.wantReason)
+			}
+		})
+	}
+}
+
+func TestNextChangeBoundaryUsesFreshness(t *testing.T) {
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	facts := todoview.Facts{ID: "todo_ask_age", LifecycleState: assistantwire.OverviewLifecycleNeedsRecheck,
+		Ask: &todoview.Ask{AskedAt: now.Add(-47 * time.Hour)}}
+	if got, want := todoview.NextChangeBoundary(now.Add(3*time.Hour), &facts, now), now.Add(time.Hour); !got.Equal(want) {
+		t.Fatalf("NextChangeBoundary = %v, want freshness boundary %v", got, want)
+	}
+}

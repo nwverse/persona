@@ -38,7 +38,7 @@ The hub and the relay are both in the public repository (`server/internal/hub`, 
 | Only a Mac + a phone | This Mac | Install Docker Desktop or OrbStack first (the hub's database runs on it), then paste one command. When you close the lid, Persona rests too |
 | A Mac laptop + an always-on Linux | Linux | Install the hub on Linux and connect the Mac as "your computer". Persona Link on the Mac currently has to be built yourself |
 | A NAS (Synology, QNAP, etc.) | The NAS's Docker | The hub installs, but no work can happen on the NAS, so you must add another computer. The install package currently needs a GitHub login to download; suited to people who know Docker, see [docker.md](docker.md) |
-| Only a phone, just want a look | Nothing to install | Use the App's demo mode: on the pairing screen tap **No Hub? Try the Demo**. All data is made up and nothing connects to any server |
+| Only a phone, just want a look | Nothing to install | On the iPhone welcome screen, tap **Explore demo**. The app uses sample data and simulated replies. It does not send messages to your contacts or computers. |
 | A work computer (can't install software) | A Linux at home, a NAS or a cloud server | The hub installs and the phone connects; the main chat still needs a computer that can run Claude Code |
 | A Windows computer | Can't be the hub | Can only be "your computer", and currently has to be built yourself |
 

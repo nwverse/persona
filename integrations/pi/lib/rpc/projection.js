@@ -208,6 +208,9 @@ export function createProjector({ rt, getRt, store, log = () => {} } = {}) {
 
   async function items(params = {}) {
     const id = params.session_id
+    // The node treats even an empty page as a claim on this session. Only a
+    // recorded Pi session may answer while its first history file is pending.
+    if (!store?.get?.(id)) throw new RpcError('session not found', 'not_found')
     const view = viewOf(id)
     return page(view.items, params, {
       history: historyFor(id, view),

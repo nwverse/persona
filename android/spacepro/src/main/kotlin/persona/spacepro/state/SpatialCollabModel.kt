@@ -98,18 +98,31 @@ object SpatialCollabReducer {
         hubGeneration: Long,
         settings: CollabSettings,
         conversations: List<ExtensionMessagingConversation>,
+        refreshedDetail: CollabDetail? = null,
+        replaceDetail: Boolean = false,
     ): SpatialCollabState {
         if (state.hubGeneration != hubGeneration) return state
         val unique = conversations.distinctBy { it.id }
         val keepGroup = state.selectedGroupId?.takeIf { g -> unique.any { it.id == g.raw } }
+        val nextSelected = when {
+            !settings.enabled -> null
+            replaceDetail && refreshedDetail == null -> null
+            replaceDetail && refreshedDetail != null -> refreshedDetail.group.id.takeIf { g -> unique.any { it.id == g.raw } }
+            else -> keepGroup
+        }
+        val nextDetail = when {
+            !settings.enabled || nextSelected == null -> null
+            replaceDetail -> refreshedDetail
+            else -> state.activeDetail?.takeIf { it.group.id == nextSelected }
+        }
         return state.copy(
             loaded = true,
             loading = false,
             supported = true,
             settings = settings,
             conversations = if (settings.enabled) unique else emptyList(),
-            selectedGroupId = if (settings.enabled) keepGroup else null,
-            activeDetail = if (settings.enabled && keepGroup != null) state.activeDetail else null,
+            selectedGroupId = nextSelected,
+            activeDetail = nextDetail,
             errorKey = null,
             errorDetail = null,
         )

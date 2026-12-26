@@ -9,10 +9,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/sdk/go/kbdoc"
 	"github.com/nwverse/persona-extensions/extensions/recording/internal/recording/materialalgo/wire"
 	minutesalgo "github.com/nwverse/persona-extensions/extensions/recording/internal/recording/minutesalgo"
 	swprompt "github.com/nwverse/persona-extensions/extensions/recording/internal/recording/summarywriter/prompts"
+	"github.com/nwverse/persona/sdk/go/kbdoc"
 )
 
 // MinutesResult reports one successful minutes generation.

@@ -289,7 +289,7 @@ export struct HealthReadOnlyHistorySection {
         .alignItems(VerticalAlign.Center)
 
         Row({ space: Tokens.spaceS }) {
-          ForEach(HEALTH_HISTORY_DATASETS as readonly HealthHistoryDataset[], (tab: HealthHistoryDataset) => {
+          ForEach(Array.from(HEALTH_HISTORY_DATASETS), (tab: HealthHistoryDataset) => {
             this.datasetTab(tab)
           }, (tab: HealthHistoryDataset) => tab)
         }
@@ -297,7 +297,7 @@ export struct HealthReadOnlyHistorySection {
 
         if (this.history.loading && this.history.rows.length === 0) {
           Row() {
-            LoadingProgress().width(Tokens.touch).height(Tokens.touch)
+            LoadingProgress().width(20).height(20).color(Colors.secondary)
           }
           .width('100%')
           .justifyContent(FlexAlign.Center)

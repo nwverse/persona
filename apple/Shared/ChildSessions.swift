@@ -434,14 +434,15 @@ nonisolated enum ChildSessions {
         let prompt = (head + latest).first { item in
             item.role == "user" && item.kind == .text && (item.toolUseID ?? "").isEmpty
         }?.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let reply = latest.last { $0.role == "assistant" && $0.kind == .text && ($0.text ?? "").isEmpty == false }
+        let lastAnswer = latest.last(where: \.hasAnswerContent)
+        let reply = lastAnswer.map { $0.companionAnswerText(in: latest) ?? $0 }
         let lastUse = latest.last { $0.kind == .toolUse }
         let lastFold = latest.last { $0.kind == .fold }
         var tool = lastUse?.toolName
         if let fold = lastFold, fold.seq > (lastUse?.seq ?? -1) {
             tool = tail.last { $0.kind == .toolUse }?.toolName ?? tool
         }
-        return Detail(prompt: prompt, result: reply?.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "",
+        return Detail(prompt: prompt, result: reply?.answerSummaryText ?? "",
                       lastTool: tool.flatMap { $0.isEmpty ? nil : $0 }, resultID: reply?.id, fullSize: reply?.fullSize)
     }
 

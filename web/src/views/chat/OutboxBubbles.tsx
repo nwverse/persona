@@ -83,7 +83,8 @@ export function OutboxBubbles({ mid, sid, entries, queued, canRetry = true, sett
   const waits = (e: OutboxEntry) => Boolean(e.unconfirmedEcho && !e.cancelled
     && (settledAt < (Date.parse(e.takenAt ?? "") || e.at) || settledAt <= rowTimeAtSend(e)));
   // The turn is over, and the last receipt was read while it ran: what it said may no longer hold.
-  const outdated = (e: OutboxEntry) => Boolean(e.unconfirmedEcho && !e.cancelled && !e.wordsOnly && !waits(e) && (e.asked?.at ?? 0) < settledSeen);
+  const outdated = (e: OutboxEntry) => Boolean(e.unconfirmedEcho && !e.cancelled && !e.wordsOnly && !e.autoCheckStopped
+    && (e.delivered || e.nextAutoCheckAt === undefined || Date.now() >= e.nextAutoCheckAt) && !waits(e) && (e.asked?.at ?? 0) < settledSeen);
   useEffect(() => {
     for (const e of visible) if (outdated(e)) void checkOutbox(mid, sid, e.id, settledSeen);
   });
@@ -91,9 +92,9 @@ export function OutboxBubbles({ mid, sid, entries, queued, canRetry = true, sett
   return (
     <>
       {visible.map((e) => {
-        const confirming = outdated(e) || Boolean(e.unconfirmedEcho && e.restored && !e.delivered && !e.checkFailed);
+        const confirming = outdated(e) || Boolean(e.unconfirmedEcho && e.restored && !e.delivered && !e.checkFailed && !e.autoCheckStopped);
         const waiting = !confirming && waits(e) && (e.delivered || e.acceptedAt !== undefined);
-        const canResend = Boolean(e.unconfirmedEcho && !confirming && !waits(e) && e.asked?.ok !== false && canRetry && !e.lostImages);
+        const canResend = Boolean(((e.autoCheckStopped && !heldOnComputer(e)) || (e.unconfirmedEcho && !confirming && !waits(e) && e.asked?.ok !== false)) && canRetry && !e.lostImages);
         const canUseCurrent = hasCurrentTerminal && (!e.dialogMachine || e.dialogMachine === mid) && (!e.dialogSession || e.dialogSession === sid);
         const target = e.dialogMachine && e.dialogSession
           ? { mid: e.dialogMachine, sid: e.dialogSession }
@@ -123,7 +124,7 @@ export function OutboxBubbles({ mid, sid, entries, queued, canRetry = true, sett
               // contradicted itself); a definite one says it did not go, in red
               <div role={e.inDoubt ? "status" : "alert"} data-in-doubt={e.inDoubt ? (heldOnComputer(e) ? "held" : "unknown") : undefined} className="flex flex-wrap items-center justify-end gap-x-2 gap-y-1 pl-[12%] text-submeta">
                 <span className={`min-w-0 break-words ${e.delivered && !e.cancelled ? "text-right max-sm:basis-full " : ""}${e.inDoubt ? (confirming || waiting || (e.unconfirmedEcho && (e.delivered || !e.checkFailed)) ? "text-ink-3" : "text-orange") : "text-red"}`}>{confirming ? t("chat-outboxbubbles.confirming") : waiting && !e.lostImages ? t("lib-outbox.delivered_waiting_echo") : e.inDoubt ? entryReason(e) : t("chat-outboxbubbles.failed", { error: entryReason(e) })}
-                  {e.delivered && !e.cancelled && canResend ? ` · ${t("chat-outboxbubbles.may_repeat")}` : ""}</span>
+                  {((e.delivered && !e.cancelled) || e.autoCheckStopped) && canResend ? ` · ${t("chat-outboxbubbles.may_repeat")}` : ""}</span>
                 {!e.inDoubt && e.code === "dialog_open" && target && (
                   <button type="button" onClick={() => navigate({ name: "session", ...target, view: "term", standalone: true })} className="touch-hit whitespace-nowrap font-medium text-accent-ink hover:underline">
                     {t("chat-outboxbubbles.open_terminal")}

@@ -251,7 +251,7 @@ nonisolated struct FleetState: Codable, Hashable, Sendable {
         hidden(showing: showing) > 0 && items.prefix(showing).filter(\.twoLines).count >= 2
     }
     /// The first request that can be settled with a button (permission or plan).
-    var firstActionable: Item? { items.first { ($0.kind == .permission || $0.kind == .plan) && $0.interaction != nil } }
+    var firstActionable: Item? { items.first { ($0.kind == .permission || $0.kind == .plan) && !($0.interaction ?? "").isEmpty } }
 }
 
 /// The activity's wording, in one place so tests pin it and the widget and the app say the same thing.

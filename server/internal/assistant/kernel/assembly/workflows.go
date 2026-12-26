@@ -42,25 +42,17 @@ func NewWorkouts(base platform.Base, routes platform.Routes, p WorkoutsPorts) *w
 }
 
 func requireWorkoutsPorts(base platform.Base, routes platform.Routes, p WorkoutsPorts) {
-	checks := []struct {
-		name string
-		ok   bool
-	}{
-		{"Base", base != nil},
-		{"Routes", routes != nil},
-		{"HealthWorkoutReceived", p.HealthWorkoutReceived != nil},
-		{"HealthWorkoutReport", p.HealthWorkoutReport != nil},
-		{"HealthClaimed", p.HealthClaimed != nil},
-		{"HealthWorkoutsBlocked", p.HealthWorkoutsBlocked != nil},
-		{"HealthExtensions", p.HealthExtensions != nil},
-		{"LockedSchedule", p.LockedSchedule != nil},
-		{"SaveLocked", p.SaveLocked != nil},
-	}
-	for _, check := range checks {
-		if !check.ok {
-			panic("assembly.NewWorkouts: missing required port " + check.name)
-		}
-	}
+	requirePorts("NewWorkouts",
+		portCheck{"Base", base != nil},
+		portCheck{"Routes", routes != nil},
+		portCheck{"HealthWorkoutReceived", p.HealthWorkoutReceived != nil},
+		portCheck{"HealthWorkoutReport", p.HealthWorkoutReport != nil},
+		portCheck{"HealthClaimed", p.HealthClaimed != nil},
+		portCheck{"HealthWorkoutsBlocked", p.HealthWorkoutsBlocked != nil},
+		portCheck{"HealthExtensions", p.HealthExtensions != nil},
+		portCheck{"LockedSchedule", p.LockedSchedule != nil},
+		portCheck{"SaveLocked", p.SaveLocked != nil},
+	)
 }
 
 type workoutsHost struct {
@@ -124,6 +116,15 @@ type inboxTranslatePorts struct {
 
 // NewInboxTranslate constructs inbox translation on the root's narrow ports.
 func NewInboxTranslate(base platform.Base, routes platform.Routes, p InboxTranslatePorts) *inboxtranslate.Component {
+	requirePorts("NewInboxTranslate",
+		portCheck{"Base", base != nil},
+		portCheck{"Routes", routes != nil},
+		portCheck{"MailBody", p.MailBody != nil},
+		portCheck{"MailGeneration", p.MailGeneration != nil},
+		portCheck{"ModelJSON", p.ModelJSON != nil},
+		portCheck{"Models", p.Models != nil},
+		portCheck{"StoredMailTranslation", p.StoredMailTranslation != nil},
+	)
 	return inboxtranslate.New(inboxTranslateHost{Base: base, Routes: routes, inboxTranslatePorts: p})
 }
 
@@ -181,38 +182,30 @@ func NewMemoryDream(base platform.Base, routes platform.Routes, p MemoryDreamPor
 }
 
 func requireMemoryDreamPorts(base platform.Base, routes platform.Routes, p MemoryDreamPorts) {
-	checks := []struct {
-		name string
-		ok   bool
-	}{
-		{"Base", base != nil},
-		{"Routes", routes != nil},
-		{"Binding", p.Binding != nil},
-		{"ConversationAvailable", p.ConversationAvailable != nil},
-		{"ConversationIDAvailable", p.ConversationIDAvailable != nil},
-		{"ConversationRowSpace", p.ConversationRowSpace != nil},
-		{"HasBotInboxItem", p.HasBotInboxItem != nil},
-		{"HistorySession", p.HistorySession != nil},
-		{"HoldDeletes", p.HoldDeletes != nil},
-		{"InboxConfigFresh", p.InboxConfigFresh != nil},
-		{"IsAssistantRow", p.IsAssistantRow != nil},
-		{"JustMeNow", p.JustMeNow != nil},
-		{"KBWriteAllowed", p.KBWriteAllowed != nil},
-		{"Knowledge", p.Knowledge != nil},
-		{"LogicalIndex", p.LogicalIndex != nil},
-		{"Models", p.Models != nil},
-		{"OriginBlocked", p.OriginBlocked != nil},
-		{"OwnerStyle", p.OwnerStyle != nil},
-		{"PhysicalLogicalIndex", p.PhysicalLogicalIndex != nil},
-		{"QueryInboxConfig", p.QueryInboxConfig != nil},
-		{"ReadNotedSpaces", p.ReadNotedSpaces != nil},
-		{"ShadowedAssistant", p.ShadowedAssistant != nil},
-	}
-	for _, check := range checks {
-		if !check.ok {
-			panic("assembly.NewMemoryDream: missing required port " + check.name)
-		}
-	}
+	requirePorts("NewMemoryDream",
+		portCheck{"Base", base != nil},
+		portCheck{"Routes", routes != nil},
+		portCheck{"Binding", p.Binding != nil},
+		portCheck{"ConversationAvailable", p.ConversationAvailable != nil},
+		portCheck{"ConversationIDAvailable", p.ConversationIDAvailable != nil},
+		portCheck{"ConversationRowSpace", p.ConversationRowSpace != nil},
+		portCheck{"HasBotInboxItem", p.HasBotInboxItem != nil},
+		portCheck{"HistorySession", p.HistorySession != nil},
+		portCheck{"HoldDeletes", p.HoldDeletes != nil},
+		portCheck{"InboxConfigFresh", p.InboxConfigFresh != nil},
+		portCheck{"IsAssistantRow", p.IsAssistantRow != nil},
+		portCheck{"JustMeNow", p.JustMeNow != nil},
+		portCheck{"KBWriteAllowed", p.KBWriteAllowed != nil},
+		portCheck{"Knowledge", p.Knowledge != nil},
+		portCheck{"LogicalIndex", p.LogicalIndex != nil},
+		portCheck{"Models", p.Models != nil},
+		portCheck{"OriginBlocked", p.OriginBlocked != nil},
+		portCheck{"OwnerStyle", p.OwnerStyle != nil},
+		portCheck{"PhysicalLogicalIndex", p.PhysicalLogicalIndex != nil},
+		portCheck{"QueryInboxConfig", p.QueryInboxConfig != nil},
+		portCheck{"ReadNotedSpaces", p.ReadNotedSpaces != nil},
+		portCheck{"ShadowedAssistant", p.ShadowedAssistant != nil},
+	)
 }
 
 type memoryDreamHost struct {
