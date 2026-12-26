@@ -1472,7 +1472,7 @@ describe("Sidebar locate for omitted bot.home sessions (#42034)", () => {
   it.each([false, true])("routes Locate directly to the Bots row when Bots is folded without opening Agents or switching tabs (derived=%s)", async (derived) => {
     const toastSpy = vi.spyOn(atoms, "toast");
     const scrolls = document.createElement("style");
-    scrolls.textContent = "[data-sidebar-scroller]{overflow-y:auto}";
+    scrolls.textContent = "[data-sidebar-scroller] { overflow-y: auto; } .sidebar-group-heading { position: sticky; }";
     document.head.append(scrolls);
     const list = () => host.querySelector<HTMLElement>("[data-sidebar-scroller]")!;
     const botLink = () => host.querySelector<HTMLAnchorElement>('a[href="/s/m1/s-bot-home"]');
@@ -1487,9 +1487,7 @@ describe("Sidebar locate for omitted bot.home sessions (#42034)", () => {
       }
       throw last;
     };
-    const height = vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockImplementation(function (this: HTMLElement) {
-      return this === list() ? 500 : 32;
-    });
+    const height = vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(42);
     const layout = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
       if (this === list()) return new DOMRect(0, 0, 280, 500);
       if (botHeading(this)) return drawnAt(list(), 80, 26, 0);
