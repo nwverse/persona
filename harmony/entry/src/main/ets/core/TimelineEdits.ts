@@ -89,6 +89,59 @@ export function timelineClassLabelKey(classId: UIPlacementTimelineClassID): stri
   }
 }
 
+/** Localized resource key for a placement scope (never returns the raw wire scope string). */
+export function timelineScopeLabelKey(scope: UIPlacementScope): string {
+  switch (scope) {
+    case 'global': return 'timeline_scope_global';
+    case 'compact': return 'timeline_scope_compact';
+    case 'regular': return 'timeline_scope_regular';
+    case 'harmony:compact': return 'timeline_scope_harmony_compact';
+    case 'harmony:regular': return 'timeline_scope_harmony_regular';
+    case 'android:compact': return 'timeline_scope_android_compact';
+    case 'android:regular': return 'timeline_scope_android_regular';
+    case 'ios:compact': return 'timeline_scope_ios_compact';
+    case 'ios:regular': return 'timeline_scope_ios_regular';
+    case 'macos:regular':
+    case 'macos:compact': return 'timeline_scope_macos';
+    case 'web:compact': return 'timeline_scope_web_compact';
+    case 'web:regular': return 'timeline_scope_web_regular';
+    default: return 'device_kind_other';
+  }
+}
+
+/** Ordered localization keys (`[scope, subject, value]`) for one pre-adoption inactive timeline choice row. */
+export function timelineInactiveChoiceLabelKeys(choice: HarmonyTimelineInactiveChoice): string[] {
+  const scopeKey = timelineScopeLabelKey(choice.scope);
+  if (choice.kind === 'position' && choice.classId && choice.position) {
+    return [
+      scopeKey,
+      timelineClassLabelKey(choice.classId),
+      choice.position === 'inside' ? 'timeline_editor_position_inside' : 'timeline_editor_position_outside',
+    ];
+  }
+  if (choice.kind === 'initial_disclosure' && choice.disclosure) {
+    return [
+      scopeKey,
+      'timeline_editor_disclosure',
+      choice.disclosure === 'expanded' ? 'timeline_editor_disclosure_expanded' : 'timeline_editor_disclosure_collapsed',
+    ];
+  }
+  if (choice.kind === 'grouping' && choice.grouping) {
+    const valueKey = choice.grouping === 'same_class'
+      ? 'timeline_editor_grouping_same_class'
+      : (choice.grouping === 'single' ? 'timeline_editor_grouping_single' : 'timeline_editor_grouping_adjacent');
+    return [scopeKey, 'timeline_editor_grouping', valueKey];
+  }
+  if (choice.kind === 'style' && choice.style) {
+    return [
+      scopeKey,
+      'timeline_editor_style',
+      choice.style === 'card' ? 'timeline_editor_style_card' : 'timeline_editor_style_compact',
+    ];
+  }
+  return [];
+}
+
 function harmonyCatalogEntries(read: UIPlacementRead): UIPlacementTimelineCatalogEntry[] {
   const catalog = read.recommendation.timeline?.catalog;
   if (!Array.isArray(catalog)) return [];

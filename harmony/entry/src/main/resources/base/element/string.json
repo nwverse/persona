@@ -14907,6 +14907,54 @@
     {
       "name": "timeline_takeover_confirm",
       "value": "Apply to all assistants"
+    },
+    {
+      "name": "timeline_scope_global",
+      "value": "All devices"
+    },
+    {
+      "name": "timeline_scope_compact",
+      "value": "All small screens"
+    },
+    {
+      "name": "timeline_scope_regular",
+      "value": "All large screens"
+    },
+    {
+      "name": "timeline_scope_harmony_compact",
+      "value": "HarmonyOS Phone"
+    },
+    {
+      "name": "timeline_scope_harmony_regular",
+      "value": "HarmonyOS Tablet"
+    },
+    {
+      "name": "timeline_scope_android_compact",
+      "value": "Android Phone"
+    },
+    {
+      "name": "timeline_scope_android_regular",
+      "value": "Android Tablet"
+    },
+    {
+      "name": "timeline_scope_ios_compact",
+      "value": "iPhone"
+    },
+    {
+      "name": "timeline_scope_ios_regular",
+      "value": "iPad"
+    },
+    {
+      "name": "timeline_scope_macos",
+      "value": "Mac"
+    },
+    {
+      "name": "timeline_scope_web_compact",
+      "value": "Web Phone"
+    },
+    {
+      "name": "timeline_scope_web_regular",
+      "value": "Web Desktop"
     }
   ]
 }

@@ -31,8 +31,10 @@ const {
   harmonyTimelineEditor,
   timelineClassLabelKey,
   timelineClearOverridePatch,
+  timelineInactiveChoiceLabelKeys,
   timelineInactiveChoices,
   timelinePositionEditPatch,
+  timelineScopeLabelKey,
 } = await import(pathToFileURL(path.join(coreDir, 'TimelineEdits.ts')).href);
 
 const {
@@ -379,6 +381,19 @@ test('all HarmonyOS locales ship timeline class labels, takeover notice, and sce
     'timeline_takeover_inactive_heading',
     'timeline_takeover_keep_inactive',
     'timeline_takeover_confirm',
+    'timeline_scope_global',
+    'timeline_scope_compact',
+    'timeline_scope_regular',
+    'timeline_scope_harmony_compact',
+    'timeline_scope_harmony_regular',
+    'timeline_scope_android_compact',
+    'timeline_scope_android_regular',
+    'timeline_scope_ios_compact',
+    'timeline_scope_ios_regular',
+    'timeline_scope_macos',
+    'timeline_scope_web_compact',
+    'timeline_scope_web_regular',
+    'device_kind_other',
   ];
 
   for (const locale of ['base', 'en_US', 'zh_CN', 'ja_JP']) {
@@ -417,6 +432,7 @@ test('ConversationLayoutSettings wires per-class position editing and takeover s
   assert.match(source, /timelinePositionEditPatch/);
   assert.match(source, /timelineClearOverridePatch/);
   assert.match(source, /timelineInactiveChoiceLabel/);
+  assert.match(source, /timelineInactiveChoiceLabelKeys/);
   assert.equal(source.includes('timelineSceneEditPatch'), false);
   assert.equal(source.includes('timelineSceneCard'), false);
   assert.equal(source.includes('requestTimelineScene'), false);
@@ -437,5 +453,72 @@ test('ConversationLayoutSettings wires per-class position editing and takeover s
     path.join(modelsDir, 'ClientConnectionController.ets'),
   ]) {
     assert.equal(fs.readFileSync(file, 'utf8').includes('timelineOrResolvedHost'), false, file);
+  }
+});
+
+test('multi-scope inactive choices label every row with localized scope and never leak raw scope strings', () => {
+  const scopes = [
+    'global',
+    'compact',
+    'regular',
+    'harmony:compact',
+    'harmony:regular',
+    'web:compact',
+    'web:regular',
+    'ios:compact',
+    'ios:regular',
+    'android:compact',
+    'android:regular',
+    'macos:regular',
+    'future:compact',
+  ];
+  const read = makeRead({
+    adopted: false,
+    overrides: [
+      { scope: 'global', entries: [{ class_id: 'patrol_followup', position: 'inside' }], grouping: 'same_class' },
+      { scope: 'harmony:compact', entries: [{ class_id: 'patrol_followup', position: 'outside' }] },
+      { scope: 'harmony:regular', entries: [{ class_id: 'patrol_followup', position: 'inside' }] },
+      { scope: 'web:regular', entries: [{ class_id: 'patrol_followup', position: 'outside' }], style: 'card' },
+      { scope: 'compact', entries: [{ class_id: 'patrol_followup', position: 'inside' }] },
+      { scope: 'regular', entries: [{ class_id: 'patrol_followup', position: 'outside' }] },
+      { scope: 'future:compact', entries: [{ class_id: 'patrol_followup', position: 'outside' }] },
+    ],
+  });
+
+  const choices = timelineInactiveChoices(read);
+  assert.equal(choices.length, 9);
+  assert.equal(timelineScopeLabelKey('future:compact'), 'device_kind_other');
+
+  for (const locale of ['base', 'en_US', 'zh_CN', 'ja_JP']) {
+    const stringEntries = JSON.parse(
+      fs.readFileSync(path.join(resourcesDir, locale, 'element', 'string.json'), 'utf8'),
+    ).string;
+    const bgEntries = JSON.parse(
+      fs.readFileSync(path.join(resourcesDir, locale, 'element', 'background_activity.json'), 'utf8'),
+    ).string;
+    const byName = new Map([...stringEntries, ...bgEntries].map((item) => [item.name, item.value]));
+
+    // Every known scope resolves to a non-empty localized label without raw wire tokens.
+    const scopeLabels = scopes.map((scope) => {
+      const label = byName.get(timelineScopeLabelKey(scope));
+      assert.ok(label, `${locale} missing label for scope ${scope}`);
+      assert.equal(label.includes(':'), false, `${locale} leaked raw scope token in ${label}`);
+      return label;
+    });
+    assert.equal(new Set(scopeLabels).size, scopes.length, `${locale} should give distinct labels to every distinct scope`);
+
+    // Same class across phone, tablet, Web, form factors, global, and unknown scope renders distinct rows.
+    const renderedRows = choices.map((choice) => {
+      const keys = timelineInactiveChoiceLabelKeys(choice);
+      assert.equal(keys.length, 3);
+      const rendered = keys.map((key) => {
+        const value = byName.get(key);
+        assert.ok(value, `${locale} missing value for key ${key}`);
+        return value;
+      }).join(' · ');
+      assert.equal(rendered.includes(choice.scope), false, `${locale} leaked raw scope ${choice.scope} in "${rendered}"`);
+      return rendered;
+    });
+    assert.equal(new Set(renderedRows).size, renderedRows.length, `${locale} multi-scope rows must not look duplicated`);
   }
 });

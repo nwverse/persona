@@ -14907,6 +14907,54 @@
     {
       "name": "timeline_takeover_confirm",
       "value": "すべてのアシスタントに適用"
+    },
+    {
+      "name": "timeline_scope_global",
+      "value": "すべてのデバイス"
+    },
+    {
+      "name": "timeline_scope_compact",
+      "value": "すべての小画面"
+    },
+    {
+      "name": "timeline_scope_regular",
+      "value": "すべての大画面"
+    },
+    {
+      "name": "timeline_scope_harmony_compact",
+      "value": "HarmonyOS スマホ"
+    },
+    {
+      "name": "timeline_scope_harmony_regular",
+      "value": "HarmonyOS タブレット"
+    },
+    {
+      "name": "timeline_scope_android_compact",
+      "value": "Android スマホ"
+    },
+    {
+      "name": "timeline_scope_android_regular",
+      "value": "Android タブレット"
+    },
+    {
+      "name": "timeline_scope_ios_compact",
+      "value": "iPhone"
+    },
+    {
+      "name": "timeline_scope_ios_regular",
+      "value": "iPad"
+    },
+    {
+      "name": "timeline_scope_macos",
+      "value": "Mac"
+    },
+    {
+      "name": "timeline_scope_web_compact",
+      "value": "Web モバイル"
+    },
+    {
+      "name": "timeline_scope_web_regular",
+      "value": "Web デスクトップ"
     }
   ]
 }

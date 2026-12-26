@@ -9,7 +9,7 @@ import type { SecondaryPlacementGroup, SecondaryPlacementSection, SidebarConvers
 import { isSidebarDerivedNavEnabled } from '../core/LabsSettings';
 import { layoutSectionTitleKey } from '../core/LayoutSections';
 import type { LayoutSection } from '../core/LayoutSections';
-import { harmonyTimelineEditor, timelineClassLabelKey, timelineClearOverridePatch,
+import { harmonyTimelineEditor, timelineClearOverridePatch, timelineInactiveChoiceLabelKeys,
   timelinePositionEditPatch } from '../core/TimelineEdits';
 import type { HarmonyTimelineClassRow, HarmonyTimelineEditor, HarmonyTimelineInactiveChoice,
   HarmonyTimelinePositionChoice } from '../core/TimelineEdits';
@@ -699,24 +699,7 @@ export struct ConversationLayoutSettings {
   }
 
   private timelineInactiveChoiceLabel(choice: HarmonyTimelineInactiveChoice): string {
-    if (choice.kind === 'position' && choice.classId && choice.position) {
-      return tr(timelineClassLabelKey(choice.classId)) + ' · ' + this.timelinePositionLabel(choice.position);
-    }
-    if (choice.kind === 'initial_disclosure' && choice.disclosure) {
-      return tr('timeline_editor_disclosure') + ' · ' +
-        tr(choice.disclosure === 'expanded' ? 'timeline_editor_disclosure_expanded' : 'timeline_editor_disclosure_collapsed');
-    }
-    if (choice.kind === 'grouping' && choice.grouping) {
-      const valueKey = choice.grouping === 'same_class'
-        ? 'timeline_editor_grouping_same_class'
-        : (choice.grouping === 'single' ? 'timeline_editor_grouping_single' : 'timeline_editor_grouping_adjacent');
-      return tr('timeline_editor_grouping') + ' · ' + tr(valueKey);
-    }
-    if (choice.kind === 'style' && choice.style) {
-      return tr('timeline_editor_style') + ' · ' +
-        tr(choice.style === 'card' ? 'timeline_editor_style_card' : 'timeline_editor_style_compact');
-    }
-    return '';
+    return timelineInactiveChoiceLabelKeys(choice).map((key: string) => tr(key)).join(' · ');
   }
 
   private timelineInactiveChoiceKey(choice: HarmonyTimelineInactiveChoice): string {

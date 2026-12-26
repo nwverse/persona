@@ -14907,6 +14907,54 @@
     {
       "name": "timeline_takeover_confirm",
       "value": "应用到所有助手"
+    },
+    {
+      "name": "timeline_scope_global",
+      "value": "全局"
+    },
+    {
+      "name": "timeline_scope_compact",
+      "value": "所有小屏"
+    },
+    {
+      "name": "timeline_scope_regular",
+      "value": "所有大屏"
+    },
+    {
+      "name": "timeline_scope_harmony_compact",
+      "value": "HarmonyOS 手机"
+    },
+    {
+      "name": "timeline_scope_harmony_regular",
+      "value": "HarmonyOS 平板"
+    },
+    {
+      "name": "timeline_scope_android_compact",
+      "value": "Android 手机"
+    },
+    {
+      "name": "timeline_scope_android_regular",
+      "value": "Android 平板"
+    },
+    {
+      "name": "timeline_scope_ios_compact",
+      "value": "iPhone"
+    },
+    {
+      "name": "timeline_scope_ios_regular",
+      "value": "iPad"
+    },
+    {
+      "name": "timeline_scope_macos",
+      "value": "Mac"
+    },
+    {
+      "name": "timeline_scope_web_compact",
+      "value": "Web 手机端"
+    },
+    {
+      "name": "timeline_scope_web_regular",
+      "value": "Web 桌面端"
     }
   ]
 }
