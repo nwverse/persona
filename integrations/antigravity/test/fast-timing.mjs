@@ -15,6 +15,7 @@ export const FAST_TIMING = {
   watchIdleMaxMs: 80,
   quietSettleMs: 70,
   interruptSettleMs: 120,
+  handBackSettleMs: 60,
   credentialCheckMs: 30,
   nativeErrorRetryMs: 0,
   summaryBehindRetryMs: 40,

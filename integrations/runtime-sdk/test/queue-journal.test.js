@@ -206,3 +206,50 @@ test('mixed v1 receipts migrate on save and share one FIFO limit across restarts
   invalid.restore('s')
   assert.equal(invalid.unavailable('s'), true)
 })
+
+test('an input that was never taken waits again in its place, and a failed write leaves it as it was', () => {
+  const { open, failing } = fixture()
+  const a = { text: 'A', images: [], clientMsgId: 'a' }, b = { text: 'B', images: [], clientMsgId: 'b' }
+  const queue = open()
+  queue.replace('s', [], [a, b])
+  queue.release('s', a) // not dispatched: nothing to do
+  queue.dispatch('s', a, { cursor: 1 })
+  failing(true)
+  assert.throws(() => queue.release('s', a))
+  assert.deepEqual(a.dispatch, { cursor: 1 })
+  assert.equal(queue.lookup('s', 'a'), 'uncertain')
+  failing(false)
+  queue.release('s', a)
+  assert.equal(queue.lookup('s', 'a'), 'waiting')
+  assert.deepEqual(open().restore('s').map(input => [input.clientMsgId, input.dispatch]), [['a', undefined], ['b', undefined]])
+  queue.dispatch('s', a, { cursor: 2 })
+  queue.confirm('s', new Map([[a, { index: 0 }]]))
+  queue.release('s', a) // it has left the queue
+  assert.equal(queue.lookup('s', 'a'), 'confirmed')
+})
+
+test('in any order of writes, returns, receipts and restarts no input is lost and none comes back after its receipt', () => {
+  let seed = 7
+  const next = n => (seed = seed * 48271 % 2147483647) % n
+  for (let round = 0; round < 300; round++) {
+    const { open } = fixture()
+    let queue = open(), marks = 0
+    const ids = ['a', 'b', 'c', 'd']
+    queue.replace('s', [], ids.map(id => ({ text: id, images: [], clientMsgId: id })))
+    const state = new Map(ids.map(id => [id, 'waiting']))
+    for (let step = 0; step < 25; step++) {
+      const inputs = queue.restore('s')
+      if (!inputs.length) break
+      const input = inputs[next(inputs.length)], id = input.clientMsgId
+      const op = next(5)
+      if (op < 2) { queue.dispatch('s', input, { cursor: ++marks }); state.set(id, 'uncertain') }
+      else if (op === 2) { queue.release('s', input); state.set(id, 'waiting') }
+      else if (op === 3) { if (input.dispatch) { queue.confirm('s', new Map([[input, { index: step }]])); state.set(id, 'confirmed') } }
+      else queue = open()
+      queue.restore('s')
+      for (const [key, value] of state) assert.equal(queue.lookup('s', key), value, `round ${round} step ${step} ${key}`)
+      const left = ids.filter(key => state.get(key) !== 'confirmed')
+      assert.deepEqual(queue.restore('s').map(entry => entry.clientMsgId), left)
+    }
+  }
+})

@@ -1690,6 +1690,17 @@ appears in `queued_unconfirmed`. Send Now and automatic handoff skip these input
 using Edit to recover one or Delete to withdraw it. A review edit can include `expected_queue` and
 `expected_unconfirmed` so a late receipt cannot shift a different input into the selected position.
 
+**Queued inputs that come back.** Send Now cuts the running turn when the next message cannot join it. Antigravity can
+then answer a request as cancelled that it never took: one the cut was meant for, or the next one, written while it
+still winds the cut down. The companion looks at the record before it goes on (`giveBackUntaken` in `lib/runtime.js`). The
+record has the turn's messages in the order they went out, and anything the turn did (words, a thought, a tool, a permission
+card) shows that its first message was read. A message past the recorded ones goes back to the queue, in front, without its
+marker, and its copy leaves the conversation. The message that Send Now was pressed for goes first. When Antigravity is
+gone, its record cannot be read, or it is still busy after 10 seconds, the message comes back in `queued_unconfirmed`. So does
+one that Antigravity gave back twice in a row. Nothing goes past such a message by itself, also after a restart: the user
+sends the ones behind it, or takes it back. Stop brings nothing back. A message that Send Now cut before it was written goes
+back too.
+
 An explicit native user input with a matching client ID clears the marker and payload. Without a client ID, a
 completed input is recognized by what it says and when (`claimSteps` in `src/queued-inputs.ts`): the same normalized
 text without the characters nobody sees (zero-width spaces and joiners, which Antigravity leaves out), as many photos,

@@ -64,7 +64,7 @@ setInterval(() => {
     } else if (update.replyTo !== undefined) {
       const id = update.replyTo
       promptIds = promptIds.filter(pending => pending !== id)
-      send(update.error ? { id, error: update.error } : { id, result: { stopReason: 'end_turn' } })
+      send(update.error ? { id, error: update.error } : { id, result: { stopReason: update.stop || 'end_turn' } })
     } else if (update.raisePermission) {
       // Simulate a background command inside the already-held prompt asking the owner
       // for permission AFTER the foreground turn released (#32423 unsafe-cancel arm).
@@ -239,6 +239,10 @@ async function startFixture(t, initialControl = {}, runtimeOpts = {}, nodeFeatur
     appendJsonLine(join(dir, 'updates.jsonl'), { worker_pid: request?.worker_pid, ...update })
   }
   const setControl = (c) => writeFileSync(join(dir, 'control.json'), JSON.stringify(c))
+  // Antigravity writes each message it takes into its record. Tests with heldPromptExport write theirs.
+  let taken = 0
+  const took = (...texts) => texts.forEach(content => appendJsonLine(join(brainLogs, 'transcript_full.jsonl'),
+    { step_index: taken++, type: 'USER_INPUT', source: 'USER_EXPLICIT', content, status: 'DONE', created_at: new Date().toISOString() }))
   const row = (id = pid) => n.last('runtime.sessions')?.sessions.find((s) => s.session_id === id)
   const pushedItems = () => n.all('session.items').flatMap((ev) => ev?.items ?? [])
   const restart = async () => {
@@ -250,7 +254,7 @@ async function startFixture(t, initialControl = {}, runtimeOpts = {}, nodeFeatur
     runtime.start()
     await until('inventory from the new companion', () => n.all('runtime.sessions').length > before && row(), SLOW)
   }
-  return { rejections, dir, agyBin, agyDir, personadBin, get runtime() { return runtime }, restart, n, pid, calls, pushUpdate, setControl, row, pushedItems, a2aTokenRequests: () => a2aTokenRequests }
+  return { rejections, dir, agyBin, agyDir, personadBin, get runtime() { return runtime }, restart, n, pid, calls, pushUpdate, setControl, took, row, pushedItems, a2aTokenRequests: () => a2aTokenRequests }
 }
 
 function appendJsonLine(path, value) {
@@ -303,9 +307,9 @@ function heldPromptExport(fx) {
     // The last prompt as Antigravity records it: its blocks run together, a context resource under a label.
     recorded: () => promptRequests().at(-1).params.prompt.map(block => block.type === 'text' ? block.text
       : block.resource.uri.startsWith('persona-context:') ? `Content of ${block.resource.uri}:\n${block.resource.text}` : '').join(''),
-    respond: (index, error) => {
+    respond: (index, error, stop) => {
       const { id, worker_pid } = promptRequests()[index]
-      fx.pushUpdate({ replyTo: id, worker_pid, error })
+      fx.pushUpdate({ replyTo: id, worker_pid, error, stop })
     },
   }
 }
@@ -6530,6 +6534,8 @@ test('session.queue.send_now falls back to session/cancel on option change or op
   await fx.n.peer.call('session.start', { cwd: fx.dir, prompt: 'Base turn', assistant: true })
   await until('turn 1 prompt reached ACP', () => fx.calls().filter((c) => c.method === 'session/prompt').length === 1, SLOW)
 
+  fx.took('Base turn')
+
   // Option change (mode: plan) must cancel the running prompt rather than steering.
   assert.equal((await fx.n.peer.call('session.send', { session_id: fx.pid, text: 'Plan turn', mode: 'plan', assistant: true })).queued, true)
   await fx.n.peer.call('session.queue.send_now', { session_id: fx.pid })
@@ -6582,6 +6588,8 @@ test('queues steer: true and cancels on send_now when channel changes instead of
   })
   assert.equal(sameRes.queued, undefined, 'unchanged channel must still steer mid-turn')
   await until('same-channel steer reached ACP', () => fx.calls().filter((c) => c.method === 'session/prompt').length === 2, SLOW)
+
+  fx.took('turn on channel A', 'same channel steer')
 
   // Different channel must queue instead of steering into channelA's worker.
   const changedRes = await fx.n.peer.call('session.send', {
@@ -6725,8 +6733,8 @@ test('queues steer: true and rotates attested worker when guest_policy or inbox_
   })
 })
 
-test('preserves buffered pendingSteers when send_now cancels setupPending turn, while explicit interrupt discards them', async (t) => {
-  await t.test('send_now during setupPending preserves accepted pendingSteers ahead of queued turns', async (st) => {
+test('keeps the cut turn and its buffered pendingSteers when send_now cancels setupPending, while explicit interrupt discards them', async (t) => {
+  await t.test('send_now during setupPending sends the asked message first and keeps the others in their order', async (st) => {
     const fx = await startFixture(st)
     await fx.n.peer.call('session.start', {
       cwd: fx.dir,
@@ -6778,22 +6786,18 @@ test('preserves buffered pendingSteers when send_now cancels setupPending turn, 
     await fx.n.peer.call('session.queue.send_now', { session_id: fx.pid })
     await turn1
 
-    // First delivered prompt must be the preserved pendingSteers entry, not silently dropped.
-    await until('preserved pendingSteers prompt reaches ACP first', () =>
-      fx.calls().filter((c) => c.method === 'session/prompt').length === 1, SLOW)
-    assert.match(JSON.stringify(fx.calls().filter((c) => c.method === 'session/prompt')[0].params.prompt), /buffered steer during setup/)
-
-    fx.pushUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'steer reply' } })
-    fx.pushUpdate({ end: true })
-
-    // Second delivered prompt must be the queued follow-up.
-    await until('queued follow-up prompt reaches ACP second', () =>
-      fx.calls().filter((c) => c.method === 'session/prompt').length === 2, SLOW)
-    assert.match(JSON.stringify(fx.calls().filter((c) => c.method === 'session/prompt')[1].params.prompt), /queued follow-up after steer/)
-
-    fx.pushUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'follow-up reply' } })
-    fx.pushUpdate({ end: true })
+    // The message Send now was pressed for goes first. Turn 1, cut before it was written, and its buffered steer are
+    // kept and follow in the order they were sent.
+    const texts = () => fx.calls().filter((c) => c.method === 'session/prompt').map(c => c.params.prompt[0].text)
+    for (const [i, text] of ['queued follow-up after steer', 'turn 1 delayed setup', 'buffered steer during setup'].entries()) {
+      await until(`${text} reaches ACP`, () => texts().length === i + 1, SLOW)
+      assert.equal(texts()[i], text)
+      fx.took(text)
+      fx.pushUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `reply ${i}` } })
+      fx.pushUpdate({ end: true })
+    }
     await until('session settles cleanly', () => fx.row()?.status !== 'working', SLOW)
+    assert.equal(texts().length, 3)
   })
 
   await t.test('explicit session.interrupt during setupPending still discards pendingSteers', async (st) => {
@@ -6863,6 +6867,8 @@ test('hardens steer drain bounds, microtask ordering, non-assistant channel swit
     assert.equal(sameRes.queued, undefined)
     await until('same rev steer reached ACP', () => fx.calls().filter((c) => c.method === 'session/prompt').length === 2, SLOW)
 
+    fx.took('agent turn on r1', 'same rev steer')
+
     // Bumped rev must queue, not steer.
     const r2Res = await fx.n.peer.call('session.send', {
       session_id: fx.pid,
@@ -6877,6 +6883,8 @@ test('hardens steer drain bounds, microtask ordering, non-assistant channel swit
       fx.calls().filter((c) => c.method === 'initialize').length > inits1 &&
       fx.calls().filter((c) => c.method === 'session/prompt').length === 3, SLOW)
     const inits2 = fx.calls().filter((c) => c.method === 'initialize').length
+
+    fx.took('switch to r2')
 
     // Explicit switch back to native channel must also queue, not steer.
     const nativeRes = await fx.n.peer.call('session.send', {
@@ -7079,15 +7087,16 @@ test('hardens steer drain bounds, microtask ordering, non-assistant channel swit
     await credGate
     await send1
 
-    await until('preserved steer runs after checkCredentials cancel', () =>
-      fx.calls().some((c) => c.method === 'session/prompt' && c.params?.sessionId === SESSION && JSON.stringify(c.params?.prompt).includes('steer in checkCredentials')), SLOW)
+    // The message Send now was pressed for goes first, then the steer that waited for the cut turn.
+    const reached = text => () => fx.calls().some((c) => c.method === 'session/prompt' && c.params?.sessionId === SESSION && JSON.stringify(c.params?.prompt).includes(text))
+    await until('the asked plan turn runs first', reached('queued after checkCredentials'), SLOW)
+    assert.equal(reached('steer in checkCredentials')(), false)
     fx.pushUpdate({ sessionId: SESSION, sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'done 1' } })
     fx.pushUpdate({ sessionId: SESSION, end: true })
 
-    await until('queued plan turn runs second', () =>
-      fx.calls().some((c) => c.method === 'session/prompt' && c.params?.sessionId === SESSION && JSON.stringify(c.params?.prompt).includes('queued after checkCredentials')), SLOW)
+    await until('the preserved steer runs second', reached('steer in checkCredentials'), SLOW)
     // Verify cancelling was cleared: with queuedTurns now empty, steering onto the active turn must succeed.
-    const nextSteer = await fx.n.peer.call('session.send', { session_id: fx.pid, text: 'steer after cleared cancelling', assistant: true, mode: 'plan', steer: true })
+    const nextSteer = await fx.n.peer.call('session.send', { session_id: fx.pid, text: 'steer after cleared cancelling', assistant: true, steer: true })
     assert.equal(nextSteer.queued, undefined, 'cancelling must be cleared after early checkCredentials exit')
     await until('steer after cleared cancelling reached ACP', () =>
       fx.calls().some((c) => c.method === 'session/prompt' && c.params?.sessionId === SESSION && JSON.stringify(c.params?.prompt).includes('steer after cleared cancelling')), SLOW)
@@ -7110,6 +7119,8 @@ test('mid-turn session.modes keeps active turn steer options in sync', async (t)
     await until('plan-mode prompt steered without cancelling', () =>
       fx.calls().some((c) => c.method === 'session/prompt' && JSON.stringify(c.params?.prompt).includes('Matches updated plan mode')), SLOW)
     assert.equal(fx.calls().filter((c) => c.method === 'session/cancel').length, 0, 'send_now matching updated plan mode must steer without session/cancel')
+
+    fx.took('Turn 1 default', 'Matches updated plan mode')
 
     // A queued prompt requesting the old default mode must NOT steer into the plan-mode turn.
     assert.equal((await fx.n.peer.call('session.send', { session_id: fx.pid, text: 'Needs old default mode', mode: 'default', assistant: true })).queued, true)
@@ -7139,6 +7150,8 @@ test('mid-turn session.modes keeps active turn steer options in sync', async (t)
     await until('high-effort steer reached ACP', () =>
       fx.calls().some((c) => c.method === 'session/prompt' && JSON.stringify(c.params?.prompt).includes('Steer with updated high effort')), SLOW)
     assert.equal(fx.calls().filter((c) => c.method === 'session/cancel').length, 0)
+
+    fx.took('Turn 1 medium', 'Steer with updated high effort')
 
     // A queued prompt requesting old medium effort must cancel instead of steering into high effort.
     assert.equal((await fx.n.peer.call('session.send', { session_id: fx.pid, text: 'Needs old medium effort', effort: 'medium', assistant: true })).queued, true)
@@ -7219,6 +7232,7 @@ test('mid-turn session.modes keeps active turn steer options in sync', async (t)
       orchestrator: { planner: 'test-model', executor: 'test-model' },
       assistant: true,
     })).queued, true)
+    fx.took('Turn 1 orchestrator', 'Steer matching updated orchestrator')
     await fx.n.peer.call('session.queue.send_now', { session_id: fx.pid })
     await until('stale orchestrator triggers session/cancel', () => fx.calls().filter((c) => c.method === 'session/cancel').length === 1, SLOW)
     await until('old orchestrator turn starts after cancel', () =>
@@ -7449,6 +7463,7 @@ test('queued sandboxed turn and Send Now report write_sandboxed only once replac
   history.input('Tightened queued', 'sb-tight'); history.reply('Tightened done'); history.respond(2)
   await until('unsandboxed turn active', () => history.prompts().length === 4 && fx.n.last('runtime.assistant_pids')?.write_sandboxed?.[fx.pid] === undefined, SLOW)
   assert.equal((await call('session.send', { assistant: true, text: 'SendNow sandboxed', client_msg_id: 'sb-3', assistant_write_boundary: true, assistant_write_generation: 5 })).queued, true)
+  history.input('Unsandboxed next', 'sb-2')
   await call('session.queue.send_now', { assistant_write_boundary: true, assistant_write_generation: 6, assistant_sandbox: tightenedSandbox, assistant_write_profile: 'profile-sendnow' })
   await until('send_now sandboxed worker activated', () => history.prompts().length === 5 && fx.n.last('runtime.assistant_pids')?.write_profiles?.[fx.pid] === 'profile-sendnow', SLOW)
   assert.equal(fx.n.last('runtime.assistant_pids')?.write_sandboxed?.[fx.pid], true)
@@ -7679,4 +7694,205 @@ test('a late answer to a joined turn that is over leaves it as it is', async t =
   await new Promise(r => setTimeout(r, 600))
   assert.deepEqual(one.shown(), over)
   assert.ok(one.fx.runtime.idle())
+})
+
+// Send now cut the running turn, and Antigravity, still winding it down, gave the message written next straight back.
+async function handedBack(t) {
+  const held = await heldQueue(t, {}, [], { askPermission: true })
+  const { fx, history, call, queue } = held
+  await until('the turn waits for the owner', () => fx.n.asked.length > 0, SLOW)
+  await queue('First follow-up', 'one')
+  await queue('Second follow-up', 'two')
+  fx.setControl({})
+  await call('session.queue.send_now')
+  await until('the first goes out after the cut', () => history.prompts().length === 2, SLOW)
+  history.respond(1, undefined, 'cancelled')
+  return held
+}
+
+test('a message Antigravity gives back unread goes to its place in the queue, and the next one waits', async t => {
+  const { fx, history, call } = await handedBack(t)
+  await until('the first is written again', () => history.prompts().length === 3, SLOW)
+  assert.deepEqual(history.prompts(), ['Opening turn', 'First follow-up', 'First follow-up'])
+  assert.deepEqual(fx.row().queued, ['Second follow-up'])
+  assert.equal(fx.row().queued_unconfirmed, undefined)
+  history.input('First follow-up', 'one')
+  history.reply('First reply')
+  history.respond(2)
+  await until('the second follows the answer to the first', () => history.prompts().length === 4, SLOW)
+  assert.equal(history.prompts()[3], 'Second follow-up')
+  history.input('Second follow-up', 'two')
+  history.reply('Second reply')
+  history.respond(3)
+  await until('queue drained', () => fx.runtime.idle(), SLOW)
+  const users = (await call('session.items')).items.filter(i => i.role === 'user')
+  assert.deepEqual(users.map(i => i.client_msg_id), ['open', 'one', 'two'])
+})
+
+test('a message given back twice in a row stops as unconfirmed, and nothing goes past it by itself', async t => {
+  const { fx, history, call, queue } = await handedBack(t)
+  await until('the first is written again', () => history.prompts().length === 3, SLOW)
+  history.respond(2, undefined, 'cancelled')
+  await until('both wait for the owner', () => fx.runtime.idle() && fx.row()?.queued?.length === 2, SLOW)
+  assert.deepEqual(fx.row().queued, ['First follow-up', 'Second follow-up'])
+  assert.deepEqual(fx.row().queued_unconfirmed, [0])
+  await queue('Third follow-up', 'three')
+  await new Promise(resolve => setTimeout(resolve, 400))
+  assert.equal(history.prompts().length, 3)
+  await until('the third waits as well', () => fx.row()?.queued?.length === 3, SLOW)
+  assert.deepEqual(fx.row().queued, ['First follow-up', 'Second follow-up', 'Third follow-up'])
+  assert.deepEqual(fx.row().queued_unconfirmed, [0])
+  await fx.restart()
+  assert.deepEqual(fx.row().queued, ['First follow-up', 'Second follow-up', 'Third follow-up'])
+  assert.deepEqual(fx.row().queued_unconfirmed, [0])
+  assert.equal(history.prompts().length, 3)
+})
+
+test('a message that is in the record is not written again when its request is given back', async t => {
+  const held = await heldQueue(t, {}, [], { askPermission: true })
+  const { fx, history, call, queue } = held
+  await until('the turn waits for the owner', () => fx.n.asked.length > 0, SLOW)
+  await queue('First follow-up', 'one')
+  await queue('Second follow-up', 'two')
+  fx.setControl({})
+  await call('session.queue.send_now')
+  await until('the first goes out after the cut', () => history.prompts().length === 2, SLOW)
+  history.input('First follow-up', 'one')
+  history.respond(1, undefined, 'cancelled')
+  await until('the second goes out', () => history.prompts().length === 3, SLOW)
+  assert.deepEqual(history.prompts(), ['Opening turn', 'First follow-up', 'Second follow-up'])
+  await until('nothing waits', () => !fx.row()?.queued, SLOW)
+})
+
+test('Send now on the next message, pressed while the first is not in the record yet, sends that one and keeps the first', async t => {
+  const { fx, history, call, queue } = await heldQueue(t, {}, [], { askPermission: true })
+  await until('the turn waits for the owner', () => fx.n.asked.length > 0, SLOW)
+  await queue('First follow-up', 'one')
+  await queue('Second follow-up', 'two', { mode: 'plan' }) // other settings: it cannot join the first's turn
+  await queue('Third follow-up', 'three')
+  fx.setControl({})
+  await call('session.queue.send_now')
+  await until('the first is out', () => history.prompts().length === 2, SLOW)
+  await call('session.queue.send_now')
+  await until('the second is out', () => history.prompts().length === 3, SLOW)
+  assert.equal(history.prompts()[2], 'Second follow-up')
+  await until('the first is back in front', () => fx.row()?.queued?.join() === 'First follow-up,Third follow-up', SLOW)
+  assert.equal(fx.row().queued_unconfirmed, undefined)
+  history.input('Second follow-up', 'two')
+  history.reply('Second reply')
+  history.respond(2)
+  await until('the first follows', () => history.prompts().length === 4, SLOW)
+  assert.equal(history.prompts()[3], 'First follow-up')
+  const users = (await call('session.items')).items.filter(i => i.role === 'user')
+  assert.deepEqual(users.map(i => i.client_msg_id), ['open', 'two', 'one'])
+})
+
+test('a message that joined the turn and was never taken goes back when Send now cuts that turn', async t => {
+  const { fx, history, call, queue } = await heldQueue(t)
+  await queue('First follow-up', 'one')
+  await queue('Second follow-up', 'two')
+  await call('session.queue.send_now')
+  await until('the first joined the turn', () => history.prompts().length === 2, SLOW)
+  fx.n.resolve = () => new Promise(() => {}) // the card stays open, so the second cannot join
+  fx.pushUpdate({ raisePermission: true })
+  await until('the turn asks the owner', () => fx.n.asked.length > 0, SLOW)
+  await call('session.queue.send_now')
+  await until('the second is out', () => history.prompts().length === 3, SLOW)
+  assert.equal(history.prompts()[2], 'Second follow-up')
+  await until('the first is back', () => fx.row()?.queued?.join() === 'First follow-up', SLOW)
+  assert.equal(fx.row().queued_unconfirmed, undefined)
+  const users = (await call('session.items')).items.filter(i => i.role === 'user')
+  assert.deepEqual(users.map(i => i.client_msg_id), ['open', 'two'])
+})
+
+test('a message is unconfirmed when Antigravity is gone before its record could say', async t => {
+  const { fx, history, call, queue } = await heldQueue(t, { handBackSettleMs: 5000 }, [], { askPermission: true })
+  await until('the turn waits for the owner', () => fx.n.asked.length > 0, SLOW)
+  await queue('First follow-up', 'one')
+  await queue('Second follow-up', 'two')
+  fx.setControl({})
+  await call('session.queue.send_now')
+  await until('the first goes out after the cut', () => history.prompts().length === 2, SLOW)
+  history.respond(1, undefined, 'cancelled')
+  fx.pushUpdate({ exit: true })
+  await until('both wait for the owner', () => fx.runtime.idle() && fx.row()?.queued?.length === 2, SLOW)
+  assert.deepEqual(fx.row().queued_unconfirmed, [0])
+  assert.equal(history.prompts().length, 2)
+})
+
+test('only the owner goes past a message in doubt, and what is behind it still waits afterwards', async t => {
+  const { fx, history, call, queue } = await handedBack(t)
+  await queue('Third follow-up', 'three')
+  await until('the first is written again', () => history.prompts().length === 3, SLOW)
+  history.respond(2, undefined, 'cancelled')
+  await until('all wait for the owner', () => fx.runtime.idle() && fx.row()?.queued?.length === 3, SLOW)
+  await assert.rejects(call('session.queue.send_now', { automatic: true }), { code: 'queue_changed', data: { delivered: 'none' } })
+  assert.equal(history.prompts().length, 3)
+  await call('session.queue.send_now')
+  await until('the owner sends the second', () => history.prompts().length === 4, SLOW)
+  assert.equal(history.prompts()[3], 'Second follow-up')
+  history.input('Second follow-up', 'two')
+  history.reply('Second reply')
+  history.respond(3)
+  await until('the second is answered', () => fx.runtime.idle(), SLOW)
+  await new Promise(resolve => setTimeout(resolve, 300))
+  assert.equal(history.prompts().length, 4)
+  assert.deepEqual(fx.row().queued, ['First follow-up', 'Third follow-up'])
+  assert.deepEqual(fx.row().queued_unconfirmed, [0])
+})
+
+test('Stop does not bring a message back', async t => {
+  const { fx, history, call, queue } = await heldQueue(t, {}, [], { askPermission: true })
+  await until('the turn waits for the owner', () => fx.n.asked.length > 0, SLOW)
+  await queue('First follow-up', 'one')
+  await call('session.queue.send_now')
+  await until('the first is out', () => history.prompts().length === 2, SLOW)
+  await call('session.interrupt')
+  await until('stopped', () => fx.runtime.idle(), SLOW)
+  assert.equal(fx.row().queued, undefined)
+  assert.equal(history.prompts().length, 2)
+})
+
+test('Send now on the next message, pressed while the first is still being prepared, sends that one and keeps the first', async t => {
+  const fx = await startFixture(t)
+  const history = heldPromptExport(fx)
+  await fx.n.peer.call('session.start', { cwd: fx.dir, assistant: true })
+  fx.setControl({ setModeDelayMs: 400 })
+  const send = (text, client_msg_id, options) => fx.n.peer.call('session.send', { session_id: fx.pid, assistant: true, text, client_msg_id, ...options })
+  const first = send('First message', 'one', { mode: 'plan' })
+  await until('the first is being prepared', () => fx.calls().some(c => c.method === 'session/set_mode'), SLOW)
+  assert.deepEqual(await send('Second message', 'two', { mode: 'plan' }), { ok: true, queued: true })
+  await fx.n.peer.call('session.queue.send_now', { session_id: fx.pid })
+  await first
+  await until('the second is out', () => history.prompts().length === 1, SLOW)
+  assert.deepEqual(history.prompts(), ['Second message'])
+  await until('the first waits', () => fx.row()?.queued?.join() === 'First message', SLOW)
+  assert.equal(fx.row().queued_unconfirmed, undefined)
+  history.input('Second message', 'two')
+  history.reply('Second reply')
+  history.respond(0)
+  await until('the first follows', () => history.prompts().length === 2, SLOW)
+  assert.equal(history.prompts()[1], 'First message')
+})
+
+test('a message sent directly is unconfirmed too when nothing can say whether it was read, and its late record settles it', async t => {
+  const fx = await startFixture(t, {}, { handBackSettleMs: 5000 })
+  const history = heldPromptExport(fx)
+  await fx.n.peer.call('session.start', { cwd: fx.dir, assistant: true })
+  const send = (text, client_msg_id) => fx.n.peer.call('session.send', { session_id: fx.pid, assistant: true, text, client_msg_id })
+  await send('First message', 'one')
+  await until('the first is out', () => history.prompts().length === 1, SLOW)
+  await send('Second message', 'two')
+  history.respond(0, undefined, 'cancelled')
+  fx.pushUpdate({ exit: true })
+  await until('both wait for the owner', () => fx.runtime.idle() && fx.row()?.queued?.length === 2, SLOW)
+  assert.deepEqual(fx.row().queued, ['First message', 'Second message'])
+  assert.deepEqual(fx.row().queued_unconfirmed, [0])
+  assert.equal(history.prompts().length, 1)
+  await fx.runtime.stop()
+  history.input('First message', 'one') // Antigravity had taken it after all
+  await fx.restart()
+  await until('only the second waits', () => fx.row()?.queued?.join() === 'Second message', SLOW)
+  assert.equal(fx.row().queued_unconfirmed, undefined)
+  assert.equal(history.prompts().length, 1)
 })

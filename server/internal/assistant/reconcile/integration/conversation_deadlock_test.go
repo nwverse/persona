@@ -3,6 +3,7 @@ package integration_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -81,6 +82,7 @@ func (h *deadlockHub) AppCall(context.Context, assistant.AppCall) (json.RawMessa
 func (h *deadlockHub) DeviceCall(_ context.Context, call assistant.DeviceCall) (json.RawMessage, error) {
 	var p struct {
 		SessionID string `json:"session_id"`
+		Automatic bool   `json:"automatic"`
 	}
 	_ = json.Unmarshal(call.Params, &p)
 
@@ -122,6 +124,9 @@ func (h *deadlockHub) DeviceCall(_ context.Context, call assistant.DeviceCall) (
 
 	case reconcile.MethodSessionQueueSendNow:
 		h.sendNowCalls[p.SessionID]++
+		if !p.Automatic { // nobody pressed it, so the runtime must not go past a message in doubt for it
+			return nil, errors.New("the patrol's Send now does not say that it is automatic")
+		}
 		if err := h.sendNowErr[p.SessionID]; err != nil {
 			return nil, err
 		}

@@ -17,6 +17,8 @@ interface Dispatch {
   at: number;
   /** Every other send of the same words: later ones, and earlier ones that Antigravity could still take. */
   others?: OtherSend[];
+  /** Antigravity gave it back, and nothing says for sure that it was not read. Only the user moves on from here. */
+  returned?: true;
 }
 
 interface Echo {
@@ -1920,6 +1922,14 @@ export function createQueuedInputs(agyDir: string, identity: SessionIdentity, op
       const at = Date.now();
       journal.dispatch(rawId, input, { ordinal, after, at });
       noteSend(rawId, input.text, input.images, at, running, input, input);
+    },
+    /** Antigravity gave a message back. sent: when and where it went out, unless its record shows that it never took the
+     *  message, which then waits again. */
+    giveBack(rawId: string, input: QueuedInput, sent?: Dispatch) {
+      if (!sent) return journal.release(rawId, input);
+      const marker = { ...sent, ...input.dispatch, returned: true as const };
+      if (input.dispatch) journal.remark(rawId, new Map([[input, marker]]));
+      else journal.dispatch(rawId, input, marker); // it went out directly, not from the queue
     },
     /** A message goes out directly, not from the queue. */
     sentDirectly(rawId: string, text: string, images: readonly { mime: string; data: string }[], running = () => false, by?: object) {
