@@ -375,9 +375,9 @@ func (h *Hub) sendMessageOnce(w http.ResponseWriter, r *http.Request, m *Machine
 					tokToRevoke := shareTurnTok
 					defer func() {
 						if !shareTurnDelivered {
-							revCtx, revCancel := context.WithTimeout(db.Send(context.Background()), 5*time.Second)
+							revCtx, revCancel := context.WithTimeout(context.Background(), 5*time.Second)
 							defer revCancel()
-							h.sharing().RevokeDelegationTurn(revCtx, tokToRevoke)
+							h.sharing().RevokeDelegationTurn(db.Send(revCtx), tokToRevoke)
 						}
 					}()
 					sendCtx = withShareTurnToken(sendCtx, shareTurnTok)
