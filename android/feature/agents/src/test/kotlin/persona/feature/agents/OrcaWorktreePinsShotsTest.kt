@@ -4,8 +4,12 @@ import androidx.activity.ComponentActivity
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.test.captureToImage
+import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
+import androidx.compose.ui.test.performClick
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import org.junit.Assert.*
 import org.junit.Rule
@@ -58,8 +62,12 @@ class OrcaWorktreePinsShotsTest {
     @Test fun briefDark() = shoot(AppStyle.Brief, true)
     @Test fun boardLight() = shoot(AppStyle.Board, false)
     @Test fun boardDark() = shoot(AppStyle.Board, true)
+    @Test @Config(qualifiers = "en-w360dp-h1200dp-xhdpi", fontScale = 2f)
+    fun largeLight() = shoot(AppStyle.Glass, false, "large")
+    @Test @Config(qualifiers = "en-w360dp-h1200dp-xhdpi", fontScale = 2f)
+    fun largeDark() = shoot(AppStyle.Glass, true, "large")
 
-    private fun shoot(style: AppStyle, dark: Boolean) {
+    private fun shoot(style: AppStyle, dark: Boolean, variant: String = style.name.lowercase()) {
         val service = object : PaseoCatalogTestService() {
             override val worktrees: WorktreeManagement = FakeWorktrees()
         }.apply { rows = listOf(main, review, next, plain) }
@@ -82,9 +90,12 @@ class OrcaWorktreePinsShotsTest {
         assertEquals(listOf("draft"), groups[1].visibleRows.map { it.session.sessionId })
         val directory = File(System.getProperty("persona.shots") ?: "build/orca-pin-shots").also { it.mkdirs() }
         rule.onRoot().captureToImage().asAndroidBitmap().let { bitmap ->
-            directory.resolve("orca-pins-${style.name.lowercase()}-${if (dark) "dark" else "light"}.png").outputStream().use {
+            directory.resolve("orca-pins-$variant-${if (dark) "dark" else "light"}.png").outputStream().use {
                 assertTrue(bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it))
             }
         }
+        // A tap on a pin without rows opens its existing worktree actions. It cannot unfold an empty list.
+        rule.onNodeWithContentDescription("next-trip", substring = true).performClick()
+        rule.onNodeWithText(rule.activity.getString(R.string.agents_worktree_copy_path)).assertIsDisplayed()
     }
 }

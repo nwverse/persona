@@ -74,9 +74,11 @@ struct ChatExportSheet: View {
                             .font(Theme.Font.caption)
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
+                            .accessibilityIdentifier("export.error.detail")
                         Button("Try Again") { attempt += 1 }.themedButton()
                     }
                     .padding(Theme.Space.l)
+                    .accessibilityIdentifier("export.error")
                 }
             }
             .themedGroupedPage()
@@ -177,7 +179,7 @@ struct ChatExportSheet: View {
                     .frame(maxWidth: .infinity)
             }
             .themedButton(prominent: true)
-            .disabled(working || pages.isEmpty)
+            .disabled(working || pages.isEmpty || failed != nil)
             .accessibilityIdentifier("export.share")
         }
         .padding(.horizontal, Theme.Space.page)
@@ -514,7 +516,10 @@ struct ChatExportSheet: View {
             // A switch changed: the next drawing says what shows.
         } catch {
             guard !Task.isCancelled else { return }
-            failed = error.shown
+            pages = []
+            summary = .empty
+            hasSummary = false
+            failed = error.shown ?? error.localizedDescription
             working = false
         }
     }

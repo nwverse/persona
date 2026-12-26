@@ -375,3 +375,9 @@ func TestRetryInboundRespectsSharedBusDeadline(t *testing.T) {
 		t.Fatalf("shared budget retry = (err=%v, attempts=%d, waitCalls=%d), want ErrNotSent, attempts=2, waitCalls=0", err, attempts, host.waitCalls)
 	}
 }
+
+func TestBotAllowedSaysWhatIsOffInTheOwnersLanguage(t *testing.T) {
+	if err := BotAllowed(i18n.Ja, false, false, false); err == nil || !strings.Contains(err.Error(), "Larkボット") {
+		t.Fatal(err)
+	}
+}

@@ -38,8 +38,6 @@
             "web/src/views/shell/chat/MessageActions.tsx": {"messageActions": "out", "messageContextActions": "out"}
           },
           "callers": [
-            "web/src/modules/health/Health.tsx",
-            "web/src/modules/health/HealthWorkspace.tsx",
             "web/src/views/shell/overlays/PersonaAssistant.tsx",
             "web/src/views/assistant/TaskPanel.tsx",
             "web/src/views/spaces/Space.tsx",
@@ -502,6 +500,14 @@
       "adapter": "swiftui",
       "binding": {
         "apple/Persona/Views/RootView.swift": {"containers": ["AssistantRootTab", "AgentsRootTab", "MessagesRootTab", "InboxRootTab", "SettingsRootTab"]}
+      }
+    },
+    {
+      "client": "ios",
+      "surface": "settings-appearance",
+      "adapter": "swiftui",
+      "binding": {
+        "apple/Persona/Views/Settings/AppearanceSettingsView.swift": {"containers": ["AppearanceSection"], "bindings": ["hideInlinePaste"]}
       }
     },
     {
@@ -1362,6 +1368,34 @@
       ],
       "reason": "Stopped resumable Agents in #40706 hide the underlying stopped-process bar and render the standard Composer directly in Chat view, transparently resuming via POST /api/v1/sessions when the user sends a message (while explicit Resume in terminal remains in the header overflow menu). StoppedAgentLine has no live successor container or binding, so its source and migration entry are retired.",
       "issue": "#40706"
+    },
+    {
+      "path": "web/src/modules/health/Health.tsx",
+      "slots": [
+        {
+          "client": "web",
+          "surface": "conversation-header",
+          "adapter": "react",
+          "role": "builders",
+          "symbol": "callers"
+        }
+      ],
+      "reason": "U-Web PR 2 (#41609) retires the legacy built-in web/src/modules/health/ pages in favor of the standalone extensions/health package (generic ExtensionNavPage nav_page slot) and the permanent Core read-only history panel (web/src/pages/HealthReadOnlyPanel.tsx hosted by Space.tsx). Health.tsx has no live successor header caller, so its source is retired.",
+      "issue": "#41609"
+    },
+    {
+      "path": "web/src/modules/health/HealthWorkspace.tsx",
+      "slots": [
+        {
+          "client": "web",
+          "surface": "conversation-header",
+          "adapter": "react",
+          "role": "builders",
+          "symbol": "callers"
+        }
+      ],
+      "reason": "U-Web PR 2 (#41609) retires the legacy built-in web/src/modules/health/ workspace trial page alongside Health.tsx in favor of the standalone extensions/health package and the permanent Core read-only history panel. HealthWorkspace.tsx has no live successor header caller, so its source is retired.",
+      "issue": "#41609"
     }
   ]
 }

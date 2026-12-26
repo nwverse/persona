@@ -105,9 +105,8 @@ func (s *Service) persistPreparedStory(ctx context.Context, t Todo, a *acceptAsk
 }
 
 // withReviewsNow is t with its reviews as they stand. Who raises a decision read t before the review that raised it, and
-// by an old park still on top there the new question would be stale (acceptAskStale). The reviews alone: a question
-// dropped here for a to-do closed or reopened meanwhile would leave its claim, which holds back later "Please verify"
-// cards. Kept, it is over for whoever reads it (acceptAskEnded, acceptAskStale).
+// by an old park still on top there the new question would be stale (acceptAskStale). The reviews alone: a question of a
+// to-do closed or reopened meanwhile is kept, and over for whoever reads it (acceptAskEnded, acceptAskStale).
 func (s *Service) withReviewsNow(t Todo) Todo {
 	if cur, ok := s.todoNow(t.ID); ok {
 		t.Supervision = cur.Supervision

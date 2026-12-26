@@ -114,6 +114,7 @@ type updater struct {
 	// edgeConfirmed tells the edge the update this slot is the result of is confirmed (a slot only, else nil).
 	edgeConfirmed func()
 	edgeRefresh   func(context.Context, string) error
+	frontWait     *updateprogram.FrontWait // for the edge's replacement
 	startWatch    func(prev, pendingPath string) error
 	target        func() (string, error)
 	// self is the binary this hub runs as (runningBinary): persona-hub goes on as the persona-hub the update
@@ -195,7 +196,7 @@ func newUpdater(h *Hub) *updater {
 		devRun:          update.DevelopmentRequest,
 		exec:            execHubBinary,
 		startWatch:      updateprogram.StartWatchdog, target: ServerBinary, self: updateprogram.RunningBinary, services: systemServices(), confirmIn: updateConfirmIn, idleEvery: updateIdleEvery,
-		manualIdle: updateManualIdle, state: "idle",
+		manualIdle: updateManualIdle, state: "idle", frontWait: updateprogram.NewFrontWait(h.machineName, h.logf),
 		notify: func(title, body string) {
 			h.push.send(map[string]any{"aps": map[string]any{
 				"alert": map[string]any{"title": title, "body": body}, "sound": "default", "thread-id": "hub_update",
@@ -206,8 +207,7 @@ func newUpdater(h *Hub) *updater {
 	transport.Proxy = u.proxyFor
 	if h.slot != nil {
 		u.exec = u.slotExec
-		h.slot.SetIdle(u.canHandoverIdle)
-		h.slot.SetReleaseCheck(func() error { return h.verifyIdleRoster(true) })
+		u.frontWait.WatchSlot(h.slot, u.canHandoverIdle, func() error { return h.verifyIdleRoster(true) })
 		u.handover = func(ctx context.Context, target string, build int64) error {
 			return hubedge.RunChildHandoverSwitch(ctx, h.slot, target, build, !u.forceRequested(), h.cfg != nil && h.cfg.Assistant.StartsBuiltin(),
 				func() bool { return h.bus.handover.IsHolding(busAssistant) },
@@ -869,8 +869,8 @@ func (u *updater) refreshEdgeWhenIdle(ctx context.Context, resume bool) {
 	if u.h.slot != nil {
 		slot = u.h.slot.Name
 	}
-	attempt := updateprogram.RefreshAttempt(ctx, resume, u.dir, ControlPath(), slot, u.h.build, u.self, u.canHandoverIdle, u.edgeConfirmed, u.edgeRefresh)
-	if err := updateprogram.WaitForRefresh(ctx, u.idleEvery, resume, u.load, u.reserveEdgeRefresh, attempt); err != nil && ctx.Err() == nil {
+	attempt := updateprogram.RefreshAttempt(ctx, resume, u.dir, ControlPath(), slot, u.h.build, u.self, u.frontWait.Watch(u.canHandoverIdle), u.edgeConfirmed, u.edgeRefresh)
+	if err := updateprogram.WaitForRefresh(ctx, u.idleEvery, resume, u.load, u.reserveEdgeRefresh, attempt, u.frontWait); err != nil && ctx.Err() == nil {
 		u.h.logf("update: edge refresh: %v", err)
 	}
 }
@@ -1011,7 +1011,7 @@ func (u *updater) viewLocked(l i18n.Lang, managers []updatelayers.ManagerInput, 
 		DevelopmentProgress: u.developmentProgress, DevelopmentStarted: u.developmentStarted,
 		BackupConfig: u.developmentBackupConfigLocked, ConfigPresent: u.h.cfg != nil, ConfigDir: configDir(u.h.cfg),
 		Release: u.release, Blocked: u.blocked, Upgrade: u.upgradeStatus, UpgradeBridge: u.upgradeBridge,
-		UpgradeProblem: u.upgradeProblem,
+		UpgradeProblem: u.upgradeProblem, FrontWait: u.frontWait.View(),
 		Layers: func() *assistantwire.RedactedUpdateLayers {
 			rl := updatelayers.Redact(u.layersLocked(time.Now(), managers, nodes))
 			return &rl

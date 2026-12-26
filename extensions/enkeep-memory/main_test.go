@@ -30,6 +30,7 @@ func TestConformance(t *testing.T) {
 	a := newApp()
 	a.rb = rulebook.NewService(nil, nil, time.UTC)
 	exttest.Check(t, manifest, exttest.Serve(t, program(a)))
+	t.Cleanup(a.Close)
 }
 
 func TestInitUsesOneHubCredentialPair(t *testing.T) {
@@ -72,6 +73,7 @@ func TestInitUsesOneHubCredentialPair(t *testing.T) {
 func TestConformanceWithRulebooksHub(t *testing.T) {
 	a := newApp()
 	h := exttest.Start(t, manifest, exttest.Serve(t, program(a)))
+	t.Cleanup(a.Close) // stop backfill before the host removes its data directory
 	h.Answer("assistant.rulebooks.list", func(json.RawMessage) (any, error) {
 		return wire.AssistantRulebooksListResult{
 			Rulebooks: []wire.AssistantRulebookConfig{{

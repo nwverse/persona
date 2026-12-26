@@ -1,13 +1,47 @@
 package agentnaming
 
 import (
+	"cmp"
 	"crypto/rand"
 	"encoding/hex"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
+
+// TabNameStart binds a start's naming input to the session and exact placeholder the node answered with. The requested
+// name is only a fallback for an incomplete answer: the node's expected-name recheck remains the authority. A session
+// in Claude's desktop app or an engine runtime (such as T3 Code) has no terminal tab: it gets none to name; Claude
+// Desktop names its session via desktop_start_naming.go (#13728), and runtimes own their own session titles.
+func TabNameStart(machine string, c proto.Session, requested, nameFrom string) assistantwire.AgentTabNameStart {
+	if c.SourceKind == proto.SourceClaudeDesktop || c.SourceKind == proto.SourceRuntime {
+		return assistantwire.AgentTabNameStart{}
+	}
+	return assistantwire.AgentTabNameStart{
+		MachineID: assistantwire.AgentMachineID(machine), SessionID: assistantwire.AgentSessionID(c.SessionID),
+		TabID:           assistantwire.AgentTabID(cmp.Or(c.SlotID, c.TabID)),
+		ExpectedTabName: cmp.Or(c.RenamableTabName(), requested), NameFrom: nameFrom,
+	}
+}
+
+// SetExplicitStartTitle writes title into params["title"] when non-empty after trimming.
+func SetExplicitStartTitle(params map[string]any, title string) {
+	if explicit := strings.TrimSpace(title); explicit != "" {
+		params["title"] = explicit
+	}
+}
+
+// SetStartTitleOrPlaceholder writes explicit title when present, otherwise marks params["title_placeholder"] = true so
+// runtimes (such as T3 Code) drop the local placeholder tab label and generate their own thread title.
+func SetStartTitleOrPlaceholder(params map[string]any, explicit string) {
+	if trimmed := strings.TrimSpace(explicit); trimmed != "" {
+		params["title"] = trimmed
+		return
+	}
+	params["title_placeholder"] = true
+}
 
 // What the naming used of the root package's small helpers, here so it does not reach back for them. Each is a copy
 // of the root's (named after it), which keeps its own.

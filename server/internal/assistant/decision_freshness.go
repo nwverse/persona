@@ -2,8 +2,6 @@ package assistant
 
 import (
 	"time"
-
-	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
 // todoDecisionWaitingSince is when a row's current owner wait began, mirroring the web Overview's
@@ -24,9 +22,4 @@ func todoDecisionWaitingSince(t listedTodo) (time.Time, bool) {
 		return t.CreatedAt, true
 	}
 	return time.Time{}, false
-}
-
-// keep the shared rule reachable from tests and callers in this package without importing assistantwire directly.
-func decisionFreshness(state assistantwire.OverviewLifecycleState, expiresAt, since time.Time, waiting bool, now time.Time) (assistantwire.TodoFreshnessGroup, string) {
-	return assistantwire.DecisionFreshness(state, expiresAt, since, waiting, now)
 }

@@ -30,14 +30,14 @@ const nestedPtyPSTree = `
 // to the pane's shell as a command once claude had left it. Told by the pty's owner, not by a variable: Orca's own
 // agent teams set TMUX in a real pane, and it stays the pane's.
 func TestOrcaNestedPtysAreNotThePanes(t *testing.T) {
-	tree := ParsePSTree(nestedPtyPSTree)
-	if q := PtyOwner(tree, 30059); q != 26485 {
+	tree := parsePSTree(nestedPtyPSTree)
+	if q := ptyOwner(tree, 30059); q != 26485 {
 		t.Errorf("owner of the pane's claude: %d, want Orca's terminal host 26485", q)
 	}
-	if q := PtyOwner(tree, 22675); q != 22651 {
+	if q := ptyOwner(tree, 22675); q != 22651 {
 		t.Errorf("owner of tmux's claude: %d, want the tmux server 22651", q)
 	}
-	if q := PtyOwner(tree, 99999); q != 0 {
+	if q := ptyOwner(tree, 99999); q != 0 {
 		t.Errorf("an unknown process has owner %d", q)
 	}
 	cands := ParsePSArgs(strings.Join([]string{
@@ -47,7 +47,7 @@ func TestOrcaNestedPtysAreNotThePanes(t *testing.T) {
 	}, "\n"), time.Now())
 	owners := map[int]int{}
 	for pid := range cands {
-		owners[pid] = PtyOwner(tree, pid)
+		owners[pid] = ptyOwner(tree, pid)
 	}
 	env := strings.Join([]string{
 		"30059 claude --resume 3029711c ORCA_PANE_KEY=tab1:leaf1 TMUX=/tmp/orca-claude-agent-teams/t1,0,1",
@@ -128,7 +128,7 @@ func TestOrcaProcessParsing(t *testing.T) {
 		"42 (claude code) S 1 42 42 34816 77 4194304": false, // background: another group has the terminal
 		"42 (claude) T 1 42 42 34816 42 4194304":      false, // stopped
 	} {
-		if ProcInFront(stat) != front {
+		if procInFront(stat) != front {
 			t.Errorf("procInFront(%q) = %v", stat, !front)
 		}
 	}

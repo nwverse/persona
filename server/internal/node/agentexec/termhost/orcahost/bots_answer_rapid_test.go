@@ -655,6 +655,8 @@ func (w *itemWorld) resting() bool {
 		return true
 	}
 	st := &w.bridge.bots
+	st.keeping.Lock()
+	defer st.keeping.Unlock()
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	up := map[string]bool{}

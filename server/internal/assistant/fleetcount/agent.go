@@ -103,7 +103,7 @@ func (a Agent) Counts(on Surface) bool {
 	case SurfaceLiveActivity():
 		return !a.visibility.LeftOut() && a.lineage == LineageRoot() && a.muting == MutingHeard()
 	case SurfaceLink():
-		return !a.visibility.LeftOut() && a.role == RoleWorker() && a.state == StateNeedsYou()
+		return !a.visibility.LeftOut() && a.role.isWorker() && a.state == StateNeedsYou()
 	case SurfaceBadge():
 		return a.listed() && a.muting == MutingHeard() && a.visibility == VisibilityListed()
 	case SurfacePersonaCards():
@@ -117,12 +117,12 @@ func (a Agent) Counts(on Surface) bool {
 // listed says whether the Agents list may show a row for the agent: not one of the assistant's conversations, and
 // not one a hide rule matches.
 func (a Agent) listed() bool {
-	return a.role == RoleWorker() && a.visibility != VisibilityHiddenByDirectory()
+	return a.role.isWorker() && a.visibility != VisibilityHiddenByDirectory()
 }
 
 // waitsInItsTerminal says whether the hub says the agent needs the owner, a dialog its terminal shows when no card
 // stands for it; the assistant's own dialogs never count.
-func (a Agent) waitsInItsTerminal() bool { return a.state == StateNeedsYou() && a.role == RoleWorker() }
+func (a Agent) waitsInItsTerminal() bool { return a.state == StateNeedsYou() && a.role.isWorker() }
 
 // waitingSince is when the agent started waiting: when its state began, else when it last changed (unknown when
 // neither is known).

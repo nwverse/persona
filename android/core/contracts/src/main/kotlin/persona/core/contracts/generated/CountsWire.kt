@@ -97,6 +97,11 @@ data class CountsViewCount(
      */
     val n: Int = 0,
     /**
+     * How many of n are bots' open Home Chats (Session.bot.home, #42034): clients showing bots in their own section
+     * subtract this from n. Absent when 0.
+     */
+    @SerialName("bot_homes") val botHomes: Int? = null,
+    /**
      * The counted rows, oldest first, at most 200; absent when none.
      */
     val keys: List<CountsRow>? = null,

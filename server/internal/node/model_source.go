@@ -36,7 +36,7 @@ func (n *Node) existingSourceProxy() *sourceproxy.Lazy {
 func (n *Node) withSessionAgySource(ctx context.Context, id string) context.Context {
 	if sourceproxy.SourceFrom(ctx).Role == "" && id != "" && n.state != nil {
 		if st, ok := n.state.get(id); ok && st.ModelSource.Role != "" {
-			return sourceproxy.WithSource(ctx, sourceSession(st.ModelSource, id))
+			return sourceproxy.WithSource(ctx, modelswitch.SourceSession(st.ModelSource, id))
 		}
 	}
 	return ctx
@@ -65,7 +65,7 @@ func (n *Node) sourceClaudeSettingsFor(ctx context.Context, launcher, cwd, setti
 		if managed.Local {
 			return settings, nil // its program reaches its own gateway with its own sign-in
 		}
-		probe = Probe{Env: providerEnv(managed, "", "", false), Args: managed.Args}
+		probe = Probe{Env: modelswitch.ProviderEnv(managed, "", "", false), Args: managed.Args}
 	} else {
 		if nativeHerdrCoreHost(n.startKind(ctx)) {
 			return settings, nil // no verified profile endpoint; never probe a POSIX rc file for this launch

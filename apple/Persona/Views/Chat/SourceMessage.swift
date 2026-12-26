@@ -65,10 +65,14 @@ struct SourceMessage: View, Equatable {
                            words: { [item] in ContextRef.parse(Self.body(item, full: $0)).rest })
     }
 
+    /// Also for its menu's actions, the row closed: then nothing opens, and the chat goes on following, or stays where it
+    /// is read. Under the open row the rest comes in place, once however many asked for it.
     private func readWhole() async throws -> String {
         // The chat's handlers answer with nothing once its page has gone.
         guard let text = try await loadFullText?(item.id), !text.isEmpty else { throw URLError(.resourceUnavailable) }
-        toggleInPlace(pin, pinKey, animation: Theme.Motion.state) { loadedText = (renderKey, text); loadError = nil }
+        guard loadedText?.key != renderKey || loadedText?.text != text else { return text }
+        func keep() { loadedText = (renderKey, text); loadError = nil }
+        if open { toggleInPlace(pin, pinKey, animation: Theme.Motion.state, keep) } else { keep() }
         return text
     }
     private var text: String { ContextRef.parse(rawText).rest }
