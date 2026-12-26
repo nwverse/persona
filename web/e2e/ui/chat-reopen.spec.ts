@@ -148,24 +148,26 @@ test("going to the top before the hub has answered", async ({ page, openApp }) =
   await expect(question(page, 6)).toBeAttached();
 });
 
-/** Makes the saved copy one from before: turns 4 to 6 are missing in it, and it does not say so. */
-const breakSavedCopy = (page: Page) => page.evaluate(() => new Promise<number>((resolve, reject) => {
+/** Makes the saved copy one from before: turns 4 to 6 are missing in it, and it does not say so. `short`: a good one that
+ *  holds the last two turns alone. */
+const breakSavedCopy = (page: Page, short = false) => page.evaluate((short) => new Promise<number>((resolve, reject) => {
   const open = indexedDB.open("persona-feed-cache");
   open.onerror = () => reject(open.error);
   open.onsuccess = () => {
     const pages = open.result.transaction("pages", "readwrite").objectStore("pages"), read = pages.getAll();
     read.onsuccess = () => {
       let kept = 0;
-      for (const page of read.result as { whole?: boolean; items: { id: string }[] }[]) {
-        delete page.whole;
-        page.items = page.items.filter((item) => !/^[ua][456]#/.test(item.id));
+      for (const page of read.result as { whole?: boolean; hasMore: boolean; items: { id: string }[] }[]) {
+        if (short) page.hasMore = true;
+        else delete page.whole;
+        page.items = page.items.filter((item) => short ? /^[ua][78]#/.test(item.id) : !/^[ua][456]#/.test(item.id));
         kept += page.items.length;
         pages.put(page);
       }
       pages.transaction.oncomplete = () => { open.result.close(); resolve(kept); };
     };
   };
-}));
+}), short);
 
 for (const offline of [false, true]) test(`a copy saved with a hole before is ${offline ? "still there to read while the hub is away" : "not taken for the whole chat"}`, async ({ page, openApp }) => {
   const { hub, back } = await openAndLeave(page, openApp);
@@ -201,7 +203,7 @@ test("a copy saved with a hole before gives way when the hub is back", async ({ 
 test("at the top while the hub is away for a moment", async ({ page, openApp }) => {
   const { hub, back } = await openAndLeave(page, openApp);
   await page.goto("/app-icon-64.png");
-  expect(await breakSavedCopy(page)).toBe(10); // so only the last two turns come from it
+  expect(await breakSavedCopy(page, true)).toBe(4);
   hub.all = turns(9);
   let answer = () => {};
   const held = new Promise<void>((resolve) => { answer = resolve; });
