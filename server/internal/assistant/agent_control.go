@@ -912,10 +912,10 @@ func (s *Service) dropContinuation(ctx context.Context, id string, rollback *con
 	s.dropAdoption(ctx, id, why)
 }
 
-// dropAdoption closes the todo an adoption made when the agent could not be put on it (why), so no empty task stays.
+// dropAdoption closes the todo an adoption made when the agent could not be put on it (why): no round ran on it.
 func (s *Service) dropAdoption(ctx context.Context, id string, why error) {
 	s.logf("adopt: task %s: %v", id, why)
-	if err := s.failTodo(ctx, id, i18n.T(s.lang(ctx), "assistant-tasks.adopt_failed", i18n.Args{"reason": why.Error()})); err != nil {
+	if _, err := s.failTodoWithPlan(ctx, "", id, i18n.T(s.lang(ctx), "assistant-tasks.adopt_failed", i18n.Args{"reason": why.Error()}), nil, true, nil); err != nil {
 		s.logf("adopt: close task %s: %v", id, err)
 	}
 }
