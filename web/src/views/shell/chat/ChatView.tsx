@@ -4926,8 +4926,6 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       node: <OutboxBubbles mid={mid} sid={sid} entries={list} canRetry={!refusedNoRow} settledAt={outboxSettledAt} settledSeen={outboxSettledSeen} hasCurrentTerminal={hasCurrentTerminal} online={online} />,
     });
   };
-  // What is known to draw nothing gets no row: the window would reserve a place for it.
-  const itemDrawn = (item: FeedItem) => feedItemDrawn(item, assistantPlans, assistantLater);
   const pushLineRow = (key: string, line: ChatLine, node: ReactNode, extra?: Partial<VirtualTranscriptRow>) => {
     if (isSaidOnDivider(line)) return;
     if (line.kind === "segment") {
@@ -5842,11 +5840,11 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
                         ),
                       });
                     } else if (d.kind === "handoff_run") {
-                      if (d.items.some(itemDrawn)) transcriptRows.push({ key: d.id, kind: "handoff_run", estimate: 80, node: <HandoffFeedRun key={d.id} items={d.items} renderOther={renderSimplifiedFeedLine} /> });
+                      transcriptRows.push({ key: d.id, kind: "handoff_run", estimate: 80, node: <HandoffFeedRun key={d.id} items={d.items} renderOther={renderSimplifiedFeedLine} /> });
                     } else if (d.kind === "inbox_forward_run") {
                       transcriptRows.push({ key: d.id, kind: "inbox_forward_run", estimate: 80, node: <InboxForwardFeedRun key={d.id} items={d.items} /> });
                     } else if (d.kind === "feed") {
-                      if (itemDrawn(d.item)) transcriptRows.push({ key: d.id, kind: "feed", estimate: 64, node: <FeedLineView key={d.id} item={d.item} simplified /> });
+                      if (feedItemDrawn(d.item, assistantPlans, assistantLater)) transcriptRows.push({ key: d.id, kind: "feed", estimate: 64, node: <FeedLineView key={d.id} item={d.item} simplified /> });
                     } else if (d.kind === "quick") {
                       transcriptRows.push({ key: d.id, kind: "quick", estimate: 80, node: <QuickResultCard key={d.id} result={d.result} /> });
                     } else if (d.kind === "day") {
