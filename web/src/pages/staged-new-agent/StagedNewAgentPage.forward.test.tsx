@@ -72,7 +72,8 @@ function recommend(launcher: string | undefined) {
   const able = (id: string) => !full.includes(id) && (offers[id] ?? []).includes(launcher || "claude");
   return {
     complete: true, machines: [], hub_fallback: false, auto_machine_id: bestFor[launcher ?? ""] ?? ORDER.find(able) ?? "",
-    recommendations: ORDER.map((id) => ({ machine_id: id, name: state.machines.find((m) => m.id === id)?.name ?? id, eligible: able(id), summary: able(id) ? "free" : "launcher missing", exclusions: able(id) ? undefined : [{ key: full.includes(id) ? "memory" : "launcher_missing", reason: "" }] })),
+    recommendations: ORDER.map((id) => ({ machine_id: id, name: state.machines.find((m) => m.id === id)?.name ?? id, eligible: able(id), summary: able(id) ? "free" : "launcher missing", exclusions: able(id) ? undefined : [
+      ...((offers[id] ?? []).includes(launcher || "claude") ? [] : [{ key: "launcher_missing", reason: "launcher missing" }]), ...(full.includes(id) ? [{ key: "memory", reason: "RAM below 4 GiB" }] : [])] })),
   };
 }
 
@@ -295,6 +296,25 @@ describe("the computer Auto picks", () => {
     await vi.waitFor(async () => { await flush(); expect(problem()).toBeNull(); });
     expect(computer()).toContain("Mini");
     expect(chip().textContent).toContain(modeTitle(chosen ? "plan" : "acceptEdits"));
+  });
+
+  it("keeps a computer's other reasons beside a missing engine, for a route picked by hand without the engine", async () => {
+    blocksAgy = true;
+    full = ["tower"];
+    await open({ machineId: "tower" });
+    await vi.waitFor(async () => { await flush(); expect(problem()).not.toBeNull(); });
+    const tower = () => q('[data-machine-chip="tower"]')!;
+    act(() => q<HTMLButtonElement>('[data-testid="new-agent-machine-trigger"]')!.click());
+    expect(tower().textContent).toContain(`${t("newagent.machine_lacks", { engine: "Antigravity" })} · RAM below 4 GiB`);
+    act(() => q<HTMLButtonElement>('[data-testid="new-agent-machine-trigger"]')!.click());
+    act(() => q<HTMLButtonElement>('[data-testid="new-agent-other-ways"]')!.click());
+    await act(async () => q<HTMLButtonElement>('[data-testid="new-agent-way-0"]')!.click());
+    await vi.waitFor(async () => { await flush(); expect(problem()).toBeNull(); });
+    const strip = q('[data-testid="new-agent-machine-recommendation"]');
+    expect(strip?.textContent).toBe("RAM below 4 GiB"); // no other computer, no Antigravity
+    act(() => q<HTMLButtonElement>('[data-testid="new-agent-machine-trigger"]')!.click());
+    expect(tower().textContent).toContain("RAM below 4 GiB");
+    expect(tower().textContent).not.toContain("Antigravity");
   });
 
   it("offers no computer beside a start on a route picked by hand that runs here", async () => {

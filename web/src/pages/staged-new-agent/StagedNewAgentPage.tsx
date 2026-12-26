@@ -103,7 +103,7 @@ import { MoreOptionsSelector } from "./MoreOptionsPopover";
 import { PermissionModeControl } from "./PermissionModeControl";
 import { RecentSetupsGrid } from "./RecentSetupsGrid";
 import { StartProblem } from "./StartProblem";
-import { foundNowhere, lacksLauncher, useAutoComputer } from "./useAutoComputer";
+import { aboutComputer, foundNowhere, lacksLauncher, useAutoComputer } from "./useAutoComputer";
 import { useFirstMessageDraft } from "./useFirstMessageDraft";
 
 const ForwardGroupBar = lazyPage(() => import("../../views/chat/ForwardGroup").then((m) => m.ForwardGroupBar));
@@ -1323,14 +1323,16 @@ export function StagedNewAgentPage({
   const catalogFailed = catalog.owner === credential && catalog.manager === manager
     && (catalog.failedMachines === null || catalog.failedMachines?.includes(mid));
 
+  const computerRecs = useMemo(() => (askedForThis ? dispatchRecs : dispatchRecs?.map(aboutComputer)), [askedForThis, dispatchRecs]);
   const rankedMachines = useMemo(
-    () => rankMachinesByRecommendation(machines, dispatchRecs),
-    [machines, dispatchRecs],
+    () => rankMachinesByRecommendation(machines, computerRecs),
+    [machines, computerRecs],
   );
   const autoTargetName = resolveAutoMachineName(autoTargetId, undefined, dispatchRecs, machines);
-  /** What the hub says of a computer, a missing engine by its product name; nothing of an engine this start doesn't run. */
-  const recommendationText = (rec: PlacementRecommendation | undefined) => !lacksLauncher(rec) ? formatRecommendationSummary(rec)
-    : !askedForThis ? "" : answeredEngine ? t("newagent.machine_lacks", { engine: answeredEngine }) : formatRecommendationSummary(rec);
+  /** What the hub says of a computer, a missing engine by its product name. */
+  const recommendationText = (rec: PlacementRecommendation | undefined) => rec && answeredEngine && lacksLauncher(rec)
+    ? [t("newagent.machine_lacks", { engine: answeredEngine }), ...rec.exclusions!.filter((x) => x.key !== "launcher_missing").map((x) => x.reason.trim())].filter(Boolean).join(" · ")
+    : formatRecommendationSummary(rec);
   const showAutoChoice = Boolean(autoTargetId && !(workspace && !workspacePicked) && !preset?.machineId && !preset?.workspace);
   const machineChips: MachineChipOption[] = [
     ...(showAutoChoice
@@ -1344,17 +1346,17 @@ export function StagedNewAgentPage({
         } as MachineChipOption]
       : []),
     ...rankedMachines.map((m) => {
-      const rec = dispatchRecs?.find((r) => r.machine_id === m.id);
+      const rec = computerRecs?.find((r) => r.machine_id === m.id);
       return {
         ...m,
         headroom: recommendationText(rec),
-        eligible: rec && (askedForThis || !lacksLauncher(rec)) ? rec.eligible : m.online,
+        eligible: rec ? rec.eligible : m.online,
       };
     }),
   ];
   const activeAutoRec = autoTargetId ? dispatchRecs?.find((r) => r.machine_id === autoTargetId) : undefined;
   const activeAutoSummary = formatRecommendationSummary(activeAutoRec);
-  const selectedRec = dispatchRecs?.find((r) => r.machine_id === mid);
+  const selectedRec = computerRecs?.find((r) => r.machine_id === mid);
   const selectedRecSummary = recommendationText(selectedRec);
   const showMachineRecommendation = !(workspace && !workspacePicked);
   // This start can't run on this computer: said once, right under the send button (StartProblem), in place of the notes
@@ -2145,7 +2147,7 @@ export function StagedNewAgentPage({
             )}
           </div>
 
-          {showMachineRecommendation && (!cannotRun || dispatchState.status === "error") && (askedForThis || selectedRec?.eligible === false && !lacksLauncher(selectedRec)) && (
+          {showMachineRecommendation && (!cannotRun || dispatchState.status === "error") && (askedForThis || selectedRec?.eligible === false) && (
             <MachineRecommendationStrip
               dispatchState={dispatchState}
               showAutoChoice={showAutoChoice}

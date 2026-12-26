@@ -21,6 +21,14 @@ export interface AutoComputer {
 /** Whether a computer was ruled out because the launcher asked about was not found there. */
 export const lacksLauncher = (rec: PlacementRecommendation | undefined) => Boolean(rec?.exclusions?.some((x) => x.key === "launcher_missing"));
 
+/** The same without what it says of the launcher that was asked about, for a start that runs another: what is left is the
+ *  computer's own, such as too little memory. */
+export function aboutComputer(rec: PlacementRecommendation): PlacementRecommendation {
+  const exclusions = rec.exclusions?.filter((x) => !x.key.startsWith("launcher_"));
+  if (!exclusions || exclusions.length === rec.exclusions!.length) return rec;
+  return { ...rec, exclusions, eligible: exclusions.length === 0, summary: "" };
+}
+
 /** Whether none of the online computers, at least `least` of them, has the launcher that was asked about. */
 export function foundNowhere(recs: readonly PlacementRecommendation[] | undefined, least = 1): boolean {
   const online = (recs ?? []).filter((r) => !r.exclusions?.some((x) => x.key === "offline"));
