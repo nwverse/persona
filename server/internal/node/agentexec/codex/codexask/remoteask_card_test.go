@@ -360,7 +360,8 @@ func TestTellTurnNeitherLosesNorRepeatsInATurnOfItsOwn(t *testing.T) {
 					raw, _ := json.Marshal(map[string]any{"data": tc.turns})
 					return json.Unmarshal(raw, result)
 				}
-				if raw := string(marshalJSON(params)); method != "turn/steer" || !strings.Contains(raw, string(marshalJSON(words))) || !strings.Contains(raw, "turn-7") {
+				if raw := string(marshalJSON(params)); method != "turn/steer" || !strings.Contains(raw, string(marshalJSON(words))) || !strings.Contains(raw, "turn-7") ||
+					strings.Contains(raw, `"clientUserMessageId":"`+prompts.RefusalID) != tc.rule {
 					t.Fatalf("%s %s", method, raw)
 				}
 				err := steers[0]
@@ -387,7 +388,7 @@ func TestRefusalWordsNameWhoRefused(t *testing.T) {
 		"a cancelled task": {proto.Resolution{Allow: &no, Message: "Not here.", AnsweredBy: proto.AnsweredByAssistant}, false},
 	} {
 		text, owners := RefusalWords(tc.res)
-		if shown := prompts.ParseInjected(text) != nil; owners != tc.owners || shown == tc.owners || !strings.Contains(text, "Not here.") {
+		if shown := prompts.SaidByPersona(text, "", false); owners != tc.owners || shown == tc.owners || !strings.Contains(text, "Not here.") {
 			t.Errorf("%s: %q, the owner's %v, shown as Persona's %v", name, text, owners, shown)
 		}
 	}

@@ -10,7 +10,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/channelpace"
-	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
@@ -108,7 +107,7 @@ func (s *Service) taskDeliverables(ctx context.Context, t Todo, now time.Time) t
 			continue
 		}
 		_, side := taskTurnSource(t, items)
-		if side != "" || !taskapp.TurnInRound(items, start, end) {
+		if side != "" || !sourceTurnInRound(items, start, end) {
 			continue
 		}
 		words, pending := sourceReplyItems(items)

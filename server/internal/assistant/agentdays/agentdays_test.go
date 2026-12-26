@@ -11,8 +11,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/transcript"
 )
 
 var day = time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC)
@@ -97,8 +97,7 @@ func TestTurnsOfADay(t *testing.T) {
 	}
 
 	// Why an action was refused is said within the turn, and starts none.
-	refusal := user(3, at(9, 11), prompts.RenderRefusedByPersona("Read only."))
-	refusal.Queued = true // as Codex's transcript is read
+	refusal := proto.Item{ID: "3", Seq: 3, Role: "system", Kind: proto.KindNotice, Text: transcript.RefusedNotice, TS: at(9, 11)}
 	refused := []proto.Item{
 		user(1, at(9, 0), "First."), narrate(2, at(9, 10), "Trying to write."), refusal, reply(4, at(9, 20), "Only read it."), turnEnd(5, at(9, 21)),
 	}

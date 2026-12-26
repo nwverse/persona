@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/lazyre"
-	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/tokenuse"
 )
@@ -101,9 +100,10 @@ func (rl *codexRateLimits) fullUntil() (until time.Time, ok bool) {
 }
 
 type codexItem struct {
-	Type    string `json:"type"`
-	ID      string `json:"id"`
-	Content []struct {
+	Type     string `json:"type"`
+	ID       string `json:"id"`
+	ClientID string `json:"client_id"` // UserMessage: the id its sender gave it
+	Content  []struct {
 		Type string `json:"type"`
 		Text string `json:"text"`
 		Path string `json:"path"`
@@ -572,6 +572,13 @@ func codexItemLines(seq int, ts time.Time, turnID string, it *codexItem, meta *M
 			meta.codexTurnID, meta.codexUserID = turnID, ""
 		}
 		midTurn := meta.TurnOpen && meta.codexUserID != "" && sameTurn
+		// A turn that nobody's message opened (a goal's) has other items before a refusal; codexSeen has this one already.
+		if text, ok := it.saidByPersona(meta.TurnOpen && meta.codexUserID == "" && len(meta.codexSeen) <= 1); ok {
+			meta.observeUserText(text, true)
+			n := mk(0, it.ID, "system", proto.KindNotice)
+			n.Text = RefusedNotice
+			return []proto.Item{n}
+		}
 		var parts, images []string
 		for _, c := range it.Content {
 			switch {
@@ -654,17 +661,15 @@ func codexItemLines(seq int, ts time.Time, turnID string, it *codexItem, meta *M
 		}
 		u := mk(0, it.ID, "user", proto.KindText)
 		u.From, u.Source = imgFrom, imgSource
+		u.Queued = midTurn
 		clipUserText(&u, fullText)
 		if visibleParts == 1 {
 			u.QuestionReplies = quoted
 		}
-		// Why an action was refused is never what a turn is about, also when nobody wrote the turn's input (a goal's).
-		refusal := prompts.IsRefusalLine(u)
-		u.Queued = midTurn || refusal
-		if meta.codexUserID == "" && !refusal {
+		if meta.codexUserID == "" {
 			meta.codexUserID = u.ID
 		}
-		if meta.FirstUser == "" && !refusal && (u.Source == nil || u.Source.Kind != proto.SourceNotice) {
+		if meta.FirstUser == "" && (u.Source == nil || u.Source.Kind != proto.SourceNotice) {
 			meta.FirstUser = u.Text
 		}
 		return []proto.Item{u}

@@ -6,7 +6,6 @@ import (
 	"slices"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -60,9 +59,9 @@ func byAgent(it proto.Item) bool {
 	return it.Role == "assistant" && (it.Kind == proto.KindText || it.Kind == proto.KindVisualization)
 }
 
-// byOwner: a message a person typed: not a run's, a notice, another agent's, why an action was refused, or a tool's result.
+// byOwner: a message a person typed: not a run's, a notice, another agent's, or a tool's result.
 func byOwner(it proto.Item) bool {
-	return it.Role == "user" && it.Kind == proto.KindText && it.ToolUseID == "" && it.From == "" && it.Source == nil && !prompts.IsRefusalLine(it)
+	return it.Role == "user" && it.Kind == proto.KindText && it.ToolUseID == "" && it.From == "" && it.Source == nil
 }
 
 // lineKind is what a line is to StandingWords.

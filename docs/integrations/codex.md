@@ -176,6 +176,10 @@ not screen reading or typing into the terminal. Panes it cannot join retain the 
     If a reason accompanies a denial, return `decline`, then inject the reason as a message into this turn (`turn/steer`, like the assistant's `tellModel`).
     Without an answer from Codex the words go into the turn once more. The owner's are sent as a message only when they are known not to be there: Codex says that the turn is over, or lists it as ended without them. A turn that was stopped gets none.
     What a rule of the session or a supervisor says never is, for each refusal would be one more turn; it is shown as Persona's line, not as the owner's words (`assistant/refused_by_persona`).
+    To Codex those words are a user message like any other, so they go with an id of their own (`clientUserMessageId`, `persona-refused:…`), which Codex keeps
+    in the rollout (`client_id`) and lists (`clientId`): 0.153.4, 0.177.4 and 0.180.0 all do, and the terminal gives each typed message one too. The id says whose the line is, never its
+    wording: the parser makes a system notice of it (`transcript.RefusedNotice`), so nothing takes it for the owner's words or for the input or the end of a turn, and the same words with another id
+    stay the owner's. Without an id, a line from an older version counts only when it is, whole, a sentence of Persona's, and within a turn (`prompts.SaidByPersona`).
   - An answer that cannot get to Codex is not dropped in silence. Codex lists the choices of its own dialog (`availableDecisions`: accept, the
     execpolicy amendment, cancel). It takes `decline` although that is not listed: the command does not run and the turn goes on, where
     `cancel` would interrupt it. So a plain refusal of a command or file change goes out as `decline`, the assistant's too, since it grants nothing.

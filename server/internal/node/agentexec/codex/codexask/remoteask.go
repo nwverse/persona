@@ -437,6 +437,7 @@ func RefusalWords(res proto.Resolution) (text string, owners bool) {
 type steerParams struct {
 	ThreadID       string      `json:"threadId"`
 	ExpectedTurnID string      `json:"expectedTurnId"`
+	ClientID       string      `json:"clientUserMessageId"`
 	Input          []steerText `json:"input"`
 }
 
@@ -460,7 +461,11 @@ func TellTurn(ctx context.Context, call func(ctx context.Context, method string,
 		defer stop()
 		return call(ctx, method, params, result)
 	}
-	steer := steerParams{r.ThreadID, r.TurnID, []steerText{{"text", text, []struct{}{}}}}
+	id := prompts.RefusalID // Codex keeps it with the message; the owner's words have another one, whatever they say
+	if owners {
+		id = "owner-refusal:"
+	}
+	steer := steerParams{r.ThreadID, r.TurnID, id + r.TurnID + ":" + r.ItemID, []steerText{{"text", text, []struct{}{}}}}
 	if err = ask("turn/steer", steer, nil); err == nil {
 		return false, nil
 	}

@@ -85,7 +85,7 @@ func TestAnsweredSince(t *testing.T) {
 	owner := proto.Item{ID: "u#0", Seq: 1, Role: "user", Kind: proto.KindText, Text: "question", TS: at}
 	answer := proto.Item{ID: "a#0", Seq: 2, Role: "assistant", Kind: proto.KindText, Text: "answer", TS: at.Add(time.Second)}
 	relay := proto.Item{ID: "s#0", Seq: 1, Role: "user", Kind: proto.KindText, Text: "report", TS: at, Source: &proto.MessageSource{Kind: proto.SourceSupervision}}
-	refused := proto.Item{ID: "r#0", Seq: 2, Role: "user", Kind: proto.KindText, Text: prompts.RenderRefusedByPersona("Read only."), TS: at}
+	refused := proto.Item{ID: "r#0", Role: "system", Kind: proto.KindNotice, Text: RefusedNotice, Seq: 2, TS: at}
 	tool := proto.Item{ID: "t#0", Seq: 3, Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "t", TS: at.Add(2 * time.Second)}
 	placeholder := proto.Item{ID: "p#0", Seq: 2, Role: "assistant", Kind: proto.KindText, Text: "No response requested.", TS: at.Add(time.Second)}
 	for _, tc := range []struct {

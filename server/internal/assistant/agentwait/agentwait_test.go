@@ -7,7 +7,6 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -479,7 +478,7 @@ func TestObservePassesARefusalInTheTurn(t *testing.T) {
 	at := time.Date(2026, 12, 27, 1, 0, 0, 0, time.UTC)
 	items := []proto.Item{
 		{ID: "u", Role: "user", Kind: proto.KindText, Text: "Look.", ClientMsgID: "mine", TS: at},
-		{ID: "r", Role: "user", Kind: proto.KindText, Text: prompts.RenderRefusedByPersona("Read only."), TS: at.Add(time.Second)},
+		{ID: "r", Role: "system", Kind: proto.KindNotice, Text: transcript.RefusedNotice, TS: at.Add(time.Second)},
 		{ID: "a", Role: "assistant", Kind: proto.KindText, Text: "Done by reading.", TS: at.Add(2 * time.Second)},
 	}
 	c := proto.Session{Status: proto.StatusIdle, UpdatedAt: at.Add(2 * time.Second)}
@@ -492,7 +491,7 @@ func TestObservePassesARefusalInTheTurn(t *testing.T) {
 	if !readInputStillUnanswered(items[:2], "mine") || readInputStillUnanswered(items, "mine") || !readHasInputBefore(items, 3, "mine") {
 		t.Fatal("the refusal counts as an answer, or as another input")
 	}
-	items[1].Text = "Something else first."
+	items[1].Role, items[1].Kind, items[1].Text = "user", proto.KindText, "Something else first."
 	if _, _, _, ok := Observe(items, "mine", c); ok {
 		t.Fatal("another input's reply was taken for this one's")
 	}
