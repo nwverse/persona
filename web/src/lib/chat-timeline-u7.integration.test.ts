@@ -179,17 +179,16 @@ describe("U7 displayLines convergence integration", () => {
     expect(prepended[1]!.kind === "feed" ? prepended[1]!.item.id : undefined).toBe("f1");
   });
 
-  it("settles a missing-anchor or unanchored card after the highest visible user when the transcript settled or errored", () => {
+  it("settles a missing-anchor card after the highest visible user when the transcript settled or errored, and never holds one that names no row", () => {
     const u2 = causalItem({ id: "u2", seq: 2, text: "Second question", ts: "2026-12-20T10:00:05Z", causal_seq: 2 });
     const missingAnchor = causalCard("f-missing", "u0", 1, "2026-12-20T10:00:01Z");
     const unanchored = { ...causalCard("f-free", "", 0, "2026-12-20T10:00:02Z"), after_item_id: undefined };
     const liveHeld = nonDay(displayLines(chatLines([u2]), [missingAnchor, unanchored], undefined, { items: [u2], settled: false, hasMore: true }));
-    expect(feedRows(liveHeld)).toEqual([]);
+    expect(feedRows(liveHeld)).toEqual(["feed-f-free"]);
     const partialHistory = nonDay(displayLines(chatLines([u2]), [missingAnchor, unanchored], undefined, { items: [u2], settled: true, hasMore: true }));
     expect(feedRows(partialHistory)).toEqual(["feed-f-free"]);
     const settled = nonDay(displayLines(chatLines([u2]), [missingAnchor, unanchored], undefined, { items: [u2], settled: true, hasMore: false }));
-    expect(settled.map((row) => row.kind)).toEqual(["chat", "feed", "feed"]);
-    expect(settled.slice(1).map((row) => (row.kind === "feed" ? row.item.id : ""))).toEqual(["f-missing", "f-free"]);
+    expect(settled.map((row) => (row.kind === "feed" ? row.item.id : row.kind))).toEqual(["f-free", "chat", "f-missing"]); // f-free is from before u2
     const errored = nonDay(displayLines(chatLines([u2]), [missingAnchor], undefined, { items: [u2], error: true, hasMore: true }));
     expect(errored.map((row) => row.kind)).toEqual(["chat", "feed"]);
   });

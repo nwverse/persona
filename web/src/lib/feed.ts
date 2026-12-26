@@ -33,7 +33,6 @@ import {
   u7ClearFloorInclusive,
   u7CompareTime,
   u7EffectiveCausalSeq,
-  u7HasCausalFields,
   u7PositiveInt,
   u7ProjectEntries,
   u7TimeKey,
@@ -651,6 +650,11 @@ export function useFeedClearFloorSeq(conversation: string | undefined): number |
   );
 }
 
+/** Whether a card says which row of the transcript it belongs after. Its counter alone (causal_seq) gives it no place: a
+ *  hub counts every card, and few name a row; no task or plan card does. A card that names none goes by its time, also at
+ *  a clear, and is never held. */
+const namesItsRow = (item: FeedItem): boolean => Boolean(item.after_item_id);
+
 /** Reset the default and expanded cursors and snapshots when a newer clear boundary becomes known. */
 export function setFeedClearFloor(conversation: string, at: string) {
   const next = timeNs(at);
@@ -663,7 +667,7 @@ export function setFeedClearFloor(conversation: string, at: string) {
   const taskCards = { ...st.taskCards };
   delete beforeClearFeeds[conversation];
   delete taskCards[conversation];
-  const after = (st.feeds[conversation] ?? []).filter((item) => u7HasCausalFields(item) || (timeNs(item.at) ?? 0n) > next);
+  const after = (st.feeds[conversation] ?? []).filter((item) => namesItsRow(item) || (timeNs(item.at) ?? 0n) > next);
   feedChars.set(`after:${conversation}`, after.reduce((sum, item) => sum + feedItemChars(item), 0));
   set({ feeds: { ...st.feeds, [conversation]: after }, beforeClearFeeds, taskCards });
   for (const listener of [...clearFloorListeners]) listener(conversation, Number(next / 1_000_000n));
@@ -917,7 +921,7 @@ function received(items: FeedItem[], plans?: Record<string, TaskPlan>, beforeCle
   const byConversation = new Map<string, Map<string, FeedItem>>();
   for (const it of items) {
     const floor = feedClearFloor(it.conversation);
-    if (floor !== undefined && !u7HasCausalFields(it) && ((timeNs(it.at) ?? 0n) <= floor) !== beforeClear) continue;
+    if (floor !== undefined && !namesItsRow(it) && ((timeNs(it.at) ?? 0n) <= floor) !== beforeClear) continue;
     if (it.kind === "plan") {
       const plan = itemPlan(it);
       const live = plan && currentPlans[plan.id];
@@ -1769,21 +1773,21 @@ function causalDisplayLines(
 /** The chat's lines with the feed among them (each item at the end of the exchange it happened in), each exchange's
  *  quick results after it, and a day line over the first line of each day. `from`: while older transcript pages are
  *  not loaded yet, the time of the oldest loaded item. Older feed items wait for the transcript page that covers them.
- *  With U7 causal fields active the same projection resolves anchors, holds unanchored/missing-anchor cards and orders
- *  one causal timeline; older hubs keep the wall-clock merge without fabricated anchors. */
+ *  Cards that name their row are placed by the U7 projection, which holds one until that row is loaded; all others keep
+ *  the wall-clock merge, without fabricated anchors. */
 export function displayLines(lines: ChatLine[], all: FeedItem[], from?: number, options?: DisplayLinesOptions): DisplayLine[] {
   // the hand-offs the task cards take in are drawn there, not among the lines (#1542); how a task goes on is its row (#8237)
   const rewind = options?.branchRewind;
   const baseDrawn = drawnFeed(shownFeed(all));
   const keptDrawn = rewind ? baseDrawn.filter((card) => !feedCardRetiredByBranchRewind(card, rewind)) : baseDrawn;
   const drawn = rewind?.replacementCards?.length ? mergeInto(keptDrawn, [...rewind.replacementCards]) : keptDrawn;
-  const causalActive = options?.causalFields ?? drawn.some((item) => u7HasCausalFields(item));
+  const causalActive = options?.causalFields ?? drawn.some(namesItsRow);
   if (!causalActive) {
     const feed = drawn.filter((item) => from === undefined || !(Date.parse(item.at) < from));
     return withDays(legacyDisplayLines(lines, feed));
   }
-  const causalCards = drawn.filter((item) => u7HasCausalFields(item));
-  const legacyCards = drawn.filter((item) => !u7HasCausalFields(item) && (from === undefined || !(Date.parse(item.at) < from)));
+  const causalCards = drawn.filter(namesItsRow);
+  const legacyCards = drawn.filter((item) => !namesItsRow(item) && (from === undefined || !(Date.parse(item.at) < from)));
   return withDays(causalDisplayLines(lines, causalCards, legacyCards, options));
 }
 
