@@ -2,6 +2,7 @@ import AppKit
 import LoomCore
 import LoomUI
 import PersonaMacKit
+import PersonaMacLoom
 import PersonaWire
 
 /// The main window: the sidebar screen on the left, the current route's screen on the right.
@@ -13,7 +14,14 @@ final class MainWindow: NSObject, NSWindowDelegate {
     private let sidebarItem: NSSplitViewItem
     private let detail = NSViewController()
     private var sidebar: HostedScreen?
-    private var conversationSidebar: Value?
+    private var conversationFingerprint: Int?
+    private var sidebarClock: Task<Void, Never>?
+    private let pageTop = PageTop()
+    private var sidebarButton: SidebarButton?
+    private var sidebarHiddenObservation: NSKeyValueObservation?
+    private var chrome: WindowChrome?
+    private var fullScreen = false // from the start of the way in to the start of the way out
+    private var enteredFullScreen = false
     private var current: HostedScreen?
     private var compatibilityGuideView: CompatibilityGuideView?
     private var activeCompatibilityGuide: HubCompatibilityGuide?
@@ -29,10 +37,13 @@ final class MainWindow: NSObject, NSWindowDelegate {
     }
 
     static func makeWindow() -> NSWindow {
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1100, height: 720),
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1280, height: 800),
                               styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                               backing: .buffered, defer: false)
         window.title = "Persona"
+        // Every screen draws its own header up to the window's top edge: the system's bar would cover it.
+        window.titlebarAppearsTransparent = true
+        window.titleVisibility = .hidden
         window.setFrameAutosaveName("PersonaMain")
         window.isReleasedWhenClosed = false
         window.center()
@@ -43,11 +54,12 @@ final class MainWindow: NSObject, NSWindowDelegate {
         self.controller = controller
         self.window = window
         let side = NSViewController()
-        side.view = NSView(frame: NSRect(x: 0, y: 0, width: 220, height: 720))
+        // The web sidebar is 284 pt wide (web/src/views/Sidebar.tsx); the window may narrow or widen it a little.
+        side.view = NSView(frame: NSRect(x: 0, y: 0, width: 284, height: 720))
         sidebarItem = NSSplitViewItem(sidebarWithViewController: side)
-        sidebarItem.minimumThickness = 200
-        sidebarItem.maximumThickness = 280
-        detail.view = NSView(frame: NSRect(x: 0, y: 0, width: 880, height: 720))
+        sidebarItem.minimumThickness = 240
+        sidebarItem.maximumThickness = 320
+        detail.view = NSView(frame: NSRect(x: 0, y: 0, width: 996, height: 800))
         super.init()
         split.addSplitViewItem(sidebarItem)
         split.addSplitViewItem(NSSplitViewItem(viewController: detail))
@@ -62,11 +74,19 @@ final class MainWindow: NSObject, NSWindowDelegate {
                     self?.controller.openCompatibilityGuide()
                     return
                 }
+                if name == "toggleSidebar" { self?.toggleSidebar(); return }
                 guard let target = args.first?.asString else { return }
                 if name == "navigate" { self?.controller.navigate(routeName: target) }
                 if name == "openPath" { self?.controller.open(path: target) }
             }
         }
+        pageTop.isControl = { [weak self] in self?.isControl(at: $0) ?? false }
+        sidebarButton = SidebarButton(label: controller.l10n("Sidebar.Show")) { [weak self] in self?.toggleSidebar() }
+        // Hidden or shown by none of the calls below, which tell the chrome first: the user dragged the divider, or the window.
+        sidebarHiddenObservation = sidebarItem.observe(\.isCollapsed) { [weak self] _, _ in
+            MainActor.assumeIsolated { self?.sidebarMoved() }
+        }
+        updateChrome()
         appearanceObservation = NSApp.observe(\.effectiveAppearance) { [weak self] _, _ in
             Task { @MainActor in
                 self?.sidebar?.followAppearance()
@@ -112,6 +132,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     }
 
     func showSetup(link: String = "") {
+        updateChrome(sidebarHidden: true)
         sidebarItem.isCollapsed = true
         activeCompatibilityGuide = nil
         compatibilityGuideView = nil
@@ -119,6 +140,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
         guard let screen = HostedScreen.make("setup", controller: controller, state: link.isEmpty ? [:] : ["link": .string(link)]) else { return }
         replace(with: screen)
         currentRoute = AppRoute(name: "setup", path: "/")
+        updateChrome()
     }
 
     func showCompatibilityGuide(_ guide: HubCompatibilityGuide, checking: Bool, force: Bool = false) {
@@ -126,6 +148,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
         if !force && (currentRoute.name == "setup" || currentRoute.name == "settings") {
             return
         }
+        updateChrome(sidebarHidden: false)
         sidebarItem.isCollapsed = false
         updateSidebarVisibility()
         controller.unwatchSession()
@@ -136,7 +159,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
             self?.controller.l10n(key, args: args) ?? key
         }
         if view.superview !== detail.view {
-            embed(view, in: detail.view)
+            pageTop.place(view, in: detail.view)
         }
         compatibilityGuideView = view
     }
@@ -172,6 +195,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     }
 
     func show(route: AppRoute) {
+        updateChrome(sidebarHidden: false)
         sidebarItem.isCollapsed = false
         if let issue = controller.incompatibility, route.name != "settings" {
             currentRoute = route
@@ -216,7 +240,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
         controller.unwatchSession() // the screen that watched a session is going; the new one watches its own
         promptTarget = nil
         current = screen
-        embed(screen.view, in: detail.view)
+        pageTop.place(screen.view, in: detail.view)
         screen.appear()
     }
 
@@ -321,10 +345,30 @@ final class MainWindow: NSObject, NSWindowDelegate {
         sidebar?.set("sidebarOmitted", .list(keys.map(Value.string)))
     }
 
-    func conversationsChanged(_ projection: Value) {
-        guard projection != conversationSidebar else { return }
-        conversationSidebar = projection
-        sidebar?.set("conversations", projection)
+    func conversationsChanged(_ projection: ConversationSidebar.Projection) {
+        guard projection.fingerprint != conversationFingerprint else { return }
+        conversationFingerprint = projection.fingerprint
+        updateSidebarNow()
+        sidebar?.set("conversations", projection.value)
+    }
+
+    private func updateSidebarNow() { sidebar?.set("now", .int(Int(Date().timeIntervalSince1970))) }
+
+    /// The sidebar's relative times age even while no conversation changes, so its clock ticks once a minute, only while shown.
+    private func setSidebarVisible(_ visible: Bool) {
+        sidebar?.set("sidebarVisible", .bool(visible))
+        guard visible else {
+            sidebarClock?.cancel()
+            sidebarClock = nil
+            return
+        }
+        guard sidebarClock == nil else { return }
+        sidebarClock = Task { [weak self] in
+            while !Task.isCancelled, self != nil {
+                self?.updateSidebarNow()
+                try? await Task.sleep(for: .seconds(60), tolerance: .seconds(10))
+            }
+        }
     }
 
     func resetConversationSidebar() { sidebar?.set("openWork", .list([])) }
@@ -335,14 +379,18 @@ final class MainWindow: NSObject, NSWindowDelegate {
 
     func toggleSidebar() {
         let collapsed = !sidebarItem.isCollapsed
-        sidebarItem.animator().isCollapsed = collapsed
-        sidebar?.set("sidebarVisible", .bool(window.occlusionState.contains(.visible) && !collapsed))
+        NSAnimationContext.runAnimationGroup { _ in
+            updateChrome(sidebarHidden: collapsed, animated: true)
+            sidebarItem.animator().isCollapsed = collapsed
+        }
+        setSidebarVisible(window.occlusionState.contains(.visible) && !collapsed)
     }
 
     func windowDidChangeOcclusionState(_ notification: Notification) { updateSidebarVisibility() }
 
     private func updateSidebarVisibility() {
-        sidebar?.set("sidebarVisible", .bool(window.occlusionState.contains(.visible) && !sidebarItem.isCollapsed))
+        updateChrome()
+        setSidebarVisible(window.occlusionState.contains(.visible) && !sidebarItem.isCollapsed)
     }
 
     // Closing keeps Persona in the menu bar when the user asked for it, releasing the hidden screen to reclaim memory.
@@ -354,5 +402,54 @@ final class MainWindow: NSObject, NSWindowDelegate {
             return false
         }
         return true
+    }
+
+    /// While a window too narrow for the sidebar is resized, the system shows the sidebar and hides it again at every step.
+    /// So a hidden one counts at once, for the page to clear the traffic lights, and a shown one only if it still is on the
+    /// main thread's next turn, which comes during a drag as well.
+    private func sidebarMoved() {
+        guard !sidebarItem.isCollapsed else { return updateChrome(animated: true, pageMoved: true) }
+        RunLoop.main.perform(inModes: [.common]) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, !self.sidebarItem.isCollapsed else { return }
+                self.updateChrome(animated: true)
+            }
+        }
+    }
+
+    private func updateChrome(sidebarHidden: Bool? = nil, animated: Bool = false, pageMoved: Bool = false) {
+        let next = WindowChrome(sidebarHidden: sidebarHidden ?? sidebarItem.isCollapsed, fullScreen: fullScreen,
+                                pairing: currentRoute.name == "setup")
+        guard next != chrome else { return }
+        chrome = next
+        pageTop.setInset(CGFloat(next.pageInset), animated: animated, pageMoved: pageMoved)
+        placeSidebarButton()
+        sidebar?.set("chromeInset", .int(next.sidebarInset))
+    }
+
+    private func placeSidebarButton() {
+        guard let sidebarButton, let chrome else { return }
+        pageTop.place(sidebarButton, for: chrome, entered: enteredFullScreen, in: window)
+    }
+
+    /// Whether the page has a control at a point of the window: one Loom draws, or a native field it holds.
+    private func isControl(at point: NSPoint) -> Bool {
+        guard let view = current?.view, let superview = view.superview, view.window != nil else { return false }
+        if view.interactiveElement(at: view.convert(point, from: nil)) != nil { return true }
+        let hit = view.hitTest(superview.convert(point, from: nil))
+        return hit is NSControl || hit is NSTextView
+    }
+
+    func windowWillEnterFullScreen(_ notification: Notification) { setFullScreen(true) }
+    func windowDidEnterFullScreen(_ notification: Notification) { setFullScreen(true, entered: true) }
+    func windowDidFailToEnterFullScreen(_ window: NSWindow) { setFullScreen(false) }
+    func windowWillExitFullScreen(_ notification: Notification) { setFullScreen(false) }
+    func windowDidFailToExitFullScreen(_ window: NSWindow) { setFullScreen(true, entered: true) }
+
+    private func setFullScreen(_ on: Bool, entered: Bool = false) {
+        fullScreen = on
+        enteredFullScreen = entered
+        updateChrome()
+        placeSidebarButton() // `entered` alone changes nothing else
     }
 }

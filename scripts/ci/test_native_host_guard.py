@@ -299,10 +299,10 @@ class NativeHosts(unittest.TestCase):
         path = LOOM + 'sidebar.loom'
         source = read(path)
         for old, new in (
-            ('displaySymbol(row, "pin")', 'row.isDirection == true ? "compass" : "pin"'),
-            ('WorkIcon(symbol: symbol,', 'WorkIcon(symbol: row.isDirection ? "compass" : symbol,'),
+            ('symbol: "pin", badge: true', 'symbol: row.isDirection == true ? "compass" : "pin", badge: true'),
+            ('if badge && row.isDirection == true', 'if row.isDirection == true'),
             ('row.external == true || directionMarkVisible', 'true'),
-            ('WorkIcon(symbol: symbol,', 'Image("star")\nWorkIcon(symbol: symbol,'),
+            ('if glyph { Image(symbol)', 'Image("star")\nif glyph { Image(symbol)'),
         ):
             self.assertIn(old, source)
             self.blocked(path, source, source.replace(old, new), 'conversation-row')
