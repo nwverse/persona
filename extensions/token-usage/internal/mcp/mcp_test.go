@@ -3,6 +3,7 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -152,5 +153,52 @@ func TestUnknownToolIsAnError(t *testing.T) {
 	result := res["result"].(map[string]any)
 	if result["isError"] != true {
 		t.Fatalf("an unknown tool was not an error: %+v", result)
+	}
+}
+
+func TestInvalidBudgetScopeLeavesEveryLimitIntact(t *testing.T) {
+	st, bf := fixture(t)
+	want := []budget.Budget{
+		{Span: budget.Daily, Limit: 1000},
+		{Span: budget.Daily, Model: "alpha", Limit: 300},
+	}
+	for _, b := range want {
+		if err := bf.Set(b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tool := range []string{"budget_set", "budget_delete"} {
+		for _, scope := range []string{`"model_name":"alpha"`, `"Model":"alpha"`, `"model":null`} {
+			args := `"span":"day",` + scope
+			if tool == "budget_set" {
+				args += `,"limit":10`
+			}
+			res := call(t, st, bf, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"`+tool+`","arguments":{`+args+`}}}`+"\n")
+			if res["result"].(map[string]any)["isError"] != true {
+				t.Errorf("%s accepted %s: %v", tool, args, res)
+			}
+			if got, err := bf.List(); err != nil || !slices.Equal(got, want) {
+				t.Fatalf("%s with %s left budgets %v, want %v (err %v)", tool, args, got, want, err)
+			}
+		}
+	}
+}
+
+func TestReadToolsRejectUnsupportedFilters(t *testing.T) {
+	st, bf := fixture(t)
+	for _, params := range []string{
+		`{"name":"usage_summary","arguments":{"range":"today","model":"alpha"}}`,
+		`{"name":"usage_top","arguments":{"range":"today","dim":"model","machine":"m-a"}}`,
+		`{"name":"budget_status","arguments":{"model":"alpha"}}`,
+		`{"name":"budget_status","arguments":null}`,
+	} {
+		res := call(t, st, bf, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":`+params+"}\n")
+		if res["result"].(map[string]any)["isError"] != true {
+			t.Errorf("accepted %s: %v", params, res)
+		}
+	}
+	res := call(t, st, bf, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"budget_status"}}`+"\n")
+	if !strings.Contains(toolText(t, res), `"budgets":[]`) {
+		t.Fatalf("budget_status without arguments: %v", res)
 	}
 }
