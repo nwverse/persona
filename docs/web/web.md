@@ -1792,6 +1792,8 @@ Only the latest two user turns are eligible, matching the latest-page request. O
 
 Fresh items replace matching ids; a changed transcript history or a confirmed empty transcript replaces stale content. A failed refresh keeps the last page and shows the existing chat status capsule with **Couldn't refresh** and **Reload**, localized in English, Simplified Chinese and Japanese. Reload retries both the main-conversation reference and its transcript without blanking the cached page.
 
+A chat's older messages, up to 2,000 items, are kept in IndexedDB (`lib/feed-cache-idb.ts`) and read a moment after the newest turns are on screen. By then the hub may have answered. What came after the saved end is added when the hub says it answers from there; lines of the record that are no messages count, so the first new message need not be on the next line. An answer cut short, or a hub that does not say from where, is judged by the first message's line, and the newest page is read when that does not follow on. That page can start later than the saved turns end. The saved messages are only joined when they meet what is shown; otherwise the chat has more above, and paging brings the turns between from the hub. A page is saved with `whole` when no turn is missing in it. A Persona chat's page without it (from before #42166) may miss some, also between the newest turns it holds. It is shown at once like any other and is all there is to read while the hub cannot be reached. It is never continued or saved again: the newest page is asked for, takes its place on screen, and is saved alone. Someone who is reading further up when that page comes keeps their rows, if the page meets them, until they are back at the end and reload, or open the chat again; searching finds nothing in the missing turns until then. An Agent chat's page never had that fault and is continued as it is.
+
 ### Extension pages on reload (#9283)
 
 An extension's sidebar entries and its full page are drawn from what this browser last saw, at first paint, while the hub is asked again (principle 7). Before, every load waited for a request the hub relays to the manager (about a second through a hub): no entries, an open page's header with the generic icon and the page's id, and then its body on the loading state until the extension drew it.
@@ -3048,12 +3050,7 @@ deliverables first, and keeps the review actions in reach. Turning it off restor
 **New to-do details** (#24096) was withdrawn in #36568: nothing read the switch after the legacy to-do shell went
 (#27863). The manager still decodes and ignores a stored `todo_detail_layout`.
 
-**Health chat and dashboard** (#30935, `web/src/lib/labs-health-workspace.ts`) is a browser-local trial and starts off.
-It applies to the Web Health module as soon as it changes, including an open Health page. Turning it on keeps the dashboard
-near the conversation and opens the latest active health chat on entry. On phones, the Today summary opens a full-screen
-dashboard. Turning it off restores the original overview and detail return actions. Both layouts use the same conversations,
-records, and drafts. The Labs page shows both layouts using the same sample content and keeps the trial inactive when Health
-is unavailable. The tracking issue records the trial feedback and the decision to graduate or remove it.
+**Health chat and dashboard** (#30935, #32279) were withdrawn after the legacy built-in Web Health module was retired in #41609 (#42341). Their `device.labs.health_workspace` and `device.labs.health_dashboard` device-pref keys stay on the wire as retired-off for A6 rolling-upgrade compatibility.
 
 **Clearer task reviews** (#24097, `web/src/lib/labs-review-report.ts`) is off by default. Once saved, it
 explains who handles reviews, shows the existing check count in the Assistant tray and opens task

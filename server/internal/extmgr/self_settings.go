@@ -206,6 +206,7 @@ type selfSetting struct {
 type selfChange struct {
 	switchIdentity func() (string, string)
 	runtime        *runtimePatch
+	ownerOnly      bool
 	summary        string
 	fields         []proto.Field
 	preview        *settingPreview
@@ -666,6 +667,7 @@ func (h *Manager) personaSettings(ctx context.Context, machineID, sessionID stri
 		Denied:      deniedText,
 		Unanswered:  unansweredText,
 		Durable:     durable,
+		OwnerOnly:   change.ownerOnly || ix.DecisionClass == proto.DecisionInPerson,
 		Apply: func(ctx context.Context, r proto.Resolution) (string, error) {
 			// Before clarification the original caller still owns this apply. If it
 			// stopped waiting while the answer arrived, preserve the old no-caller/

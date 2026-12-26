@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/task/gates"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -328,6 +329,9 @@ func (s *Service) launchOwnerContinuation(ctx context.Context, task *PlanTask, t
 		}
 	}
 	s.startSupervisionRound(link, todo.ID)
+	s.restage(link, todo.ID, func(st *todoStage) {
+		st.NoReportChannelSessions = taskapp.RecordNoReportChannel(st.NoReportChannelSessions, s.canonical(mid), sid, task.verifiedReportChannel)
+	})
 	if err := s.linkPlanAgent(link, *task, mid, sid, false); err != nil {
 		// Retain the same confirmed session if the first link write failed.
 		if err := s.linkPlanAgent(link, *task, mid, sid, false); err != nil {

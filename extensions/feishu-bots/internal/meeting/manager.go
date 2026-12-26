@@ -1323,10 +1323,11 @@ func (m *Manager) watchLoop(ctx, shutdownCtx context.Context, sess *activeSessio
 	}
 
 	var (
-		pendingEndCount int
-		pendingEndWhy   string
-		confirmTimer    *time.Timer
-		confirmCh       <-chan time.Time
+		pendingEndCount  int
+		pendingEndWhy    string
+		pendingEndStrict bool
+		confirmTimer     *time.Timer
+		confirmCh        <-chan time.Time
 	)
 	stopConfirmTimer := func() {
 		if confirmTimer != nil {
@@ -1345,14 +1346,18 @@ func (m *Manager) watchLoop(ctx, shutdownCtx context.Context, sess *activeSessio
 	resetPendingEnd := func() {
 		pendingEndCount = 0
 		pendingEndWhy = ""
+		pendingEndStrict = false
 		stopConfirmTimer()
 	}
 
 	recordPendingEnd := func(reason string, strict bool, isFirstRecoveredPoll bool) bool {
 		pendingEndCount++
 		pendingEndWhy = reason
-		required := confirmCount
 		if strict || isFirstRecoveredPoll {
+			pendingEndStrict = true
+		}
+		required := confirmCount
+		if pendingEndStrict {
 			required = strictConfirmCount
 		}
 		if pendingEndCount >= required {
@@ -2381,6 +2386,8 @@ func isTransientHubSummaryError(err error) bool {
 		"broken pipe",
 		"unexpected eof",
 		": eof",
+		"conversation ended with status error",
+		"conversation ended with status failed",
 	} {
 		if strings.Contains(lower, marker) {
 			return true

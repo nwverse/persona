@@ -1,5 +1,10 @@
 # Lessons: extension settings lifecycle
 
+- The GitHub comparison endpoint returns a diff from the common ancestor
+  (#42487). Check that ancestor against the submitted review before using the
+  files. Test a force push with a convincing patch, a renamed path reused by
+  another file and a credential refresh between the review and the comparison.
+
 - Tool text and client views have separate privacy boundaries (#42467). Check the
   serialized `no_cache` field and the generic fallback on every view with private
   labels. Test both an explicit request and the same call on a text-only host.
@@ -23,6 +28,11 @@
   (#42281). Show the stale-preview message before treating it as a new request for
   the same day. Test a redraw and a second save from the same old page state, and
   check the write guard again from a separate storage handle.
+
+- Deriving a plan also copies compatible fields (#42377). A copied calendar link
+  makes the next update ambiguous. Keep the duplicate as an independent plan,
+  then test that an import still finds only the original booking. Validate the
+  reverse label in every field language. It has a shorter limit than a field name.
 
 - Keep hub calls outside the usage store lock (#42218). A pending notification or quota lookup
   can otherwise block a local card. In tests, have the fake hub wait for a local read before replying.

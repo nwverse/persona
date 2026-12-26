@@ -12,7 +12,7 @@ import { sessionRowKey } from "../lib/child-sessions";
 import { enabledNavItems, moduleOn, useModuleStates } from "../core/module-host";
 import { NAV_PAGES, extensionNavKey, sidebarActiveKey, sidebarRoute } from "../lib/persona-nav";
 import { handoffFrom, sidebarPageOf } from "../lib/handoff";
-import { arrangeSections, readSidebarOmitted, useSidebarOmitted, useSidebarPrefs } from "../lib/sidebar-pages";
+import { arrangeSections, projectLegacyHealthOmitted, readSidebarOmitted, useSidebarOmitted, useSidebarPrefs } from "../lib/sidebar-pages";
 import { useHiddenNavPages, useSyncedSidebarVisibility } from "../lib/sidebar-display";
 import { useStartPageCheck } from "../lib/start-page";
 import { useExtensionSlot } from "../lib/extension-slots";
@@ -257,14 +257,15 @@ export function useNavPages(readInboxBadge = true) {
   const local = useHiddenNavPages();
   const omitted = useSidebarOmitted();
   const syncedVisibility = useSyncedSidebarVisibility();
-  const hiddenNavPages = syncedVisibility ? omitted : readSidebarOmitted([...local]);
+  const rawHiddenNavPages = syncedVisibility ? omitted : readSidebarOmitted([...local]);
   const prefs = useSidebarPrefs();
+  const hiddenNavPages = projectLegacyHealthOmitted(all.map((p) => p.k), prefs, rawHiddenNavPages) ?? rawHiddenNavPages;
   const { sections, more, keys: order } = arrangeSections(all, prefs, hiddenNavPages);
   const pages = sections.flatMap((s) => s.pages);
   // the start page this load opened on, if it is not there after all, gives way to the main chat (lib/start-page.ts);
   // To-dos split opens Tasks (lib/todos-split.ts)
   const starredKnown = stars !== undefined;
-  useStartPageCheck((k) => all.some((p) => p.k === k) || (split && k === "todos"), board !== null, starredKnown, slotManager, artifactsEnabled !== null);
+  useStartPageCheck((k) => all.some((p) => p.k === k) || (k === "health" && all.some((p) => p.k === "p:health/home")) || (split && k === "todos"), board !== null, starredKnown, slotManager, artifactsEnabled !== null);
 
   return { phase, online, total, main, pages, sections, more, order, all, prefs, starredKnown, hiddenNavPages, syncedVisibility, sidePanels };
 }
