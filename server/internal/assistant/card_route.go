@@ -189,7 +189,7 @@ func (s *Service) dispatchForCard(ctx context.Context, ix proto.Interaction) (di
 		return "", false
 	}
 	parent, answerable := s.nativeCodexRoute(ctx, ix)
-	unverifiedObserver := parent == "" && ix.Agent == "codex" && (strings.HasPrefix(ix.ID, "codex-") || ix.Kind == proto.IxPlan && ix.ToolName == "ExitPlanMode" && strings.HasPrefix(ix.ID, "ix_"))
+	unverifiedObserver := parent == "" && cardpolicy.CodexObserverCard(ix)
 	if unverifiedObserver && ix.Kind == proto.IxPermission && (!answerable || !s.dispatchedAgent(ctx, machine, session)) {
 		return "", true // No verified callback or direct dispatch can carry this supervisor decision.
 	}
