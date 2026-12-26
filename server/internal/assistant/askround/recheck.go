@@ -11,20 +11,28 @@ import (
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/assistant/askround/askroundwire"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
-// Only a recorded source check paces the next request. A sweep or a snapshot
-// read cannot make an unanswered question current or settle it.
-func (a AskTodo) recheckDue(now time.Time) bool {
+// SourceCheck drops the private basis and any report predating the
+// owner's reopening of this question.
+func (a AskTodo) SourceCheck(reopened *time.Time) assistantwire.DecisionCheck {
 	c := a.Recheck
-	if c == nil || c.At.IsZero() || c.At.After(now) || c.At.Before(a.AskedAt) || strings.TrimSpace(c.Basis) == "" {
-		return true
+	if c == nil || c.At.IsZero() || c.At.Before(a.AskedAt) || !a.AskerClosedAt.IsZero() || reopened != nil && !c.At.After(*reopened) || strings.TrimSpace(c.Basis) == "" {
+		return assistantwire.DecisionCheck{}
 	}
 	switch c.Outcome {
-	case askroundwire.RecheckValid, askroundwire.RecheckUnknown:
-		return now.Sub(c.At) >= 24*time.Hour
+	case askroundwire.RecheckValid:
+		return assistantwire.DecisionCheck{At: c.At, Outcome: assistantwire.DecisionCheckValid}
+	case askroundwire.RecheckUnknown:
+		return assistantwire.DecisionCheck{At: c.At, Outcome: assistantwire.DecisionCheckUnknown}
 	}
-	return true
+	return assistantwire.DecisionCheck{}
+}
+
+func (a AskTodo) recheckDue(now time.Time) bool {
+	check := a.SourceCheck(nil)
+	return check.At.IsZero() || check.At.After(now) || now.Sub(check.At) >= assistantwire.DecisionCheckPeriod
 }
 
 func (a AskTodo) asker(machine, self string) bool {
