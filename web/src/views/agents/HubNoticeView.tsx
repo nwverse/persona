@@ -1,6 +1,9 @@
 import { t } from "../../i18n";
 import { errorText } from "../../lib/api";
+import { pausedByUpdate } from "../../lib/handoff-review";
+import { BUILTIN_MANAGER } from "../../lib/manager-choice";
 import { navigate } from "../../lib/router";
+import { bindScopedAssistant, ownedAssistant } from "../../lib/scoped-assistant-api";
 import { dismissHubNotice, extractConflictUpdateStatus, hubNoticeKey, hubNoticeText, hubNoticeTitle, setHubUpdateSettings, startHubUpdate, type HubNotice, type HubUpdateStatus } from "../../lib/hub-update";
 import { Spinner, toast } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
@@ -27,6 +30,12 @@ export default function HubNoticeView({ notice, onNavigate, onStatus, onDismiss 
       }
       toast(errorText(error), "error");
     }
+  }
+  // Features that would pause are listed in Settings' confirmation, so an update that has any starts there.
+  async function start(carried?: string) {
+    const client = bindScopedAssistant(ownedAssistant(BUILTIN_MANAGER), { kind: "extension-market", id: "update" });
+    if ((await pausedByUpdate(carried?.split(","), client)).length > 0) openSettings();
+    else await update(startHubUpdate(false));
   }
   const warn =
     notice.kind === "rolled_back"
@@ -69,7 +78,7 @@ export default function HubNoticeView({ notice, onNavigate, onStatus, onDismiss 
         <button type="button" data-testid="hub-notice-review" onClick={openSettings} className={action}>{t("lib-hub-update.notice_review")}</button>
       )}
       {notice.kind === "available" && (
-        <button type="button" data-testid="hub-notice-update" onClick={() => void update(startHubUpdate(false))} className={action}>{t("lib-hub-update.notice_update")}</button>
+        <button type="button" data-testid="hub-notice-update" onClick={() => void start(notice.carried)} className={action}>{t("lib-hub-update.notice_update")}</button>
       )}
       {key && (
         <button
