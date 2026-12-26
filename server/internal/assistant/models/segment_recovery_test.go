@@ -524,24 +524,22 @@ func TestSwitchedConversationTakesABackupModelOfItsLauncher(t *testing.T) {
 	}
 }
 
-// So may the background supervisor's role fallback.
+// So may the background supervisor's role fallback, when the launcher no longer offers the first model.
 func TestSwitchedSupervisorTakesARoleModelOfItsLauncher(t *testing.T) {
-	tc := segmentCase{listed: []string{"own"}, def: "own", follows: true, failing: true}
-	c := tc.component(t)
-	if err := c.PutSetting(t.Context(), ModelRecordKey(PurposeSupervise), ModelRecord{
-		Revision: 1, Binding: assistantwire.ModelBinding{Provider: "launcher.own", Model: "m-main"},
-		Role: &supervisionRole{Fallbacks: []TierCandidate{{Launcher: "own", Model: "m-role"}}},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	b, err := c.DefaultOf(PurposeSupervise).resolve(WithPoolMachine(t.Context(), "server"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	p := map[string]any{"text": "continue"}
-	if _, _, err := c.ApplyLogicalSegmentDefault(t.Context(), PurposeSupervise, "server", "chat", "server",
-		"own", "claude", "claude", "shell:own", "", "", "", "", "", false, true, p, segmentEngine); err != nil || p["model"] != b.Model {
-		t.Fatalf("sent with %v (%v); one that never switched runs on %s", p, err, b.Model)
+	for want, offered := range map[string][]proto.AgentModel{"m-main": {{ID: "m-main"}, {ID: "m-role"}}, "m-role": {{ID: "m-role"}}} {
+		c := segmentCase{listed: []string{"own"}, def: "own", follows: true}.component(t)
+		c.host.(segmentHost).agentModels["own"] = offered
+		if err := c.PutSetting(t.Context(), ModelRecordKey(PurposeSupervise), ModelRecord{
+			Revision: 1, Binding: assistantwire.ModelBinding{Provider: "launcher.own", Model: "m-main"},
+			Role: &supervisionRole{Fallbacks: []TierCandidate{{Launcher: "own", Model: "m-role"}}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		p := map[string]any{"text": "continue"}
+		if _, _, err := c.ApplyLogicalSegmentDefault(t.Context(), PurposeSupervise, "server", "chat", "server",
+			"own", "claude", "claude", "shell:own", "", "", "", "", "", false, true, p, segmentEngine); err != nil || p["launcher"] != "own" || p["model"] != want {
+			t.Fatalf("sent with %v (%v), want the model %s", p, err, want)
+		}
 	}
 }
 
@@ -570,8 +568,8 @@ func TestQueuedSegmentSend(t *testing.T) {
 	for name, tc := range map[string]struct {
 		segmentCase
 		want  string
-		model string
-		own   bool // the caller puts the segment's execution on it
+		model string // the one it is delivered with
+		own   bool   // the caller puts the segment's execution on it
 	}{
 		"its launcher runs":          {segmentCase: segmentCase{listed: []string{"own"}, def: "same"}, want: "own"},
 		"with a model of its own":    {segmentCase: segmentCase{listed: []string{"own"}, def: "same", model: "m"}, want: "own", model: "m", own: true},
@@ -584,7 +582,7 @@ func TestQueuedSegmentSend(t *testing.T) {
 		c := tc.component(t)
 		p := map[string]any{"text": "continue", "launcher": "queued-with", "model": "queued-model", "exec": "queued", "model_fingerprint": "queued"}
 		own := c.QueuedSegmentSend(ctx, "assistant", "server", "chat", "server",
-			ModelPick{Launcher: "own", Runtime: "claude", Channel: "shell:own", Model: tc.model, Effort: "high"}, "claude", "plan", tc.follows, p, segmentEngine)
+			ModelPick{Launcher: "own", Runtime: "claude", Channel: "shell:own", Model: tc.segmentCase.model, Effort: "high"}, "claude", "plan", tc.follows, p, segmentEngine)
 		if p["launcher"] != tc.want || p["model"] != tc.model && !(tc.model == "" && p["model"] == "") || own != tc.own || p["permission_mode"] != "plan" || p["model_fingerprint"] == "queued" {
 			t.Errorf("%s: delivered with %v, own %v; want %s with the model %q, own %v", name, p, own, tc.want, tc.model, tc.own)
 		}

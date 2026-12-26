@@ -1026,7 +1026,9 @@ func (s *Service) resolveLogicalSendModel(ctx context.Context, machine, session 
 }
 
 func (s *Service) sendOnLogicalPin(ctx context.Context, machine, sid string, p map[string]any, a logwire.Segment, pin models.ModelPick, lang i18n.Lang) error {
-	if err := s.models().ModelPickRefusal(ctx, pin.MachineID, pin.Launcher, lang, true); err != nil {
+	if err := s.models().ModelPickRefusal(ctx, pin.MachineID, pin.Launcher, lang, true); err != nil && s.models().PickWaitsForSwitch(machine, sid, p, pin) {
+		return nil
+	} else if err != nil {
 		return err
 	}
 	if mode, _ := p["permission_mode"].(string); mode == "" {

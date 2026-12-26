@@ -419,11 +419,10 @@ func (c *Component) ApplySendOnPick(ctx context.Context, machine, sid, purpose s
 		}
 	} else {
 		if err := c.ModelPickRefusal(ctx, machine, pick.Launcher, lang, true); err != nil {
-			if switching, _ := c.conversationMoving(machine, sid); !switching {
-				return err
+			if c.PickWaitsForSwitch(machine, sid, p, pick) {
+				return nil
 			}
-			// The message waits in the queue for the switch away from this launcher, and runs on that one's. It names this
-			// one all the same: should the switch fail, it goes there and nowhere else.
+			return err
 		}
 		pick.MachineID = machine
 	}
@@ -433,6 +432,23 @@ func (c *Component) ApplySendOnPick(ctx context.Context, machine, sid, purpose s
 	return PreservePermissionMode(p, func() error {
 		return c.ApplyAndCheckPickFor(ctx, machine, cmp.Or(purpose, "assistant"), p, pick)
 	})
+}
+
+// PickWaitsForSwitch reports whether conversation sid is on its way to another launcher than pick's, which can't take
+// message p now: p waits in the queue for the switch, and runs on that one's launcher. It names pick all the same, so that
+// a switch that fails sends it there and nowhere else; the computer then judges pick.
+func (c *Component) PickWaitsForSwitch(machine, sid string, p map[string]any, pick ModelPick) bool {
+	if switching, _ := c.conversationMoving(machine, sid); !switching {
+		return false
+	}
+	p["launcher"] = pick.Launcher
+	if pick.Model != "" {
+		p["model"] = pick.Model
+	}
+	if e, _ := p["effort"].(string); e == "" && pick.Effort != "" {
+		p["effort"] = pick.Effort
+	}
+	return true
 }
 
 // RelayOnPick puts conversation sid's pick into params, a message the hub relays to it (supervision, notices, another

@@ -120,8 +120,12 @@ func TestLogicalModelPickAfterSwitchReachesTheNextSend(t *testing.T) {
 // A follow-up moves the conversation to a default of another agent, unless its task has a model or tier of its own.
 func TestLogicalTaskFollowupWithItsOwnTierStays(t *testing.T) {
 	for tier, moves := range map[string]bool{"": true, "deep": false} {
-		s, _, d := acceptedPair(t, "codex")
+		s, f, d := acceptedPair(t, "codex")
+		f.answerNode("assistant.segment.check", func(string, json.RawMessage) (any, error) {
+			return segmentTarget{Registered: true, Engine: "claude", Prepare: true, SupervisionPolicy: true}, nil
+		})
 		setSettings(t, s, func(cfg *Settings) { cfg.FollowDefaultsAcrossAgents = new(true) })
+		setModel(t, s, "assistant", ModelBinding{Provider: "launcher.claude"})
 		setTasks(s, schedule.Task{ID: "routine", Tier: tier, RunMachineID: "server", RunSessionID: "side-chat"})
 		clearErr := d.SetConversationPick(t.Context(), "server", "side-chat", 2, db.ConversationPick{Launcher: "codex"})
 		source := schedule.TaskMessageSource(schedule.Task{Repeat: schedule.RepeatOnce, SessionID: "side-chat"})

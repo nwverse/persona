@@ -25,13 +25,11 @@ func TestLogicalSegmentWithoutExplicitModelInheritsConfiguredModel(t *testing.T)
 			SessionID: "main", Assistant: true, Agent: "agy", Launcher: "agy",
 			SourceKind: proto.SourceRuntime, SourceInstanceID: "runtime-agy",
 		})
-
 		setModel(t, s, "assistant", ModelBinding{Provider: "launcher.agy", Model: "gemini-4-neon-xhigh", Effort: "xhigh"})
 		userParams := sentToMain(t, s)
 		if userParams["launcher"] != "agy" || userParams["model"] != "gemini-4-neon-xhigh" || userParams["effort"] != "xhigh" {
 			t.Fatalf("user sendModel dropped configured model on unpinned segment: %v", userParams)
 		}
-
 		// A main-specific override on the same launcher applies equally to user sends and relayed messages.
 		setModel(t, s, models.PurposeMain, ModelBinding{Provider: "launcher.agy", Model: "gemini-4-neon-main", Effort: "high"})
 		userParams = sentToMain(t, s)
@@ -46,7 +44,6 @@ func TestLogicalSegmentWithoutExplicitModelInheritsConfiguredModel(t *testing.T)
 			t.Fatalf("relay send diverged from user sendModel: %v", relayParams)
 		}
 	})
-
 	t.Run("segment explicit effort selects variant while inheriting global model", func(t *testing.T) {
 		seg := reloadSegment("two", 2, "target-agy", "agy|runtime:runtime-agy", "agy", "active")
 		seg.Effort = "low"
@@ -57,7 +54,6 @@ func TestLogicalSegmentWithoutExplicitModelInheritsConfiguredModel(t *testing.T)
 			t.Fatalf("explicit segment effort not folded into inherited model: %v", p)
 		}
 	})
-
 	t.Run("segment explicit model stays pinned over global model", func(t *testing.T) {
 		seg := reloadSegment("two", 2, "target-agy", "agy|runtime:runtime-agy", "agy", "active")
 		seg.Model, seg.Effort = "gemini-4-neon-pinned", "medium"
@@ -68,7 +64,6 @@ func TestLogicalSegmentWithoutExplicitModelInheritsConfiguredModel(t *testing.T)
 			t.Fatalf("global model overwrote explicit segment model: %v", p)
 		}
 	})
-
 	t.Run("different configured launcher never rebinds or injects foreign model into active segment", func(t *testing.T) {
 		s, _, _ := newMemLogicalFixture(t, reloadSegment("two", 2, "target-codex", "codex", "codex", "active"))
 		setModel(t, s, "assistant", ModelBinding{Provider: "launcher.claude", Model: "claude-opus", Effort: "high"})

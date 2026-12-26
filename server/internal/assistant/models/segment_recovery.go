@@ -185,6 +185,7 @@ func (c *Component) defaultInstead(ctx context.Context, t segmentTurn, def *Defa
 	if err := PreservePermissionMode(next, func() error { return def.Apply(WithPoolMachine(ctx, t.exec), next) }); err != nil {
 		return nil, err
 	}
+	c.host.Logf("[%s] switched conversation's launcher %s can't run it, using %s of its default (model %q)", t.exec, t.cur.Launcher, name, b.Model)
 	return next, nil
 }
 
@@ -285,7 +286,6 @@ func (c *Component) followedInstead(ctx context.Context, t segmentTurn, args i18
 		return c.substituteInstead(ctx, t, to)
 	}
 	args["to"] = to
-	c.host.Logf("[%s] switched conversation's launcher %s can't run it, using the default's %s", t.exec, t.cur.Launcher, to)
 	LeaveLauncherNote(ctx, i18n.T(c.host.Lang(ctx), "assistant-start.launcher_swapped", args))
 	return next, nil
 }
