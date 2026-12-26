@@ -379,6 +379,11 @@ data class ModelCatalog(
     @SerialName("counts") val counts: persona.core.contracts.generated.ModelInheritanceCounts? = null,
     /** Whether the Hub and selected Manager both support atomic override reset and restore commands. */
     @SerialName("override_writes") val overrideWrites: Boolean = false,
+    /**
+     * Explicitly persisted unified global permission tier projected by `GET /api/v1/model-config`
+     * (#41305 / #41534 / #41590); null when unset or on an older manager.
+     */
+    @SerialName("permission_tier") val permissionTier: String? = null,
 ) {
     val hasInheritanceLayout: Boolean
         get() = layoutVersion == 1 && !overridesRevision.isNullOrBlank() && counts != null

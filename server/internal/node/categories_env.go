@@ -54,8 +54,9 @@ func categoriesValue(cats []string) (string, bool) {
 	return strings.Join(out, ","), true
 }
 
-// setSessionCategories records the manager-attested categories for conversation id (assistant.send). An older manager
-// that sends neither categories nor categories_unknown leaves any existing state untouched.
+// setSessionCategories records the manager-attested categories for conversation id (assistant.send, session.send,
+// assistant.model). An older manager that sends neither categories nor categories_unknown leaves any existing state
+// untouched.
 func (n *Node) setSessionCategories(id string, cats *[]string, unknown bool) {
 	if id == "" || (!unknown && cats == nil) {
 		return
@@ -69,6 +70,24 @@ func (n *Node) setSessionCategories(id string, cats *[]string, unknown bool) {
 		n.assistantState.assistantCategories = map[string]sessionCategoriesState{}
 	}
 	n.assistantState.assistantCategories[id] = st
+	n.mu.Unlock()
+}
+
+// failClosedUnattestedSessionCategories marks conversation id's categories as unknown (PERSONA_CATEGORIES unset)
+// when an autonomous recovery or cold-start path has no manager categories attestation and no prior per-session
+// state on this node. That prevents inheriting a looser directory default (e.g. general "") after a node restart,
+// which would both weaken category protection and later block sends while recovered background tasks run.
+func (n *Node) failClosedUnattestedSessionCategories(id string) {
+	if id == "" {
+		return
+	}
+	n.mu.Lock()
+	if n.assistantState.assistantCategories == nil {
+		n.assistantState.assistantCategories = map[string]sessionCategoriesState{}
+	}
+	if _, ok := n.assistantState.assistantCategories[id]; !ok {
+		n.assistantState.assistantCategories[id] = sessionCategoriesState{}
+	}
 	n.mu.Unlock()
 }
 

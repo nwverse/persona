@@ -29,6 +29,7 @@ import persona.core.contracts.api.AutoSupervisionMode
 import persona.core.contracts.api.OrchestrationPolicy
 import persona.core.contracts.api.ConversationTagFilters
 import persona.core.contracts.api.StandingMemoryBytes
+import persona.core.contracts.api.UnifiedPermissionTiers
 
 class AssistantSetupTest {
     @Test fun recentTaskChatsIsOptionalAndWritesOnlyItself() {
@@ -622,5 +623,83 @@ class AssistantSetupTest {
         assertFalse("accept_goal_landing_check" in empty)
         assertFalse("accept_unlanded_followup_required" in empty)
         assertFalse("handoff_requires_structure" in empty)
+    }
+
+    @Test fun permissionTierFieldsDecodeStrictlyFilterSelectableTiersAndWriteSparsely() {
+        // Pre-unification manager omitting all permission_tier fields.
+        val legacy = JsonCodec.decodeFromJsonElement<AssistantConfig>(buildJsonObject { })
+        assertNull(legacy.permissionTier)
+        assertNull(legacy.permissionTierExplicit)
+        assertNull(legacy.permissionTiers)
+        assertFalse(legacy.supportsPermissionTier)
+        assertNull(legacy.effectivePermissionTier)
+
+        // Malformed wire types degrade safely to null rather than crashing config reads.
+        val malformed = JsonCodec.decodeFromJsonElement<AssistantConfig>(
+            buildJsonObject {
+                put("permission_tier", 123)
+                put("permission_tier_explicit", "true")
+                put("permission_tiers", "default")
+            },
+        )
+        assertNull(malformed.permissionTier)
+        assertNull(malformed.permissionTierExplicit)
+        assertNull(malformed.permissionTiers)
+        assertFalse(malformed.supportsPermissionTier)
+
+        // Current 4-tier manager advertising permission_tiers explicitly.
+        val modern = JsonCodec.decodeFromString<AssistantConfig>(
+            """{"manager":"assistant","permission_tier":"acceptEdits","permission_tier_explicit":true,"permission_tiers":["default","acceptEdits","auto","bypassPermissions"]}""",
+        )
+        assertTrue(modern.supportsPermissionTier)
+        assertEquals("acceptEdits", modern.effectivePermissionTier)
+        assertEquals(true, modern.permissionTierExplicit)
+        assertEquals(UnifiedPermissionTiers.ALL, modern.selectablePermissionTiers)
+
+        // Older 3-tier manager omitting permission_tiers and permission_tier_explicit hides acceptEdits.
+        val olderThreeTier = JsonCodec.decodeFromString<AssistantConfig>(
+            """{"manager":"assistant","permission_tier":"auto"}""",
+        )
+        assertTrue(olderThreeTier.supportsPermissionTier)
+        assertEquals("auto", olderThreeTier.effectivePermissionTier)
+        assertNull(olderThreeTier.permissionTierExplicit)
+        assertEquals(UnifiedPermissionTiers.LEGACY_THREE, olderThreeTier.selectablePermissionTiers)
+
+        // Intermediate 4-tier manager emitting permission_tier_explicit without permission_tiers keeps all 4 tiers.
+        val intermediate = JsonCodec.decodeFromString<AssistantConfig>(
+            """{"manager":"assistant","permission_tier":"default","permission_tier_explicit":false}""",
+        )
+        assertEquals(false, intermediate.permissionTierExplicit)
+        assertEquals(UnifiedPermissionTiers.ALL, intermediate.selectablePermissionTiers)
+
+        // Normalization fails closed and never silently escalates unknown or legacy values.
+        assertEquals("default", UnifiedPermissionTiers.normalize(null))
+        assertEquals("default", UnifiedPermissionTiers.normalize(""))
+        assertEquals("default", UnifiedPermissionTiers.normalize("plan"))
+        assertEquals("default", UnifiedPermissionTiers.normalize("guided"))
+        assertEquals("default", UnifiedPermissionTiers.normalize("model_led"))
+        assertEquals("default", UnifiedPermissionTiers.normalize("unknown_tier"))
+        assertEquals("acceptEdits", UnifiedPermissionTiers.normalize("acceptEdits"))
+        assertEquals("acceptEdits", UnifiedPermissionTiers.normalize("acceptedits"))
+        assertEquals("auto", UnifiedPermissionTiers.normalize("auto"))
+        assertEquals("bypassPermissions", UnifiedPermissionTiers.normalize("bypassPermissions"))
+        assertEquals("bypassPermissions", UnifiedPermissionTiers.normalize("autonomous"))
+
+        // Sparse updates never mix legacy permission fields and only attach confirm_autonomous for Full access.
+        val editBody = JsonCodec.encodeToJsonElement(
+            UnifiedPermissionTiers.updateFor(UnifiedPermissionTiers.ACCEPT_EDITS, confirmFullAccess = false),
+        ).jsonObject
+        assertEquals(setOf("permission_tier"), editBody.keys)
+        assertEquals("acceptEdits", editBody.getValue("permission_tier").jsonPrimitive.content)
+
+        val fullBody = JsonCodec.encodeToJsonElement(
+            UnifiedPermissionTiers.updateFor(UnifiedPermissionTiers.FULL_ACCESS, confirmFullAccess = true),
+        ).jsonObject
+        assertEquals(setOf("permission_tier", "confirm_autonomous"), fullBody.keys)
+        assertEquals("bypassPermissions", fullBody.getValue("permission_tier").jsonPrimitive.content)
+        assertEquals(true, fullBody.getValue("confirm_autonomous").jsonPrimitive.boolean)
+
+        val empty = JsonCodec.encodeToJsonElement(AssistantConfigUpdate()).jsonObject
+        assertFalse("permission_tier" in empty)
     }
 }
