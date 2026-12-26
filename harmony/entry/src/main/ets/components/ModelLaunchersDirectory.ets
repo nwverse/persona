@@ -154,15 +154,18 @@ export struct ModelLaunchersDirectory {
 
   private async probeCursorUnifiedTier(launcherName: string): Promise<void> {
     if (!this.model.connected) return;
+    const owner = this.model;
+    const gen = owner.connectionGeneration();
+    const scope = owner.scope();
     const seq = ++this.cursorProbeSeq;
-    const snap = settingsV2StateStore.snapshotFor(this.model);
+    const snap = settingsV2StateStore.snapshotFor(owner);
     let tier = snap.permission_tier;
     let explicit = snap.permission_tier_explicit;
     if (!tier) {
       try {
-        const profile = await this.model.repo().call('/api/v1/assistant');
-        if (seq !== this.cursorProbeSeq || this.detailName !== launcherName) return;
-        settingsV2StateStore.ingestAssistantRecord(this.model, profile);
+        const profile = await owner.repo().call('/api/v1/assistant');
+        if (seq !== this.cursorProbeSeq || this.detailName !== launcherName || !owner.owns(gen, scope)) return;
+        settingsV2StateStore.ingestAssistantRecord(owner, profile);
         tier = Wire.text(profile, 'permission_tier') || undefined;
         explicit = typeof profile['permission_tier_explicit'] === 'boolean'
           ? (profile['permission_tier_explicit'] as boolean)
@@ -173,8 +176,8 @@ export struct ModelLaunchersDirectory {
     }
     if (!needsCursorModelConfigTierProbe(tier, explicit)) return;
     try {
-      const mc = await this.model.repo().call('/api/v1/model-config');
-      if (seq !== this.cursorProbeSeq || this.detailName !== launcherName) return;
+      const mc = await owner.repo().call('/api/v1/model-config');
+      if (seq !== this.cursorProbeSeq || this.detailName !== launcherName || !owner.owns(gen, scope)) return;
       const mcTier = Wire.text(mc, 'permission_tier');
       if (mcTier) this.persistedModelTier = mcTier;
     } catch (_) {

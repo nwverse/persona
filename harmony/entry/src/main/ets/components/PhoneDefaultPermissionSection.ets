@@ -40,6 +40,7 @@ export struct PhoneDefaultPermissionSection {
   @Local form:PhoneAgentSettings=new PhoneAgentSettings();
   @Local personaExpanded:boolean=false;
   @Local private fullAccessConfirmOpen:boolean=false;
+  @Local private radioEpoch:number=0;
   @Local private mounted:boolean=false;
 
   aboutToAppear():void { this.mounted = true; this.open(); }
@@ -118,10 +119,11 @@ export struct PhoneDefaultPermissionSection {
     if (this.form.saving) return;
     Haptics.tap();
     this.fullAccessConfirmOpen = false;
+    this.radioEpoch++;
   }
 
   private onConfirm():void {
-    if (this.form.saving) return;
+    if (!this.canEditUnifiedTier) return;
     Haptics.tap();
     if (this.fullAccessConfirmOpen) {
       void this.saveUnifiedTier('bypassPermissions', true);
@@ -140,6 +142,8 @@ export struct PhoneDefaultPermissionSection {
       this.form.loadAgentPermissions().catch(()=>undefined);
     } else if (this.form.fullAccessConfirmationRequired) {
       this.fullAccessConfirmOpen = true;
+    } else {
+      this.radioEpoch++;
     }
   }
 
@@ -369,7 +373,7 @@ export struct PhoneDefaultPermissionSection {
                 if (ix < this.unifiedTiers.length - 1) {
                   Divider().strokeWidth(Tokens.divider).color(PhoneStyle.settingsSeparator).margin({left:20,right:20})
                 }
-              }, (option:UnifiedPermissionTier) => option)
+              }, (option:UnifiedPermissionTier) => option + ':' + String(this.radioEpoch))
             }.width('100%')
 
             if (this.unifiedTier === 'bypassPermissions') {
