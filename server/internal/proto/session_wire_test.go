@@ -605,3 +605,76 @@ func TestProjectUnreadQuietMatrix(t *testing.T) {
 		}
 	}
 }
+
+func TestSessionBotWireRoundTrip(t *testing.T) {
+	plain := Session{SessionID: "plain-1"}
+	pb, err := json.Marshal(plain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(pb, []byte(`"bot"`)) {
+		t.Fatalf("non-bot session unexpectedly emitted bot: %s", pb)
+	}
+	if plain.IsBot() || plain.Bot() != nil {
+		t.Fatalf("non-bot session reported bot: %+v", plain.Bot())
+	}
+
+	home := plain
+	in := &BotRef{ID: "bot-1", Name: "Helper", Home: true}
+	home.SetBot(in)
+	in.Name = "mutated" // caller mutation must not affect the stored copy
+	if plain.IsBot() || plain.Bot() != nil {
+		t.Fatal("copy-on-write SetBot mutated base row")
+	}
+	if !home.IsBot() || !home.Bot().Equal(&BotRef{ID: "bot-1", Name: "Helper", Home: true}) {
+		t.Fatalf("unexpected bot on home row: %+v", home.Bot())
+	}
+	checkWire(t, "bot home session", home)
+	hb, err := json.Marshal(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(hb, []byte(`"bot":{"id":"bot-1","name":"Helper","home":true}`)) {
+		t.Fatalf("home bot wire mismatch: %s", hb)
+	}
+	var decoded Session
+	if err := json.Unmarshal(hb, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if !decoded.IsBot() || !decoded.Bot().Equal(&BotRef{ID: "bot-1", Name: "Helper", Home: true}) {
+		t.Fatalf("decoded home bot = %+v", decoded.Bot())
+	}
+
+	side := Session{SessionID: "side-1"}
+	side.SetBot(&BotRef{ID: "bot-1", Name: "Helper", Home: false})
+	checkWire(t, "bot side session", side)
+	sb, err := json.Marshal(side)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(sb, []byte(`"bot":{"id":"bot-1","name":"Helper","home":false}`)) {
+		t.Fatalf("side bot wire mismatch: %s", sb)
+	}
+
+	// Older clients ignore "bot" cleanly.
+	var legacy struct {
+		SessionID string `json:"session_id"`
+	}
+	if err := json.Unmarshal(hb, &legacy); err != nil || legacy.SessionID != "plain-1" {
+		t.Fatalf("older reader failed on bot row: %+v, %v", legacy, err)
+	}
+
+	// Malformed empty bot object must not classify an ordinary session as a bot.
+	var emptyBot Session
+	if err := json.Unmarshal([]byte(`{"session_id":"s2","bot":{"id":"","name":"","home":true}}`), &emptyBot); err != nil {
+		t.Fatal(err)
+	}
+	if emptyBot.IsBot() || emptyBot.Bot() != nil {
+		t.Fatalf("empty bot object must not mark session as bot: %+v", emptyBot.Bot())
+	}
+
+	decoded.SetBot(nil)
+	if decoded.IsBot() || decoded.Hierarchy != nil {
+		t.Fatalf("clearing bot should release empty Hierarchy: %+v", decoded.Hierarchy)
+	}
+}
