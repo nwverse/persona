@@ -1826,30 +1826,15 @@ function backgroundTasks(rawId,steps,now=Date.now()){let tasks=backgroundCache.g
     "guest_token", "inbox_policy", "guest_policy"]);
   // Keys that always force Edit/resend because the snapshot cannot restore the value.
   const RESUME_HARD_REVIEW_PARAM_KEYS = new Set(["orchestrator"]);
-  function resumeSettingsFingerprintV1(rawId, entry) {
+  function resumeSettingsFingerprint(rawId, entry, legacy = false) {
     const { params, cwd, isAsst, nextPolicy } = entry;
-    // Exact #31491 encoding: six elements, no channel. Keep accepting these stored keys so an
-    // upgrade does not invalidate queues that already resumed correctly.
-    return policyHash(JSON.stringify([cwd, isAsst, nextPolicy,
-      params.mode || effectiveModeOf(rawId), params.model || readStoredModel(rawId),
-      params.effort || readStoredMode(rawId)?.effort]));
-  }
-  function resumeSettingsFingerprint(rawId, entry) {
-    // Current canonical encoding adds the managed-profile channel id (non-secret identity).
-    // Runtime env is rebuilt by the ACP layer / Node resume block and is intentionally excluded.
-    return policyHash(JSON.stringify([...resumeSettingsFingerprintParts(rawId, entry), profileChannelOf(rawId) || ""]));
-  }
-  function resumeSettingsFingerprintParts(rawId, entry) {
-    const { params, cwd, isAsst, nextPolicy } = entry;
-    return [cwd, isAsst, nextPolicy,
+    // Keep the original six fields (#31491) in order. Only the current format
+    // adds the managed profile channel (#34537). Neither stores the worker environment.
+    const parts = [cwd, isAsst, nextPolicy,
       params.mode || effectiveModeOf(rawId), params.model || readStoredModel(rawId),
       params.effort || readStoredMode(rawId)?.effort];
-  }
-  function storedFingerprintMatches(rawId, entry, storedKey) {
-    if (typeof storedKey !== "string" || !storedKey) return false;
-    // Current seven-element encoding (#34537) and the original six-element encoding (#31491).
-    return storedKey === resumeSettingsFingerprint(rawId, entry) ||
-      storedKey === resumeSettingsFingerprintV1(rawId, entry);
+    if (!legacy) parts.push(profileChannelOf(rawId) || "");
+    return policyHash(JSON.stringify(parts));
   }
   function hasActiveWriteAuthority(rawId, params) {
     // A disabled policy's generation alone cannot block recovery. The node
@@ -6236,18 +6221,15 @@ async function sendNow(params) {
     if (hasLiveWork(pid) || isNativeBusy(rawId)) {
       throw queueRejected(pid, "send_now", "live_work", queuedPromptBusy("agy_prompt_busy"), "agy_prompt_busy");
     }
-    // A verified node profile supersedes stale markers. Older nodes need proof
-    // that writes are unrestricted (#34785). Active profiles still gate writes.
-    const nodeProfilePresent = writeBoundary !== undefined;
-    let freshVerifiedAuthority = false;
-    if (nodeProfilePresent) {
-      const update = assistantWriteProfile(params, isAssistant(rawId) && !isInboxSession(rawId) && !isGuestSession(rawId));
-      if (update) {
-        rememberAssistantWriteProfile(rawId, update);
-        freshVerifiedAuthority = Number.isSafeInteger(update.generation) && update.generation > 0;
-      }
-    }
-    const markerAuthorityOK = nodeProfilePresent ? freshVerifiedAuthority : persistedWriteBoundaryOff();
+  }
+  // Refresh the worker profile before a live handoff or a restored queue.
+  const update = writeBoundary === undefined ? undefined :
+    assistantWriteProfile(params, isAssistant(rawId) && !isInboxSession(rawId) && !isGuestSession(rawId));
+  if (update) rememberAssistantWriteProfile(rawId, update);
+  if (!runner) {
+    // Older nodes need proof that writes are unrestricted (#34785).
+    const freshVerifiedAuthority = Number.isSafeInteger(update?.generation) && update.generation > 0;
+    const markerAuthorityOK = writeBoundary === undefined ? persistedWriteBoundaryOff() : freshVerifiedAuthority;
     const changed = detail => queueRejected(pid, "send_now", detail,
       new RpcError(queueNotice("review"), "queue_changed", { delivered: "none" }));
     // Commit resume keys only after the entire queue passes validation.
@@ -6264,23 +6246,13 @@ async function sendNow(params) {
       if (Object.keys(next.params).some(k => RESUME_HARD_REVIEW_PARAM_KEYS.has(k))) throw changed("protected_params");
       // A saved queue cannot prove write authority. Only a fresh profile can replace it.
       if (!freshVerifiedAuthority && hasActiveWriteAuthority(rawId, next.params)) throw changed("write_authority");
-      // Both fingerprint versions exclude transient context and environment.
-      const fingerprint = resumeSettingsFingerprint(rawId, next);
-      let commitKey;
-      if (storedFingerprintMatches(rawId, next, storedKey)) {
-        commitKey = fingerprint; // canonicalize older encoding
-      } else if (storedKey === RESUME_REVIEW_KEY) {
-        // ACP rebuilds context and environment. A review marker (#34537)
-        // still needs the node profile or proof that the boundary is off.
+      const commitKey = resumeSettingsFingerprint(rawId, next);
+      if (storedKey === RESUME_REVIEW_KEY) {
         if (!markerAuthorityOK) throw changed("review_key");
-        commitKey = fingerprint;
-      } else if (typeof storedKey === "string" && storedKey) {
-        // A present fingerprint matching neither encoding is a real settings/channel drift.
-        throw changed("fingerprint_mismatch");
-      } else {
-        // Older journals without keys need the same proof of write authority.
+      } else if (typeof storedKey !== "string" || !storedKey) {
         if (!markerAuthorityOK) throw changed("keyless_boundary_unknown");
-        commitKey = fingerprint;
+      } else if (storedKey !== commitKey && storedKey !== resumeSettingsFingerprint(rawId, next, true)) {
+        throw changed("fingerprint_mismatch");
       }
       return { entry, next, commitKey };
     });
@@ -6299,9 +6271,6 @@ async function sendNow(params) {
       remaining: queuedTurns.get(pid)?.length ?? 0,
     }));
     return startQueue(rawId, pid, first);
-  }
-  if (writeBoundary !== undefined) {
-    rememberAssistantWriteProfile(rawId, assistantWriteProfile(params, isAssistant(rawId) && !isInboxSession(rawId) && !isGuestSession(rawId)));
   }
   if (runner.acp && detectStuckIdleSession(rawId, runner.acp)) {
     const recovered = await recoverStuckIdleSession(rawId, "send_now", { acp: runner.acp });
