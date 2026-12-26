@@ -5,6 +5,7 @@ import persona.core.contracts.HubScope
 import persona.core.contracts.Item
 import persona.core.contracts.Session
 import persona.core.contracts.SessionKey
+import persona.core.contracts.agentReadVersion
 import persona.core.contracts.api.ChatTransport
 import persona.core.contracts.api.HubConnection
 import persona.core.contracts.api.HubPreferences
@@ -102,7 +103,7 @@ class ChatDataRepositories private constructor(
     val shownRepository = sessions.showing(shownSessions)
     val chats = HubChatRepository(transport, connection, items, sessions, scope,
         foreground, seen = preferences?.let { repository ->
-            chatScrollSeen(repository) { key -> sessions.sessions.value.firstOrNull { it.key == key } }
+            chatScrollSeen(repository, scope) { key -> sessions.sessions.value.firstOrNull { it.key == key } }
         }, transcript = transcript,
         awaitingTranscript = awaitingTranscript, releaseAfterMillis = CLOSED_CHAT_RELEASE_MILLIS, continuityFactory = continuityFactory)
 
@@ -131,6 +132,13 @@ class ChatDataRepositories private constructor(
  * goes through [HubPreferences.markLooked] and Manual mark as read keeps the chat Unread (#7356). It keeps the same local
  * read snapshot the Agents list uses, not only the hub transport's receipt.
  */
-internal fun chatScrollSeen(preferences: HubPreferences, session: (SessionKey) -> Session?): suspend (SessionKey) -> Unit = { key ->
-    preferences.markLooked(key, session(key)?.let { "${it.updatedAt.orEmpty()}|${it.rev ?: ""}" }.orEmpty())
+internal fun chatScrollSeen(
+    preferences: HubPreferences,
+    pairing: CoroutineScope,
+    session: (SessionKey) -> Session?,
+): suspend (SessionKey) -> Unit = { key ->
+    // Back can cancel the page while the receipt is in flight. Pin the visible version now and
+    // let the pairing finish the write or roll it back, even when the page no longer awaits it.
+    val version = session(key)?.agentReadVersion.orEmpty()
+    pairing.async(start = CoroutineStart.UNDISPATCHED) { preferences.markLooked(key, version) }.await()
 }

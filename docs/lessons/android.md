@@ -1,5 +1,12 @@
 # Lessons: Android
 
+## A local read must cover the Agent view for the same reply (#42093)
+
+Overview can return from a chat before its session list receives the read or the start of the next turn.
+Changing only the old state string leaves a typed unread reason intact. Match the phone's receipt by session
+and version, preserve side conversations and explicit unread reminders, and ask for changes since the current
+list revision on return. Test Back while the receipt is in flight, including refusal and a second reply.
+
 ## A task read receipt can change without changing activity (#42022)
 
 Overview reads the narrow task list. A seen mark on the detail alone left completions in Unread after a refresh.
