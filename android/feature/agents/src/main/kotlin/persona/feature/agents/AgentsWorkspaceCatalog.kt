@@ -59,13 +59,21 @@ internal class AgentsWorkspaceCatalog {
                     merged.values.toList()
                 }
                 // Orca's rows as the catalog has them now; a read that could not reach Orca keeps the last ones.
-                val orcaFailed = result.unscopedFailure || "orca" in result.failedSources
-                val orca = if (orcaFailed) oldOrca[machine].orEmpty() else result.workspaces
-                    .filter { it.machineId == machine && it.source == ORCA_KIND && it.sourceId.isNotEmpty() }
-                    .distinctBy { it.sourceId }
+                val orcaFailed = result.unscopedFailure || ORCA_KIND in result.failedSources ||
+                    (!result.complete && result.failedSources.isEmpty())
+                val incomingOrca = result.workspaces.filter {
+                    it.machineId == machine && it.source == ORCA_KIND && it.sourceId.isNotBlank() && it.cwd.isNotBlank()
+                }
+                // A warm pin stays visible through a failed refresh. Never authorize a mutation from
+                // a cached row or hide an ambiguous identity from the worktree gate by deduplicating it.
+                val orca = if (orcaFailed) {
+                    oldOrca[machine].orEmpty().ifEmpty { incomingOrca }.map { it.copy(available = false) }
+                } else incomingOrca
                 rows to orca
             } catch (cancelled: CancellationException) { throw cancelled }
-            catch (_: Exception) { old[machine].orEmpty() to oldOrca[machine].orEmpty() }
+            catch (_: Exception) {
+                old[machine].orEmpty() to oldOrca[machine].orEmpty().map { it.copy(available = false) }
+            }
             fun List<AgentWorkspace>.offline() = if (online) this else map { it.copy(online = false, available = false) }
             rows.offline() to orca.offline()
         } }.awaitAll()

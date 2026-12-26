@@ -97,7 +97,7 @@ func TestConfirmedRefreshSurvivesSlotRestart(t *testing.T) {
 			return saved.Confirmation(build), func() { checking = false }, true
 		}
 		attempt := RefreshAttempt(ctx, true, dir, control, "a", build, self, func() error { return nil }, confirm, refresh)
-		mustRefresh(t, WaitForRefresh(ctx, time.Millisecond, true, func(context.Context) error { return nil }, reserve, attempt))
+		mustRefresh(t, WaitForRefresh(ctx, time.Millisecond, true, func(context.Context) error { return nil }, reserve, attempt, nil))
 	}
 	run()
 	if confirmations != 1 || requests != 2 {
@@ -140,11 +140,11 @@ func TestRefreshSettingsReadFailureIsBounded(t *testing.T) {
 	fail := func() { t.Fatal("confirmed without settings") }
 	refresh := func(context.Context, string) error { t.Fatal("refreshed without settings"); return nil }
 	attempt := RefreshAttempt(ctx, true, "", "", "a", update.Build{}, nil, func() error { return nil }, fail, refresh)
-	if err := WaitForRefresh(ctx, time.Millisecond, true, load, reserve, attempt); !errors.Is(err, readErr) || reads != 3 {
+	if err := WaitForRefresh(ctx, time.Millisecond, true, load, reserve, attempt, nil); !errors.Is(err, readErr) || reads != 3 {
 		t.Fatalf("err=%v reads=%d", err, reads)
 	}
 	readErr = nil
-	if err := WaitForRefresh(ctx, time.Millisecond, true, load, reserve, attempt); err != nil || reads != 4 {
+	if err := WaitForRefresh(ctx, time.Millisecond, true, load, reserve, attempt, nil); err != nil || reads != 4 {
 		t.Fatalf("recovered: err=%v reads=%d", err, reads)
 	}
 }

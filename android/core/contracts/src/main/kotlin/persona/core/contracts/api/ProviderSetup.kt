@@ -323,9 +323,19 @@ data class ProviderPreset(
     @SerialName("signup_url") val signupUrl: String? = null,
     /** The name in the request's language ("Zhipu GLM"); [name] stays the plain one. */
     @SerialName("display_name") val displayName: String? = null,
+    /** Presets sharing a group are offered as one row, then their variants (built-in presets). */
+    @SerialName("group") val group: String? = null,
+    @SerialName("group_name") val groupName: String? = null,
+    @SerialName("group_description") val groupDescription: String? = null,
+    @SerialName("variant_name") val variantName: String? = null,
 ) {
     /** What it is called in the list. */
     val title: String get() = displayName?.takeIf { it.isNotBlank() } ?: name.ifBlank { id }
+
+    /** The group's title and description, and this preset's short name inside it. */
+    val groupTitle: String get() = groupName?.takeIf { it.isNotBlank() } ?: group?.trim().orEmpty()
+    val groupDetail: String? get() = groupDescription?.takeIf { it.isNotBlank() }
+    val variantTitle: String get() = variantName?.takeIf { it.isNotBlank() } ?: title
 
     /** One of the hub's own (`plugin: "builtin"`), not an extension's. */
     val builtin: Boolean get() = extension == BUILTIN

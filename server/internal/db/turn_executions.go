@@ -578,9 +578,14 @@ func (d *DB) FinishTurnWithNotice(ctx context.Context, t TurnExecution, reason s
 			return err
 		}
 		settled = true
-		tag, err = tx.Exec(ctx, `INSERT INTO assistant_feed (id, conversation, at, kind, ref, body)
-		 VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (id) DO NOTHING`,
-			notice.ID, t.Session, notice.At, notice.Kind, notice.Ref, feedBody(notice))
+		notice.Conversation = t.Session
+		if _, _, err := feedCausalForInsert(ctx, tx, &notice); err != nil {
+			return err
+		}
+		tag, err = tx.Exec(ctx, `INSERT INTO assistant_feed (id, conversation, at, kind, ref, body, turn_id, after_item_id, causal_seq, causal_epoch)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) ON CONFLICT (id) DO NOTHING`,
+			notice.ID, t.Session, notice.At, notice.Kind, notice.Ref, feedBody(notice),
+			notice.TurnID, notice.AfterItemID, notice.CausalSeq, notice.CausalEpoch)
 		inserted = tag.RowsAffected() == 1
 		return err
 	})

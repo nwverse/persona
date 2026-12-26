@@ -26,11 +26,16 @@ const pluginOwnMark = ".persona-node"
 // digestPattern is the sha256 digest shape the node records after a package checksum matches.
 var digestPattern = lazyre.New(`^[0-9a-f]{64}$`)
 
-// extensionHookOwner is the default extension-ownership resolver for direct package use; the node root injects its
-// pluginHost-backed resolver through Options.ExtensionOwner.
-func extensionHookOwner(dataDir, program string) string {
+// ExtensionHookOwner returns the name of the installed extension whose package
+// the hook program belongs to, or "" when it is not one installed under dataDir.
+// When owns is nil, pluginDirOwned is used; the node root injects its
+// pluginHost ownership predicate so hub-reserved directory names stay excluded.
+func ExtensionHookOwner(dataDir, program string, owns func(root, id string) bool) string {
 	if dataDir == "" || program == "" || !filepath.IsAbs(program) {
 		return "" // a bare name runs from PATH, not from a package
+	}
+	if owns == nil {
+		owns = pluginDirOwned
 	}
 	root, err := filepath.EvalSymlinks(filepath.Join(dataDir, nodePluginsDir))
 	if err != nil {
@@ -52,7 +57,7 @@ func extensionHookOwner(dataDir, program string) string {
 		return ""
 	}
 	id, version := parts[0], parts[1]
-	if !extension.ValidID(id) || !pluginDirOwned(root, id) {
+	if !extension.ValidID(id) || !owns(root, id) {
 		return ""
 	}
 	if _, err := extension.ParseVersion(version); err != nil {

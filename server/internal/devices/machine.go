@@ -148,6 +148,7 @@ type Machine struct {
 	deploying            bool
 	deployErr            string
 	deployFailedInstance proto.NodeInstanceID
+	deploySizeCliff      bootstrapSizeCliffState
 	deployPhase          string
 	deploySource         string
 	deployVersion        string

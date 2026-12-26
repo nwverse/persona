@@ -110,7 +110,7 @@
    - **Server** (`shipped`): Rows are made from the roster the manager read last, so a list asks no computer.
    - **Web** (`shipped`): The sidebar and the page `/a` (#41197). An old link to a bot turns into its chat.
    - **iOS** (`shipped`): The Bots page (#41199). A tap opens the bot's chat, also from the Messages page, Spotlight and the Open Personal Agent intent.
-   - **Android** (`shipped`): A Bots section on top of the Agents list (#41195). It starts hidden (Settings › Appearance › Interface layout).
+   - **Android** (`shipped`): A Bots section on top of the Agents list (#41195), hidden by default (Settings › Appearance › Interface layout); when shown, covered `bot.home` chats leave the Agents list, and when hidden they carry a Bot mark (#42034).
    - **Harmony** (`gap`): No Bots list yet; lists personal Agent rows in the Personal Agents sheet and opens their own messages without reading `bot`.
 5. **Exit bar**: Every client says the status, shows the newest question and opens the bot's own chat.
 6. **Evidence**:

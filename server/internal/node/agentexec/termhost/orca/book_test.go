@@ -101,15 +101,15 @@ func TestClosedChatWorkspaceName(t *testing.T) {
 }
 
 func TestPersonaIDPrefersStartedPrefix(t *testing.T) {
-	if got := PersonaID("persona-abc123", "codex", ""); got != "abc123" {
+	if got := personaID("persona-abc123", "codex", ""); got != "abc123" {
 		t.Fatalf("started prefix id = %q", got)
 	}
 	// An Orca id that is not a runtime id and has no usable provider gets the orca- fallback.
-	if got := PersonaID("oc/x", "codex", ""); got != "orca-oc/x" {
+	if got := personaID("oc/x", "codex", ""); got != "orca-oc/x" {
 		t.Fatalf("fallback id = %q", got)
 	}
 	// A plain runtime-shaped Orca id is used as-is.
-	if got := PersonaID("oc-x", "codex", ""); got != "oc-x" {
+	if got := personaID("oc-x", "codex", ""); got != "oc-x" {
 		t.Fatalf("runtime id = %q", got)
 	}
 }
@@ -117,11 +117,11 @@ func TestPersonaIDPrefersStartedPrefix(t *testing.T) {
 func TestEntryChangedIgnoresSeen(t *testing.T) {
 	a := Entry{Orca: "o", Seen: 1}
 	b := Entry{Orca: "o", Seen: 2}
-	if EntryChanged(a, b) {
+	if entryChanged(a, b) {
 		t.Fatal("Seen alone is not a change")
 	}
 	b.Title = "x"
-	if !EntryChanged(a, b) {
+	if !entryChanged(a, b) {
 		t.Fatal("title change must be detected")
 	}
 }

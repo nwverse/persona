@@ -189,3 +189,22 @@ func AnchorPresent(anchors channelroute.Anchors, canonicalMachine, session strin
 	_, ok := anchors.Lookup(canonicalMachine, session)
 	return ok
 }
+
+// SendChannelReply validates the anchor and dispatches a channel reply, recording
+// the reply mark when send succeeds.
+func SendChannelReply(anchors channelroute.Anchors, machine, session string, aside bool, args json.RawMessage,
+	stillCurrent func(machine, session, id string, original assistantwire.ChannelAnchor) bool,
+	send func(contribution string, reply channel.SendParams, current func() bool) error,
+	noteReplied func(contribution, replyTo string),
+) (string, error) {
+	if aside {
+		session = ""
+	}
+	return anchors.SendReply(machine, session, args, func(original assistantwire.ChannelAnchor, id string, reply channel.SendParams) error {
+		if err := send(original.Contribution, reply, func() bool { return stillCurrent(machine, session, id, original) }); err != nil {
+			return err
+		}
+		noteReplied(original.Contribution, original.ReplyTo)
+		return nil
+	})
+}

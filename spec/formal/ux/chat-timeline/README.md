@@ -7,11 +7,13 @@ interaction of the two streams a client merges into one inline chat timeline, th
 lifecycle, history pagination, reconnect catch-up, the clear floor, branch rewind and the single
 ordering key. The matching cross-client data contract lives in `spec/fixtures/chat-timeline/`.
 
-**Scope note.** This PR delivers the specification, model, configs and reference traces only. No
-production Server or client code changes in this PR. Production Server JSONL trace emitters (Wave 5
-PR 2) and the four client emitters/implementations (Wave 5 PR 3-6) follow later; the traces under
-`traces/` are reference traces derived by replaying the modeled action sequences against the TLC
-graph, not production code traces. Do not read them as implementation refinement evidence yet.
+**Scope note.** Wave 5 PR 1 delivered the specification, model, configs and reference traces. Wave 5
+PR 2 (this change) adds the server-side causal-anchor helpers in
+`server/internal/assistant/feedwindow/causal.go` and its real-code Go JSONL trace emitter in
+`server/internal/assistant/feedwindow/formal_trace_test.go`; the four client emitters/implementations
+follow in Wave 5 PR 3-6. The traces under `traces/` remain reference traces derived by replaying the
+modeled action sequences against the TLC graph; the Go emitter generates separate production traces
+under `PERSONA_CHAT_TIMELINE_TRACE_DIR` and validates them with `spec/formal/harness/trace_validator.py`.
 
 ## Files
 
@@ -35,6 +37,13 @@ graph, not production code traces. Do not read them as implementation refinement
 - `cfg/probe_*.cfg` - sixteen BFS-minimal reachability probes (negated targets).
 - `traces/*.jsonl` - eight reference scenario traces (75 checkpoints) replayed over the exported TLC
   graph; validated with `trace_validator.py --tamper-selftest`.
+- `server/internal/assistant/feedwindow/causal.go` - production server causal anchor helpers
+  (`turn_id`, `after_item_id`, `causal_seq`, `causal_epoch`, persisted epoch clear fence and
+  retraction). The reference timeline model used by the trace emitter lives in
+  `server/internal/assistant/feedwindow/causal_model_test.go`.
+- `server/internal/assistant/feedwindow/formal_trace_test.go` - real-code Go JSONL trace emitter for
+  the server causal-anchor paths; writes traces when `PERSONA_CHAT_TIMELINE_TRACE_DIR` is set and
+  validates them against a fresh graph when `PERSONA_CHAT_TIMELINE_GRAPH_DOT` is set.
 - `../.gitignore` (`spec/formal/ux/.gitignore`) - shared UX ignore file that ignores local TLC and mutant build output.
 
 ## State abstraction and bounds
@@ -177,8 +186,11 @@ invariant with zero unintended kills:
 `branch_rewind_atomic` and `ws_out_of_order_converged`. Each checkpoint carries the full modeled
 state and was derived by replaying the scenario's modeled action sequence over the exported TLC
 graph. `spec/formal/harness/trace_validator.py` checks every trace against a fresh graph and rejects
-all eight tamper classes. Production Server and client trace emitters are added in Wave 5 PR 2-6;
-until then this corpus is a reference specification trace, not a production refinement trace.
+all eight tamper classes. Wave 5 PR 2 adds the server trace emitter in
+`server/internal/assistant/feedwindow/formal_trace_test.go`; its emitted traces are validated against
+the same fresh graph by `scripts/ci/verify_formal_ux.sh` (or directly with
+`PERSONA_CHAT_TIMELINE_GRAPH_DOT=/path/to/graph.dot go -C server test -run TestFormalTraceChatTimelineU7Validator ./internal/assistant/feedwindow`).
+Client trace emitters follow in Wave 5 PR 3-6.
 
 ## Running it
 
