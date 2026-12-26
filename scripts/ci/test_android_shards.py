@@ -116,7 +116,6 @@ class ShardTests(unittest.TestCase):
         self.assertIn("CHECKS_OUTCOME: ${{ steps.checks.outcome }}", workflow)
         self.assertIn("EVIDENCE_OUTCOME: ${{ steps.evidence.outcome }}", workflow)
         self.assertIn("scripts/ci/android_result.py bind", workflow)
-        self.assertIn("cache-read-only: ${{ github.event_name != 'workflow_dispatch' || github.ref != 'refs/heads/main' }}", workflow)
         restore = workflow.split("- name: Restore public Robolectric runtime dependencies", 1)[1].split("- name:", 1)[0]
         save = workflow.split("- name: Save public Robolectric runtime dependencies", 1)[1].split("- name: Upload", 1)[0]
         # Both lanes run unit tests: neither skips the Robolectric cache, and a new lane name still restores an entry.
@@ -143,6 +142,51 @@ class ShardTests(unittest.TestCase):
         self.assertIn("scripts/ci/android_result.py verify", aggregate)
         self.assertIn("name: android-source-result-${{ steps.source.outputs.commit }}-${{ github.run_id }}-${{ github.run_attempt }}", aggregate)
         self.assertIn("if-no-files-found: error", aggregate)
+
+    def test_gradle_dependencies_have_one_bounded_main_writer(self):
+        # The portable Android lane runs these checks with the Python standard library.
+        workflow = (ROOT / ".github/workflows/android-test.yml").read_text()
+        lane = workflow.split("\n  result:\n", 1)[0]
+        steps = lane.split("\n      - ")[1:]
+        setup = next(step for step in steps if step.startswith("uses: gradle/actions/setup-gradle@v4\n"))
+        restore = next(step for step in steps if "\n        id: gradle-deps\n" in step)
+        save = next(step for step in steps if step.startswith("name: Save shared Gradle downloads\n"))
+        budget = next(step for step in steps if "\n        id: gradle-cache-budget\n" in step)
+        binding = next(step for step in steps if step.startswith("name: Bind the test result to the exact merge result\n"))
+        evidence = next(step for step in steps if "\n        id: evidence\n" in step)
+        self.assertLess(steps.index(evidence), steps.index(budget))
+        self.assertLess(steps.index(budget), steps.index(save))
+        self.assertLess(steps.index(save), steps.index(binding),
+                        "The receipt must capture job.status after the Gradle cache save")
+        self.assertIn("          cache-disabled: true", setup.splitlines())
+        self.assertNotRegex(restore, r"(?m)^\s+(if|restore-keys):")
+        paths = (
+            "          path: |\n"
+            "            ~/.gradle/caches/modules-2/files-2.1\n"
+            "            ~/.gradle/caches/modules-2/metadata-*\n"
+            "            ~/.gradle/wrapper/dists\n"
+        )
+        for step, action in ((restore, "restore"), (save, "save")):
+            self.assertIn(f"\n        uses: actions/cache/{action}@v4\n", step)
+            self.assertIn(paths + "          key: ", step)
+        key = restore.split("\n          key: ", 1)[1].splitlines()[0]
+        self.assertNotIn("matrix.", key)
+        self.assertNotIn("github.sha", key)
+        self.assertIn("          key: ${{ steps.gradle-deps.outputs.cache-primary-key }}", save.splitlines())
+        self.assertIn(
+            "\n        if: >-\n"
+            "          ${{ !cancelled() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&\n"
+            "          steps.source.outputs.commit == github.sha && matrix.lane == 'lint-build-test-0' &&\n"
+            "          steps.gradle-deps.outputs.cache-hit != 'true' &&\n"
+            "          (steps.checks.outcome == 'success' || steps.checks.outcome == 'failure') }}\n"
+            "        shell: bash\n",
+            budget,
+        )
+        self.assertIn("bytes <= 1536 * 1024 * 1024", budget)
+        self.assertIn(
+            "\n        if: ${{ !cancelled() && steps.gradle-cache-budget.outputs.save == 'true' }}\n",
+            save,
+        )
 
 
 class ShellLaneTests(unittest.TestCase):

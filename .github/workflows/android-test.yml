@@ -73,8 +73,17 @@ jobs:
         run: rustup target add --toolchain 1.98.0 aarch64-linux-android x86_64-linux-android
       - uses: gradle/actions/setup-gradle@v4
         with:
-          # Only a manual main run may populate caches; PRs and other refs only restore.
-          cache-read-only: ${{ github.event_name != 'workflow_dispatch' || github.ref != 'refs/heads/main' }}
+          # The built-in post action can save Gradle User Home after a failed lane.
+          cache-disabled: true
+      - name: Restore shared Gradle downloads
+        id: gradle-deps
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.gradle/caches/modules-2/files-2.1
+            ~/.gradle/caches/modules-2/metadata-*
+            ~/.gradle/wrapper/dists
+          key: ${{ runner.os }}-${{ runner.arch }}-android-gradle-deps-v1-${{ hashFiles('android/**/*.gradle.kts', 'android/gradle/libs.versions.toml', 'android/gradle/wrapper/gradle-wrapper.properties') }}
       - name: Restore public Robolectric runtime dependencies
         id: robolectric
         uses: actions/cache/restore@v4
@@ -114,7 +123,49 @@ jobs:
             android/**/build/reports/lint-results*
             android/**/build/reports/tests/
             android/**/build/test-results/
+      - name: Check the Gradle download cache budget
+        id: gradle-cache-budget
+        # Lint and tests can fail after Gradle has downloaded dependencies.
+        if: >-
+          ${{ !cancelled() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+          steps.source.outputs.commit == github.sha && matrix.lane == 'lint-build-test-0' &&
+          steps.gradle-deps.outputs.cache-hit != 'true' &&
+          (steps.checks.outcome == 'success' || steps.checks.outcome == 'failure') }}
+        shell: bash
+        run: |
+          shopt -s nullglob
+          gradle_home="$HOME/.gradle"
+          modules="$gradle_home/caches/modules-2/files-2.1"
+          if [[ ! -d "$modules" || -z "$(find "$modules" -type f -print -quit)" ]]; then
+            exit 0
+          fi
+          paths=("$modules" "$gradle_home"/caches/modules-2/metadata-*)
+          if [[ -d "$gradle_home/wrapper/dists" ]]; then
+            paths+=("$gradle_home/wrapper/dists")
+          fi
+          if ! sizes=$(du -sb --total -- "${paths[@]}"); then
+            echo '::warning::Could not measure Gradle downloads. Skipping the cache save.'
+            exit 0
+          fi
+          bytes=${sizes##*$'\n'}
+          bytes=${bytes%%$'\t'*}
+          printf 'Gradle downloads before compression: %s bytes\n' "$bytes"
+          if (( bytes <= 1536 * 1024 * 1024 )); then
+            echo 'save=true' >> "$GITHUB_OUTPUT"
+          else
+            echo '::notice::Gradle downloads exceed 1.5 GiB. Skipping the cache save.'
+          fi
+      - name: Save shared Gradle downloads
+        if: ${{ !cancelled() && steps.gradle-cache-budget.outputs.save == 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.gradle/caches/modules-2/files-2.1
+            ~/.gradle/caches/modules-2/metadata-*
+            ~/.gradle/wrapper/dists
+          key: ${{ steps.gradle-deps.outputs.cache-primary-key }}
       - name: Bind the test result to the exact merge result
+        # Capture job.status after the cache steps, which can fail.
         if: always()
         env:
           CHECKS_OUTCOME: ${{ steps.checks.outcome }}

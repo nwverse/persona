@@ -12,6 +12,8 @@ import time
 import unittest
 from unittest import mock
 
+import yaml
+
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))  # for host_bash
 import host_bash  # noqa: E402
@@ -864,38 +866,105 @@ class ShardTests(unittest.TestCase):
         self.assertLessEqual(len(bounded), 500 + len("…[earlier output truncated]…\n"))
 
     def test_server_go_cache_is_saved_only_by_main_dispatches(self):
-        # actions/cache saves on every ref; branch entries pushed main's out of the 10 GB repository cache.
-        # One save per cache key, each job under its own key (#28091: the compile-only job saves server-go-build-v1-…,
-        # the test shards server-go-v1-…), so two jobs never write one key and crowd the other out.
-        workflow = (ROOT / ".github/workflows/server-test.yml").read_text()
-        self.assertNotIn("actions/cache@", workflow)
-        jobs = workflow.split("\njobs:\n", 1)[1].split("\n  build:\n")
-        keys = []
-        for job in jobs:
-            self.assertEqual(job.count("actions/cache/save@v4"), 1)
-            save = job.split("- name: Save shard Go caches", 1)[1]
-            self.assertIn("if: success() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'", save)
-            self.assertIn("key: ${{ steps.go-cache.outputs.cache-primary-key }}", save)
-            restore = job.split("- name: Restore shard Go caches", 1)[1].split("- name: Save shard Go caches", 1)[0]
-            keys.append(restore.split("          key: ", 1)[1].split("-${{", 1)[0])
-        self.assertEqual(workflow.count("actions/cache/save@v4"), len(jobs))
-        self.assertEqual(len(set(keys)), len(keys), keys)
+        # Only one job runs, so both modes can share the module key with a single writer per run.
+        source = (ROOT / ".github/workflows/server-test.yml").read_text()
+        jobs = yaml.safe_load(source)["jobs"]
+        main_dispatch = "github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'"
+        cache_inputs = {}
+        for job_name, condition, writer in (
+            ("server", "inputs.tests", "node"),
+            ("build", "${{ !inputs.tests }}", "build"),
+        ):
+            job = jobs[job_name]
+            self.assertEqual(job["if"], condition)
+            steps = job["steps"]
+            setup_go = next(step for step in steps if step.get("uses") == "actions/setup-go@v5")
+            self.assertIs(setup_go["with"]["cache"], False)
+            caches = [step for step in steps if step.get("uses", "").startswith("actions/cache")]
+            self.assertEqual([step["uses"] for step in caches],
+                             ["actions/cache/restore@v4", "actions/cache/save@v4"] * 2)
+            module_restore, module_save, build_restore, build_save = caches
+            self.assertEqual(module_restore["id"], "go-mod-cache")
+            self.assertEqual(build_restore["id"], "go-build-cache")
+            self.assertNotIn("matrix.", module_restore["with"]["key"])
+            self.assertIn("server/go.sum", module_restore["with"]["key"])
+            self.assertNotIn("restore-keys", module_restore["with"])
+            self.assertIn("matrix.shard", build_restore["with"]["key"])
+            for restore, save, path in ((module_restore, module_save, "~/go/pkg/mod"),
+                                        (build_restore, build_save, "~/.cache/go-build")):
+                self.assertNotIn("if", restore)
+                self.assertEqual(restore["with"]["path"], path)
+                self.assertEqual(save["with"]["path"], path)
+                self.assertEqual(save["with"]["key"], "${{ steps." + restore["id"] + ".outputs.cache-primary-key }}")
+
+            download = next(step for step in steps if step.get("id") == "go-mod-download")
+            checks = next(step for step in steps if step.get("id") == "checks")
+            self.assertEqual(download["if"],
+                             main_dispatch + f" && matrix.shard == '{writer}' && steps.go-mod-cache.outputs.cache-hit != 'true'")
+            self.assertIs(download.get("continue-on-error"), True)
+            self.assertIs(module_save.get("continue-on-error"), True)
+            self.assertEqual(module_save["if"], "${{ !cancelled() && steps.go-mod-download.outcome == 'success' }}")
+            self.assertLess(steps.index(module_restore), steps.index(download))
+            self.assertLess(steps.index(download), steps.index(module_save))
+            self.assertLess(steps.index(module_save), steps.index(checks))
+            self.assertLess(steps.index(checks), steps.index(build_save))
+            self.assertEqual(build_save["if"],
+                             "${{ !cancelled() && " + main_dispatch + " && steps.go-build-cache.outputs.cache-hit != 'true' && "
+                             "(steps.checks.outcome == 'success' || steps.checks.outcome == 'failure') }}")
+            cache_inputs[job_name] = module_restore["with"], build_restore["with"]
+
+        test_modules, test_objects = cache_inputs["server"]
+        compile_modules, compile_objects = cache_inputs["build"]
+        self.assertEqual(test_modules, compile_modules)
+        self.assertNotEqual(test_objects["key"], compile_objects["key"])
+        test_fallbacks = test_objects["restore-keys"].splitlines()
+        compile_fallbacks = compile_objects["restore-keys"].splitlines()
+        self.assertEqual(compile_fallbacks[-1], test_fallbacks[1])
+
+    def test_fast_guards_restore_split_server_go_caches(self):
+        server_jobs = yaml.safe_load((ROOT / ".github/workflows/server-test.yml").read_text())["jobs"]
+        fast_jobs = yaml.safe_load((ROOT / ".github/workflows/pr-fast-guards.yml").read_text())["jobs"]
+        steps = fast_jobs["cross-cutting-guards"]["steps"]
+        checkout = next(step for step in steps if step.get("uses") == "actions/checkout@v4")
+        self.assertIn("sdk", checkout["with"]["sparse-checkout"].splitlines())
+        setup = next(step for step in steps if step.get("uses") == "actions/setup-go@v5")
+        self.assertIs(setup["with"]["cache"], False)
+        restores = [step for step in steps if step.get("uses", "").startswith("actions/cache")]
+        self.assertEqual([step["uses"] for step in restores], ["actions/cache/restore@v4"] * 3)
+        build, legacy, modules = restores
+        module_writer = next(step for step in server_jobs["server"]["steps"] if step.get("id") == "go-mod-cache")
+        test_writer = next(step for step in server_jobs["server"]["steps"] if step.get("id") == "go-build-cache")
+        compile_writer = next(step for step in server_jobs["build"]["steps"] if step.get("id") == "go-build-cache")
+        self.assertEqual(modules["with"], module_writer["with"])
+        self.assertEqual(build["with"]["path"], test_writer["with"]["path"])
+        self.assertEqual(build["with"]["key"],
+                         test_writer["with"]["key"].replace("${{ matrix.shard }}", "managers"))
+        fallbacks = build["with"]["restore-keys"].splitlines()
+        self.assertEqual(fallbacks[0], test_writer["with"]["restore-keys"].splitlines()[0].replace(
+            "${{ matrix.shard }}", "managers"))
+        for shard in ("build", "core-other"):
+            self.assertIn(compile_writer["with"]["restore-keys"].splitlines()[0].replace("${{ matrix.shard }}", shard),
+                          fallbacks)
+        self.assertEqual(legacy["with"]["path"].split(), ["~/go/pkg/mod", "~/.cache/go-build"])
+        self.assertEqual(legacy["if"], "steps.go-build-cache.outputs.cache-matched-key == ''")
+        self.assertEqual(modules["if"], "steps.legacy-go-cache.outputs.cache-matched-key == ''")
 
     def test_the_growing_server_go_cache_is_trimmed_before_it_is_saved(self):
         # Restored, added to and saved whole, the build job's cache grew by 0.5 GB a run. The trim runs exactly when the
         # save does, right before it, and may fail without failing the job.
-        job = (ROOT / ".github/workflows/server-test.yml").read_text().split("\n  build:\n", 1)[1]
-        trim, save = job.split("- name: Drop unused Go cache entries", 1)[1].split("- name: Save shard Go caches", 1)
-        condition = next(line for line in trim.splitlines() if line.strip().startswith("if: "))
-        self.assertIn(condition, save.splitlines())
-        self.assertIn("continue-on-error: true", trim)
-        self.assertIn("timeout-minutes: 5\n", trim)
-        self.assertEqual(trim.count("run: "), 1)
-        self.assertIn("run: scripts/ci/trim-go-cache.sh\n", trim)
-        # What a job used is at most an hour older than its start (Go refreshes an entry once an hour), so the script
-        # keeps 60 minutes and the longest the job may run.
+        source = (ROOT / ".github/workflows/server-test.yml").read_text()
+        job = yaml.safe_load(source)["jobs"]["build"]
+        steps = job["steps"]
+        trim = next(step for step in steps if step.get("name") == "Drop unused Go cache entries")
+        save = steps[steps.index(trim) + 1]
+        self.assertEqual(save["name"], "Save shard Go build cache")
+        self.assertEqual(trim["if"], save["if"])
+        self.assertIs(trim["continue-on-error"], True)
+        self.assertEqual(trim["timeout-minutes"], 5)
+        self.assertEqual(trim["run"], "scripts/ci/trim-go-cache.sh")
+        # Go refreshes an entry once an hour. The trim keeps that hour plus the job's full time budget.
         minutes = int(re.search(r"minutes=\$\{2:-(\d+)\}", (ROOT / "scripts/ci/trim-go-cache.sh").read_text()).group(1))
-        self.assertGreaterEqual(minutes, 60 + int(re.search(r"timeout-minutes: (\d+)", job).group(1)))
+        self.assertGreaterEqual(minutes, 60 + job["timeout-minutes"])
 
     def test_trim_go_cache_keeps_what_was_used_and_the_cache_itself(self):
         with tempfile.TemporaryDirectory() as temporary:
