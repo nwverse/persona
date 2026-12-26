@@ -253,7 +253,8 @@ export function AgentsScene({
   const rowShowFolded = rowMenuExpanded || rowFocusInFolded;
 
   // 3. History & Archive Bar (`core/agents.history-actions`)
-  const historyRegion = regionsById.get(HISTORY_REGION);
+  const historyResolved = regionsById.get(HISTORY_REGION);
+  const historyRegion = historyResolved?.leftOut ? undefined : historyResolved;
   const history = partitionAgentsRegion(historyRegion, showHidden);
   const historyMenuOpen = openMenu === HISTORY_REGION && history.tucked.length > 0;
 
@@ -479,7 +480,7 @@ export function AgentsScene({
           )}
 
           {/* Compact History & Archive Bar */}
-          {historyRegion && !historyRegion.leftOut && (
+          {historyRegion && (
             <PreviewZone
               regionId={HISTORY_REGION}
               activeRegionId={activeRegionId}

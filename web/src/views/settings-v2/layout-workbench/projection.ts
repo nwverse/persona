@@ -78,7 +78,6 @@ export function createWorkbenchProjection(
 
 export function visibleWorkbenchRegions(regions: readonly ResolvedWorkbenchRegion[]): readonly ResolvedWorkbenchRegion[] {
   return regions.filter((resolved) => {
-    if (resolved.leftOut) return false;
     if (
       (resolved.region.id === COMPOSER_STATUS_BAR_REGION || resolved.region.id === COMPOSER_TRAILING_ACTIONS_REGION) &&
       resolved.items.length === 0
@@ -149,7 +148,9 @@ export function withNavigationPreferences(
   const regionsById = byRegionId(resolvedRegions);
   const searchableRegions = visibleWorkbenchRegions(resolvedRegions);
   const shownRegions = advancedOptions ? resolvedRegions : resolvedRegions.map(withoutAdvanced);
-  const visibleRegions = advancedOptions ? searchableRegions : visibleWorkbenchRegions(shownRegions);
+  const visibleRegions = advancedOptions
+    ? searchableRegions
+    : visibleWorkbenchRegions(shownRegions.filter((resolved) => !resolved.leftOut));
   const shownRegionsById = advancedOptions ? regionsById : byRegionId(shownRegions);
   return {
     resolvedRegions,
