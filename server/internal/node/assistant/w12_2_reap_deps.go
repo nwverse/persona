@@ -10,11 +10,11 @@ import (
 // (evidence capture) that must receive it unchanged; it is an unexported any so
 // no root type is named here.
 type SessionState struct {
-	found               bool
-	segmentRetired      bool
-	isMain              bool
-	isLeader            bool
-	taskID              string
+	found          bool
+	segmentRetired bool
+	isMain         bool
+	isLeader       bool
+	taskID         string
 	profileKnown   bool
 	discussion     bool
 	raw            any
