@@ -130,6 +130,42 @@ class TaskDomainMigrationHttpTest {
         }
     }
 
+    @Test fun activePage304StillRefreshesSeenOnClosedRowsUntilWholeRevisionMatches() = runBlocking {
+        var callsToClosed = 0
+        val activeTag = "\"active\""
+        val original = "\"before\""
+        val updated = "\"after\""
+        val (server, calls) = RecordingServer { request ->
+            val validator = request.getHeader("If-None-Match")
+            when (path(request)) {
+                "/api/v1/tasks/revision" ->
+                    json("", if (validator == updated) 304 else 200).setHeader(TASKS_REVISION_HEADER, updated)
+                "/api/v1/tasks" -> when {
+                    request.requestUrl?.queryParameter("filter") == "closed" -> {
+                        val receipt = if (callsToClosed++ == 0) "" else ",\"seen_at\":\"2026-12-03T09:30:00Z\""
+                        json("""{"tasks":[{"id":"closed","phase":"done","done_at":"2026-12-03T09:00:00Z"$receipt}]}""", ownerRows = true)
+                    }
+                    validator == activeTag -> json("", 304, ownerRows = true).setHeader(TASKS_REVISION_HEADER, updated)
+                    else -> json("""{"tasks":[{"id":"active","phase":"working"}]}""", ownerRows = true)
+                        .setHeader("ETag", activeTag).setHeader(TASKS_REVISION_HEADER, original)
+                }
+                "/api/v1/modules/personal-todos/items" -> json("""{"items":[]}""")
+                else -> error(404, "unexpected_route", request.path.orEmpty())
+            }
+        }
+        server.use {
+            val api = apiFor(it)
+            assertEquals(null, api.todoList().todos.last().seenAt)
+            val refreshed = api.todoList().todos
+            assertEquals(listOf("active", "closed"), refreshed.map { row -> row.id })
+            assertEquals("2026-12-03T09:30:00Z", refreshed.last().seenAt)
+            assertEquals(refreshed, api.todoList().todos)
+            assertEquals(2, callsToClosed)
+            assertEquals(2, calls.count { call -> call.path.contains("filter=active") })
+            assertEquals(2, calls.count { call -> call.path == "/api/v1/tasks/revision" })
+        }
+    }
+
     @Test fun coreListFollowsEveryCursorAndRepeatsOwnerRows() = runBlocking {
         val (server, seen) = RecordingServer { request ->
             when {
