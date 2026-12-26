@@ -1,10 +1,134 @@
 package uiplacementsadapt
 
 import (
+	"errors"
+
 	"github.com/nwverse/persona/server/internal/assistant/uiplacements"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/domainkit/opt"
 	"github.com/nwverse/persona/server/internal/domainkit/outcome"
 )
+
+// ReleasedSource supplies the frozen released behavior for a host across all of its form factors.
+// Catalog task C implements this seam; before it lands, callers leave it nil or inject test catalogs.
+type ReleasedSource interface {
+	ReleasedForHost(host assistantwire.UIPlacementHost) []assistantwire.UIPlacementResolvedBucket
+}
+
+// ReadResolved extends Read with the server-resolved effective layout for every form factor of host.
+// It fails closed if the released catalog seam is nil or the host is invalid.
+func ReadResolved(current Record, recommendation assistantwire.UIPlacementRecommendation, host assistantwire.UIPlacementHost, released ReleasedSource) (assistantwire.UIPlacementState, error) {
+	if released == nil {
+		return assistantwire.UIPlacementState{}, errors.New("UI placements: released catalog unavailable")
+	}
+	parsedHost, failure := outcome.Unpack(uiplacements.ParseHost(string(host)))
+	if failure != nil {
+		return assistantwire.UIPlacementState{}, failureError("host", failure)
+	}
+	state, err := Read(current, recommendation)
+	if err != nil {
+		return assistantwire.UIPlacementState{}, err
+	}
+	_, layout, err := decodeRow(current)
+	if err != nil {
+		return assistantwire.UIPlacementState{}, err
+	}
+	rec, err := readRecommendation(recommendation)
+	if err != nil {
+		return assistantwire.UIPlacementState{}, err
+	}
+	catalog, err := decodeReleasedCatalog(released.ReleasedForHost(host))
+	if err != nil {
+		return assistantwire.UIPlacementState{}, err
+	}
+	view, failure := outcome.Unpack(uiplacements.Resolve(layout, rec, catalog, parsedHost))
+	if failure != nil {
+		return assistantwire.UIPlacementState{}, failureError("resolve", failure)
+	}
+	resolved := resolvedViewToWire(view)
+	if current.EntryPresentation && !current.ComposerSlots {
+		resolved = legacyResolvedComposerSlots(resolved)
+	}
+	state.Resolved = resolved
+	return state, nil
+}
+
+func decodeReleasedCatalog(rows []assistantwire.UIPlacementResolvedBucket) (catalog uiplacements.ReleasedCatalog, err error) {
+	d := decoder{}
+	regions := make([]uiplacements.ReleasedRegion, 0, len(rows))
+	for _, row := range rows {
+		where := d.location(row.Scope, row.RegionID)
+		mount := opt.None[uiplacements.Label]()
+		if row.Mount != "" {
+			mount = opt.Some(uiplacements.ParseLabel(row.Mount.String()))
+		}
+		rule := read(&d, uiplacements.ParseCountRule(string(row.CountRule)))
+		if d.err != nil {
+			return catalog, d.err
+		}
+		target := read(&d, uiplacements.NewReleasedTarget(where, mount, rule))
+		limit := opt.None[uiplacements.Limit]()
+		if row.Limit != nil {
+			limit = opt.Some(read(&d, uiplacements.ParseLimit(*row.Limit)))
+		}
+		variant := opt.None[uiplacements.Label]()
+		if row.Variant != "" {
+			variant = opt.Some(uiplacements.ParseLabel(row.Variant.String()))
+		}
+		style := uiplacements.NewStyle(limit, variant, d.indent(row.Indent))
+		entries := make([]uiplacements.ReleasedEntry, 0, len(row.Entries))
+		for _, entry := range row.Entries {
+			id := read(&d, uiplacements.ParseKey(entry.ID.String()))
+			if d.err != nil {
+				return catalog, d.err
+			}
+			vis := opt.None[uiplacements.Visibility]()
+			if entry.Visibility != "" {
+				vis = opt.Some(uiplacements.ParseVisibility(string(entry.Visibility)))
+			}
+			slot := opt.None[uiplacements.Slot]()
+			if entry.Slot != "" {
+				slot = opt.Some(read(&d, uiplacements.ParseSlot(canonicalComposerSlot(row.RegionID, entry.ID, entry.Slot).String())))
+			}
+			ev := opt.None[uiplacements.EntryVariant]()
+			if entry.Variant != "" {
+				ev = opt.Some(read(&d, uiplacements.ParseEntryVariant(entry.Variant.String())))
+			}
+			if d.err != nil {
+				return catalog, d.err
+			}
+			entries = append(entries, read(&d, uiplacements.NewReleasedEntry(id, uiplacements.NewEntryPresentation(vis, slot, ev))))
+			if d.err != nil {
+				return catalog, d.err
+			}
+		}
+		regions = append(regions, read(&d, uiplacements.RestoreReleasedRegion(target, style, entries)))
+		if d.err != nil {
+			return catalog, d.err
+		}
+	}
+	catalog = read(&d, uiplacements.RestoreReleasedCatalog(regions))
+	if d.err != nil {
+		return catalog, d.err
+	}
+	return catalog, nil
+}
+
+func legacyResolvedComposerSlots(buckets []assistantwire.UIPlacementResolvedBucket) []assistantwire.UIPlacementResolvedBucket {
+	for i := range buckets {
+		switch buckets[i].RegionID {
+		case composerActions, composerStatus, composerTrailing:
+		default:
+			continue
+		}
+		for j := range buckets[i].Entries {
+			if slot := buckets[i].Entries[j].Slot; slot == composerLeftSlot || slot == composerRightSlot {
+				buckets[i].Entries[j].Slot = legacyComposerSlot
+			}
+		}
+	}
+	return buckets
+}
 
 // Read prepares the canonical layout and its effective buckets from one committed setting.
 func Read(current Record, recommendation assistantwire.UIPlacementRecommendation) (assistantwire.UIPlacementState, error) {
