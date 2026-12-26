@@ -197,6 +197,8 @@ func renderHistory(lang string, tool historyTool, points []reviewPoint, show, vi
 		w.trends(points)
 	case followupTool:
 		cards = w.followups(points, show, views)
+	case projectTool:
+		cards = w.projectFocus(points, show, views)
 	}
 	return wire.MCPToolCallResult{Text: w.body.String(), Views: cards}
 }

@@ -27,15 +27,20 @@ func TestArchiveToolsRejectAmbiguousArguments(t *testing.T) {
 		{followupTool, `{"show_titles":false,"show_titles":true}`}, {followupTool, `{"show_titles":null}`},
 		{followupTool, `{"weeks":4,"against":"2026-W04"}`}, {followupTool, `{}{}`},
 		{trendsTool, `[]`}, {trendsTool, `null`}, {trendsTool, strings.Repeat(" ", 1025)},
+		{projectTool, `{"weeks":4,"against":"2026-W07"}`}, {projectTool, `{"show_titles":true}`},
+		{projectTool, `{"show_projects":1}`}, {projectTool, `{"show_projects":null}`},
+		{projectTool, `{"show_projects":false,"show_projects":true}`}, {projectTool, `{"Show_Projects":true}`},
+		{projectTool, `{"end_week":"2026-W01","against":"2026-W01"}`}, {projectTool, `{"weeks":13}`},
+		{followupTool, `{"show_projects":true}`}, {compareTool, `{"show_projects":true}`},
 	}
 	for _, tc := range cases {
 		if _, err := readOptions(tc.tool, json.RawMessage(tc.input)); err == nil {
 			t.Errorf("accepted %q", tc.input)
 		}
 	}
-	for _, tool := range []historyTool{trendsTool, compareTool, followupTool} {
+	for _, tool := range []historyTool{trendsTool, compareTool, followupTool, projectTool} {
 		opts, err := readOptions(tool, nil)
-		if err != nil || opts.showTitles || opts.query.length < 2 {
+		if err != nil || opts.showLabels || opts.query.length < 2 {
 			t.Fatal(tool, opts, err)
 		}
 	}
@@ -49,7 +54,7 @@ func TestWeeklyArchiveToolsConformToTheSDK(t *testing.T) {
 	if err := json.Unmarshal(manifest, &doc); err != nil {
 		t.Fatal(err)
 	}
-	if len(doc.Contributes.McpTools) != 3 {
+	if len(doc.Contributes.McpTools) != 4 {
 		t.Fatal("unexpected tools")
 	}
 	for _, tool := range doc.Contributes.McpTools {
@@ -109,12 +114,12 @@ func TestReadOnlyArchiveCallsUseNoModelLiveSourcesOrMeetingDetails(t *testing.T)
 		f.host.Answer("hub.context", func(json.RawMessage) (any, error) {
 			return wire.HubInfo{Locale: lang, Capabilities: []string{"tool_views"}}, nil
 		})
-		for _, tool := range []historyTool{trendsTool, compareTool, followupTool} {
+		for _, tool := range []historyTool{trendsTool, compareTool, followupTool, projectTool} {
 			result := callHistory(t, f, tool, `{}`)
 			if len(result.Views) > 0 {
 				t.Fatal("default read included a card")
 			}
-			for _, word := range []string{"Confidential", "Private script", "private-meeting", "Unresolved", "Shared work", "Finished", "{count}", "{metric}"} {
+			for _, word := range []string{"Confidential", "Private script", "private-meeting", "Unresolved", "Shared work", "Finished", "Project 0", "{count}", "{metric}"} {
 				if strings.Contains(result.Text, word) {
 					t.Fatalf("%s: unexpected content %q", tool, word)
 				}
