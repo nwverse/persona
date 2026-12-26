@@ -1369,7 +1369,7 @@ describe("receipt withdrawal", () => {
     it("still waits for a message with the same words", async () => {
       vi.mocked(api).mockResolvedValue(read(["Q1"]));
       const { removed, notify } = open([], [first, { ...second, raw: "Q1" }]);
-      click(within(1, "[data-queue-delete]"));
+      click(within(0, "[data-queue-delete]"));
       await advance();
       expect(edits()).toEqual([]);
       expect(removed).not.toHaveBeenCalled();
