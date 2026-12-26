@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/extmgr/memoryrpc"
 	"github.com/nwverse/persona/server/internal/kbwire"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -282,7 +283,7 @@ func (h *Manager) RetainMemorySource(ctx context.Context, consumer kbwire.EventC
 
 func verifyRetainReceipt(raw json.RawMessage, params memoryRetainParams) error {
 	var receipt ext.MemoryRetainResult
-	if len(raw) > memoryMethodMaxResponseByte || decodeMemoryMethod(raw, &receipt) != nil || receipt.OperationID != params.OperationID {
+	if len(raw) > memoryrpc.MaxResponseBytes || memoryrpc.DecodeObject(raw, &receipt) != nil || receipt.OperationID != params.OperationID {
 		return ErrMemoryResponseInvalid
 	}
 	if receipt.Status == "submitted" && params.Async && receipt.ProviderOperation != "" && len(receipt.ProviderOperation) <= 256 && receipt.Revision == params.SourceRef.Revision {
@@ -328,7 +329,7 @@ func (h *Manager) PollMemoryRetain(ctx context.Context, consumer kbwire.EventCon
 		return "", err
 	}
 	var result ext.MemoryRetainResult
-	if !current() || len(raw) > memoryMethodMaxResponseByte || decodeMemoryMethod(raw, &result) != nil || result.OperationID != r.Operation || result.ProviderOperation != r.Provider {
+	if !current() || len(raw) > memoryrpc.MaxResponseBytes || memoryrpc.DecodeObject(raw, &result) != nil || result.OperationID != r.Operation || result.ProviderOperation != r.Provider {
 		return "", ErrMemoryResponseInvalid
 	}
 	return result.Status, nil

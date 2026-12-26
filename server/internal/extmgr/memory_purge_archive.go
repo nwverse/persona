@@ -9,6 +9,7 @@ import (
 	memorypurge "github.com/nwverse/persona/server/internal/assistant/memorycontrols/purge"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/extension/host"
+	"github.com/nwverse/persona/server/internal/extmgr/memoryrpc"
 	"github.com/nwverse/persona/server/internal/kbwire"
 )
 
@@ -109,7 +110,7 @@ func (a archiveMemoryPurge) runDocuments(ctx context.Context, t assistantwire.Pu
 			return len(docs), len(docs) - n, err
 		}
 		var result ext.MemoryForgetResult
-		if len(raw) > memoryMethodMaxResponseByte || decodeMemoryMethod(raw, &result) != nil || result.ID != op || result.Remaining == nil || *result.Remaining < 0 {
+		if len(raw) > memoryrpc.MaxResponseBytes || memoryrpc.DecodeObject(raw, &result) != nil || result.ID != op || result.Remaining == nil || *result.Remaining < 0 {
 			return len(docs), len(docs) - n, ErrMemoryResponseInvalid
 		}
 		if *result.Remaining != 0 {
