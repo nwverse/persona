@@ -10,7 +10,8 @@ import { navigate } from "../../lib/router";
 import type { ConfigurationDocument, ConfigurationGroup, ConfigurationSource } from "../../lib/configuration/contract";
 import { ConfigurationController, type FormState } from "../../lib/configuration/controller";
 import type { ConfigurationGuidance } from "../../lib/configuration/guidance";
-import { TERMINAL_LOCAL_OUTPUT_LABS_ID, unseenLabs, visibleLabs, type LabId } from "../../lib/labs-catalog";
+import { TERMINAL_LOCAL_OUTPUT_LABS_ID, type LabId } from "../../lib/labs-catalog";
+import { unseenLabs, visibleLabs } from "../../lib/labs-visible";
 import { labsProfileMatches, useLabsInputs } from "../../lib/labs-seen";
 import { markLabsSeen } from "../../lib/labs-seen-write";
 import { agentsHighlightsLabsSource } from "../../lib/labs-agents-highlights";
@@ -48,9 +49,6 @@ import { ConfigurationForm, ConfigurationFormView, FieldMarksContext } from "./c
 import { FeatureChannelChoice, useFeatureMarks } from "./FeatureChannel";
 import { CollaborationWorkspacePreview, type CollaborationWorkspacePreviewField } from "./CollaborationWorkspacePreviews";
 import { VisualCardStylePreview, VisualDensityPreview } from "./VisualAnswerPreviews";
-import { HEALTH_DASHBOARD_ID, healthDashboardLabsSource } from "../../lib/labs-health-dashboard";
-import { HealthDashboardPreview } from "./HealthDashboardPreview";
-import { HealthWorkspaceLab } from "./HealthWorkspaceLab";
 import { GraphNarrowPreview } from "./GraphNarrowPreview";
 import { categoryLabel, V2_CATEGORIES, type V2CategoryId } from "../settings-v2/registry";
 import { Group, Pill } from "./SettingsParts";
@@ -368,16 +366,6 @@ function LabCards({ manager, newIds = [], labCard }: { manager: string; newIds?:
     health_strength_atlas: healthManager && form(healthStrengthAtlasLabsSource(healthManager)),
     health_main_chat: healthManager && anchored("health-main-chat-lab",
       form(healthMainChatLabsSource(healthManager))),
-    health_workspace: anchored("health-workspace-lab", <HealthWorkspaceLab labCard={labCard} />),
-    health_dashboard: (
-      <div data-settings-group="health-dashboard-lab" className={labCard ? "ml-2 border-l border-line pl-2" : "mb-6 ml-3"}>
-        {form(healthDashboardLabsSource, {
-          fieldExtra: (field, _ctl, state) => field.id === HEALTH_DASHBOARD_ID && (
-            <HealthDashboardPreview on={(state.fields[field.id]?.pending ?? state.doc?.values[field.id]) === true} />
-          ),
-        })}
-      </div>
-    ),
     terminal_local_output: form(terminalLocalOutput, { fieldBadge: badge(TERMINAL_LOCAL_OUTPUT_LABS_ID, TERMINAL_LOCAL_OUTPUT_FIELD) }),
     sidebar_keep_place: sidebarKeepPlacePlacement.placement === "labs"
       ? targeted(sidebarKeepPlacePlacement.target?.target, form(sidebarKeepPlaceLabsSource(manager), { fieldBadge: badge("sidebar_keep_place", "keep_place") }))
@@ -410,7 +398,7 @@ function LabCards({ manager, newIds = [], labCard }: { manager: string; newIds?:
     knowledge: ["kb_topic_tree"],
     automation: ["collaboration_workspace", "covered_by_task", "review_report"],
     agents: ["agents_highlights", "terminal_local_output"],
-    integrations: ["meeting_auto_join", "online_meetings", "health_main_chat", "health_workspace", "health_dashboard", "health_strength_atlas"],
+    integrations: ["meeting_auto_join", "online_meetings", "health_main_chat", "health_strength_atlas"],
   };
   return (
     <>

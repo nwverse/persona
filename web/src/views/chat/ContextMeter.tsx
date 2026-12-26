@@ -254,7 +254,7 @@ export function ContextMeter({
       data-context-tier={usage ? tier : undefined}
       className={cx(
         buttonClass,
-        compactInComposer && cx("mx-0 h-[30px] rounded-full px-1.5 hover:bg-hover",
+        compactInComposer && cx("mx-0 h-composer-tool rounded-full px-1.5 hover:bg-hover",
           // a warning beside the ring keeps the chip's own width
           tier === "ok" && (!usage || variant === "percent" ? ICON_CHIP_600 : ICON_CHIP_420)),
         menuLabel && "mx-0! h-9 w-full rounded-control! px-2! text-meta hover:bg-hover",

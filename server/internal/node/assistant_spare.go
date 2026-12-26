@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/shellcmd"
@@ -46,7 +47,7 @@ func (n *Node) adoptSpareProc(cwd, launcher string, options ...modelExecution) *
 	if p == nil {
 		return nil
 	}
-	stale := n.staleCatalog(context.Background(), p, false)
+	stale := n.staleCatalog(context.Background(), p, nil)
 	n.mu.Lock()
 	if n.spare != p {
 		n.mu.Unlock()
@@ -70,10 +71,8 @@ func (n *Node) adoptSpareProc(cwd, launcher string, options ...modelExecution) *
 	if executionOption(options).Origin == originInbox || executionOption(options).Visitor || p.visitor || p.agent == traexAgent {
 		return nil
 	}
-	// A Claude start names the profile it resolved (assistantProfileSelection), Persona's own included; a spare warmed in
-	// another one, as before the main chat's profile choice changed, is not it. A Codex one has no profile.
 	if p.agent == "claude" && (!sameAssistantProfile(p.model.ConfigDir, executionOption(options).ConfigDir) ||
-		p.mcpRevision != n.assistantPrepared[assistantPrepareDir(p.cwd)].mcpMounts.Revision || p.instructionsStale()) {
+		p.mcpRevision != n.assistantPrepared[assistantPrepareDir(p.cwd)].mcpMounts.Revision || p.noAskStale()) {
 		return nil
 	}
 	n.spare = nil
@@ -111,9 +110,11 @@ func (n *Node) assistantWarm(cwd, launcher string, options ...modelExecution) er
 	}
 	// The main chat's spare starts with its window as the main conversation's start carries it (assistantSend, #7314).
 	execution.MainCompactWindow = n.mainWindowOn(launcher, execution.MainCompactWindow)
-	if agent, err := n.assistantAgent(context.Background(), launcher); err != nil {
+	agent, err := n.assistantAgent(context.Background(), launcher)
+	if err != nil {
 		return err
-	} else if agent == traexAgent || (agent == "claude" && execution.Interactive) {
+	}
+	if agent == traexAgent || (agent == "claude" && execution.Interactive) {
 		// TRAE requires the origin at startup. Interactive Claude needs the mode: it would start before its mode is
 		// known, and one in print mode would be adopted by a conversation that asked for interactive.
 		n.mu.Lock()
@@ -132,13 +133,16 @@ func (n *Node) assistantWarm(cwd, launcher string, options ...modelExecution) er
 	} else if execution.ConfigDir != "" {
 		return errors.New(assistantwire.ConfigDirClaudeOnly)
 	}
+	if execution.FixedInstructions == "" {
+		execution.FixedInstructions, _ = nodeassistant.ReadPreparedInstructions(cwd, agent != "claude")
+	}
 	writePolicy := n.assistantWriteLaunchPolicy(context.Background(), execution)
 	n.mu.Lock()
 	old := n.spare
 	if old != nil && old.alive() && old.launcher == launcher && old.cwd == cwd &&
 		((old.agent != "claude" && old.agent != "codex") || old.personaMCPOnly == n.hubSupportsPersonaContracts() && old.writeLaunchPolicy.Equal(writePolicy)) &&
 		(old.agent != "claude" || sameAssistantProfile(old.model.ConfigDir, execution.ConfigDir) &&
-			old.mcpRevision == n.assistantPrepared[assistantPrepareDir(cwd)].mcpMounts.Revision && !old.instructionsStale()) &&
+			old.mcpRevision == n.assistantPrepared[assistantPrepareDir(cwd)].mcpMounts.Revision && !old.noAskStale()) &&
 		old.fingerprint == n.executionFingerprint(launcher, execution) && time.Since(old.born) < assistantSpareMaxAge/2 &&
 		!n.toolSearchStale(old) && !n.categoriesStaleSpareLocked(old) { // one adoptSpare would refuse: replaced (#10365, #13246)
 		n.mu.Unlock()

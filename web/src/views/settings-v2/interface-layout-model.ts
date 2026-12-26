@@ -73,6 +73,7 @@ import {
 import { DEFAULT_USAGE_POPOVER, USAGE_POPOVER_REGION } from "../usage-popover-placements";
 import {
   getWorkbenchItem,
+  limitConfigForScope,
   OVERVIEW_PLACEMENT_ID_BY_SECTION,
   WORKBENCH_REGIONS,
   type WorkbenchItemDef,
@@ -729,12 +730,16 @@ export function resolveWorkbenchRegion(
       : selected;
     headerPlacements = { regular: selected, compact };
   }
-  const limit = projectedBucket?.limit ?? (headerPlacements ? undefined : region.limitConfig?.defaultLimit);
+  const effectiveLimitConfig = limitConfigForScope(region, scope);
+  const limit = projectedBucket?.limit ?? (headerPlacements ? undefined : effectiveLimitConfig?.defaultLimit);
   const variant = projectedBucket?.variant ?? region.variants[0]?.id ?? "default";
   const indent = indentChoices ? resolveSidebarConversationIndent(projectedBucket?.indent, indentChoices) : undefined;
 
+  const baseRegion = region.id === CONVERSATION_CHROME_REGION ? { ...region, containerKind: "content_surface" as const } : region;
+  const resolvedRegion = effectiveLimitConfig === baseRegion.limitConfig ? baseRegion : { ...baseRegion, limitConfig: effectiveLimitConfig };
+
   return {
-    region: region.id === CONVERSATION_CHROME_REGION ? { ...region, containerKind: "content_surface" } : region,
+    region: resolvedRegion,
     items,
     limit,
     variant,
@@ -1517,6 +1522,8 @@ export function applyOptimisticPlacementEdits(
     }
   }
 
+  // Intentionally omit `resolved`: optimistic previews do not receive fresh server-resolved buckets,
+  // so consumers fall back to local merge over updated `layout`/`effective` until post-write GET refreshes `resolved`.
   return {
     layout: { ...snapshot.layout, baseline, overrides, ...(timeline ? { timeline } : {}) },
     recommendation: snapshot.recommendation,

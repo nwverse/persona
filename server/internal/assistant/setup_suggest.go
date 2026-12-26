@@ -384,7 +384,7 @@ func (s *Service) setupRead(ctx context.Context, now time.Time) (setupEvidence, 
 		}
 		return s.ruleTodoScope(ctx, t, seen)
 	}
-	ev.health = availability.MemoizeConversationFlag(func(conversation string) bool { return s.selfPolicy(ctx, conversation).ConfirmOutbound })
+	ev.health = availability.MemoizeConversationFlag(func(conversation string) bool { return s.selfPolicy(ctx, conversation).ConfirmsOutbound() })
 	return ev, nil
 }
 

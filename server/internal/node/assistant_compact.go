@@ -205,6 +205,11 @@ func (n *Node) assistantCompact(ctx context.Context, id string, onlyRunning bool
 			// boundary: a successful empty model answer and an older hub are not ordinary-origin attestations.
 			return errAssistantOriginUnknown
 		}
+		if !isGuest && !execution.Visitor && (!answered || (current.Categories == nil && !current.CategoriesUnknown)) {
+			// Cold compaction without a fresh manager categories attestation must not fall back to the directory's
+			// default general categories when this node has no recorded session categories yet.
+			n.failClosedUnattestedSessionCategories(id)
+		}
 		if execution.Visitor && (proto.IsExternalLauncher(launcher) || agentKind != "claude") {
 			n.logVisitorWithoutIsolation(id, cmp.Or(agentKind, launcher))
 		}
@@ -251,20 +256,11 @@ func (n *Node) assistantCompact(ctx context.Context, id string, onlyRunning bool
 		} else if cwd == "" {
 			cwd = n.assistantFallbackDir()
 		}
-		if current.SupervisionResolved {
-			execution.SupervisionInstructions = current.SupervisionInstructions
-		}
-		if current.SupervisionRoleResolved {
-			execution.SupervisionRole = current.SupervisionRole
-		}
-		// The manager's current tone card, when it says one (absent: the card the conversation ran with); never a
-		// guest's. The compacted conversation starts on it, so a card survives a compaction and a new one lands there.
-		if current.StyleResolved {
-			execution.StyleInstructions = current.StyleInstructions
-		}
-		if isGuest || execution.Visitor {
-			execution.StyleInstructions = ""
-		}
+		nodeassistant.ApplyColdCompactOpening(st.Opening, isGuest || execution.Visitor, cwd, agentKind != "claude",
+			current.SupervisionResolved, current.SupervisionInstructions, current.SupervisionRoleResolved, current.SupervisionRole,
+			current.StyleResolved, current.StyleInstructions,
+			&execution.FixedInstructions, &execution.SupervisionInstructions, &execution.SupervisionRole,
+			&execution.StyleInstructions, &execution.SystemPrompt, &execution.OpeningFrozen)
 		// It starts as a send would: in interactive Claude Code while the setting is on (#10058; tuiWanted leaves guests
 		// and plan mode in print mode), so neither the compaction nor the next message runs a process of the other kind.
 		execution.Interactive = current.Interactive && !execution.Visitor
@@ -273,7 +269,7 @@ func (n *Node) assistantCompact(ctx context.Context, id string, onlyRunning bool
 		// without one.
 		execution.CacheKeepalive = current.CacheKeepalive
 		if execution.Visitor {
-			execution.SupervisionInstructions, execution.SupervisionRole, execution.CacheKeepalive, execution.MainCompactWindow = "", assistantwire.SupervisionRoleNone, nil, 0
+			execution.FixedInstructions, execution.SupervisionInstructions, execution.SupervisionRole, execution.CacheKeepalive, execution.MainCompactWindow = "", "", assistantwire.SupervisionRoleNone, nil, 0
 		}
 		if proto.IsExternalLauncher(launcher) {
 			execution.StartupContext = ctx
@@ -560,7 +556,7 @@ func (n *Node) assistantCompactCommand(id string) string {
 }
 func (n *Node) assistantCompactInstructions(id string) string {
 	if n.peer != nil {
-		if p := n.assistantContext(id).CompactInstructions; p != nil && *p != "" {
+		if p := n.assistantContext(id).CompactInstructions; p != nil {
 			return *p
 		}
 	}

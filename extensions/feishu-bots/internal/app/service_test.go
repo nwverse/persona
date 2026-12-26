@@ -329,3 +329,105 @@ func TestMeetingActivityEventDispatchEndToEnd(t *testing.T) {
 	_ = svc.meeting.Leave(context.Background(), "mt-bot", "mt_push_1")
 	time.Sleep(50 * time.Millisecond)
 }
+
+func TestSummaryOnlyGroupStaysSilentOnBotAddedAndGroupMessages(t *testing.T) {
+	var (
+		mu             sync.Mutex
+		hubStarts      int
+		feishuOutgoing int
+	)
+
+	fakeHub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		hubStarts++
+		mu.Unlock()
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer fakeHub.Close()
+
+	fakeFeishu := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/open-apis/auth/v3/tenant_access_token/internal":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "tenant_access_token": "tok_silent", "expire": 7200})
+		case strings.HasPrefix(r.URL.Path, "/open-apis/im/v1/chats/"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"data": map[string]any{
+					"chat_id":     "oc_summary_only_group",
+					"name":        "临时会议发起群",
+					"description": "仅用于拉机器人发纪要",
+					"chat_mode":   "group",
+				},
+			})
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/open-apis/im/v1/messages"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"data": map[string]any{
+					"items": []map[string]any{
+						{"message_id": "om_hist_1", "msg_type": "text", "body": map[string]string{"content": `{"text":"prod 502 error timeout"}`}},
+					},
+				},
+			})
+		case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/open-apis/im/v1/messages"):
+			mu.Lock()
+			feishuOutgoing++
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]string{"message_id": "om_unexpected"}})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0})
+		}
+	}))
+	defer fakeFeishu.Close()
+
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Bot has no chat_rules and DefaultShadow=false (default silent posture).
+	botCfg, err := st.UpsertBot(store.BotConfig{
+		ID:            "summary-bot",
+		Name:          "Summary Bot",
+		Enabled:       true,
+		AppID:         "cli_sum",
+		Domain:        "feishu",
+		OwnerOpenID:   "ou_owner",
+		DefaultShadow: false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	svc := New("0.1.16", nil)
+	svc.store = st
+	svc.hub = hub.New(fakeHub.URL, "hub-tok")
+
+	client := feishu.NewClient("cli_sum", "sec_sum", "feishu").WithBaseURL(fakeFeishu.URL)
+	runner := &botRunner{
+		cfg:       botCfg,
+		client:    client,
+		info:      feishu.BotInfo{OpenID: "ou_sum_bot", AppName: "Summary Bot"},
+		chatCache: map[string]cachedChat{},
+	}
+
+	// 1. Bot added to a summary-only group must not greet or start a proactive turn.
+	svc.handleBotAdded(runner, "oc_summary_only_group")
+
+	// 2. Unmentioned group messages (even containing technical error signals) must remain silent.
+	var ev feishu.MessageEvent
+	ev.Sender.SenderID.OpenID = "ou_someone"
+	ev.Sender.SenderType = "user"
+	ev.Message.MessageID = "om_grp_1"
+	ev.Message.ChatID = "oc_summary_only_group"
+	ev.Message.ChatType = "group"
+	ev.Message.MessageType = "text"
+	ev.Message.Content = `{"text":"线上接口 500 error timeout 怎么回事？"}`
+	svc.handleMessageEvent(runner, ev)
+
+	mu.Lock()
+	gotHub := hubStarts
+	gotOut := feishuOutgoing
+	mu.Unlock()
+	if gotHub != 0 || gotOut != 0 {
+		t.Fatalf("expected bot to stay completely silent in unconfigured summary group, got hubStarts=%d feishuOutgoing=%d", gotHub, gotOut)
+	}
+}

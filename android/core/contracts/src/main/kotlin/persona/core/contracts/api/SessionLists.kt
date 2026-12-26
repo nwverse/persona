@@ -108,6 +108,11 @@ data class SessionListCounts(
     @SerialName("pane_source") val paneSource: Map<String, Int> = emptyMap(),
     /** How many of [state]'s unread sessions were introduced by an agent (`sessions_agent_introduced`); 0 from older hubs. */
     @SerialName("agent_introduced_unread") val agentIntroducedUnread: Int = 0,
+    /**
+     * How many of these counted rows are bots' open Home Chats (`Session.bot.home == true`, #42034), in the same shape
+     * as this object. Null when there are none or from hubs before `bot_homes`.
+     */
+    @SerialName("bot_homes") val botHomes: SessionListCounts? = null,
 )
 
 /** An older hub cannot serve bounded lists; callers may use its legacy list API. */

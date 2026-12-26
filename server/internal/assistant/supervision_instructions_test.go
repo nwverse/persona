@@ -177,14 +177,14 @@ func TestSupervisionInstructionsFirstStartAndWarm(t *testing.T) {
 	ctx := context.Background()
 	yes := true
 	setSettings(t, s, func(v *Settings) { v.MainSupervisesOwnTasks = &yes })
-	policy := mustSupervisionRole(t, supervisionrole.RoleMain())
+	policy, safety := mustSupervisionRole(t, supervisionrole.RoleMain()), prompts.RenderSupervisionSafety()
 	for _, tc := range []struct {
-		name, purpose string
-		main, want    bool
+		name, purpose, want string
+		main                bool
 	}{
-		{"main", "", true, true},
-		{"side", "", false, false},
-		{"purpose alone is not authority", models.PurposeSupervise, false, false},
+		{"main", "", policy, true},
+		{"side", "", safety, false},
+		{"purpose alone is not authority", models.PurposeSupervise, safety, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if _, err := s.startOn(ctx, "server", StartParams{Text: "Hello", Purpose: tc.purpose}, tc.main); err != nil {
@@ -193,7 +193,7 @@ func TestSupervisionInstructionsFirstStartAndWarm(t *testing.T) {
 			f.mu.Lock()
 			got := f.sends[len(f.sends)-1]["supervision_instructions"]
 			f.mu.Unlock()
-			failSupervisionIf(t, (got == policy) != tc.want || !tc.want && got != "", "first start has the wrong policy")
+			failSupervisionIf(t, got != tc.want, "first start has the wrong policy")
 		})
 	}
 	// This existing main conversation has not accepted a compact baseline. A policy-only lookup therefore retains the
@@ -611,7 +611,7 @@ func TestGuidedSlimPreparesMainPolicyWithoutChangingAuthority(t *testing.T) {
 		}
 		params := f.prepared[len(f.prepared)-1]
 		ref, ok := params["supervision_reference"].(string)
-		if ok != slim || slim && ref != full || params["prompt_profile"] != nil {
+		if !ok || ref != full || params["prompt_profile"] != map[bool]any{false: "standard"}[slim] {
 			t.Fatalf("guided slim %v: reference %d bytes, profile %v", slim, len(ref), params["prompt_profile"])
 		}
 		requireSupervisionOK(t, s.call(t.Context(), "server", DeviceAssistantSend, map[string]any{"session_id": "conv1", "text": "status check"}, nil))
