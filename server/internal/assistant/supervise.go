@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/parkwatch"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	taskprojection "github.com/nwverse/persona/server/internal/assistant/task/projection"
+	"github.com/nwverse/persona/server/internal/assistant/task/records"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp/roundbind"
 	"github.com/nwverse/persona/server/internal/assistant/tododir"
@@ -939,6 +940,7 @@ func (s *Service) updateSupervisionGuardedLockedAtEvent(ctx context.Context, id 
 			}
 			return Supervision{}, false, taskapp.TerminalEvent{}, err
 		}
+		v.Reviews = records.ReviewTail(v.Reviews, row.Reviews)
 	}
 	s.todos.mu.Lock()
 	if cur := s.todos.todos[id]; cur != nil {

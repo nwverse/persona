@@ -1,0 +1,193 @@
+package repositorystore
+
+import (
+	"encoding/json"
+	"fmt"
+	"reflect"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/nwverse/persona/server/internal/assistant/task/records"
+	"github.com/nwverse/persona/server/internal/assistant/todo/timeline/timelinewire"
+	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/db/todohistory"
+)
+
+type historyItem map[string]any
+
+func historyJSON(t *testing.T, v any) json.RawMessage {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func historySQL(t *testing.T, d *Store, sql string) {
+	t.Helper()
+	if err := d.Transaction(t.Context(), func(tx pgx.Tx) error { _, err := tx.Exec(t.Context(), sql); return err }); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func historyLedger(t *testing.T, d *Store) db.TodoSupervisionRow {
+	t.Helper()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	if err := d.CreateTodo(t.Context(), db.TodoRow{ID: "task", Title: "Check the draft", CreatedAt: now, UpdatedAt: now, Origin: "main"}); err != nil {
+		t.Fatal(err)
+	}
+	return db.TodoSupervisionRow{TodoID: "task", Supervisor: "main", UpdatedAt: now, State: "pending_review"}
+}
+
+func TestTodoHistoryMixedReviewsAndReplay(t *testing.T) {
+	d, ctx := open(t), t.Context()
+	row := historyLedger(t, d)
+	var hot, all []historyItem
+	for i := range 46 {
+		item := historyItem{"at": row.UpdatedAt, "verdict": []string{"rework", "parked", "parked", "timed_out", "needs_user"}[i%5], "note": fmt.Sprintf("review %d", i)}
+		switch i % 5 {
+		case 1:
+			item["agent_wait"] = historyItem{"wake_sent_at": row.UpdatedAt}
+		case 2:
+			item["watch_observation"] = historyItem{"status": "checked"}
+		case 4:
+			item["note"] = fmt.Sprintf("outward-promise:%d", i)
+		}
+		if i == 1 {
+			item["agent_wait"] = historyItem{"outcome": "timeout"}
+		}
+		all = append(all, item)
+		hot = append(hot, item)
+		row.Reviews = historyJSON(t, hot)
+		if err := d.PutTodoSupervision(ctx, row); err != nil {
+			t.Fatalf("write %d: %v", i, err)
+		}
+		if i >= 20 {
+			if err := d.PutTodoSupervision(ctx, row); err != nil {
+				t.Fatalf("replay %d: %v", i, err)
+			}
+		}
+		hot = records.ReviewTail(hot, row.Reviews)
+		if len(hot) > 20 {
+			t.Fatal("unbounded in-memory tail")
+		}
+		row.UpdatedAt = row.UpdatedAt.Add(time.Second)
+	}
+	rows, err := d.ListTodoSupervision(ctx)
+	if err != nil || len(rows) != 1 {
+		t.Fatal("ledger unavailable", err)
+	}
+	var stored []historyItem
+	if err = json.Unmarshal(rows[0].Reviews, &stored); err != nil || len(stored) != 20 || stored[0]["agent_wait"] == nil {
+		t.Fatal("lost pending wait", err)
+	}
+	var timeline timelinewire.Todo
+	if err = records.Timeline(ctx, d, historyJSON(t, map[string]any{"id": "task", "supervision": rows[0]}), &timeline); err != nil {
+		t.Fatal(err)
+	}
+	if len(timeline.Supervision.Reviews) != len(all) {
+		t.Fatal("incomplete review history")
+	}
+	for i, e := range timeline.Supervision.Reviews {
+		if e.Note != all[i]["note"] || e.Verdict != all[i]["verdict"] {
+			t.Fatalf("review %d missing or duplicated", i)
+		}
+	}
+	historySQL(t, d, `DELETE FROM todo_history_segments WHERE kind='review' AND version=1`)
+	if _, err = todohistory.Read(ctx, d, todohistory.Reviews, "task"); err == nil {
+		t.Fatal("missing segment accepted")
+	}
+}
+
+func TestTodoHistoryBriefRoundReplayAndOrdering(t *testing.T) {
+	d, ctx := open(t), t.Context()
+	now := time.Now().UTC()
+	events := []historyItem{{"kind": "scope", "title_from": "Draft", "title_to": "Final", "approval": historyItem{"conversation": "owner"}}}
+	for i := range 90 {
+		for _, kind := range []string{"dispatch", "completion"} {
+			events = append(events, historyItem{"kind": kind, "todo_id": "task", "round_id": fmt.Sprint(i), "at": now, "change": fmt.Sprint(i)})
+		}
+	}
+	state := historyJSON(t, historyItem{"log": events, "result": historyItem{"verdict": "accepted"}})
+	if ok, err := d.CreateTaskBrief(ctx, db.TaskBriefRow{ID: "brief", Brief: json.RawMessage(`{}`), State: state, CreatedAt: now, UpdatedAt: now}); err != nil || !ok {
+		t.Fatal("create", err)
+	}
+	if ok, err := d.PutTaskBriefState(ctx, "brief", state, now); err != nil || !ok {
+		t.Fatal("replay", err)
+	}
+	rows, err := d.TaskBriefsByID(ctx, []string{"brief"})
+	if err != nil || len(rows) != 1 {
+		t.Fatal("missing brief", err)
+	}
+	var hot struct {
+		Log    []historyItem
+		Result map[string]string
+	}
+	if err = json.Unmarshal(rows[0].State, &hot); err != nil || len(hot.Log) != 128 || hot.Result["verdict"] != "accepted" {
+		t.Fatal("bad tail or result", err)
+	}
+	for _, i := range []int{1, 2} {
+		dup := historyJSON(t, historyItem{"log": append(hot.Log, events[i])})
+		if ok, err := d.PutTaskBriefState(ctx, "brief", dup, now); ok || !records.RoundRecorded(err) {
+			t.Fatal("duplicate round accepted", err)
+		}
+	}
+	var full []historyItem
+	if err = records.BriefTimeline(ctx, d, "brief", &full); err != nil {
+		t.Fatal(err)
+	}
+	var expected []historyItem
+	if err = json.Unmarshal(historyJSON(t, events), &expected); err != nil || !reflect.DeepEqual(expected, full) {
+		t.Fatal("brief history did not round trip", err)
+	}
+	var timeline timelinewire.Todo
+	if err = records.Timeline(ctx, d, []byte(`{"id":"task","brief":{"id":"brief"}}`), &timeline); err != nil || len(timeline.Brief.Log) != len(events) || timeline.Brief.Log[0].Change != "Draft -> Final" {
+		t.Fatal("timeline missing rename or rounds", err)
+	}
+}
+
+func TestTodoHistoryAtomicClose(t *testing.T) {
+	d, ctx := open(t), t.Context()
+	row := historyLedger(t, d)
+	var entries []historyItem
+	for i := range 20 {
+		entries = append(entries, historyItem{"verdict": "parked", "note": fmt.Sprint(i)})
+	}
+	row.Reviews = historyJSON(t, entries)
+	if err := d.PutTodoSupervision(ctx, row); err != nil {
+		t.Fatal(err)
+	}
+	row.Reviews = historyJSON(t, append(entries, historyItem{"verdict": "accepted"}))
+	row.State = "accepted"
+	closeTask := func() error {
+		_, _, err := d.ReviewTodo(ctx, row.TodoID, "Complete", true, row.UpdatedAt.Add(time.Minute), &row, nil, db.TodoReviewGuard{}, nil)
+		return err
+	}
+	for _, body := range []string{"RETURN NULL;", "RAISE EXCEPTION 'archive unavailable';", "NEW.payload = '{}'; RETURN NEW;"} {
+		historySQL(t, d, `CREATE OR REPLACE FUNCTION reject_segment() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN `+body+` END $$;
+    CREATE TRIGGER reject_segment BEFORE INSERT ON todo_history_segments FOR EACH ROW EXECUTE FUNCTION reject_segment()`)
+		err := closeTask()
+		historySQL(t, d, `DROP TRIGGER reject_segment ON todo_history_segments; DROP FUNCTION reject_segment()`)
+		if err == nil {
+			t.Fatal("archive failure allowed closure")
+		}
+		todo, err := d.GetTodo(ctx, "task")
+		if err != nil || todo.DoneAt != nil {
+			t.Fatal("task closed despite rollback", err)
+		}
+		var same bool
+		if err = d.QueryRow(ctx, `SELECT reviews=$1::jsonb AND history_cursor IS NULL AND NOT EXISTS(SELECT FROM todo_history_segments) FROM todo_supervision WHERE todo_id='task'`, historyJSON(t, entries)).Scan(&same); err != nil || !same {
+			t.Fatal("partial write", err)
+		}
+	}
+	if err := closeTask(); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := todohistory.Read(ctx, d, todohistory.Reviews, "task")
+	var result []historyItem
+	if err != nil || json.Unmarshal(raw, &result) != nil || len(result) != 21 || result[20]["verdict"] != "accepted" {
+		t.Fatal("closing review not retained", err)
+	}
+}

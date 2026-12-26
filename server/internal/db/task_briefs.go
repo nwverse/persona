@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/nwverse/persona/server/internal/db/todohistory"
 )
 
 // TaskBriefRow is a task's brief (#3822): Brief is what was asked when the work was handed out, written once and never
@@ -144,39 +145,31 @@ func (d *DB) taskBriefLinks(ctx context.Context) ([]TaskBriefTodoRow, error) {
 // CreateTaskBrief writes a brief once: one already there under that id stays as it is (false), since a brief is never
 // rewritten.
 func (d *DB) CreateTaskBrief(ctx context.Context, r TaskBriefRow) (bool, error) {
-	state := r.State
-	if len(state) == 0 {
-		state = json.RawMessage(`{}`)
-	}
-	tag, err := d.pool.Exec(ctx, `INSERT INTO task_briefs (id, brief, state, created_at, updated_at) VALUES ($1, $2, $3, $4, $5)
-		ON CONFLICT (id) DO NOTHING`, r.ID, []byte(r.Brief), []byte(state), r.CreatedAt, r.UpdatedAt)
-	if err != nil {
-		return false, err
-	}
-	return tag.RowsAffected() == 1, nil
+	var created bool
+	err := d.Transaction(ctx, func(tx pgx.Tx) error {
+		var err error
+		created, err = todohistory.CreateBrief(ctx, tx, r.ID, r.Brief, r.State, r.CreatedAt, r.UpdatedAt)
+		return err
+	})
+	return created && err == nil, err
 }
 
 // PutTaskBriefState writes what happened to brief id since it was made (its log, overdue mark and result), never the
 // brief itself; false when there is no such brief.
 func (d *DB) PutTaskBriefState(ctx context.Context, id string, state json.RawMessage, at time.Time) (bool, error) {
-	if w, ok := ctx.Value(dispatchWriter{}).(dispatchWriter); ok {
-		var updated bool
-		err := d.Transaction(ctx, func(tx pgx.Tx) error {
+	var updated bool
+	err := d.Transaction(ctx, func(tx pgx.Tx) error {
+		w, ok := ctx.Value(dispatchWriter{}).(dispatchWriter)
+		if ok {
 			if err := checkDispatchWriter(ctx, tx, w.todo, w.machine, w.session); err != nil {
 				return err
 			}
-			tag, err := tx.Exec(ctx, `UPDATE task_briefs SET state=$2,updated_at=$3 WHERE id=$1 AND EXISTS (
- SELECT 1 FROM task_brief_todos WHERE todo_id=$4 AND brief_id=$1)`, id, []byte(state), at, w.todo)
-			updated = tag.RowsAffected() == 1
-			return err
-		})
-		return updated, err
-	}
-	tag, err := d.pool.Exec(ctx, `UPDATE task_briefs SET state = $2, updated_at = $3 WHERE id = $1`, id, []byte(state), at)
-	if err != nil {
-		return false, err
-	}
-	return tag.RowsAffected() == 1, nil
+		}
+		var err error
+		updated, err = todohistory.PutBrief(ctx, tx, id, state, at, w.todo)
+		return err
+	})
+	return updated && err == nil, err
 }
 
 // LinkTaskBriefTodo puts to-do l.TodoID on brief l.BriefID (continuing l.Continues for l.Reason); a to-do already on a

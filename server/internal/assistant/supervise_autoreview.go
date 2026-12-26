@@ -673,9 +673,6 @@ func (s *Service) endAutoReview(ctx context.Context, todoID, id string, e review
 			a.ReworkRound = reviewerRounds + 1
 			v.Reviews = append(v.Reviews, TaskReview{At: now, Verdict: reviewRework, By: reviewerBy, Round: round,
 				StalledReworkRounds: stalled, Note: clip(a.Findings, 2000)})
-			if len(v.Reviews) > 20 {
-				v.Reviews = v.Reviews[len(v.Reviews)-20:]
-			}
 			rework = true
 		default:
 			if a.State == autoBlocking && a.Error == "" && (!codereview.CanAutoRework(reviewerRounds) || v.stalledReworkRounds() >= reworkCap || v.Round >= maxTotalReworkRounds) {

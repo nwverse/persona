@@ -1137,12 +1137,13 @@ func (s *Service) changeBriefLocked(ctx context.Context, id string, change func(
 	v := tb.view()
 	b.mu.Unlock()
 	if err == nil {
-		if st := s.taskBriefDB(); st != nil {
-			_, err = st.PutTaskBriefState(ctx, id, raw, time.Now().UTC())
-		}
+		v.Log, err = records.SaveBrief(ctx, s.taskBriefDB(), id, raw, v.Log)
 	}
 	b.mu.Lock()
 	tb.pending--
+	if err == nil {
+		tb.st.Log = slices.Clone(v.Log)
+	}
 	if err != nil {
 		tb.st = before
 		tb.revision++
@@ -1152,6 +1153,9 @@ func (s *Service) changeBriefLocked(ctx context.Context, id string, change func(
 		b.cond.Broadcast()
 	}
 	b.mu.Unlock()
+	if records.RoundRecorded(err) {
+		return TaskBrief{}, false, nil
+	}
 	if err != nil {
 		return TaskBrief{}, false, err
 	}

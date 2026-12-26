@@ -13,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
+	"github.com/nwverse/persona/server/internal/assistant/task/records"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp/roundbind"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -271,12 +272,7 @@ func (s *Service) applyScope(ctx context.Context, t Todo, c scopeChange) (TaskBr
 			"spending their money or deleting what is theirs), and neither the brief, the owner's request nor their recorded "+
 			"decisions and standing authorizations say it: it was not applied. %s", strings.Join(words, ", "), s.ownerStepRoute(ctx, c.By))
 	}
-	scopes := 0
-	for _, e := range brief.Log {
-		if e.Kind == briefEventScope || e.Kind == briefEventEstimate {
-			scopes++
-		}
-	}
+	scopes := records.ScopeChanges(brief.Log, func(e BriefEvent) string { return e.Kind })
 	scopeLimit := briefLogMax
 	if s.modelLedOrchestration(ctx) {
 		scopeLimit = briefLogMaxModelLed
@@ -569,12 +565,7 @@ func (s *Service) toolTaskScope(ctx context.Context, machine, self string, args 
 		fmt.Fprintf(&b, " Effective work_mode is %s.", brief.WorkModeNow)
 	}
 	if s.modelLedOrchestration(ctx) {
-		scopes := 0
-		for _, e := range brief.Log {
-			if e.Kind == briefEventScope || e.Kind == briefEventEstimate {
-				scopes++
-			}
-		}
+		scopes := records.ScopeChanges(brief.Log, func(e BriefEvent) string { return e.Kind })
 		if scopes > briefLogMax {
 			fmt.Fprintf(&b, " Note: this task has %d scope updates (hard limit %d); consider splitting into a new task if goals diverged.", scopes, briefLogMaxModelLed)
 		}

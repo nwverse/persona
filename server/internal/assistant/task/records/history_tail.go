@@ -1,0 +1,156 @@
+package records
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/nwverse/persona/server/internal/assistant/todo/timeline/timelinewire"
+	"github.com/nwverse/persona/server/internal/db/todohistory"
+)
+
+type historyReader interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}
+
+func retain[T any](events []T, keep []bool) []T {
+	if len(events) != len(keep) {
+		return events
+	}
+	var out []T
+	for i, ok := range keep {
+		if !ok && out == nil {
+			out = make([]T, i, len(events))
+			copy(out, events[:i])
+		}
+		if ok && out != nil {
+			out = append(out, events[i])
+		}
+	}
+	if out == nil {
+		return events
+	}
+	return out
+}
+
+// ReviewTail is computed before publishing a committed ledger. Keep the
+// original array intact until the transaction has archived every omission.
+func ReviewTail[T any](reviews []T, raw []byte) []T {
+	keep, err := todohistory.Select(todohistory.Reviews, raw)
+	if err != nil {
+		return reviews
+	}
+	return retain(reviews, keep)
+}
+
+// SaveBrief returns the bounded in-memory array only after durable success.
+// Process-local rollback markers stay attached to the retained values.
+func SaveBrief[T any](ctx context.Context, st BriefStore, id string, raw []byte, log []T) ([]T, error) {
+	if st == nil {
+		return log, nil
+	}
+	var state struct {
+		Log json.RawMessage `json:"log"`
+	}
+	if err := json.Unmarshal(raw, &state); err != nil {
+		return nil, err
+	}
+	keep, err := todohistory.Select(todohistory.Brief, state.Log)
+	if err != nil {
+		return nil, err
+	}
+	ok, err := st.PutTaskBriefState(ctx, id, raw, time.Now().UTC())
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, errors.New("task brief was not updated")
+	}
+	return retain(log, keep), nil
+}
+
+// BriefTimeline loads only the requested brief, leaving list projections hot.
+func BriefTimeline[T any](ctx context.Context, store any, id string, log *[]T) error {
+	db, ok := store.(historyReader)
+	if !ok || id == "" {
+		return nil
+	}
+	full, err := todohistory.Read(ctx, db, todohistory.Brief, id)
+	if err != nil || full == nil {
+		return err
+	}
+	var complete []T
+	if err = json.Unmarshal(full, &complete); err != nil {
+		return err
+	}
+	*log = complete
+	return nil
+}
+
+// Timeline uses the same narrow projection for archived and recent entries.
+func Timeline(ctx context.Context, store any, raw json.RawMessage, t *timelinewire.Todo) error {
+	if err := json.Unmarshal(raw, t); err != nil {
+		return err
+	}
+	db, ok := store.(historyReader)
+	if ok && t.Supervision != nil {
+		full, err := todohistory.Read(ctx, db, todohistory.Reviews, t.ID)
+		if err != nil {
+			return err
+		}
+		if full != nil {
+			t.Supervision.Reviews = nil
+			if err = json.Unmarshal(full, &t.Supervision.Reviews); err != nil {
+				return err
+			}
+		}
+	}
+	if t.Brief == nil {
+		return nil
+	}
+	var meta struct {
+		Brief struct {
+			Log []struct {
+				timelinewire.BriefEvent
+				TitleFrom string `json:"title_from"`
+				TitleTo   string `json:"title_to"`
+			} `json:"log"`
+		} `json:"brief"`
+	}
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		return err
+	}
+	if err := BriefTimeline(ctx, store, t.Brief.ID, &meta.Brief.Log); err != nil {
+		return err
+	}
+	t.Brief.Log = nil
+	for _, m := range meta.Brief.Log {
+		if m.TitleFrom != "" && m.TitleTo != "" {
+			rename := m.TitleFrom + " -> " + m.TitleTo
+			if m.Change != "" {
+				m.Change += " (" + rename + ")"
+			} else {
+				m.Change = rename
+			}
+		}
+		t.Brief.Log = append(t.Brief.Log, m.BriefEvent)
+	}
+	return nil
+}
+
+// ScopeChanges counts only changes to scope or estimate. Both kinds stay
+// in the bounded log so the policy check and its advisory use one count.
+func ScopeChanges[T any](log []T, kind func(T) string) int {
+	n := 0
+	for _, e := range log {
+		switch kind(e) {
+		case "scope", "estimate":
+			n++
+		}
+	}
+	return n
+}
+
+func RoundRecorded(err error) bool { return errors.Is(err, todohistory.ErrRoundRecorded) }
