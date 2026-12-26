@@ -465,3 +465,130 @@ func TestReadResolvedMultipleMountsAndAllCountRules(t *testing.T) {
 		t.Fatalf("unexpected context_menu mount: %+v", state.Resolved[1])
 	}
 }
+
+func TestReadResolvedReleasedCatalogConventions(t *testing.T) {
+	owner := assistantwire.UIPlacementOwnerRef{Kind: assistantwire.UIPlacementOwnerKindHubPublic, HubScope: "hub-1", ManagerID: "mgr-1"}
+	sidebarRegion := assistantwire.UIPlacementRegionID("core/navigation.sidebar-conversations")
+	headerRegion := assistantwire.UIPlacementRegionID("core/conversation.header")
+	messageMoreRegion := assistantwire.UIPlacementRegionID("core/message.more")
+
+	sidebarItem := assistantwire.UIPlacementID("core/navigation.pin")
+	headerTasks := assistantwire.UIPlacementID("core/conversation.tasks")
+	msgCopy := assistantwire.UIPlacementID("core/message.copy")
+	msgReply := assistantwire.UIPlacementID("core/message.reply")
+	limit5 := 5
+
+	// Matches the finalized Section 3 released-value convention:
+	// - Default regions omit limit and mount.
+	// - Only Web core/navigation.sidebar-conversations sets a released limit (5).
+	// - Only core/message.more carries mounts (desktop, context, side), with no unmounted entry.
+	source := stubReleasedSource{
+		assistantwire.UIPlacementHostWeb: {
+			{
+				Scope:     "web:regular",
+				RegionID:  sidebarRegion,
+				CountRule: assistantwire.UIPlacementCountRuleTruncate,
+				Limit:     &limit5,
+				Entries: []assistantwire.UIPlacementResolvedEntry{
+					{ID: sidebarItem, Visibility: assistantwire.UIPlacementVisibilityPinned, Source: assistantwire.UIPlacementResolvedSourceReleased},
+				},
+			},
+			{
+				Scope:     "web:regular",
+				RegionID:  headerRegion,
+				CountRule: assistantwire.UIPlacementCountRuleOverflow,
+				Entries: []assistantwire.UIPlacementResolvedEntry{
+					{ID: headerTasks, Visibility: assistantwire.UIPlacementVisibilityPinned, Source: assistantwire.UIPlacementResolvedSourceReleased},
+				},
+			},
+			{
+				Scope:     "web:regular",
+				RegionID:  messageMoreRegion,
+				Mount:     "desktop",
+				CountRule: assistantwire.UIPlacementCountRuleOverflow,
+				Entries: []assistantwire.UIPlacementResolvedEntry{
+					{ID: msgCopy, Visibility: assistantwire.UIPlacementVisibilityPinned, Source: assistantwire.UIPlacementResolvedSourceReleased},
+					{ID: msgReply, Visibility: assistantwire.UIPlacementVisibilityMore, Source: assistantwire.UIPlacementResolvedSourceReleased},
+				},
+			},
+			{
+				Scope:     "web:regular",
+				RegionID:  messageMoreRegion,
+				Mount:     "context",
+				CountRule: assistantwire.UIPlacementCountRuleContent,
+				Entries: []assistantwire.UIPlacementResolvedEntry{
+					{ID: msgCopy, Visibility: assistantwire.UIPlacementVisibilityPinned, Source: assistantwire.UIPlacementResolvedSourceReleased},
+					{ID: msgReply, Visibility: assistantwire.UIPlacementVisibilityPinned, Source: assistantwire.UIPlacementResolvedSourceReleased},
+				},
+			},
+			{
+				Scope:     "web:regular",
+				RegionID:  messageMoreRegion,
+				Mount:     "side",
+				CountRule: assistantwire.UIPlacementCountRuleNone,
+				Entries: []assistantwire.UIPlacementResolvedEntry{
+					{ID: msgCopy, Visibility: assistantwire.UIPlacementVisibilityPinned, Source: assistantwire.UIPlacementResolvedSourceReleased},
+					{ID: msgReply, Visibility: assistantwire.UIPlacementVisibilityHidden, Source: assistantwire.UIPlacementResolvedSourceReleased},
+				},
+			},
+		},
+	}
+
+	recommendation := assistantwire.UIPlacementRecommendation{
+		Digest: "d1",
+		Baseline: []assistantwire.UIPlacementBucket{{
+			Scope:    "global",
+			RegionID: messageMoreRegion,
+			Entries: []assistantwire.UIPlacementEntry{
+				{ID: msgReply, Binding: &assistantwire.UIPlacementBinding{Group: "g", Hosts: []string{"web"}}, Visibility: assistantwire.UIPlacementVisibilityPinned},
+			},
+		}},
+	}
+
+	// Unadopted layout keeps released limits (only sidebar has 5) and all three message.more mounts without an unmounted entry.
+	rec := storedRecord(t, assistantwire.UIPlacementLayout{
+		Owner:    owner,
+		Revision: "r1",
+		Baseline: []assistantwire.UIPlacementBucket{{
+			Scope:    "global",
+			RegionID: messageMoreRegion,
+			Entries: []assistantwire.UIPlacementEntry{
+				{ID: msgReply, Binding: &assistantwire.UIPlacementBinding{Group: "g", Hosts: []string{"web"}}, Visibility: assistantwire.UIPlacementVisibilityPinned},
+			},
+		}},
+		Overrides: []assistantwire.UIPlacementBucket{{
+			Scope:    "web:regular",
+			RegionID: messageMoreRegion,
+			Entries: []assistantwire.UIPlacementEntry{
+				{ID: msgReply, Visibility: assistantwire.UIPlacementVisibilityHidden},
+			},
+		}},
+	})
+
+	state, err := uiplacementsadapt.ReadResolved(rec, recommendation, assistantwire.UIPlacementHostWeb, source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(state.Resolved) != 5 {
+		t.Fatalf("got %d resolved buckets, want 5: %+v", len(state.Resolved), state.Resolved)
+	}
+	if b := state.Resolved[0]; b.RegionID != sidebarRegion || b.Mount != "" || b.Limit == nil || *b.Limit != 5 {
+		t.Fatalf("sidebar bucket = %+v, want no mount and limit=5", b)
+	}
+	if b := state.Resolved[1]; b.RegionID != headerRegion || b.Mount != "" || b.Limit != nil {
+		t.Fatalf("header bucket = %+v, want no mount and nil limit", b)
+	}
+	wantMounts := []assistantwire.UIPlacementMountID{"desktop", "context", "side"}
+	for i, mount := range wantMounts {
+		b := state.Resolved[2+i]
+		if b.RegionID != messageMoreRegion || b.Mount != mount || b.Limit != nil {
+			t.Fatalf("message.more[%d] = %+v, want mount=%q and nil limit", i, b, mount)
+		}
+		if b.Entries[0].ID != msgCopy || b.Entries[0].Source != assistantwire.UIPlacementResolvedSourceReleased {
+			t.Fatalf("mount %q unadopted entry = %+v, want copy/released", mount, b.Entries[0])
+		}
+		if b.Entries[1].ID != msgReply || b.Entries[1].Visibility != assistantwire.UIPlacementVisibilityHidden || b.Entries[1].Source != assistantwire.UIPlacementResolvedSourceOverride {
+			t.Fatalf("mount %q overridden entry = %+v, want reply/hidden/override", mount, b.Entries[1])
+		}
+	}
+}
