@@ -245,7 +245,7 @@ func LatestTurn(ctx context.Context, call ModelCall, thread string) (id, status 
 			Status string `json:"status"`
 		} `json:"data"`
 	}
-	if err = call(ctx, "thread/turns/list", codexask.NewLatestTurnsParams(thread, 1, false), &page); err != nil || len(page.Data) == 0 {
+	if err = call(ctx, "thread/turns/list", codexask.LatestTurns(thread, 1, false), &page); err != nil || len(page.Data) == 0 {
 		return "", "", err
 	}
 	return page.Data[0].ID, page.Data[0].Status, nil

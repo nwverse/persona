@@ -476,7 +476,7 @@ func TellTurn(ctx context.Context, call func(ctx context.Context, method string,
 			Items  json.RawMessage `json:"items"`
 		} `json:"data"`
 	}
-	if !owners || ask("thread/turns/list", NewLatestTurnsParams(r.ThreadID, 3, true), &page) != nil {
+	if !owners || ask("thread/turns/list", LatestTurns(r.ThreadID, 3, true), &page) != nil {
 		return refused && owners, err
 	}
 	for _, turn := range page.Data {
