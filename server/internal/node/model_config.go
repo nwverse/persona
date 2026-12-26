@@ -9,6 +9,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -22,6 +23,7 @@ type modelExecution struct {
 	modelswitch.Execution
 	startEcho       *echoRecord
 	taskSpace       *taskSpace
+	opening         *nodeassistant.OpeningRecord
 	launcherGuessed bool
 	supervision     bool // the turn is the manager's supervision delivery identity (message_source "supervision"); protects recovery and cancellation
 }

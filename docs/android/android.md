@@ -503,7 +503,11 @@ same rows (docs/protocol/protocol.md "Personal Agent source status", `bot`).
   section is shown, any session with `bot.home == true` whose bot has a row in the section (`coveredBotHomesForList` in
   `core:domain`) is left out of the Agents list everywhere — Pinned, repository/project/computer/status/to-do/direction/app/recent
   groups (omitting groups that become empty), quick filters and their numbers, computer and hub-group chips, the directory
-  count, and Needs you on the Agents screen. Folded bot side runs stay folded under the Home Chat rather than unfolding.
+  count, and Needs you on the Agents screen. On paged hubs, `AgentsViewModel` subtracts the hub's `counts.bot_homes`
+  (`SessionListCounts.withoutCoveredBotHomes`) instead of scanning the loaded page, so quick-filter, computer, group,
+  and total counts stay identical whichever filter is selected while bots without a row in the section (computer
+  filtered out, name search) remain counted and hubs without `bot_homes` keep their existing numbers. Folded bot side
+  runs stay folded under the Home Chat rather than unfolding.
   Until the bots are loaded, or when a bot has no row in the section (its computer is filtered out, a search matches its
   chat words instead of its name, History, or the Agent console's Running view), its chat stays reachable in the list. While
   the Bots section is hidden (the default), or whenever a bot session remains in the list (including non-home bot chats and

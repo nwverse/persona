@@ -3334,6 +3334,42 @@ export default StoppedAgentLine;
         self.assertEqual(code, 1, error)
         self.assertIn(self.RET_PATH, error)
 
+    @unittest.skipUnless(WEB_TS.is_file(), "requires the trusted Web TypeScript install")
+    def test_deleted_web_header_caller_with_valid_ledger_passes(self):
+        caller = "web/src/modules/health/Health.tsx"
+        data = json.loads((ROOT / slots.PATH).read_text(encoding="utf-8"))
+        header = next(row["binding"] for row in data["slots"] if row["client"] == "web" and "container" in row["binding"])
+        if caller not in header["builders"]["callers"]:
+            header["builders"]["callers"].append(caller)
+        data["retirements"] = [record for record in data.get("retirements", []) if record.get("path") != caller]
+
+        def install():
+            self.write(slots.PATH, json.dumps(data))
+            self.write(HEADER_PATH, 'import { ChatHeaderActions } from "./ChatHeaderActions";\n'
+                       'export function Header() { return <header><ChatHeaderActions actions={offeredHeaderActions} /></header>; }\n'
+                       'export function ChatView() { return <Header />; }\n')
+            self.write(header["bindings"]["placements"], "export const HEADER_PLACEMENTS = {};\n")
+            self.write(caller, 'import { ChatView } from "../../views/shell/chat/ChatView";\nexport function Health() { return <ChatView />; }\n')
+        self.on_main(install)
+        self.git("merge", "-q", "main")
+
+        cand = json.loads((self.repo / slots.PATH).read_text(encoding="utf-8"))
+        cand_header = next(row["binding"] for row in cand["slots"] if row["client"] == "web" and "container" in row["binding"])
+        cand_header["builders"]["callers"] = [p for p in cand_header["builders"]["callers"] if p != caller]
+        cand.setdefault("retirements", []).append({
+            "path": caller,
+            "slots": [{"client": "web", "surface": "conversation-header", "adapter": "react",
+                       "role": "builders", "symbol": "callers"}],
+            "reason": "Legacy Health module page retired in favor of the standalone Health extension (#41609).",
+            "issue": "#41609",
+        })
+        self.write(slots.PATH, json.dumps(cand))
+        (self.repo / caller).unlink()
+        self.commit("Retire a web conversation-header caller with its ledger entry")
+        code, _, error = self.ui()
+        self.assertEqual(code, 0, error)
+        self.assertNotIn(caller, error)
+
 
 class RenamesCommandTests(unittest.TestCase):
     def repo(self):

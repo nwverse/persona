@@ -49,9 +49,11 @@ type rapidFCRow struct {
 }
 
 type rapidFCTally struct {
-	rows     []rapidFCRow
-	total    fleetcount.RowCount
-	sawTotal bool
+	rows        []rapidFCRow
+	total       fleetcount.RowCount
+	botHomes    fleetcount.RowCount
+	sawTotal    bool
+	sawBotHomes bool
 }
 
 func (v *rapidFCTally) VisitAgent(agent slot.Slot, why fleetcount.Why, since instant.Instant) {
@@ -75,6 +77,11 @@ func (v *rapidFCTally) VisitTotal(total fleetcount.RowCount) {
 	v.sawTotal = true
 }
 
+func (v *rapidFCTally) VisitBotHomes(botHomes fleetcount.RowCount) {
+	v.botHomes = botHomes
+	v.sawBotHomes = true
+}
+
 func rapidFCTallyOf(on fleetcount.Surface, agents []fleetcount.Agent, cards []fleetcount.Card) (rapidFCTally, fleetcount.Tally) {
 	tally := fleetcount.AgentsNeedsYou(on, fleetcount.NewAgents(agents), fleetcount.NewCards(cards))
 	var v rapidFCTally
@@ -89,6 +96,9 @@ type rapidFCAgentMeta struct {
 	role       fleetcount.Role
 	lineage    fleetcount.Lineage
 	state      fleetcount.State
+	since      opt.Option[instant.Instant]
+	updated    instant.Instant
+	placement  fleetcount.Placement
 }
 
 type rapidFCCardMeta struct {
@@ -102,7 +112,7 @@ func rapidFCDrawAgents(rt *rapid.T, n int) ([]fleetcount.Agent, []rapidFCAgentMe
 	agents := make([]fleetcount.Agent, 0, n)
 	metas := make([]rapidFCAgentMeta, 0, n)
 	states := []fleetcount.State{fleetcount.StateWorking(), fleetcount.StateNeedsYou(), fleetcount.StateFinished(), fleetcount.StateIdle()}
-	roles := []fleetcount.Role{fleetcount.RoleWorker(), fleetcount.RoleAssistant()}
+	roles := []fleetcount.Role{fleetcount.RoleWorker(), fleetcount.RoleAssistant(), fleetcount.RoleBotHome()}
 	lineages := []fleetcount.Lineage{fleetcount.LineageRoot(), fleetcount.LineageSubtask()}
 	mutings := []fleetcount.Muting{fleetcount.MutingHeard(), fleetcount.MutingMuted()}
 	visibilities := []fleetcount.Visibility{fleetcount.VisibilityListed(), fleetcount.VisibilityQuiet(), fleetcount.VisibilityHiddenByDirectory()}
@@ -136,7 +146,7 @@ func rapidFCDrawAgents(rt *rapid.T, n int) ([]fleetcount.Agent, []rapidFCAgentMe
 			rt.Fatalf("agent %d Build failed: %v", i, fail)
 		}
 		agents = append(agents, val)
-		metas = append(metas, rapidFCAgentMeta{session: session, visibility: visibility, muting: muting, role: role, lineage: lineage, state: state})
+		metas = append(metas, rapidFCAgentMeta{session: session, visibility: visibility, muting: muting, role: role, lineage: lineage, state: state, since: since, updated: updated, placement: placement})
 	}
 	return agents, metas
 }
@@ -198,8 +208,8 @@ func TestRapidFleetCountSurfaceInvariants(t *testing.T) {
 		}
 		for _, on := range surfaces {
 			view, tally := rapidFCTallyOf(on, agents, cards)
-			if !view.sawTotal {
-				rt.Fatalf("surface tally did not tell its total")
+			if !view.sawTotal || !view.sawBotHomes {
+				rt.Fatalf("surface tally did not tell its total and botHomes")
 			}
 			if !tally.On(on) {
 				rt.Fatal("tally is not on the surface it was decided for")
@@ -218,6 +228,7 @@ func TestRapidFleetCountSurfaceInvariants(t *testing.T) {
 
 			// Per-surface row shapes and totals.
 			needYouRows := 0
+			countedBotHomes := 0
 			primaryAgents := map[int]bool{}
 			primaryCards := map[int]bool{}
 			for i, r := range view.rows {
@@ -236,6 +247,11 @@ func TestRapidFleetCountSurfaceInvariants(t *testing.T) {
 				}
 				if r.kind != "cardUnder" && r.why == fleetcount.WhyNeedsYou() {
 					needYouRows++
+				}
+				if r.kind != "cardUnder" && agentIdx >= 0 && agentMeta[agentIdx].role == fleetcount.RoleBotHome() {
+					if on != fleetcount.SurfaceBadge() || r.why == fleetcount.WhyNeedsYou() {
+						countedBotHomes++
+					}
 				}
 				switch on {
 				case fleetcount.SurfaceBadge():
@@ -342,6 +358,41 @@ func TestRapidFleetCountSurfaceInvariants(t *testing.T) {
 				}
 			} else if want := fleetcount.ParseRowCount(len(view.rows)); view.total != want {
 				rt.Fatalf("%v total differs from row count %d", on, len(view.rows))
+			}
+			if wantBH := fleetcount.ParseRowCount(countedBotHomes); view.botHomes != wantBH {
+				rt.Fatalf("%v botHomes=%v, want %v (total=%v)", on, view.botHomes, wantBH, view.total)
+			}
+			if on == fleetcount.SurfacePersonaCards() && view.botHomes != fleetcount.ParseRowCount(0) {
+				rt.Fatalf("persona cards must report 0 botHomes, got %v", view.botHomes)
+			}
+		}
+
+		// Metamorphic (#42034): RoleBotHome produces the exact same rows and total as RoleWorker on every surface so
+		// installed apps see no change; only botHomes distinguishes them.
+		asWorkers := make([]fleetcount.Agent, len(agents))
+		for i, meta := range agentMeta {
+			if meta.role != fleetcount.RoleBotHome() {
+				asWorkers[i] = agents[i]
+				continue
+			}
+			w, fail := outcome.Unpack(fleetcount.NewAgentBuilder(rapidFCRef(rt, meta.session), fleetcounttest.Slot(i)).
+				State(meta.state, meta.since, meta.updated).
+				Role(fleetcount.RoleWorker(), meta.lineage, meta.muting).
+				Place(meta.visibility, meta.placement).
+				Build())
+			if any(fail) != nil {
+				rt.Fatalf("worker rebuild %d failed: %v", i, fail)
+			}
+			asWorkers[i] = w
+		}
+		for _, on := range surfaces {
+			withBot, _ := rapidFCTallyOf(on, agents, cards)
+			withoutBot, _ := rapidFCTallyOf(on, asWorkers, cards)
+			if !slices.Equal(withBot.rows, withoutBot.rows) || withBot.total != withoutBot.total {
+				rt.Fatalf("%v: RoleBotHome changed rows or total vs RoleWorker", on)
+			}
+			if withoutBot.botHomes != fleetcount.ParseRowCount(0) {
+				rt.Fatalf("%v: fleet without RoleBotHome reported botHomes=%v", on, withoutBot.botHomes)
 			}
 		}
 

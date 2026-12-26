@@ -1032,9 +1032,6 @@ func (s *Service) leaderReview(ctx context.Context, lead TodoAgent, args json.Ra
 			v.ResumedAt = nil
 		}
 		v.Reviews = append(v.Reviews, r)
-		if len(v.Reviews) > 20 {
-			v.Reviews = v.Reviews[len(v.Reviews)-20:]
-		}
 		return true
 	}, closing)
 	if err != nil {

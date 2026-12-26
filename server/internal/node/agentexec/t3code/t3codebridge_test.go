@@ -361,6 +361,7 @@ func TestT3CodeStartsWithPictures(t *testing.T) {
 	}
 	b := newT3CodeBridge(m, nil, t.Logf)
 	b.namesAtLaunch = m.toolTakes(context.Background(), "t3_thread_launch", "generateTitle") // as run
+	b.workspaceAtLaunch = m.toolTakes(context.Background(), "t3_thread_launch", "workspaceStrategy")
 	b.projects = map[string]t3codeProject{
 		"proj-1": {ID: "proj-1", Title: "Demo App", WorkspaceRoot: "/code/demo"},
 		"proj-2": {ID: "proj-2", Title: "Demo App Docs", WorkspaceRoot: "/code/demo/docs"},

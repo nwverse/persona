@@ -188,17 +188,19 @@ func cutRunes(s string, n int) string {
 }
 
 // handleNotify has the hub alert the user's devices (hub "notify" request, the path POST /api/v1/notify takes).
+// A resident node's outlives the command and the connection (hooks/notices.go).
 func (n *Node) handleNotify(ctx context.Context, req sockRequest) nodeclient.NotifyReply {
-	return n.sendNotify(ctx, req, "")
-}
-
-// sendNotify is handleNotify; spoolID marks one standby kept (spool.go), for the manager to drop a repeat.
-func (n *Node) sendNotify(ctx context.Context, req sockRequest, spoolID string) nodeclient.NotifyReply {
-	rep, _ := n.notifyCall(ctx, req, spoolID)
+	if n.spool != nil {
+		return n.hookOut.Notify(ctx, n.peer, n.spool, req, n.notifyCall)
+	}
+	ctx, cancel := context.WithTimeout(ctx, notifyTimeout)
+	defer cancel()
+	rep, _ := n.notifyCall(ctx, req, "")
 	return rep
 }
 
-// notifyCall is sendNotify, with the error of the manager's call (nil when it answered, or when nothing was asked).
+// notifyCall sends one, with the error of the manager's call (nil when it answered, or when nothing was asked).
+// spoolID marks one a resident node may send again, for the manager to drop a repeat.
 func (n *Node) notifyCall(ctx context.Context, req sockRequest, spoolID string) (nodeclient.NotifyReply, error) {
 	var nr nodeclient.NotifyRequest
 	if err := json.Unmarshal(req.Input, &nr); err != nil {
@@ -227,11 +229,9 @@ func (n *Node) notifyCall(ctx context.Context, req sockRequest, spoolID string) 
 		}
 		params["session_id"] = sid // a tap opens that session; a muted session gets nothing
 	}
-	if spoolID != "" {
-		params["spool_id"] = spoolID
+	if id, live := n.hookOut.Try(ctx, spoolID); id != "" {
+		params["spool_id"], params["spool_live"] = id, live
 	}
-	ctx, cancel := context.WithTimeout(ctx, notifyTimeout)
-	defer cancel()
 	var wake struct {
 		Status string `json:"status"`
 	}

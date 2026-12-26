@@ -752,10 +752,17 @@ def snapshot(files, *, include_legacy=True):
             problems.append(f"{key.host}: {reason} for {key.region}: {key.entry_id} ({key.host}:{key.form_factor})")
         if not server.supported:
             continue
-        if client.protected:
+        if using_generated:
+            if server.protected != client.protected:
+                problems.append(
+                    f"{key} protection mismatch: catalog protected={server.protected} but client protected={client.protected}"
+                )
+            if server.protected or client.protected:
+                projection[key] = server._replace(protected=True)
+                if key in released:
+                    released[key] = released[key]._replace(protected=True)
+        elif client.protected:
             projection[key] = server._replace(protected=True)
-            if using_generated and key in released:
-                released[key] = released[key]._replace(protected=True)
         if using_generated:
             shipped = released[key]
             if key.entry_id == "core/message.answer-body" and (
