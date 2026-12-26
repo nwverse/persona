@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"maps"
 	"slices"
 	"strings"
@@ -173,17 +174,31 @@ func (s ScopeRegion) Recommended() (RegionScopeState, bool) {
 
 // RegionDef is one governed region in the unified placement catalog.
 type RegionDef struct {
-	regionID  assistantwire.UIPlacementRegionID
-	domain    string
-	countRule CountRule
-	scopes    map[assistantwire.UIPlacementScope]ScopeRegion
-	entries   []EntryDef
+	regionID    assistantwire.UIPlacementRegionID
+	domain      string
+	countRule   CountRule
+	scopes      map[assistantwire.UIPlacementScope]ScopeRegion
+	entries     []EntryDef
+	orderGroups [][]assistantwire.UIPlacementID
 }
 
 func (r RegionDef) RegionID() assistantwire.UIPlacementRegionID { return r.regionID }
 func (r RegionDef) Domain() string                              { return r.domain }
 func (r RegionDef) CountRule() CountRule                        { return r.countRule }
 func (r RegionDef) Entries() []EntryDef                         { return slices.Clone(r.entries) }
+
+// OrderGroups returns the declared disjoint co-orderable entry groups for this region, or nil when all
+// entries in the region belong to a single region-wide co-orderable group.
+func (r RegionDef) OrderGroups() [][]assistantwire.UIPlacementID {
+	if len(r.orderGroups) == 0 {
+		return nil
+	}
+	out := make([][]assistantwire.UIPlacementID, len(r.orderGroups))
+	for i, group := range r.orderGroups {
+		out[i] = slices.Clone(group)
+	}
+	return out
+}
 func (r RegionDef) Scope(scope assistantwire.UIPlacementScope) (ScopeRegion, bool) {
 	sr, ok := r.scopes[scope]
 	return sr, ok
@@ -246,6 +261,7 @@ type regionDecl struct {
 	releasedLimits map[assistantwire.UIPlacementScope]*int
 	scopedVariants map[assistantwire.UIPlacementScope]assistantwire.UIPlacementVariantID
 	releasedOrders map[assistantwire.UIPlacementScope][]assistantwire.UIPlacementID
+	orderGroups    [][]assistantwire.UIPlacementID
 	entries        []entryDecl
 }
 
@@ -514,6 +530,29 @@ func (r regionDecl) resolveRegion() RegionDef {
 		def.scopes[scope] = ScopeRegion{
 			released:    relReg,
 			recommended: recReg,
+		}
+	}
+	if len(r.orderGroups) > 0 {
+		known := make(map[assistantwire.UIPlacementID]bool, len(r.entries))
+		for _, e := range r.entries {
+			known[e.id] = true
+		}
+		seen := make(map[assistantwire.UIPlacementID]bool)
+		def.orderGroups = make([][]assistantwire.UIPlacementID, 0, len(r.orderGroups))
+		for _, group := range r.orderGroups {
+			if len(group) == 0 {
+				panic(fmt.Sprintf("uiplacementscatalog: region %q declares an empty order group", r.id))
+			}
+			for _, id := range group {
+				if !known[id] {
+					panic(fmt.Sprintf("uiplacementscatalog: region %q order group references unknown entry %q", r.id, id))
+				}
+				if seen[id] {
+					panic(fmt.Sprintf("uiplacementscatalog: region %q order group lists duplicate entry %q", r.id, id))
+				}
+				seen[id] = true
+			}
+			def.orderGroups = append(def.orderGroups, slices.Clone(group))
 		}
 	}
 	return def

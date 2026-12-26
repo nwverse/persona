@@ -128,6 +128,18 @@ switched: they are there to differ. With no such Agent the stage does not start:
 "no_readonly_agent"`, and the reason line says that instead of asking for a decision the owner cannot see
 (`server/internal/assistant/models/readonly_elsewhere.go`).
 
+**A stage that did not start goes to the task's supervisor**, within half a minute and also after a restart
+(`server/internal/assistant/rolepipeline/auto_hand_over.go`). It is the owner's own hand-over, made by the manager: the
+message says that no Agent could take the stage, why, and that this is not a failed review. The supervisor answers with
+`task_review(verdict="stage")`. A supervisor is told once of a stage in a round, however often the message has to be
+tried. The hand-over holds for the supervisor the task has: another one is told in turn, and with none, or one that may
+not be told (supervision off, a runtime without it), the stage waits for the owner again, with the reason it had. It also
+stays with the owner once they took it back, when their own retry is refused too. The manager does not hand over a stage
+that an Agent has or may have (`agent_not_taken`), an Agent's own blocked report, or a writing stage from before the
+reason was kept. While the task is closed, cannot be read, waits, or has an open decision or hold, no message goes out. A
+supervisor that cannot be reached is tried again after one to five minutes, and until then the pipeline shows as waiting
+for the owner.
+
 Upgrading an open single-Agent task by hand is a low-frequency secondary action: with the Labs switch on, its `⋯`
 menu offers **Run as a role pipeline…**, which opens a dialog with the stage composer. If the task already has a
 running Agent, the dialog explains that Stage 1 goes to that same Agent by default unless an Ensemble Agent is

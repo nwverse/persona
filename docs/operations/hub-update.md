@@ -1103,6 +1103,7 @@ The binary gets three more `-X` variables (`cmd/personad`):
 
 - `nodes`: the other programs a node can run, published with personad (`update.NodePrograms`: `persona-node`, the device's own): `{"persona-node": {"linux-amd64": {name, size, sha256, binary_sha256}, …}}`.
   `node_protocol`, `node_protocol_min`, `node_capabilities`: what the release's nodes announce in `node.info` (`docs/protocol/protocol.md` ("Node handshake")), so a manager of another build sends one only when it drives it (`docs/operations/node-update.md` ("Node packages")). Old hubs ignore all three.
+- `builtin_extensions`: the ids of the standard extensions compiled into the release, written by `personad release manifest` from the program itself; empty when it has none. The status repeats it as `latest.builtin_extensions`, and the web's update confirmation lists the features in use that the release leaves out ([extensions.md](../extensions/extensions.md#built-ins-moving-to-the-marketplace)). It never holds an update. A release from before the field, a development build and a Docker image do not say, so nothing is listed. Old hubs ignore this field.
 - `helpers`: native programs a node installs on demand, by name then platform (`persona-iphone-bridge`: `{"persona-iphone-bridge": {"darwin-arm64": {name, size, sha256, binary_sha256}, …}}`, [iphone-bridge.md](../extensions/iphone-bridge.md) "Releases"). Each has its own version, so no build number is checked in it; a platform the release could not build is left out. Hub and manager updates never swap them. Old hubs ignore this field.
 - `links`: independently installed persona-link downloads: `{"linux-amd64": {name, size, sha256, binary_sha256}, …}`. Windows names keep `.exe` before `.gz`, for example `persona-link-windows-amd64.exe.gz`. The publisher verifies these downloads like the others, but hub and manager updates never install or swap them. Old hubs ignore this field.
 - Every release is also kept at `dl/<version>/` (its node builds, `personad-*` and `persona-node-*`, and this manifest as `manifest.json`; also `dl/X.Y.Z/` for the tag `vX.Y.Z`), where managers fetch the node build of their hub's version; `dl/latest.json` and `dl/*.gz` stay the newest release.
@@ -1434,6 +1435,8 @@ The journal stays on the installation when an upgrade snapshot is restored.
   On the web, the notice sits directly below Settings in the sidebar's Pages group. Folding Pages hides both rows.
   Reopening it reads the current status. In the phone drawer the notice spans the width beneath the grid row containing Settings.
   Tapping the text opens Settings › Hub. Each adjacent button performs its own action and keeps the sidebar open.
+  On the web, **Update** first asks which features in use the new version leaves out. With any, it opens Settings › Hub,
+  whose confirmation lists them under **These features will pause after the update**; **Update anyway** starts it.
   The web follows the same priority and remembers the last eight dismissals in this browser. It skips the app and hub
   compatibility notices because the hub serves the web client.
 - **Notifications**: after an automatic update installs, push "Hub updated to X"; after rollback, push "Hub update failed" with the reason (hub's `updater.notify`). Manual updates are visible in the App and do not send an extra push.

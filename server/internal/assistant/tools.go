@@ -272,7 +272,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		if err := s.borrow().KBWrite(ctx, self); err != nil { // a turn that holds a private space's borrow (#29609)
 			return "", err
 		}
-		if space, _ := s.selfSpace(ctx, self); s.trackPolicy(ctx, space).NoKBWrite {
+		if space, _ := s.selfSpace(ctx, self); s.trackPolicy(ctx, space).DeniesKBWrite() {
 			return "", sceneuse.FormatKBWriteDeny(space, s.trackUse(ctx, space))
 		}
 	}
@@ -397,8 +397,8 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			project, _ := s.leaderBoundProject(ctx, self)
 			ctx = kbtools.WithMemoryProject(ctx, project)
 		}
-		ctx = kbrel.WithCaller(ctx, kbrel.Caller{Space: space, Known: spaceKnown && guestErr == nil, Guest: guest || guestErr != nil, NoKBWrite: policy.NoKBWrite,
-			SpaceDenyMainRead: func(target string) bool { return s.trackPolicy(ctx, target).DenyMainRead }})
+		ctx = kbrel.WithCaller(ctx, kbrel.Caller{Space: space, Known: spaceKnown && guestErr == nil, Guest: guest || guestErr != nil, NoKBWrite: policy.DeniesKBWrite(),
+			SpaceDenyMainRead: func(target string) bool { return s.trackPolicy(ctx, target).DeniesMainRead() }})
 		// What kb_update writes is checked for plaintext credentials and track kb_write rules; known sensitive topic
 		// categories are allowed and returned so kb_update marks the stored entry for use-side gating. On tagging
 		// timeout or failure, mark info unknown so EvaluateKBWrite fails closed rather than storing untagged text.
@@ -451,7 +451,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			seat, _ := s.activeSupervisor(ctx, self)
 			spaceKnown = s.isMain(ctx, self) || seat.IsDirection()
 		}
-		if s.exitPolicy(ctx, a.Title+"\n"+a.Body, self, space).Redact {
+		if s.exitPolicy(ctx, a.Title+"\n"+a.Body, self, space).Redacts() {
 			a.Title, a.Body = s.redactedNotice(ctx, s.lang(ctx), space)
 		}
 		if s.autopullQuietTurnActive(machine, self) {
@@ -2613,7 +2613,7 @@ func (s *Service) findAgentFor(ctx context.Context, callerMachine, callerSession
 					continue
 				}
 				targetSpace := runSpace(c)
-				if targetSpace != "" && targetSpace != callerSpace && s.trackPolicy(ctx, targetSpace).DenyMainRead &&
+				if targetSpace != "" && targetSpace != callerSpace && s.trackPolicy(ctx, targetSpace).DeniesMainRead() &&
 					(action == custody.ActionList() || action == custody.ActionRead() || action == custody.ActionSend() || action == custody.ActionModes()) {
 					filteredOut = true
 					continue
@@ -2729,7 +2729,7 @@ func (s *Service) describeAgentsPage(ctx context.Context, callerMachine, self, s
 		if orcaOwnerItemCard(ix) {
 			continue // the owner answers this themselves; listing its id invites an answer that is refused
 		}
-		if sp := identity.SpaceAt(ix.Cwd); sp != "" && sp != callerSpace && s.trackPolicy(ctx, sp).DenyMainRead {
+		if sp := identity.SpaceAt(ix.Cwd); sp != "" && sp != callerSpace && s.trackPolicy(ctx, sp).DeniesMainRead() {
 			continue
 		}
 		if state == userNeedsYou {
@@ -2805,7 +2805,7 @@ func (s *Service) describeAgentsPage(ctx context.Context, callerMachine, self, s
 				continue
 			}
 			targetSpace := runSpace(c)
-			if targetSpace != "" && targetSpace != callerSpace && s.trackPolicy(ctx, targetSpace).DenyMainRead {
+			if targetSpace != "" && targetSpace != callerSpace && s.trackPolicy(ctx, targetSpace).DeniesMainRead() {
 				continue
 			}
 			source := [2]string{m.ID, c.SessionID}
@@ -2899,7 +2899,7 @@ func (s *Service) describeAgentsPage(ctx context.Context, callerMachine, self, s
 					continue
 				}
 				targetSpace := runSpace(c)
-				if targetSpace != "" && targetSpace != callerSpace && s.trackPolicy(ctx, targetSpace).DenyMainRead {
+				if targetSpace != "" && targetSpace != callerSpace && s.trackPolicy(ctx, targetSpace).DeniesMainRead() {
 					continue
 				}
 				if source := [2]string{childMid, c.SessionID}; c.FoldedUnder() != "" {
