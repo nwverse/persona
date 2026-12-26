@@ -8,6 +8,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -177,4 +178,18 @@ func CloseStart(ctx context.Context, start AbandonedStart, gone func(ctx context
 func PaneGone(layoutPanes, layoutAgents []host.Agent, paneID string) bool {
 	matches := func(a host.Agent) bool { return a.PaneID == paneID }
 	return !slices.ContainsFunc(layoutPanes, matches) && !slices.ContainsFunc(layoutAgents, matches)
+}
+
+// CleanupFailedMessage says that a failed start's pane could not be closed.
+func CleanupFailedMessage(lang i18n.Lang) func(pane, reason string) string {
+	return func(pane, reason string) string {
+		return i18n.T(lang, "node-codex-start.cleanup_failed", i18n.Args{"pane": pane, "reason": reason})
+	}
+}
+
+// CleanupTimeoutMessage says that a failed start's session could not be put away.
+func CleanupTimeoutMessage(lang i18n.Lang) func(reason string) string {
+	return func(reason string) string {
+		return i18n.T(lang, "node-codex-start.session_cleanup_failed", i18n.Args{"reason": reason})
+	}
 }

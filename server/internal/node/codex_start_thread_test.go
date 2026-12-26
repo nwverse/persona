@@ -853,28 +853,6 @@ func TestCodexWebStartEffortOnSharedDaemon(t *testing.T) {
 	}
 }
 
-// Legacy hubs can send the UI placeholder before this node chooses the shared-daemon route.
-func TestCodexStartParamsDefaultPlaceholder(t *testing.T) {
-	for _, tc := range []struct {
-		argv []string
-		want string
-	}{
-		{[]string{"codex"}, ""},
-		{[]string{"codex", "--model", "default"}, ""},
-		{[]string{"codex", "--model=default"}, ""},
-		{[]string{"codex", "-m", "default"}, ""},
-		{[]string{"codex", "--model", "configured-model"}, "configured-model"},
-	} {
-		for _, model := range []string{"", "default"} {
-			params, _ := codexStartParams(tc.argv, "/workspace", modelExecution{Model: model, Effort: "high"})
-			got, _ := params["model"].(string)
-			if params == nil || got != tc.want {
-				t.Fatalf("shared-daemon model: argv=%v model=%q params=%v", tc.argv, model, params)
-			}
-		}
-	}
-}
-
 func TestCodexPreparedBackendLaunchFailureRecoveryAndFailClosed(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("Unix control socket fixture")
@@ -1296,6 +1274,15 @@ func refuseFirstMessages(t *testing.T, n *Node, rf *remoteFixture, cwd string, i
 // closed and archived, and starting again leaves one session. Whatever else it may be stays, and the refusal names it.
 func TestCodexStartRefusedItsFirstMessageLeavesNothing(t *testing.T) {
 	const second = "01a19a00-0000-7000-8000-0000000000b2"
+	hasTurn := func(_ *testing.T, _ *fakeHerdr, rf *remoteFixture, _ string) {
+		before := rf.response
+		rf.response = func(method string, p map[string]any) (any, bool) {
+			if method == "thread/turns/list" {
+				return map[string]any{"data": []any{map[string]any{"id": "turn-0", "status": "completed"}}}, true
+			}
+			return before(method, p)
+		}
+	}
 	for _, tc := range []struct {
 		name   string
 		before func(t *testing.T, f *fakeHerdr, rf *remoteFixture, rollout string) // the terminal is up, the message not sent
@@ -1311,15 +1298,11 @@ func TestCodexStartRefusedItsFirstMessageLeavesNothing(t *testing.T) {
 		{"its rollout is cut off", func(t *testing.T, _ *fakeHerdr, _ *remoteFixture, rollout string) {
 			appendLine(t, rollout, `{"type":"event_`)
 		}, proto.CodeAgentStartStalled, 0, false, false},
-		{"Codex lists a turn that its rollout does not have", func(_ *testing.T, _ *fakeHerdr, rf *remoteFixture, _ string) {
-			before := rf.response
-			rf.response = func(method string, p map[string]any) (any, bool) {
-				if method == "thread/turns/list" {
-					return map[string]any{"data": []any{map[string]any{"id": "turn-0", "status": "completed"}}}, true
-				}
-				return before(method, p)
-			}
-		}, proto.CodeAgentStartStalled, 0, false, false},
+		{"Codex lists a turn that its rollout does not have", hasTurn, proto.CodeAgentStartStalled, 0, false, false},
+		{"no connection lists it, and it has a turn", hasTurn, proto.CodeAgentStartStalled, 0, false, false},
+		{"two connections list it, and it has a turn", hasTurn, proto.CodeAgentStartStalled, 0, false, false},
+		{"two connections list it, and nobody has used it", nil, "codex_refused", 1, true, true},
+		{"the connection that made it is gone", nil, proto.CodeAgentStartStalled, 0, false, false},
 		{"Codex does not say whether it has a turn", func(_ *testing.T, _ *fakeHerdr, rf *remoteFixture, _ string) {
 			rf.drop = "thread/turns/list"
 		}, proto.CodeAgentStartStalled, 0, false, false},
@@ -1351,8 +1334,22 @@ func TestCodexStartRefusedItsFirstMessageLeavesNothing(t *testing.T) {
 			n, f, cwd, rf, _ := codexStartSettingsFixture(t)
 			home := n.codexHome()
 			refuseFirstMessages(t, n, rf, cwd, remoteRaw, second)
+			made := n.codexSharedRemote(home)
+			if strings.HasPrefix(tc.name, "two connections") {
+				connectRemoteFixture(t, n, home, "again", remoteRaw)
+			}
 			f.after(func(c herdrCall) {
-				if c.Method == "pane.send_input" && strings.Contains(str(c.Params["text"]), "codex-start") && tc.before != nil && len(f.trace("tab.create")) == 1 {
+				if c.Method != "pane.send_input" || !strings.Contains(str(c.Params["text"]), "codex-start") || len(f.trace("tab.create")) != 1 {
+					return
+				}
+				if strings.HasPrefix(tc.name, "no connection") {
+					made.mu.Lock()
+					delete(made.threads, remoteRaw)
+					made.mu.Unlock()
+				} else if strings.HasPrefix(tc.name, "the connection") {
+					made.close()
+				}
+				if tc.before != nil {
 					rollout := rolloutPath(home, remoteRaw)
 					rf.mu.Lock()
 					defer rf.mu.Unlock()

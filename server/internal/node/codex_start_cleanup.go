@@ -29,10 +29,17 @@ type codexAbandonedStart struct {
 	thread *codexPreparedThread
 }
 
+// used reports that somebody may have used the thread that the start made. Its rollout alone does not tell. Codex is asked
+// by the connection that has it or, while none or several list it, by the one that made it; no answer leaves it in doubt.
 func (s codexAbandonedStart) used(n *Node) bool {
+	if s.thread == nil {
+		return false
+	}
 	c, t, err := n.codexOwner(s.session)
-	return s.thread != nil && (!codexstart.Unused(s.thread.path, codexRolloutReader) || err == nil && (t.turn != "" ||
-		codexstart.HasTurn(s.thread.raw, c.wire.call)))
+	if err != nil {
+		c = s.thread.server
+	}
+	return t.turn != "" || !codexstart.Unused(s.thread.path, codexRolloutReader) || codexstart.HasTurn(s.thread.raw, c.wire.call)
 }
 
 func (s codexAbandonedStart) leaf() codexstart.AbandonedStart {
@@ -177,20 +184,8 @@ func (n *Node) codexCleanupPorts(ctx context.Context) codexstart.CleanupPorts {
 		Interrupt:             n.interruptCodex,
 		Unclaim:               n.unclaimCodexThread,
 		Notify:                n.notifySessions,
-		CleanupFailedMessage:  cleanupFailedMessage(ctx),
-		CleanupTimeoutMessage: cleanupTimeoutMessage(ctx),
-	}
-}
-
-func cleanupFailedMessage(ctx context.Context) func(pane, reason string) string {
-	return func(pane, reason string) string {
-		return i18n.T(i18n.From(ctx), "node-codex-start.cleanup_failed", i18n.Args{"pane": pane, "reason": reason})
-	}
-}
-
-func cleanupTimeoutMessage(ctx context.Context) func(reason string) string {
-	return func(reason string) string {
-		return i18n.T(i18n.From(ctx), "node-codex-start.session_cleanup_failed", i18n.Args{"reason": reason})
+		CleanupFailedMessage:  codexstart.CleanupFailedMessage(i18n.From(ctx)),
+		CleanupTimeoutMessage: codexstart.CleanupTimeoutMessage(i18n.From(ctx)),
 	}
 }
 
