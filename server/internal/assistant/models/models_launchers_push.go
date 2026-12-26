@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/devicelist"
 	"github.com/nwverse/persona/server/internal/assistant/launcherlist"
+	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/extension"
@@ -369,7 +370,7 @@ func (c *Component) zshrcLaunchersRead(ctx context.Context, refresh bool, only .
 				externalDevices = c.host.DeviceList(live)
 			}
 			// All external workers share this refresh's live inventory and may outlive its caller.
-			externalCtx := c.host.WithRequestDevices(c.host.WithoutRequestDeviceMemo(live), externalDevices...)
+			externalCtx := c.host.WithRequestDevices(c.host.WithoutRequestDeviceMemo(platform.Unhurried(live)), externalDevices...)
 			for _, d := range externalDevices {
 				if selected(d) && d.ExternalInventory {
 					c.refreshExternalDirectory(externalCtx, d, false) // never queue behind a slow login shell
@@ -380,6 +381,8 @@ func (c *Component) zshrcLaunchersRead(ctx context.Context, refresh bool, only .
 		updates := map[string]LauncherSync{}
 		var mu sync.Mutex
 		var wg sync.WaitGroup
+		missing := false // a check went on without a computer: whoever reads next asks again
+		extra, done := inExtraTime(ctx)
 		for _, d := range devices {
 			if !selected(d) {
 				continue
@@ -387,9 +390,13 @@ func (c *Component) zshrcLaunchersRead(ctx context.Context, refresh bool, only .
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				res, err := c.ListLaunchersWith(ctx, d, launcherlist.ReadIn("").WithBypass(refresh))
+				res, err := c.ListLaunchersWith(extra, d, launcherlist.ReadIn("").WithBypass(refresh))
 				mu.Lock()
 				defer mu.Unlock()
+				if err != nil && cutShort(ctx, extra) {
+					missing = true
+					return
+				}
 				state := LauncherSync{Machine: d.ID, Name: d.Name, State: "ok"}
 				if err != nil {
 					state.State, state.Error = launcherSyncState(ctx, err)
@@ -400,6 +407,7 @@ func (c *Component) zshrcLaunchersRead(ctx context.Context, refresh bool, only .
 			}()
 		}
 		wg.Wait()
+		done()
 		st.zshrcWrite.Lock()
 		st.ZshrcMu.Lock()
 		seen, states = maps.Clone(st.Zshrc), maps.Clone(st.ZshrcSync)
@@ -442,7 +450,7 @@ func (c *Component) zshrcLaunchersRead(ctx context.Context, refresh bool, only .
 			_ = store.PutSetting(ctx, launchersMetaKey, meta)
 		}
 		st.ZshrcMu.Lock()
-		if loaded {
+		if loaded && !missing {
 			st.Zshrc, st.ZshrcSync = seen, states
 			st.zshrcMissAt, st.zshrcMissStore, st.zshrcMissComparable = time.Time{}, nil, false
 		}

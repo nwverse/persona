@@ -101,6 +101,31 @@ func TestAQuestionIsAskedOnce(t *testing.T) {
 	})
 }
 
+// Some answers serve one check only: whoever asks again in it, or in what follows it in the same request, has the one that came,
+// also when no time is left. The next check asks again.
+func TestAnAnswerServesOneCheck(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const accounts = assistantwire.AgyProfilesListRPC
+		var c computers
+		var q Questions
+		check := WithQuestions(t.Context(), &q, 10*time.Second, time.Second)
+		ask := func(ctx context.Context, asked int64) {
+			t.Helper()
+			ctx, cancel := Extra(ctx, time.Minute)
+			defer cancel()
+			if got, err := c.question(ctx, "box", accounts); err != nil || got != "box "+accounts || int64(c.asked.Load()) != asked {
+				t.Errorf("%q, %v, asked %d times, want %d", got, err, c.asked.Load(), asked)
+			}
+		}
+		ask(check, 1)
+		synctest.Sleep(time.Second)
+		ask(check, 1)
+		Owe(check)
+		ask(NextStep(check, time.Second, time.Second), 1)
+		ask(WithQuestions(t.Context(), &q, 10*time.Second, time.Second), 2)
+	})
+}
+
 // A computer that does not answer takes the check's time, whatever is asked, and is named. After that every other
 // computer still gets a moment, so one that is well does not look silent. What comes later is there for the next check.
 func TestTheCheckEndsInItsTime(t *testing.T) {

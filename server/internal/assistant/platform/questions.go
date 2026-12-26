@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -38,7 +39,7 @@ const (
 // timed: a check waits for the answer no longer than its time. Any other question, such as one to the hub or a real
 // request to a model, keeps its own limit and is not kept.
 func timed(method string) bool {
-	if shared(method) || method == assistantwire.DeviceClaudeSettings || method == "launchers.own_service" || method == assistantwire.AgyProfilesListRPC {
+	if shared(method) || method == assistantwire.DeviceClaudeSettings || method == "launchers.own_service" {
 		return true
 	}
 	area, _, _ := strings.Cut(strings.TrimPrefix(method, "task."), ".")
@@ -55,8 +56,13 @@ func shared(method string) bool {
 	case assistantwire.DeviceLaunchersList, assistantwire.DeviceLaunchersModels, "worktree.status", "workspace.resolve", nodeproto.MethodWorkspaceScratchPrepare:
 		return true
 	}
-	return false
+	return ofOneCheck(method)
 }
+
+// ofOneCheck: the answer serves the check that asked for it and what follows in the same request (NextStep), and the next
+// check asks again. Which accounts of Antigravity there are decides where a task starts, and what a card is confirmed for is
+// what really starts: so whoever looks at a task once more, with no time left to ask, goes by the same accounts.
+func ofOneCheck(method string) bool { return method == assistantwire.AgyProfilesListRPC }
 
 type question struct {
 	done chan struct{} // closed with raw and err set
@@ -67,6 +73,7 @@ type question struct {
 
 // checkClock is one check's time: it waits for computers until end, and for answers it can do without for extra in all.
 type checkClock struct {
+	check int64 // names the check, also in what follows it (NextStep)
 	end   time.Time
 	extra time.Duration
 
@@ -76,6 +83,8 @@ type checkClock struct {
 	missed   []string // computers that did not say in time something that the check needs
 	passed   []string // those among them that get no more time (PassOver)
 }
+
+var checks atomic.Int64
 
 type (
 	questionsKey struct{}
@@ -89,7 +98,7 @@ type (
 // WithQuestions is ctx for a check that asks through q and waits for computers until limit is over, and for answers it
 // can do without (Extra) no longer than extra in all. The context itself goes on: only the waiting ends (InTime).
 func WithQuestions(ctx context.Context, q *Questions, limit, extra time.Duration) context.Context {
-	return context.WithValue(context.WithValue(ctx, questionsKey{}, q), clockKey{}, &checkClock{end: time.Now().Add(limit), extra: extra})
+	return context.WithValue(context.WithValue(ctx, questionsKey{}, q), clockKey{}, &checkClock{check: checks.Add(1), end: time.Now().Add(limit), extra: extra})
 }
 
 // NextStep is ctx for what follows a check in the same request, with a clock of its own. An extra answer that the check
@@ -101,7 +110,7 @@ func NextStep(ctx context.Context, limit, extra time.Duration) context.Context {
 	if Owed(ctx) {
 		extra = 0
 	}
-	return context.WithValue(ctx, clockKey{}, &checkClock{end: time.Now().Add(limit), extra: extra})
+	return context.WithValue(ctx, clockKey{}, &checkClock{check: clockOf(ctx).check, end: time.Now().Add(limit), extra: extra})
 }
 
 func clockOf(ctx context.Context) *checkClock {
@@ -313,6 +322,9 @@ func Ask(ctx context.Context, machine, method string, params, out any, ask func(
 
 func questionKey(ctx context.Context, machine, method string, body []byte) string {
 	revision, _ := ctx.Value(revisionKey{}).(string)
+	if c := clockOf(ctx); c != nil && ofOneCheck(method) {
+		revision += "\x00" + strconv.FormatInt(c.check, 10)
+	}
 	return machine + "\x00" + method + "\x00" + string(body) + "\x00" + revision
 }
 

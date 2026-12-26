@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -436,9 +437,10 @@ func (c *Component) refreshExpiredGatewayCatalog(ctx context.Context, l StoredLa
 		time.Since(l.GatewayCatalog.SyncedAt) < gatewayCatalogTTL {
 		return l
 	}
-	wait, cancel := context.WithTimeout(ctx, gatewaySyncTimeout+time.Second)
+	wait, cancel := platform.Extra(ctx, gatewaySyncTimeout+time.Second)
 	defer cancel()
 	refreshed, _ := c.gatewayModelSnapshot(wait, l, true, false)
+	cutShort(ctx, wait)
 	return refreshed
 }
 

@@ -3,6 +3,9 @@ package integration_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -10,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/models/headroom"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -19,6 +23,7 @@ type lateModels struct {
 	*slowRepoHub
 	lock  sync.Mutex
 	first time.Time // when it was asked for them
+	began []string  // the launchers of the sessions that it started, each with its permission mode
 }
 
 const (
@@ -40,24 +45,53 @@ func (h *lateModels) DeviceCall(ctx context.Context, call assistant.DeviceCall) 
 			return nil, ctx.Err()
 		}
 	}
+	if call.Method == assistant.DeviceSessionStart || call.Method == "session.create" {
+		var in struct {
+			Launcher string `json:"launcher"`
+			Mode     string `json:"permission_mode"`
+		}
+		_ = json.Unmarshal(call.Params, &in)
+		h.lock.Lock()
+		h.began = append(h.began, in.Launcher+" "+in.Mode)
+		h.lock.Unlock()
+	}
 	return h.slowRepoHub.DeviceCall(ctx, call)
 }
 
-// silentUsage has a computer that never says how much of an account is used: a read of the usage lasts as long as its caller lets it.
-type silentUsage struct {
-	*intTestDevices
-	hub   *lateModels
-	mu    sync.Mutex
-	ended []time.Duration // of each read: how long after the first question for the models
-	waits []time.Duration
-	asked []string // directly, past the hub
+func (h *lateModels) started() []string {
+	h.lock.Lock()
+	defer h.lock.Unlock()
+	return slices.Clone(h.began)
 }
 
-func (d *silentUsage) wait(ctx context.Context) {
+// silentUsage has a computer that never says how much of an account is used, or only after a while: until then a read of
+// the usage lasts as long as its caller lets it.
+type silentUsage struct {
+	*intTestDevices
+	accounts []proto.UsageAccount
+	after    time.Duration // since the first question; 0: never
+	hub      *lateModels
+	mu       sync.Mutex
+	ended    []time.Duration // of each read: how long after the first question for the models
+	waits    []time.Duration
+	asked    []string // directly, past the hub
+}
+
+func (d *silentUsage) wait(ctx context.Context) (said []proto.UsageAccount) {
 	began := time.Now()
+	answer := time.After(20 * time.Second)
+	if d.after > 0 {
+		d.hub.lock.Lock()
+		if d.hub.first.IsZero() {
+			d.hub.first = began
+		}
+		answer = time.After(time.Until(d.hub.first.Add(d.after)))
+		d.hub.lock.Unlock()
+	}
 	select {
 	case <-ctx.Done():
-	case <-time.After(8 * time.Second):
+	case <-answer:
+		said = d.accounts
 	}
 	d.hub.lock.Lock()
 	since := time.Since(d.hub.first)
@@ -65,11 +99,11 @@ func (d *silentUsage) wait(ctx context.Context) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.ended, d.waits = append(d.ended, since), append(d.waits, time.Since(began))
+	return said
 }
 
 func (d *silentUsage) UsageAccounts(ctx context.Context) []proto.UsageAccount {
-	d.wait(ctx)
-	return nil
+	return d.wait(ctx)
 }
 
 func (d *silentUsage) CapacitySnapshot(ctx context.Context) proto.CapacitySnapshot {
@@ -142,5 +176,79 @@ func TestTheUsageGetsWhatTheModelsLeft(t *testing.T) {
 		if end > cardExtra+300*time.Millisecond {
 			t.Errorf("read %d of the usage ended %s after the models were asked for, not within %s", i, end, cardExtra)
 		}
+	}
+}
+
+// used is the account that l starts with on its computer, and how much of it is used for the next two days.
+func used(l proto.Launcher, percent float64) proto.UsageAccount {
+	now, reset := time.Now(), time.Now().Add(48*time.Hour)
+	return proto.UsageAccount{Provider: l.Agent, Name: l.Name, Local: true, Origin: "low-disk/source/" + headroom.LocalQuotaSource(l.Agent, l), SampledAt: now,
+		Windows: []proto.UsageWindow{{Label: "7d", WindowMinutes: 10080, UsedPercent: percent, ResetsAt: &reset}}}
+}
+
+// What a card goes on without, a start does not. The card shows Codex, because it does not know yet that its account has
+// nothing left. When that comes while Start checks once more, Start is refused and the card shows Claude. When it comes
+// later, the task waits for it before anything starts. It never starts with the account that is used up, and not with
+// another launcher than the one that was confirmed either: nothing starts, and the task says why.
+func TestAStartKnowsTheUsage(t *testing.T) {
+	both := []models.TierCandidate{{Launcher: "codex", Model: "gpt-6"}, {Launcher: "claude", Model: "opus"}}
+	for name, tc := range map[string]struct {
+		after      time.Duration
+		candidates []models.TierCandidate
+		refused    bool
+		want       []string
+		says       string // the task, when nothing starts
+	}{
+		"it comes while Start checks": {4 * time.Second, both, true, []string{"claude bypassPermissions"}, ""},
+		"it comes later":              {12 * time.Second, both, false, nil, "Review the task before confirming again"},
+		"and nothing else is there":   {12 * time.Second, both[:1], false, nil, "No configured account is available"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			c := newSlowCard(t, "", folders{repos: true, link: "/data/real"}, 0, map[string]any{"launcher": nil, "tier": "dev", "role": "worker"})
+			modes := proto.PermissionModeSetOf(proto.ModeDefault, proto.ModeBypass)
+			c.hub.mu.Lock()
+			codex := proto.Launcher{Name: "codex", Agent: "codex", Source: "zshrc", PermissionModes: modes, QuotaScope: "codex:one"}
+			claude := proto.Launcher{Name: "claude", Agent: "claude", Source: "zshrc", PermissionModes: modes, QuotaScope: "claude:two"}
+			c.hub.launchers["low-disk"] = []proto.Launcher{codex, claude}
+			c.hub.mu.Unlock()
+			hub := &lateModels{slowRepoHub: c.hub}
+			usage := &silentUsage{intTestDevices: newIntTestDevices(c.hub.intTestHub), hub: hub, after: tc.after, accounts: []proto.UsageAccount{used(codex, 100), used(claude, 5)}}
+			c.serve(hub, usage, map[string]any{
+				models.ModelProfilesKey: models.ModelProfiles{Profiles: []models.ModelProfile{{ID: "work", Name: "Work", DefaultRole: "dev", Tiers: map[string]models.ModelTier{
+					"dev": {Candidates: tc.candidates, CandidatePolicy: models.CandidatePolicyOrdered},
+				}}}},
+				models.ModelProfileStateKey: models.ModelProfileState{Active: "work"},
+			})
+			if c.look(); !strings.Contains(string(c.permissions), `"launcher":"codex"`) {
+				t.Fatalf("the card: %s", c.said)
+			}
+			if tc.refused {
+				c.start(http.StatusConflict)
+				if c.look(); !strings.Contains(string(c.permissions), `"launcher":"claude"`) {
+					t.Errorf("the new card: %s", c.said)
+				}
+			}
+			c.start(http.StatusOK)
+			said := func() string {
+				row, err := c.store.TaskPlan(t.Context(), "plan_slow")
+				var tasks []struct {
+					Error string `json:"error"`
+				}
+				if err != nil || json.Unmarshal(row.Tasks, &tasks) != nil || len(tasks) != 1 {
+					t.Fatalf("the plan: %+v, %v", row, err)
+				}
+				return tasks[0].Error
+			}
+			for deadline := time.Now().Add(20 * time.Second); len(hub.started()) == 0 && said() == "" && time.Now().Before(deadline); {
+				time.Sleep(50 * time.Millisecond)
+			}
+			if got := hub.started(); fmt.Sprint(got) != fmt.Sprint(tc.want) || !strings.Contains(said(), tc.says) {
+				t.Errorf("started %v, want %v; the task says %q", got, tc.want, said())
+			}
+			usage.mu.Lock()
+			defer usage.mu.Unlock()
+			t.Logf("started %v; the task says %q; the usage was read for %v", hub.started(), said(), usage.waits)
+		})
 	}
 }

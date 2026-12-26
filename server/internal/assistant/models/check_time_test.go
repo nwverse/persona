@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/launcherlist"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -160,18 +161,35 @@ func TestACheckDoesNotForgetAnOwnService(t *testing.T) {
 }
 
 // silentUsage is a device layer whose reads of the usage, and questions to a computer, end only with their caller's time.
-type silentUsage struct{ DeviceLayer }
+type silentUsage struct {
+	DeviceLayer
+	accounts *int // how often it was asked for the accounts of Antigravity, which it knows; nil: it does not say
+}
 
-type silentUsageHost struct{ *roleLaunchTestHost }
+type silentUsageHost struct {
+	*roleLaunchTestHost
+	computer silentUsage
+}
 
-func (silentUsageHost) DeviceLayer() DeviceLayer { return silentUsage{} }
+func (h silentUsageHost) DeviceLayer() DeviceLayer { return h.computer }
+
+func (silentUsage) Canonical(id string) string                     { return id }
+func (silentUsage) Has(string) bool                                { return true }
+func (silentUsage) Summary(string) (devices.Summary, bool)         { return devices.Summary{}, false }
+func (silentUsage) ConnectedAt(string) time.Time                   { return time.Time{} }
+func (silentUsage) UsageGatewayAccounts() proto.GatewayAccounts    { return proto.GatewayAccounts{} }
+func (silentUsage) UsageGatewaySourceForURL(string) (string, bool) { return "", false }
 
 func (silentUsage) UsageAccounts(ctx context.Context) []proto.UsageAccount {
 	<-ctx.Done()
 	return nil
 }
 
-func (silentUsage) CallNode(ctx context.Context, _, _ string, _ json.RawMessage) (json.RawMessage, error) {
+func (s silentUsage) CallNode(ctx context.Context, _, _ string, _ json.RawMessage) (json.RawMessage, error) {
+	if s.accounts != nil {
+		*s.accounts++
+		return json.Marshal(assistantwire.AgyProfiles{PoolMode: assistantwire.AgyPoolPooled, Profiles: []assistantwire.AgyProfileView{{Launcher: "agy@one"}, {Launcher: "agy@two"}}})
+	}
 	<-ctx.Done()
 	return nil, ctx.Err()
 }
@@ -182,13 +200,16 @@ func (silentUsage) CapacitySnapshot(ctx context.Context) proto.CapacitySnapshot 
 }
 
 // Everything that a check can do without shares one time for it, however it is asked for. What the questions before have
-// left is all that the first one waits for, and the next ones wait no more. The check says that an answer is owed.
+// left is all that the first one waits for, and the next ones wait no more.
 func TestTheUsageGetsWhatIsLeftOfACheck(t *testing.T) {
 	const extra, left = 2 * time.Second, 50 * time.Millisecond
 	for name, read := range map[string]func(c *Component, ctx context.Context){
 		"the accounts": func(c *Component, ctx context.Context) { c.UsageAccounts(ctx) },
 		"the capacity": func(c *Component, ctx context.Context) { c.CapacitySnapshot(ctx) },
 		"a full pool":  func(c *Component, ctx context.Context) { c.CapacityNote(ctx, "claude") },
+		"a launcher with backups": func(c *Component, ctx context.Context) {
+			_, _, _ = c.resolveFallbackLauncherBinding(ctx, PurposeAgent, "", assistantwire.ModelBinding{Provider: "launcher.auto"})
+		},
 		"which accounts of Antigravity there are": func(c *Component, ctx context.Context) { c.AgyProfiles(ctx, "box") },
 		"the best account of Antigravity": func(c *Component, ctx context.Context) {
 			c.RankAgyAccounts(ctx, "box", "", assistantwire.AgyProfiles{}, []string{"agy"})
@@ -196,7 +217,10 @@ func TestTheUsageGetsWhatIsLeftOfACheck(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, inner := newRoleLaunchComponent(t)
-			c := New(silentUsageHost{inner})
+			if err := inner.MemStore().PutSetting(t.Context(), LaunchersManagedKey, []StoredLauncher{{ManagedLauncher: proto.ManagedLauncher{Name: "auto", Kind: proto.KindFallback}}}); err != nil {
+				t.Fatal(err)
+			}
+			c := New(silentUsageHost{roleLaunchTestHost: inner})
 			synctest.Test(t, func(t *testing.T) {
 				var q platform.Questions
 				check := platform.WithQuestions(t.Context(), &q, time.Minute, extra)
@@ -214,6 +238,159 @@ func TestTheUsageGetsWhatIsLeftOfACheck(t *testing.T) {
 					t.Errorf("owed %t, unanswered %v", platform.Owed(check), platform.Unanswered(check))
 				}
 				time.Sleep(time.Minute) // the question ends behind
+			})
+		})
+	}
+}
+
+// A check looks at a task several times, and a silent computer's usage may take all the time after the first look. The later
+// looks, and what follows the check, go by the same accounts of Antigravity as the first, so that what the card shows is
+// what is confirmed.
+func TestACheckKeepsTheAccounts(t *testing.T) {
+	_, inner := newRoleLaunchComponent(t)
+	asked := 0
+	c := New(silentUsageHost{inner, silentUsage{accounts: &asked}})
+	synctest.Test(t, func(t *testing.T) {
+		var q platform.Questions
+		check := platform.WithQuestions(t.Context(), &q, 10*time.Second, 2*time.Second)
+		look := func(ctx context.Context, want int) {
+			t.Helper()
+			if got := c.AgyProfiles(ctx, "box"); got.PoolMode != assistantwire.AgyPoolPooled || asked != want {
+				t.Errorf("%+v after %d questions, want %d", got, asked, want)
+			}
+		}
+		look(check, 1)
+		c.UsageAccounts(check)
+		look(check, 1)
+		platform.Owe(check)
+		look(platform.NextStep(check, 10*time.Second, 6*time.Second), 1)
+		look(platform.WithQuestions(t.Context(), &q, 10*time.Second, 2*time.Second), 2)
+		look(t.Context(), 3)
+	})
+}
+
+// late is a host with a computer that does not answer some questions, and with extensions that hang.
+type late struct {
+	*inACheck
+	computer silentUsage
+	hangs    bool
+}
+
+func (h *late) DeviceLayer() DeviceLayer { return h.computer }
+
+func (h *late) AppCall(ctx context.Context, _, _ string, _, _ any) error {
+	if !h.hangs {
+		return nil
+	}
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+// What a check of a Start card can do without never holds it for longer than the time that is left for all of that, names
+// no computer as silent, and leaves nothing half read for others.
+func TestACheckGoesOnWithout(t *testing.T) {
+	const extra, left = 2 * time.Second, 50 * time.Millisecond
+	gateway := StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "gate", BaseURL: "https://gateway.example", Model: "old"},
+		GatewayCatalog: &gatewayModelCatalog{SyncedAt: time.Unix(1, 0), Models: []proto.ProviderModel{{ID: "old"}}}}
+	for name, tc := range map[string]struct {
+		silent func(device, method string) bool
+		hangs  bool
+		before func(c *Component)
+		read   func(t *testing.T, c *Component, ctx context.Context)
+		settle bool // the card says that it is not settled
+		after  func(t *testing.T, c *Component)
+	}{
+		"the default model of an Antigravity account": {
+			silent: func(_, method string) bool { return method == assistantwire.DeviceLaunchersModels },
+			read:   func(_ *testing.T, c *Component, ctx context.Context) { c.pooledAgyLauncher(ctx, "box", "agy@one", "") },
+			settle: true,
+		},
+		"the models that a quota record is about": {
+			silent: func(_, method string) bool { return method == assistantwire.DeviceLaunchersModels },
+			read:   func(_ *testing.T, c *Component, ctx context.Context) { _, _ = c.quotaModels(ctx, "box", "agy") },
+			settle: true,
+		},
+		"a launcher's models, with an extension that hangs": {
+			hangs: true,
+			before: func(c *Component) {
+				c.CacheLauncherModelRows(context.Background(), "box", "claude", []proto.AgentModel{{ID: "opus"}, {ID: "added"}})
+			},
+			read: func(t *testing.T, c *Component, ctx context.Context) {
+				if set := c.LauncherModelSet(ctx, "box", "claude"); set != nil {
+					t.Errorf("a list that may lack models: %v", set)
+				}
+				if rows := c.cachedLauncherModelRows(ctx, "box", "claude"); len(rows) != 2 {
+					t.Errorf("what was kept before: %+v", rows)
+				}
+			},
+			settle: true,
+			after: func(t *testing.T, c *Component) {
+				if set := c.LauncherModelSet(t.Context(), "box", "claude"); !set["opus"] {
+					t.Errorf("the next reader: %v", set)
+				}
+			},
+		},
+		"a gateway's list that is out of date": {
+			before: func(c *Component) {
+				c.gatewayModels.byName = map[string]*gatewayModelRefresh{"gate": {done: make(chan struct{}), state: gatewaySyncing}}
+			},
+			read: func(t *testing.T, c *Component, ctx context.Context) {
+				if l := c.refreshExpiredGatewayCatalog(ctx, gateway); l.GatewayCatalog != gateway.GatewayCatalog {
+					t.Error("another list")
+				}
+			},
+			settle: true,
+		},
+		"every computer's launchers, after a restart": {
+			silent: func(device, _ string) bool { return device == "slow" },
+			before: func(c *Component) { c.models.Zshrc = nil },
+			read: func(t *testing.T, c *Component, ctx context.Context) {
+				rows := c.ZshrcLaunchers(ctx, false)
+				if len(rows) != 2 || c.launchersWarm() {
+					t.Errorf("%+v, kept for others: %t", rows, c.launchersWarm())
+				}
+			},
+			settle: true,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, inner := newRoleLaunchComponent(t, proto.Launcher{Name: "agy@one", Agent: "agy", Source: "zshrc"})
+			inner.SetDevices(assistantwire.Device{ID: "box", Name: "box", Online: true, Reachable: true}, assistantwire.Device{ID: "slow", Name: "slow", Online: true, Reachable: true})
+			inner.HandleCalls(func(ctx context.Context, device, method string, _ any) (any, error) {
+				if tc.silent != nil && tc.silent(device, method) {
+					<-ctx.Done()
+					return nil, ctx.Err()
+				}
+				if method == assistantwire.DeviceLaunchersModels {
+					return proto.LauncherModels{Models: []proto.AgentModel{{ID: "opus", Default: true}}}, nil
+				}
+				return map[string]any{"launchers": []proto.Launcher{{Name: "claude", Agent: "claude", Source: "zshrc"}}}, nil
+			})
+			asked := 0
+			h := &late{inACheck: &inACheck{roleLaunchTestHost: inner}, computer: silentUsage{accounts: &asked}, hangs: tc.hangs}
+			c := New(h)
+			c.discoveredAllowAll = true
+			c.models.Zshrc = map[string][]proto.Launcher{"box": {{Name: "claude", Agent: "claude", Source: "zshrc"}, {Name: "codex", Agent: "codex", Source: "zshrc"}, {Name: "agy@one", Agent: "agy", Source: "zshrc"}}}
+			synctest.Test(t, func(t *testing.T) {
+				if tc.before != nil {
+					tc.before(c)
+				}
+				var q platform.Questions
+				check := platform.WithQuestions(t.Context(), &q, time.Minute, extra)
+				platform.ExtraLeft(check)
+				time.Sleep(extra - left) // the questions before
+				start := time.Now()
+				tc.read(t, c, check)
+				if took := time.Since(start); took > left {
+					t.Errorf("it took %s with %s left", took, left)
+				}
+				if silent := platform.Unanswered(check); len(silent) > 0 || platform.Owed(check) != tc.settle {
+					t.Errorf("unanswered %v, owed %t", silent, platform.Owed(check))
+				}
+				time.Sleep(time.Minute) // what was asked ends behind
+				if h.hangs = false; tc.after != nil {
+					tc.after(t, c)
+				}
 			})
 		})
 	}

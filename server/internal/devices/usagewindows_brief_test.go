@@ -54,7 +54,7 @@ func TestABriefUsageRead(t *testing.T) {
 }
 
 // Whoever has little time left gets what is known when that is over, or at once when there is none left, whichever way the
-// usage is read and whatever is known. Without WithBriefUsage a reader has the time it had before.
+// usage is read and whatever is known.
 func TestAReadOfTheUsageEndsInTime(t *testing.T) {
 	kept := []proto.UsageAccount{{Provider: "codex", Name: "kept"}}
 	for state, prepare := range map[string]func(u *usageWindowsHub, now time.Time){

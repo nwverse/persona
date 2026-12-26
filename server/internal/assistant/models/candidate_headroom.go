@@ -187,12 +187,30 @@ func (c *Component) UsageAccounts(ctx context.Context) []proto.UsageAccount {
 // usageInTime is ctx for a read of the usage windows, which asks every computer. A check goes on without what a slow one
 // has not said: the read gets what is left of the time for all that the check can do without.
 func usageInTime(ctx context.Context) (context.Context, context.CancelFunc) {
-	left, checking := platform.ExtraLeft(ctx)
-	if !checking {
+	if !platform.InCheck(ctx) {
 		return ctx, func() {}
 	}
-	brief, cancel := context.WithTimeout(ctx, left)
+	brief, cancel := inExtraTime(ctx)
 	return devices.WithBriefUsage(brief, func() { platform.Owe(ctx) }), cancel
+}
+
+// inExtraTime is ctx for anything else that a check can do without: what is left of the time for all of that. Outside a
+// check it is ctx itself.
+func inExtraTime(ctx context.Context) (context.Context, context.CancelFunc) {
+	if left, checking := platform.ExtraLeft(ctx); checking {
+		return platform.Extra(ctx, left)
+	}
+	return ctx, func() {}
+}
+
+// cutShort: a check went on before read, its context for an extra answer, had it all. What came is not kept for others,
+// and the card says that it is not settled.
+func cutShort(ctx, read context.Context) bool {
+	if !platform.InCheck(ctx) || read.Err() == nil {
+		return false
+	}
+	platform.Owe(ctx)
+	return true
 }
 
 // CandidateHeadroomAt is the headroom of launcher + model on machine, given the accounts read once for a dispatch. The

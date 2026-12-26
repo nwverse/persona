@@ -785,7 +785,7 @@ func (s *Component) LauncherModelSet(ctx context.Context, machine, launcher stri
 	cctx, cancel := platform.Extra(ctx, 10*time.Second)
 	defer cancel()
 	res, err := s.AskLauncherModels(cctx, machine, launcher, false)
-	if err != nil {
+	if err != nil || cutShort(ctx, cctx) { // an extension that adds models may have been left out
 		return nil
 	}
 	set := map[string]bool{}
@@ -954,7 +954,9 @@ func (s *Component) AskLauncherModels(ctx context.Context, machine, name string,
 			}
 		}
 	}
-	s.cacheLauncherModelRows(ctx, machine, name, res.Models, started)
+	if !platform.InCheck(ctx) || ctx.Err() == nil { // a check may have gone on before every extension had answered
+		s.cacheLauncherModelRows(ctx, machine, name, res.Models, started)
+	}
 	s.cacheLauncherLocalDefault(ctx, machine, name, res.Agent, res.LocalDefault)
 	return res, nil
 }

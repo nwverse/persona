@@ -288,7 +288,9 @@ func (c *Component) pooledAgyLauncher(ctx context.Context, machine, launcher, mo
 		return "", ""
 	}
 	if model == "" {
-		rows, err := c.LauncherModelRows(ctx, machine, launcher, false)
+		extra, cancel := inExtraTime(ctx)
+		rows, err := c.LauncherModelRows(extra, machine, launcher, false)
+		cancel()
 		if err != nil {
 			return "", ""
 		}
