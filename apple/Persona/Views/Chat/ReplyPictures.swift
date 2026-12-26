@@ -389,13 +389,15 @@ struct LoneFormula: View {
     let tex: String
     @Environment(\.dynamicTypeSize) private var textSize
     @State private var drawn: UIImage?
+    /// `drawn` for a line of text, made once with it: that can take drawing it again (`InlineFormula.lineImage`).
+    @State private var inLine: Image?
 
     var body: some View {
         let points = RenderedText.points
         Group {
             if let image = drawn ?? MarkdownRenderer.shared.cached(.inlineMath, tex, dark: false, points: points) {
                 ViewThatFits(in: .horizontal) {
-                    Text(InlineFormula.lineImage(image, points: points)) // on the line's baseline, as `formulaBaselines` sets it
+                    Text(inLine ?? InlineFormula.lineImage(image, points: points)) // on the line's baseline, as `formulaBaselines` sets it
                     // Wider than its column it would run over the next one's words: smaller, and where that is too small to read
                     // its source, which goes over several lines.
                     ForEach([0.8, 0.65], id: \.self) { scale in
@@ -410,7 +412,10 @@ struct LoneFormula: View {
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(tex)
-        .task(id: "\(points) \(textSize) " + tex) { drawn = try? await MarkdownRenderer.shared.image(.inlineMath, tex, dark: false, points: points, cancellable: true) }
+        .task(id: "\(points) \(textSize) " + tex) {
+            let image = try? await MarkdownRenderer.shared.image(.inlineMath, tex, dark: false, points: points, cancellable: true)
+            (drawn, inLine) = (image, image.map { InlineFormula.lineImage($0, points: points) })
+        }
     }
 }
 

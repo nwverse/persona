@@ -48,7 +48,7 @@ public nonisolated enum MathMarkdown {
             let read = blocks.read(line, inTable: inTable)
             if let end = written {
                 if let goesOn {
-                    if goesOn == end { written = nil }
+                    if goesOn.hasPrefix(end) { written = nil } // `$$.` ends it too
                     out.append(line)
                     continue
                 }
@@ -158,7 +158,7 @@ public nonisolated enum MathMarkdown {
                     if c[j] == "\\" { j += 2; continue }
                     if c[j] == "$" {
                         let afterDigit = j + 1 < c.count && c[j + 1].isNumber
-                        if !c[j - 1].isWhitespace, !afterDigit, j + 1 >= c.count || c[j + 1] != "$" { close = j }
+                        if !c[j - 1].isWhitespace, !afterDigit, j + 1 >= c.count || c[j + 1] != "$", !isVariable(c, at: j) { close = j }
                         break
                     }
                     j += 1
@@ -172,6 +172,13 @@ public nonisolated enum MathMarkdown {
             i += 1
         }
         return spans
+    }
+
+    /// The `$` at `j` starts a shell variable, it ends no formula: `$HOME/bin:$PATH`, `$FOO/$BAR`, `${A}-${B}`. A name comes right after it, and
+    /// what is before it is no end of a formula.
+    private static func isVariable(_ c: [Character], at j: Int) -> Bool {
+        guard j + 1 < c.count, c[j + 1].isASCII, c[j + 1].isLetter || c[j + 1] == "_" || c[j + 1] == "{" else { return false }
+        return "/:;,.-=@\"".contains(c[j - 1])
     }
 
     /// A formula has no Chinese or Japanese words in it (outside `\text{…}`): between 「$10 一个月：」 and the next `$`
@@ -227,9 +234,10 @@ public nonisolated enum MathMarkdown {
             if inHTML, kept == open.count { return (.code, at.rest) }
             inHTML = false
             var opened: [Container] = []
-            while at.indent < 4, let next = at.opens(interrupting: inParagraph && kept == open.count && opened.isEmpty) { opened.append(next) }
+            // The parser takes no list marker past the hundredth on a line either: each looks at the whole of what is left.
+            while at.indent < 4, let next = at.opens(interrupting: inParagraph && kept == open.count && opened.isEmpty, mayList: opened.count < 100) { opened.append(next) }
             let text = at.rest, stays = kept == open.count && opened.isEmpty
-            let ends = at.indent < 4 && (AnswerParts.atxLevel(text) != nil || isRule(text) || MarkdownFence.opening(text) != nil
+            let ends = at.indent < 4 && (AnswerParts.atxLevel(text) != nil || Self.isRule(text) || MarkdownFence.opening(text) != nil
                 || startsHTML(text) || inParagraph && stays && isUnderline(text))
             if inParagraph, opened.isEmpty, !ends {
                 // The parser keeps the indent of a line outside the paragraph's quote or item, and reads it as a cell.
@@ -292,7 +300,10 @@ public nonisolated enum MathMarkdown {
             return inParagraph && next.kind == .paragraph && after.open == open ? next.text : nil
         }
 
-        private func isRule(_ text: String) -> Bool { "-*_".contains(text.first ?? " ") && AnswerParts.isThematicBreak(text) }
+        private static func isRule(_ text: String) -> Bool {
+            guard let mark = text.first, "-*_".contains(mark), text.allSatisfy({ $0 == mark || $0 == " " || $0 == "\t" }) else { return false }
+            return AnswerParts.isThematicBreak(text)
+        }
 
         /// The line under a heading.
         private func isUnderline(_ text: String) -> Bool { text.first.map { c in "=-".contains(c) && text.allSatisfy { $0 == c } } ?? false }
@@ -366,16 +377,17 @@ public nonisolated enum MathMarkdown {
 
             /// The quote or list item that starts here. `interrupting`: over a paragraph, which only an item with text in it ends,
             /// and a number only when it is 1.
-            mutating func opens(interrupting: Bool) -> Container? {
+            mutating func opens(interrupting: Bool, mayList: Bool) -> Container? {
                 if left.first == ">" {
                     pass(1)
                     indent = max(0, indent - 1)
                     return .quote
                 }
+                guard mayList else { return nil }
                 let digits = left.prefix { $0.isASCII && $0.isNumber }
                 guard let first = left.first, "-*+".contains(first) || !digits.isEmpty else { return nil }
-                let bare = digits.isEmpty && left.dropFirst().isEmpty // a mark and nothing after it
-                guard let content = bare ? "" : CJKEmphasis.listContent(rest), !AnswerParts.isThematicBreak(rest) else { return nil }
+                let bare = digits.isEmpty && left.dropFirst().allSatisfy { $0 == " " || $0 == "\t" } // a mark and nothing after it
+                guard let content = bare ? "" : CJKEmphasis.listContent(rest), !Blocks.isRule(rest) else { return nil }
                 if interrupting, content.isEmpty || !digits.isEmpty && Int(digits) != 1 { return nil }
                 let before = indent, marker = digits.count + 1
                 pass(marker)

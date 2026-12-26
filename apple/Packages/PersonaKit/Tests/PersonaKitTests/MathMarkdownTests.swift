@@ -66,8 +66,27 @@ struct MathMarkdownTests {
         #expect(MathMarkdown.rewrite("| a | b |\n|---|---|\n| $p\\|q$ | c |") == "| a | b |\n|---|---|\n| \(img("p\\|q")) | c |")
     }
 
+    /// Two shell variables in a line are no formula, in a list item's own code block too, which many write with four spaces where the
+    /// parser wants more and reads text.
+    @Test func shellVariablesAreNoFormula() {
+        for text in ["1. Add this:\n\n    export PATH=$HOME/bin:$PATH", "- Set\n    - $FOO/$BAR", "cp $SRC/a.txt,$DST", "say \"$A\"$B", "${A}-${B}", "$user@$host:$port"] {
+            #expect(MathMarkdown.rewrite(text) == text)
+        }
+        for tex in ["n", "x_1", "f(x)", "a/b"] { #expect(MathMarkdown.rewrite("the $\(tex)$th one").contains(MathMarkdown.scheme)) }
+    }
+
+    /// Thousands of list markers on one line: the parser stops at a hundred.
+    @Test func manyMarkersOnALineTakeNoTime() {
+        let line = String(repeating: "- ", count: 10_000) + "$x$", start = ContinuousClock.now
+        #expect(MathMarkdown.rewrite(line).contains(MathMarkdown.scheme))
+        #expect(MathMarkdown.rewrite(String(repeating: "> ", count: 10_000) + "$x$").contains(MathMarkdown.scheme))
+        #expect(ContinuousClock.now - start < .seconds(5))
+        #expect(MathMarkdown.rewrite("- \n      a $x$") == "- \n      a $x$", "an item with nothing in it but a space")
+        #expect(MathMarkdown.rewrite("> $$\n> x\n> $$.\n> where $m$ is mass").contains(MathMarkdown.scheme))
+    }
+
     /// A table under a list item's text or in a quote: the parser takes a paragraph's line wherever it stands, a delimiter row
-    /// only in the paragraph's own item and quote. Each of these was put to cmark-gfm, as were 250,000 random documents.
+    /// only in the paragraph's own item and quote. Each of these was put to cmark-gfm, as were thousands of random documents.
     @Test func aTableIsWhereTheParserSeesOne() {
         let row = "| $p|q$ | c |"
         for text in ["- note\n| a | b |\n|---|---|\n" + row, "> note\n| a | b |\n|---|---|\n" + row, "- note\n" + row + "\n|---|---|---|",
