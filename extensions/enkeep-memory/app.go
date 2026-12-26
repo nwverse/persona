@@ -250,8 +250,9 @@ type app struct {
 	recallBuildSnapSeq    uint64
 	recallBuildDeltaGen   uint64
 	recallBuildMemGen     uint64
-	recallBuildDone       chan struct{} // closed when the active background builder exits
-	recallBuildFallback   *store.State  // optional state for publish callers when Live snapshot is absent
+	recallBuildCancel     context.CancelFunc // cancels active background builder on Close
+	recallBuildDone       chan struct{}      // closed when the active background builder exits
+	recallBuildFallback   *store.State       // optional state for publish callers when Live snapshot is absent
 	recallDerived         atomic.Pointer[recallSnapshotDerived]
 	recallRestoredToolMu  sync.Mutex
 	recallRestoredToolIDs []string // bounded FIFO of recently restored/confirmed entry IDs for tool_error before index rebuild
@@ -274,6 +275,7 @@ type app struct {
 	onBeforeStoreRecallIndex   func()
 	onBeforeStoreRecallDerived func()
 	onRecallIndexBuildStart    func()
+	onRecallIndexBuildStartCtx func(context.Context)
 	convergeAfterStartupFn     func()
 	stateSplitMigrateOpts      func() store.SplitMigrateOptions
 	// Async first-time split migration lifecycle: decoupled from init() readiness so cold starts never
@@ -491,14 +493,15 @@ func (a *app) init(ctx context.Context, in *ext.Init, hub *ext.Hub) (map[string]
 	}
 	a.c.Publish()
 	st.Unlock()
-	// Proactively build the unified recall hot projection in the background at
-	// startup instead of waiting for the first memory.recall RPC or the debounced
-	// publish refresh worker.
-	a.scheduleRecallIndexBuild()
 	// The initial snapshot/portrait/ledger loading above only warms local state. Enable hub invalidation after
 	// the first publish, once initialize is about to return and the hub has attached the child process; a slow
 	// cold start must not send a redundant memory.changed before that handshake completes.
 	a.memoryNotify.enable(hub)
+	// Proactively build the unified recall hot projection in the background at
+	// startup instead of waiting for the first memory.recall RPC or the debounced
+	// publish refresh worker. Started after memoryNotify.enable so a fast initial
+	// build cannot drop its readiness notification.
+	a.scheduleRecallIndexBuild()
 	if !deferSplitMigration {
 		memguard.Reclaim("startup")
 	}
@@ -707,7 +710,12 @@ func (a *app) Close() {
 		a.recallBuildMu.Lock()
 		a.recallBuildClosed = true
 		a.recallBuildPending = false
+		cancelRecallBuild := a.recallBuildCancel
+		a.recallBuildCancel = nil
 		a.recallBuildMu.Unlock()
+		if cancelRecallBuild != nil {
+			cancelRecallBuild()
+		}
 
 		a.forgetMu.Lock()
 		if a.forgetTimer != nil {

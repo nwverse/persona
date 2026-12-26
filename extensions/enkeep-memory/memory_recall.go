@@ -398,8 +398,14 @@ func (a *app) storeRecallIndex(idx *memsrc.RecallIndex, snapSeq, deltaGen, build
 	} else {
 		shouldStore = buildGen >= a.recallIndexBuildGen
 	}
-	firstReady := shouldStore && cur == nil
+	var prevFP, nextFP string
 	if shouldStore {
+		if cur != nil {
+			prevCat := cur.Catalog()
+			prevFP = memsrc.RecallCatalogFingerprint(&prevCat)
+		}
+		nextCat := idx.Catalog()
+		nextFP = memsrc.RecallCatalogFingerprint(&nextCat)
 		a.recallIndex.Store(idx)
 		a.recallIndexSnapSeq = snapSeq
 		a.recallIndexDeltaGen = deltaGen
@@ -410,11 +416,10 @@ func (a *app) storeRecallIndex(idx *memsrc.RecallIndex, snapSeq, deltaGen, build
 		if idx.IncludesSidecars() {
 			a.pruneRestoredToolErrorIDs(snapSeq)
 		}
-		// Emit memory.changed exactly once on the cold-to-ready transition
-		// (nil -> non-nil) so the host refreshes any cached catalog-less
-		// memory.entries batch immediately instead of waiting for CacheFresh.
-		// Subsequent publish swaps do not re-emit on catalog changes.
-		if firstReady {
+		// Single unified notification rule: emit memory.changed whenever the
+		// stored catalog fingerprint changes (including initial nil -> ready,
+		// where prevFP is "" and nextFP is non-empty).
+		if prevFP != nextFP {
 			a.notifyMemoryChanged("recall_index_ready")
 		}
 	}
@@ -544,7 +549,11 @@ func (a *app) buildRecallIndexFromSnapshot() *memsrc.RecallIndex {
 }
 
 func (a *app) buildRecallIndexFromSnapshotWithVersion() (idx *memsrc.RecallIndex, snapSeq, deltaGen, memGen uint64) {
-	if a == nil || a.c == nil || a.c.Live == nil {
+	return a.buildRecallIndexFromSnapshotWithVersionCtx(nil)
+}
+
+func (a *app) buildRecallIndexFromSnapshotWithVersionCtx(ctx context.Context) (idx *memsrc.RecallIndex, snapSeq, deltaGen, memGen uint64) {
+	if a == nil || a.c == nil || a.c.Live == nil || (ctx != nil && ctx.Err() != nil) {
 		return nil, 0, 0, 0
 	}
 	memGen = a.memCacheGeneration()
@@ -561,7 +570,13 @@ func (a *app) buildRecallIndexFromSnapshotWithVersion() (idx *memsrc.RecallIndex
 	if hook := a.onRecallIndexBuildStart; hook != nil {
 		hook()
 	}
-	return buildRecallIndexWithDerived(in, a.recallDerivedFor(in, stancesGen, memGen), opts), snapSeq, deltaGen, memGen
+	if hookCtx := a.onRecallIndexBuildStartCtx; hookCtx != nil {
+		hookCtx(ctx)
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return nil, snapSeq, deltaGen, memGen
+	}
+	return buildRecallIndexWithDerivedCtx(ctx, in, a.recallDerivedFor(in, stancesGen, memGen), opts), snapSeq, deltaGen, memGen
 }
 
 func (a *app) currentRecallBuildVersion() (snapSeq, deltaGen, memGen uint64, ok bool) {
@@ -591,15 +606,15 @@ func (a *app) recallIndexMatchesVersion(snapSeq, deltaGen, memGen uint64) bool {
 // version coalesce onto the single active worker without scheduling duplicate
 // rebuilds; if the snapshot or sidecar generation advances while a build is in
 // flight, recallBuildPending triggers one follow-up pass. Request cancellation
-// never cancels the background worker.
+// never cancels the background worker; Close() cancels it cleanly.
 func (a *app) scheduleRecallIndexBuild() {
 	_ = a.triggerRecallIndexBuild(nil)
 }
 
 // triggerRecallIndexBuild starts or coalesces onto the single-flight background
 // recall index builder and returns a done channel closed when that worker exits
-// (nil if closed or if no snapshot/fallback state is available, or if the
-// requested snapshot version is already stored and no build is running).
+// (nil if closed, if no snapshot/fallback state is available, or if the current
+// snapshot version is already stored with sidecars).
 func (a *app) triggerRecallIndexBuild(fallbackState *store.State) <-chan struct{} {
 	if a == nil {
 		return nil
@@ -608,18 +623,14 @@ func (a *app) triggerRecallIndexBuild(fallbackState *store.State) <-chan struct{
 	if !hasVer && fallbackState == nil {
 		return nil
 	}
-	if fallbackState != nil && hasVer && a.recallIndexMatchesVersion(snapSeq, deltaGen, memGen) {
-		a.recallBuildMu.Lock()
-		done := a.recallBuildDone
-		a.recallBuildMu.Unlock()
-		return done
+	if hasVer && a.recallIndexMatchesVersion(snapSeq, deltaGen, memGen) {
+		return nil
 	}
 
 	a.recallBuildMu.Lock()
-	if a.recallBuildClosed || a.closing.Load() {
-		done := a.recallBuildDone
+	if a.recallBuildClosed {
 		a.recallBuildMu.Unlock()
-		return done
+		return nil
 	}
 	if a.recallBuildRunning {
 		if fallbackState != nil {
@@ -636,6 +647,7 @@ func (a *app) triggerRecallIndexBuild(fallbackState *store.State) <-chan struct{
 		return done
 	}
 	done := make(chan struct{})
+	buildCtx, buildCancel := context.WithCancel(context.Background())
 	a.recallBuildRunning = true
 	a.recallBuildPending = false
 	a.recallBuildSnapSeq = snapSeq
@@ -643,16 +655,18 @@ func (a *app) triggerRecallIndexBuild(fallbackState *store.State) <-chan struct{
 	a.recallBuildMemGen = memGen
 	a.recallBuildHasVer = hasVer
 	a.recallBuildFallback = fallbackState
+	a.recallBuildCancel = buildCancel
 	a.recallBuildDone = done
 	a.recallBuildMu.Unlock()
 
-	go a.runRecallIndexBuilder(done)
+	go a.runRecallIndexBuilder(buildCtx, buildCancel, done)
 	return done
 }
 
-func (a *app) runRecallIndexBuilder(done chan struct{}) {
+func (a *app) runRecallIndexBuilder(ctx context.Context, cancel context.CancelFunc, done chan struct{}) {
 	finished := false
 	defer func() {
+		cancel()
 		if !finished {
 			a.recallBuildMu.Lock()
 			a.recallBuildRunning = false
@@ -660,6 +674,7 @@ func (a *app) runRecallIndexBuilder(done chan struct{}) {
 			a.recallBuildHasVer = false
 			a.recallBuildFallback = nil
 			if a.recallBuildDone == done {
+				a.recallBuildCancel = nil
 				a.recallBuildDone = nil
 			}
 			a.recallBuildMu.Unlock()
@@ -668,13 +683,14 @@ func (a *app) runRecallIndexBuilder(done chan struct{}) {
 	}()
 
 	for {
-		if a.isClosed() {
+		if a.isClosed() || ctx.Err() != nil {
 			a.recallBuildMu.Lock()
 			a.recallBuildRunning = false
 			a.recallBuildPending = false
 			a.recallBuildHasVer = false
 			a.recallBuildFallback = nil
 			if a.recallBuildDone == done {
+				a.recallBuildCancel = nil
 				a.recallBuildDone = nil
 			}
 			finished = true
@@ -694,19 +710,22 @@ func (a *app) runRecallIndexBuilder(done chan struct{}) {
 			a.recallBuildHasVer = true
 			a.recallBuildMu.Unlock()
 		}
-		if built, snapSeq, deltaGen, builtGen := a.buildRecallIndexFromSnapshotWithVersion(); built != nil {
-			a.storeRecallIndex(built, snapSeq, deltaGen, builtGen)
-		} else if fallback != nil {
-			a.rebuildRecallIndexAfterPublish(fallback)
+		if built, snapSeq, deltaGen, builtGen := a.buildRecallIndexFromSnapshotWithVersionCtx(ctx); built != nil {
+			if ctx.Err() == nil && !a.isClosed() {
+				a.storeRecallIndex(built, snapSeq, deltaGen, builtGen)
+			}
+		} else if ctx.Err() == nil && !a.isClosed() && fallback != nil {
+			a.rebuildRecallIndexAfterPublishCtx(ctx, fallback)
 		}
 
 		a.recallBuildMu.Lock()
-		if a.recallBuildClosed || a.closing.Load() || !a.recallBuildPending {
+		if a.recallBuildClosed || ctx.Err() != nil || !a.recallBuildPending {
 			a.recallBuildRunning = false
 			a.recallBuildPending = false
 			a.recallBuildHasVer = false
 			a.recallBuildFallback = nil
 			if a.recallBuildDone == done {
+				a.recallBuildCancel = nil
 				a.recallBuildDone = nil
 			}
 			finished = true
@@ -719,8 +738,8 @@ func (a *app) runRecallIndexBuilder(done chan struct{}) {
 }
 
 // waitRecallIndexBuild waits until any active background recall index build finishes.
-// Uses per-build done channels under recallBuildMu so concurrent triggers,
-// publish waits, DrainPublish, and Close can never race a reused WaitGroup.
+// Uses per-build done channels under recallBuildMu so concurrent triggers and
+// Close can never race a reused WaitGroup.
 func (a *app) waitRecallIndexBuild() {
 	if a == nil {
 		return
@@ -740,7 +759,11 @@ func (a *app) waitRecallIndexBuild() {
 // by deterministic unit tests and as a fallback when no Live snapshot exists;
 // older in-flight builds never overwrite a newer stored index.
 func (a *app) rebuildRecallIndexAfterPublish(st *store.State) {
-	if a == nil || st == nil {
+	a.rebuildRecallIndexAfterPublishCtx(nil, st)
+}
+
+func (a *app) rebuildRecallIndexAfterPublishCtx(ctx context.Context, st *store.State) {
+	if a == nil || st == nil || (ctx != nil && ctx.Err() != nil) {
 		return
 	}
 	memGen := a.memCacheGeneration()
@@ -760,22 +783,15 @@ func (a *app) rebuildRecallIndexAfterPublish(st *store.State) {
 	if hook := a.onRecallIndexBuildStart; hook != nil {
 		hook()
 	}
-	idx := buildRecallIndexWithDerived(in, a.recallDerivedFor(in, stancesGen, memGen), opts)
-	if idx != nil {
-		a.storeRecallIndex(idx, snapSeq, deltaGen, memGen)
+	if hookCtx := a.onRecallIndexBuildStartCtx; hookCtx != nil {
+		hookCtx(ctx)
 	}
-}
-
-// rebuildRecallIndexAfterPublishSingleFlight triggers the single-flight
-// background builder for the latest published state and waits on its done
-// channel so startup, RPC warmup triggers, and Publish refreshes share one
-// unified build loop with at most one build running at a time.
-func (a *app) rebuildRecallIndexAfterPublishSingleFlight(st *store.State) {
-	if a == nil || st == nil {
+	if ctx != nil && ctx.Err() != nil {
 		return
 	}
-	if done := a.triggerRecallIndexBuild(st); done != nil {
-		<-done
+	idx := buildRecallIndexWithDerivedCtx(ctx, in, a.recallDerivedFor(in, stancesGen, memGen), opts)
+	if idx != nil && (ctx == nil || ctx.Err() == nil) && !a.isClosed() {
+		a.storeRecallIndex(idx, snapSeq, deltaGen, memGen)
 	}
 }
 
@@ -863,13 +879,25 @@ func BuildRecallIndexFromInputs(in RecallProjectionInputs, opts memsrc.RecallInd
 }
 
 func buildRecallIndexWithDerived(in RecallProjectionInputs, derived *recallSnapshotDerived, opts memsrc.RecallIndexOptions) *memsrc.RecallIndex {
+	return buildRecallIndexWithDerivedCtx(nil, in, derived, opts)
+}
+
+func buildRecallIndexWithDerivedCtx(ctx context.Context, in RecallProjectionInputs, derived *recallSnapshotDerived, opts memsrc.RecallIndexOptions) *memsrc.RecallIndex {
+	if ctx != nil && ctx.Err() != nil {
+		return nil
+	}
 	capHint := len(derived.sidecars)
 	if in.State != nil {
 		capHint += len(in.State.Entries)
 	}
 	sources := make([]memsrc.RecallSource, 0, capHint)
 	if in.State != nil {
+		scanned := 0
 		for _, e := range in.State.Entries {
+			if scanned&255 == 0 && ctx != nil && ctx.Err() != nil {
+				return nil
+			}
+			scanned++
 			if e == nil || derived.excluded.matchEntry(e) {
 				continue
 			}
@@ -889,8 +917,11 @@ func buildRecallIndexWithDerived(in RecallProjectionInputs, derived *recallSnaps
 			sources = append(sources, src)
 		}
 	}
+	if ctx != nil && ctx.Err() != nil {
+		return nil
+	}
 	sources = append(sources, derived.sidecars...)
-	return memsrc.BuildRecallIndex(sources, opts)
+	return memsrc.BuildRecallIndexCtx(ctx, sources, opts)
 }
 
 func collectRecallSidecarSources(in RecallProjectionInputs, entityNames map[string][]string, excluded excludedContactSet) []memsrc.RecallSource {

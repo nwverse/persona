@@ -261,12 +261,11 @@ func TestMemoryRecallAsyncWarmup_PublishKeepsPreviousIndexAndHonorsWithdrawals(t
 		}
 	}
 
-	// Trigger publish-side background rebuild without waiting.
-	rebuildDone := make(chan struct{})
-	go func() {
-		defer close(rebuildDone)
-		a.rebuildRecallIndexAfterPublishSingleFlight(st.S)
-	}()
+	// Trigger publish-side background rebuild without blocking.
+	rebuildDone := a.triggerRecallIndexBuild(st.S)
+	if rebuildDone == nil {
+		t.Fatal("expected background rebuild done channel")
+	}
 	<-rebuildStarted
 
 	// While the new index is still building, memory.recall must still succeed
@@ -302,6 +301,297 @@ func TestMemoryRecallAsyncWarmup_PublishKeepsPreviousIndexAndHonorsWithdrawals(t
 	if a.recallIndex.Load() == prevIdx {
 		t.Fatal("expected recallIndex to swap to rebuilt index after publish rebuild completed")
 	}
+}
+
+// TestMemoryRecallAsyncWarmup_SameVersionDoesNotRebuildTwice verifies that a
+// second scheduleRecallIndexBuild call for an already-stored (snapSeq, deltaGen,
+// memGen) version short-circuits without launching a redundant full build.
+func TestMemoryRecallAsyncWarmup_SameVersionDoesNotRebuildTwice(t *testing.T) {
+	dir := t.TempDir()
+	_, c := seedRecallState(t, dir)
+	a := newApp()
+	t.Cleanup(a.Close)
+	a.dataDir = dir
+	a.c = c
+
+	var builds atomic.Int32
+	a.onRecallIndexBuildStart = func() {
+		builds.Add(1)
+	}
+
+	a.scheduleRecallIndexBuild()
+	a.waitRecallIndexBuild()
+	if got := builds.Load(); got != 1 {
+		t.Fatalf("initial build count = %d, want 1", got)
+	}
+
+	// Simulate a cold caller that observed idx == nil right before build #1
+	// stored the index and now calls scheduleRecallIndexBuild on the same version.
+	a.scheduleRecallIndexBuild()
+	a.waitRecallIndexBuild()
+	if got := builds.Load(); got != 1 {
+		t.Fatalf("same-version re-trigger ran redundant build: count = %d, want 1", got)
+	}
+}
+
+// TestMemoryRecallAsyncWarmup_VersionAdvanceDuringBuildTriggersFollowUp verifies
+// that when a new snapshot version arrives while a recall index build is in
+// flight, recallBuildPending schedules exactly one follow-up pass so the stored
+// index converges to the latest published version (guards against M2).
+func TestMemoryRecallAsyncWarmup_VersionAdvanceDuringBuildTriggersFollowUp(t *testing.T) {
+	dir := t.TempDir()
+	st, c := seedRecallState(t, dir)
+	a := newApp()
+	t.Cleanup(a.Close)
+	a.dataDir = dir
+	a.c = c
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var builds atomic.Int32
+	a.onRecallIndexBuildStart = func() {
+		if builds.Add(1) == 1 {
+			close(started)
+			<-release
+		}
+	}
+
+	a.scheduleRecallIndexBuild()
+	<-started
+
+	// Advance snapshot version while build #1 is in flight and trigger rebuild.
+	st.Lock()
+	st.S.Entries["wf-followup-v2"] = &entry.Entry{
+		ID: "wf-followup-v2", Facet: entry.Workflow, Status: entry.Stable, Domain: entry.Work,
+		TaskType: "incident_debug", TaskHint: "followup snapshot verification", WorkflowKind: "action_flow",
+		Steps:      []string{"check followup canary", "verify convergence"},
+		ActiveDays: []string{"2026-12-10", "2026-12-24"}, Sessions: 2, Count: 2,
+		Last: "2026-12-24", Updated: "2026-12-24T11:00:00Z",
+		Evidence: []entry.Evidence{{Role: "user", Who: entry.WhoSelf, Day: "2026-12-10"}},
+	}
+	c.Publish()
+	st.Unlock()
+	a.scheduleRecallIndexBuild()
+
+	close(release)
+	a.waitRecallIndexBuild()
+
+	if got := builds.Load(); got != 2 {
+		t.Fatalf("expected follow-up rebuild after version advance, got builds=%d want 2", got)
+	}
+	idx := a.recallIndex.Load()
+	if idx == nil {
+		t.Fatal("expected recallIndex after follow-up build")
+	}
+	var found bool
+	for _, it := range idx.ItemsView() {
+		if it.ID == "wf-followup-v2" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("follow-up rebuild did not pick up wf-followup-v2 from newer snapshot")
+	}
+}
+
+// TestMemoryRecallAsyncWarmup_RealPublishPathTriggersAsyncRebuildWithoutBlocking
+// verifies the real c.Publish() -> onPublish -> runPublishWorker ->
+// runPublishRefreshWithMode path:
+//  1. Publish triggers the background recall index rebuild (guards against M7a).
+//  2. The publish worker does NOT block waiting for the slow recall index build
+//     to finish, so DrainPublish returns promptly and drain.activePub is released.
+//  3. Once the background build finishes, recallIndex swaps to include the newly
+//     published entry.
+func TestMemoryRecallAsyncWarmup_RealPublishPathTriggersAsyncRebuildWithoutBlocking(t *testing.T) {
+	dir := t.TempDir()
+	st, c := seedRecallState(t, dir)
+	a := newApp()
+	t.Cleanup(a.Close)
+	a.dataDir = dir
+	a.c = c
+	a.pubDebounce = -1 // run onPublish worker immediately without debounce delay
+	c.OnPublish = a.onPublish
+
+	// Build initial ready index on snapshot v1.
+	a.scheduleRecallIndexBuild()
+	a.waitRecallIndexBuild()
+	prevIdx := a.recallIndex.Load()
+	if prevIdx == nil {
+		t.Fatal("expected initial recall index")
+	}
+
+	buildStarted := make(chan struct{})
+	releaseBuild := make(chan struct{})
+	var builds atomic.Int32
+	a.onRecallIndexBuildStart = func() {
+		if builds.Add(1) == 1 {
+			close(buildStarted)
+			<-releaseBuild
+		}
+	}
+
+	// Publish snapshot v2 through the real c.Publish() -> a.onPublish chain.
+	st.Lock()
+	st.S.Entries["wf-real-pub-v2"] = &entry.Entry{
+		ID: "wf-real-pub-v2", Facet: entry.Workflow, Status: entry.Stable, Domain: entry.Work,
+		TaskType: "incident_debug", TaskHint: "real publish async rebuild", WorkflowKind: "action_flow",
+		Steps:      []string{"verify publish trigger", "confirm non-blocking worker"},
+		ActiveDays: []string{"2026-12-10", "2026-12-24"}, Sessions: 2, Count: 2,
+		Last: "2026-12-24", Updated: "2026-12-24T12:00:00Z",
+		Evidence: []entry.Evidence{{Role: "user", Who: entry.WhoSelf, Day: "2026-12-10"}},
+	}
+	c.Publish()
+	st.Unlock()
+
+	// The real publish worker must trigger the recall index build...
+	select {
+	case <-buildStarted:
+	case <-time.After(3 * time.Second):
+		close(releaseBuild)
+		t.Fatal("real c.Publish -> onPublish -> runPublishWorker did not trigger recall index rebuild")
+	}
+
+	// ...and DrainPublish must return promptly while the recall index build is
+	// still blocked, proving runPublishWorker does not wait on the slow build.
+	drained := make(chan struct{})
+	go func() {
+		a.DrainPublish()
+		close(drained)
+	}()
+	select {
+	case <-drained:
+	case <-time.After(1 * time.Second):
+		close(releaseBuild)
+		t.Fatal("runPublishWorker blocked waiting for recall index build to complete")
+	}
+
+	close(releaseBuild)
+	a.waitRecallIndexBuild()
+
+	idx := a.recallIndex.Load()
+	if idx == nil || idx == prevIdx {
+		t.Fatal("expected recallIndex to swap to rebuilt v2 index after async build finished")
+	}
+	var found bool
+	for _, it := range idx.ItemsView() {
+		if it.ID == "wf-real-pub-v2" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatal("rebuilt index after real Publish missing wf-real-pub-v2")
+	}
+}
+
+// TestMemoryRecallAsyncWarmup_CloseCancelsInFlightBuildAndRejectsNew verifies:
+//  1. Calling Close() mid-build cancels the in-flight recall index build, waits
+//     for the builder goroutine to exit before Close returns (guards against M6b),
+//     completes within 1s, and reaches history flush + store close + serveLock release.
+//  2. Close() clears recallBuildPending so a queued follow-up build never starts,
+//     and rejects any post-Close trigger calls (guards against M6a).
+//  3. Batch cancellation inside buildRecallIndexWithDerivedCtx and
+//     memsrc.BuildRecallIndexCtx aborts cleanly on a canceled context.
+func TestMemoryRecallAsyncWarmup_CloseCancelsInFlightBuildAndRejectsNew(t *testing.T) {
+	t.Run("cancels_inflight_build_waits_exit_and_completes_cleanup", func(t *testing.T) {
+		dir := t.TempDir()
+		st, c := seedRecallState(t, dir)
+		lockFile, err := acquireServeSharedLock(dir)
+		if err != nil {
+			t.Fatalf("acquireServeSharedLock: %v", err)
+		}
+
+		a := newApp()
+		a.dataDir = dir
+		a.c = c
+		a.serveLock = lockFile
+		a.shutdownWait = 1 * time.Second
+
+		started := make(chan struct{})
+		var builds atomic.Int32
+		var buildExited atomic.Bool
+		a.onRecallIndexBuildStartCtx = func(ctx context.Context) {
+			n := builds.Add(1)
+			if n == 1 {
+				close(started)
+				<-ctx.Done()
+				// Brief delay after cancellation so if Close() did not wait on
+				// waitRecallIndexBuild(), Close() would return before buildExited is set.
+				time.Sleep(30 * time.Millisecond)
+				buildExited.Store(true)
+			}
+		}
+
+		a.scheduleRecallIndexBuild()
+		<-started
+
+		// Queue a pending version advance before Close to ensure Close clears pending.
+		st.Lock()
+		c.Publish()
+		st.Unlock()
+		a.scheduleRecallIndexBuild()
+
+		start := time.Now()
+		a.Close()
+		elapsed := time.Since(start)
+
+		if elapsed >= time.Second {
+			t.Fatalf("Close() took %s during in-flight recall build, want < 1s", elapsed)
+		}
+		if !buildExited.Load() {
+			t.Fatal("Close() returned before canceled recall index builder exited")
+		}
+		if a.serveLock != nil {
+			t.Fatal("Close() timed out before completing history flush, store close, and serveLock release")
+		}
+		if got := builds.Load(); got != 1 {
+			t.Fatalf("Close() failed to clear recallBuildPending: got builds=%d, want 1", got)
+		}
+
+		// Post-Close triggers must be rejected without starting a new build.
+		if done := a.triggerRecallIndexBuild(st.S); done != nil {
+			t.Fatal("triggerRecallIndexBuild after Close returned non-nil channel")
+		}
+		a.scheduleRecallIndexBuild()
+		a.waitRecallIndexBuild()
+		if got := builds.Load(); got != 1 {
+			t.Fatalf("post-Close trigger started new build: got builds=%d, want 1", got)
+		}
+	})
+
+	t.Run("batch_ctx_cancellation_aborts_mid_loop", func(t *testing.T) {
+		entries := make(map[string]*entry.Entry, 1024)
+		sources := make([]memsrc.RecallSource, 0, 1024)
+		for i := 0; i < 1024; i++ {
+			id := fmt.Sprintf("wf-cancel-%04d", i)
+			entries[id] = &entry.Entry{
+				ID: id, Facet: entry.Workflow, Status: entry.Stable, Domain: entry.Work,
+				TaskType: "incident_debug", TaskHint: "cancel check", WorkflowKind: "action_flow",
+				Steps:      []string{"step one", "step two"},
+				ActiveDays: []string{"2026-12-10", "2026-12-24"}, Sessions: 2, Count: 2,
+				Last: "2026-12-24", Updated: "2026-12-24T09:00:00Z",
+				Evidence: []entry.Evidence{{Role: "user", Who: entry.WhoSelf, Day: "2026-12-10"}},
+			}
+			sources = append(sources, memsrc.RecallSource{
+				ID: id, Facet: string(entry.Workflow), TaskType: "incident_debug",
+				Text: "cancel check workflow", Steps: []string{"step one", "step two"},
+				Domain: memsrc.WireDomainWork, Count: 2, Sessions: 2,
+				ActiveDays: []string{"2026-12-10", "2026-12-24"}, LastDay: "2026-12-24",
+			})
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		in := RecallProjectionInputs{State: &store.State{Entries: entries}}
+		derived := buildRecallSnapshotDerived(in, recallSnapshotKey{})
+		if idx := buildRecallIndexWithDerivedCtx(ctx, in, derived, memsrc.DefaultRecallIndexOptions()); idx != nil {
+			t.Fatal("expected nil RecallIndex when buildRecallIndexWithDerivedCtx receives canceled ctx")
+		}
+		if idx := memsrc.BuildRecallIndexCtx(ctx, sources, memsrc.DefaultRecallIndexOptions()); idx != nil {
+			t.Fatal("expected nil RecallIndex when memsrc.BuildRecallIndexCtx receives canceled ctx")
+		}
+	})
 }
 
 // TestMemoryRecallAsyncWarmup_EntriesReadDoesNotSyncBuildRecallIndex verifies
@@ -483,8 +773,36 @@ func TestMemoryRecallAsyncWarmup_ColdEntriesCatalogNotifiesOnceAndCacheUpdates(t
 		t.Fatalf("warm memory.entries must contain both e-standing-1 and %s (cache must not serve stale catalog-less page), got %v", memsrc.RecallCatalogID, warmIDs)
 	}
 
-	// Step 4: Publish a new snapshot that changes catalog buckets (adds a tool pitfall)
-	// and rebuild the recall index -> storeRecallIndex must NOT emit another memory.changed.
+	// Step 4a: Publish a change that does NOT alter catalog buckets (ordinary
+	// world note) -> fingerprint unchanged -> must NOT emit extra memory.changed.
+	st.Lock()
+	st.S.Entries["note-nocat-1"] = &entry.Entry{
+		ID: "note-nocat-1", Facet: entry.World, Status: entry.Stable, Domain: entry.Work,
+		Text:       "Routine non-catalog status observation for fingerprint parity check.",
+		ActiveDays: []string{"2026-12-10", day}, Sessions: 2, Count: 2,
+		Last: day, Updated: day + "T09:30:00Z",
+		Evidence: []entry.Evidence{{Role: "user", Who: entry.WhoSelf, Day: "2026-12-10"}},
+	}
+	c.Publish()
+	st.Unlock()
+	if done := a.triggerRecallIndexBuild(c.Live.Snapshot().State); done != nil {
+		<-done
+	}
+
+	flushCtx2, cancel2 := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel2()
+	if !a.memoryNotify.flush(flushCtx2) {
+		t.Fatal("memory.changed flush timed out after non-catalog publish")
+	}
+	notifyMu.Lock()
+	afterNoCatChange := len(notifyEvents)
+	notifyMu.Unlock()
+	if afterNoCatChange != 1 {
+		t.Fatalf("publish with unchanged catalog fingerprint must not emit extra memory.changed; got %d total events", afterNoCatChange)
+	}
+
+	// Step 4b: Publish a change that DOES alter catalog buckets (adds a tool pitfall)
+	// -> fingerprint changes -> unified rule emits exactly one memory.changed.
 	st.Lock()
 	st.S.Entries["tp-cat-2"] = &entry.Entry{
 		ID: "tp-cat-2", Facet: entry.Tools, Status: entry.Stable, Domain: entry.Work,
@@ -495,26 +813,27 @@ func TestMemoryRecallAsyncWarmup_ColdEntriesCatalogNotifiesOnceAndCacheUpdates(t
 	}
 	c.Publish()
 	st.Unlock()
-	a.rebuildRecallIndexAfterPublishSingleFlight(c.Live.Snapshot().State)
+	if done := a.triggerRecallIndexBuild(c.Live.Snapshot().State); done != nil {
+		<-done
+	}
 
-	flushCtx2, cancel2 := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel2()
-	if !a.memoryNotify.flush(flushCtx2) {
-		t.Fatal("memory.changed flush timed out after second publish")
+	flushCtx3, cancel3 := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel3()
+	if !a.memoryNotify.flush(flushCtx3) {
+		t.Fatal("memory.changed flush timed out after catalog-changing publish")
 	}
 	notifyMu.Lock()
-	afterSecond := len(notifyEvents)
+	afterCatChange := len(notifyEvents)
 	notifyMu.Unlock()
-	if afterSecond != 1 {
-		t.Fatalf("subsequent publish rebuild must not emit extra memory.changed from storeRecallIndex; got %d total events", afterSecond)
+	if afterCatChange != 2 {
+		t.Fatalf("publish with changed catalog fingerprint must emit one memory.changed; got %d total events, want 2", afterCatChange)
 	}
 }
 
 // TestMemoryRecallAsyncWarmup_ConcurrentBuildWaitPublishStress hammers
-// scheduleRecallIndexBuild, waitRecallIndexBuild, DrainPublish, and
-// rebuildRecallIndexAfterPublishSingleFlight concurrently under -race to verify
-// single-flight exclusivity and that per-build done channels never panic on
-// concurrent trigger/wait/reuse cycles.
+// scheduleRecallIndexBuild, waitRecallIndexBuild, triggerRecallIndexBuild, and
+// real c.Publish concurrently under -race to verify single-flight exclusivity
+// and that per-build done channels never panic on concurrent trigger/wait cycles.
 func TestMemoryRecallAsyncWarmup_ConcurrentBuildWaitPublishStress(t *testing.T) {
 	dir := t.TempDir()
 	st, c := seedRecallState(t, dir)
@@ -571,7 +890,7 @@ func TestMemoryRecallAsyncWarmup_ConcurrentBuildWaitPublishStress(t *testing.T) 
 		}()
 	}
 
-	// Publisher goroutines: bump snapshot/cache version and rebuild via single-flight.
+	// Publisher goroutines: bump snapshot/cache version and trigger single-flight rebuild.
 	for g := 0; g < 2; g++ {
 		wg.Add(1)
 		go func() {
@@ -581,7 +900,9 @@ func TestMemoryRecallAsyncWarmup_ConcurrentBuildWaitPublishStress(t *testing.T) 
 				c.Publish()
 				st.Unlock()
 				a.invalidateLocalMemoryCaches()
-				a.rebuildRecallIndexAfterPublishSingleFlight(c.Live.Snapshot().State)
+				if done := a.triggerRecallIndexBuild(c.Live.Snapshot().State); done != nil {
+					<-done
+				}
 			}
 		}()
 	}
@@ -598,8 +919,9 @@ func TestMemoryRecallAsyncWarmup_ConcurrentBuildWaitPublishStress(t *testing.T) 
 }
 
 // TestMemoryRecallAsyncWarmup_InitProactivelyBuildsRecallIndex verifies that
-// app startup (init) proactively schedules and completes the background recall
-// index build without waiting for the first memory.recall RPC.
+// app startup (init) enables memoryNotify before proactively scheduling the
+// background recall index build, and completes it without waiting for the first
+// memory.recall RPC.
 func TestMemoryRecallAsyncWarmup_InitProactivelyBuildsRecallIndex(t *testing.T) {
 	dir := t.TempDir()
 	st, err := store.Open(dir)
@@ -627,6 +949,19 @@ func TestMemoryRecallAsyncWarmup_InitProactivelyBuildsRecallIndex(t *testing.T) 
 	// Use a long publish debounce to prove startup triggers recall warmup
 	// immediately instead of waiting for the debounced publish refresh worker.
 	a.pubDebounce = 10 * time.Second
+
+	// Configure a test sender while keeping memoryNotify disabled before init()
+	// so we verify app.init enables memoryNotify BEFORE starting the proactive
+	// recall index build (preventing fast startup builds from dropping the event).
+	var notified atomic.Int32
+	a.memoryNotify.debounce = time.Millisecond
+	a.memoryNotify.maxWait = 10 * time.Millisecond
+	a.memoryNotify.sender = func(p memoryChangedParams) error {
+		if p.Reason == "recall_index_ready" {
+			notified.Add(1)
+		}
+		return nil
+	}
 
 	in := &ext.Init{
 		InitializeParams: wire.InitializeParams{
@@ -656,5 +991,14 @@ func TestMemoryRecallAsyncWarmup_InitProactivelyBuildsRecallIndex(t *testing.T) 
 
 	if idx := a.recallIndex.Load(); idx == nil || !idx.IncludesSidecars() {
 		t.Fatalf("expected proactive startup build to populate recallIndex with sidecars, got %v", idx)
+	}
+
+	flushCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if !a.memoryNotify.flush(flushCtx) {
+		t.Fatal("memory.changed flush timed out after startup warmup")
+	}
+	if got := notified.Load(); got != 1 {
+		t.Fatalf("expected startup build to emit 1 memory.changed(recall_index_ready) after memoryNotify.enable, got %d", got)
 	}
 }
