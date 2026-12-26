@@ -8,7 +8,6 @@ import (
 	"log"
 	"net/http"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -168,7 +167,7 @@ type updater struct {
 	controlledBoot      *update.Pending // set by boot before loading config or opening the database
 	cutoverShutdown     atomic.Pointer[update.Pending]
 	requestCutoverStop  context.CancelFunc
-	finishing           sync.Mutex // held by the one goroutine doing a confirmed update's remaining work; taken before mu
+	finishing           updateprogram.Finisher // its lock is taken before mu
 
 	// refreshing is held by the one request reading latest.json for an install script (freshRelease); refreshTried
 	// is when one last did. releaseRead is when release was read: a read that worked (lastCheck is when the hub last
@@ -778,47 +777,24 @@ func (u *updater) confirm(ctx context.Context, p update.Pending) {
 	u.finishConfirmation(ctx, p)
 }
 
-// finishConfirmation does what is left once p is confirmed.
+// finishConfirmation does what is left once p is confirmed; resumeFinishing takes that up after a stop or a failure.
 func (u *updater) finishConfirmation(ctx context.Context, p update.Pending) {
-	u.finishing.Lock()
-	defer u.finishing.Unlock()
-	u.finishLocked(ctx, p)
+	u.finishing.Finish(ctx, u.finishDeps(), p)
 }
 
-// resumeFinishing takes up a confirmed update that a stop or a failure left unfinished: when the hub starts and at
-// every update check. It returns what to tell the owner when it is still not done, "" otherwise. The record is read
-// under the lock, so work that has just been completed is not done again from an old copy.
 func (u *updater) resumeFinishing(ctx context.Context) string {
-	if !u.finishing.TryLock() {
-		return ""
-	}
-	defer u.finishing.Unlock()
-	u.mu.Lock()
-	active := u.updateActiveLocked()
-	u.mu.Unlock()
-	status, err := installState(u.dir).Inspect()
-	if active || err != nil {
-		return ""
-	}
-	p, ok := updateprogram.FinishingUpdate(u.dir, status)
-	if !ok || p.ToBuild != u.h.build.Number {
-		return ""
-	}
-	return u.finishLocked(ctx, p)
+	return u.finishing.Resume(ctx, u.finishDeps())
 }
 
-// finishLocked can run again for the same update: the adoption record, when p has one, stays until the packages, the
-// history and the Web cleanup are done, and the downloads stay with it. The caller holds u.finishing.
-func (u *updater) finishLocked(ctx context.Context, p update.Pending) string {
-	recorded := update.OwnsAdoption(u.dir, p)
-	var retained error
-	if recorded {
-		// Unread settings count as "node updates are off", which would skip the packages for good.
-		retained = u.load(ctx)
-	}
-	if u.edgeConfirmed != nil {
-		u.edgeConfirmed()
-	}
+func (u *updater) finishDeps() updateprogram.FinishDeps {
+	return updateprogram.FinishDeps{Dir: u.dir, Build: u.h.build.Number, Logf: u.h.logf, Load: u.load, EdgeConfirmed: u.edgeConfirmed,
+		Text:    func(name string) string { return su(u.h.userLang(), name) },
+		Active:  func() bool { u.mu.Lock(); defer u.mu.Unlock(); return u.updateActiveLocked() },
+		Publish: u.publishConfirmed, Record: u.record,
+		Status: func(why string) { u.set("updated", "", why) }, Done: u.finished}
+}
+
+func (u *updater) publishConfirmed(ctx context.Context, p update.Pending) error {
 	nodeErr := u.updateNodes(p)
 	// A co-located resident can have an old executable inode even when its
 	// relay returned during confirmation. It drains on a main-process HUP.
@@ -834,34 +810,11 @@ func (u *updater) finishLocked(ctx context.Context, p update.Pending) string {
 	u.mu.Lock()
 	u.confirmed.Store(true)
 	u.mu.Unlock()
-	why := ""
-	if nodeErr != nil {
-		why = su(u.h.userLang(), "err_computer_packages")
-		u.h.logf("update: Hub confirmed, computer packages retained for recovery: %v", nodeErr)
-	}
-	err := u.record(ctx, updateRecord{FromVersion: p.FromVersion, ToVersion: p.ToVersion, ToBuild: p.ToBuild, Started: p.Started,
-		Ended: time.Now(), Result: "updated", Reason: why, Auto: p.Auto, Source: p.HistorySource(), Commit: p.HistoryCommit(), Backup: p.Backup})
-	if recorded {
-		retained = errors.Join(retained, err)
-		if p.Development == nil { // the next development build brings its own packages
-			retained = errors.Join(retained, nodeErr)
-		}
-	}
-	if retained == nil && p.WebPrev != "" && filepath.Dir(p.WebPrev) == filepath.Join(u.dir, "development") && strings.HasPrefix(filepath.Base(p.WebPrev), "web-previous-") {
-		retained = os.RemoveAll(p.WebPrev)
-	}
-	if retained == nil {
-		retained = update.ClearAdoption(u.dir, p)
-	}
-	if retained != nil {
-		u.h.logf("update: %s is confirmed but not finished, its record and downloads are kept for another try: %v", p.ToVersion, retained)
-		if why == "" {
-			why = su(u.h.userLang(), "err_finishing")
-		}
-		u.set("updated", "", why)
-		return why
-	}
-	u.pruneStaleDeployedCommits(p)
+	return nodeErr
+}
+
+func (u *updater) finished(ctx context.Context, p update.Pending, why string, nodeErr error) {
+	updateprogram.PruneDeployedCommits(u.h.cfg.dir, u.dir, u.h.version, u.h.build.Commit, p.Target, u.h.logf)
 	u.set("updated", "", why)
 	u.h.logf("update: %s -> %s confirmed", p.FromVersion, p.ToVersion)
 	if p.Auto { // one the user started is watched in the app
@@ -877,7 +830,6 @@ func (u *updater) finishLocked(ctx context.Context, p update.Pending) string {
 	if u.edgeRefresh != nil {
 		go u.refreshEdgeWhenIdle(ctx, false)
 	}
-	return ""
 }
 
 func (u *updater) hasRefreshProof() bool {
@@ -917,12 +869,6 @@ func (u *updater) refreshEdgeWhenIdle(ctx context.Context, resume bool) {
 	if err := updateprogram.WaitForRefresh(ctx, u.idleEvery, resume, u.load, u.reserveEdgeRefresh, attempt, u.frontWait); err != nil && ctx.Err() == nil {
 		u.h.logf("update: edge refresh: %v", err)
 	}
-}
-
-// pruneStaleDeployedCommits drops deployed-commits.txt manifests left over from an earlier direct deploy whose head
-// no longer matches the newly confirmed Hub build, so deploy checks fall back cleanly instead of keeping stale files.
-func (u *updater) pruneStaleDeployedCommits(p update.Pending) {
-	updateprogram.PruneDeployedCommits(u.h.cfg.dir, u.dir, u.h.version, u.h.build.Commit, p.Target, u.h.logf)
 }
 
 // offline lists which of ids are not connected.

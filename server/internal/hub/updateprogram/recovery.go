@@ -233,12 +233,6 @@ func finishing(f recoveryFacts) bool {
 	return f.status.Resolved(id)
 }
 
-// FinishingUpdate returns the record of a confirmed update whose packages, history or cleanup are not done yet.
-func FinishingUpdate(dir string, status installupgrade.InstallStatus) (update.Pending, bool) {
-	f, _ := readRecoveryFacts(dir, status)
-	return f.adoption, finishing(f)
-}
-
 // readRecoveryFacts reads the two records beside an already inspected journal.
 func readRecoveryFacts(dir string, status installupgrade.InstallStatus) (recoveryFacts, error) {
 	f := recoveryFacts{status: status}
