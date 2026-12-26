@@ -1,4 +1,8 @@
 {
+  "field.booking_calendar": "Source calendar",
+  "field.booking_canceled_for": "Canceled for trip",
+  "field.canceled_bookings": "Canceled",
+  "field.booking_link": "Calendar revision",
   "field.show_itinerary": "Show itinerary",
   "field.trip_zone": "Default time zone",
   "field.connection_min": "Connection time (minutes)",

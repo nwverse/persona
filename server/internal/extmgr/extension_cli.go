@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -1072,6 +1073,28 @@ func printUpgrades(l i18n.Lang, w io.Writer, v upgradesView) {
 	}
 	if !any {
 		fmt.Fprintln(w, i18n.T(l, "extmgr-cli.upgrades_none"))
+	}
+	printHandoffs(l, w, v)
+}
+
+// printHandoffs lists the built-in extensions with no newer version above and why each stays built in.
+func printHandoffs(l i18n.Lang, w io.Writer, v upgradesView) {
+	why := map[string]string{upgradeNeedsConsent: "extmgr-cli.handoff_needs_permission", upgradeIncompatible: "extmgr-cli.handoff_incompatible",
+		handoffDisabled: "extmgr-cli.handoff_disabled", handoffNotSaved: "extmgr-cli.handoff_not_saved",
+		handoffModuleOff: "extmgr-cli.handoff_module_off", handoffHubJSON: "extmgr-cli.handoff_hub_json",
+		handoffManual: "extmgr-cli.handoff_manual", handoffBuiltinOnly: "extmgr-cli.handoff_builtin_only",
+		handoffNotOffered: "extmgr-cli.handoff_not_offered", handoffBlocked: "extmgr-cli.handoff_blocked"}
+	titled := false
+	for _, id := range slices.Sorted(maps.Keys(v.MarketHandoffs)) {
+		key := why[v.MarketHandoffs[id]]
+		if key == "" || slices.ContainsFunc(v.Upgrades, func(up ExtensionUpgrade) bool { return up.ID == id }) {
+			continue
+		}
+		if !titled {
+			titled = true
+			fmt.Fprintln(w, i18n.T(l, "extmgr-cli.handoffs"))
+		}
+		fmt.Fprintf(w, "  %-20s %s\n", id, i18n.T(l, key, i18n.Args{"command": clitext.Named("personad extension upgrade " + id + " --approve-builtin")}))
 	}
 }
 

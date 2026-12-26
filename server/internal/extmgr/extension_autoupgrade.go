@@ -21,8 +21,9 @@ import (
 // nothing more than the user granted and nothing is using the plugin, after a snapshot of its data
 // (extension_upgrade_backup.go). One that asks for more waits for the user; one that does not come up is rolled back
 // with its data (watchUpgrade) and not tried again. One switched off waits until it is on again:
-// with no program running, watchUpgrade could not tell whether the new version comes up. Built-in, hub.json's and
-// plugins installed from elsewhere (a directory, a file, a URL, a remote socket) are never upgraded by the hub.
+// with no program running, watchUpgrade could not tell whether the new version comes up. A built-in that opted in is
+// handed off to the official market the same way (extension_autohandoff.go). Other built-ins, hub.json's and plugins
+// installed from elsewhere (a directory, a file, a URL, a remote socket) are never upgraded by the hub.
 
 const (
 	extensionUpgradesKey  = "plugin_upgrades"
@@ -853,6 +854,7 @@ func (u *extensionUpgrades) decorate(ctx context.Context, v *ExtensionView, p *e
 	}
 	mid, _, ok := u.h.upgradeMarketFor(p)
 	if !ok {
+		v.MarketHandoff = u.h.marketHandoff(p, ExtensionUpgrade{}, false)
 		return
 	}
 	v.Market = mid
@@ -873,9 +875,11 @@ func (u *extensionUpgrades) decorate(ctx context.Context, v *ExtensionView, p *e
 	}
 	_, own := u.auto(p.Record.ID)
 	v.AutoUpgrade = &own
-	if up, _, _, ok := u.candidateIn(p, u.h.contextLang(ctx)); ok {
+	up, _, _, found := u.candidateIn(p, u.h.contextLang(ctx))
+	if found {
 		v.Upgrade = &up
 	}
+	v.MarketHandoff = u.h.marketHandoff(p, up, found)
 	u.mu.Lock()
 	if n, ok := u.settings.Last[p.Record.StorageKey()]; ok {
 		v.UpgradeNote = &n
@@ -889,17 +893,27 @@ type upgradesView struct {
 	Upgrades []ExtensionUpgrade              `json:"upgrades"`
 	Off      []string                        `json:"off"`
 	Last     map[string]ExtensionUpgradeNote `json:"last"`
+	// MarketHandoffs: built-in extension → its ExtensionView.MarketHandoff, with the ones whose module is switched off,
+	// which no list shows.
+	MarketHandoffs map[string]string `json:"market_handoffs"`
 }
 
 func (u *extensionUpgrades) view(ctx context.Context) (upgradesView, error) {
 	if err := u.load(ctx); err != nil {
 		return upgradesView{}, err
 	}
-	v := upgradesView{Upgrades: []ExtensionUpgrade{}}
+	v := upgradesView{Upgrades: []ExtensionUpgrade{}, MarketHandoffs: map[string]string{}}
 	for _, p := range u.h.extensions.reg.List() {
-		if up, _, _, ok := u.candidateIn(p, u.h.contextLang(ctx)); ok {
+		up, _, _, ok := u.candidateIn(p, u.h.contextLang(ctx))
+		if ok {
 			v.Upgrades = append(v.Upgrades, up)
 		}
+		if handoff := u.h.marketHandoff(p, up, ok); handoff != "" {
+			v.MarketHandoffs[p.Record.ID] = handoff
+		}
+	}
+	for _, id := range u.h.extensions.reg.HeldBuiltins() {
+		v.MarketHandoffs[id] = handoffModuleOff
 	}
 	u.mu.Lock()
 	defer u.mu.Unlock()

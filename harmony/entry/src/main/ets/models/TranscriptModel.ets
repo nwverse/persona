@@ -593,6 +593,8 @@ export class TranscriptModel {
     this.backgroundFoldCache.clear();
     this.backgroundFoldOps.clear();
     this.settlePendingEffectWaiters();
+    this.clearPersistTimer();
+    this.persistDirty = false;
     this.memoryCache().delete(this.key);
     this.cachedStamp = '';
     this.lastPersistedPayload = '';
@@ -1445,7 +1447,7 @@ export class TranscriptModel {
   private persistSnapshot(): Promise<void> {
     this.clearPersistTimer();
     this.persistDirty = false;
-    if (!this.liveSubscription) return Promise.resolve();
+    if (!this.liveSubscription || this.pendingAuthoritativeReplace) return this.pendingPersist;
     const sequence = ++this.persistSequence;
     const base = this.currentSnapshot();
     const snapshot: TranscriptSnapshot = {
@@ -1497,14 +1499,16 @@ export class TranscriptModel {
       const delay = Math.max(100, TranscriptModel.PERSIST_THROTTLE_MS - elapsed);
       this.persistTimer = setTimeout(() => {
         this.persistTimer = -1;
-        if (this.active && this.persistDirty && this._anchored && !this._partial) this.persistSnapshot().catch(() => {});
+        if (this.active && this.persistDirty && this._anchored && !this._partial && !this.pendingAuthoritativeReplace) {
+          this.persistSnapshot().catch(() => {});
+        }
       }, delay);
     }
   }
   flush(): Promise<void> {
     this.clearPersistTimer();
     if (!this.liveSubscription) return Promise.resolve();
-    if (!this._anchored || this._partial) return this.pendingPersist;
+    if (!this._anchored || this._partial || this.pendingAuthoritativeReplace) return this.pendingPersist;
     if (!this.persistDirty) return this.pendingPersist;
     return this.persistSnapshot();
   }
@@ -1513,7 +1517,9 @@ export class TranscriptModel {
     this.clearAutoRetryTimer();
     this._autoRetryPending = false;
     this._retrying = false;
-    if (this.liveSubscription && this.pendingItems && this._anchored && !this._partial) this.persistDirty = true;
+    if (this.liveSubscription && this.pendingItems && this._anchored && !this._partial && !this.pendingAuthoritativeReplace) {
+      this.persistDirty = true;
+    }
     const flushed = this.flush().catch(() => {});
     this.active = false;
     this.driver.close();

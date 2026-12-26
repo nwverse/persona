@@ -627,14 +627,9 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 			params["autonomous"] = true
 		}
 		mcpwaitreport.Params(ctx, params)
-		res, fbMeta, err := phonetools.CallPhone(ctx, s.appCall, name, params)
+		res, _, err := phonetools.CallPhone(ctx, s.appCall, name, params)
 		if err != nil {
 			return proto.TextResult(err.Error(), true)
-		}
-		if res.IsError && fbMeta != nil {
-			if cached, ok := s.healthOfflineCacheFallback(ctx, machine, session, name, args, origin, assistant, visitor, callerGuest, guestErr, fbMeta); ok {
-				return cached
-			}
 		}
 		if autoPhoneOK {
 			s.autonomyEngine().RecordPhone(ctx, s.store(), autoPhone, res.IsError)

@@ -164,20 +164,35 @@ func call(_ context.Context, params wire.MCPToolCallParams) (wire.MCPToolCallRes
 	return wire.MCPToolCallResult{Text: string(raw)}, err
 }
 
+const maxRenderBodyBytes = 4 << 20 // 4 MiB
+
+func decodeRenderBody(out http.ResponseWriter, req *http.Request, target any) error {
+	return json.NewDecoder(http.MaxBytesReader(out, req.Body, maxRenderBodyBytes)).Decode(target)
+}
+
+func writeRenderDecodeError(out http.ResponseWriter, err error) {
+	var maxErr *http.MaxBytesError
+	if errors.As(err, &maxErr) {
+		out.WriteHeader(http.StatusRequestEntityTooLarge)
+		return
+	}
+	out.WriteHeader(http.StatusBadRequest)
+}
+
 func render(out http.ResponseWriter, req *http.Request) {
 	var text string
 	switch req.URL.Path {
 	case "/shares":
 		var result reviewsListResult
-		if json.NewDecoder(req.Body).Decode(&result) != nil {
-			out.WriteHeader(http.StatusBadRequest)
+		if err := decodeRenderBody(out, req, &result); err != nil {
+			writeRenderDecodeError(out, err)
 			return
 		}
 		text = formatReviewSharesList(result)
 	case "/comments", "/summary":
 		var result reviewsGetResult
-		if json.NewDecoder(req.Body).Decode(&result) != nil {
-			out.WriteHeader(http.StatusBadRequest)
+		if err := decodeRenderBody(out, req, &result); err != nil {
+			writeRenderDecodeError(out, err)
 			return
 		}
 		text = formatReviewCommentsGet(result, req.URL.Path == "/comments")

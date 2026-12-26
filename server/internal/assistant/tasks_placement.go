@@ -191,7 +191,7 @@ func (s *Service) fitTaskLauncher(ctx context.Context, t *PlanTask, m Device, ow
 	if pick != nil {
 		t.tierChoice = pick
 	}
-	s.models().ApplyResolvedToParams(ctx, cp, params)
+	s.models().ApplyResolvedToParams(ctx, cp, params, agent)
 	if err := checkAliasAgent(t.ModelAliases, agent); err != nil {
 		return agent, err
 	}
@@ -420,7 +420,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		}
 		return "", "", err
 	}
-	s.models().ApplyResolvedToParams(ctx, resolved, params)
+	s.models().ApplyResolvedToParams(ctx, resolved, params, fit)
 	t.Dispatch, t.tierChoice = nil, tierPickRes
 	if t.Dispatch = tierPickRes.TaskDispatch(keep, t.startFilled.Preset); t.Dispatch != nil {
 		defer func() {
@@ -534,7 +534,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	if !t.preservePermission {
 		t.Permission = dispatchcap.TaskDefault(fit, t.Readonly, t.Permission, configuredMode, nil)
 	}
-	modes := models.StartTakesModes(fit.Agent)
+	modes := fit.TakesModes()
 	if !t.preservePermission && t.CallerPermission != nil && t.Permission == "" && modes {
 		t.Permission = s.taskPermission(ctx, t.Machine, nil)
 	}
@@ -698,6 +698,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		entryHost := models.TaskEntryHost(m, params, t.inPane != "")
 		entry = s.taskEntryWithHost(ctx, m.ID, fit, entryHost)
 	}
+	t.verifiedReportChannel = entry.VerifiedEntry()
 	entry.Readonly, entry.Language = t.Readonly, language
 	contract, committed := s.committedBriefOfTodo(t.TodoID)
 	if !committed && t.Brief != nil {
@@ -850,21 +851,9 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	if t.Model != "" {
 		params["model"] = t.Model
 	}
-	if modes {
-		mode := t.Permission
-		if dispatchcap.IsPlanCapability(t.Capability) {
-			mode = "plan"
-		}
-		if mode == "" {
-			mode = dispatchcap.TaskWorkspaceMode(t.Capability, resolved, t.CallerPermission, t.Readonly)
-		}
-		if mode == "" {
-			if fit.AllowAll() {
-				mode = "bypassPermissions"
-			} else {
-				mode = s.taskPermission(ctx, m.ID, nil)
-			}
-		}
+	if mode := fit.TaskStartMode(t.Permission, t.Capability, resolved, t.CallerPermission, t.Readonly, func() string {
+		return s.taskPermission(ctx, m.ID, nil)
+	}); mode != "" {
 		params["permission_mode"] = mode
 	} // else none, plan included: a read-only task's first message carries the constraint (above)
 	confirmation, err = t.launchConfirmation()
@@ -1482,6 +1471,6 @@ func (s *Service) resolvePlanTask(ctx context.Context, t *PlanTask, draftFn func
 	}
 	cp, params := resolved.WithReadonlyMode(readonlyModeOf(s.settings(ctx))), map[string]any{}
 	t.Resolved = &cp
-	s.models().ApplyResolvedToParams(ctx, cp, params)
+	s.models().ApplyResolvedToParams(ctx, cp, params, agent)
 	return cp, pick, agent, params, nil
 }

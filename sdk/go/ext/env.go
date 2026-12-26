@@ -70,6 +70,9 @@ func ServeHTTP(ctx context.Context, path string, h http.Handler) error {
 }
 
 func BindHTTP(ctx context.Context, path string, handler http.Handler) (func() error, error) {
+	if handler == nil {
+		handler = http.NotFoundHandler()
+	}
 	listener, err := net.Listen("unix", path)
 	if err != nil {
 		return nil, err

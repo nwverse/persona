@@ -146,5 +146,16 @@
   "upgrades_needs_consent": "確認待ち：",
   "upgrades_none": "マーケットからインストールした拡張機能はすべて最新です",
   "upgrades_skipped": "スキップ済み：",
-  "warning": "警告：{text}"
+  "warning": "警告：{text}",
+  "handoffs": "まだマーケット版に切り替わっていない内蔵拡張機能：",
+  "handoff_needs_permission": "新しいバージョンには追加の権限が必要です：{command} で確認してください",
+  "handoff_incompatible": "マーケット版はこのサーバーで置き換えに使えません",
+  "handoff_disabled": "オフです。オンにすると切り替わります",
+  "handoff_not_saved": "初期設定のまま変更されていないため、内蔵のままです",
+  "handoff_module_off": "属するモジュールがオフです",
+  "handoff_hub_json": "hub.json で設定されています。変更はそちらで行います",
+  "handoff_manual": "マーケット版を自分でインストールしたときだけ切り替わります",
+  "handoff_builtin_only": "常に内蔵です",
+  "handoff_not_offered": "現在、公式マーケットで提供されていません",
+  "handoff_blocked": "保存済みのインストールを確認できないため、そのままにしています"
 }

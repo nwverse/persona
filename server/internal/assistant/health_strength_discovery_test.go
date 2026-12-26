@@ -24,11 +24,11 @@ func TestHealthDiscoveryAfterSessionPublicationWithoutDirectory(t *testing.T) {
 // matching assistantSessions rather than inventing a Space or an early row.
 func testHealthFirstDiscovery(t *testing.T, directoryEvidence bool) {
 	t.Helper()
-	needsHealthModule(t)
 	for _, space := range []string{SpaceHealth, "", "qa-plain"} {
 		t.Run("space="+space, func(t *testing.T) {
 			ctx := context.Background()
 			s, hub, _ := spaceMDService(t)
+			newClaimedHealthExt(s)
 			devices := s.devs.(spaceDevs).fleetDevs
 			const sid = "00000000-0000-4000-8000-000000000124"
 			var cwd, revision string
