@@ -22,7 +22,7 @@ vi.mock("../../lib/store", async (original) => ({
   send: () => {},
 }));
 
-import { clearMemoryPages, feedCacheScope, readFeedCache, writeFeedCache, type FeedCache } from "../../lib/feed-cache";
+import { clearMemoryPages, feedCacheRunner, feedCacheScope, readFeedCache, writeFeedCache, type FeedCache } from "../../lib/feed-cache";
 import { resetManagerChoice } from "../../lib/manager-choice";
 import { getState } from "../../lib/store";
 import { resetStalePullsForTests, useTranscript, type Transcript } from "./useTranscript";
@@ -176,6 +176,8 @@ it("is not taken for a whole one when the view starts over with its rows kept on
   await leave();
   await openAway();
   following = false;
+  const run = feedCacheRunner.run!; // the newest page is not saved yet as the view starts over
+  const slow = vi.spyOn(feedCacheRunner as Required<typeof feedCacheRunner>, "run").mockImplementation((op: number, ...args: unknown[]) => op === 4 ? undefined : run(op, ...args));
   act(() => { void shown.refresh!(); });
   await answer(newest(14, 15));
   calls.length = 0;
@@ -184,6 +186,7 @@ it("is not taken for a whole one when the view starts over with its rows kept on
   expect(ids()).toBe(names(1, 2, 3, 13, 14, 15));
   await until(() => calls.length > 0);
   expect(calls.at(-1)!.path).not.toContain("after_seq");
+  slow.mockRestore();
   await answer(newest(14, 15));
   await push(16);
   await savesOnly(names(14, 15, 16));
@@ -222,6 +225,29 @@ it("older messages asked for before the newest page is drawn are the ones before
   expect(ids()).toBe(names(11, 12, 13, 14));
 });
 
+it("older messages asked for before a page from the socket is drawn are the ones before it", async () => {
+  await leave();
+  await openAway();
+  await act(async () => {
+    listener!.items!({ ...newest(14, 15), from_seq: 139 } as never);
+    void shown.loadEarlier();
+  });
+  expect(calls.at(-1)?.path).toContain("before_seq=140");
+});
+
+it("older messages can be had after two pages that came before the first was drawn", async () => {
+  await leave();
+  await openAway();
+  act(() => { void shown.refresh!(); });
+  await act(async () => {
+    listener!.items!({ ...newest(15), from_seq: 149 } as never);
+    calls.pop()!.resolve(newest(14, 15));
+    for (let i = 0; i < 30; i++) await Promise.resolve();
+  });
+  expect([ids(), shown.hasMore]).toEqual([names(14, 15), true]);
+  expect(await older()).toContain("before_seq=140");
+});
+
 it("older messages asked for while the newest page is read again come after it, for a caller that waits", async () => {
   await leave();
   await open();
@@ -238,6 +264,23 @@ it("older messages asked for while the newest page is read again come after it, 
   await answer({ history: "h", items: turns(11, 12), to_seq: 121, has_more: true });
   await until(() => waited !== undefined);
   expect(ids()).toBe(names(11, 12, 13, 14, 15));
+});
+
+it("older messages asked for as the chat opens come before all of what was saved", async () => {
+  const whole: FeedCache = { machineID: "m", sessionID: "main", manager: "", items: turns(8, 9), hasMore: true, history: "h", coveredSeq: 91, updatedAt: Date.now(), timelineKey: "r", whole: true };
+  writeFeedCache(scope, whole);
+  clearMemoryPages();
+  let land = (_: FeedCache) => {};
+  const run = feedCacheRunner.run!;
+  vi.spyOn(feedCacheRunner as Required<typeof feedCacheRunner>, "run").mockImplementation((op: number, ...args: unknown[]) => op === 5 ? new Promise<FeedCache>((done) => { land = done; }) : run(op, ...args));
+  await open();
+  await until(() => calls.length === 1 && ids() === names(8, 9));
+  act(() => { void shown.loadEarlier({ afterNewest: true }); });
+  await act(async () => land({ ...whole, items: turns(5, 6, 7, 8, 9) }));
+  expect(ids()).toBe(names(5, 6, 7, 8, 9));
+  await answer({ history: "h", items: turns(10), from_seq: 91, to_seq: 101 });
+  await until(() => calls.length === 1);
+  expect(calls[0].path).toContain("before_seq=50");
 });
 
 it("is not taken for a whole one by another view of the chat, such as a split pane", async () => {
@@ -314,4 +357,20 @@ it("an Agent chat's copy never had the fault: it is continued", async () => {
   await answer({ history: "h", items: turns(5), from_seq: 41, to_seq: 51 });
   await until(() => ids() === names(1, 2, 3, 4, 5));
   expect((await savesOnly(names(1, 2, 3, 4, 5), "agent")).hasMore).toBe(false);
+});
+
+it("a step the reader opened goes with the rows it belonged to, and its fold comes back", async () => {
+  const fold = item("f14", 143, "assistant", { kind: "fold", text: "", fold: { items: 2, tools: 2, thoughts: 0, through_seq: 145 } as Item["fold"] });
+  const page = [...turns(13), item("q14", 140, "user"), fold, item("a14", 146)];
+  await leave(turns(3, 13));
+  await open();
+  await until(() => calls.length === 1);
+  following = false;
+  await answer({ history: "h", items: page, to_seq: 146, has_more: true });
+  await act(async () => { void shown.expandFold(fold); });
+  await answer({ history: "h", items: [item("t1", 143, "assistant", { kind: "tool_use", tool_name: "x", tool_input: {} }), item("t2", 145, "assistant", { kind: "tool_result" })] });
+  expect(ids()).toContain("q14 t1 t2 a14");
+  following = true;
+  await act(async () => listener!.items!({ history: "h", items: page, from_seq: 129, to_seq: 146, has_more: true } as never));
+  expect(ids()).toBe(row(page));
 });

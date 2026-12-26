@@ -570,10 +570,12 @@ export function useTranscript(mid: string, sid: string, opts: {
   const applyClear = useCallback((history: string, floor: number) => acceptClear.current(history, floor), []);
   const itemsRef = useRef<Item[]>([]);
   itemsRef.current = items;
-  // The first of the rows that take the place of these. Until they are drawn, itemsRef has the old ones: a page asked for
-  // before those would be put in front of the new ones, with a hole between.
-  const nextFirst = useRef<number | undefined>(undefined);
-  if (items[0]?.seq === nextFirst.current) nextFirst.current = undefined;
+  // The rows that last took the place of others, by the first of them. Until they are drawn, itemsRef has the old ones: a
+  // page asked for before those would be put in front of the new ones, with a hole between.
+  const [drawn, setDrawn] = useState<{ first?: number }>();
+  const coming = useRef(drawn);
+  const drawnRef = useRef(drawn);
+  drawnRef.current = drawn;
   const following = useRef(opts.isFollowing);
   following.current = opts.isFollowing;
   const viewsDown = useRef(opts.viewsDown);
@@ -786,6 +788,8 @@ export function useTranscript(mid: string, sid: string, opts: {
     });
     coalescer.current = itemCoalescer;
     // Older pages and folds still on their way were asked for from what is shown now: they must not land on what replaces it.
+    /** Goes with the setItems that puts rows from `first` on in the place of the ones there. */
+    const comes = (first?: number) => setDrawn(coming.current = { first });
     const disownReads = (clearExpanded = true) => {
       invalidateHistoryReads(clearExpanded);
       setEarlierPage(undefined);
@@ -1787,7 +1791,7 @@ export function useTranscript(mid: string, sid: string, opts: {
       if (!ready && e.history) pendingHistory = e.history;
       if (refused) endRefused(); // the watch brings the chat its first read could not
       const replay = e.has_more !== undefined && authoritative;
-      const visible = replay ? keepExpanded(batch) : batch;
+      let visible = replay ? keepExpanded(batch) : batch;
       if (!e.fallback) noteLiveItems(visible);
       let replacedCache = false;
       let commitReplay: (() => void) | undefined;
@@ -1803,7 +1807,7 @@ export function useTranscript(mid: string, sid: string, opts: {
         else itemCoalescer.flush();
         if (skips) {
           disownReads();
-          nextFirst.current = visible[0]?.seq;
+          visible = batch; // the opened folds were the old rows'
         }
         latest = skips || mends ? [] : withoutFolded(latest, batch);
         if (skips || mends) holed = false;
@@ -1817,7 +1821,10 @@ export function useTranscript(mid: string, sid: string, opts: {
           const update = (have: Item[]) => mergeItems(skips ? [] : withoutFolded(have, visible), visible);
           commitReplay = () => {
             if (skips || !(replay || mends === "keep")) updateHasMore(latestMore);
-            if (skips) setReplaceEpoch((n) => n + 1);
+            if (skips) {
+              setReplaceEpoch((n) => n + 1);
+              comes(visible[0]?.seq);
+            }
             setItems(update);
           };
         } else if (!replay) {
@@ -2060,7 +2067,7 @@ export function useTranscript(mid: string, sid: string, opts: {
             backgroundFoldCacheRef.current = new Map(kept);
             setBackgroundFoldCache(new Map(kept));
           }
-          nextFirst.current = reconciled.items[0]?.seq;
+          comes(reconciled.items[0]?.seq);
           setItems(() => reconciled.items);
           if (p.tail_branches !== undefined) applyTailBranches(p.tail_branches);
           else applyTailBranches(NO_TAIL_BRANCHES);
@@ -2157,7 +2164,7 @@ export function useTranscript(mid: string, sid: string, opts: {
       }
       const refreshed = (have: Item[], page: Item[]) => mergeItems(mergeItems(replace ? [] : withoutFolded(have, page), page), withoutFolded(pushes, page));
       const visible = active ? keepExpanded(batch) : batch;
-      if (replace) nextFirst.current = refreshed([], visible)[0]?.seq;
+      if (replace) comes(refreshed([], visible)[0]?.seq);
       setItems(have => refreshed(buffered.length ? mergeItems(have, buffered) : have, visible));
       if (p.tail_branches !== undefined) applyTailBranches(p.tail_branches);
       else if (replace) applyTailBranches(NO_TAIL_BRANCHES);
@@ -2295,7 +2302,6 @@ export function useTranscript(mid: string, sid: string, opts: {
         clearTimeout(gapTimer.current);
         gapTimer.current = undefined;
         historyMissing.current = true;
-        newestRead.over = over;
         if (!options?.autoRetry && !itemsRef.current.length && !seedItems.length && !liveRaw.current) setLoading(true);
         clearTimeout(refused);
         refused = undefined;
@@ -2307,6 +2313,7 @@ export function useTranscript(mid: string, sid: string, opts: {
         if (autoRetryCtl === pageCtl) autoRetryCtl = undefined;
         return false;
       }
+      if (!catchUpSignal) newestRead.over = over;
       if (replacing.current || history.current) void preloadReconcile();
       let autoAborted = false;
       let receivedItems = false;
@@ -2706,7 +2713,7 @@ export function useTranscript(mid: string, sid: string, opts: {
     const delay = earlierRetryAt.current - Date.now();
     const floor = clearFloor.current;
     const crossingClear = options?.beforeClear === true && floor !== undefined && !expandedClear.current && !hasMoreRef.current;
-    const cursor = () => crossingClear ? floor + 1 : expandedClear.current ? beforeClearCursor.current : nextFirst.current ?? itemsRef.current[0]?.seq;
+    const cursor = () => crossingClear ? floor + 1 : expandedClear.current ? beforeClearCursor.current : coming.current === drawnRef.current ? itemsRef.current[0]?.seq : coming.current?.first;
     let before = cursor();
     if (before === undefined || (!crossingClear && !hasMoreRef.current) || (historyMissing.current && !waits) || (delay > 0 && !options?.waitForRetry)) return Promise.resolve(undefined);
     const stallKey = JSON.stringify([mid, sid, history.current, replaceEpochNow.current, before]);
