@@ -152,7 +152,7 @@ export function cutTurnLeft(waited: number[], unsure: number[], services: number
  */
 export const cutCommandText: Record<CommandLeft, string> = {
   running: "The session stopped, but its background command is still running. Do not start it again.",
-  ended: "The session stopped, and its background command no longer runs on this computer. If it has work elsewhere (Docker, another computer), check that before you start it again.",
+  ended: "The session stopped, and its background command is gone from this computer. It may have work elsewhere (Docker, another computer): check first.",
   unknown: "The session stopped. Its background command may still be running: check before starting it again.",
 };
 
