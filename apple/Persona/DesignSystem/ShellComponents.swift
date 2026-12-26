@@ -749,6 +749,7 @@ struct ShellCircleButton: View {
     var symbol: String
     var label: String
     var id: String
+    var history = false
     var action: () -> Void
     @Environment(\.buiTheme) private var theme
 
@@ -757,13 +758,17 @@ struct ShellCircleButton: View {
             Haptics.tap()
             action()
         } label: {
-            ThemedIcon(symbol)
-                .font(Theme.Font.heading)
-                .fontWeight(.medium) // a touch heavier and rounder, like ChatGPT's line icons
-                .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
-                .foregroundStyle(AppStyle.current.usesBeautifulUI ? theme.colors.ink : Color.primary)
-                .scaledFrame(width: Theme.Size.tapTarget, height: Theme.Size.tapTarget)
-                .contentShape(.circle)
+            if history {
+                HistoryMark().tapTargetFrame().contentShape(.circle)
+            } else {
+                ThemedIcon(symbol)
+                    .font(Theme.Font.heading)
+                    .fontWeight(.medium) // a touch heavier and rounder, like ChatGPT's line icons
+                    .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                    .foregroundStyle(AppStyle.current.usesBeautifulUI ? theme.colors.ink : Color.primary)
+                    .scaledFrame(width: Theme.Size.tapTarget, height: Theme.Size.tapTarget)
+                    .contentShape(.circle)
+            }
         }
         .buttonStyle(.plain)
         .modifier(CircleSurface())
@@ -786,6 +791,7 @@ struct ShellPersonaButton: View {
     @Environment(\.dynamicTypeSize) private var typeSize
     var id: String
     var action: () -> Void
+    var history = false
 
     /// How far up and left of the face frame's lower right corner the dot goes so that it lies on the face's rim at
     /// 45°, just inside the round face: its center `face / 2 - dot / 2` from the face's, down and right.
@@ -810,12 +816,19 @@ struct ShellPersonaButton: View {
             Haptics.tap()
             action()
         } label: {
-            PersonaDot(size: Theme.Size.tapTarget * k, state: state)
-                .contentShape(.circle)
+            if history {
+                HistoryMark()
+                    .tapTargetFrame()
+                    .contentShape(.circle)
+                    .modifier(CircleSurface())
+            } else {
+                PersonaDot(size: Theme.Size.tapTarget * k, state: state)
+                    .contentShape(.circle)
+            }
         }
         .buttonStyle(.plain)
         .overlay(alignment: .bottomTrailing) {
-            if inbox {
+            if inbox && !history {
                 let shift = Self.dotShift(face: Theme.Size.tapTarget * k, dot: dot)
                 InboxDot(size: dot).offset(x: shift, y: shift)
             }

@@ -11,6 +11,7 @@ nonisolated enum ChatFold: Sendable {
 /// Platform-specific presentation, not a user preference.
 nonisolated struct ChatLayout: Equatable, Sendable {
     let on: Bool
+    var reading = false
     let fold: ChatFold = .lines
     let lines: Int = ChatLayoutSettings.defaultLines
 

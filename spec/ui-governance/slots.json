@@ -490,7 +490,10 @@
       "adapter": "swiftui",
       "binding": {
         "apple/Persona/DesignSystem/ShellTabBar.swift": {"containers": ["ShellSystemTabs"]},
-        "apple/Persona/Views/Assistant/AssistantSidebar.swift": {"containers": ["topBar", "unifiedHeader"]},
+        "apple/Persona/Views/Shell/PhoneChatTabs.swift": {"containers": ["PhoneChatTabs", "PhoneBarStrip"], "bindings": ["grid"]},
+        "apple/Persona/Views/Shell/MoreTab.swift": {"containers": ["MorePage"], "builders": ["cards"], "bindings": ["go", "grid", "standard"]},
+        "apple/Persona/Views/Shell/PhoneBarEditor.swift": {"builders": ["PhoneBarCatalog", "project"]},
+        "apple/Persona/Views/Assistant/AssistantSidebar.swift": {"containers": ["topBar", "unifiedHeader", "history"], "bindings": ["historyRows"]},
         "apple/Persona/Views/Shell/UnifiedSidebar.swift": {"containers": ["UnifiedSidebarColumn"], "bindings": ["SidebarUsageStrip"]}
       }
     },
@@ -507,7 +510,8 @@
       "surface": "settings-appearance",
       "adapter": "swiftui",
       "binding": {
-        "apple/Persona/Views/Settings/AppearanceSettingsView.swift": {"containers": ["AppearanceSection"], "bindings": ["hideInlinePaste"]}
+        "apple/Persona/Views/Settings/AppearanceSettingsView.swift": {"containers": ["AppearanceSection"], "bindings": ["hideInlinePaste"]},
+        "apple/Persona/Views/Settings/LabsSettingsView.swift": {"containers": ["LabsSettingsView"], "bindings": ["phoneChatsTrial"]}
       }
     },
     {

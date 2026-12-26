@@ -10,6 +10,7 @@ struct ShellHome: View {
     @Environment(\.dynamicTypeSize) private var typeSize
     /// iPhone Duo's bars down the side: the top bar is the side rail, and the page's top is free.
     @Environment(\.shellRailEdge) private var railEdge
+    @Environment(\.shell) private var shell
     var pending: PendingStart?
     var error: String?
     /// Clear context (#5100): the same composer, an empty middle. Not the centered new-chat page.
@@ -107,7 +108,7 @@ struct ShellHome: View {
                     .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { room.composerAtRest($0, typeSize: typeSize) }
                     .onPreferenceChange(MentionMenuOpen.self) { open in withAnimation(Theme.Motion.standard) { mentionOpen = open } }
             }
-            .padding(.horizontal, Theme.Space.m)
+            .padding(.horizontal, shell?.phoneChats == true ? Theme.PhoneChats.inset : Theme.Space.m)
             .padding(.bottom, Theme.Space.s)
             .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { h in
                 if abs(listRoom.mentionFooter - h) >= 1 { listRoom.mentionFooter = h }

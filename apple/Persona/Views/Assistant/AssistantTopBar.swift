@@ -279,15 +279,27 @@ struct AssistantTopBar: View {
         let link = model.connection.shown
         return HStack(alignment: .top) {
             sidebarFace
-                .overlay(alignment: .topTrailing) { SidebarWaitingBadge() }
+                .overlay(alignment: .topTrailing) { if shell?.phoneChats != true { SidebarWaitingBadge() } }
             Spacer(minLength: Theme.Space.s)
             Menu { menuItems(link) } label: {
-                Self.pill(fillsRoom: true) {
-                    if link != .online {
-                        ConnectionLabel(phase: link, compact: true)
-                    } else {
+                if shell?.phoneChats == true {
+                    HStack(spacing: Theme.Space.s) {
+                        if key == model.assistantMain || key == nil {
+                            PersonaAvatar(size: Theme.Size.iconL)
+                        }
                         Text(name).font(Theme.Font.bodyStrong).lineLimit(1)
-                        ThemedIcon(Theme.Icon.expand).font(Theme.Font.label).foregroundStyle(.secondary)
+                    }
+                    .foregroundStyle(.primary)
+                    .tapTargetHeight()
+                    .contentShape(.rect)
+                } else {
+                    Self.pill(fillsRoom: true) {
+                        if link != .online {
+                            ConnectionLabel(phase: link, compact: true)
+                        } else {
+                            Text(name).font(Theme.Font.bodyStrong).lineLimit(1)
+                            ThemedIcon(Theme.Icon.expand).font(Theme.Font.label).foregroundStyle(.secondary)
+                        }
                     }
                 }
             }
@@ -306,7 +318,7 @@ struct AssistantTopBar: View {
         }
         .shellTopBarScaled()
         .padding(.horizontal, Theme.Space.l)
-        .padding(.top, Theme.Space.xxs)
+        .padding(.top, shell?.phoneChats == true ? Theme.Space.s : Theme.Space.xxs)
         .frame(height: Self.height, alignment: .top)
         .barScreenshotBanner(name: ownName)
         .background(alignment: .top) { BarFog(solid: Self.fogSolid, fade: Self.fade) }
@@ -314,7 +326,7 @@ struct AssistantTopBar: View {
     #endif
 
     private var sidebarFace: some View {
-        ShellPersonaButton(id: "assistant-sidebar-button", action: openSidebar)
+        ShellPersonaButton(id: "assistant-sidebar-button", action: openSidebar, history: shell?.phoneChats == true)
             #if os(iOS)
             .contextMenu {
                 if let key { sessionActions(key) }

@@ -378,6 +378,34 @@ private struct SidebarPageLabel: View {
     }
 }
 
+/// The accessible alternative to dragging a shortcut. Destinations are insertion offsets, just like List.onMove.
+struct PageArrangementActions: View {
+    let index: Int
+    let count: Int
+    let canEdit: Bool
+    let canOmit: Bool
+    var horizontal = false
+    let onMove: (Int) -> Void
+    let onOmit: () -> Void
+
+    var body: some View {
+        if canEdit {
+            if index > 0 {
+                Button(horizontal ? String(localized: "Move Left [Phone Chats]") : String(localized: "Move Up"),
+                       systemImage: horizontal ? Theme.Icon.back : Theme.Icon.up) { onMove(index - 1) }
+            }
+            if index + 1 < count {
+                Button(horizontal ? String(localized: "Move Right [Phone Chats]") : String(localized: "Move Down"),
+                       systemImage: horizontal ? Theme.Icon.forward : Theme.Icon.down) { onMove(index + 2) }
+            }
+        }
+        if canOmit {
+            Button(horizontal ? String(localized: "Return to More [Phone Chats]") : String(localized: "Hide from Sidebar"),
+                   systemImage: horizontal ? Theme.Icon.unpin : Theme.Icon.hide, action: onOmit)
+        }
+    }
+}
+
 private struct SidebarPageArrangementRow: View {
     let page: SidebarNavigationCatalog.PageItem
     let index: Int
@@ -394,17 +422,8 @@ private struct SidebarPageArrangementRow: View {
             SidebarPageLabel(page: page)
             if canEdit || canOmit {
                 Menu {
-                    if canEdit {
-                        if index > 0 {
-                            Button("Move Up", systemImage: Theme.Icon.up) { onMove(index - 1) }
-                        }
-                        if index + 1 < count {
-                            Button("Move Down", systemImage: Theme.Icon.down) { onMove(index + 2) }
-                        }
-                    }
-                    if canOmit {
-                        Button("Hide from Sidebar", systemImage: Theme.Icon.hide, action: onOmit)
-                    }
+                    PageArrangementActions(index: index, count: count, canEdit: canEdit, canOmit: canOmit,
+                                           onMove: onMove, onOmit: onOmit)
                     if canEdit {
                         Menu("Page Visibility") {
                             visibilityOption(.automatic)

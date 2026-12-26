@@ -45,7 +45,23 @@ struct MorePage: View {
     @State private var reordering = false
     @State private var showingMessages = false
 
-    var body: some View {
+    @ViewBuilder var body: some View {
+        #if os(iOS)
+        if let phoneBar {
+            PhoneMorePage(bar: phoneBar, open: go, history: history, search: searchField)
+                .sheet(isPresented: $showingMessages) {
+                    MessagesView(close: { showingMessages = false }).environment(\.shell, nil)
+                }
+        } else { standardPage }
+        #else
+        standardPage
+        #endif
+    }
+    #if os(iOS)
+    @Environment(\.phoneBar) private var phoneBar
+    #endif
+
+    @ViewBuilder private var standardPage: some View {
         let catalog = Self.cards(model: model)
         let pins = TabPins.shown(in: catalog.main + catalog.away)
         let pages = ShellTabBar.messagesPlacement(on: model) == .more
@@ -115,10 +131,14 @@ struct MorePage: View {
         #endif
     }
 
+    private var history: some View {
+        ShellCircleButton(symbol: Theme.Icon.sidebarMenu, label: String(localized: "Chat History [Shell Components 60636b]"),
+                          id: "more-sidebar-button", history: shell?.phoneChats == true) { shell?.drawer.open() }
+    }
+
     private var topBar: some View {
         HStack(alignment: .top) {
-            ShellCircleButton(symbol: Theme.Icon.sidebarMenu, label: String(localized: "Chat History [Shell Components 60636b]"),
-                              id: "more-sidebar-button") { shell?.drawer.open() }
+            history
             Spacer(minLength: Theme.Space.s)
             ShellCircleButton(symbol: Theme.Icon.settings, label: String(localized: "Settings"), id: "more-settings") {
                 model.shellSettings = true
@@ -129,29 +149,43 @@ struct MorePage: View {
         .shellTopBarScaled()
     }
 
+    private var searchText: Binding<String> {
+        #if os(iOS)
+        if let phoneBar { return Bindable(phoneBar).query }
+        #endif
+        return $query
+    }
+
     private var searchField: some View {
-        HStack(spacing: Theme.Space.s) {
-            ThemedIcon(Theme.Icon.search).foregroundStyle(.secondary)
+        let trial = shell?.phoneChats == true
+        let text = searchText
+        return HStack(spacing: Theme.Space.s) {
+            ThemedIcon(Theme.Icon.search).foregroundStyle(.secondary).accessibilityHidden(true)
             TextField(String(localized: "shell.more.search", defaultValue: "Search", comment: "The More tab's search field: narrows the pages by name"),
-                      text: $query)
+                      text: text)
                 .focused($searching)
+                .multilineTextAlignment(trial && !searching && text.wrappedValue.isEmpty ? .center : .leading)
                 .submitLabel(.search)
                 .accessibilityIdentifier("more-search")
-            if !query.isEmpty {
+            if !text.wrappedValue.isEmpty {
                 Button {
-                    query = ""
+                    text.wrappedValue = ""
                 } label: {
                     ThemedIcon(Theme.Icon.close).foregroundStyle(.secondary)
+                        .frame(minWidth: trial ? Theme.Size.tapTarget : nil, minHeight: trial ? Theme.Size.tapTarget : nil)
+                        .contentShape(.rect)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(String(localized: "Clear"))
+            } else if trial {
+                Color.clear.frame(width: Theme.Size.iconXS, height: Theme.Size.line)
             }
         }
         .font(Theme.Font.body)
         .padding(.horizontal, Theme.Space.l)
-        .frame(minHeight: Theme.Size.tapTarget)
+        .frame(minHeight: trial ? Theme.Size.avatarXL : Theme.Size.tapTarget)
         .chromeSurface(in: Capsule())
-        .padding(.horizontal, Theme.Space.l)
+        .padding(.horizontal, trial ? Theme.PhoneChats.inset : Theme.Space.l)
         .padding(.bottom, Theme.Space.s)
     }
 
@@ -173,6 +207,10 @@ struct MorePage: View {
     private func go(_ target: Card.Target) {
         searching = false
         switch target {
+        case .shell(let place): shell?.pick(place.choice)
+        case .space(let slug):
+            shell?.select(0, animated: false)
+            shell?.show(slug.map(ShellPage.space) ?? .newSpace)
         case .messages: showingMessages = true
         case .route(let r): open(r)
         #if os(iOS) && canImport(PersonaNavigationSchedules)
@@ -185,6 +223,8 @@ struct MorePage: View {
     /// "Sidebar icon colors"), and a count (`needs`: something waits on the user, drawn as needs-you).
     struct Card: Identifiable, Equatable {
         enum Target: Equatable {
+            case shell(ShellTabBar.Item)
+            case space(String?)
             /// A place of the shell, pushed inside More's own stack. Health is one since #24916, so there is no
             /// target of its own for it any more.
             case route(ShellRoute)
@@ -203,7 +243,7 @@ struct MorePage: View {
         let target: Target
     }
 
-    private static var messagesCard: Card {
+    static var messagesCard: Card {
         Card(id: "messages", title: ShellTabBar.title(.messages), symbol: ShellTabBar.symbol(.messages),
              color: Theme.Hue.blue, target: .messages)
     }
@@ -308,47 +348,94 @@ struct MorePage: View {
 /// A card of More: the page's name at the top leading corner, its symbol in its color at the bottom leading one, its count
 /// at the top trailing one (`CountBadge`, needs-you while it waits on the user). As tall as its row (`MorePage.grid`);
 /// neither its symbol nor its count changes its height, so with one-line names every card is one height (#38461).
-private struct MoreCard: View {
+struct MoreCard: View {
+    enum Style { case standard, tile, tab(selected: Bool) }
     let card: MorePage.Card
     var pinned = false
     let action: () -> Void
     var pin: () -> Void = {}
     var unpin: () -> Void = {}
     var reorder: () -> Void = {}
+    var style = Style.standard
+    #if os(iOS)
+    @Environment(\.phoneBar) private var phoneBar
+    #endif
 
-    var body: some View {
+    @ViewBuilder var body: some View {
+        #if os(iOS)
+        if case .standard = style { standard }
+        else if let phoneBar {
+            button
+                .buttonStyle(.plain)
+                .accessibilityLabel(card.title)
+                .accessibilityValue(spokenValue(phoneBar))
+                .accessibilityAddTraits(selected ? .isSelected : [])
+                .accessibilityIdentifier((inBar ? "phone-tab-" : "more-card-") + card.id)
+                .background { PhoneBarAnchor(bar: phoneBar, id: card.id, inBar: inBar) }
+        } else { standard }
+        #else
+        standard
+        #endif
+    }
+
+    #if os(iOS)
+    private var inBar: Bool { if case .tab = style { true } else { false } }
+    private var selected: Bool {
+        if case .tab(let selected) = style { return selected && phoneBar?.editing != true }
+        return false
+    }
+    private func spokenValue(_ bar: PhoneBarEditor) -> String {
+        if bar.editing, bar.canMove(card) { return inBar ? String(localized: "Edit") : String(localized: "shell.pins.pin") }
+        if card.id == "more", bar.waiting { return String(localized: "Waiting for You [Assistant Sidebar dd81ed]") }
+        return card.count > 0 ? (card.needs ? StateName.count(.needsYou, card.count) : String(card.count)) : ""
+    }
+    #endif
+
+    private var button: some View {
         Button {
             Haptics.tap()
             action()
         } label: {
-            VStack(alignment: .leading, spacing: 0) {
-                HStack(alignment: .firstTextBaseline, spacing: Theme.Space.xs) {
-                    Text(card.title)
-                        .font(Theme.Font.bodyStrong)
-                        .foregroundStyle(Color.primary)
-                        .lineLimit(2)
-                        .multilineTextAlignment(.leading)
-                    Spacer(minLength: 0)
-                    if card.count > 0 {
-                        // Its capsule hangs over the name's line, so the line is as tall as without it.
-                        CountBadge(count: card.count, look: card.needs ? .needs : .neutral)
-                            .padding(.vertical, -Theme.Space.xxs)
-                    }
-                }
-                // The symbol at the foot of a card its row made taller.
-                Spacer(minLength: Theme.Space.xl)
-                // One height for every symbol, larger with the text: a round or a tall one would make its card taller.
-                ThemedIcon(card.symbol)
-                    .font(Theme.Font.title)
-                    .foregroundStyle(card.color)
-                    .scaledFrame(height: Theme.Size.wellS, alignment: .leading)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            .padding(Theme.Space.l)
-            .background(Theme.card, in: .rect(cornerRadius: Theme.Radius.panel, style: .continuous))
-            .contentShape(.rect(cornerRadius: Theme.Radius.panel, style: .continuous))
+            #if os(iOS)
+            if let phoneBar {
+                if inBar { PhoneTabFace(card: card, bar: phoneBar, selected: selected) }
+                else { PhoneTileFace(card: card, adding: phoneBar.editing && phoneBar.canMove(card)) }
+            } else { standardFace }
+            #else
+            standardFace
+            #endif
         }
-        .buttonStyle(.plain)
+    }
+
+    private var standardFace: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .firstTextBaseline, spacing: Theme.Space.xs) {
+                Text(card.title)
+                    .font(Theme.Font.bodyStrong)
+                    .foregroundStyle(Color.primary)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+                Spacer(minLength: 0)
+                if card.count > 0 {
+                    // Its capsule hangs over the name's line, so the line is as tall as without it.
+                    CountBadge(count: card.count, look: card.needs ? .needs : .neutral)
+                        .padding(.vertical, -Theme.Space.xxs)
+                }
+            }
+            Spacer(minLength: Theme.Space.xl)
+            ThemedIcon(card.symbol)
+                .font(Theme.Font.title)
+                .foregroundStyle(card.color)
+                .scaledFrame(height: Theme.Size.wellS, alignment: .leading)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .padding(Theme.Space.l)
+        .background(Theme.card, in: .rect(cornerRadius: Theme.Radius.panel, style: .continuous))
+        .contentShape(.rect(cornerRadius: Theme.Radius.panel, style: .continuous))
+    }
+
+    private var standard: some View {
+        button.buttonStyle(.plain)
         // Touch and hold (#24480's third batch): pin the page to the tab bar, or take it off, and arrange the pages.
         .contextMenu {
             if card.target != .messages {
@@ -377,11 +464,26 @@ private struct MoreCard: View {
             .accessibilityIdentifier("more-pin")
         }
         #if os(iOS) && canImport(PersonaNavigationSchedules)
-        Button { reorder() } label: {
-            Label(String(localized: "shell.pins.reorder", defaultValue: "Reorder",
-                         comment: "Menu item: arrange the order of the pages shown in More"), systemImage: Theme.Icon.upDown)
-        }
-        .accessibilityIdentifier("more-reorder")
+        MoreReorder(reorder: reorder)
         #endif
+    }
+}
+
+/// One reorder entry: a menu item in the system layout, the Edit affordance on the phone trial's More page.
+struct MoreReorder: View {
+    var inline = false
+    var reorder: () -> Void
+
+    var body: some View {
+        Button { reorder() } label: {
+            if inline {
+                Text("Edit").font(Theme.Font.bodyStrong).padding(.horizontal, Theme.Space.l)
+                    .tapTargetHeight().chromeSurface(in: Capsule())
+            } else {
+                Label(String(localized: "shell.pins.reorder", defaultValue: "Reorder",
+                             comment: "Menu item: arrange the order of the pages shown in More"), systemImage: Theme.Icon.upDown)
+            }
+        }
+        .accessibilityIdentifier(inline ? "phone-bar-edit" : "more-reorder")
     }
 }

@@ -340,6 +340,23 @@ struct AssistantView: View {
         return shell?.drawer ?? drawer
     }
 
+    private struct ChatVisit: Hashable {
+        let key: SessionKey
+        let readingOwner: String?
+    }
+
+    private func readingOwner(for key: SessionKey) -> String? {
+        #if os(iOS)
+        guard model.usesPhoneChats, let scope = model.phoneChats.scope else { return nil }
+        if let other = model.otherAssistant(of: key) {
+            return PhoneChatResume.Scope(group: scope.group, account: scope.account, assistant: other.id).suffix
+        }
+        return scope.suffix
+        #else
+        return nil
+        #endif
+    }
+
     /// The stack's root page. Its own property so the stack's modifier chain stays within what Xcode 26.0 can
     /// type-check in time (#5333).
     private var root: some View {
@@ -349,8 +366,10 @@ struct AssistantView: View {
             #endif
             if let key = current, pending == nil, !showsClearedMain {
                 // Another assistant's conversation not listed yet: read through the manager it was opened for.
-                ChatView(key: key, style: .assistant, itemManager: model.assistantItemManagers[key])
-                    .id(key)
+                let visit = ChatVisit(key: key, readingOwner: readingOwner(for: key))
+                ChatView(key: key, style: .assistant, itemManager: model.assistantItemManagers[key],
+                         readingOwner: visit.readingOwner)
+                    .id(visit)
                     #if os(iOS)
                     .environment(\.messageLiftHost, liftHost)
                     .background {
@@ -460,7 +479,7 @@ struct AssistantView: View {
                             openSidebar: toggleSidebar,
                             // In a health conversation New opens Health's new conversation page, whose list has the
                             // space's past ones (#4329); elsewhere the assistant's.
-                            newConversation: newFromTopBar,
+                            newConversation: shell?.phoneChats == true ? newConversation : newFromTopBar,
                             openKnowledge: { if placesByValue { show(.knowledge) } else { showKnowledge = true } },
                             openProfile: { if placesByValue { show(.profile) } else { navPath.wrappedValue.append(AssistantProfileRootRoute()) } })
             #if os(iOS)
@@ -1236,7 +1255,8 @@ struct AssistantView: View {
         // From an open conversation, New chat is the welcome page. The empty page after Clear context stays only
         // when New chat is tapped from that page (nothing is open) (#5100).
         model.forgetMainClearForNewChat(from: current)
-        withAnimation(Theme.Motion.standard) {
+        if shell?.phoneChats == true { model.noteNewAssistantChat() }
+        withAnimation(Theme.Motion.reduced ? nil : Theme.Motion.standard) {
             starterEffort = nil
             model.assistantCurrent = nil
             pending = nil

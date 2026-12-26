@@ -745,6 +745,7 @@ struct AssistantActionBar: View {
     @State private var pipelineHandoffFlash: String?
     private var store: TasksStore { .shared }
 
+    @Environment(\.chatLayout) private var layout
     private var entryRow: AnyLayout { AnyLayout(HStackLayout(spacing: Theme.Space.s)) }
 
     var body: some View {
@@ -842,7 +843,12 @@ struct AssistantActionBar: View {
                         }
                     }
                     let entries = content.entries(open: open)
-                    ForEach(entries.filter { $0 != .summary }) { entry($0, count: content.count($0)) }
+                    ForEach(entries.filter { $0 != .summary }) { item in
+                        if !layout.reading || item == open || content.count(item) > 0
+                            || (item == .running && (!content.finished.isEmpty || !content.shelved.isEmpty)) {
+                            entry(item, count: content.count(item))
+                        }
+                    }
                     if inMain {
                         WrapUpEntry(conversation: conversation, open: wrapUpOpen) {
                             withAnimation(Theme.Motion.state) {

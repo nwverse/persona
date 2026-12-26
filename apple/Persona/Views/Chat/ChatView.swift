@@ -198,7 +198,12 @@ struct ChatView: View {
     /// The line being landed on, measured while landing and while its place is kept (`landingFrame`).
     @State private var landing: String?
 
-    private var readKey: String { ChatReadingCheckpoint.storageKey(shownKey) }
+    /// Captured for this visit, not looked up while the old page goes away after an assistant switch.
+    private let readingOwner: String?
+    private var readKey: String {
+        let key = ChatReadingCheckpoint.storageKey(shownKey)
+        return readingOwner.map { key + ".phone." + $0 } ?? key
+    }
     @State private var renaming: Session?
     @State private var closing: Session?
     @State private var deleting: Session?
@@ -303,7 +308,8 @@ struct ChatView: View {
     /// that session directly without redirecting to its parent. `initialSubagent`: an embedded `parent@agent` subagent to
     /// show immediately when hosted by `SubagentDetailPage`.
     init(key: SessionKey, style: ChatStyle = .dev, itemManager: String? = nil, sidePage: Bool = false,
-         backgroundActivity: Bool = false, initialSubagent: Subagent? = nil) {
+         backgroundActivity: Bool = false, initialSubagent: Subagent? = nil, readingOwner: String? = nil) {
+        self.readingOwner = readingOwner
         // Built again for the same path (a tree swap): the agent its header switched to, not the one it opened with.
         #if os(iOS)
         var start = style == .dev && !sidePage ? AppModel.shared.chatSwitched[key] ?? key : key
@@ -1245,7 +1251,7 @@ struct ChatView: View {
                                             presentation: presentation)
         let feed = projection.feed(allFeed, for: presentation)
         var lines = backgroundActivity ? projection.activity : projection.timeline
-        if NativeTemplateStore.shared.plainMainChat, style == .assistant, !backgroundActivity {
+        if NativeTemplateStore.shared.plainMainChat, !layout.reading, style == .assistant, !backgroundActivity {
             // Questions, replies and work needing the owner. Finished patrols and briefings stay in Background activity;
             // a live supervision round, plans, tasks, live cards and errors remain in the main timeline (#17129).
             lines = lines.filter { line in
@@ -3523,7 +3529,11 @@ struct ChatView: View {
     }
 
     /// How the chat draws (#1666): the new conversation layout in Persona's conversations on iPhone and iPad.
-    private var layout: ChatLayout { ChatLayoutSettings.shared.layout(assistant: style == .assistant) }
+    private var layout: ChatLayout {
+        var layout = ChatLayoutSettings.shared.layout(assistant: style == .assistant)
+        layout.reading = layout.on && !backgroundActivity && shell?.phoneChats == true
+        return layout
+    }
 
     /// Where a finger held still opens the right-edge navigator (window coordinates): the band along the list's right
     /// edge, below the top bar floating over it.
@@ -4058,7 +4068,8 @@ struct ChatView: View {
             let detail = if ChatBaseline.lifecycle {
                 "top=\(scratch.reading.top ?? "-") checkpoint=\(scratch.checkpointLine ?? "-") restored=\(scratch.restoredLine ?? "-") "
                     + "restoredVisible=\(scratch.restoredLine.map(scratch.drawnLines.contains) == true ? 1 : 0) projections=\(scratch.checkpointProjections) "
-                    + "inactive=\(scratch.inactiveTransitions) latest=\(scratch.latestCheckpoints) saved=\(scratch.savedCheckpoints) assistant=\(style == .assistant ? 1 : 0)"
+                    + "inactive=\(scratch.inactiveTransitions) latest=\(scratch.latestCheckpoints) saved=\(scratch.savedCheckpoints) assistant=\(style == .assistant ? 1 : 0) "
+                    + "key=\(key.machineID)/\(key.sessionID)"
             } else {
                 (streamScrollFixture?.handoff.summary.label ?? "") + "key=\(key.machineID)/\(key.sessionID)"
             }
@@ -4069,27 +4080,29 @@ struct ChatView: View {
     }
     #endif
 
-    /// ↓ over the list. It comes and goes with a short scale and fade, not at once (#3027).
+    /// Keep the newest-edge control out of both the view and accessibility trees when it is absent (#3027).
     @ViewBuilder private var arrowLayer: some View {
-        ZStack { jumpArrow }.animation(scratch.presentationActive ? Theme.Motion.state : nil, value: arrowShows)
+        ZStack { jumpArrow }
+            .animation(scratch.presentationActive && !(layout.reading && Theme.Motion.reduced) ? Theme.Motion.state : nil,
+                       value: arrowShows)
     }
 
     @ViewBuilder private var jumpArrow: some View {
-            if arrowShows {
-                Button(action: jumpToEnd) {
-                    ThemedIcon(Theme.Icon.down).font(Theme.Font.bodyStrong).scaledFrame(width: Theme.Size.avatar, height: Theme.Size.avatar)
-                }
-                .accessibilityLabel("Jump to Latest")
-                .themedButton()
-                .clipShape(.circle)
-                #if os(iOS)
-                // The finger is taken by a UIKit view over the button, on touch-down: on a phone, a tap on the button
-                // while the list still glided did nothing (`JumpArrowTouch`, #3027).
-                .overlay { JumpArrowTouch(action: jumpToEnd) }
-                #endif
-                .padding(Theme.Space.l)
-                .transition(.scale.combined(with: .opacity))
+        if arrowShows {
+            Button(action: jumpToEnd) {
+                ThemedIcon(Theme.Icon.down).font(Theme.Font.bodyStrong).scaledFrame(width: Theme.Size.avatar, height: Theme.Size.avatar)
             }
+            .accessibilityLabel("Jump to Latest")
+            .themedButton()
+            .clipShape(.circle)
+            #if os(iOS)
+            // The finger is taken by a UIKit view over the button, on touch-down: on a phone, a tap on the button
+            // while the list still glided did nothing (`JumpArrowTouch`, #3027).
+            .overlay { JumpArrowTouch(action: jumpToEnd) }
+            #endif
+            .padding(Theme.Space.l)
+            .transition(layout.reading ? .opacity : .scale.combined(with: .opacity))
+        }
     }
 
     #if os(iOS)
@@ -4143,7 +4156,7 @@ struct ChatView: View {
         HiddenDuringCall(key: key) {
             // Needs You (always visible), In Progress and neutral Wrap Up in one row (#3393, #16165); Finished opens
             // from the tray header instead of staying persistent on the collapsed bar.
-            if !NativeTemplateStore.shared.plainMainChat {
+            if !NativeTemplateStore.shared.plainMainChat || layout.reading {
                 // It steps aside with the cards while the @ list is open: above the keyboard they do not fit together.
                 if !mentionOpen {
                     AssistantActionBar(conversation: conversation, key: key, computer: computerActivity, dock: dock, dockOwn: own)
@@ -4321,7 +4334,7 @@ struct ChatView: View {
                 }
             }
             return AnyView(column.frame(maxWidth: .infinity, alignment: .leading))
-            .padding(.horizontal, Theme.Space.m)
+            .padding(.horizontal, layout.reading ? Theme.PhoneChats.inset : Theme.Space.m)
             .padding(.bottom, Theme.Space.s)
             .animation(Theme.Motion.standard, value: status)
             .animation(Theme.Motion.standard, value: model.interactions(for: key).map(\.id))
@@ -4569,7 +4582,7 @@ struct ChatView: View {
                           questionLayout: ChatQuestionReadLayout?) -> some View {
         let rows = store.rows
         let newestID = lines.last?.id
-        return LazyVStack(alignment: .leading, spacing: Theme.Space.l) {
+        return LazyVStack(alignment: .leading, spacing: layout.reading ? Theme.Space.xl : Theme.Space.l) {
             // Newest first (the list is drawn upside down): the end sentinel, live text, unsent messages, lines (a failed
             // message among them, before the first line written after it).
             // It takes no room: past it come only the rows' spacing and the list's room at its end (`endRoom`).
@@ -4901,7 +4914,7 @@ struct ChatView: View {
         .id(listBuild) // built again after a fold that left it drawing nothing (`listBuild`)
         // Side margins as scroll content margins, not padding: jumping to a row aligns its leading edge with the
         // margin instead of the screen edge (padding shifted the page 16pt sideways after landing on a row).
-        .contentMargins(.horizontal, 16, for: .scrollContent)
+        .contentMargins(.horizontal, layout.reading ? Theme.PhoneChats.inset : Theme.Space.page, for: .scrollContent)
         .onScrollTargetVisibilityChange(idType: String.self) { ids in
             guard scratch.presentationActive else { return }
             scratch.visibleLines = ids
@@ -6832,7 +6845,7 @@ struct ChatView: View {
                 if style == .assistant, Self.debugEdgeScrub > 0 { Task { await showEdgeScrub(Self.debugEdgeScrub) } }
                 #endif
             }
-            if style == .dev { AppModel.rememberChat(key) }
+            if style == .dev { model.rememberAgentVisit(key) }
             #if DEBUG
             if UserDefaults.standard.bool(forKey: "openTerminalPane") { openTerminal() }
             if UserDefaults.standard.bool(forKey: "openSpaceFromChat") { // chat → its space page
@@ -7607,7 +7620,7 @@ struct ChatView: View {
         model.show(next, by: owner)
         model.sawChat(next)
         if style == .dev {
-            AppModel.rememberChat(next)
+            model.rememberAgentVisit(next)
             #if os(iOS)
             model.chatSwitched[opened] = next == opened ? nil : next
             #endif
@@ -8098,6 +8111,14 @@ struct Composer: View, Equatable {
     private var savedPrompts: SavedPromptStore { .shared }
     let key: SessionKey
     var status: SessionStatus
+    private var assistantPlaceholder: String {
+        if shell?.phoneChats == true, shellChat {
+            return key == model.assistantMain
+                ? String(localized: "Message \(model.assistantTitleName) [Phone Chats]")
+                : String(localized: "Send a message [Phone Chats]")
+        }
+        return shellChat ? String(localized: "Ask \(model.assistantShownName)") : placeholder ?? String(localized: "Message Claude")
+    }
     var placeholder: String?
     /// The link card covers the chat (ChatView's `link`): a picture handed in (a preview's screenshot, #150) lands without
     /// raising the keyboard, which would close the card.
@@ -8966,7 +8987,7 @@ struct Composer: View, Equatable {
                 // subscribes to `ComposerDraftState.text` or `ComposerSelectionBox.selection` on every keystroke (#32101).
                 ComposerShellHost(draft: draftState, selectionBox: selectionBox, writeDraft: { applyTypedDraft($0) },
                                   placeholder: showQueueHint ? String(localized: "Add a note (queued)")
-                                      : (suggestion ?? (shellChat ? String(localized: "Ask \(model.assistantShownName)") : placeholder ?? String(localized: "Message Claude"))),
+                                      : (suggestion ?? assistantPlaceholder),
                                   showsFieldHoldPrompt: !showQueueHint && suggestion == nil,
                                   focused: {
                                       #if os(iOS)
@@ -11416,7 +11437,7 @@ private struct ChatLiveText: View {
         // Held, or the stream over: the words whole, not revealed further (#6651).
         let done = held != nil || store.liveDone
         if !text.isEmpty, !hidesBotmuxSentinel || !BotmuxDisplay.hidesSentinel(text, role: "assistant", mode: .decoded) {
-            if layout.on {
+            if layout.on && !layout.reading {
                 StreamingText(text: text, done: done)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .chatBoxed(Theme.ChatBox.persona)

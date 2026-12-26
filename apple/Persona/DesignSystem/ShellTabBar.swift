@@ -24,6 +24,15 @@ enum ShellTabBar {
     enum Item: Hashable, CaseIterable {
         case agents, assistant, messages, more
 
+        var choice: ShellTabChoice {
+            switch self {
+            case .assistant: .page(0)
+            case .agents: .page(1)
+            case .messages: .page(2)
+            case .more: .more
+            }
+        }
+
         /// The places, in the owner's order (2026-12-08, #25980): Assistant, Agents, Messages while it is on, then
         /// More — the Persona conversation on the left and Agents beside it. Pinned pages go between Agents and More.
         static func places(messages: Bool) -> [Item] {
