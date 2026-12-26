@@ -120,19 +120,19 @@ func (card *checkedCard) check(ctx context.Context, name func(context.Context, s
 		return review, err
 	}
 	review.Unsettled = platform.Owed(ctx)
-	for _, machine := range card.questions.Unanswered(ctx) {
+	for _, machine := range platform.Unanswered(ctx) {
 		review.Unanswered = append(review.Unanswered, name(ctx, machine))
 	}
 	return review, nil
 }
 
 // placeTime is how long a check waits for the computers it may choose from: they are asked at the same time, and one that
-// does not answer by then is passed over (platform.Silent), so that it does not take the time of the others.
+// needs longer is passed over (platform.PassOver), so that it does not take the time of the others.
 const placeTime = 5 * time.Second
 
 // AskComputersAhead asks every one of machines what choosing among them needs, before they are looked at one by one.
 // Outside a check they are asked when their turn comes.
-func AskComputersAhead(ctx context.Context, machines []string, ask func(ctx context.Context, machine string)) {
+func AskComputersAhead(ctx context.Context, logf func(string, ...any), machines []string, ask func(ctx context.Context, machine string)) {
 	if !platform.InCheck(ctx) || len(machines) < 2 {
 		return
 	}
@@ -141,9 +141,15 @@ func AskComputersAhead(ctx context.Context, machines []string, ask func(ctx cont
 	var asked sync.WaitGroup
 	for _, machine := range machines {
 		asked.Go(func() {
-			defer rpc.CatchHandlerPanic("choosing "+machine, new(error))
-			if ask(ahead, machine); platform.WaitsFor(ctx, machine) {
-				platform.Silent(ctx, machine)
+			var err error
+			defer func() {
+				if err != nil {
+					logf("placement: asking %s ahead: %v", machine, err)
+				}
+			}()
+			defer rpc.CatchHandlerPanic("asking a computer ahead", &err)
+			if ask(ahead, machine); ahead.Err() != nil {
+				platform.PassOver(ctx, machine)
 			}
 		})
 	}

@@ -170,6 +170,9 @@ func (u *usageWindowsHub) briefly(ctx context.Context, sources []usageSource, no
 	accounts := u.read(context.WithoutCancel(ctx), sources, now)
 	u.mu.Lock()
 	round := u.loading
+	if u.manual != nil { // a Refresh now takes long, and what is known stands meanwhile (read)
+		round = nil
+	}
 	u.mu.Unlock()
 	if round == nil {
 		return accounts

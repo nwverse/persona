@@ -549,7 +549,7 @@ func (c *Component) hydrateExecDeclTarget(
 				first[channel] = strings.TrimSpace(name)
 			}
 		}
-		askAhead(ctx, slices.Collect(maps.Values(first)), func(name string) {
+		c.askAhead(ctx, slices.Collect(maps.Values(first)), func(name string) {
 			ctx, cancel := platform.Extra(withModelHost(ctx, effHost), 3*time.Second)
 			defer cancel()
 			_, _ = c.LauncherModelRows(ctx, machine, name, false)

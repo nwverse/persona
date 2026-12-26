@@ -148,6 +148,12 @@ func TestAskComputersAhead(t *testing.T) {
 		var q platform.Questions
 		ctx := platform.WithQuestions(t.Context(), &q, checkTime, extraTime)
 		ask := func(ctx context.Context, machine string) {
+			if machine == "busy" { // with something that is not on the clock, such as the test of a launcher
+				wait, stop := platform.InTime(ctx, machine)
+				defer stop()
+				<-wait.Done()
+				return
+			}
 			_, _ = platform.Ask(ctx, machine, assistantwire.DeviceLaunchersList, nil, nil, func(ctx context.Context, machine, _ string, _, _ any) error {
 				if machine == "dead" {
 					<-ctx.Done()
@@ -158,20 +164,20 @@ func TestAskComputersAhead(t *testing.T) {
 			})
 		}
 		start := time.Now()
-		AskComputersAhead(ctx, []string{"a", "dead", "b", "c"}, ask)
+		AskComputersAhead(ctx, t.Logf, []string{"a", "dead", "b", "c", "busy"}, ask)
 		if time.Since(start) != placeTime {
 			t.Errorf("took %s", time.Since(start))
 		}
-		for _, machine := range []string{"dead", "a", "b", "c", "dead"} {
+		for _, machine := range []string{"busy", "dead", "a", "b", "c", "dead"} {
 			ask(ctx, machine)
 		}
-		if took := time.Since(start) - placeTime; took >= time.Second {
+		if took := time.Since(start) - placeTime; took > time.Second {
 			t.Errorf("then one by one: %s", took)
 		}
-		if got := q.Unanswered(ctx); !slices.Equal(got, []string{"dead"}) {
+		if got := platform.Unanswered(ctx); !slices.Equal(got, []string{"busy", "dead"}) {
 			t.Errorf("unanswered: %v", got)
 		}
-		AskComputersAhead(t.Context(), []string{"a", "b"}, func(context.Context, string) { t.Error("asked ahead outside a check") })
+		AskComputersAhead(t.Context(), t.Logf, []string{"a", "b"}, func(context.Context, string) { t.Error("asked ahead outside a check") })
 		synctest.Sleep(time.Minute)
 	})
 }

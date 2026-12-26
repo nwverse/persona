@@ -147,6 +147,7 @@ func (c *AnswerCache[T]) GetOrFetch(
 		if last {
 			cancel()
 		}
+		GaveUp(ctx, machine)
 		return zero, ctx.Err()
 	}
 }

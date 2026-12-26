@@ -1,11 +1,14 @@
 package models
 
 import (
+	"context"
 	"fmt"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/launcherlist"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -25,7 +28,7 @@ func TestACheckLeavesALauncherProbeRunning(t *testing.T) {
 	if _, got, checked := s.RecheckLauncherNow(check, "l4", "work"); got || checked {
 		t.Fatalf("got %t, checked %t without waiting", got, checked)
 	}
-	if silent := q.Unanswered(check); len(silent) != 1 || silent[0] != "l4" {
+	if silent := platform.Unanswered(check); len(silent) != 1 || silent[0] != "l4" {
 		t.Errorf("unanswered: %v", silent)
 	}
 	<-entered
@@ -76,13 +79,52 @@ func TestCardRevisionFollowsEveryChange(t *testing.T) {
 		{"a provider's models", func() { <-time.After(time.Millisecond); c.invalidateGatewayModelRows("gate") }},
 	} {
 		step.change()
-		revision := fmt.Sprint(c.CardRevision(t.Context()))
+		revision := fmt.Sprint(c.CardRevision(t.Context(), []string{"box"}))
 		if before, ok := seen[revision]; ok {
 			t.Errorf("%s: the same as %s", step.name, before)
 		}
 		seen[revision] = step.name
-		if again := fmt.Sprint(c.CardRevision(t.Context())); again != revision {
+		if again := fmt.Sprint(c.CardRevision(t.Context(), []string{"box"})); again != revision {
 			t.Errorf("%s: it changes by itself", step.name)
 		}
 	}
+}
+
+// inACheck is a host whose questions go through the check they belong to, as the assistant's own do (Service.call).
+type inACheck struct {
+	*roleLaunchTestHost
+	lists int
+}
+
+func (h *inACheck) Call(ctx context.Context, device, method string, params, out any) error {
+	send := func(ctx context.Context, device, method string, params, out any) error {
+		if method == assistantwire.DeviceLaunchersList {
+			h.lists++
+		}
+		return h.roleLaunchTestHost.Call(ctx, device, method, params, out)
+	}
+	if asked, err := platform.Ask(ctx, device, method, params, out, send); asked {
+		return err
+	}
+	return send(ctx, device, method, params, out)
+}
+
+// A computer's launcher list that was dropped is asked for again, also by the check that had read it before.
+func TestADroppedLauncherListIsAskedForAgain(t *testing.T) {
+	_, inner := newRoleLaunchComponent(t)
+	h := &inACheck{roleLaunchTestHost: inner}
+	c := New(h)
+	var q platform.Questions
+	check := platform.WithQuestions(t.Context(), &q, time.Minute, time.Minute)
+	read := func(want int) {
+		t.Helper()
+		var list MachineLauncherListing
+		if err := c.CachedLauncherList(check, "box", launcherlist.ReadIn(""), &list); err != nil || len(list.Launchers) == 0 || h.lists != want {
+			t.Errorf("%d launchers after %d questions, want %d: %v", len(list.Launchers), h.lists, want, err)
+		}
+	}
+	read(1)
+	read(1)
+	c.InvalidateLauncherListCache("box")
+	read(2)
 }

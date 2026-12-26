@@ -197,11 +197,14 @@ func (c *Cache) storeLocked(key Key, raw json.RawMessage, connAt time.Time, seq 
 	delete(c.flights, key)
 }
 
-// Generation changes whenever a computer's answers are dropped (Invalidate).
-func (c *Cache) Generation() uint64 {
+// Generation changes whenever machine's answers are dropped (Invalidate); with "", whenever any computer's are.
+func (c *Cache) Generation(machine string) uint64 {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.drops
+	if machine == "" {
+		return c.drops
+	}
+	return c.gen[machine] + c.allGen
 }
 
 // Invalidate drops machine's answers and remembered failures (""; every machine's), and any fetch in flight
@@ -464,6 +467,7 @@ func (c *Cache) Read(ctx context.Context, h Host, machine string, opts ReadOpts,
 			}
 		}
 		c.mu.Unlock()
+		platform.GaveUp(ctx, machine)
 		return ctx.Err()
 	}
 }

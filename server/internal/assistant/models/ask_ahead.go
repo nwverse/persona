@@ -1,6 +1,7 @@
 package models
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"strings"
@@ -14,14 +15,20 @@ import (
 // askAhead asks for several launchers' models at once, for a check of a Start card: one after the other, a slow computer
 // would take its time for each. ask waits for its answer, and whoever needs it next finds it kept (platform.Questions).
 // Outside a check nothing is asked ahead.
-func askAhead(ctx context.Context, launchers []string, ask func(launcher string)) {
+func (c *Component) askAhead(ctx context.Context, launchers []string, ask func(launcher string)) {
 	if !platform.InCheck(ctx) || len(launchers) < 2 {
 		return
 	}
 	var asked sync.WaitGroup
 	for _, name := range launchers {
 		asked.Go(func() {
-			defer rpc.CatchHandlerPanic("models of "+name, new(error))
+			var err error
+			defer func() {
+				if err != nil {
+					c.host.Logf("models: asking for %s's ahead: %v", name, err)
+				}
+			}()
+			defer rpc.CatchHandlerPanic("asking for models ahead", &err)
 			ask(name)
 		})
 	}
@@ -47,17 +54,25 @@ func withModelHost(ctx context.Context, host string) context.Context {
 }
 
 // CardRevision changes with what a Start card's launchers and models are picked by: the profiles, the providers Persona
-// manages, and any computer's own launchers. It holds no value that may be shown: it is only hashed.
-func (c *Component) CardRevision(ctx context.Context) []any {
+// manages, and the launchers of its tasks' computers ("": of any, for a task without one). It holds no value that may be
+// shown: it is only hashed.
+func (c *Component) CardRevision(ctx context.Context, machines []string) []any {
 	profiles, _, _ := c.ReadModelProfiles(ctx)
 	state, _ := c.ReadModelProfileState(ctx)
-	return []any{profiles, state.Active, c.StoredLaunchers(ctx), c.launchersRevision()}
+	launchers := make([]string, len(machines))
+	for i, machine := range machines {
+		launchers[i] = c.launchersRevision(machine)
+	}
+	return []any{profiles, state.Active, c.StoredLaunchers(ctx), launchers}
 }
 
-// launchersRevision changes when what is kept of the computers' launchers or models is dropped. A check's question about
-// them is asked as of it (platform.AsOf): an answer from before does not come back as a new one.
-func (c *Component) launchersRevision() string {
+// launchersRevision changes when what is kept of machine's launchers or models is dropped. A check's question about them
+// is asked as of it (platform.AsOf): an answer from before does not come back as a new one.
+func (c *Component) launchersRevision(machine string) string {
+	if machine != "" {
+		machine = cmp.Or(c.host.Canonical(machine), machine)
+	}
 	c.models.CacheMu.Lock()
 	defer c.models.CacheMu.Unlock()
-	return fmt.Sprint(c.models.LauncherLists.Generation(), " ", c.models.modelRowsChanged.UnixNano())
+	return fmt.Sprint(c.models.LauncherLists.Generation(machine), " ", c.models.modelRowsChanged.UnixNano())
 }

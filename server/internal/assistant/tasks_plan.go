@@ -1328,18 +1328,26 @@ func (s *Service) askAheadOfPlacing(ctx context.Context, cand PlanTask, requeste
 			devices[d.ID] = d
 		}
 	}
-	permconfirm.AskComputersAhead(ctx, slices.Sorted(maps.Keys(devices)), func(ctx context.Context, id string) {
+	permconfirm.AskComputersAhead(ctx, s.logf, slices.Sorted(maps.Keys(devices)), func(ctx context.Context, id string) {
 		ahead := newPlacement("auto", "enforce")
 		ahead.ID = pl.ID // finds the folder's answer kept (taskDirectoryStatus)
-		s.devicePassesPlacementHardConstraints(ctx, cand, devices[id], true, ahead)
-		s.previewTaskPermission(ctx, cand.on(id), requested, true, false)
+		if ok, _ := s.devicePassesPlacementHardConstraints(ctx, cand, devices[id], true, ahead); ok {
+			s.previewTaskPermission(ctx, cand.on(id), requested, true, false)
+		}
 	})
 }
 
 // cardChoices names what a check of p's Start card is about: its tasks, what was changed on it, and the settings it is checked by.
 func (s *Service) cardChoices(ctx context.Context, p *TaskPlan, edits []PlanTask, opts planStartOptions) string {
 	cfg := s.settings(ctx)
-	return permconfirm.Revision([]any{p.ID, p.Tasks, edits, opts.skipIndices, opts.allowOverlapIndices, cfg.DefaultPermissionMode, cfg.TaskWorkspacePreference, s.models().CardRevision(ctx)})
+	var machines []string
+	for i, t := range p.Tasks {
+		if i < len(edits) && edits[i].Machine != "" {
+			t = edits[i]
+		}
+		machines = append(machines, t.Machine)
+	}
+	return permconfirm.Revision([]any{p.ID, p.Tasks, edits, opts.skipIndices, opts.allowOverlapIndices, cfg.DefaultPermissionMode, cfg.TaskWorkspacePreference, s.models().CardRevision(ctx, machines)})
 }
 func (s *Service) handlePlanStart(w http.ResponseWriter, r *http.Request, reviewed bool) {
 	permconfirm.HandleStart[PlanTask](w, r, reviewed, fullRole, ownerStart, s.requestLang, func(ctx context.Context, id string, edits []PlanTask, remember bool, skip, allow []int, perms []assistantwire.TaskPermissionPreview, readyOnly bool) (any, error) {

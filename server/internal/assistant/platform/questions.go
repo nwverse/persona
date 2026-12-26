@@ -38,8 +38,11 @@ const (
 // timed: a check waits for the answer no longer than its time. Any other question, such as one to the hub or a real
 // request to a model, keeps its own limit and is not kept.
 func timed(method string) bool {
-	return shared(method) || method == assistantwire.DeviceClaudeSettings || method == "fs.stat" ||
-		strings.HasPrefix(method, "worktree.") || strings.HasPrefix(method, "workspace.")
+	if shared(method) || method == assistantwire.DeviceClaudeSettings || method == "launchers.own_service" {
+		return true
+	}
+	area, _, _ := strings.Cut(strings.TrimPrefix(method, "task."), ".")
+	return slices.Contains([]string{"worktree", "workspace", "workspaces", "git", "fs"}, area)
 }
 
 // shared: the answer says how a computer is set up. Claude Code's settings are left out: the assistant does not hear when
@@ -53,12 +56,10 @@ func shared(method string) bool {
 }
 
 type question struct {
-	machine string
-	needed  bool          // someone waited who cannot do without it (Extra)
-	done    chan struct{} // closed with raw and err set
-	raw     json.RawMessage
-	err     error
-	at      time.Time // when it was answered
+	done chan struct{} // closed with raw and err set
+	raw  json.RawMessage
+	err  error
+	at   time.Time // when it was answered
 }
 
 // checkClock is one check's time: it waits for computers until end, and for answers it can do without for extra in all.
@@ -69,7 +70,8 @@ type checkClock struct {
 	mu       sync.Mutex
 	extraEnd time.Time
 	owed     bool     // an extra answer was not waited for to its end
-	silent   []string // computers that did not answer something else in time (Silent)
+	missed   []string // computers that did not say in time something that the check needs
+	passed   []string // those among them that it no longer waits for (PassOver)
 }
 
 type (
@@ -94,7 +96,8 @@ func clockOf(ctx context.Context) *checkClock {
 func InCheck(ctx context.Context) bool { return clockOf(ctx) != nil }
 
 // InTime is ctx for waiting for machine: in a check it ends when the check may wait no longer, after the last moment
-// that every question gets. A computer that was silent before gets only that moment.
+// that every question gets. A computer that was passed over gets only that moment. Whoever gives up waiting says so
+// (GaveUp).
 func InTime(ctx context.Context, machine string) (context.Context, context.CancelFunc) {
 	c := clockOf(ctx)
 	if c == nil {
@@ -102,22 +105,54 @@ func InTime(ctx context.Context, machine string) (context.Context, context.Cance
 	}
 	left := time.Until(c.end)
 	c.mu.Lock()
-	if slices.Contains(c.silent, machine) {
+	if slices.Contains(c.passed, machine) {
 		left = 0
 	}
 	c.mu.Unlock()
 	return context.WithTimeout(ctx, max(left, lastMoment))
 }
 
-// Silent says that the check no longer waits for machine, which did not answer in time.
-func Silent(ctx context.Context, machine string) {
+// GaveUp says that the check went on without machine's answer because the time of ctx, for waiting for it, was over. An
+// answer that the check can do without may still change it (Owed); with any other, the computer did not answer.
+func GaveUp(ctx context.Context, machine string) {
+	c := clockOf(ctx)
+	if c == nil || !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return
+	}
+	if extra, _ := ctx.Value(extraKey{}).(bool); extra {
+		Owe(ctx)
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.missed = add(c.missed, machine)
+}
+
+// PassOver says that the check no longer waits for machine, which did not answer in the time it had.
+func PassOver(ctx context.Context, machine string) {
 	if c := clockOf(ctx); c != nil {
 		c.mu.Lock()
 		defer c.mu.Unlock()
-		if !slices.Contains(c.silent, machine) {
-			c.silent = append(c.silent, machine)
-		}
+		c.missed, c.passed = add(c.missed, machine), add(c.passed, machine)
 	}
+}
+
+func add(list []string, name string) []string {
+	if slices.Contains(list, name) {
+		return list
+	}
+	return append(list, name)
+}
+
+// Unanswered are the computers that the check that ctx belongs to waited for in vain, sorted.
+func Unanswered(ctx context.Context) []string {
+	c := clockOf(ctx)
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.Sorted(slices.Values(c.missed))
 }
 
 // Unhurried is ctx without a check's clock: for a read that others may join, who have not that little time.
@@ -137,19 +172,14 @@ func AsOf(ctx context.Context, revision string) context.Context {
 // Extra bounds the wait for an answer by limit, as context.WithTimeout. In a check, it is an answer that the check can do
 // without: all of them together get the check's extra time, from the first one on.
 func Extra(ctx context.Context, limit time.Duration) (context.Context, context.CancelFunc) {
-	if c := clockOf(ctx); c != nil {
-		c.mu.Lock()
-		if c.extraEnd.IsZero() {
-			c.extraEnd = time.Now().Add(c.extra)
-		}
-		limit = min(limit, time.Until(c.extraEnd))
-		c.mu.Unlock()
+	if left, checking := ExtraLeft(ctx); checking {
+		limit = min(limit, left)
 		ctx = context.WithValue(ctx, extraKey{}, true)
 	}
 	return context.WithTimeout(ctx, limit)
 }
 
-// ExtraLeft is how long a check still waits for extra answers; false outside a check.
+// ExtraLeft is how long a check still waits for extra answers, which starts with the first look; false outside a check.
 func ExtraLeft(ctx context.Context) (time.Duration, bool) {
 	c := clockOf(ctx)
 	if c == nil {
@@ -158,9 +188,12 @@ func ExtraLeft(ctx context.Context) (time.Duration, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.extraEnd.IsZero() {
-		return min(c.extra, time.Until(c.end)), true
+		c.extraEnd = time.Now().Add(c.extra)
+		if c.end.Before(c.extraEnd) {
+			c.extraEnd = c.end
+		}
 	}
-	return min(time.Until(c.extraEnd), time.Until(c.end)), true
+	return time.Until(c.extraEnd), true
 }
 
 // Owe says that the check goes on without an extra answer that is still to come.
@@ -198,16 +231,14 @@ func Ask(ctx context.Context, machine, method string, params, out any, ask func(
 	defer cancel()
 	revision, _ := ctx.Value(revisionKey{}).(string)
 	key := machine + "\x00" + method + "\x00" + string(body) + "\x00" + revision
-	extra, _ := ctx.Value(extraKey{}).(bool)
-	over := false // the check's time
-	if c := clockOf(ctx); c != nil {
-		over = !time.Now().Before(c.end)
-	}
-	late := func() (bool, error) {
-		if extra {
-			Owe(ctx)
+	c := clockOf(ctx)
+	hopeless := func() bool { // the check's time is over, and this computer has said nothing in it
+		if c == nil || time.Now().Before(c.end) {
+			return false
 		}
-		return true, cmp.Or(ctx.Err(), context.DeadlineExceeded)
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return slices.Contains(c.missed, machine)
 	}
 	q.mu.Lock()
 	if q.count++; !shared(method) {
@@ -219,23 +250,19 @@ func Ask(ctx context.Context, machine, method string, params, out any, ask func(
 		}
 	}
 	it := q.sent[key]
+	if (it == nil || !it.over()) && (ctx.Err() != nil || hopeless()) { // too late to ask, or to wait again
+		q.mu.Unlock()
+		GaveUp(ctx, machine)
+		return true, cmp.Or(ctx.Err(), context.DeadlineExceeded)
+	}
 	if it == nil {
-		if ctx.Err() != nil || over && q.waitsFor(machine) { // too late to ask
-			q.mu.Unlock()
-			return late()
-		}
-		it = &question{machine: machine, done: make(chan struct{})}
+		it = &question{done: make(chan struct{})}
 		if q.sent == nil {
 			q.sent = map[string]*question{}
 		}
 		q.sent[key] = it
-		go q.send(context.WithValue(Unhurried(context.WithoutCancel(ctx)), questionsKey{}, (*Questions)(nil)), key, it, method, params, ask)
+		go q.send(context.WithValue(Unhurried(context.WithoutCancel(ctx)), questionsKey{}, (*Questions)(nil)), key, it, machine, method, params, ask)
 	}
-	if over && it.needed && !it.over() { // waited for already
-		q.mu.Unlock()
-		return late()
-	}
-	it.needed = it.needed || !extra
 	q.mu.Unlock()
 	select {
 	case <-it.done:
@@ -243,7 +270,8 @@ func Ask(ctx context.Context, machine, method string, params, out any, ask func(
 		select {
 		case <-it.done:
 		case <-ctx.Done():
-			return late()
+			GaveUp(ctx, machine)
+			return true, ctx.Err()
 		}
 	}
 	if it.err != nil || out == nil || len(it.raw) == 0 {
@@ -252,7 +280,7 @@ func Ask(ctx context.Context, machine, method string, params, out any, ask func(
 	return true, json.Unmarshal(it.raw, out)
 }
 
-func (q *Questions) send(ctx context.Context, key string, it *question, method string, params any, ask func(context.Context, string, string, any, any) error) {
+func (q *Questions) send(ctx context.Context, key string, it *question, machine, method string, params any, ask func(context.Context, string, string, any, any) error) {
 	ctx, cancel := context.WithTimeout(ctx, questionLimit)
 	defer cancel()
 	raw, err := json.RawMessage(nil), errors.New("the question to the computer did not end")
@@ -266,7 +294,7 @@ func (q *Questions) send(ctx context.Context, key string, it *question, method s
 		close(it.done)
 	}()
 	defer rpc.CatchHandlerPanic(method, &err)
-	err = ask(ctx, it.machine, method, params, &raw)
+	err = ask(ctx, machine, method, params, &raw)
 }
 
 func (it *question) over() bool {
@@ -276,44 +304,4 @@ func (it *question) over() bool {
 	default:
 		return false
 	}
-}
-
-// waitsFor: machine has not answered yet something that a check needs. The caller holds mu.
-func (q *Questions) waitsFor(machine string) bool {
-	for _, it := range q.sent {
-		if it.machine == machine && it.needed && !it.over() {
-			return true
-		}
-	}
-	return false
-}
-
-// WaitsFor: machine has not answered yet something that the check that ctx belongs to needs.
-func WaitsFor(ctx context.Context, machine string) bool {
-	q, _ := ctx.Value(questionsKey{}).(*Questions)
-	if q == nil {
-		return false
-	}
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	return q.waitsFor(machine)
-}
-
-// Unanswered are the computers that the check that ctx belongs to waited for with something it needs, and in vain, sorted.
-func (q *Questions) Unanswered(ctx context.Context) []string {
-	var out []string
-	if c := clockOf(ctx); c != nil {
-		c.mu.Lock()
-		out = slices.Clone(c.silent)
-		c.mu.Unlock()
-	}
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	for _, it := range q.sent {
-		if it.needed && !it.over() {
-			out = append(out, it.machine)
-		}
-	}
-	slices.Sort(out)
-	return slices.Compact(out)
 }

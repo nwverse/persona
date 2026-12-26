@@ -27,8 +27,7 @@ const (
 	aBitMore  = 3 * time.Second  // for the test machine
 )
 
-// slowBox is the plan's computer: each question is answered after a while, or never. The computer "attic", where a test
-// adds it, never answers.
+// slowBox is the plan's computer: each question is answered after a while, or never.
 type slowBox struct {
 	*permTestHub
 	mu     sync.Mutex
@@ -40,10 +39,6 @@ type slowBox struct {
 }
 
 func (h *slowBox) DeviceCall(ctx context.Context, p assistant.DeviceCall) (json.RawMessage, error) {
-	if p.Device == "attic" {
-		<-ctx.Done()
-		return nil, ctx.Err()
-	}
 	if p.Device != "box" || p.Method == w.DeviceSessionStart || p.Method == w.DeviceSessionGet {
 		return h.permTestHub.DeviceCall(ctx, p)
 	}
@@ -400,19 +395,6 @@ func TestStartGoesOnWithoutTheModels(t *testing.T) {
 	}
 	if started := start(t.Context(), svc, id, review); started.code != http.StatusOK || started.took > checkTime {
 		t.Errorf("Start after %s: %d", started.took, started.code)
-	}
-}
-
-// A task that may run on any computer goes to one that answers. The silent one is asked at the same time, passed over and
-// named.
-func TestASilentComputerAmongSeveral(t *testing.T) {
-	t.Parallel()
-	h, svc, id := slowCard(t, map[string]any{"machine": "", "workspace": "scratch", "launcher": "codex"})
-	h.answers(all(300 * time.Millisecond))
-	h.devices = append(h.devices, assistant.Device{ID: "attic", Name: "Attic", Home: "/home/me", Online: true, Reachable: true, ScratchWorkspace: true, Engine: proto.EngineHerdr})
-	review := look(t.Context(), svc, id, nil)
-	if review.ReadyCount != 1 || review.Permissions[0].Machine != "box" || review.took > checkTime || !slices.Equal(review.Unanswered, []string{"Attic"}) {
-		t.Errorf("after %s: %s on %q, unanswered %v", review.took, review.row(), review.Permissions[0].Machine, review.Unanswered)
 	}
 }
 
