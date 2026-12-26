@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/history"
@@ -326,36 +327,23 @@ func TestHistoryAnchorsSummaryCacheSingleflightCoalescesSameStamp(t *testing.T) 
 	path := historyAnchorsPath(dir, testSource)
 
 	cache := newAnchorSummaryCache(8)
-	started := make(chan struct{})
-	release := make(chan struct{})
-	var startOnce sync.Once
-	cache.parseFn = func(p, src string) (*historyAnchorsSummary, bool, anchorFileStamp, error) {
-		startOnce.Do(func() { close(started) })
-		<-release
-		return parseHistoryAnchorsSummary(p, src)
-	}
 
-	const readers = 4
-	results := make(chan *historyAnchorsSummary, readers)
-	errs := make(chan error, readers)
-	var wg sync.WaitGroup
+	synctest.Test(t, func(t *testing.T) {
+		started := make(chan struct{})
+		release := make(chan struct{})
+		var startOnce sync.Once
+		cache.parseFn = func(p, src string) (*historyAnchorsSummary, bool, anchorFileStamp, error) {
+			startOnce.Do(func() { close(started) })
+			<-release
+			return parseHistoryAnchorsSummary(p, src)
+		}
 
-	// Start the first reader and wait until it is inside parseFn with inFlight registered.
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		s, err := cache.load(path, testSource)
-		errs <- err
-		results <- s
-	}()
-	select {
-	case <-started:
-	case <-time.After(5 * time.Second):
-		t.Fatal("first reader did not enter parseFn")
-	}
+		const readers = 4
+		results := make(chan *historyAnchorsSummary, readers)
+		errs := make(chan error, readers)
+		var wg sync.WaitGroup
 
-	// Launch additional concurrent readers for the same unchanged stamp; all must join the in-flight call.
-	for range readers - 1 {
+		// Start the first reader and wait until it is inside parseFn with inFlight registered.
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -363,26 +351,37 @@ func TestHistoryAnchorsSummaryCacheSingleflightCoalescesSameStamp(t *testing.T) 
 			errs <- err
 			results <- s
 		}()
-	}
+		<-started
 
-	// Wait deterministically until the remaining goroutines have entered load; none can start a second parse
-	// because inFlight[path] matches their stamp.
-	time.Sleep(20 * time.Millisecond)
-	close(release)
-	wg.Wait()
-	close(errs)
-	close(results)
+		// Launch additional concurrent readers for the same unchanged stamp; all must join the in-flight call.
+		for range readers - 1 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				s, err := cache.load(path, testSource)
+				errs <- err
+				results <- s
+			}()
+		}
 
-	for err := range errs {
-		if err != nil {
-			t.Fatalf("singleflight load error: %v", err)
+		// Block deterministically until every follower goroutine is parked on the in-flight channel.
+		synctest.Wait()
+		close(release)
+		wg.Wait()
+		close(errs)
+		close(results)
+
+		for err := range errs {
+			if err != nil {
+				t.Fatalf("singleflight load error: %v", err)
+			}
 		}
-	}
-	for s := range results {
-		if s == nil || !s.Done || s.Source != testSource {
-			t.Fatalf("unexpected singleflight summary: %+v", s)
+		for s := range results {
+			if s == nil || !s.Done || s.Source != testSource {
+				t.Fatalf("unexpected singleflight summary: %+v", s)
+			}
 		}
-	}
+	})
 	if got := cache.parseCount(); got != 1 {
 		t.Fatalf("singleflight parses = %d, want 1", got)
 	}
