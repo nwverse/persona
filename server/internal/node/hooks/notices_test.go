@@ -103,8 +103,12 @@ func (run noticeRun) play(t *testing.T) (end noticeEnd) {
 		}
 		sp := OpenSpool(filepath.Join(t.TempDir(), SpoolFile))
 		end.ids = map[string]bool{}
-		known := map[string]bool{}
+		known, tries := map[string]bool{}, 0
 		call := func(ctx context.Context, _ nodeclient.Request, id string) (nodeclient.NotifyReply, error) {
+			if n, live := ctx.Value(liveKey{}).(int); !live || n != tries { // only the first goes to an older manager without its id
+				t.Errorf("try %d says it is %v", tries, ctx.Value(liveKey{}))
+			}
+			tries++
 			gone := func() error {
 				if ctx.Err() != nil {
 					return ctx.Err()
@@ -352,7 +356,7 @@ func TestReplayLeavesANotificationToItsOwnCall(t *testing.T) {
 		t.Fatalf("on its way: again %t, sent %d", again, sent)
 	}
 	close(answer)
-	<-o.noticesDone()
+	o.Wait(time.Minute)
 	if got := r.ReplayNotify(t.Context(), sp, kept[0]); got != notifyDropped || sent != 0 || len(sp.Load()) != 0 {
 		t.Fatalf("delivered: %d, sent %d, %d kept", got, sent, len(sp.Load()))
 	}

@@ -1352,7 +1352,7 @@ The devices manager (`NodeInfoQuery.ManagerFeatures`) announces `notify_first_tr
 | --- | --- |
 | New manager and new node | The first try carries both fields. When its answer is lost, the replay on the next connection is dropped as a repeat. |
 | New manager and older node | The node sends a first try without an id and reports a lost connection to the command, as before. |
-| Older manager and new node | The node sends the very first try without an id, as before, so the manager does not ask its database about it, and every later one with the id, as a replay. If the manager had the first one and only the answer was lost, the phone can show it twice. |
+| Older manager and new node | The node sends the very first try without an id, as before, so the manager does not ask its database about it, and every later one with the id, as a replay. If the hub took the first one and its answer was lost, or the manager answered it with an error all the same, the phone can show it twice. |
 
 ### Session list patches (#18637)
 
