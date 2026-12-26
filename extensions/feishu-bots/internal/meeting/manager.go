@@ -90,13 +90,14 @@ type Manager struct {
 	calendarRefresh    CalendarTokenRefresher
 	tokenRefusedCode   map[int]bool
 
-	mu                sync.Mutex
-	shutdownCtx       context.Context           // host/plugin lifecycle context; cancellation detaches watchLoops without leaving or finalizing
-	activeByMeeting   map[string]*activeSession // meetingNo or meetingID -> session
-	activeByBot       map[string]*activeSession // botID -> session
-	joiningByMeeting  map[string]string         // meetingNo or meetingID -> botID currently executing join RPC
-	joiningByBot      map[string]string         // botID -> lockKey currently executing join RPC
-	seenEvents        map[string]time.Time      // calendar eventID -> joined at
+	mu                 sync.Mutex
+	shutdownCtx        context.Context           // host/plugin lifecycle context; cancellation detaches watchLoops without leaving or finalizing
+	activeByMeeting    map[string]*activeSession // meetingNo or meetingID -> session
+	activeByBot        map[string]*activeSession // botID -> session
+	joiningByMeeting   map[string]string         // meetingNo or meetingID -> botID currently executing join RPC
+	joiningByBot       map[string]string         // botID -> lockKey currently executing join RPC
+	joiningSummaryChat map[string]string         // lockKey -> pending summary_chat_id while join RPC is in flight
+	seenEvents         map[string]time.Time      // calendar eventID -> joined at
 	seenExternalEvts  map[string]time.Time      // external event_key -> processed at
 	inFlightExtEvents map[string]struct{}       // external event_key currently being processed
 	botIdentities     map[string]botIdentity    // botID -> Feishu open_id & app_name
@@ -275,11 +276,12 @@ func NewManager(st *store.Store, hc *hub.Client, logf func(string, ...any)) *Man
 			99991668: true,
 			99991677: true,
 		},
-		activeByMeeting:   map[string]*activeSession{},
-		activeByBot:       map[string]*activeSession{},
-		joiningByMeeting:  map[string]string{},
-		joiningByBot:      map[string]string{},
-		seenEvents:        map[string]time.Time{},
+		activeByMeeting:    map[string]*activeSession{},
+		activeByBot:        map[string]*activeSession{},
+		joiningByMeeting:   map[string]string{},
+		joiningByBot:       map[string]string{},
+		joiningSummaryChat: map[string]string{},
+		seenEvents:         map[string]time.Time{},
 		seenExternalEvts:  map[string]time.Time{},
 		inFlightExtEvents: map[string]struct{}{},
 		botIdentities:     map[string]botIdentity{},
@@ -434,10 +436,16 @@ func (m *Manager) join(ctx context.Context, bot store.BotConfig, client *feishu.
 	m.mu.Lock()
 	if existing := m.activeByBot[bot.ID]; existing != nil {
 		m.mu.Unlock()
+		if summaryChatID != "" && lockKey != "" && (existing.meetingNo == lockKey || existing.recordSnapshot().MeetingID == lockKey) {
+			m.backfillSessionSummaryChatID(existing, summaryChatID)
+		}
 		rec := existing.recordSnapshot()
 		return rec, fmt.Errorf("bot %q is already attending meeting %s", bot.ID, rec.MeetingID)
 	}
-	if _, joining := m.joiningByBot[bot.ID]; joining {
+	if joiningKey, joining := m.joiningByBot[bot.ID]; joining {
+		if summaryChatID != "" && lockKey != "" && joiningKey == lockKey {
+			m.recordJoiningSummaryChatLocked(lockKey, summaryChatID)
+		}
 		m.mu.Unlock()
 		return store.MeetingRecord{}, fmt.Errorf("bot %q is already joining a meeting", bot.ID)
 	}
@@ -451,6 +459,9 @@ func (m *Manager) join(ctx context.Context, bot store.BotConfig, client *feishu.
 			return rec, fmt.Errorf("meeting %s is already attended by bot %q (single-bot arbitration)", lockKey, holder.bot.ID)
 		}
 		if holderBot, joining := m.joiningByMeeting[lockKey]; joining {
+			if summaryChatID != "" {
+				m.recordJoiningSummaryChatLocked(lockKey, summaryChatID)
+			}
 			m.mu.Unlock()
 			return store.MeetingRecord{}, fmt.Errorf("meeting %s is already being joined by bot %q (single-bot arbitration)", lockKey, holderBot)
 		}
@@ -458,6 +469,11 @@ func (m *Manager) join(ctx context.Context, bot store.BotConfig, client *feishu.
 	m.joiningByBot[bot.ID] = lockKey
 	if lockKey != "" {
 		m.joiningByMeeting[lockKey] = bot.ID
+		if summaryChatID != "" {
+			m.joiningSummaryChat[lockKey] = summaryChatID
+		} else {
+			delete(m.joiningSummaryChat, lockKey)
+		}
 	}
 	id := m.botIdentities[bot.ID]
 	m.mu.Unlock()
@@ -467,6 +483,7 @@ func (m *Manager) join(ctx context.Context, bot store.BotConfig, client *feishu.
 		delete(m.joiningByBot, bot.ID)
 		if lockKey != "" && m.joiningByMeeting[lockKey] == bot.ID {
 			delete(m.joiningByMeeting, lockKey)
+			delete(m.joiningSummaryChat, lockKey)
 		}
 		m.mu.Unlock()
 	}
@@ -491,7 +508,6 @@ func (m *Manager) join(ctx context.Context, bot store.BotConfig, client *feishu.
 	}
 
 	rec.Status = "active"
-	_ = m.store.SaveMeeting(rec)
 
 	participants := newParticipantDirectory()
 	participants.record(inviterName, inviterOpenID, id.openID)
@@ -521,7 +537,12 @@ func (m *Manager) join(ctx context.Context, bot store.BotConfig, client *feishu.
 	m.mu.Lock()
 	delete(m.joiningByBot, bot.ID)
 	if lockKey != "" && m.joiningByMeeting[lockKey] == bot.ID {
+		if pendingChatID := strings.TrimSpace(m.joiningSummaryChat[lockKey]); rec.SummaryChatID == "" && feishu.ValidChatID(pendingChatID) {
+			rec.SummaryChatID = pendingChatID
+			sess.record.SummaryChatID = pendingChatID
+		}
 		delete(m.joiningByMeeting, lockKey)
+		delete(m.joiningSummaryChat, lockKey)
 	}
 	m.activeByBot[bot.ID] = sess
 	m.activeByMeeting[meetingID] = sess
@@ -529,6 +550,16 @@ func (m *Manager) join(ctx context.Context, bot store.BotConfig, client *feishu.
 		m.activeByMeeting[meetingNo] = sess
 	}
 	m.mu.Unlock()
+
+	// Persist under sess.persistMu after publishing to activeByMeeting so any concurrent
+	// post-publish SummaryChatID backfill is strictly serialized and never clobbered.
+	sess.persistMu.Lock()
+	persistedRec := sess.recordSnapshot()
+	if m.store != nil {
+		_ = m.store.SaveMeeting(persistedRec)
+	}
+	sess.persistMu.Unlock()
+	rec = persistedRec
 
 	if greeting != "" {
 		_ = client.BotMeetingMessage(ctx, meetingID, greeting, "greet-"+rec.ID)
@@ -538,8 +569,8 @@ func (m *Manager) join(ctx context.Context, bot store.BotConfig, client *feishu.
 	return rec, nil
 }
 
-// backfillSummaryChatID idempotently populates SummaryChatID on an active meeting
-// session if it did not previously have one, and persists the updated record.
+// backfillSummaryChatID idempotently populates SummaryChatID on an active or in-flight
+// meeting session if it did not previously have one, and persists active records.
 func (m *Manager) backfillSummaryChatID(meetingKey, summaryChatID string) {
 	summaryChatID = strings.TrimSpace(summaryChatID)
 	if meetingKey == "" || !feishu.ValidChatID(summaryChatID) {
@@ -547,11 +578,24 @@ func (m *Manager) backfillSummaryChatID(meetingKey, summaryChatID string) {
 	}
 	m.mu.Lock()
 	sess := m.activeByMeeting[meetingKey]
-	m.mu.Unlock()
 	if sess == nil {
+		if _, joining := m.joiningByMeeting[meetingKey]; joining {
+			m.recordJoiningSummaryChatLocked(meetingKey, summaryChatID)
+		}
+		m.mu.Unlock()
 		return
 	}
+	m.mu.Unlock()
 	m.backfillSessionSummaryChatID(sess, summaryChatID)
+}
+
+func (m *Manager) recordJoiningSummaryChatLocked(meetingKey, summaryChatID string) {
+	if meetingKey == "" || !feishu.ValidChatID(summaryChatID) {
+		return
+	}
+	if strings.TrimSpace(m.joiningSummaryChat[meetingKey]) == "" {
+		m.joiningSummaryChat[meetingKey] = summaryChatID
+	}
 }
 
 func (m *Manager) backfillSessionSummaryChatID(sess *activeSession, summaryChatID string) {
@@ -2157,14 +2201,19 @@ func (m *Manager) generateAndDeliverSummary(
 			}
 			pcancel()
 		}
-		cardMarkdown := feishu.RenderCardMentions(ans, dir.resolvedMap(botOpenID))
-		card := feishu.BuildMarkdownCard("会议纪要 · "+rec.Topic, "green", cardMarkdown)
+		mentionMap := dir.resolvedMap(botOpenID)
+		ownerCardMarkdown := feishu.RenderCardMentions(ans, mentionMap)
 		if targetChatID != "" {
-			if _, serr := client.SendMessage(sctx, "chat_id", targetChatID, "interactive", card, "mt-sum-"+rec.ID); serr != nil {
+			// Sanitize secrets, credentials, and local filesystem paths before posting to a shared group.
+			groupSummary := proactive.SanitizeOutbound(ans)
+			groupTopic := proactive.SanitizeOutbound(rec.Topic)
+			groupCardMarkdown := feishu.RenderCardMentions(groupSummary, mentionMap)
+			groupCard := feishu.BuildMarkdownCard("会议纪要 · "+groupTopic, "green", groupCardMarkdown)
+			if _, serr := client.SendMessage(sctx, "chat_id", targetChatID, "interactive", groupCard, "mt-sum-"+rec.ID); serr != nil {
 				safeErr := proactive.SanitizeOutbound(serr.Error())
 				m.logf("feishu-bots [%s]: meeting %s send summary card to group %s failed (%s); falling back to owner DM", bot.ID, rec.MeetingID, targetChatID, safeErr)
 				if ownerOpenID != "" {
-					fallbackMarkdown := fmt.Sprintf("> ⚠️ 群聊 `%s` 投递会议纪要失败，已自动降级为私聊发送。\n\n%s", targetChatID, cardMarkdown)
+					fallbackMarkdown := fmt.Sprintf("> ⚠️ 群聊 `%s` 投递会议纪要失败，已自动降级为私聊发送。\n\n%s", targetChatID, ownerCardMarkdown)
 					fallbackCard := feishu.BuildMarkdownCard("会议纪要 · "+rec.Topic, "green", fallbackMarkdown)
 					if _, ferr := client.SendMessage(sctx, "open_id", ownerOpenID, "interactive", fallbackCard, "mt-sum-"+rec.ID+"-fb"); ferr != nil {
 						m.logf("feishu-bots [%s]: meeting %s fallback send summary card to owner failed: %s", bot.ID, rec.MeetingID, proactive.SanitizeOutbound(ferr.Error()))
@@ -2172,6 +2221,7 @@ func (m *Manager) generateAndDeliverSummary(
 				}
 			}
 		} else if ownerOpenID != "" {
+			card := feishu.BuildMarkdownCard("会议纪要 · "+rec.Topic, "green", ownerCardMarkdown)
 			if _, serr := client.SendMessage(sctx, "open_id", ownerOpenID, "interactive", card, "mt-sum-"+rec.ID); serr != nil {
 				m.logf("feishu-bots [%s]: meeting %s send summary card to owner failed: %s", bot.ID, rec.MeetingID, proactive.SanitizeOutbound(serr.Error()))
 			}
