@@ -1,5 +1,9 @@
 # larkx changelog
 
+## 0.13.1 - 2026-12-26
+
+- Report the original topic root for guest requests inside a private chat topic when the root is stored in that chat. This lets the owner continue the same conversation after a visitor follows up. Main-stream quotes keep their own request IDs.
+
 ## 0.13.0 - 2026-12-26
 
 - Support the exact single-character wildcard `sender_id: "*"` in `agent_trusted_rules` so any non-owner human sender can invoke the full `/agent` assistant with explicit mention + prefix guardrails (e.g. `@owner /agent <task>`).
