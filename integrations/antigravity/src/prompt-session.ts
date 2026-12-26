@@ -44,6 +44,8 @@ export class PromptSession {
   #settle?: (observe: boolean) => void;
   #finish?: () => void;
   #waiting?: () => boolean;
+  /** How the request that stayed open behind the foreground ended; undefined while it is open, or when it was dropped. */
+  ended?: Outcome;
 
   constructor(acp: PromptTransport, sessionId: string) {
     this.acp = acp;
@@ -104,6 +106,7 @@ export class PromptSession {
         pending.delete(request);
         if (this.#observer === request) {
           this.#observer = undefined;
+          this.ended = { result: reply, failure };
           this.wake();
         }
         if (request.detached) return;
@@ -146,7 +149,10 @@ export class PromptSession {
     };
     this.#settle = observe => {
       // Keep one native receipt for the open session. Only this foreground owns the other requests.
-      if (observe) this.#observer ??= [...pending].find(request => request.sent);
+      if (observe) {
+        this.#observer ??= [...pending].find(request => request.sent);
+        this.ended = undefined;
+      }
       for (const request of pending) {
         request.detached = true;
         if (request !== this.#observer) request.controller.abort();
@@ -185,7 +191,8 @@ export class PromptSession {
     let deadline = 0;
     while (!options.abandoned()) {
       const entry = head();
-      if (options.ready() && (!this.open || entry && options.compatible(entry))) return entry;
+      // The end of the request ends the turn, also one that late words of its reply made look at work again.
+      if (!this.open || options.ready() && entry && options.compatible(entry)) return entry;
       if (entry !== waiting) {
         waiting = entry;
         deadline = entry ? performance.now() + options.timeoutMs : 0;

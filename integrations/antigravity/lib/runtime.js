@@ -5970,6 +5970,19 @@ const invalidateMcpForTurn = () => {
   if (runner.nativePrompt?.open && !wasCancelled && !stopped && !archived.has(rawId)) runner.invalidateMcpOnClose = true;
   else acp.invalidateMcp(rawId);
 };
+const endedAs = result => {
+  if (result?.stopReason === "cancelled") !turn.cancelled && !cancelling.has(rawId) && turn.gateRuleDenials?.length ? turn.gateStopped = true : turn.cancelled = true;
+};
+const fail = err => {
+turn.failed=!0,turn.signInReplaced=err?.signInReplaced===!0,turn.signInReplaced||noteAccountTrouble(acp,turn.streamedError||err),err.code!=="echo_unconfirmed"&&(prepared||!readyResolve)&&!stopped&&!turn.cancelled&&!turn.pendingDetach&&!cancelling.has(rawId)&&!isInterruptedErrorText(err.message)&&promptFailures.set(rawId,{input:inputKey(rawId),clientMsgId:turn.clientMsgId,inputCount:turn.inputCount,userText:comparableInput(turn.userText),startedAt:Date.parse(turn.startedIso)||turn.startedAt,fields:{
+  ...turn.signInReplaced || err?.stuckIdleRecovered || /^agy acp exited \((?:0|SIGTERM|SIGKILL)\)$/.test(err.message || "")
+    ? { turn_error_kind: "stopped" }
+    : /^agy acp exited \([^)]+\)$/.test(err.message || "") ? { turn_error_kind: "transient" }
+    : err.code === "orchestrator_override_unsupported" || err.code === "invalid_orchestrator_model"
+      ? { turn_error_kind: "user", turn_error_code: err.code }
+    : err.resourceError ? { turn_error_kind: "user" } : turn.streamedError || (isInlineMediaBudgetError(err.message) ? { turn_error_kind: "user", turn_error_code: "media_budget_exceeded" } : void 0),
+  turn_error: err.message,turn_error_after_work:promptWork(turn,[])}}),!err.acpFailureLogged&&log(`agy prompt failed (${pid})`);
+};
 const finish = () => {try{    wasCancelled=turn.cancelled||cancelling.has(rawId);
     if (compactPrompted) invalidateMcpForTurn();
     const finishNative=turn.exportedBaseMax!==void 0||turn.failed?nativeStateOf(rawId):void 0;if(clearTimeout(turn.thoughtTimer),turn.thoughtTimer=void 0,clearInterval(turn.pollTimer),wasCancelled=turn.cancelled||cancelling.has(rawId),(promptTurns.get(pid)===turn||activeTurns.get(pid)?.turn===turn)&&cancelling.delete(rawId),turn.failed||((wasCancelled||turn.gateStopped||nativeWorking(finishNative)&&finishNative.status!=="CASCADE_RUN_STATUS_IDLE")&&turn.exportedBaseMax!==void 0||turn.signInReplaced)){const crashedChild=turn.childPid||acp?.proc?.pid,isCrash=turn.failed&&(!acp?.proc||!acp.isSessionLoaded(rawId)||crashedChild>0&&pidDead(crashedChild));markStaleWorking(rawId,finishNative?.step_count,isCrash?{crashed:!0,childPid:crashedChild}:void 0)}else if(turn.ownerMarked&&!staleWorkingAt.has(rawId)){clearStaleWorking(rawId)}withdrawPermissionAsks(rawId,"the turn ended");const missingSteers=!stopped&&!archived.has(rawId)&&finishSteerInputs(rawId,pid,turn);const expectReply=!!turn.streamingText.trim(),rollbackEarly=earlyPrepared&&!prepared||entry.input&&!continuation&&!turn.written;rollbackEarly&&(turn.liveSteps.length=0,turn.clientMsgId&&sentMsgIds.get(`${rawId}:${turn.inputCount}`)?.clientMsgId===turn.clientMsgId&&(sentMsgIds.delete(`${rawId}:${turn.inputCount}`),bumpSentMsgVersion(rawId)));let awaitExport=!1;if(!rollbackEarly&&!stopped&&!archived.has(rawId)&&turn.exportedBaseMax!==void 0){
@@ -6248,7 +6261,7 @@ const { result: nativeResult, failure, semantic } = await nativePrompt.run(block
     id: rawId, brainDir: brainDirOf(rawId), launcher: channel && channel !== "native" ? channel : launcherName,
     asked: acp.loadedSessions.get(rawId)?.acpModel, stop: result?.stopReason, startedAt: turn.startedAt, endedAt: Date.now(),
   }, exportSettleTimeoutMs, log, () => stopped);
-  return result?.stopReason==="cancelled"&&(!turn.cancelled&&!cancelling.has(rawId)&&turn.gateRuleDenials?.length?turn.gateStopped=!0:turn.cancelled=!0),result}catch(err){const unreadableStates=err?.invalidSession&&!prepared&&!cancelled()?readConversationStatesChecked():null,unreadableFailed=summaryReadFailure.count>0;let fallbackMs=0;if(unreadableStates&&!resumed&&!createdAt.has(rawId)){const logs=join(brainDirOf(rawId),".system_generated","logs");fallbackMs=Math.max(fileMtimeMs(join(logs,"transcript_full.jsonl")),fileMtimeMs(join(logs,"transcript.jsonl")))||fileMtimeMs(brainDirOf(rawId))}const localMissing=!!unreadableStates&&!resumed&&localDbAbsent(rawId,unreadableStates,unreadableFailed,!1,!0,void 0,void 0,fallbackMs);const promptRejected = !!rejectedOptions;
+  return endedAs(result),result}catch(err){const unreadableStates=err?.invalidSession&&!prepared&&!cancelled()?readConversationStatesChecked():null,unreadableFailed=summaryReadFailure.count>0;let fallbackMs=0;if(unreadableStates&&!resumed&&!createdAt.has(rawId)){const logs=join(brainDirOf(rawId),".system_generated","logs");fallbackMs=Math.max(fileMtimeMs(join(logs,"transcript_full.jsonl")),fileMtimeMs(join(logs,"transcript.jsonl")))||fileMtimeMs(brainDirOf(rawId))}const localMissing=!!unreadableStates&&!resumed&&localDbAbsent(rawId,unreadableStates,unreadableFailed,!1,!0,void 0,void 0,fallbackMs);const promptRejected = !!rejectedOptions;
     if (pin || !err?.sessionRetry || attempt > 0 || localMissing || retried || steered || continuation ||
         (rejectedOptions && (!rejectedOptions.model || acp.proc !== rejectedOptions.proc)) || recoveryBlocked()) {
       if(err?.invalidSession&&(attempt>0||localMissing)&&!prepared&&!cancelled()){putLru(unreadableSessions,rawId,unreadableStateOf(rawId,unreadableStates,unreadableFailed,err.message),512),deferredStarts.delete(rawId),turn.discardPending=!0,retireUnreadable=!!acp.isAsst,markedUnreadable=!0;throw new RpcError(err.message,"not_found",{delivered:"none",reason:"session_unreadable",retryable:!1})}
@@ -6261,15 +6274,14 @@ const { result: nativeResult, failure, semantic } = await nativePrompt.run(block
   ? queueRejected(pid, "send", "continuation_written", new RpcError(err.message, "echo_unconfirmed", { delivered: "unknown" }))
   : !prepared && !turn.written ? preExecAuthError(
       directSetup ? preExecSendError(err) : err
-    ) : err),!prepared&&hasPolicy&&nextPolicy!==prevPolicy)try{syncPolicy(policyRoot,rawId,prevPolicy)}catch{}turn.failed=!0,turn.signInReplaced=err?.signInReplaced===!0,turn.signInReplaced||noteAccountTrouble(acp,turn.streamedError||err),err.code!=="echo_unconfirmed"&&(prepared||!readyResolve)&&!stopped&&!turn.cancelled&&!turn.pendingDetach&&!cancelling.has(rawId)&&!isInterruptedErrorText(err.message)&&promptFailures.set(rawId,{input:inputKey(rawId),clientMsgId:turn.clientMsgId,inputCount:turn.inputCount,userText:comparableInput(turn.userText),startedAt:Date.parse(turn.startedIso)||turn.startedAt,fields:{
-  ...turn.signInReplaced || err?.stuckIdleRecovered || /^agy acp exited \((?:0|SIGTERM|SIGKILL)\)$/.test(err.message || "")
-    ? { turn_error_kind: "stopped" }
-    : /^agy acp exited \([^)]+\)$/.test(err.message || "") ? { turn_error_kind: "transient" }
-    : err.code === "orchestrator_override_unsupported" || err.code === "invalid_orchestrator_model"
-      ? { turn_error_kind: "user", turn_error_code: err.code }
-    : err.resourceError ? { turn_error_kind: "user" } : turn.streamedError || (isInlineMediaBudgetError(err.message) ? { turn_error_kind: "user", turn_error_code: "media_budget_exceeded" } : void 0),
-  turn_error: err.message,turn_error_after_work:promptWork(turn,[])}}),!err.acpFailureLogged&&log(`agy prompt failed (${pid})`)}finally{
-  if (released(turn) && runner.nativePrompt?.open && !turn.cancelled) runner.finishPending = finish;
+    ) : err),!prepared&&hasPolicy&&nextPolicy!==prevPolicy)try{syncPolicy(policyRoot,rawId,prevPolicy)}catch{}fail(err)}finally{
+  if (released(turn) && runner.nativePrompt?.open && !turn.cancelled) runner.finishPending = () => {
+    // Work that came after it was settled is what the request ended with: as an error or a stop, if that is how it ended.
+    const ended = !released(turn) && runner.nativePrompt.ended;
+    if (ended?.failure) fail(ended.failure);
+    else if (ended) endedAs(ended.result);
+    finish();
+  };
   else finish();
   rollbackMigrate();
 }

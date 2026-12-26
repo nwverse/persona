@@ -512,10 +512,17 @@ input.on('line', (line) => {
     else if (plan.holdUntil) {
       // a reply that runs until the test lets it end (or cancels it)
       heldPrompt = finish
+      let late = plan.lateReplyOn
       const wait = () => {
         if (heldPrompt !== finish) return
+        if (late && existsSync(`${directory}/${late}`)) { // the stream brings the reply after the record
+          late = undefined
+          update({ sessionUpdate: 'agent_message_chunk', content: { text: plan.reply } })
+        }
         if (existsSync(`${directory}/${plan.holdUntil}`)) {
           heldPrompt = undefined
+          if (plan.endExit) process.exit(1)
+          if (plan.endError) return send({ id: req.id, error: { code: -32000, message: plan.endError } })
           finish()
           return
         }

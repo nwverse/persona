@@ -297,3 +297,22 @@ test('bare 404 checks ownership and tool evidence at the ACP write, after the pr
     assert.deepEqual(retries.promptRetries.get('s1').map(m => m.recovery), ['stop'])
   }
 })
+
+test('next returns once the request has ended, whatever the foreground says by then', { timeout: 1_500 }, async () => {
+  for (const queued of [undefined, { id: 'waiting', compatible: true }]) {
+    const { session, close } = await openPromptSession()
+    let returned = false
+    const next = session.next(() => queued, {
+      abandoned: () => false,
+      ready: () => false, // it looks at work again
+      compatible: () => true,
+      timeoutMs: 60_000,
+      expired: () => assert.fail('nothing expired'),
+    }).then((entry) => { returned = true; return entry })
+    session.wake()
+    await new Promise((ok) => setImmediate(ok))
+    assert.equal(returned, false, 'the request is open')
+    close()
+    assert.equal(await next, queued)
+  }
+})

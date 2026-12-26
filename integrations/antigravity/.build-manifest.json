@@ -115,9 +115,9 @@
       "outSha256": "a5c1290abcb0ffef17ebaa9bc66f3def1a0ddb63ca061a2db3dbacf67bd7259f"
     },
     "src/prompt-session.ts": {
-      "srcSha256": "fd8eff7828296201e07ffbf619cba798c75e80bacf8f70138c6a5c3db84f3fbe",
+      "srcSha256": "df4fd52346dbe424b1b019cd5621ec8822480f4414c19d79339856c378367509",
       "out": "lib/prompt-session.js",
-      "outSha256": "d3c6d6b7557811d624dd08d19ed296c1a4b6094ff8856ef9b39b6ac64bf2e681"
+      "outSha256": "70654529714ce3d2da3258cb9658025bb1a3de89a57ed8e00ee2a9e10bd34673"
     },
     "src/provider.js": {
       "srcSha256": "4c62f6cf51d6102e0ef8cf99315dde43b0378110be11f6957bfcdf94e941fa38",
