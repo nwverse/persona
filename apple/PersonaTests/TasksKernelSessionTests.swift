@@ -350,7 +350,8 @@ struct TasksKernelSessionTests {
     /// The same, drawn: the page moves to another account and its very next layout has no title of the one before.
     @Test func theFirstFrameAfterAnotherAccountHasNoOldTitle() async throws {
         let folder = folder(), request = TodosSurfaceRequest.shared, before = request.surface
-        defer { request.surface = before; try? FileManager.default.removeItem(at: folder) }
+        try automation(true)
+        defer { request.surface = before; try? automation(false); try? FileManager.default.removeItem(at: folder) }
         request.surface = .personal
         let (_, session) = await hub(kept: await keptBefore(folder, scope()))
         await session.activate(scopeKey: scope(), helloFeatures: Self.features, first: .personal)
@@ -373,6 +374,15 @@ struct TasksKernelSessionTests {
         host.view.setNeedsLayout()
         host.view.layoutIfNeeded()
         #expect(!words(host.view).contains { $0.contains("Buy coffee beans") }, "the frame right after")
+    }
+
+    /// With no assistive technology running SwiftUI builds no accessibility elements: on as XCUITest turns it on, and off again
+    /// for the tests that follow in this process (as `CallScreenTests`).
+    private func automation(_ on: Bool) throws {
+        let handle = try #require(dlopen("/usr/lib/libAccessibility.dylib", RTLD_NOW))
+        let set = try #require(dlsym(handle, "_AXSSetAutomationEnabled"))
+        typealias Enable = @convention(c) (Int32) -> Void
+        unsafeBitCast(set, to: Enable.self)(on ? 1 : 0)
     }
 
     private func words(_ e: NSObject, depth: Int = 0) -> [String] {
