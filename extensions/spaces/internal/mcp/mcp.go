@@ -683,7 +683,7 @@ func entityOf(sp *kernel.Space, w *kernel.World, e *kernel.Entity) entityOut {
 		out.Phase = string(w.Phase(e))
 		out.Moves = append(out.Moves, t.Moves(e.Status)...)
 		for _, p := range t.Props {
-			if travel.InternalCalendarValue(t, p.Key) {
+			if travel.InternalCalendarValue(t, p.Key) || travel.LedgerField(sp, t, p.Key) {
 				continue
 			}
 			if v := w.Value(e, p.Key); v != nil {
@@ -1026,7 +1026,7 @@ func writeEntity(b *kernel.Base, space string, in kernel.EntityInput, now time.T
 		if in.Values, err = relatedValues(sp, t, in.Values); err != nil {
 			return nil, nil, err
 		}
-		if err := travel.ManualValues(t, original, in.Values); err != nil {
+		if err := travel.ManualValues(sp, t, original, in.Values); err != nil {
 			return nil, nil, err
 		}
 	}
