@@ -6,6 +6,7 @@ import SwiftUI
 struct ConversationLayoutSettingsPage: View {
     @Environment(AppModel.self) private var model
     @State private var showRecommendationSheet = false
+    @State private var showTimelineSheet = false
     @State private var showCompactFocusSheet = false
     @State private var undoNotice: String?
     @StoredValue("layoutRecommendation.ignored.ios:compact") private var ignoredIPhone = ""
@@ -66,6 +67,11 @@ struct ConversationLayoutSettingsPage: View {
                     Text("Message Blocks & Order")
                 }
                 .accessibilityIdentifier("conversation-layout-message-blocks")
+                if reader?.timelineEditor.available == true {
+                    TimelineLayoutEntryRow {
+                        showTimelineSheet = true
+                    }
+                }
                 group(.composer)
                 NavigationLink {
                     SavedPromptLayoutSettings()
@@ -122,6 +128,11 @@ struct ConversationLayoutSettingsPage: View {
         .sheet(isPresented: $showRecommendationSheet) {
             if let reader = model.hub?.uiPlacementEditor {
                 LayoutRecommendationSheet(reader: reader)
+            }
+        }
+        .sheet(isPresented: $showTimelineSheet) {
+            if let reader = model.hub?.uiPlacementEditor {
+                TimelineLayoutSettingsSheet(reader: reader)
             }
         }
         .sheet(isPresented: $showCompactFocusSheet) {

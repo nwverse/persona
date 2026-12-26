@@ -136,42 +136,9 @@ enum LayoutRecommendationText {
         return "\(before) → \(after)"
     }
 
-    static func timelineTitle(_ id: UIPlacementTimelineClassID) -> String {
-        switch id {
-        case .supervision: String(localized: "Supervision [Timeline Layout]")
-        case .conversationRelay: String(localized: "Conversation Relay [Timeline Layout]")
-        case .patrolFollowup: String(localized: "Patrol Follow-ups [Timeline Layout]")
-        case .scheduledTask: String(localized: "Scheduled Tasks [Timeline Layout]")
-        case .settledDispatch: String(localized: "Settled Dispatches [Timeline Layout]")
-        case .settledApproval: String(localized: "Settled Approvals [Timeline Layout]")
-        case .inboxAutoForward: String(localized: "Inbox Auto-Forwards [Timeline Layout]")
-        case .extensionInfo: String(localized: "Extension Updates [Timeline Layout]")
-        case .taskDoneNotice: String(localized: "Task Completion Notices [Timeline Layout]")
-        case .autoRollover: String(localized: "Automatic Sections [Timeline Layout]")
-        case .todayBriefing: String(localized: "Today Briefings [Timeline Layout]")
-        case .activeTaskCard: String(localized: "Active Task Cards [Timeline Layout]")
-        case .answeredReceipt: String(localized: "Answered Receipts [Timeline Layout]")
-        case .draftSuggestion: String(localized: "Draft Suggestions [Timeline Layout]")
-        case .dynamicViewReport: String(localized: "Dynamic View Reports [Timeline Layout]")
-        case .compactionRecap: String(localized: "Compaction Recaps [Timeline Layout]")
-        case .modeChange: String(localized: "Mode Changes [Timeline Layout]")
-        case .deviceHandoff: String(localized: "Device Handoffs [Timeline Layout]")
-        case .unknown(let raw): raw
-        }
-    }
-
-    static func timelinePositionText(_ position: UIPlacementTimelinePosition?) -> String {
-        guard let position else { return String(localized: "Default") }
-        switch position {
-        case .inside: return String(localized: "Fold in Group [Timeline Layout]")
-        case .outside: return String(localized: "Show in Timeline [Timeline Layout]")
-        case .unknown: return String(localized: "Default")
-        }
-    }
-
     static func timelineDiff(_ change: UIPlacementTimelinePlanChange) -> String {
-        let before = timelinePositionText(change.current)
-        let after = timelinePositionText(change.target)
+        let before = change.current.map(TimelineLayoutText.positionTitle) ?? String(localized: "Default")
+        let after = TimelineLayoutText.positionTitle(change.target)
         return "\(before) → \(after)"
     }
 }
@@ -330,7 +297,7 @@ struct LayoutRecommendationSheet: View {
 
     private func timelineRow(_ change: UIPlacementTimelinePlanChange, selected: Bool, enabled: Bool,
                              key: String, current: Set<String>) -> some View {
-        let title = LayoutRecommendationText.timelineTitle(change.classId)
+        let title = TimelineLayoutText.classTitle(change.classId)
         let diff = LayoutRecommendationText.timelineDiff(change)
         return Button {
             toggleTimelineSelection(change.key, key: key, current: current)
@@ -498,7 +465,7 @@ struct LayoutPresetSheet: View {
 
     private func presetTimelineRow(_ change: UIPlacementTimelinePlanChange, selected: Bool, enabled: Bool,
                                    key: String, current: Set<String>) -> some View {
-        let title = LayoutRecommendationText.timelineTitle(change.classId)
+        let title = TimelineLayoutText.classTitle(change.classId)
         let diff = LayoutRecommendationText.timelineDiff(change)
         return Button {
             togglePresetSelection(change.key, key: key, current: current)

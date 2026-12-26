@@ -444,9 +444,7 @@ func agentExecutableOnDisk(bin string) string {
 		filepath.Join(home, ".volta", "bin", bin),
 	)
 	for _, dir := range nvmVersionsDirs(home) {
-		paths, _ := filepath.Glob(filepath.Join(dir, "*", "bin", bin))
-		slices.Reverse(paths)
-		candidates = append(candidates, paths...)
+		candidates = append(candidates, nvmBinPaths(dir, bin)...)
 	}
 	for _, np := range commonNodePaths() {
 		candidates = append(candidates, filepath.Join(filepath.Dir(np), bin))
@@ -1194,7 +1192,7 @@ func (n *Node) launcherDefinition(ctx context.Context, name string) (string, err
 	if runtime.GOOS == "windows" {
 		script = "(Get-Command -Name " + powerShellQuote(name) + " -ErrorAction Stop).Definition"
 	}
-	out, err := loginShell(ctx, script).Output()
+	out, err := oneShot(loginShell(ctx, script)).Output()
 	if err != nil && len(out) == 0 {
 		return "", fmt.Errorf("no launcher %s on this machine", name)
 	}

@@ -323,9 +323,14 @@ func permGuardScanParsedFile(fset *token.FileSet, relPath string, file *ast.File
 		pkgConsts = permGuardNewConstEval(permGuardFileConstEntries(file, info))
 	}
 
-	var findings []Finding
+	a := &permGuardAnalyzer{
+		fset:   fset,
+		rel:    relPath,
+		info:   info,
+		consts: pkgConsts,
+	}
 
-	// Package-level var initializers are scanned with no function locals.
+	// Package-level var initializers are scanned with no function-local env.
 	for _, decl := range file.Decls {
 		gen, ok := decl.(*ast.GenDecl)
 		if !ok || gen.Tok != token.VAR {
@@ -337,146 +342,813 @@ func permGuardScanParsedFile(fset *token.FileSet, relPath string, file *ast.File
 				continue
 			}
 			for _, val := range vs.Values {
-				findings = append(findings, permGuardScanExprCalls(fset, relPath, val, info, pkgConsts, nil)...)
+				a.checkExpr(val, nil)
 			}
 		}
 	}
 
-	// Each function gets its own stable local-variable map.
+	// Each function gets its own lexical environment seeded with its
+	// receiver, parameters and named results as unknown bindings.
 	for _, decl := range file.Decls {
 		fn, ok := decl.(*ast.FuncDecl)
 		if !ok || fn.Body == nil {
 			continue
 		}
-		locals := permGuardFunctionLocals(fn.Body)
-		findings = append(findings, permGuardScanExprCalls(fset, relPath, fn.Body, info, pkgConsts, locals)...)
+		env := permGuardNewEnv(nil)
+		env.writes = permGuardCollectWrites(fn)
+		permGuardBindFieldList(fn.Recv, env)
+		permGuardBindFieldList(fn.Type.Params, env)
+		permGuardBindFieldList(fn.Type.Results, env)
+		for _, stmt := range fn.Body.List {
+			a.scanStmt(stmt, env)
+		}
 	}
 
-	return findings
+	return a.findings
 }
 
-// permGuardFunctionLocals records each single-assignment local identifier's
-// initializer expression. Names assigned more than once are marked unstable
-// and are not resolved.
-func permGuardFunctionLocals(body *ast.BlockStmt) map[string]ast.Expr {
-	assignCount := map[string]int{}
-	initExpr := map[string]ast.Expr{}
+// permGuardBindFieldList declares every name in a receiver/parameter/result
+// field list as an unknown binding in the current environment.
+func permGuardBindFieldList(fl *ast.FieldList, env *permGuardEnv) {
+	if fl == nil {
+		return
+	}
+	for _, field := range fl.List {
+		for _, name := range field.Names {
+			if name.Name != "_" {
+				env.declare(name.Name, permGuardBinding{}, name.Obj)
+			}
+		}
+	}
+}
 
-	ast.Inspect(body, func(n ast.Node) bool {
-		switch node := n.(type) {
-		case *ast.AssignStmt:
-			for i, lhs := range node.Lhs {
-				id, ok := lhs.(*ast.Ident)
-				if !ok || id.Name == "_" {
-					continue
-				}
-				assignCount[id.Name]++
-				if i < len(node.Rhs) && node.Tok == token.DEFINE && assignCount[id.Name] == 1 {
-					initExpr[id.Name] = node.Rhs[i]
+// permGuardBinding is the immutable snapshot of a local name at the point it
+// was declared or assigned. The value is evaluated immediately against the
+// pre-assignment environment so a later rebinding cannot change the snapshot
+// held by another name copied from this one (for example `b := a` followed by
+// `a = 0o666`), and a self-referential RHS (`mode = mode | 0o066`) resolves
+// from the previous value instead of recursing into itself.
+type permGuardBinding struct {
+	val       int64
+	valKnown  bool
+	hasCreate bool
+	atoms     permGuardPathAtoms
+	// root is the stable identity of the binding across branch/closure
+	// copies. A newly declared binding is its own root; clones preserve the
+	// root. Touched sets key on root so a same-named shadow declared inside a
+	// branch (for example `if mode := ...`) cannot invalidate an outer
+	// binding of the same name.
+	root *permGuardBinding
+	// obj is the parser object identity of the declaration. It links a
+	// binding to assignment targets and lets the analysis tell a same-scope
+	// short declaration that reassigns an existing variable (`mode, x := ...`)
+	// from a genuine same-named shadow in a nested block.
+	obj *ast.Object
+	// synthetic marks a closure-local placeholder conservatively created for
+	// a captured binding that may be written after the closure literal.
+	synthetic bool
+	// source/sourceFrame identify the real captured binding and its owning
+	// lexical frame behind a synthetic placeholder.
+	source      *permGuardBinding
+	sourceFrame *permGuardEnv
+	// copied marks a binding copied into a control-flow clone frame. A short
+	// declaration in that frame must create a fresh shadow rather than be
+	// treated as a same-scope reassignment of the copy.
+	copied bool
+}
+
+// invalidateValue drops the current value while preserving identity/flags.
+func (b *permGuardBinding) invalidateValue() {
+	b.val = 0
+	b.valKnown = false
+	b.hasCreate = false
+	b.atoms = permGuardPathAtoms{}
+}
+
+// permGuardEnv is one lexical scope frame. Lookup walks the parent chain.
+type permGuardEnv struct {
+	parent  *permGuardEnv
+	vars    map[string]*permGuardBinding
+	touched map[*permGuardBinding]bool
+	// closure marks frames belonging to a function literal.
+	closure bool
+	// closureRoot identifies the function literal scope owning a frame.
+	// Frames of nested literals have a different root, so a write that
+	// crosses this identity is a capture write and is invalidated conservatively.
+	closureRoot *permGuardEnv
+	// writes maps each declared object to its latest write position anywhere
+	// in the enclosing function. A closure captures only objects whose latest
+	// write is after the literal, so a value assigned before the closure is
+	// not washed away.
+	writes map[*ast.Object]permGuardWriteInfo
+}
+
+func permGuardNewEnv(parent *permGuardEnv) *permGuardEnv {
+	return &permGuardEnv{parent: parent, vars: map[string]*permGuardBinding{}}
+}
+
+// child returns a nested lexical frame (a bare block or branch body). It
+// inherits the enclosing construct's touched set, closure flag and writes.
+func (e *permGuardEnv) child() *permGuardEnv {
+	return &permGuardEnv{
+		parent:      e,
+		vars:        map[string]*permGuardBinding{},
+		touched:     e.touched,
+		closure:     e.closure,
+		closureRoot: e.closureRoot,
+		writes:      e.writes,
+	}
+}
+
+// declare introduces a name in the current frame, shadowing any outer name.
+func (e *permGuardEnv) declare(name string, b permGuardBinding, obj *ast.Object) {
+	if name == "" || name == "_" {
+		return
+	}
+	bp := &b
+	bp.root = bp
+	bp.obj = obj
+	e.vars[name] = bp
+}
+
+func (e *permGuardEnv) lookup(name string) (*permGuardBinding, *permGuardEnv, bool) {
+	for f := e; f != nil; f = f.parent {
+		if b, ok := f.vars[name]; ok {
+			return b, f, true
+		}
+	}
+	return nil, nil, false
+}
+
+// lookupRoot finds the binding in this chain with the given stable root.
+func (e *permGuardEnv) lookupRoot(root *permGuardBinding) (*permGuardBinding, bool) {
+	for f := e; f != nil; f = f.parent {
+		for _, b := range f.vars {
+			if b.root == root {
+				return b, true
+			}
+		}
+	}
+	return nil, false
+}
+
+// assign updates the nearest existing binding in place so its identity stays
+// stable, records its root in the owning construct's touched set, and applies
+// closure-capture semantics. It returns false when the name is not declared
+// in the chain.
+func (e *permGuardEnv) assign(name string, b permGuardBinding) bool {
+	if name == "" || name == "_" {
+		return false
+	}
+	var f *permGuardEnv
+	var old *permGuardBinding
+	for cur := e; cur != nil; cur = cur.parent {
+		if found, ok := cur.vars[name]; ok {
+			f, old = cur, found
+			break
+		}
+	}
+	if old == nil {
+		return false
+	}
+
+	// A synthetic placeholder stands in for a captured binding that may be
+	// written after the closure literal. A nested closure must not write its
+	// own concrete value back into the outer scope: the closure may run later
+	// or not at all, so invalidate the real captured binding (function frame or
+	// enclosing closure frame alike) and keep the new value only in this
+	// closure's own placeholder for flow-sensitive reads inside its body.
+	if e.closure && old.synthetic {
+		// Propagate invalidation through every nested synthetic source until
+		// the real function/branch binding is reached, so outer snapshots are
+		// not left stale.
+		cur := old
+		for cur != nil && cur.synthetic {
+			src := cur.source
+			sf := cur.sourceFrame
+			if src != nil {
+				src.invalidateValue()
+				if sf != nil && sf.touched != nil {
+					sf.touched[src.root] = true
 				}
 			}
-		case *ast.ValueSpec:
-			// Covers both `var x = ...` and function-local `const x = ...`.
-			for i, name := range node.Names {
-				if name.Name == "_" {
-					continue
-				}
-				assignCount[name.Name]++
-				if i < len(node.Values) && node.Values[i] != nil {
-					initExpr[name.Name] = node.Values[i]
-				}
-			}
+			cur = src
+		}
+		// Keep the new value in this closure's own placeholder only when it is
+		// a local of the same literal; a cross-closure write invalidates it.
+		if permGuardSameClosure(f, e) {
+			permGuardCopyBindingValue(old, b)
+		} else {
+			old.invalidateValue()
+		}
+		if f.touched != nil {
+			f.touched[old.root] = true
 		}
 		return true
-	})
-
-	stable := map[string]ast.Expr{}
-	for name, expr := range initExpr {
-		if assignCount[name] == 1 {
-			stable[name] = expr
-		}
 	}
-	return stable
+
+	// A write whose owning frame belongs to a different closure literal (or
+	// to the enclosing function/branch frame) is a capture write: invalidate
+	// that live copy. Only a local of the same closure literal is updated in
+	// place without crossing the closure boundary.
+	if e.closure && !permGuardSameClosure(f, e) {
+		old.invalidateValue()
+		if f.touched != nil {
+			f.touched[old.root] = true
+		}
+		return true
+	}
+
+	permGuardCopyBindingValue(old, b)
+	if f.touched != nil {
+		f.touched[old.root] = true
+	}
+	return true
 }
 
-// permGuardScanExprCalls walks a node and appends findings for sink calls.
-func permGuardScanExprCalls(fset *token.FileSet, relPath string, node ast.Node, info permGuardImportInfo, consts *permGuardConstEval, locals map[string]ast.Expr) []Finding {
-	var findings []Finding
-	ast.Inspect(node, func(n ast.Node) bool {
+// permGuardSameClosure reports whether the frame owning a binding belongs to
+// the same function literal as the current environment.
+func permGuardSameClosure(frame, env *permGuardEnv) bool {
+	if frame == nil || env == nil || !env.closure {
+		return false
+	}
+	return frame.closureRoot != nil && frame.closureRoot == env.closureRoot
+}
+
+func permGuardCopyBindingValue(dst *permGuardBinding, b permGuardBinding) {
+	dst.val = b.val
+	dst.valKnown = b.valKnown
+	dst.hasCreate = b.hasCreate
+	dst.atoms = b.atoms
+}
+
+// cloneWith deep-copies the whole environment chain and assigns the same
+// touched set to every copied frame. A fresh touched set isolates one
+// control-flow construct.
+func (e *permGuardEnv) cloneWith(touched map[*permGuardBinding]bool) *permGuardEnv {
+	if e == nil {
+		e = permGuardNewEnv(nil)
+	}
+	c := &permGuardEnv{
+		vars:        map[string]*permGuardBinding{},
+		touched:     touched,
+		closure:     e.closure,
+		closureRoot: e.closureRoot,
+		writes:      e.writes,
+	}
+	for name, b := range e.vars {
+		cp := *b
+		cp.copied = true
+		c.vars[name] = &cp
+	}
+	if e.parent != nil {
+		c.parent = e.parent.cloneWith(touched)
+	}
+	return c
+}
+
+// closureEnv creates the scope of a nested function literal. It keeps the
+// direct outer environment in its parent chain and installs a synthetic
+// shadow only for a captured binding whose object is written after this
+// literal. A write inside the closure body stays unknown (a read may precede
+// it); a write after the closure completes uses the assigned RHS value when
+// statically known, so a risky value bound by a same-statement assignment is
+// still reported. A value assigned before the closure is already reflected in
+// the current snapshot and is kept; a same-named shadow with a different
+// object is unrelated and is not touched.
+func (e *permGuardEnv) closureEnv(lit *ast.FuncLit, eval func(ast.Expr) permGuardBinding) *permGuardEnv {
+	if e == nil {
+		e = permGuardNewEnv(nil)
+	}
+	litPos := lit.Pos()
+	var bodyEnd token.Pos
+	if lit.Body != nil {
+		bodyEnd = lit.Body.End()
+	}
+	c := &permGuardEnv{
+		parent:  e,
+		vars:    map[string]*permGuardBinding{},
+		touched: e.touched,
+		closure: true,
+		writes:  e.writes,
+	}
+	c.closureRoot = c
+	seen := map[string]bool{}
+	for cur := e; cur != nil; cur = cur.parent {
+		for name, b := range cur.vars {
+			if seen[name] {
+				continue
+			}
+			seen[name] = true
+			if b.obj == nil {
+				continue
+			}
+			w, ok := e.writes[b.obj]
+			if !ok || w.pos <= litPos {
+				continue
+			}
+			sh := &permGuardBinding{
+				obj:         b.obj,
+				synthetic:   true,
+				source:      b,
+				sourceFrame: cur,
+			}
+			sh.root = sh
+			// A write outside this literal completes after the closure is
+			// created; use its known assigned value. A statement starting
+			// inside the body may run after a read, so leave it unknown.
+			insideBody := w.start >= litPos && (bodyEnd == token.NoPos || w.start <= bodyEnd)
+			if !insideBody && w.rhs != nil && eval != nil {
+				if v := eval(w.rhs); v.valKnown {
+					permGuardCopyBindingValue(sh, v)
+				}
+			}
+			c.vars[name] = sh
+		}
+	}
+	return c
+}
+
+// permGuardAnalyzer walks one function body statement by statement so local
+// bindings reflect assignments that precede each sink call.
+type permGuardAnalyzer struct {
+	fset     *token.FileSet
+	rel      string
+	info     permGuardImportInfo
+	consts   *permGuardConstEval
+	findings []Finding
+}
+
+// permGuardBranchEnv creates an isolated copy for one control-flow construct
+// together with a fresh touched set keyed by binding identity.
+func permGuardBranchEnv(env *permGuardEnv) (*permGuardEnv, map[*permGuardBinding]bool) {
+	touched := map[*permGuardBinding]bool{}
+	return env.cloneWith(touched), touched
+}
+
+// snapshot evaluates an RHS expression against the current environment before
+// the target binding is updated. The returned snapshot is immutable and is
+// what later reads of the name resolve to.
+func (a *permGuardAnalyzer) snapshot(expr ast.Expr, env *permGuardEnv) permGuardBinding {
+	if expr == nil {
+		return permGuardBinding{}
+	}
+	val, known := permGuardEval(expr, &a.info, a.consts, env, 0)
+	return permGuardBinding{
+		val:       val,
+		valKnown:  known,
+		hasCreate: permGuardExprRefsOSCreate(expr, a.info, env, a.consts, 0),
+		atoms:     permGuardExprAtoms(expr, env, a.consts, 0),
+	}
+}
+
+// finishBranch invalidates every outer binding touched by this construct,
+// matched by stable binding identity so a same-named shadow declared inside
+// the construct does not invalidate an outer binding. When the construct is
+// nested, the identity is merged into the enclosing touched set so the outer
+// merge invalidates it too. Bindings declared inside the construct are not
+// found in the start environment and are left untouched.
+func (a *permGuardAnalyzer) finishBranch(env *permGuardEnv, touched map[*permGuardBinding]bool) {
+	for root := range touched {
+		b, ok := env.lookupRoot(root)
+		if !ok {
+			continue
+		}
+		b.invalidateValue()
+		if env.touched != nil {
+			env.touched[root] = true
+		}
+	}
+}
+
+func (a *permGuardAnalyzer) scanBlock(block *ast.BlockStmt, env *permGuardEnv) {
+	if block == nil {
+		return
+	}
+	child := env.child()
+	for _, stmt := range block.List {
+		a.scanStmt(stmt, child)
+	}
+}
+
+func (a *permGuardAnalyzer) scanStmt(stmt ast.Stmt, env *permGuardEnv) {
+	switch s := stmt.(type) {
+	case *ast.BlockStmt:
+		a.scanBlock(s, env)
+
+	case *ast.DeclStmt:
+		gen, ok := s.Decl.(*ast.GenDecl)
+		if !ok || (gen.Tok != token.VAR && gen.Tok != token.CONST) {
+			return
+		}
+		for _, spec := range gen.Specs {
+			vs, ok := spec.(*ast.ValueSpec)
+			if !ok {
+				continue
+			}
+			// Initializer calls are evaluated before the new bindings exist.
+			for _, value := range vs.Values {
+				a.checkExpr(value, env)
+			}
+			// Snapshot every initializer before introducing any name so a
+			// multi-name declaration reads the pre-declaration environment.
+			snaps := make([]permGuardBinding, len(vs.Names))
+			if len(vs.Values) == len(vs.Names) {
+				for i := range vs.Names {
+					snaps[i] = a.snapshot(vs.Values[i], env)
+				}
+			}
+			for i, name := range vs.Names {
+				env.declare(name.Name, snaps[i], name.Obj)
+			}
+		}
+
+	case *ast.AssignStmt:
+		// Calls and nested closures inside assignment targets (for example
+		// `m[key()] = ...` or `m[func() ...]() = ...`) are evaluated before
+		// the RHS and must be scanned too.
+		for _, lhs := range s.Lhs {
+			a.checkExpr(lhs, env)
+		}
+		// RHS calls run against the pre-assignment environment.
+		for _, rhs := range s.Rhs {
+			a.checkExpr(rhs, env)
+		}
+		compound := s.Tok != token.ASSIGN && s.Tok != token.DEFINE
+		if compound {
+			// Compound assignment cannot be folded to one constant value.
+			for _, lhs := range s.Lhs {
+				if id, ok := lhs.(*ast.Ident); ok {
+					env.assign(id.Name, permGuardBinding{})
+				}
+			}
+			return
+		}
+		// Evaluate every RHS snapshot before updating any LHS so swaps such as
+		// `a, b = b, a` see the old values. A count mismatch (multi-return)
+		// leaves every target unknown.
+		snaps := make([]permGuardBinding, len(s.Lhs))
+		if len(s.Rhs) == len(s.Lhs) {
+			for i, lhs := range s.Lhs {
+				if id, ok := lhs.(*ast.Ident); ok && id.Name != "_" {
+					snaps[i] = a.snapshot(s.Rhs[i], env)
+				}
+			}
+		}
+		for i, lhs := range s.Lhs {
+			id, ok := lhs.(*ast.Ident)
+			if !ok || id.Name == "_" {
+				continue
+			}
+			if s.Tok == token.DEFINE {
+				// A short declaration that names an existing variable in the
+				// same block reassigns it (`mode, x := ...`). A name that only
+				// exists as a branch-clone copy (or absent from this frame) is
+				// a genuine shadow declaration.
+				if existing, ok := env.vars[id.Name]; ok && !existing.copied {
+					env.assign(id.Name, snaps[i])
+				} else {
+					env.declare(id.Name, snaps[i], id.Obj)
+				}
+			} else if !env.assign(id.Name, snaps[i]) {
+				env.declare(id.Name, snaps[i], id.Obj)
+			}
+		}
+
+	case *ast.ExprStmt:
+		a.checkExpr(s.X, env)
+	case *ast.ReturnStmt:
+		for _, r := range s.Results {
+			a.checkExpr(r, env)
+		}
+	case *ast.GoStmt:
+		a.checkExpr(s.Call, env)
+	case *ast.DeferStmt:
+		a.checkExpr(s.Call, env)
+	case *ast.SendStmt:
+		a.checkExpr(s.Chan, env)
+		a.checkExpr(s.Value, env)
+	case *ast.IncDecStmt:
+		// The target expression can itself contain a call or closure.
+		a.checkExpr(s.X, env)
+		if id, ok := s.X.(*ast.Ident); ok {
+			env.assign(id.Name, permGuardBinding{})
+		}
+	case *ast.LabeledStmt:
+		a.scanStmt(s.Stmt, env)
+
+	case *ast.IfStmt:
+		a.scanIf(s, env)
+	case *ast.ForStmt:
+		a.scanFor(s, env)
+	case *ast.RangeStmt:
+		a.scanRange(s, env)
+	case *ast.SwitchStmt:
+		a.scanSwitch(s, env)
+	case *ast.TypeSwitchStmt:
+		a.scanTypeSwitch(s, env)
+	case *ast.SelectStmt:
+		a.scanSelect(s, env)
+	case *ast.BranchStmt:
+		// Jump statements carry no permission call.
+	}
+}
+
+func (a *permGuardAnalyzer) scanIf(s *ast.IfStmt, env *permGuardEnv) {
+	initEnv, touched := permGuardBranchEnv(env)
+	if s.Init != nil {
+		a.scanStmt(s.Init, initEnv)
+	}
+	a.checkExpr(s.Cond, initEnv)
+	// Then and else derive independently from the init scope so the init
+	// bindings (for example `m := ...`) are visible in both branches while
+	// neither branch's assignments leak into the other.
+	thenEnv := initEnv.cloneWith(touched)
+	a.scanBlock(s.Body, thenEnv)
+	if s.Else != nil {
+		elseEnv := initEnv.cloneWith(touched)
+		a.scanStmt(s.Else, elseEnv)
+	}
+	a.finishBranch(env, touched)
+}
+
+func (a *permGuardAnalyzer) scanFor(s *ast.ForStmt, env *permGuardEnv) {
+	br, touched := permGuardBranchEnv(env)
+	if s.Init != nil {
+		a.scanStmt(s.Init, br)
+	}
+	a.checkExpr(s.Cond, br)
+	a.scanBlock(s.Body, br)
+	if s.Post != nil {
+		a.scanStmt(s.Post, br)
+	}
+	a.finishBranch(env, touched)
+}
+
+func (a *permGuardAnalyzer) scanRange(s *ast.RangeStmt, env *permGuardEnv) {
+	br, touched := permGuardBranchEnv(env)
+	a.checkExpr(s.X, br)
+	// Targets can be index/selector expressions containing nested calls or
+	// closures; scan them before assigning iteration values.
+	for _, target := range []ast.Expr{s.Key, s.Value} {
+		a.checkExpr(target, br)
+	}
+	for _, expr := range []ast.Expr{s.Key, s.Value} {
+		id, ok := expr.(*ast.Ident)
+		if !ok || id.Name == "_" {
+			continue
+		}
+		if s.Tok == token.ASSIGN {
+			// `for mode = range ...` writes an existing outer binding; mark it
+			// unknown and let the loop merge invalidate it after the loop.
+			if !br.assign(id.Name, permGuardBinding{}) {
+				br.declare(id.Name, permGuardBinding{}, id.Obj)
+			}
+		} else {
+			// `for mode := range ...` introduces an opaque iteration value.
+			br.declare(id.Name, permGuardBinding{}, id.Obj)
+		}
+	}
+	a.scanBlock(s.Body, br)
+	a.finishBranch(env, touched)
+}
+
+func (a *permGuardAnalyzer) scanSwitch(s *ast.SwitchStmt, env *permGuardEnv) {
+	br, touched := permGuardBranchEnv(env)
+	if s.Init != nil {
+		a.scanStmt(s.Init, br)
+	}
+	if s.Tag != nil {
+		a.checkExpr(s.Tag, br)
+	}
+	for _, item := range s.Body.List {
+		cc, ok := item.(*ast.CaseClause)
+		if !ok {
+			continue
+		}
+		// Each case gets an isolated copy of the switch scope so an outer
+		// assignment in one case cannot leak into a sibling case.
+		caseEnv := br.cloneWith(touched)
+		for _, expr := range cc.List {
+			a.checkExpr(expr, caseEnv)
+		}
+		for _, stmt := range cc.Body {
+			a.scanStmt(stmt, caseEnv)
+		}
+	}
+	a.finishBranch(env, touched)
+}
+
+func (a *permGuardAnalyzer) scanTypeSwitch(s *ast.TypeSwitchStmt, env *permGuardEnv) {
+	br, touched := permGuardBranchEnv(env)
+	if s.Init != nil {
+		a.scanStmt(s.Init, br)
+	}
+	if s.Assign != nil {
+		a.scanStmt(s.Assign, br)
+	}
+	for _, item := range s.Body.List {
+		cc, ok := item.(*ast.CaseClause)
+		if !ok {
+			continue
+		}
+		caseEnv := br.cloneWith(touched)
+		for _, stmt := range cc.Body {
+			a.scanStmt(stmt, caseEnv)
+		}
+	}
+	a.finishBranch(env, touched)
+}
+
+func (a *permGuardAnalyzer) scanSelect(s *ast.SelectStmt, env *permGuardEnv) {
+	br, touched := permGuardBranchEnv(env)
+	for _, item := range s.Body.List {
+		cc, ok := item.(*ast.CommClause)
+		if !ok {
+			continue
+		}
+		caseEnv := br.cloneWith(touched)
+		if cc.Comm != nil {
+			a.scanStmt(cc.Comm, caseEnv)
+		}
+		for _, stmt := range cc.Body {
+			a.scanStmt(stmt, caseEnv)
+		}
+	}
+	a.finishBranch(env, touched)
+}
+
+// checkExpr finds sink calls inside one expression using the current
+// environment. A nested function literal is scanned in an isolated clone and
+// is not descended into by the outer inspector.
+func (a *permGuardAnalyzer) checkExpr(expr ast.Expr, env *permGuardEnv) {
+	if expr == nil {
+		return
+	}
+	ast.Inspect(expr, func(n ast.Node) bool {
+		if n == nil {
+			return true
+		}
+		if lit, ok := n.(*ast.FuncLit); ok {
+			a.scanFuncLit(lit, env)
+			return false
+		}
 		call, ok := n.(*ast.CallExpr)
 		if !ok {
 			return true
 		}
-		pkg, fn, recognized := permGuardResolveCall(call.Fun, info)
-		if !recognized {
-			return true
+		a.checkCall(call, env)
+		return true
+	})
+}
+
+func (a *permGuardAnalyzer) scanFuncLit(lit *ast.FuncLit, env *permGuardEnv) {
+	closure := env.closureEnv(lit, func(expr ast.Expr) permGuardBinding {
+		return a.snapshot(expr, env)
+	})
+	permGuardBindFieldList(lit.Type.Params, closure)
+	permGuardBindFieldList(lit.Type.Results, closure)
+	if lit.Body != nil {
+		for _, stmt := range lit.Body.List {
+			a.scanStmt(stmt, closure)
 		}
-		sink, ok := permGuardOSSink(fn)
-		if pkg == "pluginkit" {
-			if fn != "WriteFileAtomic" {
-				return true
+	}
+}
+
+// permGuardCollectWrites maps each local object to the latest source position
+// at which it is assigned anywhere in the function. Object identity keeps a
+// same-scope short declaration that reassigns an existing variable
+// (`mode, x := ...`, sharing the existing object) distinct from a same-named
+// shadow in a nested block (a new object). The latest position lets closure
+// analysis unknownize a capture only when a write can occur after the literal.
+// permGuardWriteInfo records the latest assignment to one object in the
+// enclosing function. pos is the end of the enclosing statement so a closure
+// literal in an RHS is evaluated before that rebind is treated as a future
+// write; rhs carries the simple assigned expression when statically known.
+type permGuardWriteInfo struct {
+	start token.Pos
+	pos   token.Pos
+	rhs   ast.Expr
+}
+
+func permGuardCollectWrites(fn *ast.FuncDecl) map[*ast.Object]permGuardWriteInfo {
+	out := map[*ast.Object]permGuardWriteInfo{}
+	if fn == nil || fn.Body == nil {
+		return out
+	}
+	record := func(id *ast.Ident, start, end token.Pos, rhs ast.Expr) {
+		if id == nil || id.Obj == nil {
+			return
+		}
+		if end >= out[id.Obj].pos {
+			out[id.Obj] = permGuardWriteInfo{start: start, pos: end, rhs: rhs}
+		}
+	}
+	ast.Inspect(fn.Body, func(n ast.Node) bool {
+		switch s := n.(type) {
+		case *ast.AssignStmt:
+			// `:=` reuses the object of an existing variable in the same
+			// scope while a new shadow gets a new object. End positions order
+			// an RHS closure before its enclosing rebind.
+			simple := s.Tok == token.ASSIGN || s.Tok == token.DEFINE
+			for i, lhs := range s.Lhs {
+				id, _ := lhs.(*ast.Ident)
+				var rhs ast.Expr
+				if simple && len(s.Rhs) == len(s.Lhs) {
+					rhs = s.Rhs[i]
+				}
+				record(id, s.Pos(), s.End(), rhs)
 			}
-			sink = permGuardSink{pathIdx: 0, permIdx: 2}
-		}
-		if sink.pathIdx >= len(call.Args) || sink.permIdx >= len(call.Args) {
-			return true
-		}
-
-		pathAtoms := permGuardExprAtoms(call.Args[sink.pathIdx], locals, consts, 0)
-		pathText := permGuardAtomsText(pathAtoms)
-		permVal, permKnown := permGuardEval(call.Args[sink.permIdx], &info, consts, locals, 0)
-
-		// OpenFile create semantics. World-writable is reported when O_CREATE
-		// is statically present, or when creation cannot be excluded while
-		// the mode is explicitly non-zero. The sensitive rule is stricter and
-		// always requires a statically present O_CREATE.
-		hasCreate := false
-		flagsKnown := true
-		if sink.openFile && sink.flagsIdx < len(call.Args) {
-			flagsExpr := call.Args[sink.flagsIdx]
-			hasCreate = permGuardExprRefsOSCreate(flagsExpr, info, locals, consts, 0)
-			_, flagsKnown = permGuardEval(flagsExpr, &info, consts, locals, 0)
-		}
-
-		worldEligible := !sink.openFile
-		sensitiveEligible := !sink.openFile
-		if sink.openFile {
-			switch {
-			case hasCreate:
-				worldEligible = true
-				sensitiveEligible = true
-			case flagsKnown:
-				// Flags resolve without O_CREATE: creation is excluded.
-				worldEligible = false
-				sensitiveEligible = false
-			default:
-				// Unknown flags: creation cannot be excluded.
-				worldEligible = permKnown && permVal != 0
-				sensitiveEligible = false
+		case *ast.IncDecStmt:
+			if id, ok := s.X.(*ast.Ident); ok {
+				record(id, s.Pos(), s.End(), nil)
 			}
-		}
-
-		if permKnown && permVal&0o002 != 0 && worldEligible {
-			findings = append(findings, Finding{
-				File:   relPath,
-				Line:   fset.Position(call.Pos()).Line,
-				Kind:   PermGuardKindWorldWritable,
-				Detail: fmt.Sprintf("%s.%s(%s) grants world-writable mode %s (perm & 002)", pkg, fn, pathText, permGuardOctal(permVal)),
-			})
-		}
-
-		if permKnown && permVal&0o077 != 0 && sensitiveEligible &&
-			permGuardPathSensitive(pathAtoms) && !permGuardIsPublicArtifact(pathAtoms) {
-			findings = append(findings, Finding{
-				File:   relPath,
-				Line:   fset.Position(call.Pos()).Line,
-				Kind:   PermGuardKindSensitiveFile,
-				Detail: fmt.Sprintf("%s.%s(%s) grants group/other access to a sensitive path with mode %s (perm & 077); restrict to 0600 for files or 0700 for directories", pkg, fn, pathText, permGuardOctal(permVal)),
-			})
+		case *ast.RangeStmt:
+			if id, ok := s.Key.(*ast.Ident); ok {
+				record(id, s.Pos(), s.End(), nil)
+			}
+			if id, ok := s.Value.(*ast.Ident); ok {
+				record(id, s.Pos(), s.End(), nil)
+			}
 		}
 		return true
 	})
-	return findings
+	return out
+}
+
+// checkCall evaluates one recognized permission-taking call against the
+// current lexical/flow environment and records any findings.
+func (a *permGuardAnalyzer) checkCall(call *ast.CallExpr, env *permGuardEnv) {
+	pkg, fn, recognized := permGuardResolveCall(call.Fun, a.info)
+	if !recognized {
+		return
+	}
+	sink, ok := permGuardOSSink(fn)
+	if pkg == "pluginkit" {
+		if fn != "WriteFileAtomic" {
+			return
+		}
+		sink = permGuardSink{pathIdx: 0, permIdx: 2}
+	} else if !ok {
+		return
+	}
+	if sink.pathIdx >= len(call.Args) || sink.permIdx >= len(call.Args) {
+		return
+	}
+
+	pathAtoms := permGuardExprAtoms(call.Args[sink.pathIdx], env, a.consts, 0)
+	pathText := permGuardAtomsText(pathAtoms)
+	permVal, permKnown := permGuardEval(call.Args[sink.permIdx], &a.info, a.consts, env, 0)
+
+	// OpenFile create semantics. World-writable is reported when O_CREATE is
+	// statically present, or when creation cannot be excluded while the mode is
+	// explicitly non-zero. The sensitive rule is stricter and always requires
+	// a statically present O_CREATE. Both flag checks read the same current
+	// local value table as the permission evaluation.
+	hasCreate := false
+	flagsKnown := true
+	if sink.openFile && sink.flagsIdx < len(call.Args) {
+		flagsExpr := call.Args[sink.flagsIdx]
+		hasCreate = permGuardExprRefsOSCreate(flagsExpr, a.info, env, a.consts, 0)
+		_, flagsKnown = permGuardEval(flagsExpr, &a.info, a.consts, env, 0)
+	}
+
+	worldEligible := !sink.openFile
+	sensitiveEligible := !sink.openFile
+	if sink.openFile {
+		switch {
+		case hasCreate:
+			worldEligible = true
+			sensitiveEligible = true
+		case flagsKnown:
+			// Flags resolve without O_CREATE: creation is excluded.
+			worldEligible = false
+			sensitiveEligible = false
+		default:
+			// Unknown flags: creation cannot be excluded.
+			worldEligible = permKnown && permVal != 0
+			sensitiveEligible = false
+		}
+	}
+
+	if permKnown && permVal&0o002 != 0 && worldEligible {
+		a.findings = append(a.findings, Finding{
+			File:   a.rel,
+			Line:   a.fset.Position(call.Pos()).Line,
+			Kind:   PermGuardKindWorldWritable,
+			Detail: fmt.Sprintf("%s.%s(%s) grants world-writable mode %s (perm & 002)", pkg, fn, pathText, permGuardOctal(permVal)),
+		})
+	}
+
+	if permKnown && permVal&0o077 != 0 && sensitiveEligible &&
+		permGuardPathSensitive(pathAtoms) && !permGuardIsPublicArtifact(pathAtoms) {
+		a.findings = append(a.findings, Finding{
+			File:   a.rel,
+			Line:   a.fset.Position(call.Pos()).Line,
+			Kind:   PermGuardKindSensitiveFile,
+			Detail: fmt.Sprintf("%s.%s(%s) grants group/other access to a sensitive path with mode %s (perm & 077); restrict to 0600 for files or 0700 for directories", pkg, fn, pathText, permGuardOctal(permVal)),
+		})
+	}
 }
 
 // permGuardResolveCall maps a call function expression to its package and
@@ -513,9 +1185,10 @@ func permGuardResolveCall(fun ast.Expr, info permGuardImportInfo) (pkg, fn strin
 }
 
 // permGuardExprRefsOSCreate walks an expression for an os.O_CREATE selector
-// (or dot-imported O_CREATE identifier), following same-function local
-// initializers and package-level const definitions so aliased flags resolve.
-func permGuardExprRefsOSCreate(expr ast.Expr, info permGuardImportInfo, locals map[string]ast.Expr, consts *permGuardConstEval, depth int) bool {
+// (or dot-imported O_CREATE identifier), following the current local binding
+// and package-level const definitions so aliased flags resolve at the call
+// site. It shares the same flow-sensitive environment as permGuardEval.
+func permGuardExprRefsOSCreate(expr ast.Expr, info permGuardImportInfo, env *permGuardEnv, consts *permGuardConstEval, depth int) bool {
 	if expr == nil || depth > 32 {
 		return false
 	}
@@ -525,14 +1198,18 @@ func permGuardExprRefsOSCreate(expr ast.Expr, info permGuardImportInfo, locals m
 			info.osAliases[id.Name] && e.Sel.Name == "O_CREATE" {
 			return true
 		}
-		return permGuardExprRefsOSCreate(e.X, info, locals, consts, depth+1)
+		return permGuardExprRefsOSCreate(e.X, info, env, consts, depth+1)
 	case *ast.Ident:
-		if init, ok := locals[e.Name]; ok {
-			return permGuardExprRefsOSCreate(init, info, locals, consts, depth+1)
+		if env != nil {
+			if binding, _, ok := env.lookup(e.Name); ok {
+				// A function-local name never falls back to a same-named
+				// package constant. Read its immutable snapshot.
+				return binding.hasCreate
+			}
 		}
 		if consts != nil {
 			if ent, ok := consts.entry(e.Name); ok {
-				return permGuardExprRefsOSCreate(ent.expr, ent.info, locals, consts, depth+1)
+				return permGuardExprRefsOSCreate(ent.expr, ent.info, nil, consts, depth+1)
 			}
 		}
 		if e.Obj == nil && info.dotOS && e.Name == "O_CREATE" {
@@ -540,13 +1217,13 @@ func permGuardExprRefsOSCreate(expr ast.Expr, info permGuardImportInfo, locals m
 		}
 		return false
 	case *ast.BinaryExpr:
-		return permGuardExprRefsOSCreate(e.X, info, locals, consts, depth+1) ||
-			permGuardExprRefsOSCreate(e.Y, info, locals, consts, depth+1)
+		return permGuardExprRefsOSCreate(e.X, info, env, consts, depth+1) ||
+			permGuardExprRefsOSCreate(e.Y, info, env, consts, depth+1)
 	case *ast.ParenExpr:
-		return permGuardExprRefsOSCreate(e.X, info, locals, consts, depth+1)
+		return permGuardExprRefsOSCreate(e.X, info, env, consts, depth+1)
 	case *ast.CallExpr:
 		for _, arg := range e.Args {
-			if permGuardExprRefsOSCreate(arg, info, locals, consts, depth+1) {
+			if permGuardExprRefsOSCreate(arg, info, env, consts, depth+1) {
 				return true
 			}
 		}
@@ -559,7 +1236,7 @@ func permGuardExprRefsOSCreate(expr ast.Expr, info permGuardImportInfo, locals m
 // callers must not report. The qualifier/dot-import info of the file that
 // defines the expression is required so same-named constants or conversions
 // from unrelated packages are not mistaken for os/io-fs values.
-func permGuardEval(expr ast.Expr, info *permGuardImportInfo, consts *permGuardConstEval, locals map[string]ast.Expr, depth int) (int64, bool) {
+func permGuardEval(expr ast.Expr, info *permGuardImportInfo, consts *permGuardConstEval, env *permGuardEnv, depth int) (int64, bool) {
 	if expr == nil || depth > 32 {
 		return 0, false
 	}
@@ -577,7 +1254,7 @@ func permGuardEval(expr ast.Expr, info *permGuardImportInfo, consts *permGuardCo
 		}
 		return v, true
 	case *ast.ParenExpr:
-		return permGuardEval(e.X, info, consts, locals, depth+1)
+		return permGuardEval(e.X, info, consts, env, depth+1)
 	case *ast.CallExpr:
 		// os.FileMode(...) / fs.FileMode(...) conversion wrapper, also under
 		// a custom alias or dot import; unrelated X.FileMode is not evaluated.
@@ -600,7 +1277,7 @@ func permGuardEval(expr ast.Expr, info *permGuardImportInfo, consts *permGuardCo
 		if len(e.Args) != 1 {
 			return 0, false
 		}
-		return permGuardEval(e.Args[0], info, consts, locals, depth+1)
+		return permGuardEval(e.Args[0], info, consts, env, depth+1)
 	case *ast.SelectorExpr:
 		id, ok := e.X.(*ast.Ident)
 		if !ok || id.Obj != nil {
@@ -619,9 +1296,13 @@ func permGuardEval(expr ast.Expr, info *permGuardImportInfo, consts *permGuardCo
 		}
 		return 0, false
 	case *ast.Ident:
-		// Function-local var/const initializer wins over package scope.
-		if init, ok := locals[e.Name]; ok {
-			return permGuardEval(init, info, consts, locals, depth+1)
+		// A function-local binding never falls back to a same-named package
+		// const or dot-imported constant. Read its immutable snapshot; an
+		// unknown snapshot stays unknown.
+		if env != nil {
+			if binding, _, ok := env.lookup(e.Name); ok {
+				return binding.val, binding.valKnown
+			}
 		}
 		if consts != nil {
 			if v, ok := consts.lookup(e.Name); ok {
@@ -642,8 +1323,8 @@ func permGuardEval(expr ast.Expr, info *permGuardImportInfo, consts *permGuardCo
 		}
 		return 0, false
 	case *ast.BinaryExpr:
-		lv, lok := permGuardEval(e.X, info, consts, locals, depth+1)
-		rv, rok := permGuardEval(e.Y, info, consts, locals, depth+1)
+		lv, lok := permGuardEval(e.X, info, consts, env, depth+1)
+		rv, rok := permGuardEval(e.Y, info, consts, env, depth+1)
 		if !lok || !rok {
 			return 0, false
 		}
@@ -663,7 +1344,7 @@ func permGuardEval(expr ast.Expr, info *permGuardImportInfo, consts *permGuardCo
 		}
 		return 0, false
 	case *ast.UnaryExpr:
-		v, ok := permGuardEval(e.X, info, consts, locals, depth+1)
+		v, ok := permGuardEval(e.X, info, consts, env, depth+1)
 		if !ok {
 			return 0, false
 		}
@@ -721,7 +1402,7 @@ type permGuardPathAtoms struct {
 	words    []string
 }
 
-func permGuardExprAtoms(expr ast.Expr, locals map[string]ast.Expr, consts *permGuardConstEval, depth int) permGuardPathAtoms {
+func permGuardExprAtoms(expr ast.Expr, env *permGuardEnv, consts *permGuardConstEval, depth int) permGuardPathAtoms {
 	var a permGuardPathAtoms
 	if expr == nil || depth > 32 {
 		return a
@@ -738,36 +1419,43 @@ func permGuardExprAtoms(expr ast.Expr, locals map[string]ast.Expr, consts *permG
 			}
 		}
 	case *ast.ParenExpr:
-		add(permGuardExprAtoms(e.X, locals, consts, depth+1))
+		add(permGuardExprAtoms(e.X, env, consts, depth+1))
 	case *ast.BinaryExpr:
-		add(permGuardExprAtoms(e.X, locals, consts, depth+1))
-		add(permGuardExprAtoms(e.Y, locals, consts, depth+1))
+		add(permGuardExprAtoms(e.X, env, consts, depth+1))
+		add(permGuardExprAtoms(e.Y, env, consts, depth+1))
 	case *ast.Ident:
-		// Always keep the identifier: the parser leaves package-level
+		// Always keep the identifier word: the parser leaves package-level
 		// const/var references with Obj == nil, so dropping it would lose
 		// cross-file names such as a sibling-file tokenFile constant.
 		a.words = append(a.words, e.Name)
-		if init, ok := locals[e.Name]; ok {
-			add(permGuardExprAtoms(init, locals, consts, depth+1))
+		if env != nil {
+			if binding, _, ok := env.lookup(e.Name); ok {
+				// Read the immutable atoms snapshot from declaration/assignment.
+				add(binding.atoms)
+			} else if consts != nil {
+				if s, ok := consts.lookupString(e.Name); ok {
+					a.literals = append(a.literals, s)
+				}
+			}
 		} else if consts != nil {
 			if s, ok := consts.lookupString(e.Name); ok {
 				a.literals = append(a.literals, s)
 			}
 		}
 	case *ast.SelectorExpr:
-		add(permGuardExprAtoms(e.X, locals, consts, depth+1))
+		add(permGuardExprAtoms(e.X, env, consts, depth+1))
 		a.words = append(a.words, e.Sel.Name)
 	case *ast.CallExpr:
 		// Only arguments carry path data. Constructor function names such as
 		// Join/Clean/Abs/Dir/Base/Sprintf are intentionally not collected.
 		for _, arg := range e.Args {
-			add(permGuardExprAtoms(arg, locals, consts, depth+1))
+			add(permGuardExprAtoms(arg, env, consts, depth+1))
 		}
 	case *ast.IndexExpr:
-		add(permGuardExprAtoms(e.X, locals, consts, depth+1))
-		add(permGuardExprAtoms(e.Index, locals, consts, depth+1))
+		add(permGuardExprAtoms(e.X, env, consts, depth+1))
+		add(permGuardExprAtoms(e.Index, env, consts, depth+1))
 	case *ast.StarExpr:
-		add(permGuardExprAtoms(e.X, locals, consts, depth+1))
+		add(permGuardExprAtoms(e.X, env, consts, depth+1))
 	}
 	return a
 }
