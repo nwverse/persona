@@ -14,14 +14,13 @@ vi.hoisted(() => {
 import { initI18n } from "../../../i18n";
 import { loadPages } from "../../../lib/lazy-page";
 import * as client from "../../../lib/ui-placements-client";
-import type { UIPlacementEdit } from "../../../lib/ui-placements-edits";
 import {
   uIPlacementID, uIPlacementManagerID, uIPlacementRegionID, uIPlacementRevision, uIPlacementScope, uIPlacementVariantID,
   type UIPlacementBucket,
 } from "../../../lib/ui-placements-wire";
 import { resetSidebarRowDisplay, setSidebarRowDisplayOption } from "../../../lib/sidebar-display";
 import { isAdvancedItem, isAdvancedScene, WORKBENCH_REGIONS, type WorkbenchItemDef } from "../interface-layout-catalog";
-import { applyOptimisticPlacementEdits, resolveWorkbenchRegion } from "../interface-layout-model";
+import { resolveWorkbenchRegion } from "../interface-layout-model";
 import { InterfaceLayoutPage } from "../InterfaceLayoutPage";
 import { withNavigationPreferences } from "./projection";
 import { useWorkbenchController, type WorkbenchController } from "./useWorkbenchController";
@@ -547,13 +546,40 @@ describe("plans and writes", () => {
     const neighbour = above(listed(controller.layout.shownRegionsById));
     // The control right above it in the complete region is one that is left out.
     expect(ADVANCED_IDS).toContain(above(listed(controller.layout.regionsById)));
-    const saved = () => controller.layout.regionsById.get(region)!.liveEntryIds.filter((id) => COMMON_IDS.has(id));
-    const before = saved();
-    const operations = await opsOf(() => controller.edits.handleComposerStepOrder(mode, -1));
-    vi.mocked(client.usePublicUIPlacements).mockReturnValue(applyOptimisticPlacementEdits(snapshot(), REGULAR, operations as UIPlacementEdit[]));
-    await act(async () => root.render(<Harness />));
-    const after = saved();
-    expect(after.indexOf(uIPlacementID(mode))).toBe(after.indexOf(uIPlacementID(neighbour)) - 1);
-    expect(after.filter((id) => id !== mode)).toEqual(before.filter((id) => id !== mode));
+    const operations = await opsOf(() => controller.edits.handleComposerStepOrder(mode, -1)) as { op: string; target: { id: string }; before_id: string }[];
+    // Replay the moves on the complete order: the shown controls end up with these two swapped and nothing else moved.
+    const order = controller.layout.regionsById.get(region)!.items.map((entry) => entry.item.id as string).filter((id) => !id.startsWith("protected/"));
+    const shown = () => order.filter((id) => COMMON_IDS.has(id));
+    const expected = shown();
+    expected.splice(expected.indexOf(neighbour), 2, mode, neighbour);
+    for (const { op, target, before_id } of operations) {
+      expect(op).toBe("move_before");
+      order.splice(order.indexOf(target.id), 1);
+      order.splice(order.indexOf(before_id), 0, target.id);
+    }
+    expect(shown()).toEqual(expected);
+  });
+
+  it("moving a control that is not adopted keeps what it shows now, the same with the switch off and on", async () => {
+    const share = "core/conversation.share";
+    const header = uIPlacementRegionID("core/conversation.header");
+    // Recommended on the toolbar, but shown in More today.
+    const state = snapshot([]);
+    for (const bucket of state.layout.baseline) if (bucket.region_id === header) bucket.entries = bucket.entries!.filter(({ id }) => id !== share);
+    vi.mocked(client.usePublicUIPlacements).mockReturnValue(state);
+    const move = async (on: boolean) => {
+      localStorage.setItem(KEY, on ? "1" : "0");
+      await harness();
+      const region = controller.layout.shownRegionsById.get(header)!;
+      const visibility = region.items.find((entry) => entry.item.id === share)!.visibility;
+      const operations = await opsOf(() => controller.edits.handleMoveItem(region, share, TASKS, "before"));
+      act(() => root.unmount());
+      return { visibility, operations };
+    };
+    const off = await move(false);
+    expect(off).toEqual(await move(true));
+    expect(off.visibility).not.toBe("pinned");
+    expect(off.operations).toContainEqual({ op: "set_visibility", target: { region_id: header, id: share }, visibility: off.visibility });
+    root = createRoot(host);
   });
 });
