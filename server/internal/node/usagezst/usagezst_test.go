@@ -330,21 +330,26 @@ func TestScanSliceDoesNotLeakOutOfSliceMoreRecords(t *testing.T) {
 	}
 	parseSynthetic := func(b []byte) (tokenuse.Record, bool) {
 		s := string(b)
+		r := tokenuse.NewRecord()
 		if strings.HasPrefix(s, "M:") {
 			parts := strings.Split(s, ":")
 			out, _ := strconv.ParseInt(parts[2], 10, 64)
-			return tokenuse.Record{More: true, Tokens: tokenuse.Tokens{Output: out}}, true
+			r.More = true
+			r.Output = out
+			return r, true
 		}
 		ts := usagezst.FirstTime(b)
 		if ts.IsZero() {
-			return tokenuse.Record{}, false
+			return r, false
 		}
 		_, after, ok := strings.Cut(s, `"out":`)
 		if !ok {
-			return tokenuse.Record{}, false
+			return r, false
 		}
 		out, _ := strconv.ParseInt(strings.TrimSuffix(after, "}"), 10, 64)
-		return tokenuse.Record{TimeNanos: ts.UnixNano(), Tokens: tokenuse.Tokens{Output: out}}, true
+		r.TimeNanos = ts.UnixNano()
+		r.Output = out
+		return r, true
 	}
 
 	// Case 1: horizon = w3; w3's base record is beyond horizon and its More must not leak into [w1, w2).
@@ -618,17 +623,22 @@ func TestRapidScanSliceMatchesOracleAndPreservesBudget(t *testing.T) {
 		}
 		parseEv := func(b []byte) (tokenuse.Record, bool) {
 			s := string(b)
+			r := tokenuse.NewRecord()
 			if strings.HasPrefix(s, "M:") {
 				id, _ := strconv.ParseInt(strings.TrimPrefix(s, "M:"), 10, 64)
-				return tokenuse.Record{More: true, Tokens: tokenuse.Tokens{Output: id}}, true
+				r.More = true
+				r.Output = id
+				return r, true
 			}
 			ts := usagezst.FirstTime(b)
 			if ts.IsZero() {
-				return tokenuse.Record{}, false
+				return r, false
 			}
 			_, after, _ := strings.Cut(s, `"id":`)
 			id, _ := strconv.ParseInt(strings.TrimSuffix(after, "}"), 10, 64)
-			return tokenuse.Record{TimeNanos: ts.UnixNano(), Tokens: tokenuse.Tokens{Output: id}}, true
+			r.TimeNanos = ts.UnixNano()
+			r.Output = id
+			return r, true
 		}
 
 		budgetLimit := rapid.IntRange(0, 12).Draw(rt, "budgetLimit")
