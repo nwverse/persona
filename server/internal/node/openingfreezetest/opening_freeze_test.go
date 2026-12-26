@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/url"
@@ -247,11 +248,42 @@ func (h *nodeHarness) waitIdle(id string) {
 		}
 		for _, s := range reply.Sessions {
 			if s.SessionID == id {
-				return s.Status == proto.StatusIdle || s.Status == proto.StatusDone
+				return (s.Status == proto.StatusIdle || s.Status == proto.StatusDone) && !s.Compaction.Running()
 			}
 		}
 		return false
 	})
+}
+
+// mustSendSettled sends an assistant message and retries with a bounded deadline ONLY on the
+// explicit transient busy/compacting refusals (CodeConversationBusy / CodeConversationCompacting).
+// After a turn or compaction reports idle via sessions.list, a black-box RPC client cannot observe
+// the internal p.reading atomic held until the Codex/Claude notification handler returns or the
+// final compaction-settlement lock release; in production the Hub queues and retries both codes.
+// Any other error fails immediately.
+func (h *nodeHarness) mustSendSettled(params map[string]any, out any) {
+	h.t.Helper()
+	deadline := time.NewTimer(10 * time.Second)
+	defer deadline.Stop()
+	ticker := time.NewTicker(15 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		err := h.call("assistant.send", params, out)
+		if err == nil {
+			return
+		}
+		var re *rpc.Error
+		if !errors.As(err, &re) || (re.Code != assistantwire.CodeConversationBusy && re.Code != assistantwire.CodeConversationCompacting) {
+			h.t.Fatalf("assistant.send: %v", err)
+		}
+		select {
+		case <-deadline.C:
+			h.t.Fatalf("assistant.send still refused with %q after settle window: %v", re.Code, err)
+		case <-h.t.Context().Done():
+			h.t.Fatalf("assistant.send cancelled while waiting to settle (%s): %v", re.Code, h.t.Context().Err())
+		case <-ticker.C:
+		}
+	}
 }
 
 func setupIsolatedEnv(t *testing.T, home string) {
@@ -559,8 +591,9 @@ done
 	waitUntil(t, 5*time.Second, "needs_refresh persisted after compaction", func() bool {
 		return strings.Contains(string(store.getState(startA.SessionID)), `"needs_refresh":true`)
 	})
+	h.waitIdle(startA.SessionID)
 
-	h.mustCall("assistant.send", map[string]any{
+	h.mustSendSettled(map[string]any{
 		"session_id":               startA.SessionID,
 		"cwd":                      cwd,
 		"launcher":                 "claude",
@@ -661,7 +694,8 @@ done
 	waitUntil(t, 5*time.Second, "legacy session marked needs_refresh", func() bool {
 		return strings.Contains(string(store.getState(legacyID)), `"needs_refresh":true`)
 	})
-	h.mustCall("assistant.send", map[string]any{
+	h.waitIdle(legacyID)
+	h.mustSendSettled(map[string]any{
 		"session_id":               legacyID,
 		"cwd":                      cwd,
 		"launcher":                 "claude",
@@ -984,8 +1018,9 @@ func TestCodexOpeningFrozenAcrossChangesAndRestarts(t *testing.T) {
 	waitUntil(t, 5*time.Second, "codex needs_refresh persisted", func() bool {
 		return strings.Contains(string(store.getState(startA.SessionID)), `"needs_refresh":true`)
 	})
+	h.waitIdle(startA.SessionID)
 
-	h.mustCall("assistant.send", map[string]any{
+	h.mustSendSettled(map[string]any{
 		"session_id":               startA.SessionID,
 		"cwd":                      cwd,
 		"launcher":                 "codex",
@@ -1354,7 +1389,7 @@ if (mode === 'runtime') {
 		return strings.Contains(string(store.getState(startA.SessionID)), `"needs_refresh":true`)
 	})
 	h.waitIdle(startA.SessionID)
-	h.mustCall("assistant.send", map[string]any{
+	h.mustSendSettled(map[string]any{
 		"session_id":               startA.SessionID,
 		"cwd":                      cwd,
 		"launcher":                 "fixture-agy",
@@ -1517,7 +1552,7 @@ done
 		t.Fatalf("after restart + slim-off prepare, %s = %q err=%v, want fullPolicyV2", prompts.SupervisionReferenceFile, string(got), err)
 	}
 
-	h.mustCall("assistant.send", map[string]any{
+	h.mustSendSettled(map[string]any{
 		"session_id":               startA.SessionID,
 		"cwd":                      cwd,
 		"launcher":                 "claude",

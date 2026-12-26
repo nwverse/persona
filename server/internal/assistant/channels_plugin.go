@@ -675,7 +675,7 @@ func (p channelPorts) MentionBlock(ctx context.Context, public bool, channelID, 
 	return p.s.tonecards().MentionBlock(ctx, public, channelID, chatKind, chatID, members)
 }
 func (p channelPorts) OwnerToneCard(ctx context.Context, machine, session string) bool {
-	_, owner, _ := p.s.toneSessionBlock(ctx, machine, session, nil, false)
+	_, owner, _, _ := p.s.toneSessionBlock(ctx, machine, session, nil, false)
 	return owner != ""
 }
 func (p channelPorts) FitImage(ctx context.Context, data []byte, max int) ([]byte, string, error) {

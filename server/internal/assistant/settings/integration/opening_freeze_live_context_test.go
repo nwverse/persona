@@ -2,6 +2,7 @@ package integration_test
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync"
 	"testing"
@@ -17,9 +18,27 @@ import (
 
 type openingFreezeToneStore struct {
 	*fleetTestStore
-	toneMu   sync.Mutex
-	toneSet  assistantwire.ToneSet
-	toneSets map[assistantwire.ToneRevision]assistantwire.ToneSet
+	toneMu     sync.Mutex
+	toneSet    assistantwire.ToneSet
+	toneSets   map[assistantwire.ToneRevision]assistantwire.ToneSet
+	failKey    string
+	failKeyErr error
+}
+
+func (s *openingFreezeToneStore) Setting(ctx context.Context, key string, dst any) (bool, error) {
+	s.toneMu.Lock()
+	failKey, failErr := s.failKey, s.failKeyErr
+	s.toneMu.Unlock()
+	if failErr != nil && key == failKey {
+		return false, failErr
+	}
+	return s.fleetTestStore.Setting(ctx, key, dst)
+}
+
+func (s *openingFreezeToneStore) setSettingError(key string, err error) {
+	s.toneMu.Lock()
+	defer s.toneMu.Unlock()
+	s.failKey, s.failKeyErr = key, err
 }
 
 func newOpeningFreezeToneStore() *openingFreezeToneStore {
@@ -275,5 +294,98 @@ func TestDirectProfileToneCardUpdatesAndClearsAfterNodeRestart(t *testing.T) {
 				t.Fatalf("direct %s post-restart turn missing tone-card retraction notice:\n%s", tc.sessionID, blockRestart)
 			}
 		})
+	}
+}
+
+// TestInboxTwinWithoutOverrideDoesNotEmitToneCardCleared verifies P2 (#42367 review):
+// an Inbox twin with no conversation/contact override intentionally returns empty block/owner
+// with carries=true so it keeps its first-message card; Context must NOT emit ToneCardCleared.
+// By contrast, an owner-facing conversation whose tone card was removed MUST still emit ToneCardCleared.
+func TestInboxTwinWithoutOverrideDoesNotEmitToneCardCleared(t *testing.T) {
+	ctx := t.Context()
+	hub := &viaTestHub{fleetTestHub: newFleetTestHub(false, assistant.Device{ID: "server", Name: "Server", Online: true})}
+	hub.fleetTestHub.mu.Lock()
+	hub.fleetTestHub.sessions["server"] = []proto.Session{
+		{SessionID: "main-1", MachineID: "server", Assistant: true, Status: proto.StatusIdle},
+		{SessionID: "inbox-twin-1", MachineID: "server", Assistant: true, Origin: "inbox", Status: proto.StatusIdle},
+	}
+	hub.fleetTestHub.mu.Unlock()
+	store := newOpeningFreezeToneStore()
+	if err := store.PutSetting(ctx, settings.ProfileKey, assistant.Settings{
+		MachineID: "server",
+		Main:      "main-1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Tone set saved (Revision > 0) with only an outward/general card (no conversation/contact override for inbox-twin-1).
+	store.setTone(assistantwire.ToneSet{
+		Revision: 1,
+		Cards: []assistantwire.ToneCard{
+			{ID: "tc_00000000000000b1", Version: 1, Name: "outward", Rules: "OUTWARD-GENERAL", Source: assistantwire.ToneCardSourceHandWritten},
+		},
+		Bindings: []assistantwire.ToneBinding{
+			{Surface: assistantwire.ToneSurfaceInboxDraft, Card: "tc_00000000000000b1"},
+		},
+	})
+	svc := assistant.New(assistant.Options{
+		Hub:   hub,
+		Store: func() assistant.Store { return store },
+		KB:    &knowledge.Options{Dir: t.TempDir()},
+		Logf:  t.Logf,
+	})
+
+	// 1. Inbox twin with no conversation/contact override must NOT receive a tone-card cleared retraction.
+	twinSnap := svc.Context(ctx, assistant.ContextParams{MachineID: "server", SessionID: "inbox-twin-1"}).Text
+	if strings.Contains(twinSnap, "当前没有生效的语气卡") || strings.Contains(twinSnap, "No tone card is currently active") {
+		t.Fatalf("inbox twin without override wrongly received ToneCardCleared:\n%s", twinSnap)
+	}
+
+	// 2. Owner-facing main conversation with no active card while Revision > 0 MUST receive ToneCardCleared.
+	mainSnap := svc.Context(ctx, assistant.ContextParams{MachineID: "server", SessionID: "main-1"}).Text
+	if !strings.Contains(mainSnap, "当前没有生效的语气卡") && !strings.Contains(mainSnap, "No tone card is currently active") {
+		t.Fatalf("owner-facing conversation with removed tone card missing ToneCardCleared:\n%s", mainSnap)
+	}
+}
+
+// TestLeaderDirectionNotesNotClearedWhenStoreFails verifies P2 (#42367 review):
+// when direction books fail to load, a leader's live snapshot must omit the direction-notes
+// section rather than emitting a spurious cleared retraction. Once direction records load
+// cleanly and are genuinely empty, the cleared retraction is emitted.
+func TestLeaderDirectionNotesNotClearedWhenStoreFails(t *testing.T) {
+	ctx := t.Context()
+	hub := &viaTestHub{fleetTestHub: newFleetTestHub(false, assistant.Device{ID: "server", Name: "Server", Online: true})}
+	store := newOpeningFreezeToneStore()
+	if err := store.PutSetting(ctx, settings.ProfileKey, assistant.Settings{
+		MachineID: "server",
+		Main:      "main-1",
+		Leaders:   []string{"lead-1"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	store.setSettingError(settings.DirectionsKey, errors.New("transient direction store error"))
+	svc := assistant.New(assistant.Options{
+		Hub:   hub,
+		Store: func() assistant.Store { return store },
+		KB:    &knowledge.Options{Dir: t.TempDir()},
+		Logf:  t.Logf,
+	})
+
+	// 1. While direction records fail to load, leader context must NOT emit DirectionNotesCleared.
+	unreadableSnap := svc.Context(ctx, assistant.ContextParams{MachineID: "server", SessionID: "lead-1"}).Text
+	if strings.Contains(unreadableSnap, "当前没有方向说明") || strings.Contains(unreadableSnap, "No direction notes are currently active") ||
+		strings.Contains(unreadableSnap, "- Direction notes:") || strings.Contains(unreadableSnap, "- 方向说明：") {
+		t.Fatalf("unreadable direction records wrongly emitted direction-notes section/retraction:\n%s", unreadableSnap)
+	}
+
+	// 2. Once direction records load cleanly with empty notes, leader context emits the cleared retraction.
+	store.setSettingError("", nil)
+	if err := store.PutSetting(ctx, settings.DirectionsKey, map[string]any{
+		"lead-1": map[string]any{"machine_id": "server", "name": "Weather", "notes": ""},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	clearedSnap := svc.Context(ctx, assistant.ContextParams{MachineID: "server", SessionID: "lead-1"}).Text
+	if !strings.Contains(clearedSnap, "当前没有方向说明") && !strings.Contains(clearedSnap, "No direction notes are currently active") {
+		t.Fatalf("loaded leader with empty notes missing direction-notes retraction:\n%s", clearedSnap)
 	}
 }
