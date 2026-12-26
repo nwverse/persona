@@ -208,7 +208,9 @@ func (n *Node) assistantWithdraw(ctx context.Context, id, clientMsgID string) (p
 	p.mu.Lock()
 	written := p.ownerInputsLocked()
 	p.mu.Unlock()
-	return tuisubmit.TakeBack(ctx, written, clientMsgID, p.controlAnswer, w122QueueDeps{n}.W122Refusal)
+	return tuisubmit.TakeBack(ctx, written, clientMsgID, p.controlAnswer, func(code, message string) error {
+		return refusal(code, message, map[string]any{"reason": code}) // the hub words it by its reason
+	})
 }
 
 // cancelQueued drops a waiting message from claude's queue: false when it was not waiting any more.

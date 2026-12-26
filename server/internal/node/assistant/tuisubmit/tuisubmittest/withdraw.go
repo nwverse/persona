@@ -5,11 +5,15 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"sync"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/assistant/tuisubmit"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
@@ -80,10 +84,27 @@ func (b *WithdrawBridge) Type(ctx context.Context, id string) {
 	b.deliver()
 }
 
+type zhWriter struct{ *httptest.ResponseRecorder }
+
+func (zhWriter) Lang() i18n.Lang { return i18n.ZhHans }
+
+// ChineseAnswer is what the hub answers a Chinese client with when the node refuses with err.
+func ChineseAnswer(err error) (status int, code, words string) {
+	rec := httptest.NewRecorder()
+	apierr.Call(zhWriter{rec}, err)
+	var body struct{ Code, Error string }
+	_ = json.Unmarshal(rec.Body.Bytes(), &body)
+	return rec.Code, body.Code, body.Error
+}
+
 // CheckWithdraw drives a node and its bridge through the owner's withdrawals. open connects a new node to b.
 func CheckWithdraw(t *testing.T, open func(t *testing.T, b *WithdrawBridge) WithdrawNode) {
 	const words = "the same words" // only the delivery ID says which message goes
 	photo := proto.Image{Mime: "image/png", Data: "iVBORw0KGgo="}
+	refused := map[string]string{ // the client's words, not the node's
+		"queue_taken":   "Agent 已经收到这条消息，无法再撤回。",                  // i18n-ignore
+		"queue_changed": "排队消息在此期间已有变化，因此没有进行任何更改。请查看最新的排队消息后再试。", // i18n-ignore
+	}
 	start := func(t *testing.T, old, midTurn bool, ids ...string) (*WithdrawBridge, func(...string), func(id, code string) proto.QueueEdit) {
 		b := &WithdrawBridge{Journal: t.TempDir() + "/inputs.json", Old: old, lines: map[string][]byte{}}
 		b.Out = tuisubmit.NewStream(&b.out)
@@ -121,6 +142,11 @@ func CheckWithdraw(t *testing.T, open func(t *testing.T, b *WithdrawBridge) With
 			edit, got, err := b.node.Call(proto.MethodSessionQueueWithdraw, map[string]any{"client_msg_id": id})
 			if got != code || (code == "") != (err == nil) || err != nil && len(edit.Queue) != 0 {
 				t.Fatalf("withdraw %s = %+v, %v; want %q", id, edit, err, code)
+			}
+			if err != nil {
+				if status, sent, words := ChineseAnswer(err); status != http.StatusConflict || sent != code || words != refused[code] {
+					t.Fatalf("a Chinese client hears %d %s %q", status, sent, words)
+				}
 			}
 			return edit
 		}
