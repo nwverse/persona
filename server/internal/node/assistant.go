@@ -1456,7 +1456,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		// do not publish requested_model="" (launcher default) for an explicit model start.
 		n.state.updateOrCreate(id, sessionState{Launcher: launcher, Cwd: fileCwd, Model: execution.Model, ModelFingerprint: execution.Fingerprint, ModelEffort: execution.Effort, Visitor: visitor}, func(v *sessionState) bool {
 			v.Origin, v.OriginKnown = origin, originKnown
-			v.Visitor = v.Visitor || visitor
+			v.Visitor = visitor // a visitor's record stays one (storeLocked)
 			if router {
 				v.SessionProfile = string(assistantwire.SessionProfileRouter)
 			}
@@ -1549,7 +1549,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 				if held := n.takeAssistant(id); held != nil {
 					stopAndWait([]*assistantProc{held})
 				}
-				n.rememberTasks(id, nil)
+				n.clearTasks(id)
 				p = nil
 				why.Add("refusal_heal")
 			}
@@ -1608,7 +1608,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		joins = r.keptBusy()
 		if round.anchor != "" {
 			if p != nil {
-				n.rememberTasks(id, nil) // idle, with no background task (superviseRound)
+				n.clearTasks(id) // idle, with no background task (superviseRound)
 				p = nil
 				why.Add("supervision_round")
 			}
@@ -1647,10 +1647,9 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		n.awaitRoundTurn(ctx, p)
 	}
 	currentExecution := execution
-	// A process keeps the tool list it started with. It is replaced only when it listed no tools (#35070), before the
-	// conversation's first message (registering the owner after an empty start can change the visible tools), and on the
-	// first idle send after a compaction, when the opening record takes the current list.
-	mcpSchemaStale := false
+	// A process keeps its first tool list. It is replaced only when it listed none (#35070), before the first message (an
+	// owner registered after an empty start can change the tools), and on the first idle send after a compaction.
+	mcpSchemaStale, catalogChecked := false, true
 	refreshed := execution.opening.Refreshes(st.Opening)
 	if p != nil && resume {
 		p.mu.Lock()
@@ -1659,7 +1658,8 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		if idle {
 			mcpSchemaStale = n.missingPersonaMCP.RebuildPending(p.id)
 			if refreshed || st.AwaitingFirstMessage {
-				mcpSchemaStale = n.staleCatalog(ctx, p, st.Opening) || mcpSchemaStale
+				changed, checked := n.staleCatalog(ctx, p, st.Opening)
+				mcpSchemaStale, catalogChecked = changed || mcpSchemaStale, checked
 				timing.Mark("catalog_checked", true) // the hub's tool catalog (mcp.tools)
 			}
 			// Until Codex writes a rollout, this process is the only copy of the thread: the rebuild waits.
@@ -1872,7 +1872,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 			if roleChangeCodex || restartForRecovery || ordinaryCodex {
 				p.forgetTaskInventory()
 				p.stop()
-				n.rememberTasks(id, nil)
+				n.clearTasks(id)
 			} else {
 				n.stopAssistantProcessAndForgetTasks(id)
 			}
@@ -1890,8 +1890,8 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	// Display the explicit effort or the one folded into the model ID without sending it twice.
 	noteEffort := cmp.Or(effort, modelswitch.FoldedSpecEffort(execution.Execution))
 	fresh := p == nil
-	if !fresh && refreshed { // kept: its list is the current one
-		execution.opening = execution.opening.WithToolList(st.Opening.ToolList(), st.Opening.ListDigest(""))
+	if !fresh && refreshed {
+		execution.opening = execution.opening.KeepTools(st.Opening, catalogChecked)
 	}
 	if fresh {
 		if err := preDeliveryErr(); err != nil {
@@ -2549,8 +2549,7 @@ func (n *Node) readAssistant(p *assistantProc, r io.Reader) {
 				continue
 			}
 			if ev.Subtype == "task_started" || ev.Subtype == "task_updated" || ev.Subtype == "task_notification" {
-				if tasks, handled, changed := p.recordStreamTaskEvent(ev.Subtype, line); handled {
-					n.rememberTasks(p.id, tasks)
+				if handled, changed := p.recordStreamTaskEvent(n, ev.Subtype, line); handled {
 					if changed {
 						n.notifySessionsSoon()
 					}
@@ -2563,12 +2562,10 @@ func (n *Node) readAssistant(p *assistantProc, r io.Reader) {
 			if ev.Subtype != "background_tasks_changed" {
 				continue
 			}
-			tasks, _, err := p.recordBackgroundTasksChanged(ev.Tasks)
-			if err != nil {
+			if _, _, err := p.recordBackgroundTasksChanged(n, ev.Tasks); err != nil {
 				n.logf("assistant background inventory: %v", err)
 				continue
 			}
-			n.rememberTasks(p.id, tasks)
 			// A subagent/background shell starting or ending must reach the hub without waiting for the next poll;
 			// notifySessionsSoon coalesces bursts (#29846).
 			n.notifySessionsSoon()
@@ -2977,7 +2974,7 @@ func (n *Node) persistAssistantSendMetadata(id, launcher, cwd string, execution 
 				st.ModelFromRecovery = fromRecovery
 			}
 		}
-		st.Origin, st.OriginKnown, st.Visitor = execution.Origin, execution.OriginKnown, st.Visitor || execution.Visitor
+		st.Origin, st.OriginKnown, st.Visitor = execution.Origin, execution.OriginKnown, execution.Visitor
 		st.ModelSource = execution.Source
 		st.IsMain, st.IsLeader, st.MainCompactWindow = execution.IsMain, execution.IsLeader, execution.MainCompactWindow
 		st.SupervisionInstructions = execution.SupervisionInstructions
