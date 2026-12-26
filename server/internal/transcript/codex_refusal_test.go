@@ -86,8 +86,8 @@ func TestAssessTurnResumePassesARefusal(t *testing.T) {
 // The app-server lists the id under another name. A conversation read from there has the same notice.
 func TestCodexAppRefusalKeepsItsID(t *testing.T) {
 	raw := `{"type":"userMessage","id":"r1","clientId":"` + prompts.RefusalID + `t1:c1","content":[{"type":"text","text":"Read only."}]}`
-	got, _ := codexParseAll(t, []string{codexTestItem(string(ProjectCodexAppItem("userMessage", []byte(raw), false)))})
-	if len(got) != 1 || !IsRefusedNotice(got[0]) {
+	item, err := json.Marshal(ProjectCodexAppItem("userMessage", []byte(raw), false))
+	if got, _ := codexParseAll(t, []string{codexTestItem(string(item))}); err != nil || len(got) != 1 || !IsRefusedNotice(got[0]) {
 		t.Fatalf("read as %+v", got)
 	}
 }

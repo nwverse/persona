@@ -388,7 +388,7 @@ func TestRefusalWordsNameWhoRefused(t *testing.T) {
 		"a cancelled task": {proto.Resolution{Allow: &no, Message: "Not here.", AnsweredBy: proto.AnsweredByAssistant}, false},
 	} {
 		text, owners := RefusalWords(tc.res)
-		if shown := prompts.SaidByPersona(text, "", false); owners != tc.owners || shown == tc.owners || !strings.Contains(text, "Not here.") {
+		if shown := strings.Contains(string(marshalJSON(RefusalSteer("t", "u", "i", tc.res))), `"clientUserMessageId":"`+prompts.RefusalID); owners != tc.owners || shown == tc.owners || !strings.Contains(text, "Not here.") {
 			t.Errorf("%s: %q, the owner's %v, shown as Persona's %v", name, text, owners, shown)
 		}
 	}
