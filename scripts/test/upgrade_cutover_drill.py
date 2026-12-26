@@ -292,8 +292,9 @@ def prepare(root, args, scenarios):
         floor = client_floor()
         require(floor == 0, f"client-compat needs a checkout that accepts every client; this one refuses clients below protocol {floor}")
     if "client-protocol-3" in scenarios:
-        require(args.bridge_bin or client_floor() < CLIENT_FLOORS["client-protocol-3"],
-                "this checkout already refuses protocol 2; supply the stable bridge with --bridge-bin")
+        floor, bridge = client_floor(), CLIENT_FLOORS["client-protocol-3"] - 1
+        require(args.bridge_bin or floor == bridge,
+                f"this checkout's client floor is {floor}, but the bridge needs {bridge}; supply a stable bridge with --bridge-bin")
     host = os.environ
     env = clean_environment(host)
     # Resolve build caches before moving HOME. Only the compiler uses those
@@ -1108,9 +1109,16 @@ class Lab:
         device = self.api("/api/v1/auth/tokens", {"name": "Drill " + label, "kind": "phone"})
         device["platform"] = platform
         process = self.client(label, self.outdated, device=device)
-        wait("persisted client observation", lambda: device["id"] in self.sql(
-            "hub", "SELECT value FROM hub_settings WHERE key = 'hub.client_apps'"))
+        self.wait_recorded(device, self.outdated)
         return device, process
+
+    def wait_recorded(self, device, protocol):
+        """The Hub acknowledges a client_hello before it saves the app's version."""
+        def recorded():
+            apps = json.loads(self.sql("hub", "SELECT value FROM hub_settings WHERE key = 'hub.client_apps'") or "{}")
+            return apps.get(device["id"], {}).get("client_protocol") == protocol
+
+        wait("persisted client observation", recorded)
 
     def read_write(self):
         manual = not self.api(READ_SETTINGS)["manual"]
@@ -1317,6 +1325,7 @@ class Lab:
                                        (READ_SETTINGS, None, "GET")):
                 require(old_app(path, body, method=method, expect=409)["code"] == "app_too_old", "closed to outdated apps: " + path)
             self.client(label + "-updated", self.floor, device=device)
+            self.wait_recorded(device, self.floor)
             require(self.api(READ_SETTINGS, token=token)["can_write"], label + " works after its update")
         leaving = self.api("/api/v1/auth/tokens", {"name": "Drill sign-out", "kind": "phone"})
         for target, expect in ((devices[0]["id"], 409), (leaving["id"], None)):
@@ -1335,6 +1344,7 @@ class Lab:
         self.profile_round_trip(self.previous, predecessor)
         for device in devices:
             self.client(device["platform"] + "-readmitted", self.outdated, device=device)
+            self.wait_recorded(device, self.outdated)
             require(self.api(READ_SETTINGS, protocol=self.outdated, token=device["token"])["can_write"], "readmitted app")
         self.client("new-after-return", self.floor)
         self.api(UPDATE + "/check", {})
