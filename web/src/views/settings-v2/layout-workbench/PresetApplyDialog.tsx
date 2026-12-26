@@ -4,6 +4,8 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { t } from "../../../i18n";
 import {
+  allPlanChangeItems,
+  allPlanKeys,
   defaultSelectedPlanKeys,
   isPlanChangeDefaultSelected,
   type PresetApplyChange,
@@ -18,7 +20,12 @@ import {
   type WorkbenchItemDef,
   type WorkbenchRegionDef,
 } from "../interface-layout-catalog";
-import { groupServerPlanByRegion, ServerPlanChangeRow } from "./ServerPlanChangeList";
+import {
+  groupServerPlanByRegion,
+  orderServerTimelineChanges,
+  ServerPlanChangeRow,
+  ServerTimelinePlanChangeRow,
+} from "./ServerPlanChangeList";
 import { scopeLabelFor } from "./useWorkbenchNavigation";
 import { formatLimitTextFor, visibilityLabelFor } from "./workbenchFormatters";
 
@@ -107,7 +114,7 @@ export function PresetApplyDialog({
   useModalBackground(backdrop, dialog);
 
   const serverPlanKey = serverPlan
-    ? `${serverPlan.scope}|${serverPlan.revision}|${serverPlan.plan_digest}|${serverPlan.changes.length}`
+    ? `${serverPlan.scope}|${serverPlan.revision}|${serverPlan.plan_digest}|${serverPlan.changes.length}|${serverPlan.timeline_changes?.length ?? 0}`
     : "none";
   useEffect(() => {
     if (useServer) {
@@ -117,6 +124,10 @@ export function PresetApplyDialog({
 
   const serverGroupedChanges = useMemo(
     () => (serverPlan ? groupServerPlanByRegion(serverPlan) : []),
+    [serverPlan],
+  );
+  const serverTimelineGroup = useMemo(
+    () => orderServerTimelineChanges(serverPlan?.timeline_changes),
     [serverPlan],
   );
 
@@ -156,9 +167,10 @@ export function PresetApplyDialog({
     const activeScope = serverPlan?.scope ?? scope;
     const scopeLabel = activeScope ? scopeLabelFor(activeScope) : "";
     const activePresetId = serverPlan?.source.preset_id ?? presetId ?? "";
-    const totalChanges = serverPlan?.changes.length ?? 0;
-    const safeCount = serverPlan?.changes.filter(isPlanChangeDefaultSelected).length ?? 0;
-    const selectedChanges = (serverPlan?.changes ?? []).filter((c) => selected.has(c.key));
+    const allItems = serverPlan ? allPlanChangeItems(serverPlan) : [];
+    const totalChanges = allItems.length;
+    const safeCount = allItems.filter(isPlanChangeDefaultSelected).length;
+    const selectedChanges = allItems.filter((c) => selected.has(c.key));
     const selectedCount = selectedChanges.length;
     const selectedSafeCount = selectedChanges.filter(isPlanChangeDefaultSelected).length;
     const selectedOverrideCount = selectedChanges.filter((c) => c.state === "overrides").length;
@@ -242,7 +254,7 @@ export function PresetApplyDialog({
                     data-testid="uil-preset-select-all"
                     aria-pressed={isAllSelection}
                     disabled={busy || loading}
-                    onClick={() => setSelected(new Set(serverPlan.changes.map((c) => c.key)))}
+                    onClick={() => setSelected(allPlanKeys(serverPlan))}
                   >
                     {t("settings-ui-layout.overall_adopt_select_all", { count: totalChanges })}
                   </button>
@@ -309,6 +321,32 @@ export function PresetApplyDialog({
                       </div>
                     </div>
                   ))}
+                  {serverTimelineGroup.changes.length > 0 && (
+                    <div className="uil-adopt-group" data-preset-timeline-group="true">
+                      <div className="uil-adopt-group-head uil-preset-group-head">
+                        <span className="uil-preset-group-title">
+                          <Icon name="activity" size={12} stroke={1.85} className="shrink-0 text-ink-2" />
+                          <span>{t("settings-ui-layout.scene_timeline")}</span>
+                        </span>
+                        <span className="uil-preset-group-count">
+                          {t("settings-ui-layout.copy_diff_count", { count: serverTimelineGroup.changes.length })}
+                        </span>
+                      </div>
+                      <div className="uil-adopt-rows" role="list">
+                        {serverTimelineGroup.changes.map((change) => (
+                          <ServerTimelinePlanChangeRow
+                            key={change.key}
+                            plan={serverPlan}
+                            change={change}
+                            checked={selected.has(change.key)}
+                            busy={busy || loading}
+                            rowAttrPrefix="preset"
+                            onToggle={toggleKey}
+                          />
+                        ))}
+                      </div>
+                    </div>
+                  )}
                 </div>
 
                 {selectedOverrideCount > 0 && (

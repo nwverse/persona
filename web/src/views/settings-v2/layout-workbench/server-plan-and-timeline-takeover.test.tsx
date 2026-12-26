@@ -220,6 +220,18 @@ describe("contract fixture conformance for plan.json and timeline-compat.json", 
 
     const snap = makeBaseSnapshot();
     expect(canReplayPlacementEdits(snap, snap, [op!])).toBe(false);
+
+    // Preset fixture combines region `changes` and separate `timeline_changes` in one `apply_plan.selected`.
+    const presetCase = PLAN_FIXTURES.find((c) => c.name === "preset_plan_with_timeline_position")!;
+    const presetDefaults = defaultSelectedPlanKeys(presetCase.expected.plan);
+    expect([...presetDefaults]).toEqual([
+      "core/agents.history-actions::limit",
+      "timeline:mode_change:position",
+      "timeline:patrol_followup:position",
+    ]);
+    expect(buildApplyPlanEdit(presetCase.expected.plan, presetDefaults)).toEqual(
+      presetCase.input.patch.operations[0],
+    );
   });
 
   it("extracts previously saved inactive timeline choices and builds take_over_timeline as the first op", () => {
@@ -512,9 +524,16 @@ describe("server-driven plan UI, error handling, and timeline takeover (#42204 /
 
     const presetDialog = document.querySelector<HTMLElement>('[data-testid="uil-preset-dialog"]')!;
     expect(presetDialog.dataset.planMode).toBe("server");
+    // Region changes and timeline_changes are rendered in separate groups.
+    expect(presetDialog.querySelector('[data-preset-region="core/agents.history-actions"]')).not.toBeNull();
+    const timelineGroup = presetDialog.querySelector<HTMLElement>('[data-preset-timeline-group="true"]')!;
+    expect(timelineGroup).not.toBeNull();
     expect(
-      presetDialog.querySelector('[data-plan-scope-badge="core/message.process-blocks:core/message.background-activity:timeline_position"]')?.textContent,
+      timelineGroup.querySelector('[data-plan-scope-badge="timeline:mode_change:position"]')?.textContent,
     ).toBe(t("settings-ui-layout.preset_global_badge"));
+    expect(
+      timelineGroup.querySelector('[data-preset-row="timeline:patrol_followup:position"]'),
+    ).not.toBeNull();
 
     await act(async () => presetDialog.querySelector<HTMLButtonElement>('[data-testid="uil-preset-confirm"]')!.click());
     await vi.waitFor(() => expect(patchCalls).toHaveLength(2));
@@ -527,7 +546,11 @@ describe("server-driven plan UI, error handling, and timeline takeover (#42204 /
         plan_digest: "plan-digest-preset-1",
         scope: "web:regular",
         source: { kind: "preset", preset_id: "compact_focus" },
-        selected: ["core/message.process-blocks:core/message.background-activity:timeline_position"],
+        selected: [
+          "core/agents.history-actions::limit",
+          "timeline:mode_change:position",
+          "timeline:patrol_followup:position",
+        ],
       },
     ]);
     expect(planFetches.some((q) => q.includes("source=preset") && q.includes("preset=compact_focus"))).toBe(true);
