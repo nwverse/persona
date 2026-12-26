@@ -1717,8 +1717,8 @@ A message from the queue that was cut and that the export still does not show st
 probably read, so it is not sent again, and the next ones go on. One that was sent directly is not listed there. A message
 that Send Now cut before it was written goes back to the queue, behind the one Send Now was pressed for, unless its sender
 heard that it was not sent. A message belongs to a sender that still waits for its answer, or to the
-queue (`promiseForEntry`). One in the queue stays there until it goes out, is withdrawn, or a turn's setup is refused for good,
-which drops the whole queue with the error on the row (`refuseQueued`).
+queue (`promiseForEntry`). One in the queue stays there until it goes out, is withdrawn, or a turn's setup is refused for good.
+That drops every queued message without a channel of its own, with the error on the row (`refuseQueued`).
 
 An explicit native user input with a matching client ID clears the marker and payload. Without a client ID, a
 completed input is recognized by what it says and when (`claimSteps` in `src/queued-inputs.ts`): the same normalized

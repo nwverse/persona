@@ -7987,32 +7987,44 @@ test('a press whose message was withdrawn does not use up the second of the next
   assert.deepEqual(record(), ['Opening turn', 'Filler', 'Joined', 'Next'])
 })
 
-test('a message that joined a turn and was not written yet when Send now cut that turn goes on in the queue', async t => {
+test('messages that joined a turn and were not written yet when Send now cut that turn go on in the queue, in their order', async t => {
   const fx = await startFixture(t), history = heldPromptExport(fx)
   await fx.n.peer.call('session.start', { cwd: fx.dir, assistant: true })
   const send = (text, client_msg_id, options) => fx.n.peer.call('session.send', { session_id: fx.pid, assistant: true, text, client_msg_id, ...options })
   const original = AgyAcpClient.prototype.prompt, gate = Promise.withResolvers()
   let writes = 0
   t.mock.method(AgyAcpClient.prototype, 'prompt', async function (...args) { // as within the 100 ms after a cut
-    if (++writes <= 2) await gate.promise
+    if (++writes <= 3) await gate.promise
     return original.apply(this, args)
   })
   assert.equal((await send('First', 'one')).queued, undefined)
-  assert.equal((await send('Joins', 'two', { steer: true })).queued, undefined)
-  await until('both wait to be written', () => writes === 2, SLOW)
-  assert.equal((await send('Pressed', 'three', { mode: 'plan' })).queued, true)
+  for (const [text, id] of [['Joins', 'two'], ['Joins too', 'three']]) assert.equal((await send(text, id, { steer: true })).queued, undefined)
+  await until('all wait to be written', () => writes === 3, SLOW)
+  assert.equal((await send('Pressed', 'four', { mode: 'plan' })).queued, true)
   const pressed = fx.n.peer.call('session.queue.send_now', { session_id: fx.pid })
   await until('the turn is cut', () => fx.calls().some(c => c.method === 'session/cancel'), SLOW)
   gate.resolve()
   await pressed
-  for (const [i, text] of ['Pressed', 'First', 'Joins'].entries()) {
+  const order = ['Pressed', 'First', 'Joins', 'Joins too']
+  for (const [i, text] of order.entries()) {
     await until(`${text} is out`, () => history.prompts().length === i + 1, SLOW)
     history.input(text)
     history.reply(`Reply to ${text}`)
     history.respond(i)
   }
   await until('nothing runs', () => fx.runtime.idle(), SLOW)
-  assert.deepEqual(history.prompts(), ['Pressed', 'First', 'Joins'])
+  assert.deepEqual(history.prompts(), order)
+})
+
+test('a message that joins a turn and cannot be written still shows its error', async t => {
+  const nativeProxy = { down: false, async check() { if (this.down) throw new Error('The local proxy does not answer') }, command: (bin, args, env) => ({ bin, args, env }) }
+  const fx = await startFixture(t, {}, { nativeProxy }), history = heldPromptExport(fx)
+  await fx.n.peer.call('session.start', { cwd: fx.dir, assistant: true, prompt: 'Running', client_msg_id: 'run' })
+  await until('it runs', () => history.prompts().length === 1, SLOW)
+  history.input('Running', 'run')
+  nativeProxy.down = true
+  await fx.n.peer.call('session.send', { session_id: fx.pid, assistant: true, text: 'Joins', client_msg_id: 'two', steer: true })
+  await until('the row says why', () => /proxy does not answer/.test(fx.row()?.turn_error ?? ''), SLOW)
 })
 
 // A message belongs to a sender that still waits for its answer, or to the queue. Whatever goes wrong: one whose sender
