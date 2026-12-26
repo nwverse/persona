@@ -16,6 +16,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
+	"github.com/nwverse/persona/server/internal/node/testdata/agyacpgate"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -58,12 +59,8 @@ func TestAgyProfileDeletionStopsOnlyItsWorkers(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("fixture needs a Unix shell")
 	}
-	gate, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer gate.Close()
-	fixture := setupFakeAgyWarm(t, map[string]string{"FAKE_ACP_GATE_ADDR": gate.Addr().String()})
+	gate := agyacpgate.New(t)
+	fixture := setupFakeAgyWarm(t, gate.Env())
 	node := fixture.node
 	for _, id := range []string{"work", "other"} {
 		addAgyProfileFixture(t, fixture.home, id)
@@ -72,23 +69,14 @@ func TestAgyProfileDeletionStopsOnlyItsWorkers(t *testing.T) {
 		mustAgyWarmRun(t, node, proto.ModelRunParams{Launcher: "agy@" + id, Prompt: "hello"})
 	}
 	before := node.agyPool().workerPIDs()
-	finished := make(chan error, 1)
-	go func() {
-		_, err := runModelWithNode(t, node, proto.ModelRunParams{Launcher: "agy@work", Prompt: "BLOCK_GATE_1"})
-		finished <- err
-	}()
-	if err := gate.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
-		t.Fatal(err)
-	}
-	conn, err := gate.Accept()
-	if err != nil {
-		t.Fatal(err)
-	}
+	const prompt = "BLOCK_GATE_1"
+	finished := fixture.runAsync(t, t.Context(), proto.ModelRunParams{Launcher: "agy@work", Prompt: prompt})
+	conn := gate.Wait(t, prompt)
 	defer conn.Close()
 	if err := node.changeAgyProfiles(assistantwire.AgyProfilesDeleteRPC, assistantwire.AgyProfileChange{ID: "work"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := <-finished; err == nil {
+	if result := <-finished; result.err == nil {
 		t.Fatal("active request survived deletion")
 	}
 	after := node.agyPool().workerPIDs()
