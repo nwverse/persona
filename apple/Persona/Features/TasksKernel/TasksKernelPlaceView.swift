@@ -90,7 +90,7 @@ struct TasksKernelPlacePage: View {
         .onChange(of: requested.surface) { _, side in Task { await session.shows(side) } } // also while neither can be drawn
         .onTabVisibility(
             appear: {
-                session.kept.warm()
+                session.kept?.warm()
                 if visited, !session.discoveryLoaded { visitToken &+= 1 } // the first visit's task starts by itself
                 visited = true
             },
