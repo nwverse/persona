@@ -187,6 +187,7 @@
     <string name="designsystem_repository">Repository</string>
     <string name="designsystem_main_worktree">Main worktree</string>
     <string name="designsystem_worktree">Worktree</string>
+    <string name="designsystem_worktree_empty">No sessions</string>
     <string name="designsystem_worktree_primary">Primary</string>
     <string name="designsystem_worktree_detached">Detached HEAD</string>
     <string name="designsystem_worktree_offline">This computer is offline</string>

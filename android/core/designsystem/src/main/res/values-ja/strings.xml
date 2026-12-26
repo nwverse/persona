@@ -165,6 +165,7 @@
     <string name="designsystem_repository">リポジトリ</string>
     <string name="designsystem_main_worktree">メインのワークツリー</string>
     <string name="designsystem_worktree">ワークツリー</string>
+    <string name="designsystem_worktree_empty">セッションなし</string>
     <string name="designsystem_worktree_primary">メイン</string>
     <string name="designsystem_worktree_detached">Detached HEAD</string>
     <string name="designsystem_worktree_offline">このコンピューターは現在オフラインです</string>

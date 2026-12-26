@@ -584,16 +584,10 @@ internal fun workSummary(res: Resources, line: ChatLine.Work, recordedDuration: 
     if (line.live && waiting) return res.getString(R.string.chat_chrome_status_needs_you)
     // As iOS's work line (#4339 C5): while it runs, the step it is on ("Reading a.kt +2 - 39 s"), else "Working 39 s -
     // Tools 2 - Thinking 1"; done, "Tools 3 - Thinking 1 - 1m 20s".
-    val counts = workCounts(res, line.steps)
     if (line.live) {
-        val elapsed = now?.let { n -> line.start?.let { workDuration(res, java.time.Duration.between(it, n).seconds) } }
-        workNow(res, line.steps, names)?.let { (words, more) ->
-            val lead = if (more > 0) " +$more" else ""
-            return if (elapsed == null) words + lead else "$words$lead \u00b7 $elapsed"
-        }
-        return (listOf(elapsed?.let { res.getString(R.string.chat_work_working_for, it) } ?: res.getString(R.string.chat_work_working)) + counts)
-            .joinToString(" \u00b7 ")
+        return runningWorkLabel(res, line.steps, names).text(res, now?.let(line::elapsedSeconds))
     }
+    val counts = workCounts(res, line.steps)
     val parts = counts + listOfNotNull(recordedDuration?.takeIf { it >= 0 }?.let { workDuration(res, it) })
     var summary = if (parts.isEmpty()) {
         if (awaitingTools > 0) res.getString(R.string.chat_approval_step_waiting) else res.getString(R.string.chat_work_done)
@@ -610,6 +604,21 @@ internal fun workSummary(res: Resources, line: ChatLine.Work, recordedDuration: 
     if (unresolvedTools > 0)
         summary = res.getQuantityString(R.plurals.chat_work_unresolved, unresolvedTools, summary, unresolvedTools)
     return summary
+}
+
+/** Resolve tool names and count steps only when the work changes. A clock tick only formats the elapsed time. */
+internal class RunningWorkLabel(private val action: String?, private val counts: List<String>) {
+    fun text(res: Resources, seconds: Long?): String {
+        val elapsed = seconds?.let { workDuration(res, it) }
+        if (action != null) return if (elapsed == null) action else "$action · $elapsed"
+        val working = elapsed?.let { res.getString(R.string.chat_work_working_for, it) } ?: res.getString(R.string.chat_work_working)
+        return (listOf(working) + counts).joinToString(" · ")
+    }
+}
+
+internal fun runningWorkLabel(res: Resources, steps: List<WorkItem>, names: ToolNames): RunningWorkLabel {
+    val action = workNow(res, steps, names)?.let { (words, more) -> if (more > 0) "$words +$more" else words }
+    return RunningWorkLabel(action, if (action == null) workCounts(res, steps) else emptyList())
 }
 
 /** "Tools 3", "Thinking 1", "Replies 1": what a work line did, a fold counted as what it stands for (iOS `WorkSummary`). */

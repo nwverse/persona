@@ -89,7 +89,9 @@ fun ChatTopBar(
     val lighter = waiting && style == AppStyle.Glass
     val tone = status?.let { if (lighter) palette.backgroundWaiting else palette.status(it) }
     val titleBlock: @Composable RowScope.() -> Unit = {
-        Column(Modifier.weight(1f).padding(horizontal = 4.dp.dense).then(if (onTitleClick != null) Modifier.clickable(role = Role.Button, onClickLabel = titleClickLabel, onClick = onTitleClick) else Modifier)) {
+        Column(Modifier.weight(1f).padding(horizontal = Tokens.Space.xs)
+            .then(if (onTitleClick != null) Modifier.clickable(role = Role.Button, onClickLabel = titleClickLabel, onClick = onTitleClick)
+                .heightIn(min = Tokens.MinTouch.android) else Modifier), verticalArrangement = Arrangement.Center) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 if (busy) { JSpinner(Modifier.size(14.dp), stroke = 1.8.dp); Spacer(Modifier.width(6.dp.dense)) }
                 Text(title, style = if (style == AppStyle.Board) type.headline else type.label.copy(fontSize = androidx.compose.ui.unit.TextUnit(16f, androidx.compose.ui.unit.TextUnitType.Sp)), color = palette.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -107,7 +109,7 @@ fun ChatTopBar(
                     else Box(if (statusText == null) Modifier.semantics { contentDescription = spoken } else Modifier) { JStateDot(status, Tokens.Size.dotS, waiting) }
                     statusText?.let {
                         Spacer(Modifier.width(afterDot))
-                        Text(it, style = type.caption, color = if (style == AppStyle.Brief) palette.ink else tone!!.text, maxLines = 1)
+                        Text(it, style = type.caption, color = if (style == AppStyle.Brief) palette.ink else tone!!.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 } else statusText?.let { Text(it, style = type.caption, color = palette.ink2, maxLines = 1) }
                 source?.let {
@@ -116,7 +118,7 @@ fun ChatTopBar(
                     val measurer = androidx.compose.ui.text.rememberTextMeasurer()
                     BoxWithConstraints {
                         val fits = sourceShort == null || measurer.measure(it, sourceStyle, maxLines = 1, softWrap = false).size.width <= constraints.maxWidth
-                        Text(if (fits) it else sourceShort!!, style = sourceStyle, color = palette.ink3, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(if (fits) it else sourceShort!!, style = sourceStyle, color = palette.detailInk, maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
                     }
                 }
             }
@@ -238,7 +240,7 @@ fun UserBubble(text: String, modifier: Modifier = Modifier, time: String? = null
  * A folded run of work (tools and thinking between replies). [summary] is one plain sentence such as
  * "Did 6 steps in 7 minutes"; the steps go in [content] when [expanded]. [peek] is drawn under the header while folded:
  * a running group's latest steps (web #1990's "Working…"). [trailing] sits after the summary (a ticking clock: its own
- * leaf, so the clock redraws only itself). [onTerminal], on Glass: the terminal mark at the line's far end (iOS
+ * leaf, so the clock redraws only itself). [onTerminal]: the terminal mark at the line's far end (iOS
  * `WorkLine`'s), said as [terminalLabel].
  */
 @Composable
@@ -267,57 +269,53 @@ fun WorkGroup(
     val type = PersonaTheme.type
     val spoken = stringResource(R.string.designsystem_with_state, listOfNotNull(summary, spokenTrailing).joinToString(" · "),
         stringResource(if (expanded || peek != null) R.string.designsystem_expanded else R.string.designsystem_collapsed))
+    val style = PersonaTheme.style
+    val glass = style == AppStyle.Glass
+    val brief = style == AppStyle.Brief
+    val labelInk = if (running) palette.ink else palette.detailInk
     val header: @Composable () -> Unit = {
-        val toggleRow: @Composable (Modifier) -> Unit = { rowModifier ->
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            // Only the label gives up space. The terminal and disclosure keep independent touch targets.
             Row(
-                rowModifier.clip(RoundedCornerShape(12.dp.corner)).clickable(role = Role.Button, onClick = onToggle)
+                Modifier.weight(1f).heightIn(min = Tokens.MinTouch.android)
+                    .clip(PersonaTheme.shapes.controlShape)
+                    .clickable(role = Role.Button, onClick = onToggle)
                     .semantics { contentDescription = spoken }
-                    .padding(horizontal = if (PersonaTheme.style == AppStyle.Brief) 0.dp else 14.dp.dense, vertical = 10.dp.dense),
+                    .padding(horizontal = when {
+                        brief -> Tokens.Space.flush
+                        glass -> Tokens.Space.m
+                        else -> Tokens.Space.m + Tokens.Space.xxs
+                    }, vertical = Tokens.Space.s),
                 verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s),
             ) {
-                if (running) { JSpinner(Modifier.size(15.dp), stroke = 1.8.dp); Spacer(Modifier.width(8.dp.dense)) }
-                else if (PersonaTheme.style != AppStyle.Brief) { JIcon(PhIcons.Wrench, null, size = 17.dp, tint = palette.ink2, decorative = true); Spacer(Modifier.width(8.dp.dense)) }
-                Text(summary, style = type.caption, color = palette.ink2, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = PersonaTheme.style != AppStyle.Brief))
-                trailing?.let { Spacer(Modifier.width(6.dp.dense)); CompositionLocalProvider(LocalContentColor provides palette.ink2, LocalTextStyle provides type.micro) { it() } }
-                Spacer(Modifier.width(4.dp.dense))
-                JIcon(if (expanded) PhIcons.CaretUp else PhIcons.CaretDown, null, size = 14.dp, tint = palette.ink3)
+                if (running) {
+                    JSpinner(Modifier.size(Tokens.Size.markS), color = palette.working.dot, stroke = Tokens.Space.Standard.xxs)
+                } else if (style == AppStyle.Board) {
+                    JIcon(PhIcons.Wrench, null, size = Tokens.Space.l, tint = palette.detailInk, decorative = true)
+                }
+                // The end carries elapsed time or a failed-step count, even when a command is long.
+                Text(summary, style = type.caption, color = labelInk, maxLines = 1, softWrap = false,
+                    overflow = TextOverflow.MiddleEllipsis, modifier = Modifier.weight(1f, fill = style == AppStyle.Board))
+                trailing?.let {
+                    CompositionLocalProvider(LocalContentColor provides palette.detailInk, LocalTextStyle provides type.micro) { it() }
+                }
+                val chevron = when {
+                    glass && !expanded -> PhIcons.CaretRight
+                    glass -> persona.core.designsystem.icons.PersonaIcons.expand
+                    expanded -> PhIcons.CaretUp
+                    else -> PhIcons.CaretDown
+                }
+                JIcon(chevron, null, size = Tokens.Size.markS, tint = palette.detailInk, decorative = true)
             }
-        }
-        if (onTerminal == null) toggleRow(Modifier.fillMaxWidth())
-        else Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-            toggleRow(Modifier.weight(1f))
-            Box(Modifier.clickable(role = Role.Button, onClick = onTerminal).semantics { contentDescription = terminalLabel }
-                .padding(horizontal = Tokens.Space.m, vertical = Tokens.Space.s), contentAlignment = Alignment.Center) {
-                JIcon(persona.core.designsystem.icons.PersonaIcons.terminal, null, size = Tokens.Space.l, tint = palette.ink2)
-            }
-        }
-    }
-    // Glass as iOS's plain work line (#4339 C5): no card, the spinner while it runs, the words and the chevron after them.
-    val glassLine: @Composable (Modifier) -> Unit = { lineModifier ->
-        Row(
-            lineModifier.clickable(role = Role.Button, onClick = onToggle).semantics { contentDescription = spoken }
-                .padding(horizontal = Tokens.Space.m, vertical = Tokens.Space.s),
-            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Tokens.Space.sm),
-        ) {
-            if (running) JSpinner(Modifier.size(Tokens.Space.Standard.m), color = palette.working.dot, stroke = Tokens.Space.Standard.xxs)
-            Text(summary, style = type.caption, color = palette.ink2, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
-            trailing?.let { CompositionLocalProvider(LocalContentColor provides palette.ink2, LocalTextStyle provides type.micro) { it() } }
-            JIcon(if (expanded) persona.core.designsystem.icons.PersonaIcons.expand else PhIcons.CaretRight, null, size = Tokens.Space.m, tint = palette.ink3)
-        }
-    }
-    // The terminal mark at the far end, as quiet as the words (#4339 C7); Compose widens its touch area to 48dp.
-    val glassHeader: @Composable () -> Unit = {
-        if (onTerminal == null) glassLine(Modifier)
-        else Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-            glassLine(Modifier.weight(1f, fill = false))
-            Box(Modifier.clickable(role = Role.Button, onClick = onTerminal).semantics { contentDescription = terminalLabel }
-                .padding(horizontal = Tokens.Space.m, vertical = Tokens.Space.s), contentAlignment = Alignment.Center) {
-                JIcon(persona.core.designsystem.icons.PersonaIcons.terminal, null, size = Tokens.Space.l, tint = palette.ink2)
+            if (onTerminal != null) {
+                JIconButton(persona.core.designsystem.icons.PersonaIcons.terminal, terminalLabel, onTerminal,
+                    raised = false, tint = palette.detailInk)
             }
         }
     }
     when (PersonaTheme.style) {
-        AppStyle.Glass -> Column(modifier.fillMaxWidth()) { glassHeader(); body() }
+        AppStyle.Glass -> Column(modifier.fillMaxWidth()) { header(); body() }
         AppStyle.Brief -> Column(modifier.fillMaxWidth().padding(vertical = Tokens.Space.sm)) {
             header(); if (expanded || peek != null) { Spacer(Modifier.height(4.dp.dense)); body() }
         }

@@ -136,6 +136,14 @@ class NewAgentHostTest {
             assertTrue(model.state.value.hostUnread)
             assertEquals(R.string.agents_new_error_host_launchers, model.state.value.error?.id)
             assertEquals(own, model.state.value.launchers)
+            model.prompt("Keep this draft")
+            // The old engine's list is still visible. Neither the footer nor submit may start from it.
+            assertFalse(startable(model.state.value, listOf(box)))
+            assertEquals(NewAgentStartBlockerCode.HostLaunchersUnavailable,
+                firstFooterStartBlocker(model.state.value, listOf(box), online = true)?.code)
+            model.submit()
+            advanceUntilIdle()
+            assertNull(service.request)
             service.failPaseo = false
             model.reload()
             advanceUntilIdle()
@@ -143,6 +151,96 @@ class NewAgentHostTest {
             assertEquals(paseo, model.state.value.launchers)
             assertNull(model.state.value.error)
             assertNotNull(model.state.value.workspace)
+            assertEquals("Keep this draft", model.state.value.prompt)
+            assertTrue(model.state.value.hostReady)
+        } finally {
+            model.viewModelScope.cancel()
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test fun aRecentFolderRestoresTheDefaultEngineBeforeResolvingTheLauncher() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        val service = Service()
+        val model = NewAgentViewModel(service, Store("krcc"), MutableStateFlow(listOf(box)))
+        try {
+            advanceUntilIdle()
+            model.pickWorkspace(ws("paseo"))
+            advanceUntilIdle()
+            model.inWorktree(true)
+            model.worktreeBranch("old-branch")
+            model.runTimes(3)
+            model.prompt("Keep me")
+            model.useRecent(RecentSetup("box", "/code/recent", "claude"))
+            val state = model.state.value
+            assertNull(state.workspace)
+            assertEquals(own, state.launchers)
+            assertEquals("claude", state.selection.launcher)
+            assertEquals("", state.launchersHost)
+            assertEquals("", state.worktreeBranch)
+            assertEquals(1, state.runTimes)
+            assertFalse(state.inWorktree)
+            assertTrue(state.hostReady)
+            assertEquals("Keep me", state.prompt)
+            model.submit()
+            advanceUntilIdle()
+            val request = requireNotNull(service.request)
+            assertNull(request.workspaceId)
+            assertNull(request.host)
+            assertEquals("/code/recent", request.cwd)
+            assertEquals("claude", request.launcher)
+        } finally {
+            model.viewModelScope.cancel()
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test fun aRecentFolderCancelsAnInFlightHostReadAndAFolderCanRecoverFromFailure() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        val service = Service()
+        val model = NewAgentViewModel(service, Store("krcc"), MutableStateFlow(listOf(box)))
+        try {
+            advanceUntilIdle()
+            val gate = CompletableDeferred<Unit>()
+            service.gate = gate
+            model.pickWorkspace(ws("paseo"))
+            runCurrent()
+            model.useRecent(RecentSetup("box", "/code/recent", "claude"))
+            assertTrue(model.state.value.hostReady)
+            gate.complete(Unit)
+            advanceUntilIdle()
+            assertEquals(own, model.state.value.launchers)
+            service.failPaseo = true
+            model.pickWorkspace(ws("paseo"))
+            advanceUntilIdle()
+            assertTrue(model.state.value.hostUnread)
+            model.chooseByFolder()
+            assertTrue(model.state.value.hostReady)
+            assertNull(model.state.value.error)
+            assertEquals("/code/recent", model.state.value.selection.cwd)
+            assertTrue(startable(model.state.value, listOf(box)))
+        } finally {
+            model.viewModelScope.cancel()
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test fun aRepeatedPickKeepsTheDraftButChangingEngineAtTheSamePathClearsWorktreeSettings() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        val model = NewAgentViewModel(Service(), Store("krcc"), MutableStateFlow(listOf(box)))
+        try {
+            advanceUntilIdle()
+            model.pickWorkspace(ws("orca"))
+            model.inWorktree(true)
+            model.worktreeBranch("draft")
+            model.runTimes(3)
+            model.pickWorkspace(ws("orca"))
+            assertTrue(model.state.value.inWorktree)
+            assertEquals("draft", model.state.value.worktreeBranch)
+            model.pickWorkspace(ws("paseo"))
+            assertFalse(model.state.value.inWorktree)
+            assertEquals("", model.state.value.worktreeBranch)
+            assertEquals(1, model.state.value.runTimes)
         } finally {
             model.viewModelScope.cancel()
             Dispatchers.resetMain()

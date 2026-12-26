@@ -1,5 +1,14 @@
 # Lessons: Android
 
+## Check the source again when switching workspace or restoring a recent folder (#42023)
+
+Two engines can report the same launcher name or working directory. Switching back to a folder can clear the workspace
+while leaving the previous engine's launcher list on screen. Cancel any outstanding workspace request, restore the
+computer's own launcher list before applying the saved choice, and guard submission as well as the Start button.
+A catalog refresh can also return cached rows alongside per-source failures. Keep those pins readable, gate changes
+on fresh identity and availability, and keep healthy sources usable. Test switching during a suspended read and after
+a failed one, including a pin with no sessions.
+
 ## A pane that fits has no priority on a smaller screen (#32644)
 
 The Tasks workspace saved both fold flags as false on first use and after reopening a conversation. Those flags

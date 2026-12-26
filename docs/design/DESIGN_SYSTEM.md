@@ -3099,6 +3099,10 @@ A computer's dev server opened from a chat (a forwarded port, `docs/web/preview.
 
 ### 4.7 Tool execution collapsed (super rule 2)
 
+On Android phones (#42023), a long work label truncates in the middle to keep its action and elapsed time or
+outcome visible. The whole line toggles the trace, apart from the terminal button when present. Each target has
+at least 48 dp. TalkBack receives the full summary and expansion state. Only the time changes on a clock tick.
+
 Tool execution is one summary line, never opens by itself, shows the latest text segment while running and the result when done, and expands by hand. Opened by hand, a step (and the summary itself) changes in place: the tapped row stays under the finger, what opens fades in, what closes goes at once, and the list holds still while the turn goes on (new steps, the answer, the next turn, the footer under the list changing) until the user scrolls, taps ↓ or sends (`toggleInPlace`, `ChatFollow.toggledRow`, #3005). iOS complies: `isOpen` ignores `live` (`apple/Persona/Views/Chat/ChatLines.swift:293`) and tool rows use `autoExpand: false`. The "latest segment only" half was not confirmed from code reading and needs a screenshot test.
 
 **Blank replies** (web, #13957). An interrupted turn shows the localized interruption notice below its work summary. A
@@ -5519,6 +5523,11 @@ fields and More options disclosure and the existing row and chip styles; it adds
 page's composer chip and model panel adopt the same module in their own change; iOS and Android have not caught up yet.
 
 ## New Agent's model choice (#5104)
+
+Android phone users choosing a workspace (#42023) see the engine alongside its name, branch and folder. A
+catalog of more than four choices opens in a searchable sheet, following the iOS workspace picker. Smaller lists
+keep their inline selection. A source failure offers retry in place while the other sources stay usable. A
+failed launcher lookup keeps Start disabled until the options match the chosen engine.
 
 New Agent picks its model with the chat's model pill and unified model panel ("Model pill and unified model panel" in
 3.8), at the user's request (2026-11-12) to match Cindy's new task: the user picks a model and the launcher and its

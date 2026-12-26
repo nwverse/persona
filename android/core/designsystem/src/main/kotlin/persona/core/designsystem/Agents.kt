@@ -312,7 +312,7 @@ fun AgentTreeHeader(
                         if (!it) { Spacer(Modifier.width(Tokens.Space.xs)); Text(onlineText, style = type.micro, color = palette.ink3, maxLines = 1) }
                     }
                 }
-                detail?.let { Text(it, style = type.caption.copy(fontWeight = FontWeight.Normal), color = palette.ink3, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                detail?.let { Text(it, style = type.caption.copy(fontWeight = FontWeight.Normal), color = palette.detailInk, maxLines = 1, overflow = TextOverflow.Ellipsis) }
             }
             StateCounts(counts, waiting, lighter)
             if (onMonitor != null) { Spacer(Modifier.width(Tokens.Space.xs)); HeadingAction(PhIcons.Gauge, stringResource(R.string.designsystem_machine_monitor), onMonitor) }
@@ -389,7 +389,7 @@ fun AgentSpaceHeader(
             )
             flags.forEach { Spacer(Modifier.width(Tokens.Space.xs)); JIcon(it.icon, it.label, size = Caret, tint = palette.ink3) }
         }
-        if (quiet) Text(pluralStringResource(R.plurals.designsystem_sessions, sessions, sessions), style = type.caption.copy(fontWeight = FontWeight.Normal), color = palette.ink3, maxLines = 1)
+        if (quiet) Text(pluralStringResource(R.plurals.designsystem_sessions, sessions, sessions), style = type.caption.copy(fontWeight = FontWeight.Normal), color = palette.detailInk, maxLines = 1)
         else StateCounts(counts, waiting)
         menu?.invoke()
     }
@@ -613,7 +613,7 @@ fun AgentRow(
             agent?.takeIf { !avatar }?.let { Spacer(Modifier.width(Tokens.Space.s)); Text(it, style = type.micro, color = palette.ink2, maxLines = 1) }
             // one line only: the tag goes before the time
             if (compact || boardMetadata) source?.let { Spacer(Modifier.width(Tokens.Space.s)); SourceTag(it) }
-            time?.takeIf { it.isNotEmpty() }?.let { Spacer(Modifier.width(Tokens.Space.s)); Text(it, style = type.micro, color = palette.ink3, maxLines = 1) }
+            time?.takeIf { it.isNotEmpty() }?.let { Spacer(Modifier.width(Tokens.Space.s)); Text(it, style = type.micro, color = palette.detailInk, maxLines = 1) }
         }
         if (!compact) {
             val line = buildAnnotatedString {
@@ -622,7 +622,7 @@ fun AgentRow(
                 preview?.takeIf { it.isNotBlank() }?.let { append(it.replace('\n', ' ')) }
             }
             val lineText: @Composable () -> Unit = {
-                Text(line, style = type.caption.copy(fontWeight = FontWeight.Normal), color = palette.ink2, maxLines = wordLines, overflow = TextOverflow.Ellipsis)
+                Text(line, style = type.caption.copy(fontWeight = FontWeight.Normal), color = palette.detailInk, maxLines = wordLines, overflow = TextOverflow.Ellipsis)
             }
             if (!boardMetadata || showPreviewWithMetadata) {
                 if (source != null && !placeLine) Row(verticalAlignment = Alignment.CenterVertically) {
@@ -747,7 +747,7 @@ private fun StyledTitleLine(
                 JIcon(flag.icon, flag.label, size = Caret, tint = when { flag.caution -> palette.cautionText; flag.ai -> palette.ai; else -> palette.ink3 })
             }
         }
-        time?.takeIf { it.isNotEmpty() }?.let { Spacer(Modifier.width(Tokens.Space.s)); Text(it, style = type.micro, color = palette.ink3, maxLines = 1) }
+        time?.takeIf { it.isNotEmpty() }?.let { Spacer(Modifier.width(Tokens.Space.s)); Text(it, style = type.micro, color = palette.detailInk, maxLines = 1) }
     }
 }
 
@@ -802,7 +802,7 @@ private fun TwoLineRow(
                     said?.let { append(it) }
                 }
                 if (line.isNotEmpty() || place?.muted == true || source != null) Row(Modifier.padding(start = Caret + TwoLineGap), verticalAlignment = Alignment.CenterVertically) {
-                    Text(line, Modifier.weight(1f), style = type.caption.copy(fontWeight = FontWeight.Normal), color = palette.ink2, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(line, Modifier.weight(1f), style = type.caption.copy(fontWeight = FontWeight.Normal), color = palette.detailInk, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     if (place?.muted == true) {
                         Spacer(Modifier.width(Tokens.Space.xs))
                         JIcon(PhIcons.Prohibit, stringResource(R.string.designsystem_row_muted), size = Caret, tint = palette.ink3)
@@ -856,7 +856,7 @@ private fun StateCardRow(
             end?.invoke()
         }
         preview?.takeIf { it.isNotBlank() }?.let {
-            Text(it.replace('\n', ' '), style = type.caption.copy(fontWeight = FontWeight.Normal), color = palette.ink2, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            Text(it.replace('\n', ' '), style = type.caption.copy(fontWeight = FontWeight.Normal), color = palette.detailInk, maxLines = 2, overflow = TextOverflow.Ellipsis)
         }
         if (sideUnread != null) SideUnreadLine(sideUnread, tone)
         if (note != null || facts.isNotEmpty()) RowMetadata(note, facts, None, Modifier.padding(top = None))

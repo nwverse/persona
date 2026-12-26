@@ -16,6 +16,7 @@ import androidx.compose.material3.Text
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
@@ -59,7 +60,8 @@ internal fun NewAgentDialog(
     onDismiss: () -> Unit,
 ) {
     val state by model.state.collectAsStateWithLifecycle()
-    var query by remember { mutableStateOf("") }
+    var query by remember(state.machineId, state.listHost) { mutableStateOf("") }
+    var choosingWorkspace by rememberSaveable(state.machineId) { mutableStateOf(false) }
     var helping by remember { mutableStateOf<NewAgentBlockedChoice?>(null) }
     // Outside the list: the model list stays open whatever the form below it scrolls away.
     var picking by remember { mutableStateOf(false) }
@@ -76,7 +78,7 @@ internal fun NewAgentDialog(
             Column(Modifier.fillMaxSize().imePadding()) {
                 LazyColumn(Modifier.weight(1f), list, contentPadding = PaddingValues(bottom = 16.dp.dense), verticalArrangement = Arrangement.spacedBy(8.dp.dense)) {
                     trackItemIndices(locator.itemIndices) {
-                        newAgentItems(state, model, machines, query, { query = it }, close, onModels = { picking = true }, prompt,
+                        newAgentItems(state, model, machines, query, { query = it }, close, onModels = { picking = true }, prompt, onWorkspaces = { choosingWorkspace = true },
                             onBlocked = { helping = NewAgentBlockedChoice(it) },
                             onTierBlocked = { tier, launcher -> helping = NewAgentBlockedChoice(launcher, tier) }, pickers,
                             onOpenProvider = onOpenProvider?.let { open -> { name: String -> onDismiss(); open(name) } },
@@ -90,6 +92,7 @@ internal fun NewAgentDialog(
             }
             NewAgentToast(model, Modifier.align(Alignment.TopCenter))
         }
+        if (choosingWorkspace) NewAgentWorkspaceSheet(state, model::pickWorkspace) { choosingWorkspace = false }
         if (picking) NewAgentModelSheet(state, model::pickModel, model::reloadModels, onDismiss = { picking = false })
         LauncherHelp(helping, state, model, onAddProvider?.let { add -> { helping = null; onDismiss(); add() } }) { helping = null }
     }
@@ -128,7 +131,8 @@ internal fun NewAgentPage(
     onOpenProvider: ((String) -> Unit)? = null,
 ) {
     val state by model.state.collectAsStateWithLifecycle()
-    var query by remember { mutableStateOf("") }
+    var query by remember(state.machineId, state.listHost) { mutableStateOf("") }
+    var choosingWorkspace by rememberSaveable(state.machineId) { mutableStateOf(false) }
     var helping by remember { mutableStateOf<NewAgentBlockedChoice?>(null) }
     var picking by remember(initialModelQuery) { mutableStateOf(initialModelQuery != null) }
     val list = rememberLazyListState()
@@ -145,7 +149,7 @@ internal fun NewAgentPage(
                 onLocateBlocker = locator.locate)
         }) {
             trackItemIndices(locator.itemIndices) {
-                newAgentItems(state, model, machines, query, { query = it }, close, onModels = { picking = true }, prompt,
+                newAgentItems(state, model, machines, query, { query = it }, close, onModels = { picking = true }, prompt, onWorkspaces = { choosingWorkspace = true },
                     onBlocked = { helping = NewAgentBlockedChoice(it) },
                     onTierBlocked = { tier, launcher -> helping = NewAgentBlockedChoice(launcher, tier) }, pickers,
                     onOpenProvider = onOpenProvider, presetHelpFor = helping?.tier?.launcher,
@@ -155,6 +159,7 @@ internal fun NewAgentPage(
         }
         NewAgentToast(model, Modifier.align(Alignment.TopCenter).statusBarsPadding())
     }
+    if (choosingWorkspace) NewAgentWorkspaceSheet(state, model::pickWorkspace) { choosingWorkspace = false }
     if (picking) NewAgentModelSheet(state, model::pickModel, model::reloadModels, onDismiss = { picking = false },
         initialQuery = initialModelQuery.orEmpty())
     LauncherHelp(helping, state, model, onAddProvider?.let { add -> { helping = null; add() } }) { helping = null }
@@ -167,11 +172,14 @@ internal fun NewAgentPage(
 @Composable
 private fun rememberPromptFocus(state: NewAgentState, list: LazyListState): FocusRequester {
     val requester = remember { FocusRequester() }
+    val reduceMotion = PersonaTheme.reduceMotion
     var handled by remember { mutableIntStateOf(state.focusPrompt) }
     LaunchedEffect(state.focusPrompt) {
         if (state.focusPrompt == handled) return@LaunchedEffect
         handled = state.focusPrompt
-        list.animateScrollToItem((list.layoutInfo.totalItemsCount - 1).coerceAtLeast(0))
+        withFrameNanos { }
+        val last = (list.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)
+        if (reduceMotion) list.scrollToItem(last) else list.animateScrollToItem(last)
         withFrameNanos { }
         val _ = runCatching { requester.requestFocus() }
     }
@@ -302,7 +310,8 @@ private fun rememberNewAgentBlockerLocator(
 
 private fun LazyListScope.newAgentItems(
     state: NewAgentState, model: NewAgentViewModel, machines: List<Machine>, query: String, onQuery: (String) -> Unit, close: () -> Unit,
-    onModels: () -> Unit, prompt: FocusRequester, onBlocked: (persona.core.contracts.api.AgentLauncher) -> Unit,
+    onModels: () -> Unit, prompt: FocusRequester, onWorkspaces: () -> Unit,
+    onBlocked: (persona.core.contracts.api.AgentLauncher) -> Unit,
     onTierBlocked: (PickerTier, AgentLauncher) -> Unit,
     /** The add menu's pickers (#2321); null where the form takes no attachments. */
     pickers: NewAgentPickers? = null,
@@ -317,7 +326,7 @@ private fun LazyListScope.newAgentItems(
 ) {
     val editable = !state.locked && !state.loading
     // while a workspace engine's launchers are read (#19313) its list stays, waiting; the folder can still change
-    val launcherEditable = editable && !state.hostLoading
+    val launcherEditable = editable && state.hostReady
     if (state.loading || state.hostLoading) item("loading") { JLinearProgress(null) }
     if (state.browsing) {
         item("browser-title") {
@@ -366,21 +375,26 @@ private fun LazyListScope.newAgentItems(
             Text(stringResource(R.string.agents_new_prefill_offline, it), style = PersonaTheme.type.caption, color = PersonaTheme.palette.ink2)
         }
     }
-    if (state.error != null && !state.loading && state.pending == null && state.machineId.isNotBlank()) item("reload") {
+    if (state.error != null && !state.hostUnread && !state.loading && state.pending == null && state.machineId.isNotBlank()) item("reload") {
         JButton(stringResource(R.string.agents_new_reload), model::reload, enabled = !state.locked, kind = JButtonKind.Secondary)
     }
     if (space == null) {
         item("directory") {
             val picked = state.workspace
             // A catalog workspace picked (#7259) stands in the folder's place until "Choose by folder".
-            JSectionHeader(stringResource(R.string.agents_directory), action = picked?.let {
+            JSectionHeader(stringResource(R.string.agents_directory), wrapAction = true, action = picked?.let {
                 { JTextButton(stringResource(R.string.agents_workspace_choose_folder), model::chooseByFolder, enabled = editable) }
             })
             JGroupItem(GroupPosition.Single) {
                 val icon = PhIcons.FolderSimple
                 if (picked != null) {
                     val row = NewAgentWorkspaces.row(picked)
-                    JRow(row.title, subtitle = workspaceLine(row) + "\n" + picked.cwd, subtitleLines = 3, leadingIcon = icon)
+                    val engine = HostingEngine.fromId(picked.source)
+                    JRow {
+                        if (engine != null) JHostingEngineBadge(engine, Tokens.Size.iconS)
+                        else JIcon(icon, null, tint = PersonaTheme.palette.ink2, decorative = true)
+                        WorkspaceDetails(row, Modifier.weight(1f).padding(start = Tokens.Space.m), showFullPath = true)
+                    }
                 } else JRow(stringResource(R.string.agents_new_choose_directory), subtitle = state.selection.cwd.takeIf { it.isNotBlank() }, leadingIcon = icon,
                     enabled = editable && state.machineId.isNotBlank(), onClick = { model.browse() })
             }
@@ -399,7 +413,7 @@ private fun LazyListScope.newAgentItems(
                     onClick = { model.useFolder(recent.path) }, chevron = false)
             }
         }
-        newAgentWorkspaceItems(state, editable, model::pickWorkspace)
+        newAgentWorkspaceItems(state, editable, model::pickWorkspace, model::retryWorkspaces, onWorkspaces)
     }
     // A branch and a checkout of its own (#4532, iOS NewAgentWorktreeSection), for a folder in a Git repository or a
     // Paseo or Orca workspace picked in one (#8856, #17050).
@@ -547,7 +561,8 @@ private fun LazyListScope.newAgentItems(
         JGroupItem(GroupPosition.of(head + index, rows)) {
             // By its own name where it has one (a runtime's provider, Paseo's "Grok", #8261), as the web's pickers name it.
             JRow(launcher.title, Modifier.alpha(if (block != null && state.selection.launcher != launcher.name) 0.5f else 1f),
-                subtitle = listOfNotNull(reason, launcherAgentLine(launcher), launcher.model, host).joinToString("\n"),
+                subtitle = listOfNotNull(reason, launcherAgentLine(launcher)?.takeUnless { it == launcher.title }, launcher.model, host)
+                    .joinToString("\n").ifBlank { null },
                 subtitleLines = 4, leading = { JRadio(state.selection.launcher == launcher.name, null, enabled = launcherEditable) },
                 enabled = launcherEditable, onClick = {
                     if (block != null && state.selection.launcher != launcher.name) onBlocked(launcher)
@@ -748,20 +763,30 @@ private fun NewAgentFooter(
 ) {
     Column(modifier, verticalArrangement = Arrangement.spacedBy(8.dp.dense)) {
         if (state.pending != null) PendingBadge(if (state.starting) PendingStatus.Verifying else PendingStatus.Unconfirmed)
-        state.error?.let { Text(it.resolve(), color = PersonaTheme.palette.ink2, style = PersonaTheme.type.callout) }
+        state.error?.takeUnless { it.id == R.string.agents_new_error_host_launchers }?.let {
+            Text(it.resolve(), color = PersonaTheme.palette.ink2, style = PersonaTheme.type.callout)
+        }
         if (state.browsing && !online) {
             Text(stringResource(R.string.agents_new_offline_footer), color = PersonaTheme.palette.ink2, style = PersonaTheme.type.callout)
         }
         // Where this start goes when the computer starts new Agents as Orca chats (#17650): said over Start
         state.opensAsOrcaChat?.takeIf { state.pending == null && !state.browsing }?.let {
-            Text(stringResource(if (it.dropped) R.string.agents_new_opens_orca_chat_own else R.string.agents_new_opens_orca_chat, it.title),
-                Modifier.testTag("newAgent.orcaChat"), color = PersonaTheme.palette.ink2, style = PersonaTheme.type.callout)
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s)) {
+                JHostingEngineBadge(HostingEngine.Known(KnownHostingEngine.Orca), Tokens.Size.iconXS)
+                Text(stringResource(if (it.dropped) R.string.agents_new_opens_orca_chat_own else R.string.agents_new_opens_orca_chat, it.title),
+                    Modifier.weight(1f).testTag("newAgent.orcaChat"), color = PersonaTheme.palette.detailInk, style = PersonaTheme.type.callout)
+            }
         }
         // A launcher picked that the workspace's engine lacks went back to that engine's default (#19313)
         state.hostDropped?.takeIf { state.pending == null && !state.browsing }?.let {
             Text(it.resolve(), Modifier.testTag("newAgent.hostDropped"), color = PersonaTheme.palette.ink2, style = PersonaTheme.type.callout)
         }
-        if (!state.browsing && blocker != null) {
+        if (!state.browsing && blocker?.code == NewAgentStartBlockerCode.HostLaunchersUnavailable) {
+            JInlineStatus(blocker.message.resolve(), modifier = Modifier.testTag("newAgent.startBlocker"), tone = InlineTone.Failed,
+                maxLines = Int.MAX_VALUE, action = {
+                    JTextButton(stringResource(R.string.agents_model_retry), model::reload, enabled = !state.locked)
+                })
+        } else if (!state.browsing && blocker != null) {
             NewAgentStartBlockerBanner(
                 blocker = blocker,
                 onLocate = onLocateBlocker?.takeIf { blocker.target != null && !blocker.transient }?.let { locate -> { locate(blocker) } },

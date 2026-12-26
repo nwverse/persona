@@ -165,6 +165,7 @@
     <string name="designsystem_repository">仓库</string>
     <string name="designsystem_main_worktree">主工作树</string>
     <string name="designsystem_worktree">工作树</string>
+    <string name="designsystem_worktree_empty">暂无会话</string>
     <string name="designsystem_worktree_primary">主要</string>
     <string name="designsystem_worktree_detached">Detached HEAD</string>
     <string name="designsystem_worktree_offline">这台电脑现在离线</string>

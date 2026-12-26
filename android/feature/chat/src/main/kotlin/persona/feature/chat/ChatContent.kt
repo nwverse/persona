@@ -731,11 +731,18 @@ internal fun ChatLineContent(
             }
             val workingLabel = if (style == ChatRenderStyle.Assistant && line.live && !waits && working > 0)
                 pluralStringResource(R.plurals.chat_work_subagents_working, working, working) else null
-            val now by rememberNow(1_000, enabled = line.live && !waits)
-            WorkGroup(workSummary(res, line, recordedDuration, now.takeIf { line.live }, waiting = waits, names = LocalToolNames.current,
-                awaitingSteps = awaitingApprovalSteps), line.open,
+            val names = LocalToolNames.current
+            val configuration = androidx.compose.ui.platform.LocalConfiguration.current
+            val summary = if (line.live && !waits) {
+                val label = remember(line.steps, names, configuration) { runningWorkLabel(res, line.steps, names) }
+                val seconds = if (line.start == null) null else line.elapsedSeconds(rememberNow(1_000).value)
+                label.text(res, seconds)
+            } else workSummary(res, line, recordedDuration, waiting = waits, names = names, awaitingSteps = awaitingApprovalSteps)
+            WorkGroup(summary, line.open,
                 { onToggle(line.id) }, running = line.live && !waits,
-                trailing = if (workingLabel != null) ({ Text(workingLabel) }) else null,
+                trailing = if (workingLabel != null) ({
+                    Text(workingLabel, Modifier.widthIn(max = Tokens.Size.box120), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }) else null,
                 spokenTrailing = workingLabel,
                 onTerminal = onTerminal?.takeIf { ChatTerminalPlaces.onWorkLine(line.live, PersonaTheme.style) },
                 terminalLabel = stringResource(R.string.chat_screen_open_terminal)) {}

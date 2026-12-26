@@ -770,8 +770,8 @@ internal fun AgentsScreen(
                         } else if (slot != null && group.repo != null) {
                             val line = group.worktree
                             // An Orca worktree's long press is its actions (#17054, the web's worktree menu).
-                            val worktree = worktrees?.let { w -> w.targetOf(group.rows.map { it.session })?.let { w to it } }
-                            var sheet by remember { mutableStateOf(false) }
+                            val worktree = worktrees?.let { w -> w.targetOf(group)?.let { w to it } }
+                            var sheet by remember(worktree?.second?.key) { mutableStateOf(false) }
                             val hasWorktreeActions = worktree?.let { (owner, target) -> owner.offersMenu(target, worktreePlacement) } == true
                             if (sheet && hasWorktreeActions && worktree != null) JActionSheet(worktree.first.menuActions(worktree.second),
                                 { sheet = false }, title = groupTitle, note = worktree.first.note(worktree.second))
@@ -783,7 +783,8 @@ internal fun AgentsScreen(
                                         is WorktreeTally.Agents -> pluralStringResource(persona.core.designsystem.R.plurals.designsystem_tab_agents, tally.count, tally.count)
                                     }
                                 }, quiet = entry.quiet, offline = line?.offline == true, pinned = line?.pinned == true,
-                                onLongClick = if (hasWorktreeActions) ({ sheet = true }) else null, actionsLabel = stringResource(R.string.agents_worktree_actions))
+                                onLongClick = if (hasWorktreeActions) ({ sheet = true }) else null,
+                                empty = line?.emptyPin != null, actionsLabel = stringResource(R.string.agents_worktree_actions))
                         } else if (entry.space) {
                             AgentsSpaceGroupHeader(
                                 entry = entry,
@@ -1378,7 +1379,7 @@ private fun WorktreeHeadingMenu(
     title: String,
     placement: persona.core.moduleapi.SecondaryPlacement,
 ) {
-    val worktree = worktrees.targetOf(group.rows.map { it.session }) ?: return
+    val worktree = worktrees.targetOf(group) ?: return
     if (!worktrees.offersMenu(worktree, placement)) return
     var open by remember { mutableStateOf(false) }
     HeadingAction(PersonaIcons.moreMenu, stringResource(R.string.agents_worktree_actions), { open = true })
