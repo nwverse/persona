@@ -492,11 +492,11 @@ struct TasksKernelSessionTests {
     @Test func aCopyReadAfterTheAssistantCouldNotBeAsked() async throws {
         let folder = folder()
         defer { try? FileManager.default.removeItem(at: folder) }
-        _ = await keptBefore(folder, scope())
         let kept = PersonalTodosKept(folder: folder), (mock, session) = await hub(kept: kept)
         await mock.on("GET", "/api/v1/managers") { _ in throw URLError(.notConnectedToInternet) }
         await session.activate(scopeKey: scope(), helloFeatures: Self.features, first: .personal)
         #expect(session.discoveryLoaded && session.personal(for: scope()) == nil)
+        _ = await keptBefore(folder, scope()) // as if the disk had it only now
         kept.warm()
         await kept.warmed()
         let late = try #require(session.personal(for: scope()), "the list on the phone is not shown")
