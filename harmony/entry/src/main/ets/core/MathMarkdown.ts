@@ -45,7 +45,8 @@ function isIndentedCode(line: string, baseIndent: number = 0): boolean {
 }
 
 function stripFenceIndent(line: string, baseIndent: number): string | undefined {
-  if (leadingSpaceCount(line) > baseIndent + 3) return undefined;
+  const indent = leadingSpaceCount(line);
+  if (indent < baseIndent || indent > baseIndent + 3) return undefined;
   return line.replace(/^[ \t]+/, '');
 }
 
@@ -53,9 +54,10 @@ function listMarkerContentIndent(line: string, baseIndent: number): number | und
   const indent = leadingSpaceCount(line);
   if (indent > baseIndent + 3) return undefined;
   const rest = line.replace(/^[ \t]+/, '');
-  const match = /^(?:[-+*]|\d{1,9}[.)])([ \t]+|$)/.exec(rest);
+  if (isThematicBreak(rest)) return undefined;
+  const match = /^([-+*]|\d{1,9}[.)])(?:([ \t]+)|$)/.exec(rest);
   if (!match) return undefined;
-  return indent + match[0].length;
+  return indent + match[1].length + (match[2] ? match[2].length : 1);
 }
 
 function openingFence(line: string, baseIndent: number): FenceInfo | undefined {
@@ -438,9 +440,13 @@ export function rewriteMathMarkdown(md: string): string {
       continue;
     }
     if (fence) {
-      if (closesFence(line, fence)) fence = undefined;
-      out.push(line);
-      continue;
+      if (fence.baseIndent > 0 && trimmed.length > 0 && leadingSpaceCount(line) < fence.baseIndent) {
+        fence = undefined;
+      } else {
+        if (closesFence(line, fence)) fence = undefined;
+        out.push(line);
+        continue;
+      }
     }
     if (trimmed.length > 0) {
       const indent = leadingSpaceCount(line);

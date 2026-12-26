@@ -738,6 +738,28 @@ test('MathMarkdown isolates dollar signs per table cell and ignores 4-space inde
     rewriteMathMarkdown(listFourSpaceFence),
     `1. item\n    \`\`\`ts\n    const x = $a$;\n    \`\`\`\nAfter ${img('x^2')}`
   );
+
+  // Spaced thematic breaks (* * * / - - -) must not create a list-indent context.
+  const ruleThenIndentedFence = '* * *\n    ```ts\nAfter $x^2$';
+  assert.equal(
+    rewriteMathMarkdown(ruleThenIndentedFence),
+    `* * *\n    \`\`\`ts\nAfter ${img('x^2')}`
+  );
+  const dashRuleThenIndentedFence = '- - -\n    ```ts\nAfter $x^2$';
+  assert.equal(
+    rewriteMathMarkdown(dashRuleThenIndentedFence),
+    `- - -\n    \`\`\`ts\nAfter ${img('x^2')}`
+  );
+
+  // An unclosed list-nested fence ends when a dedented line terminates the list item.
+  const unclosedListFence = '1. item\n    ```ts\n    const x = $a$;\nAfter $x^2$';
+  assert.equal(
+    rewriteMathMarkdown(unclosedListFence),
+    `1. item\n    \`\`\`ts\n    const x = $a$;\nAfter ${img('x^2')}`
+  );
+  // A dedented ``` after an unclosed list fence ends the list item and opens a top-level fence.
+  const dedentedFenceAfterList = '1. item\n    ```ts\n    const x = $a$;\n```\n$x^2$';
+  assert.equal(rewriteMathMarkdown(dedentedFenceAfterList), dedentedFenceAfterList);
 });
 
 test('MarkdownRenderCache blocks percent-encoded/query rawfile traversals, validates matte buffer bounds, and encodes lone surrogates as U+FFFD in sha256Hex', async () => {
