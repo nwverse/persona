@@ -338,7 +338,7 @@ func StartRequest(spec *assistantwire.RolePipelinePlanSpec, roles []assistantwir
 // BlocksReview reports whether a running pipeline has not passed its final contract yet, and why. An agent that
 // stops in the middle of a stage is not a finished task, and must not wake the supervisor for task_review.
 func BlocksReview(p *assistantwire.RolePipeline) (bool, string) {
-	if p == nil || FinalPassed(p) {
+	if p == nil || FinalPassed(p) || handedOffActive(p) { // its supervisor has it, and judges the task as a whole
 		return false, ""
 	}
 	if p.State != assistantwire.RolePipelineRunning && p.State != assistantwire.RolePipelineStateRework && p.State != assistantwire.RolePipelineReady {

@@ -17,7 +17,8 @@
     "next": {"type": "object"},
     "cycle": {"type": "object"},
     "metrics": {"type": "array", "items": {"type": "object"}},
-    "series": {"type": "array", "items": {"type": "object"}}
+    "series": {"type": "array", "items": {"type": "object"}},
+    "measurement": {"type": "object"}
   }
 }
 ```

@@ -4,7 +4,8 @@
 // views/session/PreviewPanel.tsx.
 import { BASE } from "./base";
 import { enc } from "./api";
-import { MAX_CODE_LINES, truncateLines, type ElementSpot } from "./comments";
+import { type ElementSpot } from "./comments";
+import { MAX_CODE_LINES, truncateLines } from "./comments-code";
 import type { DraftQuote } from "./drafts";
 import type { Port } from "./types";
 

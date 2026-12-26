@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -688,4 +689,292 @@ func TestLegacyZeroCadenceRolloverStartNextOverHTTP(t *testing.T) {
 	if rolled.Next.Series[0].ExpectedCadence != okrwire.DefaultExpectedCadence {
 		t.Fatalf("next series ExpectedCadence = %v, want %v", rolled.Next.Series[0].ExpectedCadence, okrwire.DefaultExpectedCadence)
 	}
+}
+
+func sampleRolloverMeasurementDef() *okrwire.MeasurementDefinition {
+	return &okrwire.MeasurementDefinition{
+		Version:           "rollover-measure-v1",
+		ExpectedCadence:   24 * time.Hour,
+		DeclaredReadScope: []string{"schema/module-classification.txt"},
+		Script: okrwire.MeasurementScript{
+			Interpreter:    "/bin/sh",
+			Source:         "#!/bin/sh\nprintf '{\"version\":1,\"payload\":{}}'\n",
+			Directory:      "/workspace/repo",
+			TimeoutSeconds: 30,
+		},
+		FactSpec: okrwire.FactSpec{
+			Version:      "rollover-measure-v1",
+			RowKey:       "module_id",
+			PopulationID: "server_modules",
+			Columns: []okrwire.FactColumn{
+				{ID: "module_id", Type: okrwire.FactColumnTypeID, Required: true},
+				{ID: "latency", Type: okrwire.FactColumnNumber, Unit: "ms", Required: true},
+			},
+			Reductions: []okrwire.MetricReduction{
+				{ID: "latency", Op: okrwire.MetricReductionSum, Column: "latency"},
+			},
+		},
+	}
+}
+
+func TestRolloverRequestNormalizeNextMeasurement(t *testing.T) {
+	measurement := sampleRolloverMeasurementDef()
+
+	// 1. Flat rollover with cycle fields + measurement preserves measurement.
+	flat := okrwire.RolloverRequest{
+		Action:      okrwire.RolloverArchiveAndStartNext,
+		Cycle:       okrwire.Cycle{ID: "cycle-2", Title: "Wave 2"},
+		Metrics:     []okrwire.MetricSpec{{ID: "latency"}},
+		Series:      []okrwire.MetricSeries{{ID: "primary", MetricID: "latency"}},
+		Measurement: measurement,
+	}
+	gotFlat := flat.NormalizeNext()
+	if gotFlat == nil {
+		t.Fatal("flat NormalizeNext() = nil, want non-nil")
+	}
+	if !reflect.DeepEqual(gotFlat.Measurement, measurement) {
+		t.Fatalf("flat NormalizeNext().Measurement = %+v, want %+v", gotFlat.Measurement, measurement)
+	}
+
+	// 2. Flat rollover with ONLY measurement is still recognized as supplying a next cycle.
+	onlyMeasurement := okrwire.RolloverRequest{
+		Action:      okrwire.RolloverArchiveAndStartNext,
+		Measurement: measurement,
+	}
+	gotOnly := onlyMeasurement.NormalizeNext()
+	if gotOnly == nil {
+		t.Fatal("measurement-only flat NormalizeNext() = nil, want non-nil")
+	}
+	if !reflect.DeepEqual(gotOnly.Measurement, measurement) {
+		t.Fatalf("measurement-only NormalizeNext().Measurement = %+v, want %+v", gotOnly.Measurement, measurement)
+	}
+
+	// 3. Nested next_cycle / next / cycle shapes stay unchanged.
+	nestedWith := &okrwire.CycleInput{
+		Cycle:       okrwire.Cycle{ID: "cycle-nested", Title: "Nested"},
+		Measurement: measurement,
+	}
+	if got := (okrwire.RolloverRequest{NextCycle: nestedWith}).NormalizeNext(); got != nestedWith {
+		t.Fatalf("next_cycle NormalizeNext() = %+v, want %+v", got, nestedWith)
+	}
+	nestedWithout := &okrwire.CycleInput{Cycle: okrwire.Cycle{ID: "cycle-no-measure", Title: "No Measure"}}
+	if got := (okrwire.RolloverRequest{NextCycle: nestedWithout, Measurement: measurement}).NormalizeNext(); got != nestedWithout || got.Measurement != nil {
+		t.Fatalf("nested next_cycle should remain authoritative, got %+v", got)
+	}
+
+	// 4. Empty rollover request still returns nil.
+	if got := (okrwire.RolloverRequest{Action: okrwire.RolloverArchiveAndStartNext}).NormalizeNext(); got != nil {
+		t.Fatalf("empty NormalizeNext() = %+v, want nil", got)
+	}
+}
+
+// TestRolloverPreservesMeasurementFlatAndNestedOverHTTPAndMCP verifies that
+// archive_and_start_next preserves Measurement across flat HTTP, flat MCP
+// (including tool schema declaration), and nested HTTP requests.
+func TestRolloverPreservesMeasurementFlatAndNestedOverHTTPAndMCP(t *testing.T) {
+	ctx := t.Context()
+	base := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	measurement := sampleRolloverMeasurementDef()
+
+	seedActiveCycle := func(t *testing.T, dirID string) (*customHost, okrwire.CycleSnapshot) {
+		t.Helper()
+		records := newMemoryRecords()
+		directory := &leadChangeDirectory{
+			dirs: map[modapi.WorkspaceDirectionID]modapi.WorkspaceDirection{
+				modapi.WorkspaceDirectionID(dirID): {
+					ID:        modapi.WorkspaceDirectionID(dirID),
+					TenureID:  "tenure-1",
+					SessionID: modapi.WorkspaceSessionID(dirID),
+				},
+			},
+		}
+		store := newOKRStore(records)
+		store.now = func() time.Time { return base }
+		okrAuthorize(t, store, dirID, "tenure-1")
+		saved, err := store.saveCycle(ctx, okrwire.CycleSaveRequest{
+			DirectionID: okrwire.DirectionID(dirID),
+			TenureID:    "tenure-1",
+			Cycle: okrwire.Cycle{
+				ID: "cycle-1", Title: "Wave 1",
+				Phase: okrwire.CyclePhaseTracking, Status: okrwire.CycleStatusActive,
+				PeriodStart: base, PeriodEnd: base.Add(7 * 24 * time.Hour),
+			},
+			Metrics: []okrwire.MetricSpec{{
+				ID: "latency", DirectionID: okrwire.DirectionID(dirID), Title: "Latency",
+				Unit: "ms", Direction: okrwire.LowerIsBetter, Baseline: okrFloat(100), Target: okrFloat(80),
+				DefinitionVersion: "v1",
+			}},
+			Series: []okrwire.MetricSeries{{
+				ID: "primary", MetricID: "latency", EnvFingerprint: "linux-amd64",
+				Role: okrwire.SeriesPrimary, ExpectedCadence: 24 * time.Hour,
+			}},
+		})
+		if err != nil {
+			t.Fatalf("seed cycle: %v", err)
+		}
+		host := &customHost{
+			mux:     http.NewServeMux(),
+			records: records,
+			todos:   &spyTodoPort{config: directory, governance: &okrConfirmGovernance{}},
+		}
+		if err := (Module{}).Register(host); err != nil {
+			t.Fatalf("register host: %v", err)
+		}
+		return host, saved.CycleSnapshot
+	}
+
+	// 1. Flat HTTP rollover preserves Measurement on the next cycle and persisted board.
+	t.Run("flat_http", func(t *testing.T) {
+		dirID := "dir-rollover-flat-http"
+		host, seed := seedActiveCycle(t, dirID)
+
+		body, err := json.Marshal(map[string]any{
+			"expected_revision": 1,
+			"action":            okrwire.RolloverArchiveAndStartNext,
+			"id":                "cycle-2-flat-http",
+			"title":             "Wave 2 Flat HTTP",
+			"phase":             okrwire.CyclePhaseTracking,
+			"status":            okrwire.CycleStatusActive,
+			"period_start":      base.Add(7 * 24 * time.Hour),
+			"period_end":        base.Add(14 * 24 * time.Hour),
+			"metrics":           seed.Metrics,
+			"series":            seed.Series,
+			"measurement":       measurement,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec := okrHTTP(t, host, http.MethodPost,
+			modapi.TaskWorkspacePath+"/okr/directions/"+dirID+"/cycles/cycle-1/rollover", string(body))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("flat HTTP rollover = %d %s, want 200", rec.Code, rec.Body.String())
+		}
+		var rolled okrwire.RolloverResult
+		if err := json.Unmarshal(rec.Body.Bytes(), &rolled); err != nil {
+			t.Fatalf("decode rollover result: %v", err)
+		}
+		if rolled.Next == nil || rolled.Next.Cycle.ID != "cycle-2-flat-http" {
+			t.Fatalf("rolled.Next = %+v", rolled.Next)
+		}
+		if !reflect.DeepEqual(rolled.Next.Measurement, measurement) {
+			t.Fatalf("flat HTTP next measurement = %+v, want %+v", rolled.Next.Measurement, measurement)
+		}
+
+		// Verify persisted state via GET board returns the identical measurement definition.
+		boardRec := okrHTTP(t, host, http.MethodGet,
+			modapi.TaskWorkspacePath+"/okr/directions/"+dirID, "")
+		if boardRec.Code != http.StatusOK {
+			t.Fatalf("GET board = %d %s", boardRec.Code, boardRec.Body.String())
+		}
+		var board okrwire.Board
+		if err := json.Unmarshal(boardRec.Body.Bytes(), &board); err != nil {
+			t.Fatalf("decode board: %v", err)
+		}
+		if board.Cycle == nil || !reflect.DeepEqual(board.Cycle.Measurement, measurement) {
+			t.Fatalf("persisted board measurement = %+v, want %+v", board.Cycle, measurement)
+		}
+	})
+
+	// 2. Flat MCP rollover preserves Measurement on the next cycle and persisted board.
+	t.Run("flat_mcp", func(t *testing.T) {
+		dirID := "dir-rollover-flat-mcp"
+		host, seed := seedActiveCycle(t, dirID)
+
+		text := runOKRTool(t, host, "workspace_okr_cycle_rollover", map[string]any{
+			"direction_id":      dirID,
+			"tenure_id":         "tenure-1",
+			"cycle_id":          "cycle-1",
+			"expected_revision": 1,
+			"action":            okrwire.RolloverArchiveAndStartNext,
+			"metrics":           seed.Metrics,
+			"series":            seed.Series,
+			"measurement":       measurement,
+		})
+		var rolled okrwire.RolloverResult
+		if err := json.Unmarshal([]byte(text), &rolled); err != nil {
+			t.Fatalf("decode MCP rollover result: %v (%s)", err, text)
+		}
+		if rolled.Next == nil || !reflect.DeepEqual(rolled.Next.Measurement, measurement) {
+			t.Fatalf("flat MCP next measurement = %+v, want %+v", rolled.Next, measurement)
+		}
+
+		boardRec := okrHTTP(t, host, http.MethodGet,
+			modapi.TaskWorkspacePath+"/okr/directions/"+dirID, "")
+		if boardRec.Code != http.StatusOK {
+			t.Fatalf("GET board after MCP rollover = %d %s", boardRec.Code, boardRec.Body.String())
+		}
+		var board okrwire.Board
+		if err := json.Unmarshal(boardRec.Body.Bytes(), &board); err != nil {
+			t.Fatalf("decode board after MCP rollover: %v", err)
+		}
+		if board.Cycle == nil || !reflect.DeepEqual(board.Cycle.Measurement, measurement) {
+			t.Fatalf("persisted board measurement after MCP rollover = %+v, want %+v", board.Cycle, measurement)
+		}
+	})
+
+	// 3. Nested HTTP rollover keeps its existing behavior (both with and without measurement).
+	t.Run("nested_http", func(t *testing.T) {
+		dirID := "dir-rollover-nested-http"
+		host, seed := seedActiveCycle(t, dirID)
+
+		body, err := json.Marshal(okrwire.RolloverRequest{
+			ExpectedRevision: 1,
+			Action:           okrwire.RolloverArchiveAndStartNext,
+			NextCycle: &okrwire.CycleInput{
+				Cycle: okrwire.Cycle{
+					ID: "cycle-2-nested", Title: "Wave 2 Nested",
+					Phase: okrwire.CyclePhaseTracking, Status: okrwire.CycleStatusActive,
+					PeriodStart: base.Add(7 * 24 * time.Hour), PeriodEnd: base.Add(14 * 24 * time.Hour),
+				},
+				Metrics:     seed.Metrics,
+				Series:      seed.Series,
+				Measurement: measurement,
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec := okrHTTP(t, host, http.MethodPost,
+			modapi.TaskWorkspacePath+"/okr/directions/"+dirID+"/cycles/cycle-1/rollover", string(body))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("nested HTTP rollover = %d %s, want 200", rec.Code, rec.Body.String())
+		}
+		var rolled okrwire.RolloverResult
+		if err := json.Unmarshal(rec.Body.Bytes(), &rolled); err != nil {
+			t.Fatalf("decode nested rollover result: %v", err)
+		}
+		if rolled.Next == nil || !reflect.DeepEqual(rolled.Next.Measurement, measurement) {
+			t.Fatalf("nested HTTP next measurement = %+v, want %+v", rolled.Next, measurement)
+		}
+
+		// A subsequent nested rollover without measurement clears it (unchanged behavior).
+		bodyNoMeasure, err := json.Marshal(okrwire.RolloverRequest{
+			ExpectedRevision: 1,
+			Action:           okrwire.RolloverArchiveAndStartNext,
+			NextCycle: &okrwire.CycleInput{
+				Cycle: okrwire.Cycle{
+					ID: "cycle-3-nested-none", Title: "Wave 3 Nested None",
+					Phase: okrwire.CyclePhaseTracking, Status: okrwire.CycleStatusActive,
+					PeriodStart: base.Add(14 * 24 * time.Hour), PeriodEnd: base.Add(21 * 24 * time.Hour),
+				},
+				Metrics: seed.Metrics,
+				Series:  seed.Series,
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		recNoMeasure := okrHTTP(t, host, http.MethodPost,
+			modapi.TaskWorkspacePath+"/okr/directions/"+dirID+"/cycles/cycle-2-nested/rollover", string(bodyNoMeasure))
+		if recNoMeasure.Code != http.StatusOK {
+			t.Fatalf("nested HTTP rollover without measurement = %d %s, want 200", recNoMeasure.Code, recNoMeasure.Body.String())
+		}
+		var rolledNoMeasure okrwire.RolloverResult
+		if err := json.Unmarshal(recNoMeasure.Body.Bytes(), &rolledNoMeasure); err != nil {
+			t.Fatalf("decode nested rollover result: %v", err)
+		}
+		if rolledNoMeasure.Next == nil || rolledNoMeasure.Next.Measurement != nil {
+			t.Fatalf("nested rollover without measurement got %+v, want nil measurement", rolledNoMeasure.Next)
+		}
+	})
 }

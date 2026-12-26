@@ -264,7 +264,7 @@ func (s *Service) dispatchStart(ctx context.Context, machine, session string, ar
 		from.From = agentLabel(c)
 	}
 	title := localTabName(a.Prompt)
-	params := map[string]any{"cwd": a.Cwd, "tab_name": title, "title": title,
+	params := map[string]any{"cwd": a.Cwd, "tab_name": title, "title": title, "title_placeholder": true,
 		"prompt": s.withCloseoutBrief(sctx, am.ID, prompts.RenderDispatchTask(from), false)}
 	if resolved.Runtime == "" && launch.Resolved != nil {
 		resolved = *launch.Resolved
