@@ -195,7 +195,7 @@ func TestCodexRemoteAskComesBackAndIsAnswered(t *testing.T) {
 // The connection ends between the owner's answer to the command "one" and Codex. again asks over the next one, where Codex
 // numbers its questions from zero once it was restarted: every question has the number 17.
 func codexRemoteLostAnswer(t *testing.T, allow bool) (c *codexRemote, hub *fakeHub, again func(command string) (codexMessage, string)) {
-	n, hub, f, c, _ := codexRemoteAskFixture(t)
+	_, hub, f, c, _ := codexRemoteAskFixture(t)
 	up := func(ready bool) { c.mu.Lock(); c.ready = ready; c.finished = map[string]bool{}; c.mu.Unlock() }
 	connected := func(ready bool, answer *bool) {
 		hub.mu.Lock()
