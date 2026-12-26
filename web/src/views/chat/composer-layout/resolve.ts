@@ -89,15 +89,7 @@ export function meterVariant(value?: string) {
 
 export function resolveComposerLayout(snapshot: PublicPlacements | undefined, factor: UIPlacementFormFactor, scene: ComposerScene = "agent") {
   const resolved = resolvedRegionsOf(snapshot);
-  const scope = webUIPlacementScope(factor);
-  const resolvedActions = findResolvedRegion(resolved, scope, COMPOSER_ACTIONS_REGION);
-  const resolvedStatus = findResolvedRegion(resolved, scope, COMPOSER_STATUS_BAR_REGION);
-  const hasNonReleasedResolved = Boolean(
-    resolvedActions?.entries.some((e) => e.source !== "released") ||
-    resolvedStatus?.entries.some((e) => e.source !== "released"),
-  );
-  const unified = Boolean(snapshot?.effective) || (hasNonReleasedResolved && resolvedStatus?.limit === undefined);
-  return planComposerBuckets(shellPlacements(snapshot, factor), scene, unified, resolved, factor);
+  return planComposerBuckets(shellPlacements(snapshot, factor), scene, Boolean(snapshot?.effective), resolved, factor);
 }
 
 // Only optional tools participate. Input, delivery, interruption and recovery belong to the host.
