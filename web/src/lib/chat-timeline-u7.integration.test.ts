@@ -188,17 +188,16 @@ describe("U7 displayLines convergence integration", () => {
     expect(prepended[1]!.kind === "feed" ? prepended[1]!.item.id : undefined).toBe("f1");
   });
 
-  it("settles a missing-anchor or unanchored card after the highest visible user when the transcript settled or errored", () => {
+  it("settles a missing-anchor card after the highest visible user when the transcript settled or errored, and leaves a card that names no row at its time", () => {
     const u2 = causalItem({ id: "u2", seq: 2, text: "Second question", ts: "2026-12-20T10:00:05Z", causal_seq: 2 });
     const missingAnchor = causalCard("f-missing", "u0", 1, "2026-12-20T10:00:01Z");
     const unanchored = { ...causalCard("f-free", "", 0, "2026-12-20T10:00:02Z"), after_item_id: undefined };
     const liveHeld = nonDay(displayLines(chatLines([u2]), [missingAnchor, unanchored], undefined, { items: [u2], settled: false, hasMore: true }));
-    expect(feedRows(liveHeld)).toEqual([]);
+    expect(feedRows(liveHeld)).toEqual(["feed-f-free"]);
     const partialHistory = nonDay(displayLines(chatLines([u2]), [missingAnchor, unanchored], undefined, { items: [u2], settled: true, hasMore: true }));
     expect(feedRows(partialHistory)).toEqual(["feed-f-free"]);
     const settled = nonDay(displayLines(chatLines([u2]), [missingAnchor, unanchored], undefined, { items: [u2], settled: true, hasMore: false }));
-    expect(settled.map((row) => row.kind)).toEqual(["chat", "feed", "feed"]);
-    expect(settled.slice(1).map((row) => (row.kind === "feed" ? row.item.id : ""))).toEqual(["f-missing", "f-free"]);
+    expect(settled.map((row) => (row.kind === "feed" ? row.item.id : row.kind))).toEqual(["f-free", "chat", "f-missing"]);
     const errored = nonDay(displayLines(chatLines([u2]), [missingAnchor], undefined, { items: [u2], error: true, hasMore: true }));
     expect(errored.map((row) => row.kind)).toEqual(["chat", "feed"]);
   });
@@ -309,7 +308,7 @@ describe("U7 ARK review remediations", () => {
     ...causal,
   });
 
-  it("keeps an unanchored or missing-anchor card on the feed clear fence instead of the transcript clear floor", () => {
+  it("never compares the feed counter of an unanchored or missing-anchor card with the transcript clear floor", () => {
     const conversation = "u7-ark-p13-display";
     const oldUser = causalItem({ id: "u-old", seq: 10, text: "Clipped question", ts: "2026-12-20T10:00:01Z", causal_seq: 10 });
     const keptUser = causalItem({ id: "u-kept", seq: 102, text: "Kept question", ts: "2026-12-20T10:00:05Z", causal_seq: 102 });
@@ -331,24 +330,16 @@ describe("U7 ARK review remediations", () => {
       hasMore: false,
       clearFloor: u7ClearFloorInclusive(100),
     }));
-    expect(feedRows(rows)).toEqual(["feed-f-feed-11", "feed-f-feed-12"]);
+    expect(feedRows(rows).sort()).toEqual(["feed-f-feed-11", "feed-f-feed-12"]);
     // Transcript-space anchor clipping still drops a card whose anchor is below the active transcript floor.
     expect(feedRows(rows)).not.toContain("feed-f-anchored-old");
-    // Direct display calls also use the conversation's feed clear fence (never the transcript floor) for feed rows.
-    const fenceScope = "u7-ark-p13-fence-display";
-    setFeedClearFloor(fenceScope, "2026-12-20T10:05:00Z");
-    const staleCard = noticeItem("f-stale-display", fenceScope, "2026-12-20T10:06:00Z", "Stale display card", { causal_seq: 5, causal_epoch: 1 });
-    const fencedRows = nonDay(displayLines(chatLines([keptUser]), [staleCard], undefined, {
-      items: [keptUser], conversation: fenceScope, settled: true, hasMore: false, clearFloor: 101,
-    }));
-    expect(feedRows(fencedRows)).toEqual([]);
   });
 
-  it("prunes pre-clear causal cards on an advancing clear boundary and rejects late stale rows by the feed clear fence", () => {
+  it("prunes pre-clear causal cards on an advancing clear boundary and rejects late stale rows by their time", () => {
     const conversation = "u7-ark-p22-fence";
     const clearAt = "2026-12-20T10:05:00Z";
-    const preUnanchored = noticeItem("pre-unanchored", conversation, "2026-12-20T10:06:00Z", "Pre unanchored", { causal_seq: 11, causal_epoch: 1 });
-    const preAnchored = noticeItem("pre-anchored", conversation, "2026-12-20T10:06:01Z", "Pre anchored", {
+    const preUnanchored = noticeItem("pre-unanchored", conversation, "2026-12-20T10:04:10Z", "Pre unanchored", { causal_seq: 11, causal_epoch: 1 });
+    const preAnchored = noticeItem("pre-anchored", conversation, "2026-12-20T10:04:20Z", "Pre anchored", {
       after_item_id: "u1", causal_seq: 12, causal_epoch: 1,
     });
     const legacyOld = noticeItem("legacy-old", conversation, "2026-12-20T10:04:00Z", "Legacy old");
@@ -364,18 +355,18 @@ describe("U7 ARK review remediations", () => {
 
     // The transcript clear_floor_seq coordinate never clips feed causal sequences in the store.
     setFeedClearFloorSeq(conversation, 100);
-    const postClear = noticeItem("post-clear", conversation, "2026-12-20T09:00:00Z", "Post clear", { causal_seq: 13, causal_epoch: 2 });
-    const staleEpoch = noticeItem("stale-epoch", conversation, "2026-12-21T00:00:00Z", "Stale epoch", { causal_seq: 14, causal_epoch: 1 });
-    const staleSeq = noticeItem("stale-seq", conversation, "2026-12-21T00:00:01Z", "Stale seq", { causal_seq: 12, causal_epoch: 2 });
+    const postClear = noticeItem("post-clear", conversation, "2026-12-20T10:07:00Z", "Post clear", { causal_seq: 13, causal_epoch: 2 });
+    const staleEpoch = noticeItem("stale-epoch", conversation, "2026-12-20T10:04:40Z", "Stale epoch", { causal_seq: 14, causal_epoch: 1 });
+    const staleSeq = noticeItem("stale-seq", conversation, "2026-12-20T10:04:50Z", "Stale seq", { causal_seq: 12, causal_epoch: 2 });
     const lateLegacyOld = noticeItem("legacy-late-old", conversation, "2026-12-20T10:04:30Z", "Legacy late old");
     receiveFeedItems([postClear, staleEpoch, staleSeq, lateLegacyOld]);
-    expect(getFeedState().feeds[conversation]?.map((item) => item.id)).toEqual(["post-clear", "legacy-after"]);
+    expect(getFeedState().feeds[conversation]?.map((item) => item.id)).toEqual(["legacy-after", "post-clear"]);
     expect(feedCardSurvivesClearFence(postClear, feedClearFence(conversation), feedClearFloorAtNs(conversation))).toBe(true);
     expect(feedCardSurvivesClearFence(staleEpoch, feedClearFence(conversation), feedClearFloorAtNs(conversation))).toBe(false);
     expect(feedCardSurvivesClearFence(staleSeq, feedClearFence(conversation), feedClearFloorAtNs(conversation))).toBe(false);
 
     // A second clear advances the fence generation and pre-clear max without using transcript clear_floor_seq.
-    receiveFeedItems([noticeItem("post-clear-2", conversation, "2026-12-20T09:00:01Z", "Post clear 2", { causal_seq: 15, causal_epoch: 2 })]);
+    receiveFeedItems([noticeItem("post-clear-2", conversation, "2026-12-20T10:08:00Z", "Post clear 2", { causal_seq: 15, causal_epoch: 2 })]);
     setFeedClearFloor(conversation, "2026-12-20T11:05:00Z");
     const fence2 = feedClearFence(conversation);
     expect(fence2).toEqual({ clearEpoch: 3, clearBeforeSeq: 15 });
@@ -386,19 +377,21 @@ describe("U7 ARK review remediations", () => {
     expect(feedClearFence(conversation)).toEqual({ clearEpoch: 3, clearBeforeSeq: 15 });
     clearFeedSettledFallback(conversation);
 
-    // A confirmed clear boundary observed only through the transcript clear_floor_seq advance still replaces the
-    // pre-clear causal window instead of retaining every causal card.
+    // A clear boundary observed only through the transcript clear_floor_seq advance moves the fence; the cards wait for
+    // the time of the clear, which every feed page brings.
     const seqBoundary = "u7-ark-p22-seq-boundary";
     receiveFeedItems([
-      noticeItem("seq-pre", seqBoundary, "2026-12-20T10:06:00Z", "Seq pre-card", { causal_seq: 4, causal_epoch: 1 }),
+      noticeItem("seq-pre", seqBoundary, "2026-12-20T10:04:10Z", "Seq pre-card", { causal_seq: 4, causal_epoch: 1 }),
       noticeItem("seq-legacy-pre", seqBoundary, "2026-12-20T10:04:00Z", "Seq legacy pre"),
     ]);
     setFeedClearFloorSeq(seqBoundary, 5);
-    expect(getFeedState().feeds[seqBoundary]?.map((item) => item.id)).toEqual(["seq-legacy-pre"]);
+    expect(getFeedState().feeds[seqBoundary]?.map((item) => item.id)).toEqual(["seq-legacy-pre", "seq-pre"]);
     expect(feedClearFence(seqBoundary)).toEqual({ clearEpoch: 2, clearBeforeSeq: 4 });
+    setFeedClearFloor(seqBoundary, clearAt);
+    expect(getFeedState().feeds[seqBoundary]).toEqual([]);
     const seqPost = noticeItem("seq-post", seqBoundary, "2026-12-20T10:06:30Z", "Seq post-card", { causal_seq: 6, causal_epoch: 2 });
     receiveFeedItems([seqPost]);
-    expect(getFeedState().feeds[seqBoundary]?.map((item) => item.id)).toEqual(["seq-legacy-pre", "seq-post"]);
+    expect(getFeedState().feeds[seqBoundary]?.map((item) => item.id)).toEqual(["seq-post"]);
   });
 
   it("matches removed turn identities during branch rewinds, including cards without after_item_id", () => {
@@ -477,7 +470,7 @@ describe("U7 ARK review remediations", () => {
     const conversation = "u7-ark-p12-settled";
     const u1 = causalItem({ id: "u1", seq: 1, text: "First question", ts: "2026-12-20T10:00:01Z", causal_seq: 1 });
     const u2 = causalItem({ id: "u2", seq: 2, text: "Second question", ts: "2026-12-20T10:00:05Z", causal_seq: 2 });
-    const free = noticeItem("f-free", conversation, "2026-12-20T10:00:02Z", "Free card", { causal_seq: 1, causal_epoch: 1 });
+    const free = noticeItem("f-free", conversation, "2026-12-20T10:00:02Z", "Another missing anchor", { after_item_id: "u-1", causal_seq: 1, causal_epoch: 1 });
     const missing = noticeItem("f-missing", conversation, "2026-12-20T10:00:03Z", "Missing anchor card", {
       after_item_id: "u0", causal_seq: 2, causal_epoch: 1,
     });
@@ -545,7 +538,7 @@ describe("U7 ARK review remediations", () => {
     expect(feedCardSurvivesClearFence(legacy, { clearEpoch: 0, clearBeforeSeq: 0 })).toBe(true);
     // Replacing the pre-clear window on a confirmed clear with a held card that never had an anchor must not survive to settle.
     const conversation = "u7-ark-p22-held";
-    const heldPre = noticeItem("held-pre", conversation, "2026-12-20T10:10:00Z", "Held pre", { causal_seq: 3, causal_epoch: 1 });
+    const heldPre = noticeItem("held-pre", conversation, "2026-12-20T10:04:00Z", "Held pre", { causal_seq: 3, causal_epoch: 1 });
     receiveFeedItems([heldPre]);
     setFeedClearFloor(conversation, "2026-12-20T10:05:00Z");
     expect(getFeedState().feeds[conversation]?.some((item) => item.id === "held-pre")).toBe(false);
@@ -580,7 +573,7 @@ describe("U7 ARK rework clear-fence boundaries", () => {
     const conversation = "u7-ark-rework-pair";
     const clearAt = "2026-12-20T10:05:00Z";
     const nextClearAt = "2026-12-20T11:05:00Z";
-    const pre = noticeItem("pair-pre", conversation, "2026-12-20T10:06:00Z", "Pre clear", { causal_seq: 11, causal_epoch: 1 });
+    const pre = noticeItem("pair-pre", conversation, "2026-12-20T10:04:00Z", "Pre clear", { causal_seq: 11, causal_epoch: 1 });
     const postLive = noticeItem("pair-post-live", conversation, "2026-12-20T10:06:01Z", "Post live", { causal_seq: 12, causal_epoch: 2 });
     receiveFeedItems([pre, postLive]);
     setFeedClearFloor(conversation, clearAt);
@@ -602,7 +595,7 @@ describe("U7 ARK rework clear-fence boundaries", () => {
 
     // The paired signals in reverse order also advance once and preserve the post-clear epoch=2 row.
     const reverse = "u7-ark-rework-pair-reverse";
-    const reversePre = noticeItem("reverse-pre", reverse, "2026-12-20T10:06:00Z", "Reverse pre", { causal_seq: 11, causal_epoch: 1 });
+    const reversePre = noticeItem("reverse-pre", reverse, "2026-12-20T10:04:00Z", "Reverse pre", { causal_seq: 11, causal_epoch: 1 });
     const reversePost = noticeItem("reverse-post", reverse, "2026-12-20T10:06:01Z", "Reverse post", { causal_seq: 12, causal_epoch: 2 });
     receiveFeedItems([reversePre, reversePost]);
     setFeedClearFloorSeq(reverse, 101);
@@ -624,15 +617,15 @@ describe("U7 ARK rework clear-fence boundaries", () => {
   });
 
   it("aligns an empty-store clear fence upward on post-clear epoch rows, rejects stale epoch rows and keeps out-of-order same-generation rows", () => {
-    const conversation = "u7-ark-rework-align";
-    setFeedClearFloorSeq(conversation, 101);
+    const conversation = "u7-ark-rework-align", clearAt = "2026-12-20T10:05:00Z";
+    setFeedClearBoundary(conversation, { at: clearAt, seq: 101 });
     expect(feedClearFence(conversation)).toEqual({ clearEpoch: 2, clearBeforeSeq: 0 });
     const post = noticeItem("align-post", conversation, "2026-12-20T10:05:01Z", "Aligned post", { causal_seq: 16, causal_epoch: 3 });
     receiveFeedItems([post]);
     expect(feedClearFence(conversation)).toEqual({ clearEpoch: 3, clearBeforeSeq: 0 });
     expect(getFeedState().feeds[conversation]?.map((item) => item.id)).toEqual(["align-post"]);
     const outOfOrder = noticeItem("align-ooo", conversation, "2026-12-20T10:05:02Z", "Aligned early seq", { causal_seq: 15, causal_epoch: 3 });
-    const stale = noticeItem("align-stale", conversation, "2026-12-20T10:05:03Z", "Stale epoch", { causal_seq: 10, causal_epoch: 2 });
+    const stale = noticeItem("align-stale", conversation, "2026-12-20T10:04:03Z", "Stale epoch", { causal_seq: 10, causal_epoch: 2 });
     receiveFeedItems([outOfOrder, stale]);
     expect(feedClearFence(conversation)).toEqual({ clearEpoch: 3, clearBeforeSeq: 0 });
     expect(getFeedState().feeds[conversation]?.map((item) => item.id)).toEqual(["align-post", "align-ooo"]);
@@ -652,8 +645,8 @@ describe("U7 ARK rework clear-fence boundaries", () => {
 
     // A stale pre-clear row below the fence never finalizes the provisional fence; a later epoch 3 row still aligns.
     const staleGuard = "u7-ark-rework-align-stale-guard";
-    setFeedClearFloorSeq(staleGuard, 101);
-    const staleBelow = noticeItem("align-stale-below", staleGuard, "2026-12-20T10:05:01Z", "Stale below fence", { causal_seq: 10, causal_epoch: 1 });
+    setFeedClearBoundary(staleGuard, { at: clearAt, seq: 101 });
+    const staleBelow = noticeItem("align-stale-below", staleGuard, "2026-12-20T10:04:01Z", "Stale below fence", { causal_seq: 10, causal_epoch: 1 });
     receiveFeedItems([staleBelow]);
     expect(feedClearFence(staleGuard)).toEqual({ clearEpoch: 2, clearBeforeSeq: 0 });
     expect(getFeedState().feeds[staleGuard]?.map((item) => item.id) ?? []).toEqual([]);
@@ -666,19 +659,18 @@ describe("U7 ARK rework clear-fence boundaries", () => {
     setFeedClearBoundary(conversation, { at: "2026-12-20T11:05:00Z", seq: 102 });
     expect(feedClearFence(conversation)).toEqual({ clearEpoch: 4, clearBeforeSeq: 16 });
     const post4 = noticeItem("align-post-4", conversation, "2026-12-20T11:05:01Z", "Post 4", { causal_seq: 17, causal_epoch: 4 });
-    const stale3 = noticeItem("align-stale-3", conversation, "2026-12-20T11:05:02Z", "Stale 3", { causal_seq: 16, causal_epoch: 3 });
+    const stale3 = noticeItem("align-stale-3", conversation, "2026-12-20T11:04:02Z", "Stale 3", { causal_seq: 16, causal_epoch: 3 });
     receiveFeedItems([post4, stale3]);
     expect(getFeedState().feeds[conversation]?.map((item) => item.id)).toEqual(["align-post-4"]);
   });
 
-  it("aligns the clear fence and prunes stale lower-epoch rows received through loadFeed", async () => {
-    const conversation = "u7-ark-rework-loadfeed";
-    setFeedClearFloorSeq(conversation, 101);
-    const staleBelow = noticeItem("load-buffered-stale", conversation, "2026-12-20T10:05:00Z", "Buffered stale", { causal_seq: 10, causal_epoch: 1 });
+  it("aligns the clear fence to what loadFeed brings, and keeps all of it", async () => {
+    const conversation = "u7-ark-rework-loadfeed", clearAt = "2026-12-20T10:04:30Z";
+    setFeedClearBoundary(conversation, { at: clearAt, seq: 101 });
+    const staleBelow = noticeItem("load-buffered-stale", conversation, "2026-12-20T10:04:00Z", "Buffered stale", { causal_seq: 10, causal_epoch: 1 });
     receiveFeedItems([staleBelow]);
     expect(getFeedState().feeds[conversation]?.map((item) => item.id) ?? []).toEqual([]);
     const pageItems = [
-      noticeItem("load-page-stale", conversation, "2026-12-20T10:05:01Z", "Page stale", { causal_seq: 11, causal_epoch: 1 }),
       noticeItem("load-page-post", conversation, "2026-12-20T10:05:02Z", "Page post", { causal_seq: 16, causal_epoch: 3 }),
       noticeItem("load-page-early-seq", conversation, "2026-12-20T10:05:03Z", "Page early seq", { causal_seq: 15, causal_epoch: 3 }),
     ];
@@ -687,7 +679,7 @@ describe("U7 ARK rework clear-fence boundaries", () => {
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
       const url = new URL(String(input), "http://localhost");
       if (!url.pathname.endsWith("/feed")) return Response.json({});
-      return Response.json({ items: pageItems, clear_floor_seq: 101, next_cursor: "" });
+      return Response.json({ items: pageItems, clear_floor_at: clearAt, clear_floor_seq: 101, next_cursor: "" });
     }));
     await loadFeed(conversation);
     expect(feedClearFence(conversation)).toEqual({ clearEpoch: 3, clearBeforeSeq: 0 });
@@ -725,27 +717,27 @@ describe("U7 ARK rework clear-fence boundaries", () => {
 
   it("symmetric seq-only pending boundary ignores stale pair replays and pairs the newer at once", () => {
     const conversation = "u7-ark-rework-round2-stale-seq";
-    const T1 = "2026-12-20T10:05:00Z";
-    const T2 = "2026-12-20T11:05:00Z";
+    const T1 = "2026-12-20T09:05:00Z";
+    const T2 = "2026-12-20T10:05:00Z";
     const S2 = 202;
-    const pre = noticeItem("r2s-pre", conversation, "2026-12-20T10:06:00Z", "Round2s pre", { causal_seq: 11, causal_epoch: 1 });
+    const pre = noticeItem("r2s-pre", conversation, "2026-12-20T10:04:00Z", "Round2s pre", { causal_seq: 11, causal_epoch: 1 });
     const post = noticeItem("r2s-post", conversation, "2026-12-20T10:06:01Z", "Round2s post", { causal_seq: 12, causal_epoch: 2 });
     receiveFeedItems([pre, post]);
 
     // seq-only clear boundary advances once and leaves pending="at".
     setFeedClearFloorSeq(conversation, S2);
     expect(feedClearFence(conversation)).toEqual({ clearEpoch: 2, clearBeforeSeq: 11 });
-    expect(getFeedState().feeds[conversation]?.map((item) => item.id)).toEqual(["r2s-post"]);
+    expect(getFeedState().feeds[conversation]?.map((item) => item.id)).toEqual(["r2s-pre", "r2s-post"]);
     // Old full pair replay while pending="at" must be ignored symmetrically (no pending clear, no at snapshot, no
     // fence advance).
     setFeedClearBoundary(conversation, { at: T1, seq: 101 });
     expect(feedClearFence(conversation)).toEqual({ clearEpoch: 2, clearBeforeSeq: 11 });
-    expect(getFeedState().feeds[conversation]?.map((item) => item.id)).toEqual(["r2s-post"]);
+    expect(getFeedState().feeds[conversation]?.map((item) => item.id)).toEqual(["r2s-pre", "r2s-post"]);
     // The real newer at pairs with the pending seq-only boundary without advancing the fence again.
     setFeedClearBoundary(conversation, { at: T2, seq: S2 });
     expect(feedClearFence(conversation)).toEqual({ clearEpoch: 2, clearBeforeSeq: 11 });
     expect(getFeedState().feeds[conversation]?.map((item) => item.id)).toEqual(["r2s-post"]);
-    const epoch2AfterPair = noticeItem("r2s-post2", conversation, "2026-12-20T11:05:01Z", "Round2s epoch2", { causal_seq: 13, causal_epoch: 2 });
+    const epoch2AfterPair = noticeItem("r2s-post2", conversation, "2026-12-20T10:06:02Z", "Round2s epoch2", { causal_seq: 13, causal_epoch: 2 });
     receiveFeedItems([epoch2AfterPair]);
     expect(getFeedState().feeds[conversation]?.map((item) => item.id)).toEqual(["r2s-post", "r2s-post2"]);
     expect(feedClearFence(conversation)).toEqual({ clearEpoch: 2, clearBeforeSeq: 11 });
@@ -830,7 +822,7 @@ describe("U7 ARK rework clear-fence boundaries", () => {
     receiveFeedItems([epoch5]);
     expect(feedClearFence(multiClear)).toEqual({ clearEpoch: 5, clearBeforeSeq: 0 });
     expect(getFeedState().feeds[multiClear]?.map((item) => item.id)).toEqual(["r5-epoch5"]);
-    const epoch4 = noticeItem("r5-epoch4", multiClear, "2026-12-20T10:05:02Z", "Epoch 4 row", { causal_seq: 215, causal_epoch: 4 });
+    const epoch4 = noticeItem("r5-epoch4", multiClear, "2026-12-20T10:01:02Z", "Epoch 4 row", { causal_seq: 215, causal_epoch: 4 });
     receiveFeedItems([epoch4]);
     expect(feedClearFence(multiClear)).toEqual({ clearEpoch: 5, clearBeforeSeq: 0 });
     expect(getFeedState().feeds[multiClear]?.map((item) => item.id)).toEqual(["r5-epoch5"]);

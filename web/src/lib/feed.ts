@@ -788,11 +788,11 @@ function finalizeProvisionalFeedClearFence(items: FeedItem[]): void {
   }
 }
 
-/** Whether a feed row survives the active fence after an upward generation alignment; legacy rows keep their
- *  clear_floor_at window instead of the causal fence. */
-function feedCardSurvivesAlignedFence(item: FeedItem, fence: FeedClearFence | undefined): boolean {
-  return feedCardIsLegacyClear(item) || feedCardSurvivesClearFence(item, fence);
-}
+/** Whether a card is from after the clear at `floor`, by its time. The page goes by that for the cards it holds when it
+ *  hears of a clear, and for those that come outside a read of the feed. What a read brings was sorted by the hub's own
+ *  fence. The page's estimate of that fence decides nothing: it is made from the cards the page happened to see, and one
+ *  generation off would hide new cards, or keep old ones, until the page is loaded again. */
+const afterClearByTime = (item: FeedItem, floor: bigint | undefined): boolean => floor === undefined || (timeNs(item.at) ?? 0n) > floor;
 
 /** Apply the clear_floor_at side of a boundary paired with an earlier clear_floor_seq-only signal: update the floor,
  *  legacy time window and cursors without advancing the fence a second time. */
@@ -807,8 +807,7 @@ function applyClearFloorAtSnapshot(conversation: string, nextAt: bigint): void {
   delete beforeClearFeeds[conversation];
   delete taskCards[conversation];
   const current = st.feeds[conversation] ?? [];
-  const fence = clearFences.get(conversation);
-  const after = current.filter((item) => feedCardSurvivesClearFence(item, fence, nextAt));
+  const after = current.filter((item) => afterClearByTime(item, nextAt));
   feedChars.set(`after:${conversation}`, after.reduce((sum, item) => sum + feedItemChars(item), 0));
   set({ feeds: { ...st.feeds, [conversation]: after }, beforeClearFeeds, taskCards });
   for (const listener of [...clearFloorListeners]) listener(conversation, Number(nextAt / 1_000_000n));
@@ -891,9 +890,8 @@ function applyClearBoundary(conversation: string, nextAt: bigint | undefined, ne
   feedBranchRewinds.delete(conversation);
   const current = st.feeds[conversation] ?? [];
   for (const item of current) recordFeedCausalHighWater(conversation, item);
-  const fence = advanceFeedClearFence(conversation, clearEpochCap);
-  const floorForFilter = atAdvance ? nextAt! : feedClearFloor(conversation);
-  const after = current.filter((item) => feedCardSurvivesClearFence(item, fence, floorForFilter));
+  advanceFeedClearFence(conversation, clearEpochCap);
+  const after = current.filter((item) => afterClearByTime(item, feedClearFloor(conversation)));
   feedChars.set(`after:${conversation}`, after.reduce((sum, item) => sum + feedItemChars(item), 0));
   set({
     feeds: { ...st.feeds, [conversation]: after },
@@ -1180,7 +1178,14 @@ export function feedItemDrawn(it: FeedItem, plans: Readonly<Record<string, TaskP
 }
 
 export function receiveFeedItems(items: FeedItem[]) {
-  received(items);
+  arrived(items);
+}
+
+/** Cards that come outside a read of the feed. The hub also pushes cards from before a clear again, such as a draft whose
+ *  reply went out, so these go by their time. */
+function arrived(items: FeedItem[]) {
+  received(items.filter((it) => afterClearByTime(it, feedClearFloor(it.conversation))
+    && !((it.causal_epoch ?? 0) <= (takenBack.get(it.conversation)?.get(it.id) ?? -1))));
 }
 
 export interface FeedBranchRewind {
@@ -1294,8 +1299,7 @@ function received(items: FeedItem[], plans?: Record<string, TaskPlan>, beforeCle
   for (const it of items) {
     const floor = feedClearFloor(it.conversation);
     if (!beforeClear) {
-      const fence = clearFences.get(it.conversation);
-      if (!feedCardSurvivesClearFence(it, fence, floor)) continue;
+      if (feedCardIsLegacyClear(it) && !afterClearByTime(it, floor)) continue;
       const rewind = feedBranchRewinds.get(it.conversation);
       if (rewind && feedCardRetiredByBranchRewind(it, rewind)) continue;
       recordFeedCausalHighWater(it.conversation, it);
@@ -1323,29 +1327,12 @@ function received(items: FeedItem[], plans?: Record<string, TaskPlan>, beforeCle
     byConversation.set(it.conversation, group);
   }
   for (const [c, group] of byConversation) {
-    const activeFence = beforeClear ? undefined : clearFences.get(c);
-    const previousAll = feeds[c] ?? [];
-    // A newer causal generation observed in this batch aligns the fence upward; drop buffered rows from older
-    // generations and same-batch rows that no longer pass the aligned fence.
-    const previous = activeFence && activeFence.clearEpoch > 0
-      ? previousAll.filter((item) => feedCardSurvivesAlignedFence(item, activeFence))
-      : previousAll;
-    const incoming = beforeClear
-      ? [...group.values()]
-      : [...group.values()].filter((item) => feedCardSurvivesAlignedFence(item, activeFence));
-    if (previous.length !== previousAll.length && settledFallbacks.has(c)) {
-      const keptIds = new Set(previous.map((item) => item.id));
-      const settled = settledFallbacks.get(c);
-      for (const item of previousAll) if (!keptIds.has(item.id)) settled?.delete(item.id);
-    }
-    if (!incoming.length && previous.length === previousAll.length) continue;
-    const merged = mergeInto(previous, incoming);
+    const previous = feeds[c] ?? [];
+    const merged = mergeInto(previous, [...group.values()]);
     const charKey = `${beforeClear ? "before" : "after"}:${c}`;
     const previousById = new Map(previous.map((item) => [item.id, item]));
-    let chars = previous.length === previousAll.length
-      ? (feedChars.get(charKey) ?? previous.reduce((sum, item) => sum + feedItemChars(item), 0))
-      : previous.reduce((sum, item) => sum + feedItemChars(item), 0);
-    for (const item of incoming) {
+    let chars = feedChars.get(charKey) ?? previous.reduce((sum, item) => sum + feedItemChars(item), 0);
+    for (const item of group.values()) {
       const old = previousById.get(item.id);
       if (old) chars -= feedItemChars(old);
       chars += feedItemChars(item);
@@ -1448,6 +1435,39 @@ export async function loadBeforeClearFeed(conversation: string, signal: AbortSig
   await readFeedPages(conversation, { beforeClear: true, signal });
 }
 
+/** Chats whose next read is to give the newest cards whole. It stays until such a read worked, also when the chat is left. */
+const rewritten = new Set<string>();
+export function oweWholeRead(conversation: string): void { rewritten.add(conversation); }
+/** How many reads gave a chat's newest cards whole so far. */
+const wholeReadCounts = new Map<string, number>();
+export const wholeReads = (conversation: string): number => wholeReadCounts.get(conversation) ?? 0;
+const countWholeRead = (conversation: string) => { wholeReadCounts.set(conversation, wholeReads(conversation) + 1); };
+/** The cards the hub did not send again then, each with its generation: a later push does not bring one back, unless it is a
+ *  newer card under the same id. */
+const takenBack = new Map<string, Map<string, number>>();
+
+/** Reads a chat's newest cards again, and lets go of those the hub no longer sends. */
+export function rereadFeed(conversation: string, main: boolean): Promise<void> {
+  oweWholeRead(conversation);
+  return loadFeed(conversation, { main });
+}
+
+/** Kinds the newest cards come without: they are read with their tasks. That one is missing says nothing. */
+const READ_WITH_TASKS: ReadonlySet<string> = new Set(["receipt", "report", "review"]);
+
+/** Lets go of the cards the page held before a whole read of the newest ones and that are not among `sent`: turns were taken
+ *  back, or the chat was cleared. Those not after `from`, the oldest one sent, may just not have been in it. */
+function letGo(conversation: string, held: FeedItem[], sent: FeedItem[], from: number) {
+  const absent = new Set(held.map((card) => card.id)), taken = takenBack.get(conversation) ?? new Map<string, number>();
+  for (const { id } of sent) { absent.delete(id); taken.delete(id); }
+  const cards = st.feeds[conversation] ?? [], gone = new Set(cards.filter((card) => absent.has(card.id) && !READ_WITH_TASKS.has(card.kind) && !(Date.parse(card.at) <= from)));
+  for (const card of gone) taken.set(card.id, card.causal_epoch ?? 0);
+  takenBack.set(conversation, taken);
+  if (!gone.size) return;
+  feedChars.delete(`after:${conversation}`);
+  set({ feeds: { ...st.feeds, [conversation]: cards.filter((card) => !gone.has(card)) } });
+}
+
 async function readFeedPages(conversation: string, { beforeClear = false, signal, main = false }: {
   beforeClear?: boolean; signal?: AbortSignal; main?: boolean;
 } = {}) {
@@ -1465,7 +1485,7 @@ async function readFeedPages(conversation: string, { beforeClear = false, signal
   const { assistant, sessions } = getState();
   const session = Object.values(sessions).flat().find((s) => s.session_id === conversation);
   const owner = conversationManager(conversation) ?? session?.manager ?? managerHeaderFor(endpoint);
-  const tail = beforeClear ? undefined : feedReads.get(conversation);
+  const tail = beforeClear || rewritten.has(conversation) ? undefined : feedReads.get(conversation);
   if (!beforeClear && tail === undefined) {
     const roster = currentRoster();
     const onAssistantPage = assistant?.main === conversation || assistant?.conversations?.some((c) => c.session_id === conversation);
@@ -1473,6 +1493,7 @@ async function readFeedPages(conversation: string, { beforeClear = false, signal
       ?? (roster?.managers.length === 1 ? roster.managers[0].id : undefined);
     const tailSize = main || assistant?.main === conversation ? MAIN_FEED_TAIL : FEED_TAIL;
     if (manager && managerOf(roster, manager)?.feed_tail === true && await readFeedTail(conversation, manager, tailSize, epoch)) return;
+    if (rewritten.delete(conversation)) countWholeRead(conversation); // an older manager has no such read: the cards that went stay until the page is loaded again
   }
   const headers = tail ? stampedHeaders(tail.manager) : itemHeaders(owner);
   let last = beforeClear ? undefined : tail?.watermark ?? st.feeds[conversation]?.at(-1)?.at;
@@ -1558,10 +1579,21 @@ function keepTray(conversation: string, tray: ConversationTray) {
 }
 
 async function readFeedTail(conversation: string, manager: string, tailSize: number, epoch: number): Promise<boolean> {
+  const owed = rewritten.delete(conversation); // one asked for from now on is a read of its own
+  const done = { whole: false };
+  try {
+    return await readNewestCards(conversation, manager, tailSize, epoch, done);
+  } finally {
+    if (owed && !done.whole && canApplyFeed(conversation, conversationDeletionScope(), epoch)) rewritten.add(conversation);
+  }
+}
+
+async function readNewestCards(conversation: string, manager: string, tailSize: number, epoch: number, done: { whole: boolean }): Promise<boolean> {
   const scope = conversationDeletionScope();
   const readingAt = feedRevision;
   const endpoint = feedEndpoint(conversation);
   const headers = stampedHeaders(manager);
+  const held = st.feeds[conversation] ?? [];
   const first = await api<FeedPage>(`${endpoint}?tail=${tailSize}&plans=ref`, { headers });
   if (!canApplyFeed(conversation, scope, epoch)) return true;
   if (!first.watermark) return false; // the manager may have rolled back since the roster was read
@@ -1595,9 +1627,12 @@ async function readFeedTail(conversation: string, manager: string, tailSize: num
     }
     cursor = page.pending_cursor;
   }
+  done.whole = true;
+  countWholeRead(conversation); // before its cards are shown: who waits for it looks then
   const oldest = first.items?.[0]?.at;
   feedReads.set(conversation, { manager, watermark: first.watermark, older: first.older_cursor, oldest: oldest ? Date.parse(oldest) : undefined });
   applyFeedPage(conversation, { ...first, items, plans, task_cards: taskCards, pending_plan_ids: hasPendingIDs ? [...pendingIDs] : undefined }, readingAt, manager);
+  letGo(conversation, held, items, first.older_cursor && oldest ? Date.parse(oldest) : -Infinity);
   return true;
 }
 
@@ -1650,7 +1685,7 @@ export async function loadToday(conversation: string) {
   todayAsked.set(conversation, ticket);
   try {
     const res = await api<{ item: FeedItem }>(`/assistant/conversations/${enc(conversation)}/today`, { method: "POST" });
-    if (epoch === feedEpoch && res.item) received([res.item]);
+    if (epoch === feedEpoch && res.item) arrived([res.item]);
   } catch {
     if (todayAsked.get(conversation) === ticket) todayAsked.delete(conversation);
   }
@@ -1663,7 +1698,7 @@ onHubEvent("assistant_feed", (m) => {
   const it = m.item as FeedItem | undefined;
   if (it) {
     draftOwners.set(it, typeof m.manager === "string" ? m.manager : BUILTIN_MANAGER);
-    received([it]);
+    arrived([it]);
   }
 });
 const reconnectFeeds = new Map<string, number>();
@@ -1832,13 +1867,13 @@ export function draftHeaders(card: FeedItem, fallback?: string): Record<string, 
 
 export function markDraftSent(card: FeedItem, text: string) {
   const latest = currentCard(card);
-  if (!cardSent(latest)) received([{ ...latest, body: { ...latest.body, sent_at: new Date().toISOString(), sent: text } }]);
+  if (!cardSent(latest)) arrived([{ ...latest, body: { ...latest.body, sent_at: new Date().toISOString(), sent: text } }]);
 }
 
 export function applyDraftReceipt(card: FeedItem, beforeBody: FeedItem["body"], item: FeedItem, owner: string) {
   if (!sameValue(currentCard(card).body, beforeBody)) return;
   draftOwners.set(item, owner);
-  received([item]);
+  arrived([item]);
 }
 
 export function later(itemId: string, deferred = true) {
@@ -2125,6 +2160,11 @@ function legacyDisplayLines(lines: ChatLine[], feed: readonly FeedItem[]): Displ
   return result;
 }
 
+/** Whether a card says which row of the transcript it belongs after. Its counter alone (causal_seq) gives it no place: a
+ *  hub counts every card, and few that the chat draws name a row; no task or plan card does. A card that names none stands
+ *  where its time puts it and is never held. */
+const namesItsRow = (item: FeedItem): boolean => Boolean(item.after_item_id);
+
 function causalDisplayLines(
   lines: ChatLine[],
   causalCards: readonly FeedItem[],
@@ -2212,21 +2252,24 @@ function causalDisplayLines(
 /** The chat's lines with the feed among them (each item at the end of the exchange it happened in), each exchange's
  *  quick results after it, and a day line over the first line of each day. `from`: while older transcript pages are
  *  not loaded yet, the time of the oldest loaded item. Older feed items wait for the transcript page that covers them.
- *  With U7 causal fields active the same projection resolves anchors, holds unanchored/missing-anchor cards and orders
- *  one causal timeline; older hubs keep the wall-clock merge without fabricated anchors. */
+ *  Cards that name their row are placed by the U7 projection, which holds one until that row is loaded; all others keep
+ *  the wall-clock merge, without fabricated anchors. */
 export function displayLines(lines: ChatLine[], all: FeedItem[], from?: number, options?: DisplayLinesOptions): DisplayLine[] {
   // the hand-offs the task cards take in are drawn there, not among the lines (#1542); how a task goes on is its row (#8237)
   const rewind = options?.branchRewind;
   const baseDrawn = drawnFeed(shownFeed(all));
   const keptDrawn = rewind ? baseDrawn.filter((card) => !feedCardRetiredByBranchRewind(card, rewind)) : baseDrawn;
   const drawn = rewind?.replacementCards?.length ? mergeInto(keptDrawn, [...rewind.replacementCards]) : keptDrawn;
-  const causalActive = options?.causalFields ?? drawn.some((item) => u7HasCausalFields(item));
+  const causalActive = options?.causalFields ?? drawn.some(namesItsRow);
   if (!causalActive) {
     const feed = drawn.filter((item) => from === undefined || !(Date.parse(item.at) < from));
-    return withDays(legacyDisplayLines(lines, feed));
+    // rows from before a clear stay out with any card the hub counts, not only with one that names its row
+    const floor = drawn.some((item) => u7HasCausalFields(item)) ? options?.clearFloor ?? 0 : 0;
+    const kept = floor > 0 ? buildCausalLineEntries(lines, options?.items).filter(({ entry }) => u7EffectiveCausalSeq(entry) >= floor).map(({ line }) => line) : lines;
+    return withDays(legacyDisplayLines(kept, feed));
   }
-  const causalCards = drawn.filter((item) => u7HasCausalFields(item));
-  const legacyCards = drawn.filter((item) => !u7HasCausalFields(item) && (from === undefined || !(Date.parse(item.at) < from)));
+  const causalCards = drawn.filter(namesItsRow);
+  const legacyCards = drawn.filter((item) => !namesItsRow(item) && (from === undefined || !(Date.parse(item.at) < from)));
   return withDays(causalDisplayLines(lines, causalCards, legacyCards, options));
 }
 
@@ -2283,7 +2326,7 @@ onConversationDeleted((_mid, sid) => {
   delete beforeClearFeeds[sid]; clearFloors.delete(sid); clearFloorSeqs.delete(sid);
   clearFences.delete(sid); clearFenceProvisional.delete(sid); causalHighWater.delete(sid); causalGenerations.delete(sid);
   feedBranchRewinds.delete(sid); branchRewriteBumps.delete(sid); settledFallbacks.delete(sid); clearBoundaries.delete(sid);
-  feedReads.delete(sid);
+  feedReads.delete(sid); rewritten.delete(sid); wholeReadCounts.delete(sid); takenBack.delete(sid);
   again.delete(sid); todayAsked.delete(sid);
   feedChars.delete(`after:${sid}`); feedChars.delete(`before:${sid}`);
   for (const key of itemRevisions.keys()) if (key.startsWith(`${sid}/`)) itemRevisions.delete(key);
@@ -2297,7 +2340,7 @@ onConversationDeleted((_mid, sid) => {
 
 function resetFeedState() {
   st = emptyFeedState();
-  for (const memory of [feedReads, clearFloors, clearFloorSeqs, clearFences, clearFenceProvisional, causalHighWater, causalGenerations, feedBranchRewinds, branchRewriteBumps, settledFallbacks, clearBoundaries, feedChars, itemRevisions, planRevisions, loading, again, todayAsked, reconnectFeeds]) memory.clear();
+  for (const memory of [feedReads, rewritten, wholeReadCounts, takenBack, clearFloors, clearFloorSeqs, clearFences, clearFenceProvisional, causalHighWater, causalGenerations, feedBranchRewinds, branchRewriteBumps, settledFallbacks, clearBoundaries, feedChars, itemRevisions, planRevisions, loading, again, todayAsked, reconnectFeeds]) memory.clear();
   feedMounts = new MountReferences();
   draftOwners = new WeakMap();
   feedEpoch++;

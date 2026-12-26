@@ -8440,8 +8440,10 @@ resume replays the stored frame unchanged, and non-resume catch-up rereads the s
 duplicates, pagination and reconnect converge on one server-assigned sequence and one epoch for every feed ID.
 `after_item_id` anchors a card to the turn or item that caused it; a card anchored to the turn's user item renders
 after the assistant reply of that turn and before the next user item (`U7-CAUSAL-PRECEDENCE`). Cards whose anchor is
-not in the loaded transcript window stay held until the page that contains it arrives (`U7-ANCHOR-RESOLUTION`);
-unanchored or legacy cards use the deterministic settled fallback (`U7-SETTLED-LIVENESS`).
+not in the loaded transcript window stay held until the page that contains it arrives (`U7-ANCHOR-RESOLUTION`), or
+until the transcript has settled with nothing left to load (`U7-SETTLED-LIVENESS`). Few cards that a chat draws
+name an item: notices about a turn do, task and plan cards do not. A card without an anchor keeps its place by its time,
+like a legacy one, whether or not it carries `causal_seq`; a client neither holds it nor moves it after a newer message.
 
 #### Clear floor and branch rewind for the feed
 
@@ -8465,6 +8467,15 @@ the rewritten tail) across the conversation's complete feed history, without a 5
 those cards from active feed reads and catch-up logs, so a retracted card is never resurrected by reconnect,
 pagination or a stale replay. A replacement card written after the rewind carries the newer `causal_epoch` and starts
 with fresh resolution state.
+
+Which cards a chat has after a rewind or a clear is the server's to say; no event names the cards that went. A client
+does not infer them from rows that disappear, which also happens when a newer page replaces older rows, and does not
+count generations by itself. When the transcript was rewritten (another `history`, or its last row is gone) it reads the
+newest feed page again and drops the cards in that window that are not in the answer; receipts, reports and reviews are
+not part of that page. The server archives a rewind's
+cards only after the rows changed, so a client reads once more a little later, and holds a card that names a row that
+went until then. Cards that arrive outside a feed read are not sorted by the fence: an older card that
+changed is broadcast again, and the client goes by its `at` against `clear_floor_at`.
 
 ## MCP tools (`personad mcp`)
 
