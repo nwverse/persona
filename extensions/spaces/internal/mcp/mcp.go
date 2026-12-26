@@ -24,7 +24,7 @@ import (
 const (
 	protocolVersion = "2025-06-18"
 	serverName      = "spaces"
-	serverVersion   = "0.7.0" // equal to the manifest version; TestServerVersionMatchesManifest holds it there
+	serverVersion   = "0.8.0" // equal to the manifest version; TestServerVersionMatchesManifest holds it there
 )
 
 // JSON-RPC 2.0 error codes.
