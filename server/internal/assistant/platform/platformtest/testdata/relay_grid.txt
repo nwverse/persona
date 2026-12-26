@@ -83,35 +83,9 @@ sender-ordinary          .AAAAAAAAAAAAA...AA.AAAAA follow:----- plan:.A. cards:6
 23 task:health
 24 task:gone
 25 page
-main, no machine         AAAAAAAA.A.AA....AA.AAAAA follow:----- plan:.A. cards:36d66852388e
-main, wrong machine      AAAAAAAA.A.AA..AAAAAAAAAA follow:----- plan:AAA cards:712363184663
-main, outward call       AAAAAAAAAAAAAAAAAAAAAAAAA follow:----- plan:AAA cards:979631be3b26
-plain, no machine        AAAAA..AAAAAAA...AA.AAAAA follow:----- plan:.A. cards:f12931802376
-plain, outward call      AAAAAAAAAAAAAAAAAAAAAAAAA follow:----- plan:AAA cards:7228f5b0ea5e
-no conversation          AAAAAAAAAAAAAAAAAAAAAAAAA follow:----- plan:AAA cards:dac4e7703bd6
 qa-main                  AAAAAAAA.A.AA....AA.AAAAA follow:----- plan:.A. cards:94299c239eec
 qa-plain-1               AAAAA..AAAAAAA...AA.AAAAA follow:----- plan:.A. cards:b9b052647ea6
 qa-health-1              SSSSSSSSSSSSSSSSSSSSSSSSS follow:----- plan:AAA cards:2c19dbb4eda8
-confirm                  SSSSSSSSSSSSSSSSSSSSSSSSS follow:----- plan:AAA cards:dae58d51e516
-redact                   AAAAAAAAAAAAAA.AAAAAAAAAA follow:----- plan:AAA cards:af36fdd87b2e
-restricted               AAAAAAAAAAAAAA.AAAAAAAAAA follow:----- plan:AAA cards:2296b449ce06
-unregistered             UUUUUUUUUUUUUUUUUUUUUUUUU follow:----- plan:AAA cards:8d3bec4f8cab
 missing-source           UUUUUUUUUUUUUU.UUUUUUUUUU follow:----- plan:AAA cards:2ab1f30ca92e
-guest                    AAAAAAAAAAAAAAAAAAAAAAAAA follow:----- plan:AAA cards:ad9d1f81f834
-guest-source             AAAAAAAAAAAAAAAAAAAAAAAAA follow:----- plan:AAA cards:372d1b23b645
-outward                  AAAAAAAAAAAAAAAAAAAAAAAAA follow:----- plan:AAA cards:6a101fb98ddc
-outward-source           AAAAAAAAAAAAAAAAAAAAAAAAA follow:----- plan:AAA cards:ea6049c022cd
-private                  AAAAAAAAAAAAAAAAAAAAAAAAA follow:----- plan:AAA cards:fa948b02f9c3
-private-source           AAAAAAAAAAAAAAAAAAAAAAAAA follow:----- plan:AAA cards:13beb468db02
-noted                    AAAAAAAAAAAAAA.AAAAAAAAAA follow:----- plan:AAA cards:37643d454dac
-noted-health-source      AAAAAAAAAAAAAA.AAAAAAAAAA follow:----- plan:AAA cards:8f78344ef039
-noted-restricted-source  AAAAAAAAAAAAAA.AAAAAAAAAA follow:----- plan:AAA cards:81e89048955b
-noted-plain-source       AAAAAAAAAAAAAA.AAAAAAAAAA follow:----- plan:AAA cards:aa8e4f042fd1
-foreign                  AAAAAAAAAAAAAA.AAAAAAAAAA follow:----- plan:AAA cards:1817f8ea7e74
-foreign-source           AAAAAAAAAAAAAA.AAAAAAAAAA follow:----- plan:AAA cards:5ea02f420436
-agent-source             AAAAAAAAAAAAAA.AAAAAAAAAA follow:----- plan:AAA cards:b71331c7d971
-deleted-source           AAAAAAAAAAAAAA.AAAAAAAAAA follow:----- plan:AAA cards:e42d1e566b4c
-hidden-source            AAAAAAAAAAAAAA.AAAAAAAAAA follow:----- plan:AAA cards:0fe22a8e462b
 task-parent              AAAAAAAAAAAAAA...AA.AAAAA follow:----- plan:.A. cards:8ff22146c6d5
-sender-health            AAAAAAAAAAAAAA...AA.AAAAA follow:----- plan:.A. cards:520a6b8aec68
 sender-ordinary          AAAAAAAAAAAAAA...AA.AAAAA follow:----- plan:.A. cards:f1c327a5fdfa

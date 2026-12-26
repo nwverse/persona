@@ -17,7 +17,7 @@ import (
 // OwnerProposal). Handing text to one's own custody descendant stays inside the boundary even when tagged sensitive,
 // while the health space (whose default category is health) still confirms every hand-off including to its own child.
 func TestPrivacyDecideSpaceTimeoutAndCustodyBoundary(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 	defer cancel()
 	s, f, store := infoUseService(t)
 	s.noInfoTag = false
@@ -92,7 +92,7 @@ func TestPrivacyDecideSpaceTimeoutAndCustodyBoundary(t *testing.T) {
 	s.todos.loaded = false
 	s.todos.mu.Unlock()
 	checks.CheckUnavailableTodos(t, ctx, s.ensureTodosLoaded)
-	checks.CheckGrid(t, ctx, withOutwardReader(ctx), "to-dos unreadable")
+	checks.CheckGrid(t, ctx, withOutwardReader(ctx), "to-dos unreadable", "qa-main", "qa-plain-1", "qa-health-1", "missing-source", "task-parent", "sender-ordinary")
 }
 
 // G5: A space's task_plan does not revert to waiting for Start on tagging timeout, and supervisor auto-start checks

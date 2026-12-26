@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -92,9 +93,9 @@ func gridRows() []gridRow {
 	return rows
 }
 
-// CheckGrid runs every caller of gridRows against every destination and compares the table called facts with the
-// recorded one. Nothing is sent: a card that comes up is declined.
-func (c OutboundChecks) CheckGrid(t *testing.T, ctx, outwardCtx context.Context, facts string) {
+// CheckGrid runs every caller of gridRows, or only those named, against every destination and compares the table called
+// facts with the recorded one. Nothing is sent: a card that comes up is declined.
+func (c OutboundChecks) CheckGrid(t *testing.T, ctx, outwardCtx context.Context, facts string, only ...string) {
 	t.Helper()
 	t.Run("grid "+facts, func(t *testing.T) {
 		var got strings.Builder
@@ -103,6 +104,9 @@ func (c OutboundChecks) CheckGrid(t *testing.T, ctx, outwardCtx context.Context,
 			fmt.Fprintf(&got, "%d %s\n", i+1, col.name)
 		}
 		for _, row := range gridRows() {
+			if len(only) > 0 && !slices.Contains(only, row.name) {
+				continue
+			}
 			call := ctx
 			if row.outward {
 				call = outwardCtx
