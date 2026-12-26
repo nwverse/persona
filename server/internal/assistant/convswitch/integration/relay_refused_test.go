@@ -165,17 +165,23 @@ func TestMessageAfterOneRefusedForGood(t *testing.T) {
 }
 
 // The owner puts it right and types in the conversation, and what waits goes in with the first result of a tool. That is the
-// end of the hold too: the sender hears that its message went in, and of the next hold both are told anew.
+// end of the hold too: each sender hears that its message went in, and of the next hold the sender and the owner are told anew.
 func TestHeldMessageGoesInWithTheResultOfATool(t *testing.T) {
 	r := newRelayRig(t, "claude", "claude", nil, "")
 	refused := func() int { return r.hub.refused("active") }
 	r.hub.refuses("active", "node_outdated")
 	r.relay(t, "words for chat")
+	r.relayFrom(t, "peer", "chat", "a question of peer")
 	r.again(t, time.Minute, refused)
-	r.settle(t, "both are told", func() bool { toSender, told := r.hub.sentTo("main-chat"); return len(toSender) == 1 && told == 1 })
+	r.settle(t, "all are told", func() bool {
+		r.later(t, 0)
+		toSender, told := r.hub.sentTo("main-chat")
+		toPeer, _ := r.hub.sentTo("peer-active")
+		return len(toSender) == 1 && len(toPeer) == 1 && told == 1
+	})
 
 	r.status(proto.StatusWorking)
-	if block := r.pull(t, "active"); !strings.Contains(block, "words for chat") {
+	if block := r.pull(t, "active"); !strings.Contains(block, "words for chat") || !strings.Contains(block, "a question of peer") {
 		t.Fatalf("with the result of a tool comes %q", block)
 	}
 	r.relay(t, "more words for chat")
@@ -189,6 +195,12 @@ func TestHeldMessageGoesInWithTheResultOfATool(t *testing.T) {
 	if text := toSender[1].Text; !strings.Contains(text, "takes messages again") || !strings.Contains(text, "has not been delivered yet") {
 		t.Fatalf("the sender reads %q", text)
 	}
+	r.relayFrom(t, "main-chat", "peer", "words for its sender")
+	r.settle(t, "the other sender hears that its message went in", func() bool {
+		r.later(t, 0)
+		toPeer, _ := r.hub.sentTo("peer-active")
+		return len(toPeer) == 2 && strings.Contains(toPeer[1].Text, "takes messages again")
+	})
 }
 
 // The answer of conversation_send says that the message waits, so its sender is not told once more, also after a restart, nor

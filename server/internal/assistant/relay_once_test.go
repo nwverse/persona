@@ -912,11 +912,11 @@ func TestSuccessfulRelayRemovalRejectsUncoveredSupervisionSignals(t *testing.T) 
 	r.st.Queue["conv1"][0].Withdrawn = true
 	r.st.Queue["conv1"][0].Signals = encodeDigestSignals([]superviseSignal{newSignal})
 	r.st.SupervisePending = map[string]superviseSignal{newSignal.id(): newSignal}
-	_, replay, _, _ := s.retireRelayHeadLocked("conv1", sent, true, false)
+	taken, replay, _, err := s.retireRelayHeadLocked("conv1", sent, true, false)
 	queued := len(r.st.Queue["conv1"])
 	retained := r.st.SupervisePending[newSignal.id()]
 	r.mu.Unlock()
-	if len(replay) != 0 || queued != 1 || retained.Key != newSignal.Key {
+	if taken || err != nil || len(replay) != 0 || queued != 1 || retained.Key != newSignal.Key {
 		t.Fatalf("an uncovered new signal was acknowledged: replay=%+v queued=%d retained=%+v", replay, queued, retained)
 	}
 }

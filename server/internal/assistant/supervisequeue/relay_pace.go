@@ -457,7 +457,8 @@ func (h *HeldQueues) ended(conv string, err error, failure int, queuedAt, now ti
 
 // Took notes that conv took message id of queue: what held it is over. told are the conversations to tell so: they were told
 // that their messages wait, and none of those that were refused still does. When each message waits out its own refusal, what
-// is known of the others stays.
+// is known of the others stays. Who has nothing in queue is not told: its message may be the next to go in with the same result
+// of a tool, or gone (Left).
 func Took[M any](h *HeldQueues, conv, id string, queue []M, sentBy func(M) Sender, supervision bool) (told []string, changed bool) {
 	before, clock := (*h.notified)[conv], h.setup.clocks[conv]
 	waiting, still, others := map[string]bool{}, map[string]bool{}, false // senders of any message there, of a refused one
@@ -480,8 +481,8 @@ func Took[M any](h *HeldQueues, conv, id string, queue []M, sentBy func(M) Sende
 	for _, mark := range before {
 		from, isTold := toldSender(mark)
 		switch {
-		case isTold && !still[from]:
-			if waiting[from] && !slices.Contains(told, from) {
+		case isTold && waiting[from] && !still[from]:
+			if !slices.Contains(told, from) {
 				told = append(told, from)
 			}
 		case isTold || others && mark != assistantwire.CodeSupervisionModelIncompatible:

@@ -516,6 +516,22 @@ func TestAnsweredSenderIsNotToldAgain(t *testing.T) {
 	}
 }
 
+// Two messages that go in with one result of a tool are both off the queue before the first of them is noted.
+func TestTwoSendersHearOfOneResult(t *testing.T) {
+	now := time.Date(2026, 12, 26, 0, 0, 0, 0, time.UTC)
+	batch := []queuedMessage{{id: "1", from: "lead", tool: "conversation_send", queued: now}, {id: "2", from: "other", tool: "conversation_send", queued: now}}
+	h := &hub{queues: map[string][]queuedMessage{"chat": batch}}
+	h.fail("chat", "box", "1", "launcher_missing", now)
+	for _, m := range batch {
+		if told, _ := supervisequeue.Took(h.holds(), "chat", m.id, []queuedMessage{m}, queuedMessage.sentBy, false); !slices.Equal(told, []string{m.from}) {
+			t.Fatalf("message %s went in, told %v", m.id, told)
+		}
+	}
+	if len(h.notified) != 0 {
+		t.Fatalf("left %v", h.notified)
+	}
+}
+
 // What an earlier version told the owner of, by the code alone, is not told again after an update.
 func TestNoticeOfAnEarlierVersionCounts(t *testing.T) {
 	now := time.Date(2026, 12, 26, 0, 0, 0, 0, time.UTC)
