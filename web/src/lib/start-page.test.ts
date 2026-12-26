@@ -453,11 +453,32 @@ describe("a hub without the route", () => {
   });
 
   it("maps legacy saved 'health' start page to standalone p:health/home and waits for extension places", async () => {
-    const { startRoute, startPageGone } = await import("./start-page");
+    const { resolveStartPageKey, startRoute, startPageGone } = await import("./start-page");
     expect(startRoute("health")).toEqual({ name: "extension", extension: "health", ui: "home" });
+    expect(resolveStartPageKey("health", (k) => k === "p:health/home")).toBe("p:health/home");
+    expect(resolveStartPageKey("health", () => false)).toBe("health");
     expect(startPageGone("health", false, { extensions: false, board: true, starred: true })).toBeUndefined();
     expect(startPageGone("health", false, { extensions: true, board: true, starred: true })).toBe(true);
     expect(startPageGone("health", true, { extensions: true, board: true, starred: true })).toBe(false);
+  });
+
+  it("clears legacy 'health' omission when restoring 'p:health/home' via patchSidebarVisibility", async () => {
+    const client = await load();
+    hub = { sidebar_omitted: ["health"] };
+    await client.hello({ features: ["navigation_sidebar_visibility_v1"] });
+    const ops: Array<{ op: string; page: string }> = [];
+    vi.mocked(fetch).mockImplementation(async (_url, init) => {
+      const body = JSON.parse(String((init as RequestInit).body)) as { op: string; page: string };
+      ops.push(body);
+      return Response.json({ sidebar_omitted: body.page === "health" ? [] : ["health"] });
+    });
+    expect(await client.patchSidebarVisibility("restore_page", "p:health/home")).toBe("saved");
+    expect(ops).toEqual([
+      { op: "restore_page", page: "p:health/home" },
+      { op: "restore_page", page: "health" },
+    ]);
+    const { getSidebarOmitted } = await import("./sidebar-pages");
+    expect([...getSidebarOmitted()]).toEqual([]);
   });
 });
 

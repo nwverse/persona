@@ -28,6 +28,12 @@ import (
 //go:embed migrations/hub/*.sql migrations/manager/*.sql
 var migrations embed.FS
 
+// controlledMigrations are the SQL files of the controlled steps. They stay out of migrations, which every start runs;
+// the table lists (tablesOfSet) read both.
+//
+//go:embed migrations/*/controlled/*.sql
+var controlledMigrations embed.FS
+
 // Sets says which migrations a database gets (and so which side's tables it has).
 type Sets uint8
 
