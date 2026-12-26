@@ -4,7 +4,7 @@ import { cardsBack, cardsTaken, rowsTakenBack } from "./feed-rewind";
 import type { Item } from "./types";
 
 const at = (minute: number) => new Date(Date.UTC(2026, 10, 1, 8, minute)).toISOString();
-const row = (n: number, over: Partial<Item> = {}): Item => ({ id: `r${n}`, seq: n, role: "user", kind: "text", text: "", ts: at(n), ...over } as Item);
+const row = (n: number, over: Partial<Item> = {}): Item => ({ id: `r${n}`, seq: n, role: "user", kind: "text", text: `Message ${n}`, ts: at(n * 2), ...over } as Item);
 const rows = (...ns: number[]) => ns.map((n) => row(n));
 const taken = (before: Item[], now: Item[], history = ["h", "h"], hasMore = true) => [...rowsTakenBack({ history: history[0], items: before }, { history: history[1], items: now, hasMore })].join(" ");
 const card = (id: string, after?: string, turn?: string) => ({ id, conversation: "c", at: "", kind: "notice", after_item_id: after, turn_id: turn } as FeedItem);
@@ -34,7 +34,7 @@ describe("the rows a change took back", () => {
   });
 
   it("knows the rows of a rewritten history by their times, whatever their numbers", () => {
-    const renumbered = (...ns: number[]) => ns.map((n) => row(n + 1, { ts: at(n) }));
+    const renumbered = (...ns: number[]) => ns.map((n) => ({ ...row(n), id: `r${n + 1}`, seq: n + 1 }));
     expect(taken(rows(1, 2, 3, 4), renumbered(1, 2, 3, 4), ["h", "h2"])).toBe("");
     expect(taken(rows(1, 2, 3, 4), renumbered(3, 4, 5), ["h", "h2"])).toBe("");
     expect(taken(rows(1, 2, 3, 4), renumbered(1, 2), ["h", "h2"])).toBe("r3 r4");
@@ -42,13 +42,37 @@ describe("the rows a change took back", () => {
   });
 
   it("does not take steps for cut that are folded now", () => {
-    const fold = row(2, { kind: "fold", fold: { items: 2, tools: 2, thoughts: 0, through_seq: 3, until: at(3) } });
+    const fold = row(2, { kind: "fold", fold: { items: 2, tools: 2, thoughts: 0, through_seq: 3, until: at(6) } });
     for (const token of ["h", "h2"]) {
       expect(taken(rows(1, 2, 3), [row(1), fold], ["h", token])).toBe("");
       expect(taken(rows(1, 2, 3, 4), [row(1), fold], ["h", token])).toBe("r4");
     }
     // the turn written after a rewind has the old numbers, not the old times
-    expect(taken(rows(1, 2, 3), [row(1), { ...fold, ts: at(8), fold: { ...fold.fold!, until: at(9) } }], ["h", "h2"])).toBe("r2 r3");
+    expect(taken(rows(1, 2, 3), [row(1), { ...fold, ts: at(16), fold: { ...fold.fold!, until: at(18) } }], ["h", "h2"])).toBe("r2 r3");
+  });
+
+  // One turn: the message, two steps and the reply, as they come live and as the Agent records them.
+  const turn = (n: number, form = "live", over: Partial<Item> = {}): Item[] => ["", "use", "out", "reply"].map((part, i) => row(n * 10 + i, {
+    id: `${form}-${n}${part}`, text: part || `Message ${n}`, role: part === "use" || part === "reply" ? "assistant" : "user", kind: part === "out" ? "tool_result" : part === "use" ? "tool_use" : "text", ts: at(n * 5), ...over }));
+
+  it("knows a turn that is recorded with other ids, numbers and times", () => {
+    const live = [...turn(1), ...turn(2)], recorded = turn(2, "rec", { ts: at(2 * 5 + 1) });
+    for (const token of ["h", "h2"]) {
+      expect(taken(live, [...turn(1), ...recorded], ["h", token])).toBe("");
+      expect(taken(live, [...turn(1), turn(2)[0], ...recorded.slice(1)], ["h", token]), "its message as it was").toBe("");
+      expect(taken(live, [...turn(1), ...recorded, ...turn(3)], ["h", token]), "and the next turn").toBe("");
+      expect(taken(live.slice(4), recorded, ["h", token]), "the only turn on the page").toBe("");
+      expect(taken([...live, ...turn(3)], [...turn(1), ...recorded], ["h", token]), "the turn after it was cut").toBe("live-3 live-3use live-3out live-3reply");
+    }
+    const sent = (id: string, form: string, over: Partial<Item> = {}) => row(30, { id: `${form}-4`, text: "Go on", client_msg_id: id, ...over });
+    expect(taken([row(1), sent("m1", "live")], [row(1), sent("m1", "rec", { ts: at(400) })])).toBe("");
+    expect(taken([row(1), sent("m1", "live")], [row(1), sent("m2", "rec")]), "the same words, sent again").toBe("live-4");
+    expect(taken([row(1), row(2, { text: "Go on" })], [row(1), row(9, { text: "Go on" })]), "the same words, later").toBe("r2");
+  });
+
+  it("takes the end of a turn that was cut in the middle", () => {
+    expect(taken([...turn(1), ...turn(2)], [...turn(1), ...turn(2).slice(0, 3)])).toBe("live-2reply");
+    expect(taken([...turn(1), ...turn(2)], [...turn(1), ...turn(2).slice(0, 3), ...turn(3)])).toBe("live-2reply");
   });
 
   // Any window of a chat that only goes on, folds and all, against any later window of it; then any cut.

@@ -206,6 +206,20 @@ describe("ChatView U7 branch rewind", () => {
     expect(cardsShown()).toEqual([1, 2, 3, 4]);
   });
 
+  // Every turn of the main chat ends so: the Agent's record gives the live rows other ids, numbers and times.
+  it("keeps the card of a turn that is recorded in other rows, and does not read the feed again for it", async () => {
+    const sid = "recorded";
+    const live = [turn(5), { ...turn(6), id: "live-reply", role: "assistant", text: "The answer" } as Item];
+    await open(sid, [...turns(1, 4), ...live], [1, 2, 3, 4, 5].map((n) => cardOf(sid, n)));
+    const reads = () => feedMock.loadFeedCalls.filter((call) => call.conversation === sid).length;
+    const before = reads();
+    const recorded = live.map((item) => ({ ...item, id: `rec-${item.id}`, seq: item.seq + 3, ts: new Date(Date.parse(item.ts!) + 2_000).toISOString() }));
+    await change({ items: [...turns(1, 4), ...recorded], history: "h2", replaceEpoch: 1, hasMore: false });
+    expect(reads()).toBe(before);
+    expect(kept(sid)).toBe("c1 c2 c3 c4 c5");
+    expect(cardsShown()).toEqual([1, 2, 3, 4, 5]);
+  });
+
   it("gives a card back with its turn, after a rewritten history and after a rewind that did not happen", async () => {
     const sid = "back";
     await open(sid, turns(1, 4), [1, 2, 3, 4].map((n) => cardOf(sid, n)));
