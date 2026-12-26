@@ -228,6 +228,10 @@ func (n *Node) refreshHostInventoryWithFailures(ctx context.Context, strict bool
 			if o.err != nil && !errors.Is(o.err, host.ErrNotRunning) {
 				return fmt.Errorf("incomplete host inventory %s: %w", o.kind, o.err)
 			}
+			// herdr says that no server runs also when only its socket file is gone: the claude in its pane tells.
+			if o.kind == host.Herdr && o.err != nil && len(n.drivenAgentsWhileDown(o.kind)) > 0 {
+				return fmt.Errorf("incomplete host inventory %s: a claude runs in its terminals, but: %v", o.kind, o.err)
+			}
 			if proof != nil && slices.ContainsFunc(o.agents, nodekit.TerminalBlocksSwitch) {
 				return fmt.Errorf("terminal host %s has active or uncertain work", o.kind)
 			}
