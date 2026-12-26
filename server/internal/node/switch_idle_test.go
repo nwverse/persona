@@ -1,6 +1,8 @@
 package node
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -9,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -57,30 +60,75 @@ func TestSwitchIgnoresOnlyQuiescentPackageOnlyConnections(t *testing.T) {
 	}
 }
 
-// A computer whose herdr is not running has no terminals and can say it is idle. herdr gives the same answer when only
-// its socket file is gone: then a claude still runs in one of its panes, and the computer cannot say so.
+// agentsHost is a terminal host with the agents given, or an error for its answer.
+type agentsHost struct {
+	inventoryHost
+	agents []host.Agent
+}
+
+func (h *agentsHost) Snapshot(context.Context) (*host.Layout, error) {
+	return &host.Layout{Agents: h.agents, Panes: h.agents}, h.snapshotErr
+}
+
+func (h *agentsHost) SnapshotForUpdate(ctx context.Context) (*host.Layout, error) {
+	return h.Snapshot(ctx)
+}
+
+func noHerdrServer() *agentsHost {
+	err := host.Mark(errors.New("server_not_running"), classic.ErrNoServer)
+	return &agentsHost{inventoryHost: inventoryHost{bareHost: bareHost{kind: host.Herdr}, snapshotErr: err, listErr: err}}
+}
+
+// idleCheckNode is a node with nothing going on and the terminal hosts hs.
+func idleCheckNode(t *testing.T, hs ...host.Host) (n *Node, cwd string) {
+	t.Helper()
+	n, _, cwd = codexHistoryNode(t)
+	n.hosts = host.NewRegistry(hs...)
+	n.stateReady = make(chan struct{})
+	close(n.stateReady)
+	n.runtimes = newRuntimeRegistry()
+	n.eng.botmuxSaid.Store(true)
+	n.resetSignals()
+	return n, cwd
+}
+
+// A computer whose herdr is not running has no herdr terminals and can say it is idle. herdr gives the same answer when
+// only its socket file is gone: then a claude still runs in one of its panes, and the computer cannot say so. Work in
+// any other terminal counts as ever.
 func TestSwitchIdleWithoutAHerdrServer(t *testing.T) {
+	inPane := map[string]string{nodeclient.HerdrPaneEnv: "w1:p1"}
+	inTmux := map[string]string{tmuxEnv: "/tmp/tmux-501/default,1,0"}
+	in := func(kind, pane, status string) *agentsHost {
+		return &agentsHost{inventoryHost: inventoryHost{bareHost: bareHost{kind: kind}}, agents: []host.Agent{claudeIn(pane, sidB, status)}}
+	}
 	for _, tc := range []struct {
-		name, claude string // what Claude Code's own record says of a claude; "" is no claude
-		pane         string // the herdr pane its environment names
-		idle         bool
+		name   string
+		claude string            // what Claude Code's own record says of a claude process; "" is no such process
+		env    map[string]string // the terminal its environment names
+		other  *agentsHost       // the computer's other terminal host
+		idle   bool
 	}{
-		{"nothing runs", "", "", true},
-		{"a claude at work in its pane", "busy", "w1:p1", false},
-		{"a claude waiting in its pane", "waiting", "w1:p1", false},
-		{"a claude at rest in its pane", "idle", "w1:p1", false},
-		{"a claude at rest in a terminal of the user's", "idle", "", true},
-		{"a claude at work in a terminal of the user's", "busy", "", false}, // the session list says so
+		{name: "nothing runs", idle: true},
+		{name: "a claude at work in its pane", claude: "busy", env: inPane},
+		{name: "a claude waiting in its pane", claude: "waiting", env: inPane},
+		{name: "a claude at rest in its pane", claude: "idle", env: inPane},
+		{name: "a claude at rest in a terminal of the user's", claude: "idle", idle: true},
+		{name: "a claude at work in a terminal of the user's", claude: "busy"},
+		{name: "a claude at work in tmux", claude: "busy", env: inTmux},
+		{name: "a claude waiting in tmux", claude: "waiting", env: inTmux},
+		{name: "an agent at rest in herdr-core", other: in(host.HerdrCore, "herdr-core:t1", proto.StatusIdle), idle: true},
+		{name: "an agent at work in herdr-core", other: in(host.HerdrCore, "herdr-core:t1", proto.StatusWorking)},
+		{name: "an agent waiting in herdr-core", other: in(host.HerdrCore, "herdr-core:t1", proto.StatusBlocked)},
+		{name: "an agent at rest in Orca", other: in(host.Orca, orcaPane, proto.StatusIdle), idle: true},
+		{name: "an agent at work in Orca", other: in(host.Orca, orcaPane, proto.StatusWorking)},
+		{name: "an agent waiting in Orca", other: in(host.Orca, orcaPane, proto.StatusBlocked)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			n, _, cwd := codexHistoryNode(t)
-			n.hosts = host.NewRegistry(&inventoryHost{bareHost: bareHost{kind: host.Herdr},
-				snapshotErr: host.ErrNotRunning, listErr: host.ErrNotRunning})
-			n.stateReady = make(chan struct{})
-			close(n.stateReady)
-			n.runtimes = newRuntimeRegistry()
-			n.eng.botmuxSaid.Store(true)
-			n.resetSignals()
+			hs := []host.Host{noHerdrServer()}
+			if tc.other != nil {
+				hs = append(hs, tc.other)
+			}
+			n, cwd := idleCheckNode(t, hs...)
 			if tc.claude != "" {
 				pid := os.Getpid()
 				writeTranscript(t, n.home, cwd, sidA, time.Now(), `{"type":"custom-title","customTitle":"x"}`)
@@ -90,12 +138,28 @@ func TestSwitchIdleWithoutAHerdrServer(t *testing.T) {
 					pid, sidA, cwd, tc.claude, time.Now().UnixMilli()))
 				n.hostAgents = map[string][]host.Agent{host.Herdr: {claudeIn("w1:p1", sidA, proto.StatusIdle)}} // as herdr last said
 			}
-			if tc.pane != "" {
-				paneEnvOfPID = func(int) map[string]string { return map[string]string{nodeclient.HerdrPaneEnv: tc.pane} } // herdrNode puts it back
-			}
+			paneEnvOfPID = func(int) map[string]string { return tc.env } // herdrNode puts it back
 			if got := n.verifySwitchIdle(t.Context()); got != tc.idle {
 				t.Fatalf("idle = %t, want %t", got, tc.idle)
 			}
 		})
+	}
+}
+
+// What cleans up after a session (workspaces, stopped launches, stopped transcripts) keeps refusing while herdr does
+// not run: a wrong "no terminals" there would delete files somebody still works on.
+func TestNoHerdrServerIsNoEvidenceForCleanUp(t *testing.T) {
+	n, cwd := idleCheckNode(t, noHerdrServer())
+	if !n.verifySwitchIdle(t.Context()) {
+		t.Fatal("the idle check does not take it for no terminals")
+	}
+	if err := n.refreshHostInventory(t.Context(), true); !errors.Is(err, classic.ErrNoServer) || errors.Is(err, host.ErrNotRunning) {
+		t.Fatalf("the strict inventory: %v, want it refused with classic.ErrNoServer", err)
+	}
+	if n.workspaceLaunchStopped(t.Context(), cwd, sidA, true) {
+		t.Fatal("a launch was called stopped")
+	}
+	if err := (localWorkspaceHost{n}).Refresh(t.Context()); err == nil {
+		t.Fatal("a workspace removal went on")
 	}
 }

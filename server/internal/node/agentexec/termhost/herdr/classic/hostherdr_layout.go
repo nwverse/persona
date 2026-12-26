@@ -32,22 +32,26 @@ func (h *Host) Snapshot(ctx context.Context) (*host.Layout, error) {
 	return l, nil
 }
 
+// ErrNoServer: herdr says that no server of this computer's runs, or herdr is not installed and nothing listens on its
+// socket. herdr says so also of a server whose socket file is gone.
+var ErrNoServer = errors.New("no herdr server")
+
 // SnapshotStrictAll takes a complete fresh snapshot of the own server and every running named session, failing
 // closed if any running named session is busy, times out, or errors instead of falling back to lastLayout. With no
-// server at all, or no herdr on this computer, it is host.ErrNotRunning, as for herdr-core and Orca: there are no
-// terminals. A server that runs and cannot be asked stays an error of its own.
+// server at all, or no herdr on this computer, the error is ErrNoServer; a server that runs and cannot be asked gives
+// another one. Whether no server means no terminals is the caller's decision: a wrong yes can cost a clean-up files.
 func (h *Host) SnapshotStrictAll(ctx context.Context) (*host.Layout, error) {
 	if h.named == nil {
 		l, err := layoutOf(ctx, h.c, "", true)
 		if h.c.NoServer(ctx, err) {
-			return nil, host.Mark(err, host.ErrNotRunning)
+			return nil, host.Mark(err, ErrNoServer)
 		}
 		return l, err
 	}
 	sessions, err := h.named.switchSessions(ctx)
 	if err != nil {
 		if !h.named.tracked() && h.c.NoServer(ctx, err) {
-			return nil, host.Mark(err, host.ErrNotRunning)
+			return nil, host.Mark(err, ErrNoServer)
 		}
 		return nil, err
 	}
@@ -73,7 +77,7 @@ func (h *Host) SnapshotStrictAll(ctx context.Context) (*host.Layout, error) {
 		return nil, errors.New("herdr: session inventory changed during switch check")
 	}
 	if down && len(sessions) == 0 && ctx.Err() == nil {
-		return nil, host.Mark(err, host.ErrNotRunning)
+		return nil, host.Mark(err, ErrNoServer)
 	}
 	return l, ctx.Err()
 }

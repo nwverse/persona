@@ -62,8 +62,8 @@ func setServer(t testing.TB, dir, name, state string) {
 	}
 }
 
-// "No terminals here" (host.ErrNotRunning) is said exactly when no server runs. A server that runs is either read in
-// full or leaves the whole answer an error, whatever the others say.
+// ErrNoServer is said exactly when no server runs. A server that runs is either read in full or leaves the whole answer
+// another error, whatever the others say. It is never host.ErrNotRunning: that is for the caller to conclude.
 func TestSwitchTellsNoServerFromOneThatCannotBeAsked(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("named Unix sessions")
@@ -114,12 +114,12 @@ func TestSwitchTellsNoServerFromOneThatCannotBeAsked(t *testing.T) {
 		none := installed && own == serverDown && named == 0 || !installed && named == 0
 		switch {
 		case none:
-			if !errors.Is(err, host.ErrNotRunning) {
-				r.Fatalf("no server runs: %v, want host.ErrNotRunning", err)
+			if !errors.Is(err, ErrNoServer) || errors.Is(err, host.ErrNotRunning) {
+				r.Fatalf("no server runs: %v, want only ErrNoServer", err)
 			}
 		case !installed || refuses:
-			if err == nil || errors.Is(err, host.ErrNotRunning) {
-				r.Fatalf("a server that cannot be asked gave %v, want an error that is not host.ErrNotRunning", err)
+			if err == nil || errors.Is(err, ErrNoServer) {
+				r.Fatalf("a server that cannot be asked gave %v, want an error that is not ErrNoServer", err)
 			}
 		default:
 			if err != nil {

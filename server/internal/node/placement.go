@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	light "github.com/nwverse/persona/server/internal/node/agentexec/light"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -224,13 +225,17 @@ func (n *Node) refreshHostInventoryWithFailures(ctx context.Context, strict bool
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		for i := range outs {
+			// Only the idle check (proof) takes "no herdr server" for "no terminals"; what cleans up after a session does
+			// not. A claude in a pane of that herdr says that its server runs and only the socket file is gone.
+			o := &outs[i]
+			if proof != nil && errors.Is(o.err, classic.ErrNoServer) && len(n.drivenAgentsWhileDown(o.kind)) == 0 {
+				o.err = host.Mark(o.err, host.ErrNotRunning)
+			}
+		}
 		for _, o := range outs {
 			if o.err != nil && !errors.Is(o.err, host.ErrNotRunning) {
 				return fmt.Errorf("incomplete host inventory %s: %w", o.kind, o.err)
-			}
-			// herdr says that no server runs also when only its socket file is gone: the claude in its pane tells.
-			if o.kind == host.Herdr && o.err != nil && len(n.drivenAgentsWhileDown(o.kind)) > 0 {
-				return fmt.Errorf("incomplete host inventory %s: a claude runs in its terminals, but: %v", o.kind, o.err)
 			}
 			if proof != nil && slices.ContainsFunc(o.agents, nodekit.TerminalBlocksSwitch) {
 				return fmt.Errorf("terminal host %s has active or uncertain work", o.kind)
