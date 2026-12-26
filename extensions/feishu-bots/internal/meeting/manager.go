@@ -109,10 +109,96 @@ type botIdentity struct {
 }
 
 type transcriptEntry struct {
-	Speaker string
-	Text    string
-	IsChat  bool
-	At      time.Time
+	Speaker       string
+	SpeakerOpenID string
+	Mentions      []store.TranscriptMention
+	Text          string
+	IsChat        bool
+	At            time.Time
+}
+
+// participantDirectory tracks observed participant name -> open_id mappings for
+// one meeting while detecting duplicate-name ambiguity. A name mapped to two or
+// more distinct open_ids is marked ambiguous and excluded from RenderCardMentions
+// so the original @Name text is preserved instead of pinging the wrong person.
+type participantDirectory struct {
+	byName map[string]string
+	ambig  map[string]bool
+}
+
+func newParticipantDirectory() *participantDirectory {
+	return &participantDirectory{
+		byName: map[string]string{},
+		ambig:  map[string]bool{},
+	}
+}
+
+func (d *participantDirectory) record(name, openID, botOpenID string) {
+	if d == nil {
+		return
+	}
+	n := strings.TrimSpace(name)
+	id := strings.TrimSpace(openID)
+	if n == "" || !feishu.ValidOpenID(id) {
+		return
+	}
+	if botOpenID != "" && strings.EqualFold(id, strings.TrimSpace(botOpenID)) {
+		return
+	}
+	if d.ambig[n] {
+		return
+	}
+	if prev, exists := d.byName[n]; exists {
+		if prev != id {
+			delete(d.byName, n)
+			d.ambig[n] = true
+		}
+		return
+	}
+	d.byName[n] = id
+}
+
+func (d *participantDirectory) clone() *participantDirectory {
+	cp := newParticipantDirectory()
+	if d == nil {
+		return cp
+	}
+	for k, v := range d.byName {
+		cp.byName[k] = v
+	}
+	for k, v := range d.ambig {
+		cp.ambig[k] = v
+	}
+	return cp
+}
+
+func (d *participantDirectory) resolvedMap(botOpenID string) map[string]string {
+	if d == nil || len(d.byName) == 0 {
+		return nil
+	}
+	botID := strings.TrimSpace(botOpenID)
+	out := make(map[string]string, len(d.byName))
+	for k, v := range d.byName {
+		if d.ambig[k] || !feishu.ValidOpenID(v) {
+			continue
+		}
+		if botID != "" && strings.EqualFold(v, botID) {
+			continue
+		}
+		out[k] = v
+	}
+	return out
+}
+
+func buildDirectoryFromEntries(entries []transcriptEntry, botOpenID string) *participantDirectory {
+	dir := newParticipantDirectory()
+	for _, e := range entries {
+		dir.record(e.Speaker, e.SpeakerOpenID, botOpenID)
+		for _, mt := range e.Mentions {
+			dir.record(mt.Name, mt.OpenID, botOpenID)
+		}
+	}
+	return dir
 }
 
 type fingerprintRecord struct {
@@ -139,6 +225,7 @@ type activeSession struct {
 	botOpenID              string
 	botAppName             string
 	transcript             []transcriptEntry
+	participants           *participantDirectory
 	seenEventIDs           map[string]time.Time
 	seenFingerprints       map[string]fingerprintRecord
 	sentReplies            []sentEchoRecord
@@ -266,6 +353,13 @@ func (m *Manager) SetBotIdentity(botID, openID, appName string) {
 		sess.mu.Lock()
 		if openID != "" {
 			sess.botOpenID = openID
+			if sess.participants != nil {
+				for name, id := range sess.participants.byName {
+					if strings.EqualFold(id, openID) {
+						delete(sess.participants.byName, name)
+					}
+				}
+			}
 		}
 		if appName != "" {
 			sess.botAppName = appName
@@ -301,7 +395,7 @@ func (m *Manager) JoinByInvite(ctx context.Context, bot store.BotConfig, client 
 	if bot.OwnerOpenID != "" && ev.Inviter.OpenID != "" && ev.Inviter.OpenID != bot.OwnerOpenID {
 		return store.MeetingRecord{}, fmt.Errorf("meeting invite ignored: inviter %s is not owner", ev.Inviter.OpenID)
 	}
-	return m.join(ctx, bot, client, ev.CallID, feishu.ExtractMeetingNo(ev.MeetingNo), "", ev.Topic, ev.MeetingID)
+	return m.join(ctx, bot, client, ev.CallID, feishu.ExtractMeetingNo(ev.MeetingNo), "", ev.Topic, ev.MeetingID, ev.InviterName, ev.Inviter.OpenID)
 }
 
 // JoinByNumber joins a live meeting by 9-digit meeting number (manual MCP tool or calendar auto-join).
@@ -310,10 +404,10 @@ func (m *Manager) JoinByNumber(ctx context.Context, bot store.BotConfig, client 
 	if no == "" {
 		return store.MeetingRecord{}, fmt.Errorf("invalid Feishu meeting number %q (expected 9 digits)", meetingNo)
 	}
-	return m.join(ctx, bot, client, "", no, password, topic, "")
+	return m.join(ctx, bot, client, "", no, password, topic, "", "", "")
 }
 
-func (m *Manager) join(ctx context.Context, bot store.BotConfig, client *feishu.Client, callID, meetingNo, password, topic, hintMeetingID string) (store.MeetingRecord, error) {
+func (m *Manager) join(ctx context.Context, bot store.BotConfig, client *feishu.Client, callID, meetingNo, password, topic, hintMeetingID, inviterName, inviterOpenID string) (store.MeetingRecord, error) {
 	lockKey := meetingNo
 	if lockKey == "" {
 		lockKey = hintMeetingID
@@ -377,6 +471,9 @@ func (m *Manager) join(ctx context.Context, bot store.BotConfig, client *feishu.
 	rec.Status = "active"
 	_ = m.store.SaveMeeting(rec)
 
+	participants := newParticipantDirectory()
+	participants.record(inviterName, inviterOpenID, id.openID)
+
 	sctx, cancel := context.WithCancel(context.Background())
 	sess := &activeSession{
 		record:           rec,
@@ -387,6 +484,7 @@ func (m *Manager) join(ctx context.Context, bot store.BotConfig, client *feishu.
 		meetingNo:        meetingNo,
 		botOpenID:        id.openID,
 		botAppName:       id.appName,
+		participants:     participants,
 		seenEventIDs:     map[string]time.Time{},
 		seenFingerprints: map[string]fingerprintRecord{},
 		lastSavedAt:      rec.JoinedAt,
@@ -474,11 +572,25 @@ func (m *Manager) RecoverActiveMeetings(
 		}
 		entries := make([]transcriptEntry, 0, len(persisted))
 		for _, e := range persisted {
+			speakerOpenID := strings.TrimSpace(e.SpeakerOpenID)
+			if !feishu.ValidOpenID(speakerOpenID) {
+				speakerOpenID = ""
+			}
+			var mentions []store.TranscriptMention
+			for _, mt := range e.Mentions {
+				name := strings.TrimSpace(mt.Name)
+				oid := strings.TrimSpace(mt.OpenID)
+				if name != "" && feishu.ValidOpenID(oid) {
+					mentions = append(mentions, store.TranscriptMention{Name: name, OpenID: oid})
+				}
+			}
 			entries = append(entries, transcriptEntry{
-				Speaker: e.Speaker,
-				Text:    e.Text,
-				IsChat:  e.IsChat,
-				At:      e.At,
+				Speaker:       e.Speaker,
+				SpeakerOpenID: speakerOpenID,
+				Mentions:      mentions,
+				Text:          e.Text,
+				IsChat:        e.IsChat,
+				At:            e.At,
 			})
 		}
 		if len(entries) > rec.LinesCount {
@@ -540,6 +652,7 @@ func (m *Manager) RecoverActiveMeetings(
 			bot:                    bot,
 			meetingNo:              rec.MeetingNo,
 			transcript:             entries,
+			participants:           newParticipantDirectory(),
 			seenEventIDs:           map[string]time.Time{},
 			seenFingerprints:       map[string]fingerprintRecord{},
 			lastSavedLinesCount:    rec.LinesCount,
@@ -577,6 +690,7 @@ func (m *Manager) RecoverActiveMeetings(
 				sess.botOpenID = id.openID
 				sess.botAppName = id.appName
 			}
+			sess.participants = buildDirectoryFromEntries(entries, sess.botOpenID)
 			m.activeByBot[bot.ID] = sess
 			m.activeByMeeting[rec.MeetingID] = sess
 			if rec.MeetingNo != "" {
@@ -696,7 +810,11 @@ func (m *Manager) convergeStaleRecord(rec store.MeetingRecord, bot store.BotConf
 		if !hasBot {
 			bot = store.BotConfig{ID: rec.BotID, Name: rec.BotID}
 		}
-		if sum, err := m.generateAndDeliverSummary(rec, bot, client, lines); err != nil {
+		m.mu.Lock()
+		botOpenID := m.botIdentities[rec.BotID].openID
+		m.mu.Unlock()
+		participants := buildDirectoryFromEntries(entries, botOpenID)
+		if sum, err := m.generateAndDeliverSummary(rec, bot, client, lines, participants, botOpenID); err != nil {
 			m.logf("feishu-bots [%s]: stale meeting %s summary recovery failed: %v", rec.BotID, rec.ID, err)
 			rec.Error = truncateError("summary: " + err.Error())
 		} else if sum != "" {
@@ -1341,11 +1459,31 @@ func (m *Manager) ingestActivity(sess *activeSession, ev feishu.MeetingActivityE
 	}
 
 	speaker := strings.TrimSpace(ev.SpeakerName)
+	speakerOpenID := strings.TrimSpace(ev.SpeakerOpenID)
+	if !feishu.ValidOpenID(speakerOpenID) || (sess.botOpenID != "" && strings.EqualFold(speakerOpenID, sess.botOpenID)) {
+		speakerOpenID = ""
+	}
+	if sess.participants == nil {
+		sess.participants = newParticipantDirectory()
+	}
+	sess.participants.record(speaker, speakerOpenID, sess.botOpenID)
+	var persistedMentions []store.TranscriptMention
+	for _, mt := range ev.Mentions {
+		mName := strings.TrimSpace(mt.Name)
+		mOID := strings.TrimSpace(mt.OpenID)
+		if mName == "" || !feishu.ValidOpenID(mOID) || (sess.botOpenID != "" && strings.EqualFold(mOID, sess.botOpenID)) {
+			continue
+		}
+		sess.participants.record(mName, mOID, sess.botOpenID)
+		persistedMentions = append(persistedMentions, store.TranscriptMention{Name: mName, OpenID: mOID})
+	}
 	entry := transcriptEntry{
-		Speaker: speaker,
-		Text:    rawText,
-		IsChat:  ev.IsChat,
-		At:      evAt.UTC(),
+		Speaker:       speaker,
+		SpeakerOpenID: speakerOpenID,
+		Mentions:      persistedMentions,
+		Text:          rawText,
+		IsChat:        ev.IsChat,
+		At:            evAt.UTC(),
 	}
 	sess.transcript = append(sess.transcript, entry)
 	// Keep LinesCount monotonically non-decreasing across restarts/compactions.
@@ -1430,11 +1568,13 @@ func (m *Manager) ingestActivity(sess *activeSession, ev feishu.MeetingActivityE
 	sess.mu.Unlock()
 
 	m.persistActivityLocked(botID, meetingID, recordID, source, logFirst, store.TranscriptEntry{
-		Speaker: speaker,
-		Text:    rawText,
-		IsChat:  ev.IsChat,
-		At:      evAt.UTC(),
-		EventID: strings.TrimSpace(ev.EventID),
+		Speaker:       speaker,
+		SpeakerOpenID: speakerOpenID,
+		Mentions:      persistedMentions,
+		Text:          rawText,
+		IsChat:        ev.IsChat,
+		At:            evAt.UTC(),
+		EventID:       strings.TrimSpace(ev.EventID),
 	}, shouldPersistState, recCopy)
 	sess.persistMu.Unlock()
 
@@ -1817,6 +1957,14 @@ func (m *Manager) finalize(sess *activeSession) {
 	sess.finalized = true
 	lines := formatTranscriptLines(sess.transcript)
 	rec := sess.record
+	botOpenID := sess.botOpenID
+	participants := sess.participants.clone()
+	for _, e := range sess.transcript {
+		participants.record(e.Speaker, e.SpeakerOpenID, botOpenID)
+		for _, mt := range e.Mentions {
+			participants.record(mt.Name, mt.OpenID, botOpenID)
+		}
+	}
 	sess.mu.Unlock()
 	sess.persistMu.Unlock()
 
@@ -1835,7 +1983,7 @@ func (m *Manager) finalize(sess *activeSession) {
 	}
 
 	if len(lines) > 0 && m.hub != nil && m.hub.Ready() {
-		sum, err := m.generateAndDeliverSummary(rec, sess.bot, sess.client, lines)
+		sum, err := m.generateAndDeliverSummary(rec, sess.bot, sess.client, lines, participants, botOpenID)
 		if err != nil {
 			m.logf("feishu-bots [%s]: meeting %s summary failed: %v", sess.bot.ID, rec.MeetingID, err)
 			rec.Error = truncateError("summary: " + err.Error())
@@ -1857,7 +2005,14 @@ func (m *Manager) finalize(sess *activeSession) {
 	}
 }
 
-func (m *Manager) generateAndDeliverSummary(rec store.MeetingRecord, bot store.BotConfig, client *feishu.Client, lines []string) (string, error) {
+func (m *Manager) generateAndDeliverSummary(
+	rec store.MeetingRecord,
+	bot store.BotConfig,
+	client *feishu.Client,
+	lines []string,
+	participants *participantDirectory,
+	botOpenID string,
+) (string, error) {
 	summaryPrompt := strings.TrimSpace(bot.Meeting.SummaryPrompt)
 	if summaryPrompt == "" {
 		summaryPrompt = "Summarize this Feishu meeting concisely with key conclusions, open questions, and action items."
@@ -1910,7 +2065,26 @@ func (m *Manager) generateAndDeliverSummary(rec store.MeetingRecord, bot store.B
 		return "", fmt.Errorf("WaitForAnswer: %w", err)
 	}
 	if bot.OwnerOpenID != "" && client != nil {
-		card := feishu.BuildMarkdownCard("会议纪要 · "+rec.Topic, "green", ans)
+		// Best-effort post-meeting participant lookup fills in silent attendees who
+		// never spoke in captions. Failures (permission, 404, ended-state) degrade
+		// silently without blocking delivery or polluting rec.Error.
+		dir := participants.clone()
+		if mid := strings.TrimSpace(rec.MeetingID); mid != "" {
+			pctx, pcancel := context.WithTimeout(sctx, 10*time.Second)
+			if fetched, ferr := client.GetMeetingParticipants(pctx, mid); ferr == nil {
+				for _, p := range fetched {
+					if p.IsBot {
+						continue
+					}
+					dir.record(p.Name, p.OpenID, botOpenID)
+				}
+			} else {
+				m.logf("feishu-bots [%s]: meeting %s best-effort participant lookup skipped: %v", bot.ID, mid, ferr)
+			}
+			pcancel()
+		}
+		cardMarkdown := feishu.RenderCardMentions(ans, dir.resolvedMap(botOpenID))
+		card := feishu.BuildMarkdownCard("会议纪要 · "+rec.Topic, "green", cardMarkdown)
 		if _, serr := client.SendMessage(sctx, "open_id", bot.OwnerOpenID, "interactive", card, "mt-sum-"+rec.ID); serr != nil {
 			m.logf("feishu-bots [%s]: meeting %s send summary card to owner failed: %v", bot.ID, rec.MeetingID, serr)
 		}

@@ -205,3 +205,78 @@ func TestMeetingTranscriptBoundsAndRollingEvictionCleanup(t *testing.T) {
 		t.Fatalf("FindMeeting by meeting_no = %+v (%v), want mt_roll_070", rec, ok)
 	}
 }
+
+func TestMeetingTranscriptSpeakerOpenIDAndLegacyCompat(t *testing.T) {
+	dir := t.TempDir()
+	st, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	recID := "mt_compat_open_id"
+	mtDir := filepath.Join(dir, "meetings")
+	if err := os.MkdirAll(mtDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Write a legacy JSONL line with no speaker_open_id field.
+	legacyLine := "{\"speaker\":\"LegacyAlice\",\"text\":\"Old caption without open_id\",\"at\":\"2026-12-25T10:00:00Z\",\"event_id\":\"ev_old\"}\n"
+	if err := os.WriteFile(filepath.Join(mtDir, recID+".jsonl"), []byte(legacyLine), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Append new lines with and without speaker_open_id.
+	if err := st.AppendMeetingTranscript(recID, TranscriptEntry{
+		Speaker:       "张三",
+		SpeakerOpenID: "  ou_zhangsan  ",
+		Text:          "New caption with open_id",
+		At:            time.Date(2026, 12, 25, 10, 1, 0, 0, time.UTC),
+		EventID:       "ev_new",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.AppendMeetingTranscript(recID, TranscriptEntry{
+		Speaker: "李四",
+		Text:    "New caption without open_id",
+		At:      time.Date(2026, 12, 25, 10, 2, 0, 0, time.UTC),
+		EventID: "ev_new_2",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reopen store to verify round-trip persistence across restart.
+	st2, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries, err := st2.LoadAllMeetingTranscript(recID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 3 {
+		t.Fatalf("expected 3 entries, got %d: %+v", len(entries), entries)
+	}
+	if entries[0].Speaker != "LegacyAlice" || entries[0].SpeakerOpenID != "" || entries[0].Text != "Old caption without open_id" {
+		t.Fatalf("unexpected legacy entry: %+v", entries[0])
+	}
+	if entries[1].Speaker != "张三" || entries[1].SpeakerOpenID != "ou_zhangsan" {
+		t.Fatalf("expected trimmed speaker_open_id on new entry, got %+v", entries[1])
+	}
+	if entries[2].Speaker != "李四" || entries[2].SpeakerOpenID != "" {
+		t.Fatalf("expected empty speaker_open_id when omitted, got %+v", entries[2])
+	}
+
+	rawBytes, err := os.ReadFile(filepath.Join(mtDir, recID+".jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(rawBytes)), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("expected 3 JSONL lines, got %d", len(lines))
+	}
+	if !strings.Contains(lines[1], `"speaker_open_id":"ou_zhangsan"`) {
+		t.Fatalf("expected speaker_open_id in JSONL line 2, got %s", lines[1])
+	}
+	if strings.Contains(lines[2], `"speaker_open_id"`) {
+		t.Fatalf("expected speaker_open_id to be omitted when empty, got %s", lines[2])
+	}
+}
