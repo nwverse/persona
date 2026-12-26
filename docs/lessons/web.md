@@ -64,10 +64,13 @@
   tested; the other order had not.
 - The next message is not on the next line of a record. Ask the source where its answer starts (`from_seq`), as the iPhone
   does, instead of working it out from the first message.
-- What was saved wrong stays wrong. A copy says that it is whole, and one that does not is used only as far as it is sure,
-  and in full only when there is nothing else.
-- A request held back needs someone to make it again. Going to the top before the first read was in asked for nothing, and
-  no scroll event came afterwards.
+- What was saved wrong stays wrong, and no part of it can be singled out as right: "its newest two turns" already reached
+  over the hole with background rounds between, which the hub counts and the page does not. Read such a copy, and build
+  nothing on it.
+- A mark that is only written when true is lost when it is false. Let a copy without the mark be the one not trusted.
+- A request held back needs someone to make it again, and at the right time. Going to the top before the newest page was in
+  asked for nothing. Asking as soon as the first read had failed was wrong too: it failed as well, and its pause then
+  covered the moment the hub was back.
 
 ## With reduced motion, a new height counts only from the next frame (#42002)
 

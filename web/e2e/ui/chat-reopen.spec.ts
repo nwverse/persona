@@ -175,4 +175,44 @@ for (const offline of [false, true]) test(`a copy saved with a hole before is ${
   await back();
   await expect(page.locator("[data-chat-scroll]")).toContainText("Answer 8.");
   await expect.poll(() => shown(page)).toEqual(offline ? [1, 2, 3, 7, 8] : all(8));
+  if (!offline) return;
+  hub.offline = false; // what is being read stays, and the chat is whole when it is opened again
+  await page.waitForTimeout(6000);
+  expect(await shown(page)).toEqual([1, 2, 3, 7, 8]);
+  await page.goto("about:blank");
+  await back();
+  await expect(page.locator("[data-chat-scroll]")).toContainText("Answer 8.");
+  await expect.poll(() => shown(page)).toEqual(all(8));
+});
+
+test("a copy saved with a hole before gives way when the hub is back", async ({ page, openApp }) => {
+  const { hub, back } = await openAndLeave(page, openApp);
+  await page.goto("/app-icon-64.png");
+  expect(await breakSavedCopy(page)).toBe(10);
+  hub.offline = true;
+  await back();
+  await expect(question(page, 3)).toBeAttached(); // nobody has scrolled
+  hub.offline = false;
+  await expect(question(page, 3)).toHaveCount(0, { timeout: 15_000 });
+  await expect(page.locator("[data-chat-scroll]")).toContainText("Answer 8.");
+  await expect.poll(() => shown(page)).toEqual(all(8));
+});
+
+test("at the top while the hub is away for a moment", async ({ page, openApp }) => {
+  const { hub, back } = await openAndLeave(page, openApp);
+  await page.goto("/app-icon-64.png");
+  expect(await breakSavedCopy(page)).toBe(10); // so only the last two turns come from it
+  hub.all = turns(9);
+  let answer = () => {};
+  const held = new Promise<void>((resolve) => { answer = resolve; });
+  await page.route("**/items?**after_seq=**", async (route) => { await held; await route.fallback(); }, { times: 1 });
+  await back();
+  await expect(page.locator("[data-chat-scroll]")).toContainText("Answer 8.");
+  expect(await shown(page)).toEqual([7, 8]);
+  hub.offline = true;
+  answer();
+  await page.waitForTimeout(700);
+  hub.offline = false;
+  await expect(page.locator("[data-chat-scroll]")).toContainText("Answer 9.", { timeout: 15_000 });
+  await expect(question(page, 6)).toBeAttached();
 });

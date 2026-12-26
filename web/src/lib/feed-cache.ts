@@ -33,8 +33,7 @@ export interface FeedCache {
   timelineKey?: string;
   /** When this cached page was last written, in milliseconds. */
   updatedAt?: number;
-  /** No turn is missing between the items. False, or absent on a page from before #42166: the older ones may have been
-   *  joined to newer ones they did not meet. */
+  /** No turn is missing between the items. A page from before #42166 does not say: a main chat's may miss some. */
   whole?: boolean;
 }
 
