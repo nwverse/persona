@@ -2,7 +2,6 @@ package uiplacementsadapt
 
 import (
 	"errors"
-	"sync"
 
 	"github.com/nwverse/persona/server/internal/assistant/uiplacements"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -14,52 +13,6 @@ import (
 // Catalog task C implements this seam; before it lands, callers leave it nil or inject test catalogs.
 type ReleasedSource interface {
 	ReleasedForHost(host assistantwire.UIPlacementHost) []assistantwire.UIPlacementResolvedBucket
-}
-
-type releasedCacheKey struct {
-	source ReleasedSource
-	host   assistantwire.UIPlacementHost
-}
-
-var (
-	releasedCatalogMu    sync.RWMutex
-	releasedCatalogCache = map[releasedCacheKey]uiplacements.ReleasedCatalog{}
-)
-
-func comparableReleasedKey(released ReleasedSource, host assistantwire.UIPlacementHost) (key releasedCacheKey, ok bool) {
-	defer func() {
-		if recover() != nil {
-			ok = false
-		}
-	}()
-	key = releasedCacheKey{source: released, host: host}
-	_ = key == key
-	return key, true
-}
-
-func cachedReleasedCatalog(released ReleasedSource, host assistantwire.UIPlacementHost) (catalog uiplacements.ReleasedCatalog, err error) {
-	key, comparable := comparableReleasedKey(released, host)
-	if !comparable {
-		return decodeReleasedCatalog(released.ReleasedForHost(host))
-	}
-	releasedCatalogMu.RLock()
-	catalog, ok := releasedCatalogCache[key]
-	releasedCatalogMu.RUnlock()
-	if ok {
-		return catalog, nil
-	}
-	decoded, err := decodeReleasedCatalog(released.ReleasedForHost(host))
-	if err != nil {
-		return catalog, err
-	}
-	releasedCatalogMu.Lock()
-	if existing, exists := releasedCatalogCache[key]; exists {
-		decoded = existing
-	} else {
-		releasedCatalogCache[key] = decoded
-	}
-	releasedCatalogMu.Unlock()
-	return decoded, nil
 }
 
 // ReadResolved extends Read with the server-resolved effective layout for every form factor of host.
@@ -76,7 +29,7 @@ func ReadResolved(current Record, recommendation assistantwire.UIPlacementRecomm
 	if err != nil {
 		return assistantwire.UIPlacementState{}, err
 	}
-	catalog, err := cachedReleasedCatalog(released, host)
+	catalog, err := decodeReleasedCatalog(released.ReleasedForHost(host))
 	if err != nil {
 		return assistantwire.UIPlacementState{}, err
 	}

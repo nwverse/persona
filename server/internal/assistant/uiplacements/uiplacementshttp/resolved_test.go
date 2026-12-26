@@ -8,12 +8,9 @@ import (
 	"net/http"
 	"reflect"
 	"slices"
-	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
-	"github.com/nwverse/persona/server/internal/assistant/uiplacements/uiplacementsadapt"
 	"github.com/nwverse/persona/server/internal/assistant/uiplacements/uiplacementscatalog"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
@@ -436,27 +433,10 @@ func TestResolvedBackgroundActivityReconciliation(t *testing.T) {
 	})
 }
 
-type countingReleasedSource struct {
-	inner uiplacementsadapt.ReleasedSource
-	calls map[assistantwire.UIPlacementHost]*atomic.Int64
-}
-
-func (c *countingReleasedSource) ReleasedForHost(host assistantwire.UIPlacementHost) []assistantwire.UIPlacementResolvedBucket {
-	if counter := c.calls[host]; counter != nil {
-		counter.Add(1)
-	}
-	return c.inner.ReleasedForHost(host)
-}
-
 func TestResolvedRealCatalogEndToEndAllHosts(t *testing.T) {
 	realSource := uiplacementscatalog.DefaultReleasedSource()
 
-	t.Run("all_five_hosts_unadopted_match_released_and_build_once_per_host", func(t *testing.T) {
-		calls := make(map[assistantwire.UIPlacementHost]*atomic.Int64, len(assistantwire.UIPlacementHosts))
-		for _, host := range assistantwire.UIPlacementHosts {
-			calls[host] = &atomic.Int64{}
-		}
-		counter := &countingReleasedSource{inner: uiplacementscatalog.DefaultReleasedSource(), calls: calls}
+	t.Run("all_five_hosts_unadopted_match_released", func(t *testing.T) {
 		store := &platformtest.MemStore{}
 		mux := http.NewServeMux()
 		Routes(
@@ -465,7 +445,7 @@ func TestResolvedRealCatalogEndToEndAllHosts(t *testing.T) {
 			func() Store { return store },
 			func(context.Context, assistantwire.UIPlacementInvalidation) {},
 			func() []assistantwire.UIPlacementBucket { return []assistantwire.UIPlacementBucket{} },
-			WithReleasedCatalog(counter),
+			WithReleasedCatalog(realSource),
 		)
 
 		for _, host := range assistantwire.UIPlacementHosts {
@@ -482,9 +462,6 @@ func TestResolvedRealCatalogEndToEndAllHosts(t *testing.T) {
 			}
 			if !reflect.DeepEqual(second.Resolved, want) {
 				t.Fatalf("host %s second read drifted from released catalog", host)
-			}
-			if gotCalls := calls[host].Load(); gotCalls != 1 {
-				t.Fatalf("host %s ReleasedForHost called %d times across 2 requests, want 1 (cached)", host, gotCalls)
 			}
 		}
 	})
@@ -656,63 +633,63 @@ func TestResolvedRealCatalogEndToEndAllHosts(t *testing.T) {
 			}
 		}
 	})
+}
 
-	t.Run("measure_web_resolved_payload_and_latency", func(t *testing.T) {
-		store := &platformtest.MemStore{}
-		mux := http.NewServeMux()
-		Routes(muxBinder(mux), "carrier", func() Store { return store }, func(context.Context, assistantwire.UIPlacementInvalidation) {}, nil, WithReleasedCatalog(realSource))
-		path := assistantwire.UIPlacementsPath + "?view=" + assistantwire.CapabilityUIPlacementsEntryPresentationV1 + "&composer_slots=1&resolved=web"
-		// Warm up once (initializes store row and process-once catalog cache).
-		warm := uiPlacementRequest(mux, http.MethodGet, path, "home-hub", "full", nil)
-		if warm.Code != http.StatusOK {
-			t.Fatalf("warmup status = %d", warm.Code)
-		}
-		rawBytes := warm.Body.Bytes()
-		var gzBuf bytes.Buffer
-		gz := gzip.NewWriter(&gzBuf)
-		if _, err := gz.Write(rawBytes); err != nil {
-			t.Fatal(err)
-		}
-		if err := gz.Close(); err != nil {
-			t.Fatal(err)
-		}
-		var state assistantwire.UIPlacementState
-		if err := json.Unmarshal(rawBytes, &state); err != nil {
-			t.Fatal(err)
-		}
-		resolvedOnly, err := json.Marshal(state.Resolved)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var gzResolved bytes.Buffer
-		gzR := gzip.NewWriter(&gzResolved)
-		if _, err := gzR.Write(resolvedOnly); err != nil {
-			t.Fatal(err)
-		}
-		if err := gzR.Close(); err != nil {
-			t.Fatal(err)
-		}
+func BenchmarkResolvedWebHTTP(b *testing.B) {
+	store := &platformtest.MemStore{}
+	mux := http.NewServeMux()
+	Routes(muxBinder(mux), "carrier", func() Store { return store }, func(context.Context, assistantwire.UIPlacementInvalidation) {}, nil, WithReleasedCatalog(uiplacementscatalog.DefaultReleasedSource()))
 
-		const iters = 50
-		startResolved := time.Now()
-		for range iters {
-			w := uiPlacementRequest(mux, http.MethodGet, path, "home-hub", "full", nil)
+	resolvedPath := assistantwire.UIPlacementsPath + "?view=" + assistantwire.CapabilityUIPlacementsEntryPresentationV1 + "&composer_slots=1&resolved=web"
+	legacyPath := assistantwire.UIPlacementsPath + "?view=" + assistantwire.CapabilityUIPlacementsEntryPresentationV1 + "&composer_slots=1"
+
+	// Warm up store row and process-once PublicCatalog().
+	warm := uiPlacementRequest(mux, http.MethodGet, resolvedPath, "home-hub", "full", nil)
+	if warm.Code != http.StatusOK {
+		b.Fatalf("warmup status = %d", warm.Code)
+	}
+	rawBytes := warm.Body.Bytes()
+	var gzBuf bytes.Buffer
+	gz := gzip.NewWriter(&gzBuf)
+	if _, err := gz.Write(rawBytes); err != nil {
+		b.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		b.Fatal(err)
+	}
+	var state assistantwire.UIPlacementState
+	if err := json.Unmarshal(rawBytes, &state); err != nil {
+		b.Fatal(err)
+	}
+	resolvedOnly, err := json.Marshal(state.Resolved)
+	if err != nil {
+		b.Fatal(err)
+	}
+	var gzResolved bytes.Buffer
+	gzR := gzip.NewWriter(&gzResolved)
+	if _, err := gzR.Write(resolvedOnly); err != nil {
+		b.Fatal(err)
+	}
+	if err := gzR.Close(); err != nil {
+		b.Fatal(err)
+	}
+	b.Logf("resolved=web full response: raw=%d bytes, gzip=%d bytes; resolved-only: raw=%d bytes, gzip=%d bytes; buckets=%d",
+		len(rawBytes), gzBuf.Len(), len(resolvedOnly), gzResolved.Len(), len(state.Resolved))
+
+	b.Run("resolved", func(b *testing.B) {
+		for b.Loop() {
+			w := uiPlacementRequest(mux, http.MethodGet, resolvedPath, "home-hub", "full", nil)
 			if w.Code != http.StatusOK {
-				t.Fatalf("iter status = %d", w.Code)
+				b.Fatalf("status = %d", w.Code)
 			}
 		}
-		perReqResolved := time.Since(startResolved) / iters
-
-		legacyPath := assistantwire.UIPlacementsPath + "?view=" + assistantwire.CapabilityUIPlacementsEntryPresentationV1 + "&composer_slots=1"
-		startLegacy := time.Now()
-		for range iters {
+	})
+	b.Run("legacy", func(b *testing.B) {
+		for b.Loop() {
 			w := uiPlacementRequest(mux, http.MethodGet, legacyPath, "home-hub", "full", nil)
 			if w.Code != http.StatusOK {
-				t.Fatalf("legacy iter status = %d", w.Code)
+				b.Fatalf("status = %d", w.Code)
 			}
 		}
-		perReqLegacy := time.Since(startLegacy) / iters
-		t.Logf("resolved=web full response: raw=%d bytes, gzip=%d bytes; resolved-only: raw=%d bytes, gzip=%d bytes; buckets=%d; avg_http_resolved=%s; avg_http_legacy=%s; resolved_delta=%s",
-			len(rawBytes), gzBuf.Len(), len(resolvedOnly), gzResolved.Len(), len(state.Resolved), perReqResolved, perReqLegacy, perReqResolved-perReqLegacy)
 	})
 }
