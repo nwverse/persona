@@ -7,6 +7,35 @@ Performance rules, budgets and how to measure: `docs/apple/performance.md` (read
 Bundle ID comes from configuration (`app.bundle_id`, watch `<id>.watchkitapp`, `docs/operations/config.md`). The UI supports English, Simplified Chinese and Japanese (`en` / `zh-Hans` / `ja`).
 
 
+## Continue a direction in another chat (#32597)
+
+On iPhone and iPad, choose **Hand Off Direction** in the conversation header
+layout and put it on the bar or in the menu. The control starts hidden. Open
+the chat that currently leads a direction. A full-access connection to its
+assistant is required.
+
+Choose a new chat or search this assistant's open conversations. The original
+chat, main chat, other leads and built-in background conversation cannot be
+destinations. The server checks the selection again when you confirm. A first
+message is optional for a new chat and starts work as part of the request.
+Switching to an existing chat leaves the draft on the device.
+
+Review the destination, whether to pass along recent context and whether to
+archive the old chat. The confirmation page makes no changes. After you confirm,
+the result reports the number of tasks transferred and whether the manager
+actually carried over history and archived the original chat. Check the
+destination before opening it. The handoff itself has no automatic undo.
+
+If a connection fails during submission, **Check handoff status** reads the
+conversation list. It never repeats the handoff. When the receipt is missing,
+the list can establish that the old chat stopped leading, but cannot identify
+which operation replaced it. Reopen Directions to see the current lead.
+
+The [shared handoff schema](../../schema/wire/direction-handoff.schema.json)
+keeps existing request defaults. The saved header projection controls the
+entry on each device size. An older host without that placement keeps it
+hidden. Switching assistants invalidates an open review.
+
 ## Native Agent console templates (#17129)
 
 Settings › **Templates** imports the shared `../schema/template.schema.json` link or JSON. The native preview separates
