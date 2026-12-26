@@ -549,8 +549,7 @@ func (s *Service) rolePipelineRouteHost() rolepipeline.RouteHost {
 	h.LoadFn = s.loadRolePipeline
 	h.EnsureTodosLoadedFn = s.ensureTodosLoaded
 	h.TodoOpenFn = func(_ context.Context, id string) bool {
-		t, ok := s.todoNow(id)
-		return ok && t.DoneAt == nil && !t.Cancelled()
+		return rolepipeline.TodoResult(s.todoNow, id, func(t Todo) bool { return t.DoneAt == nil && !t.Cancelled() }, false)
 	}
 	h.CreateDocumentFn = func(ctx context.Context, id string, in assistantwire.RolePipelineStartRequest, now time.Time) (*assistantwire.RolePipeline, error) {
 		return rolepipeline.RequireTodo(s.todoNow, id, func(t Todo) (*assistantwire.RolePipeline, error) {
@@ -592,17 +591,17 @@ func (s *Service) rolePipelineRouteHost() rolepipeline.RouteHost {
 	h.NudgeReceiptFn = func(ctx context.Context, id string, op assistantwire.RolePipelineRecoveryOp, now time.Time) error {
 		return rolepipeline.NudgeReceiptFor(ctx, id, op, string(s.lang(ctx)), now, s.roleLinks(id), s.loadRolePipeline)
 	}
+	h.SupervisorFn = func(ctx context.Context, id string) (string, string, bool) {
+		t, _ := s.todoNow(id)
+		sup := supervisorOf(t)
+		return sup, t.Title, sup != "" && s.autoSupervisionOn(ctx) && !s.runtimeWithoutSupervisionPolicy(ctx, s.conversationMachine(ctx, sup, ""), sup)
+	}
 	h.NotifySupervisorFn = func(ctx context.Context, id string, p *assistantwire.RolePipeline, key, note string, now time.Time) error {
-		return rolepipeline.NotifySupervisorFor(ctx, id, p, key, note, now, string(s.lang(ctx)), func(id string) (string, string) { t, _ := s.todoNow(id); return supervisorOf(t), t.Title }, func(_, k, detail string, at time.Time) error {
+		return rolepipeline.NotifySupervisorFor(ctx, id, p, key, note, now, string(s.lang(ctx)), h.SupervisorFn, func(_, k, detail string, at time.Time) error {
 			machine := s.conversationMachine(ctx, p.Supervisor, "")
 			msg := relayMsg{Tool: superviseTool, From: superviseTool, Text: detail, WakeReason: k, At: at, TriedAt: at, Urgent: true, OnceID: relayMsgIDText(p.Supervisor, relayMsg{Tool: superviseTool}, k)}
-			if delivered, _ := s.relayArrived(machine, p.Supervisor, msg); delivered {
-				return nil
-			}
-			if held, err := s.tryDirectRelayWithHold(ctx, machine, p.Supervisor, &msg); err != nil || !held {
-				return err
-			}
-			return rolepipeline.ErrSupervisorNotify
+			return rolepipeline.SendOnce(func() (bool, error) { return s.relayArrived(machine, p.Supervisor, msg) },
+				func() (bool, error) { return s.tryDirectRelayWithHold(ctx, machine, p.Supervisor, &msg) })
 		})
 	}
 	h.SkipReviewFn = func(ctx context.Context, id string, p *assistantwire.RolePipeline, now time.Time) error {

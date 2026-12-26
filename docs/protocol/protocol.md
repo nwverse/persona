@@ -3772,13 +3772,14 @@ connection and discovery epoch stay current. They recheck `check` and `fail_clos
 Registration without a session ID yields schemas without a reusable call decision.
 
 With `catalog_only: true` the reply has the `catalog_digest` without the tools. The node compares it with the digest a
-process started with. The check it makes before each message to an idle Assistant process also says
-`idle_send_check: true` (#40169): for this one the manager may use the phones' tools the hub listed on the current
+process started with before a conversation's first message, when it adopts a spare process, and on the first idle send
+after a compaction. Other sends keep the conversation's frozen tool list and do not ask (`docs/assistant/assistant.md`,
+"Per-conversation opening freeze (#42159)").
+
+Older nodes also check before each message to an idle Assistant process and mark that check
+`idle_send_check: true` (#40169): for it the manager may use the phones' tools the hub listed on the current
 connection at most 45 seconds ago instead of asking the hub again. It still works out the rest of the catalog and the
-visibility decision for the request. Such a list can differ from the process's while the current one does not, so on a
-difference the node asks once more without the mark, and only that answer restarts the process. The two share one
-2-second timeout. The manager ignores the mark without `catalog_only` or with a `revision`. A node never sets it when it
-starts a process or adopts a spare one. An older manager ignores it and asks the hub.
+visibility decision for the request. The manager ignores the mark without `catalog_only` or with a `revision`.
 
 Before replacing the stored policy the manager sends `mcp.visibility.invalidate {}` to connected nodes. Each reply
 acknowledges that the local discovery epoch has advanced. Responses started in an earlier epoch are discarded.
@@ -7971,6 +7972,8 @@ Ordinary requests exchange one question and one final answer per connection, one
 - `{"kind":"hook","input":<the stdin JSON Claude Code passes to the hook>,"pane":"…","attempt":"<the hook process's own id>","resume":<whether this is a reconnect>}`
   → `{"output":<JSON to print to stdout, or null>}`, or `{"retry":true}` (the node is exiting; ask the next node)
 - `{"kind":"mcp.tools","input":{"revision":"…","session":"…"},"pane":"…"}` → `{"tools":[…],"revision":"…","session":"…"}` or `{"unchanged":true,"revision":"…","session":"…"}`. `input` is optional. The node resolves caller identity on every request and forwards the revision only if the previously resolved session still matches; a cursor never supplies identity. Old nodes omit the revision. `personad mcp` advertises `tools.listChanged`, long-polls after its first successful list, and sends `notifications/tools/list_changed` only when definitions change. Its 45-second request deadline and 1–30 second retry backoff cover disconnects without replacing the last list with an empty one.
+- The `mcp.tools` reply has `opening_list` once the conversation's opening record holds a tool list: an opaque JSON document with the `tools/list` result and `initialize` instructions to answer with. `tools` stays the current catalog.
+- `{"kind":"mcp.opening_list","input":{"opening_list":"…"},"session_id":"…","assistant":true}` → `{"opening_list":"…","pinned":true}`: before its first list, an owner conversation's `personad mcp` offers the document it is about to advertise and advertises the one it gets back. The first one offered is kept until a compaction. Without `pinned` (a conversation without a record, any other caller, or an old node's `unknown kind`) the server keeps its own list and goes on sending `notifications/tools/list_changed`.
 - `{"kind":"mcp.call","name":"…","args":{},"session_id":"…"}` → `{"content":[…],"is_error":false}` (any out-of-band `tool_views` on the hub's `ToolResult` are stripped and tracked by the node before replying to the MCP client, and likewise on `cli.call` and runtime `mcp.call`, so `tool_views` never enter model context).
 - A `personad mcp` call with a progress token adds `"wait_updates":true`. A new node whose authenticated hub currently announces `mcp_wait_v1` generates an opaque `call_id`, forwards both fields on its manager `mcp.call`, and may write `{"wait_kind":"unknown|approval|answer|computer"}` lines before the same final `ToolResult`. The local interim line contains no other field. Without the opt-in or current hub feature there are no interim lines; an old MCP client therefore never has to parse them. An old hub, manager or upstream node likewise produces no updates, which the MCP client presents as `Still waiting`. A different case is a new upstream path delegating `computer.call` to an old target node: the manager deliberately publishes `unknown` for that RPC, then restores the preceding state. The node removes the call before its synchronized final write, so a late `mcp.wait` cannot produce a line after that answer.
 - `{"kind":"cli.call","name":"…","args":{},"pane":"…","codex_thread_id":"…"}` → the same tool result, with `error_kind` (`personad tool`, `internal/toolcli`). The node, not the caller, says whose call it is (`node/clicall.go`): an Agent's own tool (`callerTools`: `task_spawn`, `assistantwire.AgentToolNames`, dispatch, a task leader's `task_plan` / `task_review`) goes to the manager's `mcp.call` as the Agent the Codex thread names, else the pane's, else the T3 Code thread whose row names the live claude above the caller as its transcript, that claude a child of the T3 server (`claudeCallerSession`), with `assistant: false`, as `mcp.call` resolves it (#12096); any other tool, and an Agent tool that names no known session, only from a process the node runs for the assistant (or its descendant) and only for its signed-in connectors' tools. `session_id` and `assistant` in the request are never read.

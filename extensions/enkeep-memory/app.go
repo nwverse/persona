@@ -161,6 +161,8 @@ type app struct {
 	warmRunning            bool                  // singleflight guard for standalone warmMemoryPoolAsync
 	warmWG                 sync.WaitGroup        // tracks standalone warmMemoryPoolAsync worker
 	onPublishRefreshHook   func(st *store.State) // optional test observer invoked inside runPublishWorker
+	onPublishWorkerStart   func()                // optional test hook invoked when runPublishWorker starts
+	onWarmMemoryPoolDone   func()                // optional test hook invoked when warmMemoryPoolForSnapshot returns
 	idleReclaimMu          sync.Mutex            // protects one-shot idle memguard.Reclaim timer & shutdown flag
 	idleReclaimTimer       *time.Timer           // single-shot timer fired once after idleReclaimDelay of inactivity
 	idleReclaimClosed      bool                  // set by Close() under idleReclaimMu before waiting on idleReclaimWG
@@ -235,10 +237,11 @@ type app struct {
 	exitQuarantineMu  sync.Mutex
 	exitQuarantineDir string
 	exitQuarantine    *entry.ExitQuarantineLoader
-	// recallIndex is the bounded value-free hot projection backing memory.recall.
-	// It is built exclusively on a single-flight background worker (started
-	// proactively on startup/Publish) and swapped atomically; nil before the first build.
-	recallIndex           atomic.Pointer[memsrc.RecallIndex]
+	// recallIndex holds the unified immutable snapshot of both the bounded hot
+	// projection (RecallIndex) and the compact live inverted index built together
+	// in the single-flight background worker (never inside recallDerivedFor).
+	// Swapped via a single atomic store; nil before the first build.
+	recallIndex           atomic.Pointer[recallIndexBundle]
 	recallIndexSnapSeq    uint64 // guarded by memCacheMu; monotonic snapshot seq of stored recallIndex
 	recallIndexDeltaGen   uint64 // guarded by memCacheMu; monotonic LiveDelta gen of stored recallIndex
 	recallIndexBuildGen   uint64 // guarded by memCacheMu; monotonic memCache.gen captured before build
@@ -253,6 +256,7 @@ type app struct {
 	recallBuildCancel     context.CancelFunc // cancels active background builder on Close
 	recallBuildDone       chan struct{}      // closed when the active background builder exits
 	recallBuildFallback   *store.State       // optional state for publish callers when Live snapshot is absent
+	recallBuildReclaimFn  func(phase string) bool
 	recallDerived         atomic.Pointer[recallSnapshotDerived]
 	recallRestoredToolMu  sync.Mutex
 	recallRestoredToolIDs []string // bounded FIFO of recently restored/confirmed entry IDs for tool_error before index rebuild
@@ -497,14 +501,14 @@ func (a *app) init(ctx context.Context, in *ext.Init, hub *ext.Hub) (map[string]
 	// the first publish, once initialize is about to return and the hub has attached the child process; a slow
 	// cold start must not send a redundant memory.changed before that handshake completes.
 	a.memoryNotify.enable(hub)
-	// Proactively build the unified recall hot projection in the background at
-	// startup instead of waiting for the first memory.recall RPC or the debounced
-	// publish refresh worker. Started after memoryNotify.enable so a fast initial
-	// build cannot drop its readiness notification.
-	a.scheduleRecallIndexBuild()
 	if !deferSplitMigration {
 		memguard.Reclaim("startup")
 	}
+	// Immediately kick the startup publish worker on the same path as regular
+	// publishes so warmMemoryPoolForSnapshot finishes before the background
+	// recall index build starts. If nothing is pending to publish, startup
+	// directly triggers one recall index build.
+	a.kickStartupPublishWorker()
 	if !a.readOnly {
 		bootCtx, bootCancel := context.WithCancel(ctx)
 		a.bootMu.Lock()

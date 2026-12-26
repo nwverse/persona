@@ -1044,7 +1044,7 @@ use it only on the intranet / VPN, and put an HTTPS reverse proxy in front befor
   List rows (`sessionPreview` in `lib/format.ts`) keep the hub's line and end with where the closeout stands: "merged · not deployed" as the agent said it, "merged ✓" where the hub confirmed it, "✗ says merged, isn't" where the hub found otherwise. When the hub gave the turn no line (it could not call it finished), the row speaks from the closeout ("Reported done", "Blocked on: …", "Not done: …") and never shows the raw block. It is one string, cut by the row like any other line.
   **Settings › Automation › Automatic Agent check-ins** has **Ask for a closeout** (`closeout` on `GET/PUT /agents/triage`): off unless the hub says on, grayed while the main switch is off, saved with the whole set like the other switches, and switches this page does not draw go back to the hub as they came. **Ask for the status afterwards** (`closeout_ask`, #3616) sits under it and behaves the same way.
   Screenshots and check: the mock hub with `MOCK_CLOSEOUT=1` (four agents on the server: done with both claims confirmed and a successful command, done with "merged" contradicted and a failed wrapped command, blocked with a different-scope command that is not found, and not done with a reply that is only the block), then `node web/e2e/closeout.mjs <web URL> [--shots <dir>] [--executable <chromium>]` (wide / 390 × light / dark, the three command states again with the app's `persona.text-size=large` in each theme and width, and the card in Chinese and Japanese; with `MOCK_ORPHANED=1 MOCK_TASKS=1` for the to-dos below). The same driver checks the numeric exit and error flag, actual recorded command, and not-found wording, and captures the changed card.
-- **Nobody is working on this** (#3618, [todos.md](../assistant/todos.md) "Nobody is working on this"; `orphanedLine` in `lib/todos.ts`): an open to-do the hub sends with `orphaned` says so, with the reason (closed after an error / closed / computer offline), where its supervision line is: the line under a to-do row's status (ahead of what its stopped agent last said), the main chat's task card and its In progress row, and the Overview's task card. The lead is in the caution color; a to-do with a card waiting for the user keeps saying its question. Screenshots: the mock hub with `MOCK_ORPHANED=1` (add `MOCK_TASKS=1` for the tasks).
+- **Nobody is working on this** (#3618, [todos.md](../assistant/todos.md) "Nobody is working on this"; `orphanedLine` in `lib/todo-lines.ts`): an open to-do the hub sends with `orphaned` says so, with the reason (closed after an error / closed / computer offline), where its supervision line is: the line under a to-do row's status (ahead of what its stopped agent last said), the main chat's task card and its In progress row, and the Overview's task card. The lead is in the caution color; a to-do with a card waiting for the user keeps saying its question. Screenshots: the mock hub with `MOCK_ORPHANED=1` (add `MOCK_TASKS=1` for the tasks).
 - **Parked** (#3804, [todos.md](../assistant/todos.md) "Parked tasks"; `parkedLine` in `lib/supervision-more.ts`): a task its supervisor parked (`supervision.state` `parked` with `supervision.parked`) reads "Parked until <time> · <reason>" where its supervision line is: the main chat's In progress row (its state word is **Parked**), the line under a to-do row's status, and the task's page under its criteria, with a muted **Parked** chip. The time is in the browser's locale and zone (`formatDate`). It is listed In progress, never in Needs you for being parked and never folded under shelved (`assistantEntries`); an agent of it that asks something still puts it in Needs you. A closed to-do, or one without `parked`, is not parked. No new component or token. Mock: `MOCK_TASKS=1 MOCK_TASKS_PARKED=1` parks the blog migration task. Browser check with synthetic HTTP and WebSocket only: `node web/e2e/parked-task.mjs <web URL> --shots <dir> [--chromium <executable>]` (wide / 390, light / dark, and the row in Chinese and Japanese).
 - **Suggested rules** (#5802, [unified-entry.md](../assistant/unified-entry.md) "A rule after the same answer three times"; `lib/rule-suggestion.ts`, `views/assistant/RuleSuggestionLine.tsx`): a card that carries the hub's `suggestion` (`RuleSuggestion`, `docs/protocol/protocol.md`) has one quiet line right under it: an open plan card (`TaskPlan.suggestion`), a decision's row in Needs you (`ask.suggestion`) and a question a supervisor passed up (`interaction.suggestion`, wherever the card is drawn). The line is the hub's sentence (what was noticed, the computer and the directory) followed by exactly what **Always** stores, in the page's words: the remembered kind of task (`plan_start`), the standing authorization with its action, its conditions and the words kept as the owner's (`standing_authorization`), or, for `delegate`, that Always stores no rule and turns nothing on and only puts the suggestion away for 30 days (no setting key and no file name there: the hub's own sentence says what the setting does). Two single-line buttons, **Always** and **Not now**, post to `/assistant/rule-suggestions/{id}/always` and `…/not-now` with the card's manager.
   - **After Always** the line becomes, in the same place under the card, what was made and where it is listed and removed (Settings › Assistant profile › Remembered auto-start rules, or › Standing authorizations) with **Open settings**; for `delegate`, that nothing was stored or turned on and that no app has a switch for it yet: it is turned on in the assistant's configuration file on the hub's computer, with the key in brackets (the words the Apple and Android apps use), and no button. The hub sends the card again without its `suggestion` once it is answered, so the page keeps the result by card (`ruleMade`: the plan's id, the question's id, the to-do's id with its ask's `asked_at`) and the line stays mounted for a card it was answered on (`underCard.made`); it is not drawn under the to-do's next decision. Kept in memory only: it is gone after a reload.
@@ -2715,7 +2715,7 @@ CLAUDE.md requires links to open inside the App; on the web the browser itself i
 The web app is hosted by one hub and connects to that hub; once linked, it lists the computers of the other hubs in the group as its own (`docs/archive/operations/plan-hub-mesh.md` 2.6). The web app does not do multiple groups.
 To move between hubs that are not linked, use "Switch hub" below.
 When the machine list contains two or more `hub_id`s, the hub name is added to machine cards (hub capsule, hover to see the route), the machine page (hub and route), the computer and task rows in Overview, the sidebar's space / machine groups,
-the chat page header, ⌘K search results, and the computer picker in New agent (`src/lib/mesh.ts`: `hubLabel`, `machineWithHub`, `routeText`). With only one `hub_id` (or an old hub without the field) nothing is added and the UI is unchanged.
+the chat page header, ⌘K search results, and the computer picker in New agent (`src/lib/mesh.ts`: `hubLabel`, `machineWithHub`; `src/lib/hub-route.ts`: `routeText`). With only one `hub_id` (or an old hub without the field) nothing is added and the UI is unchanged.
 **Settings › Devices › This browser** shows this hub's name (`hub_name` from hello) and the linked hubs (`mesh.hubs` from hello after authentication).
 
 ### Switch hub (#1014)
@@ -3029,6 +3029,41 @@ When enabled, a right click on words selected in a
 chat opens Persona's menu with the floating bar's actions instead of the browser's own, from the next right click (see
 "Comments", "The menu over selected words"); Shift + right click keeps the browser's. Off, the browser's menu is back at
 once and nothing is lost.
+
+**Project workspace** (#42786, `web/src/lib/project-workspace.ts`, `web/src/views/knowledge/ProjectWorkspace.tsx`) is a
+Web-only, browser-local experiment under Settings › Labs › Knowledge, off by default. Its choice is stored in this
+browser under `persona.labs.project_workspace` (`1` on, `0` explicitly off; Reset removes the key and returns to off);
+no build-time or owner-specific default exists, and nothing is written to the hub for the switch. While on, the existing
+**Knowledge** entry in a direction chat's header and More menu becomes the linked project's contextual target (its label
+shows the project name and it opens that project's detail), the current row in **Project & notes** opens the same
+detail, and a project detail offers Overview / Workspace / Activity / Related tabs, a rename action and a link back to
+the direction; the one-click Ask Persona send is removed from the project surface and task lessons are collapsed under
+Activity. The Knowledge entry keeps its registered placement; no new header slot is added. Turning the switch off
+restores the original UI immediately, performs no workspace-index read, and leaves bindings, notes and files untouched.
+
+The workspace itself is optional and file-backed. With the trial on, the Web client reads exactly one file,
+`<assistant working directory>/workspaces/projects.json`, on the computer of the currently selected assistant, through
+the existing machine file endpoint and its owner/manager headers; another assistant, manager or owner never supplies a
+folder. The file is a JSON array of direction descriptors with this minimal shape (the example is fictitious):
+
+```json
+[
+  {
+    "project": "field-notes",
+    "name": "Riverside walk",
+    "direction_id": "dir-example-01",
+    "folder": "trips/directions/riverside"
+  }
+]
+```
+
+`project` must equal the knowledge-base project slug shown in the page; `direction_id` is the direction conversation
+id; `folder` is a relative path matching `<group>/directions/<name>` (letters, digits, `_` and `-` only), so absolute
+paths, `..` and extra file segments are rejected. Only descriptors matching the open project are shown, and only
+`CURRENT.md`, `DECISIONS.md`, `INDEX.md`, `FILES.md` and, for expanded cards, `WORKER.md` inside that folder are opened
+in the existing file panel. A missing, unreadable or malformed index shows an unavailable state with Retry; an index
+with no matching descriptor shows an honest "not linked yet" empty state. The file is never uploaded, generated or
+modified by the trial, and no directory listing or other file is read.
 
 **Expand main chat tasks in the sidebar** (#22401) is no longer in Labs: #29760 replaced it with **Expand tasks & agents
 in sidebar** under Settings › Appearance › Icons & Navigation (`web/src/lib/sidebar-conversation-tree.ts`), on by default
