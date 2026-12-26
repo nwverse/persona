@@ -108,6 +108,8 @@ type updater struct {
 	// Hooks the tests replace: run another binary in this process, start the watchdog, find the running binary,
 	// alert the phones.
 	exec func(path string) error
+	// clientPolicy is the rules clients are admitted by; nil means the compiled ones.
+	clientPolicy *hubPolicy
 	// handover asks the edge to switch to target, the update to build (a slot only, else nil); nil once this slot is
 	// released, else why the new one did not come up.
 	handover func(ctx context.Context, target string, build int64) error
@@ -1039,8 +1041,8 @@ type hubPolicy = installupgrade.HubPolicy
 
 // admissionPolicy is the rules this Hub admits clients by: always its own, never a candidate's.
 func (h *Hub) admissionPolicy() hubPolicy {
-	if h.clientPolicy != nil {
-		return *h.clientPolicy
+	if h.upd != nil && h.upd.clientPolicy != nil {
+		return *h.upd.clientPolicy
 	}
 	return installupgrade.RunningHubPolicy()
 }

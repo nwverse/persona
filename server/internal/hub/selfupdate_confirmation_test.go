@@ -150,10 +150,6 @@ func TestClientCompatibilityConfirmationScope(t *testing.T) {
 	server.apps.byCred["other"] = changed
 	check()
 	stale()
-	changed.Channel = "beta"
-	server.apps.byCred["other"] = changed
-	check()
-	stale()
 	other := *updater.release
 	manifest := *other.Manifest
 	manifest.Files = map[string]update.File{"other": {SHA256: "replacement"}}
@@ -326,7 +322,7 @@ func TestConfirmedClientUpgradeWatchdogRollback(t *testing.T) {
 func TestOnlinePreflightComparesWithTheRunningRules(t *testing.T) {
 	server, _, _ := compatibilityHub(t)
 	running := hubPolicy{}.WithClientFloors(proto.MinAppBuild, proto.MinClientProtocol).WithBuildFloors(map[string]int64{"ios/beta": 100})
-	server.clientPolicy = &running
+	server.upd.clientPolicy = &running
 	beta := server.apps.byCred["tablet"] // build 10: only the beta unit is already refused
 	beta.Channel = "beta"
 	server.apps.byCred["beta"] = beta

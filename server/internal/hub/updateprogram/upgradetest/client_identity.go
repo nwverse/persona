@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -28,8 +29,8 @@ type ClientFloors struct {
 // ClientIdentityHub is a running Hub that admits clients by the floors it was started with.
 type ClientIdentityHub struct {
 	URL, Token string
-	// Sign signs target with exactly these claims, as an earlier Hub would have.
-	Sign func(target string, claims map[string]any) string
+	// MAC authenticates a signed URL's payload for a target.
+	MAC func(payload, target string) []byte
 	// VoiceFallback passes the signed URL's verdict from a primary Hub to a member and returns the member's refusal.
 	VoiceFallback func(signed string) string
 }
@@ -135,6 +136,17 @@ func (h ClientIdentityHub) socket(t *testing.T, header http.Header, query url.Va
 	}
 }
 
+// signClaims signs target with exactly these claims, as an earlier Hub would have.
+func (h ClientIdentityHub) signClaims(t *testing.T, target string, claims map[string]any) string {
+	t.Helper()
+	raw, err := json.Marshal(claims)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := base64.RawURLEncoding.EncodeToString(raw)
+	return target + "?sig=v1." + payload + "." + base64.RawURLEncoding.EncodeToString(h.MAC(payload, target))
+}
+
 func (h ClientIdentityHub) sign(t *testing.T, c clientDeclaration) string {
 	t.Helper()
 	code, raw := h.request(t, http.MethodPost, "/api/v1/auth/url-sign", h.authorized(c), map[string]any{"urls": []string{identityTarget}})
@@ -190,7 +202,7 @@ func CheckClientIdentity(t *testing.T, start func(*testing.T, ClientFloors) Clie
 			"client_protocol": proto.MinClientProtocol, "min_hub_protocol": proto.Protocol}
 		get := func(h ClientIdentityHub, claims map[string]any, header http.Header, want string) {
 			t.Helper()
-			signed := h.Sign(identityTarget, claims)
+			signed := h.signClaims(t, identityTarget, claims)
 			if code, _ := h.request(t, http.MethodGet, signed, header, nil); code != want {
 				t.Errorf("headers %v = %q, want %q", header, code, want)
 			}

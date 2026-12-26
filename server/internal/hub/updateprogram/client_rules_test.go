@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"testing"
@@ -219,5 +220,21 @@ func TestVisitUpgradeClientsKeepsTheChannel(t *testing.T) {
 				t.Errorf("%+v live=%v: visited %d times", test, live, visits)
 			}
 		}
+	}
+}
+
+// The confirmation covers exact identities: an app that moved to another channel is a new impact to confirm.
+func TestImpactIdentityIncludesTheChannel(t *testing.T) {
+	now := time.Now().UTC()
+	impact := func(channel string) ImpactSet {
+		s := inventoryStore{tokens: []db.DeviceToken{{ID: "phone"}}, apps: map[string]assistantwire.ClientApp{
+			"phone": {Platform: "ios", Channel: channel, Version: "1.0", Build: "10", ClientProtocol: proto.MinClientProtocol, MinHubProtocol: 1, SeenAt: now},
+		}}
+		_, set, _ := collect(t, installupgrade.HubPolicy{}.WithClientFloors(20, 0), installupgrade.RunningHubPolicy(), proto.Protocol, s, now)
+		return set
+	}
+	stable, beta := impact(""), impact("beta")
+	if len(stable) != 1 || len(beta) != 1 || maps.Equal(stable, beta) || !maps.Equal(stable, impact("")) {
+		t.Fatalf("stable = %v, beta = %v", stable, beta)
 	}
 }

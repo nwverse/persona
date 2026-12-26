@@ -2,8 +2,6 @@ package hub
 
 import (
 	"context"
-	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -56,15 +54,10 @@ func TestClientAdmissionIdentity(t *testing.T) {
 	upgradetest.CheckClientIdentity(t, func(t *testing.T, floors upgradetest.ClientFloors) upgradetest.ClientIdentityHub {
 		policy := hubPolicy{}.WithClientFloors(floors.Build, floors.Protocol).WithBuildFloors(floors.Units)
 		h := newTestHub(t)
-		h.cfg.Token, h.clientPolicy = "identity-fixture", &policy
+		h.cfg.Token, h.upd.clientPolicy = "identity-fixture", &policy
 		srv := httptest.NewServer(h.routes())
 		t.Cleanup(srv.Close)
-		return upgradetest.ClientIdentityHub{URL: srv.URL, Token: h.cfg.Token,
-			Sign: func(target string, claims map[string]any) string {
-				raw, _ := json.Marshal(claims)
-				payload := base64.RawURLEncoding.EncodeToString(raw)
-				return target + "?sig=v1." + payload + "." + base64.RawURLEncoding.EncodeToString(h.computeURLSigMAC(payload, target))
-			},
+		return upgradetest.ClientIdentityHub{URL: srv.URL, Token: h.cfg.Token, MAC: h.computeURLSigMAC,
 			VoiceFallback: func(signed string) string {
 				r := httptest.NewRequest(http.MethodGet, signed, nil)
 				p, _, _ := h.verifySignedURL(r)
