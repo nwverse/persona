@@ -614,6 +614,7 @@ type Settings struct {
 	// RelayQueueAlertMinutes reminds a wake-intended conversation_send sender once after its queued message waits at
 	// least this many minutes without delivery. nil or 0 is off (the default).
 	RelayQueueAlertMinutes *int `json:"relay_queue_alert_minutes,omitempty"`
+	RelayMaxHops           int  `json:"relay_max_hops,omitempty"`
 	// ChatReplyRelay: after a conversation wrote into a Lark chat as the user, other people's new messages there are
 	// told to it (chat_reply.go). nil is off (the default); on while true, and turning it off drops those still queued.
 	ChatReplyRelay *bool `json:"chat_reply_relay,omitempty"`

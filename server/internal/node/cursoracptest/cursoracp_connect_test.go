@@ -118,7 +118,7 @@ func TestCursorACPConnectionAnnouncesTheLaunchers(t *testing.T) {
 	bctx, unbridge := context.WithCancel(ctx)
 	go func() {
 		defer close(bridged)
-		_ = cursor.ENewCursorACPBridge(home, conn, t.Logf).RunContext(bctx, "test")
+		_ = cursor.NewACPBridge(home, conn, t.Logf).RunContext(bctx, "test")
 	}()
 	t.Cleanup(func() { unbridge(); _ = conn.Close(); <-bridged })
 

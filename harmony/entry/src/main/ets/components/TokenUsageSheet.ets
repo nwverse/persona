@@ -574,7 +574,7 @@ export struct TokenUsageSheet {
         .constraintSize({ minHeight: 32 })
         .responseRegion({ x: 0, y: -6, width: '100%', height: Tokens.controlBar })
         .padding({ left: Tokens.spaceS, right: Tokens.spaceS })
-        .backgroundColor(this.projectRange === key ? Colors.sheetCard : Color.Transparent)
+        .backgroundColor(this.projectRange === key ? (this.env.dark ? Colors.pairSegmentActive : Colors.sheetCard) : Color.Transparent)
         .borderRadius(Tokens.radiusControl - 1)
         .shadow(this.projectRange === key ? PhoneStyle.cardElevation(this.env.dark) : { radius: 0, color: Color.Transparent })
         .accessibilitySelected(this.projectRange === key)
@@ -590,7 +590,7 @@ export struct TokenUsageSheet {
     }
     .width('100%')
     .padding(3)
-    .backgroundColor(Colors.control)
+    .backgroundColor(this.env.dark ? Colors.pairSegmentTrack : Colors.control)
     .borderRadius(Tokens.radiusControl)
   }
 
@@ -746,7 +746,7 @@ export struct TokenUsageSheet {
       .constraintSize({ minHeight: 32 })
       .responseRegion({ x: 0, y: -6, width: '100%', height: Tokens.controlBar })
       .padding({ left: Tokens.spaceS, right: Tokens.spaceS })
-      .backgroundColor(this.splitAxis === 'project' ? Colors.sheetCard : Color.Transparent)
+      .backgroundColor(this.splitAxis === 'project' ? (this.env.dark ? Colors.pairSegmentActive : Colors.sheetCard) : Color.Transparent)
       .borderRadius(Tokens.radiusControl - 1)
       .shadow(this.splitAxis === 'project' ? PhoneStyle.cardElevation(this.env.dark) : { radius: 0, color: Color.Transparent })
       .accessibilitySelected(this.splitAxis === 'project')
@@ -770,7 +770,7 @@ export struct TokenUsageSheet {
       .constraintSize({ minHeight: 32 })
       .responseRegion({ x: 0, y: -6, width: '100%', height: Tokens.controlBar })
       .padding({ left: Tokens.spaceS, right: Tokens.spaceS })
-      .backgroundColor(this.splitAxis === 'model' ? Colors.sheetCard : Color.Transparent)
+      .backgroundColor(this.splitAxis === 'model' ? (this.env.dark ? Colors.pairSegmentActive : Colors.sheetCard) : Color.Transparent)
       .borderRadius(Tokens.radiusControl - 1)
       .shadow(this.splitAxis === 'model' ? PhoneStyle.cardElevation(this.env.dark) : { radius: 0, color: Color.Transparent })
       .accessibilitySelected(this.splitAxis === 'model')
@@ -783,7 +783,7 @@ export struct TokenUsageSheet {
     }
     .width('100%')
     .padding(3)
-    .backgroundColor(Colors.control)
+    .backgroundColor(this.env.dark ? Colors.pairSegmentTrack : Colors.control)
     .borderRadius(Tokens.radiusControl)
   }
 

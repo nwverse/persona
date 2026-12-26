@@ -2129,9 +2129,9 @@ struct Index {
         Row({ space: 8 }) {
           if (this.drawerManager) this.assistantHeading(this.drawerManager)
           else Text(tr('persona')).fontSize(Tokens.typeSize('display', this.environment.isCompactSlab)).minFontScale(Tokens.typeMinScale('display')).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSize('display', this.environment.isCompactSlab))).fontWeight(FontWeight.Bold).fontColor(Colors.ink).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis}).layoutWeight(1)
-          PhoneIconButton({symbol: $r('sys.symbol.magnifyingglass'), label:tr('search'), identity:'spaces.search_toggle', controlDiameter:this.drawerMetric(46),
+          PhoneIconButton({symbol: $r('sys.symbol.magnifyingglass'), label:tr('search'), identity:'spaces.search_toggle', controlDiameter:this.drawerMetric(40),
             action:() => { if (this.drawerAcceptsTap()) { this.drawerSearch = ''; this.drawerSearching = true; } }})
-        }.width('100%').padding({left:20,right:20,top:8,bottom:8})
+        }.width('100%').padding({left:16,right:16,top:8,bottom:8})
       }
       if (!this.wide() && this.drawerSearching) {
         PhoneConversationSearch({model:this.model,inline:true,showScopes:this.mergedPhone() || this.model.section === 1 || this.model.section === 4,
@@ -2267,7 +2267,7 @@ struct Index {
         .height(36)
         .linearGradient({
           direction: GradientDirection.Bottom,
-          colors: [[Colors.surfaceTransparent, 0], [this.wide() ? Colors.surface : Colors.phoneDrawerSurface, 1]]
+          colors: [[this.wide() ? Colors.surfaceTransparent : Colors.phoneDrawerSurfaceTransparent, 0], [this.wide() ? Colors.surface : Colors.phoneDrawerSurface, 1]]
         })
         .hitTestBehavior(HitTestMode.None)
         .accessibilityLevel('no')
@@ -2702,9 +2702,9 @@ struct Index {
       if (this.phoneSettingsPage || !this.phoneSettingsQuery.trim()) Row() {
         if (this.phoneSettingsPage) PhoneIconButton({symbol:'navigationBack',
           label:this.phoneSettingsPage === 'machines' ? tr(this.phoneSettingsMachine ? 'phone_machines' : 'settings') : tr('back'),identity:'settings.back',
+          elevated:true,
           action:() => { this.backPhoneSetting(); }})
-        else PhoneIconButton({symbol:'navigationClose',label:tr('close'),identity:'settings.close',
-          action:() => { this.phoneSettingsQuery = ''; this.phoneSettingsShown = false; }})
+        else Blank().width(PhoneStyle.bar)
         Text(this.phoneSettingsPage === 'machines' ? this.routes.phoneSettingsMachineTitle :
           this.phoneSettingsPage==='phone_inbox_sources' ? this.routes.inboxSourcesNav.title || tr('phone_inbox_sources') :
           this.phoneSettingsPage === 'appearance' ? '' : this.phoneSettingsPage === 'phone_language_options' ? tr('language') : this.phoneSettingsPage ? tr(this.routes.settingsLabel(this.phoneSettingsPage)) : tr('settings'))
@@ -2714,7 +2714,10 @@ struct Index {
           .maxFontScale(Tokens.typeMaxScale('navTitle'))
           .maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
           .fontWeight(FontWeight.Bold).fontColor(Colors.ink)
-        Blank().width(PhoneStyle.bar)
+        if (!this.phoneSettingsPage) PhoneIconButton({symbol:'navigationClose',label:tr('close'),identity:'settings.close',
+          elevated:true,tint:Colors.link,
+          action:() => { this.phoneSettingsQuery = ''; this.phoneSettingsShown = false; }})
+        else Blank().width(PhoneStyle.bar)
       }.width('100%').padding({left:PhoneStyle.page,right:PhoneStyle.page,top:16,bottom:10})
       if (this.phoneSettingsPage === 'machines') {
         Stack() {
@@ -2941,16 +2944,34 @@ struct Index {
   }
   private async scanPairing(): Promise<void> {
     if (this.scanning) return;
-    const revision = ++this.scanRevision, generation = this.model.connectionGeneration(), scope = this.model.scope(); this.scanning = true;
+    const revision = ++this.scanRevision, generation = this.model.connectionGeneration(), scope = this.model.scope();
+    const active = (): boolean =>
+      revision === this.scanRevision && this.showSheet && this.sheetKind === 'connect' && this.model.owns(generation, scope);
+    this.scanning = true;
+    this.model.error = '';
     try {
       const host = this.getUIContext().getHostContext();
       if (!host) return;
       const result = await scanBarcode.startScanForResult(host, { scanTypes: [scanCore.ScanType.QR_CODE], enableAlbum: true, enableMultiMode: false });
-      if (revision !== this.scanRevision || !this.showSheet || this.sheetKind !== 'connect' || !this.model.owns(generation, scope)) return;
-      Pairing.parse(result.originalValue); this.address = result.originalValue; this.pairCode = ''; this.model.error = '';
+      if (!active()) return;
+      const raw = (result?.originalValue || '').trim();
+      if (!raw) return;
+      try {
+        Pairing.parse(raw);
+      } catch (_) {
+        const lower = raw.toLowerCase();
+        this.model.error = lower.startsWith('persona://link') || lower.startsWith('janus://link')
+          ? 'phone_pair_computer_link'
+          : 'phone_pair_qr_unrecognized';
+        return;
+      }
+      this.address = raw; this.pairCode = ''; this.model.error = '';
       this.pairManually = true;
       if (this.compactPairing()) await this.connect();
-    } catch (error) { if (revision === this.scanRevision && (error as BusinessError).code !== 1000500002) this.model.error = 'connection_failed'; }
+    } catch (error) {
+      const code = (error as BusinessError).code;
+      if (active() && code !== 1000500002 && code !== 13900012) this.model.error = 'connection_failed';
+    }
     finally { if (revision === this.scanRevision) this.scanning = false; }
   }
   @Builder pairingForm() {

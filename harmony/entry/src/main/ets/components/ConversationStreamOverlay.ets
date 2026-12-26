@@ -33,7 +33,7 @@ export struct ConversationStreamOverlay {
           }
           Blank().layoutWeight(1)
           this.navigation()
-        }.width('100%').padding({ left: Tokens.page, right: Tokens.page, top: 2, bottom: 2 }).alignItems(VerticalAlign.Center)
+        }.width('100%').padding({ left: Tokens.page, right: Tokens.page, top: 0, bottom: 2 }).alignItems(VerticalAlign.Center)
       }
       if (!this.messages.viewingHistory && this.messages.isBotmuxSession && this.messages.botmuxExternalTrigger) {
         Column() {
