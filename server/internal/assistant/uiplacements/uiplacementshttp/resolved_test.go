@@ -2,12 +2,16 @@ package uiplacementshttp
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
+	"encoding/json"
 	"net/http"
+	"reflect"
 	"slices"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
+	"github.com/nwverse/persona/server/internal/assistant/uiplacements/uiplacementscatalog"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
@@ -144,12 +148,18 @@ func TestResolvedReadHTTPValidationAndLiveEdits(t *testing.T) {
 		t.Fatalf("expected adopted tasks entry at index 2, got %+v", afterReg.Entries[2])
 	}
 
-	// Capability must remain unadvertised until catalog task C is wired in.
-	if caps := assistantwire.UIPlacementCapabilities([]string{
+	// ui_placements_resolved_v1 is advertised when present in Manager capabilities; plan_v1 and timeline_v2 stay off.
+	caps := assistantwire.UIPlacementCapabilities([]string{
 		assistantwire.CapabilityUIPlacementsEntryPresentationV1,
 		assistantwire.CapabilityUIPlacementsResolvedV1,
-	}); slices.Contains(caps, assistantwire.CapabilityUIPlacementsResolvedV1) {
-		t.Fatalf("ui_placements_resolved_v1 unexpectedly advertised in %v", caps)
+		assistantwire.CapabilityUIPlacementsPlanV1,
+		assistantwire.CapabilityUIPlacementsTimelineV2,
+	})
+	if !slices.Contains(caps, assistantwire.CapabilityUIPlacementsResolvedV1) {
+		t.Fatalf("ui_placements_resolved_v1 missing from %v", caps)
+	}
+	if slices.Contains(caps, assistantwire.CapabilityUIPlacementsPlanV1) || slices.Contains(caps, assistantwire.CapabilityUIPlacementsTimelineV2) {
+		t.Fatalf("unimplemented convergence capabilities advertised in %v", caps)
 	}
 }
 
@@ -418,6 +428,267 @@ func TestResolvedBackgroundActivityReconciliation(t *testing.T) {
 			got, ok := findResolvedEntry(afterExpand.Resolved, scope, messageProcessBlocks, messageBackgroundActivity)
 			if !ok || got.Visibility != effRegExp.Visibility || got.Source != assistantwire.UIPlacementResolvedSourceOverride {
 				t.Fatalf("resolved[%s] after out-of-band expand = (%+v, %v), want visibility=%s source=override", scope, got, ok, effRegExp.Visibility)
+			}
+		}
+	})
+}
+
+func TestResolvedRealCatalogEndToEndAllHosts(t *testing.T) {
+	realSource := uiplacementscatalog.DefaultReleasedSource()
+
+	t.Run("all_five_hosts_unadopted_match_released", func(t *testing.T) {
+		store := &platformtest.MemStore{}
+		mux := http.NewServeMux()
+		Routes(
+			muxBinder(mux),
+			"carrier",
+			func() Store { return store },
+			func(context.Context, assistantwire.UIPlacementInvalidation) {},
+			func() []assistantwire.UIPlacementBucket { return []assistantwire.UIPlacementBucket{} },
+			WithReleasedCatalog(realSource),
+		)
+
+		for _, host := range assistantwire.UIPlacementHosts {
+			want := uiplacementscatalog.ReleasedForHost(host)
+			if len(want) == 0 {
+				t.Fatalf("real catalog returned no released buckets for host %s", host)
+			}
+			// Request with composer_slots=1 so canonical composer slots match ReleasedForHost directly.
+			path := assistantwire.UIPlacementsPath + "?view=" + assistantwire.CapabilityUIPlacementsEntryPresentationV1 + "&composer_slots=1&resolved=" + string(host)
+			first := response[assistantwire.UIPlacementState](t, uiPlacementRequest(mux, http.MethodGet, path, "home-hub", "full", nil), http.StatusOK)
+			second := response[assistantwire.UIPlacementState](t, uiPlacementRequest(mux, http.MethodGet, path, "home-hub", "full", nil), http.StatusOK)
+			if !reflect.DeepEqual(first.Resolved, want) {
+				t.Fatalf("host %s unadopted resolved != released catalog\ngot:  %+v\nwant: %+v", host, first.Resolved, want)
+			}
+			if !reflect.DeepEqual(second.Resolved, want) {
+				t.Fatalf("host %s second read drifted from released catalog", host)
+			}
+		}
+	})
+
+	t.Run("style_and_limit_only_old_layout_keeps_all_released_controls", func(t *testing.T) {
+		store := &platformtest.MemStore{}
+		owner := assistantwire.UIPlacementOwnerRef{
+			Kind:      assistantwire.UIPlacementOwnerKindHubPublic,
+			HubScope:  "home-hub",
+			ManagerID: "carrier",
+		}
+		limit2 := 2
+		hUnits, rUnits := 1, 2
+		raw, err := json.Marshal(assistantwire.UIPlacementLayout{
+			Owner:    owner,
+			Revision: "r-old-style",
+			Baseline: []assistantwire.UIPlacementBucket{},
+			Overrides: []assistantwire.UIPlacementBucket{
+				{
+					Scope:    "web:regular",
+					RegionID: ConversationHeader,
+					Limit:    &limit2,
+				},
+				{
+					Scope:    "web:regular",
+					RegionID: assistantwire.UIPlacementRegionID("core/navigation.sidebar-conversations"),
+					Limit:    &limit2,
+					Indent: &assistantwire.UIPlacementIndent{
+						HeadingUnits: &hUnits,
+						RowUnits:     &rUnits,
+						Anchor:       assistantwire.UIPlacementIndentAnchorDot,
+					},
+				},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.UpdateSetting(context.Background(), settingKey(owner), func(json.RawMessage) (json.RawMessage, error) {
+			return raw, nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		mux := http.NewServeMux()
+		Routes(muxBinder(mux), "carrier", func() Store { return store }, func(context.Context, assistantwire.UIPlacementInvalidation) {}, nil, WithReleasedCatalog(realSource))
+
+		path := assistantwire.UIPlacementsPath + "?view=" + assistantwire.CapabilityUIPlacementsEntryPresentationV1 + "&composer_slots=1&resolved=web"
+		got := response[assistantwire.UIPlacementState](t, uiPlacementRequest(mux, http.MethodGet, path, "home-hub", "full", nil), http.StatusOK)
+		wantReleased := uiplacementscatalog.ReleasedForHost(assistantwire.UIPlacementHostWeb)
+		if len(got.Resolved) != len(wantReleased) {
+			t.Fatalf("bucket count = %d, want %d", len(got.Resolved), len(wantReleased))
+		}
+		for i, wantBucket := range wantReleased {
+			gotBucket := got.Resolved[i]
+			if !reflect.DeepEqual(gotBucket.Entries, wantBucket.Entries) {
+				t.Fatalf("bucket %s/%s (mount=%q) entries changed by style/limit-only override:\ngot:  %+v\nwant: %+v",
+					wantBucket.Scope, wantBucket.RegionID, wantBucket.Mount, gotBucket.Entries, wantBucket.Entries)
+			}
+			if wantBucket.Scope == "web:regular" && wantBucket.RegionID == ConversationHeader {
+				if gotBucket.Limit == nil || *gotBucket.Limit != 2 {
+					t.Fatalf("expected overridden limit=2 on web:regular header, got %+v", gotBucket.Limit)
+				}
+			}
+			if wantBucket.Scope == "web:regular" && wantBucket.RegionID == "core/navigation.sidebar-conversations" {
+				if gotBucket.Limit == nil || *gotBucket.Limit != 2 || gotBucket.Indent == nil || gotBucket.Indent.Anchor != assistantwire.UIPlacementIndentAnchorDot {
+					t.Fatalf("expected overridden limit+indent on sidebar-conversations, got limit=%v indent=%+v", gotBucket.Limit, gotBucket.Indent)
+				}
+			}
+		}
+	})
+
+	t.Run("dormant_unbound_old_choices_do_not_change_real_catalog_resolved_results", func(t *testing.T) {
+		store := &platformtest.MemStore{}
+		owner := assistantwire.UIPlacementOwnerRef{
+			Kind:      assistantwire.UIPlacementOwnerKindHubPublic,
+			HubScope:  "home-hub",
+			ManagerID: "carrier",
+		}
+		raw, err := json.Marshal(assistantwire.UIPlacementLayout{
+			Owner:    owner,
+			Revision: "r-dormant",
+			// Adopt tasks only for ios so web has no valid binding; add unbound overrides for web controls.
+			Baseline: []assistantwire.UIPlacementBucket{{
+				Scope:    "global",
+				RegionID: ConversationHeader,
+				Entries: []assistantwire.UIPlacementEntry{{
+					ID:         ConversationTasks,
+					Binding:    &assistantwire.UIPlacementBinding{Group: "toolbar", Hosts: []string{"ios"}},
+					Visibility: assistantwire.UIPlacementVisibilityHidden,
+				}},
+			}},
+			Overrides: []assistantwire.UIPlacementBucket{{
+				Scope:    "web:regular",
+				RegionID: ConversationHeader,
+				Entries: []assistantwire.UIPlacementEntry{
+					{ID: ConversationTasks, Visibility: assistantwire.UIPlacementVisibilityHidden},
+					{ID: conversationFiles, Visibility: assistantwire.UIPlacementVisibilityHidden},
+					{ID: assistantwire.UIPlacementID("core/conversation.unknown-future"), Visibility: assistantwire.UIPlacementVisibilityPinned},
+				},
+				Order: []assistantwire.UIPlacementID{
+					assistantwire.UIPlacementID("core/conversation.unknown-future"),
+					conversationFiles,
+					ConversationTasks,
+				},
+			}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.UpdateSetting(context.Background(), settingKey(owner), func(json.RawMessage) (json.RawMessage, error) {
+			return raw, nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		mux := http.NewServeMux()
+		Routes(muxBinder(mux), "carrier", func() Store { return store }, func(context.Context, assistantwire.UIPlacementInvalidation) {}, nil, WithReleasedCatalog(realSource))
+
+		path := assistantwire.UIPlacementsPath + "?view=" + assistantwire.CapabilityUIPlacementsEntryPresentationV1 + "&composer_slots=1&resolved=web"
+		got := response[assistantwire.UIPlacementState](t, uiPlacementRequest(mux, http.MethodGet, path, "home-hub", "full", nil), http.StatusOK)
+		wantReleased := uiplacementscatalog.ReleasedForHost(assistantwire.UIPlacementHostWeb)
+		if !reflect.DeepEqual(got.Resolved, wantReleased) {
+			t.Fatalf("dormant unbound choices changed web resolved result\ngot:  %+v\nwant: %+v", got.Resolved, wantReleased)
+		}
+	})
+
+	t.Run("legacy_get_without_resolved_is_byte_identical_with_real_catalog_wired", func(t *testing.T) {
+		storeWithout := &platformtest.MemStore{}
+		storeWith := &platformtest.MemStore{}
+		owner := assistantwire.UIPlacementOwnerRef{
+			Kind:      assistantwire.UIPlacementOwnerKindHubPublic,
+			HubScope:  "home-hub",
+			ManagerID: "carrier",
+		}
+		seed, err := json.Marshal(assistantwire.UIPlacementLayout{
+			Owner:    owner,
+			Revision: "r-fixed-seed",
+			Baseline: publicRecommendation().Baseline,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, st := range []*platformtest.MemStore{storeWithout, storeWith} {
+			if _, err := st.UpdateSetting(context.Background(), settingKey(owner), func(json.RawMessage) (json.RawMessage, error) {
+				return seed, nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		muxWithout := http.NewServeMux()
+		Routes(muxBinder(muxWithout), "carrier", func() Store { return storeWithout }, func(context.Context, assistantwire.UIPlacementInvalidation) {}, nil)
+		muxWith := http.NewServeMux()
+		Routes(muxBinder(muxWith), "carrier", func() Store { return storeWith }, func(context.Context, assistantwire.UIPlacementInvalidation) {}, nil, WithReleasedCatalog(realSource))
+
+		for _, path := range []string{
+			assistantwire.UIPlacementsPath,
+			assistantwire.UIPlacementsPath + "?view=" + assistantwire.CapabilityUIPlacementsEntryPresentationV1,
+			assistantwire.UIPlacementsPath + "?view=" + assistantwire.CapabilityUIPlacementsEntryPresentationV1 + "&composer_slots=1&timeline=1",
+		} {
+			wWithout := uiPlacementRequest(muxWithout, http.MethodGet, path, "home-hub", "full", nil)
+			wWith := uiPlacementRequest(muxWith, http.MethodGet, path, "home-hub", "full", nil)
+			if wWithout.Code != http.StatusOK || wWith.Code != http.StatusOK {
+				t.Fatalf("GET %s statuses = (%d, %d), want (200, 200)", path, wWithout.Code, wWith.Code)
+			}
+			if !bytes.Equal(wWithout.Body.Bytes(), wWith.Body.Bytes()) {
+				t.Fatalf("GET %s response bytes changed when released catalog was wired", path)
+			}
+		}
+	})
+}
+
+func BenchmarkResolvedWebHTTP(b *testing.B) {
+	store := &platformtest.MemStore{}
+	mux := http.NewServeMux()
+	Routes(muxBinder(mux), "carrier", func() Store { return store }, func(context.Context, assistantwire.UIPlacementInvalidation) {}, nil, WithReleasedCatalog(uiplacementscatalog.DefaultReleasedSource()))
+
+	resolvedPath := assistantwire.UIPlacementsPath + "?view=" + assistantwire.CapabilityUIPlacementsEntryPresentationV1 + "&composer_slots=1&resolved=web"
+	legacyPath := assistantwire.UIPlacementsPath + "?view=" + assistantwire.CapabilityUIPlacementsEntryPresentationV1 + "&composer_slots=1"
+
+	// Warm up store row and process-once PublicCatalog().
+	warm := uiPlacementRequest(mux, http.MethodGet, resolvedPath, "home-hub", "full", nil)
+	if warm.Code != http.StatusOK {
+		b.Fatalf("warmup status = %d", warm.Code)
+	}
+	rawBytes := warm.Body.Bytes()
+	var gzBuf bytes.Buffer
+	gz := gzip.NewWriter(&gzBuf)
+	if _, err := gz.Write(rawBytes); err != nil {
+		b.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		b.Fatal(err)
+	}
+	var state assistantwire.UIPlacementState
+	if err := json.Unmarshal(rawBytes, &state); err != nil {
+		b.Fatal(err)
+	}
+	resolvedOnly, err := json.Marshal(state.Resolved)
+	if err != nil {
+		b.Fatal(err)
+	}
+	var gzResolved bytes.Buffer
+	gzR := gzip.NewWriter(&gzResolved)
+	if _, err := gzR.Write(resolvedOnly); err != nil {
+		b.Fatal(err)
+	}
+	if err := gzR.Close(); err != nil {
+		b.Fatal(err)
+	}
+	b.Logf("resolved=web full response: raw=%d bytes, gzip=%d bytes; resolved-only: raw=%d bytes, gzip=%d bytes; buckets=%d",
+		len(rawBytes), gzBuf.Len(), len(resolvedOnly), gzResolved.Len(), len(state.Resolved))
+
+	b.Run("resolved", func(b *testing.B) {
+		for b.Loop() {
+			w := uiPlacementRequest(mux, http.MethodGet, resolvedPath, "home-hub", "full", nil)
+			if w.Code != http.StatusOK {
+				b.Fatalf("status = %d", w.Code)
+			}
+		}
+	})
+	b.Run("legacy", func(b *testing.B) {
+		for b.Loop() {
+			w := uiPlacementRequest(mux, http.MethodGet, legacyPath, "home-hub", "full", nil)
+			if w.Code != http.StatusOK {
+				b.Fatalf("status = %d", w.Code)
 			}
 		}
 	})

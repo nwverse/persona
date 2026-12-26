@@ -33,7 +33,7 @@ const (
 	UIPlacementComposerSlotsQuery         = "composer_slots"
 
 	// CapabilityUIPlacementsResolvedV1 advertises server-resolved effective layouts (?resolved=<host> paired with
-	// ?view=ui_placements_entry_presentation_v1). Defined in the wire contract ahead of server activation.
+	// ?view=ui_placements_entry_presentation_v1). Published only by the public layout owner when its catalog is wired.
 	CapabilityUIPlacementsResolvedV1 = "ui_placements_resolved_v1"
 	UIPlacementResolvedQuery         = "resolved"
 
@@ -59,7 +59,7 @@ const (
 // UIPlacementCapabilities returns the public capability list supported by a live Manager connection.
 func UIPlacementCapabilities(present []string) []string {
 	capabilities := []string{CapabilityUIPlacementsV1}
-	for _, capability := range []string{CapabilityUIPlacementsEntryPresentationV1, CapabilityUIPlacementsTimelineV1, CapabilityUIPlacementsComposerSlotsV1, CapabilityUIPlacementsUsageV1} {
+	for _, capability := range []string{CapabilityUIPlacementsEntryPresentationV1, CapabilityUIPlacementsTimelineV1, CapabilityUIPlacementsComposerSlotsV1, CapabilityUIPlacementsResolvedV1, CapabilityUIPlacementsUsageV1} {
 		if slices.Contains(present, capability) {
 			capabilities = append(capabilities, capability)
 		}
@@ -74,6 +74,7 @@ func IsUIPlacementCapability(feature string) bool {
 		CapabilityUIPlacementsEntryPresentationV1,
 		CapabilityUIPlacementsTimelineV1,
 		CapabilityUIPlacementsComposerSlotsV1,
+		CapabilityUIPlacementsResolvedV1,
 		CapabilityUIPlacementsPlanV1,
 		CapabilityUIPlacementsUsageV1:
 		return true
@@ -107,6 +108,9 @@ func UIPlacementCapabilitiesMet(pattern string, query url.Values, capabilities [
 		return false
 	}
 	if query.Has(UIPlacementComposerSlotsQuery) && !slices.Contains(capabilities, CapabilityUIPlacementsComposerSlotsV1) {
+		return false
+	}
+	if query.Has(UIPlacementResolvedQuery) && !slices.Contains(capabilities, CapabilityUIPlacementsResolvedV1) {
 		return false
 	}
 	return true

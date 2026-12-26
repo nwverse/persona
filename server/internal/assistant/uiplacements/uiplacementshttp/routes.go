@@ -109,7 +109,7 @@ func (h handler) resource(w http.ResponseWriter, r *http.Request, usageRequest b
 	}
 	query := r.URL.Query()
 	resolvedRequested := query.Has(assistantwire.UIPlacementResolvedQuery)
-	if resolvedRequested && (r.Method != http.MethodGet || owner.Kind != assistantwire.UIPlacementOwnerKindHubPublic || h.released == nil || !assistantwire.ValidUIPlacementResolvedQuery(query)) {
+	if resolvedRequested && (r.Method != http.MethodGet || owner.Kind != assistantwire.UIPlacementOwnerKindHubPublic || !assistantwire.ValidUIPlacementResolvedQuery(query)) {
 		reject(w, assistantwire.UIPlacementRejection{Code: assistantwire.UIPlacementRejectCodeInvalidOperation})
 		return
 	}
@@ -144,6 +144,10 @@ func (h handler) resource(w http.ResponseWriter, r *http.Request, usageRequest b
 			view.composerSlots = true
 		}
 		if resolvedRequested {
+			if h.released == nil {
+				unavailable(w)
+				return
+			}
 			view.resolvedHost = assistantwire.UIPlacementHost(query.Get(assistantwire.UIPlacementResolvedQuery))
 		}
 	} else if composerSlotsRequested || resolvedRequested {

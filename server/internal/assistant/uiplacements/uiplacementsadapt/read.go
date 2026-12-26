@@ -25,15 +25,7 @@ func ReadResolved(current Record, recommendation assistantwire.UIPlacementRecomm
 	if failure != nil {
 		return assistantwire.UIPlacementState{}, failureError("host", failure)
 	}
-	state, err := Read(current, recommendation)
-	if err != nil {
-		return assistantwire.UIPlacementState{}, err
-	}
-	_, layout, err := decodeRow(current)
-	if err != nil {
-		return assistantwire.UIPlacementState{}, err
-	}
-	rec, err := readRecommendation(recommendation)
+	state, layout, rec, err := readDecoded(current, recommendation)
 	if err != nil {
 		return assistantwire.UIPlacementState{}, err
 	}
@@ -132,15 +124,20 @@ func legacyResolvedComposerSlots(buckets []assistantwire.UIPlacementResolvedBuck
 
 // Read prepares the canonical layout and its effective buckets from one committed setting.
 func Read(current Record, recommendation assistantwire.UIPlacementRecommendation) (assistantwire.UIPlacementState, error) {
+	state, _, _, err := readDecoded(current, recommendation)
+	return state, err
+}
+
+func readDecoded(current Record, recommendation assistantwire.UIPlacementRecommendation) (state assistantwire.UIPlacementState, layout uiplacements.Layout, rec uiplacements.Recommendation, err error) {
 	row, layout, err := decodeRow(current)
 	if err != nil {
-		return assistantwire.UIPlacementState{}, err
+		return state, layout, rec, err
 	}
-	rec, err := readRecommendation(recommendation)
+	rec, err = readRecommendation(recommendation)
 	if err != nil {
-		return assistantwire.UIPlacementState{}, err
+		return state, layout, rec, err
 	}
-	state := assistantwire.UIPlacementState{
+	state = assistantwire.UIPlacementState{
 		Layout: row.Value().receipt(current.EntryPresentation, current.ComposerSlots), Recommendation: recommendation, Effective: []assistantwire.UIPlacementBucket{},
 		ProtectedUndo: ProtectedUndoProjection(row.Value()),
 	}
@@ -171,7 +168,7 @@ func Read(current Record, recommendation assistantwire.UIPlacementRecommendation
 		state.Recommendation.Baseline = legacyComposerSlots(state.Recommendation.Baseline)
 		state.Effective = legacyComposerSlots(state.Effective)
 	}
-	return state, nil
+	return state, layout, rec, nil
 }
 
 // timelineProjectionScopes adds every scope named by accepted or recommended timeline buckets without changing the

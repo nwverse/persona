@@ -96,6 +96,10 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/traytell"
 	"github.com/nwverse/persona/server/internal/assistant/turnchanges"
 	"github.com/nwverse/persona/server/internal/assistant/uiplacements/uiplacementsadapt"
+<<<<<<< HEAD
+=======
+	"github.com/nwverse/persona/server/internal/assistant/uiplacements/uiplacementscatalog"
+>>>>>>> origin/feat/ui-placement-resolved
 	"github.com/nwverse/persona/server/internal/assistant/uiplacements/uiplacementshttp"
 	"github.com/nwverse/persona/server/internal/assistant/urgentcall"
 	"github.com/nwverse/persona/server/internal/assistant/views"
@@ -640,6 +644,9 @@ type Service struct {
 	// topicsComponent is the conversation topics component (topics() below reads it, and makes it for a Service a test
 	// builds as a literal).
 	topicsComponent atomic.Pointer[topics.Component]
+	// uiPlacementsReleased holds the released-behavior catalog injected into uiplacementshttp.Routes.
+	// Nil when not injected: ui_placements_resolved_v1 is not advertised and ?resolved=<host> returns unavailable.
+	uiPlacementsReleased uiplacementsadapt.ReleasedSource
 }
 
 // topics returns the conversation topics component, making it on first use. The component keeps its workers and book
@@ -931,17 +938,8 @@ func New(o Options) *Service {
 	s.sessionReviewComp().Routes()
 	s.workspaceBoardRoutes()
 	s.navigationRoutes()
-	placementOpts := []uiplacementshttp.RouteOption{
-		uiplacementshttp.WithUsagePool(db.Background),
-		uiplacementshttp.WithBackgroundActivityBridge(uiplacementshttp.NewStoreBackgroundActivityBridge(s.uiPlacementsStore, s.settingsChanged)),
-	}
-	if released := s.uiPlacementsReleasedSource(); released != nil {
-		placementOpts = append(placementOpts, uiplacementshttp.WithReleasedCatalog(released))
-	}
-	if planCatalog := s.uiPlacementsPlanCatalog(); planCatalog != nil {
-		placementOpts = append(placementOpts, uiplacementshttp.WithPlanCatalogSource(planCatalog))
-	}
-	uiplacementshttp.Routes(s.handle, s.managerIdentity(), s.uiPlacementsStore, s.publishPlacements, uiplacementshttp.UpgradeBaseline, placementOpts...)
+	s.uiPlacementsReleased = uiplacementscatalog.DefaultReleasedSource()
+	uiplacementshttp.Routes(s.handle, s.managerIdentity(), s.uiPlacementsStore, s.publishPlacements, uiplacementshttp.UpgradeBaseline, uiplacementshttp.WithUsagePool(db.Background), uiplacementshttp.WithBackgroundActivityBridge(uiplacementshttp.NewStoreBackgroundActivityBridge(s.uiPlacementsStore, s.settingsChanged)), uiplacementshttp.WithReleasedCatalog(s.uiPlacementsReleased))
 	webfonts.Routes(s.handle, func() webfonts.Store { return s.store() })
 	s.channelRoutes()
 	// The recording module's layer, before its routes (kbRoutes) and its hello capabilities (recording.go).
@@ -1040,17 +1038,6 @@ func (s *Service) publishPlacements(ctx context.Context, event assistantwire.UIP
 func (s *Service) uiPlacementsStore() uiplacementshttp.Store {
 	st, _ := s.store().(uiplacementshttp.Store)
 	return st
-}
-
-// uiPlacementsReleasedSource returns the frozen released-behavior provider once the shared catalog slice lands.
-func (s *Service) uiPlacementsReleasedSource() uiplacementsadapt.ReleasedSource {
-	return nil
-}
-
-// uiPlacementsPlanCatalog returns the production catalog source for stateless diff planning once the shared catalog
-// and resolved-layout slices land. Returning nil keeps ui_placements_plan_v1 unannounced and plan endpoints 503.
-func (s *Service) uiPlacementsPlanCatalog() uiplacementshttp.PlanCatalogSource {
-	return nil
 }
 
 // storeInstalled: a store accessor is installed (New installs one; a bare Service has none).
