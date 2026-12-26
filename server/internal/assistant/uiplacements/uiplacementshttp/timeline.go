@@ -20,6 +20,9 @@ func SettingKey(owner assistantwire.UIPlacementOwnerRef) string {
 	return settingKey(owner)
 }
 
+// timelineCatalogHosts lists every host that supports public timeline placement settings.
+var timelineCatalogHosts = []string{"web", "ios", "macos", "android", "harmony"}
+
 // timelineRecommendation adds the negotiated timeline catalog and baseline to a copy of the selected legacy
 // recommendation. The digest is then recomputed over the complete payload; old requests never receive this copy.
 func timelineRecommendation(base assistantwire.UIPlacementRecommendation) assistantwire.UIPlacementRecommendation {
@@ -30,7 +33,7 @@ func timelineRecommendation(base assistantwire.UIPlacementRecommendation) assist
 		position := defaultTimelinePosition(class)
 		entries = append(entries, assistantwire.UIPlacementTimelineEntry{ClassID: class, Position: position})
 		catalog = append(catalog, assistantwire.UIPlacementTimelineCatalogEntry{
-			ClassID: class, Hosts: []string{"web"}, DefaultPosition: position,
+			ClassID: class, Hosts: slices.Clone(timelineCatalogHosts), DefaultPosition: position,
 		})
 	}
 	rec.Timeline = &assistantwire.UIPlacementTimelineRecommendation{
