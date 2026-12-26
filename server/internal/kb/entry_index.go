@@ -571,7 +571,7 @@ func (e *Engine) ListPage(ctx context.Context, kind, tag string, untitled bool, 
 		} else {
 			en = &rows[i]
 		}
-		if hide != nil && hide(en.Sensitive, en.Category) {
+		if e.ArchiveHidden(en.Kind, en.ID) || hide != nil && hide(en.Sensitive, en.Category) {
 			continue
 		}
 		for _, t := range en.Tags {

@@ -138,7 +138,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 	resets := settings.UILabResets(raw, in.UILabs, in.ExpectedUILabs)
 	if (in.Permission != nil || in.WorkGuide != nil || in.PromptRuntimeSlim != nil || in.ConversationTopicsContext != nil || in.ConversationTopicsAuto != nil ||
 		in.AutoApproveReversibleSettings != nil || fields.Has(daemonalert.ProfileField) ||
-		in.UsageTaskOutcomes != nil || in.AgentNotesDispatch != nil || in.AgentNotesDispatchBytes != nil || in.AgentBackgroundSearch != nil || settings.ToolBudgetsTouched(in.ToolBudgets) ||
+		in.UsageTaskOutcomes != nil || in.AgentNotesDispatch != nil || in.AgentNotesDispatchBytes != nil || in.AgentBackgroundSearch != nil || in.AgentMemorySearch != nil || settings.ToolBudgetsTouched(in.ToolBudgets) ||
 		in.RestartAutoResume != nil || in.TasksKernel != nil || jsonHasKey(raw, "tasks_kernel") ||
 		in.TodosV2AutoSeen != "" || in.TodosV2PendingReviewSLAHours != nil ||
 		in.TodosV2CanWaitSLAHours != nil || in.TodosV2FoldChildren != nil ||
@@ -797,6 +797,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 			settings.CopyBool(&v.UsageTaskOutcomes, in.UsageTaskOutcomes),
 			settings.CopyBool(&v.AgentNotesDispatch, in.AgentNotesDispatch),
 			settings.CopyBool(&v.AgentBackgroundSearch, in.AgentBackgroundSearch),
+			settings.CopyBool(&v.AgentMemorySearch, in.AgentMemorySearch),
 		)
 		if in.AgentNotesDispatchBytes != nil {
 			v.AgentNotesDispatchBytes = in.AgentNotesDispatchBytes

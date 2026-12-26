@@ -248,6 +248,7 @@ func (s *Service) taskDirectoryStatus(ctx context.Context, machine, dir string) 
 }
 
 type deferredTaskStart struct {
+	carried        assembled
 	text           string
 	images         []proto.Image
 	clientMsgID    string
@@ -770,12 +771,13 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		}
 	}
 	// Carry approved memory only after the owner confirmed this plan.
-	if memory, carried := s.handOffMemoryContext(ctx, *t, m.ID); memory != "" {
+	carried := s.handOffMemory(ctx, *t, m.ID)
+	if memory := carried.dispatch.Slot(); memory != "" {
 		background = strings.TrimSpace(background + "\n\n" + memory)
 		noteCtx, todoID := context.WithoutCancel(ctx), t.TodoID
 		defer func() {
-			if err == nil && sid != "" {
-				s.noteHandOffMemory(noteCtx, todoID, carried)
+			if err == nil && sid != "" && t.deferredStart == nil {
+				s.noteHandOffMemory(noteCtx, t.Supervisor, todoID, carried)
 			}
 		}()
 	}
@@ -962,7 +964,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		if params["enforce_readonly"] == true {
 			permMode = proto.ModeDefault
 		}
-		t.deferredStart = &deferredTaskStart{text: deferredText, images: append([]proto.Image(nil), deferredImages...), clientMsgID: clientMsgID, permissionMode: permMode}
+		t.deferredStart = &deferredTaskStart{carried: carried, text: deferredText, images: append([]proto.Image(nil), deferredImages...), clientMsgID: clientMsgID, permissionMode: permMode}
 	}
 	budgetReserved, budgetCtx := false, ctx
 	callNode := func() error {
@@ -1005,9 +1007,9 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		if spawn, ok := ctx.Value(taskSpawnLaunchKey{}).(assistantwire.LaunchCallerInput); ok {
 			taskSrcMachine, taskSrcSessions = s.canonical(spawn.ParentMachine), append([]string{spawn.ParentSession}, taskSrcSessions...)
 		}
-		s.autonomyEngine().PropagateAndAttachTaskTaint(ctx, taskSrcMachine, taskSrcSessions, todo.InboxItem, facts.Origin, builtPrompt, params, time.Now())
+		s.autonomyEngine().PropagateAndAttachTaskTaint(ctx, taskSrcMachine, taskSrcSessions, todo.InboxItem, facts.Origin, carried.dispatch.Inspect(builtPrompt), params, time.Now())
 		deferredText = agentprompt.DeferredTaskPrompt(prompt, params)
-		bindCtx := context.WithValue(budgetCtx, placementBindKey{}, p)
+		bindCtx := context.WithValue(carried.dispatch.Bind(budgetCtx), placementBindKey{}, p)
 		if req, ok := sharedelegation.ConsumeTaskDelegation(&shareDel, &s.humanSent.planGrants, t.planID, t.planIndex, t.TodoID, retry, t.reconnectReplay, s.supportsTodoCreationID(m)); ok {
 			bindCtx = devicewire.WithShareDelegation(bindCtx, req)
 		}

@@ -365,6 +365,8 @@ func (s *Service) allOwnSettings(ctx context.Context) []ownSetting {
 			}},
 		s.offByDefaultBoolSetting(settings.AgentBackgroundSearchKey, "assistant-settings_tool.change_agent_background_search", getSet,
 			func(v *Settings) **bool { return &v.AgentBackgroundSearch }),
+		s.offByDefaultBoolSetting(settings.AgentMemorySearchKey, "assistant-settings_tool.change_agent_memory_search", getSet,
+			func(v *Settings) **bool { return &v.AgentMemorySearch }),
 		s.offByDefaultBoolSetting(spacereview.SettingKey, "assistant-settings_tool.change_space_local_review", getSet,
 			func(v *Settings) **bool { return &v.SpaceLocalReview }),
 		s.promptSlimSetting(settings.PromptRuntimeSlimKey, "assistant-settings_tool.change_prompt_runtime_slim", getSet,
@@ -2934,7 +2936,7 @@ func (s *Service) rulebooks() *rulebooks.Component {
 		DirectionProject:  s.rulebookDirectionProject,
 		EntriesReadAccess: func(id string) (bool, bool) { return s.entries().ReadAccess(id) },
 		EntriesChanged:    s.rulebookEntriesChanged,
-	}).WithAdvisor(s.models(), s.directionLeadIDs, s.directionMachineNow, s.outwardReader)
+	}).WithLocalMainRules(s.repositoryConfig).WithAdvisor(s.models(), s.directionLeadIDs, s.directionMachineNow, s.outwardReader)
 	s.rulebooksComponent.CompareAndSwap(nil, books)
 	return s.rulebooksComponent.Load()
 }

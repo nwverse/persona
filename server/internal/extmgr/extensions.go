@@ -755,6 +755,9 @@ func (h *Manager) attachExtensions(ctx context.Context) {
 	ps.mu.Lock()
 	ps.reg = reg
 	ps.mu.Unlock()
+	if h.cfg != nil && h.cfg.ExtensionMemoryEngines != nil {
+		ps.memory.replaceEngines(h.cfg.ExtensionMemoryEngines)
+	}
 	h.reconcileClaimedModuleEvidenceAfterLoad(ctx)
 	// Adopt the host and proxy before either program can ask for a credential.
 	h.migrateGitHubConfig(ctx)
@@ -901,6 +904,7 @@ func (ps *extensions) changed(c extension.Change) {
 	if ps.h != nil {
 		ps.h.scheduleRegistryChanged(ps.runtimeContext(nil), c)
 	}
+	ps.memorySourcesConfigChanged(c)
 	if ps.h != nil {
 		ps.h.guestDM.CancelWorkspace(c.ID)
 		if c.Old != nil && c.Old.Record.ID != c.ID {
@@ -922,7 +926,6 @@ func (ps *extensions) changed(c extension.Change) {
 		}
 		ps.h.webBundleInstallationChanged(ctx, c.ID, prune)
 	}
-	ps.memorySourcesConfigChanged(c)                                       // the memory sources are read again at the next assembly (memory_sources.go)
 	ps.startLeaseReadinessRefresh(ps.runtimeContext(context.Background())) // read the readiness again off the lease round's path
 	if ps.h != nil && ps.h.opts.TranscriptionChanged != nil {
 		defer ps.h.opts.TranscriptionChanged()

@@ -1,0 +1,253 @@
+package memoryapp
+
+import (
+	"slices"
+	"strings"
+
+	"github.com/nwverse/persona/server/internal/assistant/memrecall"
+	"github.com/nwverse/persona/server/internal/lazyre"
+)
+
+// Ticket numbers are identifiers, not fuzzy terms. Compare complete digit runs
+// so neither a truncated prefix nor a different last digit can match.
+var recallNumber = lazyre.New(`[0-9]{5,}`)
+
+func (e Entry) evidenceText() string {
+	if e.record.Observation {
+		return strings.TrimPrefix(e.record.Text, inferencePrefix(e.record.SourceRefs))
+	}
+	return e.record.Text
+}
+
+func inferencePrefix(refs []string) string {
+	return "[Inference from " + strings.Join(refs, ", ") + "] "
+}
+
+// RankedRecall keeps semantic-only hits. Prefer direct evidence, then refine
+// just the first two groups of three using distinct query terms. Preserve the
+// provider order on ties and leave the long tail in semantic order.
+func (m Merged) RankedRecall(query string) []Entry {
+	return m.rankedRecall(query, FactCandidates)
+}
+
+// MainRecall looks beyond the automatic shortlist for corroborated direct
+// evidence. The caller still checks live sources and gates the visible results.
+func (m Merged) MainRecall(query string) []Entry {
+	return m.rankedRecall(query, 64)
+}
+
+func (m Merged) rankedRecall(query string, window int) []Entry {
+	ids := recallNumber.FindAllString(query, -1)
+	var facts, observations []Entry
+	for _, e := range m.entries {
+		if len(ids) > 0 {
+			found := recallNumber.FindAllString(e.evidenceText(), -1)
+			if !slices.ContainsFunc(ids, func(id string) bool { return slices.Contains(found, id) }) {
+				continue
+			}
+		}
+		if e.record.Observation {
+			observations = append(observations, e)
+		} else {
+			facts = append(facts, e)
+		}
+	}
+	terms := sceneTerms(query)
+	lower := strings.ToLower(query)
+	head := facts[:min(len(facts), window)]
+	scores := make(map[string]int, len(head))
+	for i, e := range head {
+		// Standing instructions are not direct answers.
+		if e.IsStanding() {
+			continue
+		}
+		seen := map[string]bool{}
+		scanTerms(e.evidenceText(), true, func(term string) bool {
+			if _, ok := slices.BinarySearch(terms, term); ok && !seen[term] {
+				seen[term] = true
+				scores[e.ID()]++
+			}
+			return false
+		})
+		// A single incidental word cannot promote a distant result.
+		if window > FactCandidates && e.matchesRecallSubject(lower) {
+			scores[e.ID()] += relevantTerms
+		} else if i >= FactCandidates && scores[e.ID()] < relevantTerms {
+			delete(scores, e.ID())
+		}
+	}
+	slices.SortStableFunc(head, func(a, b Entry) int { return scores[b.ID()] - scores[a.ID()] })
+	return append(facts, observations...)
+}
+
+// MainFactCandidates checks the visible shortlist only. Rank is relative, so
+// a descriptive query needs at least one shared term or named subject. Keep
+// semantic recall for terse topics and exact IDs already checked by RankedRecall.
+func MainFactCandidates(query string, entries []Entry) []Entry {
+	if len(entries) == 0 || recallNumber.MatchString(query) {
+		return entries
+	}
+	terms := slices.DeleteFunc(sceneTerms(query), func(term string) bool { return memrecall.EntityStopwords[term] })
+	if len(terms) < 2 {
+		return entries
+	}
+	lower := strings.ToLower(query)
+	match := func(term string) bool {
+		_, ok := slices.BinarySearch(terms, term)
+		return ok
+	}
+	return slices.DeleteFunc(entries, func(e Entry) bool {
+		if scanTerms(e.evidenceText(), true, match) {
+			return false
+		}
+		return !e.matchesRecallSubject(lower)
+	})
+}
+
+func (e Entry) matchesRecallSubject(lower string) bool {
+	// AutoFact admits only a single project for scoped records.
+	if e.where != nil && len(e.where.Places) == 1 {
+		if _, ok := memrecall.MatchEntityInQuery(lower, string(e.where.Places[0].ID)); ok {
+			return true
+		}
+	}
+	for _, subject := range e.subjects() {
+		if _, ok := memrecall.MatchEntityInQuery(lower, subject); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// Operational verbs and scope labels describe many unrelated assignments.
+// i18n-ignore: query vocabulary, not UI copy.
+var taskFiller = lazyre.New(`(?i)工作|项目|验收|核对|检查|共享|决定|其他|上次|任务|确认|发布|\b(?:review|verify|project|acceptance|release|task|check)\b`)
+
+// ProjectWorkerCandidates keeps scoped evidence and short semantic searches.
+// Match global rules against the object of a descriptive task after authorization.
+func ProjectWorkerCandidates(query string, entries []Entry) []Entry {
+	if len(sceneTerms(query)) <= relevantTerms {
+		return entries
+	}
+	topic := taskFiller.ReplaceAllString(query, " ")
+	terms := sceneTerms(topic)
+	return slices.DeleteFunc(entries, func(e Entry) bool {
+		if e.where != nil || e.matchesRecallSubject(strings.ToLower(topic)) {
+			return false
+		}
+		match := termMatch{terms: terms, scene: true}
+		return !scanTerms(sceneFiller.Replace(e.evidenceText()), true, match.hit)
+	})
+}
+
+// HasFactSubject rules out filler and one incidental keyword.
+func HasFactSubject(query string) bool { return len(sceneTerms(query)) >= relevantTerms }
+
+// FuseMainFacts ranks direct, authorized evidence together. Require stronger
+// overlap for local text than for a provider's semantic shortlist.
+func FuseMainFacts(query string, local, semantic []Entry) []Entry {
+	terms := sceneTerms(query)
+	allTerms := splitTerms(query, true)
+	ids := recallNumber.FindAllString(query, -1)
+	scores := map[string]int{}
+	topics := map[string]string{}
+	var out []Entry
+	for i, e := range append(local, semantic...) {
+		text := e.evidenceText()
+		decision := i < len(local) && strings.HasSuffix(e.SourceRef(), "/memory.jsonl")
+		seen := map[string]bool{}
+		matched := map[string]bool{}
+		scanTerms(text, true, func(t string) bool {
+			if decision {
+				if _, ok := slices.BinarySearch(allTerms, t); ok {
+					matched[t] = true
+				}
+			}
+			if _, ok := slices.BinarySearch(terms, t); ok && !memrecall.EntityStopwords[t] {
+				seen[t] = true
+			}
+			return false
+		})
+		if i < len(local) {
+			if e.SourceRef() != "" {
+				var matchedTerms []string
+				for _, term := range terms {
+					if seen[term] {
+						matchedTerms = append(matchedTerms, term)
+					}
+				}
+				topics[e.ID()] = e.SourceRef() + "\x00" + strings.Join(matchedTerms, " ")
+			}
+			// An accepted choice can name defaults and constraints that are
+			// common filler in ordinary prose. Require a specific anchor as well.
+			corroborated := decision && len(seen) > 0 && len(matched) >= max(4, (len(allTerms)+4)/5)
+			if len(seen) < max(2, (len(terms)+4)/5) && !corroborated {
+				continue
+			}
+			if len(ids) > 0 && !slices.ContainsFunc(ids, func(id string) bool { return slices.Contains(recallNumber.FindAllString(text, -1), id) }) {
+				continue
+			}
+		} else if len(terms) >= 4 && len(seen) == 1 && !e.matchesRecallSubject(strings.ToLower(query)) && len(ids) == 0 {
+			continue
+		}
+		score := len(seen)
+		if decision {
+			score = len(matched) + 3
+		}
+		if i < len(local) {
+			for term := range seen {
+				if len(term) >= 3 && term[0] >= 'a' && term[0] <= 'z' && strings.Contains(query, strings.ToUpper(term[:1])+term[1:]) {
+					score += 3
+					break
+				}
+			}
+		}
+		scores[e.ID()] = score
+		out = append(out, e)
+	}
+	slices.SortStableFunc(out, func(a, b Entry) int {
+		if a.Inferred() != b.Inferred() {
+			if a.Inferred() {
+				return 1
+			}
+			return -1
+		}
+		return scores[b.ID()] - scores[a.ID()]
+	})
+	unique := map[string]bool{}
+	covered := map[string]bool{}
+	var primary, additional []Entry
+	for _, e := range out {
+		key := strings.TrimRight(strings.ToLower(strings.Join(strings.Fields(e.evidenceText()), " ")), ".!?。！？")
+		// For narrative summaries, collapse repeated word sets under the same
+		// source and query topic. Keep the order of accepted decisions intact:
+		// exchanging two arguments can reverse a constraint.
+		if topic := topics[e.ID()]; topic != "" && strings.HasSuffix(e.SourceRef(), "/summary.md") {
+			words := strings.Fields(key)
+			if len(words) >= 4 {
+				slices.Sort(words)
+				repeated := topic + "\x00" + strings.Join(words, " ")
+				if unique[repeated] {
+					continue
+				}
+				unique[repeated] = true
+			}
+		}
+		if unique[key] {
+			continue
+		}
+		unique[key] = true
+		topic := topics[e.ID()]
+		if topic != "" && covered[topic] {
+			// Keep contradictory or additional evidence available after novel topics.
+			additional = append(additional, e)
+			continue
+		}
+		if topic != "" {
+			covered[topic] = true
+		}
+		primary = append(primary, e)
+	}
+	ranked := append(primary, additional...)
+	return ranked[:min(len(ranked), FactCandidates)]
+}

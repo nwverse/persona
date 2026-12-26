@@ -86,6 +86,7 @@ CLASSIFICATION: dict[str, object] = {
     "legacy_phone_tools": KEEP,
     "legacy_mail_accounts": KEEP,
     "local_managers": KEEP,
+    "manager_main_rules": KEEP,
     "assistant_workspace": KEEP,
     "manager_assistant_workspace": KEEP,
     "assistant_tracks": KEEP,

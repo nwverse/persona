@@ -32,10 +32,10 @@ func Combine(scene, pool []Entry) []Entry {
 	}
 	seen := make(map[string]bool, len(scene))
 	for _, e := range scene {
-		seen[e.record.ID] = true
+		seen[e.ID()] = true
 	}
 	for _, e := range pool {
-		if !seen[e.record.ID] {
+		if !seen[e.ID()] {
 			scene = append(scene, e)
 		}
 	}
@@ -53,7 +53,7 @@ func (e Entry) subjects() []string {
 // subjects for the existing project matcher.
 func ProjectHits(entries []Entry, slug, name string, dedup *memrecall.TurnDedup, norm func(string) string) []Entry {
 	return memrecall.SelectProjectEntries(entries, slug, name, dedup, func(e Entry) (string, string, []string, int) {
-		return ExtensionEntryIDPrefix + e.record.ID, norm(e.record.Text), e.record.Subjects, e.record.Rank
+		return ExtensionEntryIDPrefix + e.ID(), norm(e.record.Text), e.record.Subjects, e.record.Rank
 	})
 }
 
@@ -67,16 +67,16 @@ func (s Scene) matches(entries []Entry, dedup *memrecall.TurnDedup, norm func(st
 	for i, e := range entries {
 		if e.sceneMatched && q != "" && s.InSpace() && (e.record.Layer == "stance" || e.record.Layer == "domain_principle") {
 			out = append(out, e)
-			seen[e.record.ID] = true
+			seen[e.ID()] = true
 			continue
 		}
-		candidates = append(candidates, memrecall.NewEntityEntry(ExtensionEntryIDPrefix+e.record.ID, e.record.Text, e.subjects(), e.record.Rank, i))
+		candidates = append(candidates, memrecall.NewEntityEntry(ExtensionEntryIDPrefix+e.ID(), e.record.Text, e.subjects(), e.record.Rank, i))
 	}
 	byRank := func(a, b Entry) int { return b.record.Rank - a.record.Rank }
 	slices.SortStableFunc(out, byRank)
 	for _, m := range memrecall.MatchEntityEntries(q, candidates, dedup, norm) {
 		e := entries[m.Entry().Order()]
-		seen[e.record.ID] = true
+		seen[e.ID()] = true
 		out = append(out, e)
 	}
 	if s.params.Space == "" {
@@ -85,7 +85,7 @@ func (s Scene) matches(entries []Entry, dedup *memrecall.TurnDedup, norm func(st
 	terms := sceneTerms(s.params.Query)
 	var extra []Entry
 	for _, e := range entries {
-		if seen[e.record.ID] || dedup.Has(ExtensionEntryIDPrefix+e.record.ID, norm(e.record.Text)) {
+		if seen[e.ID()] || dedup.Has(ExtensionEntryIDPrefix+e.ID(), norm(e.record.Text)) {
 			continue
 		}
 		if bodyMatch(terms, e) {
@@ -154,7 +154,7 @@ func (s Scene) DynamicWithRecall(recall memrecall.UnifiedRecallOutcome, entries 
 	var delivered []proto.AssistantEntry
 	if !recall.SuppressLegacy() {
 		for _, e := range s.matches(entries, dedup, norm) {
-			id := ExtensionEntryIDPrefix + e.record.ID
+			id := ExtensionEntryIDPrefix + e.ID()
 			if !dedup.Has(id, norm(e.record.Text)) && add(e.Guarded(lang)+tail(e)) {
 				dedup.Add(id, norm(e.record.Text))
 				delivered = append(delivered, proto.AssistantEntry{ID: proto.AssistantEntryID(id), MemoryExtension: e.source})
@@ -171,7 +171,13 @@ func (s Scene) DynamicWithRecall(recall memrecall.UnifiedRecallOutcome, entries 
 
 // BatchOf validates and orders one source. A missing classification is
 // trusted only when every page promises to supply it.
-func BatchOf(pages []wire.MemoryEntriesResult) (entries []Entry, tagged bool, standingBytes int, drops map[string]int) {
+func BatchOf(pages []wire.MemoryEntriesResult) ([]Entry, bool, int, map[string]int) {
+	entries, tagged, standingBytes, drops := validatedBatch(pages)
+	orderEntriesForAssembly(entries)
+	return entries, tagged, standingBytes, drops
+}
+
+func validatedBatch(pages []wire.MemoryEntriesResult) (entries []Entry, tagged bool, standingBytes int, drops map[string]int) {
 	tagged = len(pages) > 0
 	seen := map[string]bool{}
 	for _, p := range pages {
@@ -187,8 +193,11 @@ func BatchOf(pages []wire.MemoryEntriesResult) (entries []Entry, tagged bool, st
 			entries = append(entries, e)
 		}
 	}
-	memrecall.OrderForAssembly(entries, func(e Entry) bool { return e.record.Standing }, func(e Entry) int { return e.record.Rank })
 	return entries, tagged, standingBytes, drops
+}
+
+func orderEntriesForAssembly(entries []Entry) {
+	memrecall.OrderForAssembly(entries, func(e Entry) bool { return e.record.Standing }, func(e Entry) int { return e.record.Rank })
 }
 
 // RecallCandidates uses the source text for relevance, and the guarded text
@@ -196,7 +205,7 @@ func BatchOf(pages []wire.MemoryEntriesResult) (entries []Entry, tagged bool, st
 func RecallCandidates(pool []Entry, visible []proto.AssistantEntry) []memrecall.RecallEntry {
 	byID := make(map[string]Entry, len(pool))
 	for _, orig := range pool {
-		byID[ExtensionEntryIDPrefix+orig.record.ID] = orig
+		byID[ExtensionEntryIDPrefix+orig.ID()] = orig
 	}
 	candidates := make([]memrecall.RecallEntry, 0, len(visible))
 	for idx, e := range visible {
@@ -206,4 +215,32 @@ func RecallCandidates(pool []Entry, visible []proto.AssistantEntry) []memrecall.
 		).WithMatchText(orig.record.Text).WithOrigin(orig.record.OriginSpace).WithSceneMatch(orig.sceneMatched))
 	}
 	return candidates
+}
+
+// MainFacts renders only policy-selected facts, in provider order. Charge
+// the actual prompt including the heading and skip oversized lines whole.
+func MainFacts(entries []Entry, lang string, dedup *memrecall.TurnDedup, norm func(string) string) (string, []proto.AssistantEntry) {
+	d := prompts.StandingMemory{Language: lang}
+	var sent []proto.AssistantEntry
+	var section string
+	for _, e := range entries {
+		id, key := ExtensionEntryIDPrefix+e.ID(), norm(e.record.Text)
+		if key == "" || dedup.Has(id, key) {
+			continue
+		}
+		line := textfmt.OneLine(prompts.ContextBody(e.Guarded(lang)))
+		d.Entries = append(d.Entries, prompts.MemoryEntry{Text: line})
+		next := prompts.RenderEntityMemory(d)
+		if len(next) > HandoffFactMax {
+			d.Entries = d.Entries[:len(d.Entries)-1]
+			continue
+		}
+		section = next
+		dedup.Add(id, key)
+		sent = append(sent, proto.AssistantEntry{ID: proto.AssistantEntryID(id), MemoryExtension: e.source})
+		if len(sent) == FactCount {
+			break
+		}
+	}
+	return section, sent
 }

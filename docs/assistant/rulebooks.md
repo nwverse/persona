@@ -93,6 +93,29 @@ priority 90 or more stays, even past the size; the others join by priority while
 says how many were left out and that `rulebook_read` has them all. Personal rules go in only where the owner's personal
 memory may.
 
+## In the direct main conversation
+
+Under the direct prompt profile (`docs/assistant/assistant.md` "Prompt profiles"), a rulebook whose
+`audience.inject_snapshot` is on, whose `audience.roles` name `main` and that has no `audience.project` goes into the
+main conversation's `<persona-context>` snapshot (`assistant/rulebooks/main_rulebooks.go`), rendered like a leader's.
+The ledger and the optional local working rules both remain available when the memory extension is off, slow or
+unreachable.
+
+- **Who**: the main conversation on the owner's own computer. A guest's, outward-writing, side or space conversation,
+  a clean scheduled round and the standard profile do not get it.
+- **Which rules**: active general rules. A rule of another space, of a project or of another computer, or with a
+  sensitive category, stays out; `rulebook_read` still reads it.
+- **Size**: the whole section is at most 8192 bytes. Rules go in by priority across the rulebooks, so hard lines
+  (priority 90 or more) come first, and each rulebook also keeps to its `snapshot_max_bytes`. Unlike in a leader's
+  context, hard lines cannot go past the size. A line says how many rules were left out.
+
+To add local working rules, keep `main-rules.md` next to the Assistant Manager's `manager.json`. The built-in Manager's
+path is `~/.persona/managers/assistant/main-rules.md`. Use UTF-8 Markdown with mode `0600` or `0400` and include only
+general instructions intended for the owner and the model in the direct main conversation. The Manager reads the
+file on each eligible turn and gives it first use of the same 8192-byte budget. The file is skipped when it is a link,
+when its body or rendered section exceeds the budget, or when it contains a recognized privacy signal or private
+profile marker.
+
 ## A read-only copy on a computer
 
 With `materialize.enabled`, the hub has the node of `materialize.machine_id` write the rendered rulebook with

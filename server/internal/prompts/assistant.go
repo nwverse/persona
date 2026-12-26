@@ -76,9 +76,11 @@ type AssistantClaudeMD struct {
 
 	// WriteBoundary adds the delegation rule for a protected main conversation.
 	WriteBoundary bool
-	// AutoMemoryOff: manager.json's assistant.auto_memory is false. The memory line tells the assistant not to write
-	// memory and to propose the user's own collaboration rules for lasting preferences instead.
+	// AutoMemoryOff: local auto-memory is off, either by manager.json's assistant.auto_memory or because a primary
+	// memory writer owns durable remembers. The memory line changes accordingly.
 	AutoMemoryOff bool
+	// PrimaryMemoryWriter points lasting preferences at memory_remember while the primary engine is enabled.
+	PrimaryMemoryWriter bool
 
 	// CompactMode selects the optional compaction block embedded in CLAUDE.md (#32648, #42266). Default and none emit
 	// nothing so each runtime uses its native compaction; custom emits CompactCustom verbatim.
@@ -1244,9 +1246,10 @@ func RenderRefused(reason string) string { return render("assistant/refused", re
 
 // CodexMemory tells the Codex assistant about the memory it shares with Claude (assistant/codex_memory).
 type CodexMemory struct {
-	Dir       string
-	Index     string // MEMORY.md, trimmed
-	Truncated bool   // Index is the start of a longer one
+	Dir                 string
+	Index               string // MEMORY.md, trimmed
+	Truncated           bool   // Index is the start of a longer one
+	PrimaryMemoryWriter bool
 }
 
 func RenderCodexMemory(m CodexMemory) string { return render("assistant/codex_memory", m) }
@@ -1263,6 +1266,8 @@ type RuntimeInstructions struct {
 	Truncated bool   // Index is the start of a longer one
 	// MemoryTools tells remote runtimes (caps.remote_agent) to read and write shared memory via memory_read / memory_write.
 	MemoryTools bool
+	// PrimaryMemoryWriter replaces local-note writing with the memory_remember tool while keeping existing reads.
+	PrimaryMemoryWriter bool
 	// Gates are the skills' gated commands this machine runs as tools (a plugin's assistant.gate with a tool).
 	Gates []RuntimeGate
 }
@@ -1273,7 +1278,7 @@ type RuntimeGate struct {
 }
 
 func RenderRuntimeInstructions(r RuntimeInstructions) string {
-	if r.Dir == "" && len(r.Gates) == 0 {
+	if r.Dir == "" && len(r.Gates) == 0 && !r.PrimaryMemoryWriter {
 		return ""
 	}
 	return render("assistant/runtime_instructions", r)
