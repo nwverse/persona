@@ -183,8 +183,9 @@ function QueuePanelBody({
   onCopyCommand,
   sessionGen,
 }: QueuePanelProps & { sessionGen: RefObject<number> }) {
-  const queued = useMemo(() => session.queued ?? [], [session.queued]);
-  const { rows: confirmed, accepted, planEdit } = useQueueEntries(session, pending, memory, onAccepted);
+  const { rows: confirmed, accepted, planEdit, viewQueued } = useQueueEntries(session, pending, memory, onAccepted);
+  // A held stale push keeps the confirmed own rows; the rest (relayed) still come from the wire.
+  const queued = useMemo(() => viewQueued ?? session.queued ?? [], [viewQueued, session.queued]);
   const optimistic = local.filter((p) => !accepted.includes(p.id));
   // the user's own come first; the rest came from other conversations and are only shown (#4342)
   const own = confirmed.length;
@@ -377,6 +378,8 @@ function QueuePanelBody({
       }
       const finish = planEdit(keep);
       let matched = false;
+      let failed = false;
+      let confirmedQueue: string[] | undefined;
       try {
         const result = targetEdit
           ? ((await targetEdit(keep)) ?? undefined)
@@ -392,9 +395,14 @@ function QueuePanelBody({
         matched = result?.queue !== undefined
           ? result.queue.length === own && result.queue.every((raw, i) => raw === ownRows[i].raw)
           : Boolean(targetEdit);
+        confirmedQueue = result?.queue;
         return { sent: true, result };
+      } catch (err) {
+        failed = true;
+        throw err;
       } finally {
-        if (mounted.current) finish(matched);
+        // `matched=false` on a successful request means its confirming push is late, not that the edit failed.
+        if (mounted.current) finish(failed ? false : matched, failed, confirmedQueue);
       }
     };
     if (targetEdit) return execute();
