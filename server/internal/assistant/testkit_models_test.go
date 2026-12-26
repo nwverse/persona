@@ -810,10 +810,7 @@ func newMemLogicalFixture(t *testing.T, active logwire.Segment) (*Service, *fake
 		convs: map[[2]string]*db.LogicalConversation{
 			{"server", "main"}: {
 				MachineID: "server", SessionID: "main", Epoch: 2,
-				Segments: []logwire.Segment{
-					reloadSegment("one", 1, "main", "claude", "claude", "retired"),
-					active,
-				},
+				Segments: []logwire.Segment{reloadSegment("one", 1, "main", "claude", "claude", "retired"), active},
 			},
 		},
 	}
