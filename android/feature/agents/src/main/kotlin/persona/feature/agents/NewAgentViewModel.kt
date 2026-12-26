@@ -1053,10 +1053,10 @@ internal class NewAgentViewModel(
             when (fit) {
                 NewAgentHost.Fit.Keep -> listedNow
                 NewAgentHost.Fit.Restore -> listedNow.copy(selection = it.selection.copy(launcher = held.launcher, effort = held.effort),
-                    model = held.model, providerEffort = held.providerEffort, pickedTier = held.tier, hostDropped = null)
+                    model = held.model, providerMode = "", providerEffort = held.providerEffort, pickedTier = held.tier, hostDropped = null)
                 NewAgentHost.Fit.Drop -> listedNow.copy(
                     selection = it.selection.copy(launcher = if (it.follow != null) "" else initialLauncher(null, launchers)),
-                    model = "", providerEffort = "", pickedTier = null, orchestrator = null,
+                    model = "", providerMode = "", providerEffort = "", pickedTier = null, orchestrator = null,
                     hostDropped = AgentText(R.string.agents_new_host_dropped, title, engine))
             }.settled()
         }
@@ -1172,12 +1172,20 @@ internal class NewAgentViewModel(
         mutable.update { it.withCurrentComputer(machines.value).copy(hostLoading = true) }
         hostLists[key]?.let { applyHost(key, it) } ?: readHost(key)
         val checked = state.value.withCurrentComputer(machines.value)
+        if (checked.target != key) {
+            // The requested list was superseded while Start owned this read. Release the old
+            // loading state even when the user is already back on the original engine.
+            mutable.value = checked.copy(hostLoading = false)
+            followHost()
+            return null
+        }
         if (!checked.hostMatches) {
             mutable.value = checked.copy(hostLoading = false, hostUnread = true, error = checked.hostReadError)
             return null
         }
+        // A model that has not been confirmed by this host must not silently become a default start.
         return checked.takeIf { it.selection.launcher == form.selection.launcher && it.modelLauncher == form.modelLauncher &&
-            it.agentType == form.agentType && firstStartBlocker(it, machines.value) == null }
+            it.agentType == form.agentType && it.sentModel == form.sentModel && firstStartBlocker(it, machines.value) == null }
     }
 
     fun submit() {

@@ -520,6 +520,40 @@ class NewAgentHostTest {
         assertEquals("paseo", model.state.value.runningLauncher?.source)
     }
 
+    @Test fun returningToTheOriginalEngineMidSubmitDoesNotStrandTheForm() = changingHosts { service, model ->
+        advanceUntilIdle()
+        model.prompt("Still here")
+        service.holdNext = true
+        service.switchTo("paseo")
+        model.submit()
+        runCurrent()
+        service.switchTo("orca")
+        runCurrent()
+        service.finishOld.resume(Unit)
+        advanceUntilIdle()
+        assertTrue(model.state.value.hostReady)
+        assertFalse(model.state.value.starting)
+        assertTrue(service.requests.isEmpty())
+        model.submit()
+        advanceUntilIdle()
+        assertEquals("Still here", service.requests.single().prompt)
+    }
+
+    @Test fun anImmediateTapCannotSilentlyDropTheChosenModel() = changingHosts { service, model ->
+        advanceUntilIdle()
+        model.pickModel("model-orca")
+        service.switchTo("paseo")
+        model.submit()
+        advanceUntilIdle()
+        assertTrue(service.requests.isEmpty())
+        assertTrue(model.state.value.hostReady)
+        assertFalse(model.state.value.starting)
+        model.pickModel("model-paseo")
+        model.submit()
+        advanceUntilIdle()
+        assertEquals("model-paseo", service.requests.single().model)
+    }
+
     @Test fun aRefreshFailureAfterCreatingAWorktreeKeepsTheCheckoutForRetry() = changingHosts(configure = { worktree = CompletableDeferred() }) { service, model ->
         advanceUntilIdle()
         model.prompt("Keep the draft")
