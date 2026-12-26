@@ -1201,6 +1201,12 @@ func (s *Session) Bot() *BotRef {
 // IsBot reports whether s belongs to a bot (Session.Bot() != nil).
 func (s *Session) IsBot() bool { return s.Bot() != nil }
 
+// IsBotHome reports whether s is a bot's open Home Chat (Session.Bot() != nil && Session.Bot().Home).
+func (s *Session) IsBotHome() bool {
+	b := s.Bot()
+	return b != nil && b.Home
+}
+
 // SetBot replaces the sparse bot mark copy-on-write (nil or empty id+name clears it and releases an empty Hierarchy).
 func (s *Session) SetBot(bot *BotRef) {
 	clean := bot.Sanitized()
