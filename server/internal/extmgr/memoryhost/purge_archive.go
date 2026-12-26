@@ -1,4 +1,4 @@
-package extmgr
+package memoryhost
 
 import (
 	"context"
@@ -14,8 +14,8 @@ import (
 )
 
 type archiveMemoryPurge struct {
-	manager *Manager
-	grant   memoryRetainGrant
+	manager *Service
+	grant   retainGrant
 }
 
 func (a archiveMemoryPurge) Purge(ctx context.Context, t assistantwire.PurgeTombstone, target assistantwire.PurgeTarget) (assistantwire.PurgeReceipt, error) {
@@ -87,24 +87,24 @@ func (a archiveMemoryPurge) documents(ctx context.Context, chats []kbwire.Retain
 }
 
 func (a archiveMemoryPurge) runDocuments(ctx context.Context, t assistantwire.PurgeTombstone, docs []memoryRetainSourceRef, readback bool) (int, int, error) {
-	ps, b := a.manager.extensions, a.grant.binding
-	hp := ps.runtimeAt(b.Extension)
+	ps, b := a.manager.sources, a.grant.binding
+	hp := ps.lookup(b.Extension)
 	if !memoryRuntimeEpoch(hp, a.grant.epoch) {
-		return 0, 0, errMemorySourceChanged
+		return 0, 0, ErrSourceChanged
 	}
-	caller, gen, _, err := ps.memory.processCaller(hp, b.Extension, ctx)
+	caller, gen, _, err := ps.tracker.processCaller(hp, b.Extension, ctx)
 	if err != nil {
 		return 0, 0, err
 	}
 	current := func() bool {
-		return !a.manager.isMember() && ps.memory.engineConfig() == a.grant.config && ps.memorySourceCurrent(b.Extension, hp, a.grant.epoch, gen)
+		return !a.manager.member() && ps.tracker.EngineConfig() == a.grant.config && ps.memorySourceCurrent(b.Extension, hp, a.grant.epoch, gen)
 	}
 	// Bound each RPC independently so an installed engine can resume pending work.
 	ctx = host.WithCallTimeout(ctx, 30*time.Second)
 	rpc := fencedMemoryCaller{caller, current}
 	for n, doc := range docs {
 		op := "forget-" + retainIdentity(string(t.ID), doc.ID, doc.Segment)
-		req := ext.MemoryForgetParams{Space: "main", Contribution: b.Contribution, ContractVersion: memoryContractVersion, OwnerID: b.OwnerID, SpaceID: "main", DatasetID: b.Dataset, PurgeID: op, Source: doc, Scope: memoryRetainScope{Kind: "global", ID: "main"}, Visibility: kbwire.RetainArchiveVisibility, Readback: readback}
+		req := ext.MemoryForgetParams{Space: "main", Contribution: b.Contribution, ContractVersion: ContractVersion, OwnerID: string(b.OwnerID), SpaceID: "main", DatasetID: b.Dataset, PurgeID: op, Source: doc, Scope: memoryRetainScope{Kind: "global", ID: "main"}, Visibility: kbwire.RetainArchiveVisibility, Readback: readback}
 		var raw json.RawMessage
 		if err := rpc.Call(ctx, ext.MemoryForgetMethod, req, &raw); err != nil {
 			return len(docs), len(docs) - n, err
@@ -118,7 +118,17 @@ func (a archiveMemoryPurge) runDocuments(ctx context.Context, t assistantwire.Pu
 		}
 	}
 	if !current() {
-		return 0, 0, errMemorySourceChanged
+		return 0, 0, ErrSourceChanged
 	}
 	return len(docs), 0, nil
+}
+
+// resolvePurgeEngine only admits the granted archive writer for its exact live
+// installation and dataset. Legacy memory_sources has no receipt or readback.
+func (h *Service) ResolvePurgeEngine(target assistantwire.PurgeTarget) memorypurge.Engine {
+	grant, ok := h.retainGrant()
+	if !ok || grant.target != target {
+		return nil
+	}
+	return archiveMemoryPurge{manager: h, grant: grant}
 }

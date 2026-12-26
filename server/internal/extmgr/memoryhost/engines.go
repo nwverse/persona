@@ -1,4 +1,4 @@
-package extmgr
+package memoryhost
 
 import (
 	"cmp"
@@ -7,12 +7,12 @@ import (
 	"fmt"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/nwverse/persona/sdk/go/ext"
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extension/egress"
+	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/lazyre"
 )
 
@@ -22,52 +22,24 @@ const (
 	memoryEngineTimeoutMax = 5000
 )
 
-// memoryEngineConfig is owner-managed manager.json policy. A missing primary
-// keeps implicit v1 discovery. A configured plan is an explicit allowlist
-// in priority order, with one optional writer.
-type memoryEngineConfig struct {
-	Primary      *memoryEngineBinding  `json:"primary,omitempty"`
-	Supplemental []memoryEngineBinding `json:"supplemental,omitempty"`
-	MaxBytes     int                   `json:"max_bytes"`
-}
-
-type memoryInstallation struct {
-	InstalledAt      time.Time `json:"installed_at"`
-	PermissionDigest string    `json:"permissions_digest"`
-}
-
-type memoryEngineBinding struct {
-	ConfirmCleanPurge string `json:"confirm_clean_purge,omitempty"`
-	Extension         string `json:"extension"`
-	Contribution      string `json:"contribution"`
-	Dataset           string `json:"dataset"`
-	memoryInstallation
-	Spaces      []string `json:"spaces"` // The empty string explicitly grants the main space.
-	ShareQuery  bool     `json:"share_query,omitempty"`
-	AllowRemote bool     `json:"allow_remote,omitempty"`
-	// Write records the owner's choice for a dataset. Retain additionally
-	// requires the explicit owner namespace and permitted visibility.
-	Write           bool     `json:"write,omitempty"`
-	OwnerID         string   `json:"owner_id,omitempty"`
-	WriteVisibility []string `json:"write_visibility,omitempty"`
-	MaxBytes        int      `json:"max_bytes"`
-	TimeoutMS       int      `json:"timeout_ms"`
-}
+type Config = extwire.MemoryEngineConfig
+type Binding = extwire.MemoryEngineBinding
+type Installation = extwire.MemoryInstallation
 
 var memoryEngineToken = lazyre.New(`^[a-z0-9][a-z0-9._-]{0,127}$`)
 
-func (c *memoryEngineConfig) bindings() []memoryEngineBinding {
+func Bindings(c *Config) []Binding {
 	if c.Primary == nil {
 		return c.Supplemental
 	}
-	return append([]memoryEngineBinding{*c.Primary}, c.Supplemental...)
+	return append([]Binding{*c.Primary}, c.Supplemental...)
 }
 
-func (c *memoryEngineConfig) validate() error {
+func Validate(c *Config) error {
 	if c == nil {
 		return nil
 	}
-	bindings := c.bindings()
+	bindings := Bindings(c)
 	if len(bindings) > memoryEnginesMost || c.MaxBytes < 1 || c.MaxBytes > memoryEngineBytesMost {
 		return errors.New("invalid memory engine count or total byte budget")
 	}
@@ -81,7 +53,7 @@ func (c *memoryEngineConfig) validate() error {
 		if b.Write && (i != 0 || c.Primary == nil) {
 			return fmt.Errorf("memory engine %d: only the primary may be the dataset writer", i+1)
 		}
-		if b.OwnerID != "" && !memoryEngineToken.MatchString(b.OwnerID) {
+		if b.OwnerID != "" && !memoryEngineToken.MatchString(string(b.OwnerID)) {
 			return fmt.Errorf("memory engine %d: invalid owner namespace", i+1)
 		}
 		for _, visibility := range b.WriteVisibility {
@@ -109,24 +81,24 @@ func mainSpace(space string) string {
 	return space
 }
 
-func (b memoryEngineBinding) allowsSpace(space string) bool {
+func allowsSpace(b Binding, space string) bool {
 	return slices.ContainsFunc(b.Spaces, func(s string) bool { return mainSpace(s) == mainSpace(space) })
 }
 
-func (b memoryEngineBinding) allowsWrite(visibility string) bool {
+func allowsWrite(b Binding, visibility string) bool {
 	return slices.ContainsFunc(b.WriteVisibility, func(v string) bool { return ext.NormalizeMemoryVisibility(v) == visibility })
 }
 
-func (b memoryEngineBinding) allows(p *extension.Extension, scene *memorySceneRead) bool {
-	return b.matches(p) && scene != nil && b.allowsSpace(scene.Space)
+func allows(b Binding, p *extension.Extension, scene *memorySceneRead) bool {
+	return Matches(b, p) && scene != nil && allowsSpace(b, scene.Space)
 }
 
-func (b memoryEngineBinding) matches(p *extension.Extension) bool {
+func Matches(b Binding, p *extension.Extension) bool {
 	return p != nil && p.Record.Enabled && p.Problem == "" && p.Record.InstalledAt.Equal(b.InstalledAt) &&
 		p.Record.GrantedDigest == b.PermissionDigest && (p.Record.Remote == nil || b.AllowRemote)
 }
 
-func (t *memorySourcesTracker) engineConfig() *memoryEngineConfig {
+func (t *Tracker) EngineConfig() *Config {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return t.engines
@@ -134,7 +106,7 @@ func (t *memorySourcesTracker) engineConfig() *memoryEngineConfig {
 
 // replaceEngines invalidates work and caches held under the previous grants.
 // The supplied configuration is immutable once loaded.
-func (t *memorySourcesTracker) replaceEngines(c *memoryEngineConfig) {
+func (t *Tracker) ReplaceEngines(c *Config) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.invalidateScenes()
@@ -152,25 +124,25 @@ func (t *memorySourcesTracker) replaceEngines(c *memoryEngineConfig) {
 
 type memoryEngineTarget struct {
 	source  extension.MemorySource
-	binding *memoryEngineBinding
+	binding *Binding
 }
 
 // MemorySceneConfigured lets internal callers enable scoped recall even for
 // scenes that used only the legacy pool by default.
-func (h *Manager) MemorySceneConfigured() bool {
+func (h *Service) MemorySceneConfigured() bool {
 	return h.PrimaryMemoryConfigured()
 }
 
-func (h *Manager) LocalPrimaryMemory() bool {
+func (h *Service) LocalPrimaryMemory() bool {
 	if !h.PrimaryMemoryConfigured() {
 		return false
 	}
-	cfg := h.extensions.memory.engineConfig()
+	cfg := h.sources.tracker.EngineConfig()
 	if cfg == nil || cfg.Primary == nil {
 		return false
 	}
-	p := h.extensions.reg.Snapshot(cfg.Primary.Extension)
-	return cfg.Primary.matches(p) && localMemoryProvider(p)
+	p := h.sources.registry.Snapshot(cfg.Primary.Extension)
+	return Matches(*cfg.Primary, p) && localMemoryProvider(p)
 }
 
 // A local process can still send the query to a remote backend. Only
@@ -199,20 +171,20 @@ func localMemoryProvider(p *extension.Extension) bool {
 
 // PrimaryMemoryConfigured reports whether the owner selected a primary memory
 // engine. Query recall must not fall back to an unscoped legacy pool.
-func (h *Manager) PrimaryMemoryConfigured() bool {
-	if !h.startedNow() || h.extensions == nil {
+func (h *Service) PrimaryMemoryConfigured() bool {
+	if !h.started() || h.sources == nil {
 		return false
 	}
-	cfg := h.extensions.memory.engineConfig()
+	cfg := h.sources.tracker.EngineConfig()
 	return cfg != nil && cfg.Primary != nil
 }
 
-func (ps *extensions) memoryEngineTargets(primaryOnly bool) (*memoryEngineConfig, []memoryEngineTarget) {
-	cfg := ps.memory.engineConfig()
+func (ps *Sources) memoryEngineTargets(primaryOnly bool) (*Config, []memoryEngineTarget) {
+	cfg := ps.tracker.EngineConfig()
 	if primaryOnly && (cfg == nil || cfg.Primary == nil) {
 		return cfg, nil
 	}
-	sources := ps.reg.MemorySources()
+	sources := ps.registry.MemorySources()
 	var targets []memoryEngineTarget
 	if cfg == nil {
 		for _, src := range sources {
@@ -222,7 +194,7 @@ func (ps *extensions) memoryEngineTargets(primaryOnly bool) (*memoryEngineConfig
 		}
 		return nil, targets
 	}
-	bindings := cfg.bindings()
+	bindings := Bindings(cfg)
 	if primaryOnly {
 		bindings = bindings[:1]
 	}
@@ -239,28 +211,28 @@ func (ps *extensions) memoryEngineTargets(primaryOnly bool) (*memoryEngineConfig
 
 // bindMemoryFeedback fences the already admitted feedback method to the
 // selected writer. A write grant cannot be shared with another installation.
-func (ps *extensions) bindMemoryFeedback(ctx context.Context, cfg *memoryEngineConfig, target *memoryMethodTarget, events []wire.MemoryLedgerFeedbackEvent) (context.Context, context.CancelFunc, func() bool, error) {
+func (ps *Sources) bindMemoryFeedback(ctx context.Context, cfg *Config, target *memoryMethodTarget, events []wire.MemoryLedgerFeedbackEvent) (context.Context, context.CancelFunc, func() bool, error) {
 	b := cfg.Primary
-	p, epoch := ps.reg.SnapshotExactWithSettingsEpoch(target.extension)
+	p, epoch := ps.registry.SnapshotExactWithSettingsEpoch(target.extension)
 	if b == nil || !b.Write || target.extension != b.Extension || target.contribution != b.Contribution ||
-		!b.matches(p) || !memoryRuntimeEpoch(target.runtime, epoch) ||
-		slices.ContainsFunc(events, func(e wire.MemoryLedgerFeedbackEvent) bool { return !b.allowsSpace(e.OriginSpace) }) {
+		!Matches(*b, p) || !memoryRuntimeEpoch(target.runtime, epoch) ||
+		slices.ContainsFunc(events, func(e wire.MemoryLedgerFeedbackEvent) bool { return !allowsSpace(*b, e.OriginSpace) }) {
 		return nil, nil, nil, ErrMemoryProviderMissing
 	}
 	key := memorySourceKey{extension: target.extension, contribution: target.contribution}
-	t := &ps.memory
+	t := ps.tracker
 	t.mu.Lock()
 	if t.engines != cfg || !ps.memorySourceCurrent(key.extension, target.runtime, epoch, target.generation) {
 		t.mu.Unlock()
-		return nil, nil, nil, errMemorySourceChanged
+		return nil, nil, nil, ErrSourceChanged
 	}
 	lifetime := t.sourceState(key, target.runtime, target.generation, epoch).lifetime
 	t.mu.Unlock()
 	current := func() bool {
 		return lifetime.Err() == nil && ps.memorySourceCurrent(key.extension, target.runtime, epoch, target.generation)
 	}
-	if target.runtime != nil && target.runtime.proc != nil && t.caller == nil {
-		target.caller = memoryProcessCaller{proc: target.runtime.proc, generation: target.generation}
+	if target.runtime != nil && target.runtime.MemoryProcess() != nil && t.openCaller == nil {
+		target.caller = memoryProcessCaller{proc: target.runtime.MemoryProcess(), generation: target.generation}
 	}
 	target.caller = fencedMemoryCaller{target.caller, current}
 	ctx, cancel := memoryReadContext(ctx, lifetime)
@@ -312,3 +284,5 @@ func memoryReadContext(parent, revoked context.Context) (context.Context, contex
 	}
 	return ctx, func() { stop(); cancel() }
 }
+
+var extensionIDPattern = lazyre.New(`^[a-z0-9][a-z0-9_-]{0,31}$`)

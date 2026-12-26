@@ -1,4 +1,4 @@
-package extmgr
+package memoryhost
 
 import (
 	"context"
@@ -14,7 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/extwire"
 )
 
-const memoryContractVersion = 2
+const ContractVersion = 2
 
 type memoryProcessCaller struct {
 	proc       *host.Proc
@@ -25,23 +25,23 @@ func (c memoryProcessCaller) Call(ctx context.Context, method string, params, ou
 	return c.proc.CallInRun(ctx, c.generation, method, params, out)
 }
 
-func (t *memorySourcesTracker) processCaller(hp *hubExtension, id string, ctx context.Context) (memoryCaller, uint64, negotiation.Set, error) {
-	if t.caller != nil {
-		caller := t.caller(id)
+func (t *Tracker) processCaller(hp Runtime, id string, ctx context.Context) (Caller, uint64, negotiation.Set, error) {
+	if t.openCaller != nil {
+		caller := t.openCaller(id)
 		if caller == nil {
 			return nil, 0, nil, host.ErrNotRunning
 		}
 		var capabilities negotiation.Set
-		if hp != nil && hp.proc != nil {
-			result, _ := hp.proc.Result()
+		if hp != nil && hp.MemoryProcess() != nil {
+			result, _ := hp.MemoryProcess().Result()
 			capabilities = result.HostCapabilities
 		}
 		return caller, t.procGeneration(hp), capabilities, nil
 	}
-	if hp == nil || hp.proc == nil {
+	if hp == nil || hp.MemoryProcess() == nil {
 		return nil, 0, nil, host.ErrNotRunning
 	}
-	p := hp.proc
+	p := hp.MemoryProcess()
 	gen := p.Generation()
 	if gen == 0 {
 		state, _ := p.Status()
@@ -57,12 +57,12 @@ func (t *memorySourcesTracker) processCaller(hp *hubExtension, id string, ctx co
 	}
 	res, ok := p.Result()
 	if !ok || gen == 0 || p.Generation() != gen {
-		return nil, 0, nil, errMemorySourceChanged
+		return nil, 0, nil, ErrSourceChanged
 	}
 	return memoryProcessCaller{proc: p, generation: gen}, gen, res.HostCapabilities, nil
 }
 
-type memoryEntriesV2 = ext.MemoryEntriesParams
+type EntriesV2 = ext.MemoryEntriesParams
 
 func memoryAudience(space string, private bool) string {
 	if space != "" && space != "main" {
@@ -78,7 +78,7 @@ func memoryAudience(space string, private bool) string {
 }
 
 type memoryV2Caller struct {
-	memoryCaller
+	Caller
 	dataset              string
 	answerMost           int
 	includeAssistantOnly bool
@@ -95,9 +95,9 @@ func (c memoryV2Caller) Call(ctx context.Context, method string, params, out any
 	if private {
 		visibility = ext.MemoryPrivate
 	}
-	err := c.memoryCaller.Call(ctx, method, memoryEntriesV2{
+	err := c.Caller.Call(ctx, method, EntriesV2{
 		Scope: memoryAudience(p.Space, private), Project: project, Visibility: visibility,
-		MemoryEntriesParams: p, ContractVersion: memoryContractVersion, Dataset: c.dataset,
+		MemoryEntriesParams: p, ContractVersion: ContractVersion, Dataset: c.dataset,
 		IncludeAssistantOnly: private,
 	}, out)
 	if err != nil {
@@ -114,19 +114,19 @@ func (c memoryV2Caller) Call(ctx context.Context, method string, params, out any
 	if err := json.Unmarshal(raw, &ack); err != nil {
 		return errors.New("invalid memory contract response")
 	}
-	if ack.Version != memoryContractVersion || ack.Dataset != c.dataset {
+	if ack.Version != ContractVersion || ack.Dataset != c.dataset {
 		return errors.New("memory response does not match its negotiated contract or dataset")
 	}
 	return nil
 }
 
-func readMemoryEngine(ctx context.Context, caller memoryCaller, capabilities negotiation.Set, b MemoryReadBounds, binding memoryEngineBinding, scene memorySceneRead, r *MemorySourceRead) bool {
+func readMemoryEngine(ctx context.Context, caller Caller, capabilities negotiation.Set, b MemoryReadBounds, binding Binding, scene memorySceneRead, r *MemorySourceRead) bool {
 	n := capabilities.Negotiate(negotiation.Request{
 		Capability: negotiation.MemoryEntriesContract, Contribution: binding.Contribution, Method: extwire.MethodMemoryEntries,
-		MaxVersion: memoryContractVersion, MaxDeadlineMS: b.CallTimeout.Milliseconds(),
+		MaxVersion: ContractVersion, MaxDeadlineMS: b.CallTimeout.Milliseconds(),
 	})
-	if n.Version != memoryContractVersion {
-		r.Err = errMemoryReadNotGranted
+	if n.Version != ContractVersion {
+		r.Err = ErrReadNotGranted
 		return false
 	}
 	if n.DeadlineMS > 0 {
@@ -137,7 +137,7 @@ func readMemoryEngine(ctx context.Context, caller memoryCaller, capabilities neg
 	if !binding.ShareQuery {
 		p.Query, p.Projects = "", nil
 	}
-	v2 := memoryV2Caller{memoryCaller: caller, dataset: binding.Dataset, answerMost: b.AnswerMost, includeAssistantOnly: scene.includeAssistantOnly}
+	v2 := memoryV2Caller{Caller: caller, dataset: binding.Dataset, answerMost: b.AnswerMost, includeAssistantOnly: scene.includeAssistantOnly}
 	r.Pages, r.Err = readMemoryQuery(ctx, v2, &p, b, &r.Drops)
 	r.SceneMatched = r.Err == nil && strings.TrimSpace(p.Query) != ""
 	return true
