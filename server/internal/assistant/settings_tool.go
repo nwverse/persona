@@ -73,6 +73,7 @@ type ownSetting struct {
 type ownChange struct {
 	// Batch edits only describe changes to a private snapshot. They never call apply.
 	batchProfile *reversibleSetting
+	batchEdit    func(context.Context, *Settings, settings.ProfileEdit) (func(context.Context), error)
 	stage        func(*settings.BatchRows) error
 	summary      string                   // for the assistant: the change made nothing to do
 	cardText     func(l i18n.Lang) string // what the card says, in the user's language
@@ -225,11 +226,12 @@ func (s *Service) preparedOwnChange(ctx context.Context, prepared settings.Prepa
 		reversible = &reversibleSetting{
 			before: r.RawBefore(), after: r.RawAfter(), checkRaw: r.RawCheck(),
 			current: func(v Settings) json.RawMessage { return rawCurrent(v) },
-			assign:  r.Assign(), applied: r.Applied(), afterSave: r.AfterSave(),
+			assign:  r.Assign(), applied: r.Applied(), customSave: r.CustomSave(), afterSave: r.AfterSave(),
 		}
 	} else {
 		reversible = s.settingsReversible(ctx, r.Before(), r.After(),
 			r.Current(), r.Assign(), r.Applied(), r.AfterSave())
+		reversible.customSave = r.CustomSave()
 	}
 	if restoreArgs := r.RestoreArgs(); len(restoreArgs) > 0 {
 		reversible.restoreArgs = restoreArgs
@@ -1002,7 +1004,9 @@ func (s *Service) batchSettingsHooks(call ToolCall) settings.BatchHooks {
 	).WithAtomicCommit(func(ctx context.Context, trust map[string]bool) (settings.BatchCommit, error) {
 		b := settings.BatchFrom[Settings, storedSettings](ctx)
 		return b.Prepare(trust, func(ctx context.Context) error {
-			_, err := s.updateSettingsSave(ctx, b.Assign, b.Save)
+			_, err := s.updateProfile(ctx, func(v *Settings, w settings.ProfileEdit) error {
+				return b.AssignWithEdit(ctx, v, w)
+			}, profileEditOptions{save: b.Save})
 			return err
 		}, s.settingsChanged)
 	})
@@ -1068,7 +1072,11 @@ func (s *Service) prepareManagedSettingForBatch(ctx context.Context, action, key
 	}
 	// A custom single-item save can also provide a checked batch assignment.
 	edit := cmp.Or(ch.batchProfile, ch.reversible, &reversibleSetting{})
-	settings.BatchFrom[Settings, storedSettings](ctx).Stage(o.Key, ch.stage, edit.assign, edit.applied, edit.afterSave, edit.menu != nil)
+	if ch.batchEdit != nil {
+		settings.BatchFrom[Settings, storedSettings](ctx).StageProfileEdit(o.Key, edit.applied, ch.batchEdit)
+	} else {
+		settings.BatchFrom[Settings, storedSettings](ctx).Stage(o.Key, ch.stage, edit.assign, edit.applied, edit.afterSave, edit.menu != nil)
+	}
 	if ch.modelProfileWrite {
 		if err := models.AdvanceOwnerProfilePlan(ctx, ch.revision, ch.profileAfter, false); err != nil {
 			return settings.PreparedSetting{}, err
@@ -1387,10 +1395,7 @@ func (s *Service) setIdleAutoCompact(ctx context.Context, raw json.RawMessage) (
 	if err := json.Unmarshal(raw, &value); err != nil || value == nil {
 		return nil, i18n.Err("assistant-settings_tool.bad_idle_auto_compact")
 	}
-	return s.setBoolSetting(ctx, raw, s.idleAutoCompact, i18n.T(s.lang(ctx), "assistant-settings_tool.idle_auto_compact_unchanged"), func(l i18n.Lang, before, after string) string {
-		return i18n.T(l, "assistant-settings_tool.change_idle_auto_compact", i18n.Args{"before": before, "after": after})
-	}, func(v *Settings) **bool { return &v.IdleAutoCompact },
-		"Idle compaction setting saved (%v).")
+	return s.setBoolSetting(ctx, raw, s.idleAutoCompact, i18n.T(s.lang(ctx), "assistant-settings_tool.idle_auto_compact_unchanged"), settings.ChangeCard("change_idle_auto_compact"), func(v *Settings) **bool { return &v.IdleAutoCompact }, "Idle compaction setting saved (%v).")
 }
 
 func (s *Service) setIntSetting(ctx context.Context, raw json.RawMessage, valid func(int) bool, badKey string, before int, unchanged bool, unchangedKey, changeKey string, tokenFormat bool, field func(*Settings) **int, savedKey string) (*ownChange, error) {
@@ -1483,10 +1488,7 @@ func (s *Service) setMainAutoCompactTurnEnd(ctx context.Context, raw json.RawMes
 	if err := json.Unmarshal(raw, &value); err != nil || value == nil {
 		return nil, i18n.Err("assistant-settings_tool.bad_main_auto_compact_turn_end")
 	}
-	return s.setBoolSetting(ctx, raw, s.mainAutoCompactTurnEnd, i18n.T(s.lang(ctx), "assistant-settings_tool.main_auto_compact_turn_end_unchanged"), func(l i18n.Lang, before, after string) string {
-		return i18n.T(l, "assistant-settings_tool.change_main_auto_compact_turn_end", i18n.Args{"before": before, "after": after})
-	}, func(v *Settings) **bool { return &v.MainAutoCompactTurnEnd },
-		i18n.T(s.lang(ctx), "assistant-settings_tool.main_auto_compact_turn_end_saved"))
+	return s.setBoolSetting(ctx, raw, s.mainAutoCompactTurnEnd, i18n.T(s.lang(ctx), "assistant-settings_tool.main_auto_compact_turn_end_unchanged"), settings.ChangeCard("change_main_auto_compact_turn_end"), func(v *Settings) **bool { return &v.MainAutoCompactTurnEnd }, i18n.T(s.lang(ctx), "assistant-settings_tool.main_auto_compact_turn_end_saved"))
 }
 
 func (s *Service) setAgyIdleAutoCompact(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
@@ -1495,10 +1497,7 @@ func (s *Service) setAgyIdleAutoCompact(ctx context.Context, raw json.RawMessage
 		return nil, i18n.Err("assistant-settings_tool.bad_agy_idle_auto_compact")
 	}
 	before := s.agyIdleAutoCompact(ctx)
-	change, err := s.setBoolSetting(ctx, raw, s.agyIdleAutoCompact, i18n.T(s.lang(ctx), "assistant-settings_tool.agy_idle_auto_compact_unchanged"), func(l i18n.Lang, before, after string) string {
-		return i18n.T(l, "assistant-settings_tool.change_agy_idle_auto_compact", i18n.Args{"before": before, "after": after})
-	}, func(v *Settings) **bool { return &v.AgyIdleAutoCompact },
-		"Antigravity idle compaction setting saved (%v).")
+	change, err := s.setBoolSetting(ctx, raw, s.agyIdleAutoCompact, i18n.T(s.lang(ctx), "assistant-settings_tool.agy_idle_auto_compact_unchanged"), settings.ChangeCard("change_agy_idle_auto_compact"), func(v *Settings) **bool { return &v.AgyIdleAutoCompact }, "Antigravity idle compaction setting saved (%v).")
 	if err == nil && change != nil && change.apply != nil {
 		orig := change.apply
 		after := *value
@@ -1831,17 +1830,11 @@ func (s *Service) promptDirectSetting(actions []string) ownSetting {
 }
 
 func (s *Service) setApprovalMirrorMain(ctx context.Context, v json.RawMessage) (*ownChange, error) {
-	return s.setBoolSetting(ctx, v, s.approvalMirrorMain, "assistant.approval_mirror_main is unchanged", func(l i18n.Lang, before, after string) string {
-		return i18n.T(l, "assistant-settings_tool.change_approval_mirror_main", i18n.Args{"before": before, "after": after})
-	}, func(v *Settings) **bool { return &v.ApprovalMirrorMain },
-		"assistant.approval_mirror_main is %v for new cards.")
+	return s.setBoolSetting(ctx, v, s.approvalMirrorMain, "assistant.approval_mirror_main is unchanged", settings.ChangeCard("change_approval_mirror_main"), func(v *Settings) **bool { return &v.ApprovalMirrorMain }, "assistant.approval_mirror_main is %v for new cards.")
 }
 
 func (s *Service) setStartRequestedTasks(ctx context.Context, v json.RawMessage) (*ownChange, error) {
-	return s.setBoolSetting(ctx, v, s.startRequestedTasks, "「我在对话里说过的，直接开始」没有变化", func(l i18n.Lang, before, after string) string {
-		return i18n.T(l, "assistant-settings_tool.change_start_requested_tasks", i18n.Args{"before": before, "after": after})
-	}, func(v *Settings) **bool { return &v.StartRequestedTasks },
-		"assistant.start_requested_tasks is %v for plans from now on.")
+	return s.setBoolSetting(ctx, v, s.startRequestedTasks, "「我在对话里说过的，直接开始」没有变化", settings.ChangeCard("change_start_requested_tasks"), func(v *Settings) **bool { return &v.StartRequestedTasks }, "assistant.start_requested_tasks is %v for plans from now on.")
 }
 
 func (s *Service) setTaskWorkspacePreference(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
@@ -1893,30 +1886,69 @@ func (s *Service) setKBTopics(ctx context.Context, v json.RawMessage) (*ownChang
 	return s.setBoolSetting(ctx, v, s.kbTopics, "assistant.kb_topics is unchanged", settings.ChangeCard("change_kb_topics"), func(v *Settings) **bool { return &v.KBTopics }, "assistant.kb_topics is %v from the knowledge base's next round on.")
 }
 
+// parseRetentionDays reads a retention value of persona_settings: 0 or "forever", or 1–3650 days.
 func parseRetentionDays(v json.RawMessage) (int, bool) {
-	return settings.ParseRetentionDays(v, recordingDaysValid)
+	var word string
+	if json.Unmarshal(v, &word) == nil && strings.EqualFold(strings.TrimSpace(word), "forever") {
+		return 0, true
+	}
+	var days int
+	if strings.TrimSpace(string(v)) == "null" || json.Unmarshal(v, &days) != nil || !recordingDaysValid(&days, false) {
+		return 0, false
+	}
+	return days, true
 }
 
+// setRecordingAudioDays changes recording_audio_days (also the old recording_days): the phone's window.
 func (s *Service) setRecordingAudioDays(ctx context.Context, v json.RawMessage) (*ownChange, error) {
-	return s.setRecordingRetention(ctx, v, s.recordingAudioDays(ctx), "assistant.recording_audio_days", "change_recording_audio_days", func(v *Settings, d *int) { v.RecordingAudioDays = d }, "the phone deletes its own recordings older than that")
+	return s.setRecordingRetention(ctx, v, s.recordingAudioDays(ctx), "assistant.recording_audio_days",
+		"change_recording_audio_days", func(v *Settings, days *int) { v.RecordingAudioDays = days },
+		"the phone deletes its own recordings older than that")
 }
 
+// setRecordingTextDays changes recording_text_days: how long the knowledge base keeps a recording's text.
 func (s *Service) setRecordingTextDays(ctx context.Context, v json.RawMessage) (*ownChange, error) {
-	return s.setRecordingRetention(ctx, v, s.recordingTextDays(ctx), "assistant.recording_text_days", "change_recording_text_days", func(v *Settings, d *int) { v.RecordingTextDays = d }, "recording text older than that leaves the knowledge base")
+	return s.setRecordingRetention(ctx, v, s.recordingTextDays(ctx), "assistant.recording_text_days",
+		"change_recording_text_days", func(v *Settings, days *int) { v.RecordingTextDays = days },
+		"recording text older than that leaves the knowledge base")
 }
 
-func (s *Service) setRecordingRetention(ctx context.Context, v json.RawMessage, before int, key, card string, save func(*Settings, *int), effect string) (*ownChange, error) {
-	prep, assign, after, err := settings.PrepareRecordingRetention(v, before, key, card, recordingDaysValid, func() bool { return s.store() != nil }, save, s.updatePreparedSetting, s.settingsChanged, s.knowledge.Wake, effect)
-	if err != nil {
-		return nil, err
+func (s *Service) setRecordingRetention(ctx context.Context, v json.RawMessage, before int, key, card string,
+	save func(*Settings, *int), effect string) (*ownChange, error) {
+	days, ok := parseRetentionDays(v)
+	if !ok {
+		return nil, i18n.Err("assistant-profile.bad_recording_days")
 	}
-	if prep.ApplyFunc() == nil {
-		return &ownChange{summary: prep.Summary()}, nil
+	if days == before {
+		return &ownChange{summary: key + " is unchanged"}, nil
 	}
-	return &ownChange{cardText: prep.CardText(), apply: prep.ApplyFunc(), batchProfile: &reversibleSetting{assign: assign, afterSave: after}}, nil
+	if s.store() == nil {
+		return nil, errors.New("no database on this hub")
+	}
+	return &ownChange{cardText: func(l i18n.Lang) string {
+		return i18n.T(l, "assistant-settings_tool."+card, i18n.Args{"before": minutesDaysLabel(l, before), "after": minutesDaysLabel(l, days)})
+	},
+		batchProfile: &reversibleSetting{assign: func(v *Settings) error { save(v, &days); return nil }, afterSave: func(context.Context) { s.knowledge.Wake() }},
+		apply: func(ctx context.Context) (string, error) {
+			if _, err := s.updateSettings(ctx, func(v *Settings) error { save(v, &days); return nil }); err != nil {
+				return "", err
+			}
+			s.settingsChanged(ctx)
+			s.knowledge.Wake() // a shorter retention prunes now
+			if days == 0 {
+				return key + " is forever: nothing is deleted for its age.", nil
+			}
+			return fmt.Sprintf("%s is %d days: %s.", key, days, effect), nil
+		}}, nil
 }
 
-func minutesDaysLabel(l i18n.Lang, days int) string { return settings.MinutesDaysLabel(l, days) }
+// minutesDaysLabel spells out the forever sentinel instead of showing a misleading zero-day retention.
+func minutesDaysLabel(l i18n.Lang, days int) string {
+	if days == 0 {
+		return i18n.T(l, "assistant-settings_tool.minutes_forever")
+	}
+	return i18n.T(l, "assistant-settings_tool.minutes_days_value", i18n.Args{"days": days})
+}
 
 // setMinutesDays compares the saved setting, not its recording_text_days floor. A finite value below that floor is
 // saved for when recording_text_days becomes shorter. Unset and 0 both mean forever; the card names the effective before/after.
@@ -2220,10 +2252,7 @@ func (s *Service) setMemoryHandoffStanding(ctx context.Context, v json.RawMessag
 }
 
 func (s *Service) setCloseEndedTerminals(ctx context.Context, v json.RawMessage) (*ownChange, error) {
-	return s.setBoolSetting(ctx, v, s.closeEndedTerminals, "assistant.close_ended_terminals is unchanged", func(l i18n.Lang, before, after string) string {
-		return i18n.T(l, "assistant-settings_tool.change_close_ended_terminals", i18n.Args{"before": before, "after": after})
-	}, func(v *Settings) **bool { return &v.CloseEndedTerminals },
-		"assistant.close_ended_terminals is %v for Agents that end from now on (terminals already left open stay).")
+	return s.setBoolSetting(ctx, v, s.closeEndedTerminals, "assistant.close_ended_terminals is unchanged", settings.ChangeCard("change_close_ended_terminals"), func(v *Settings) **bool { return &v.CloseEndedTerminals }, "assistant.close_ended_terminals is %v for Agents that end from now on (terminals already left open stay).")
 }
 
 // setAgentCardsToOwner is the older on/off form: true is scope off, false is main_only (the default).
@@ -2271,10 +2300,7 @@ func (s *Service) setAgentCardSupervision(ctx context.Context, v json.RawMessage
 }
 
 func (s *Service) setInboxSignals(ctx context.Context, v json.RawMessage) (*ownChange, error) {
-	return s.setBoolSetting(ctx, v, s.inboxSignalsOn, "assistant.inbox_signals is unchanged", func(l i18n.Lang, before, after string) string {
-		return i18n.T(l, "assistant-settings_tool.change_inbox_signals", i18n.Args{"before": before, "after": after})
-	}, func(v *Settings) **bool { return &v.InboxSignals },
-		"assistant.inbox_signals is %v from the next new Inbox message on (signals already waiting go out only while it is on).")
+	return s.setBoolSetting(ctx, v, s.inboxSignalsOn, "assistant.inbox_signals is unchanged", settings.ChangeCard("change_inbox_signals"), func(v *Settings) **bool { return &v.InboxSignals }, "assistant.inbox_signals is %v from the next new Inbox message on (signals already waiting go out only while it is on).")
 }
 
 func (s *Service) setSupervisionTriage(ctx context.Context, v json.RawMessage) (*ownChange, error) {
@@ -2332,10 +2358,7 @@ func (s *Service) setAutoSupervisionMode(ctx context.Context, v json.RawMessage)
 }
 
 func (s *Service) setInboxTodoForward(ctx context.Context, v json.RawMessage) (*ownChange, error) {
-	return s.setBoolSetting(ctx, v, s.inboxTodoForwardOn, "inbox.todo_forward.enabled is unchanged", func(l i18n.Lang, before, after string) string {
-		return i18n.T(l, "assistant-settings_tool.change_inbox_todo_forward", i18n.Args{"before": before, "after": after})
-	}, func(v *Settings) **bool { return &v.InboxTodoForward },
-		"inbox.todo_forward.enabled is %v from the next Inbox round on.")
+	return s.setBoolSetting(ctx, v, s.inboxTodoForwardOn, "inbox.todo_forward.enabled is unchanged", settings.ChangeCard("change_inbox_todo_forward"), func(v *Settings) **bool { return &v.InboxTodoForward }, "inbox.todo_forward.enabled is %v from the next Inbox round on.")
 }
 
 func (s *Service) setPREventsRouteToAgent(ctx context.Context, v json.RawMessage) (*ownChange, error) {

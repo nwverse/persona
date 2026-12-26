@@ -19,6 +19,31 @@ func PublicOwner(hello assistantwire.Hello, manager string) (assistantwire.UIPla
 	return owner, settingKey(owner), true
 }
 
+// ResolveLegacyFoldFor returns the effective legacy fold boolean for manager. Non-public-owner managers return
+// profileFold untouched without reading the public layout row.
+func ResolveLegacyFoldFor(ctx context.Context, hello assistantwire.Hello, manager string, st Store, profileFold bool) bool {
+	if _, key, ok := PublicOwner(hello, manager); ok {
+		return ResolveLegacyFold(ctx, st, key, profileFold)
+	}
+	return profileFold
+}
+
+// BackgroundFoldLoader returns the adopted-fold loader callback for settings.PrepareBackgroundFoldSetting.
+func BackgroundFoldLoader[T any](
+	hello assistantwire.Hello,
+	manager string,
+	st Store,
+	profileFold bool,
+	raw json.RawMessage,
+	auto bool,
+	build func(adopted, unchanged, before, after bool) T,
+) func(context.Context, func(string) json.RawMessage) (T, error) {
+	return func(ctx context.Context, snap func(string) json.RawMessage) (T, error) {
+		t, _, err := LoadAndPrepareLegacyFoldTool(ctx, hello, manager, st, snap, profileFold, raw, auto)
+		return build(t.Adopted(), t.Unchanged(), t.Before(), t.After()), err
+	}
+}
+
 // ResolveLegacyFold returns the effective legacy fold boolean for the public owner. Before timeline takeover,
 // profileFold wins; after takeover, the boolean is derived from the adopted timeline (with mirrored_fold rollback
 // reconciliation applied in memory).
@@ -130,7 +155,10 @@ func PrepareLegacyFoldTool(
 		PublicTimelineRecommendation(),
 		profileFold,
 	)
-	if err != nil || !reconciled.TimelineAdopted {
+	if err != nil {
+		return LegacyFoldToolPlan{}, err
+	}
+	if !reconciled.TimelineAdopted {
 		return LegacyFoldToolPlan{adopted: false}, nil
 	}
 	var next *bool
@@ -223,7 +251,9 @@ func LoadAndPrepareLegacyFoldTool(
 	}
 	layoutRaw := snap(key)
 	if len(layoutRaw) == 0 {
-		_, _ = st.Setting(ctx, key, &layoutRaw)
+		if _, err := st.Setting(ctx, key, &layoutRaw); err != nil {
+			return LegacyFoldToolPlan{}, key, err
+		}
 	}
 	plan, err := PrepareLegacyFoldTool(layoutRaw, owner, profileFold, raw, auto)
 	return plan, key, err

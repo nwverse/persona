@@ -147,12 +147,15 @@ func Patch(current Record, recommendation assistantwire.UIPlacementRecommendatio
 		}
 		stored.Timeline = mergeTimeline(row.Value().Timeline, timelineWire.value, mirrored)
 	} else if beforeAdopted && row.Value().Timeline != nil {
-		restoredTimeline, timelineErr := restoreStoredTimeline(row.Value().Timeline.Value())
-		if timelineErr == nil {
-			if derived, derivedErr := derivedLegacyFoldBool(result.WithTimeline(restoredTimeline), rec); derivedErr == nil {
-				targetFold = &derived
-			}
+		restoredTimeline, err := restoreStoredTimeline(row.Value().Timeline.Value())
+		if err != nil {
+			return Record{}, err
 		}
+		derived, err := derivedLegacyFoldBool(result.WithTimeline(restoredTimeline), rec)
+		if err != nil {
+			return Record{}, err
+		}
+		targetFold = &derived
 	}
 	layoutChanged := !sameLayoutSheets(before.value, wire.value) || timelineChanged
 	var previousFold *bool

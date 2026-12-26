@@ -79,11 +79,30 @@ type ProfileEdit struct {
 func (w ProfileEdit) Store() platform.Store { return w.store }
 func (w ProfileEdit) Revision() int64       { return w.revision }
 
+// GuardedReader returns w.ReadGuarded when a store backs the edit, or nil otherwise.
+func GuardedReader(w ProfileEdit) func(context.Context, string, any) error {
+	if w.store == nil {
+		return nil
+	}
+	return w.ReadGuarded
+}
+
 // Stage adds a side-row replacement to be committed atomically with the profile in Put or PutWithDigest.
 func (w ProfileEdit) Stage(key string, value any) {
 	if w.staged != nil {
 		w.staged[key] = value
 	}
+}
+
+// MergeStaged copies staged side rows via put after rejecting any collision with an already-staged row.
+func (w ProfileEdit) MergeStaged(writing func(string) bool, put func(string, any)) error {
+	for key, value := range w.staged {
+		if writing(key) {
+			return errors.New("conflicting layout changes in batch")
+		}
+		put(key, value)
+	}
+	return nil
 }
 
 func (w ProfileEdit) mergedValues(values map[string]any) map[string]any {

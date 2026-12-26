@@ -88,9 +88,12 @@ func (s Setting) read(ctx context.Context) (w.UIPlacementState, json.RawMessage,
 		}
 	}
 	view := presentationPlacementView()
-	reconciled, effectiveFold, adopted, recErr := reconcileReadWithFold(raw, view, profileFold)
+	reconciled, effectiveFold, adopted, err := reconcileReadWithFold(raw, view, profileFold)
+	if err != nil {
+		return w.UIPlacementState{}, nil, nil, true, false, err
+	}
 	workingRaw := raw
-	if recErr == nil && reconciled.TimelineDiverged {
+	if reconciled.TimelineDiverged {
 		workingRaw = reconciled.Stored
 	}
 	state, err := readPresentation(workingRaw)
@@ -172,7 +175,11 @@ func (s Setting) Prepare(ctx context.Context, action string, value json.RawMessa
 			return nil, err
 		}
 		p.stored = rebound.Stored
-		if restoredRec, recErr := uiplacementsadapt.DerivedTimelineRecord(view.record(p.stored), timelineRecommendationForView(view)); recErr == nil && restoredRec.TimelineAdopted {
+		restoredRec, err := uiplacementsadapt.DerivedTimelineRecord(view.record(p.stored), timelineRecommendationForView(view))
+		if err != nil {
+			return nil, err
+		}
+		if restoredRec.TimelineAdopted {
 			p.adopted = true
 			p.targetFold = restoredRec.TargetFold
 			p.stored = restoredRec.Stored

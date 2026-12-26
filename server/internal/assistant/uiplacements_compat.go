@@ -26,12 +26,17 @@ func (s *Service) navigationRoutes() {
 	})
 }
 
+// Older clients automatically add unrecognized cards and sidebar pages. A declaration marked default-hidden belongs
+// only to the placement contract, regardless of which client reads these original feeds.
 func legacyUIPlacementFeed(places []extmgr.UIPlace) []extmgr.UIPlace {
 	return slices.DeleteFunc(places, func(place extmgr.UIPlace) bool {
 		return place.DefaultHidden && (place.Placement == "overview_card" || place.Placement == "nav_page")
 	})
 }
 
+// showInSidebar puts keys in the navigation record's shown (and takes them out of hidden), and tells the apps
+// (views/pages_events.go's showPagesInSidebar). Keys there already change nothing; the owner's later arrangement is
+// theirs.
 func (s *Service) showInSidebar(ctx context.Context, keys []string) error {
 	st := s.store()
 	if st == nil {
@@ -76,41 +81,24 @@ func (s *Service) showInSidebar(ctx context.Context, keys []string) error {
 }
 
 func (s *Service) resolvedMainBackgroundFolded(ctx context.Context, profileFold bool) bool {
-	if _, key, ok := uiplacementshttp.PublicOwner(s.hello(ctx), s.managerIdentity()); ok {
-		return uiplacementshttp.ResolveLegacyFold(ctx, s.uiPlacementsStore(), key, profileFold)
-	}
-	return profileFold
+	return uiplacementshttp.ResolveLegacyFoldFor(ctx, s.hello(ctx), s.managerIdentity(), s.uiPlacementsStore(), profileFold)
 }
 
 func (s *Service) applyLegacyBackgroundFold(ctx context.Context, v *Settings, write settings.ProfileEdit, target *bool) (func(context.Context), error) {
-	var read func(context.Context, string, any) error
-	if write.Store() != nil {
-		read = write.ReadGuarded
-	}
-	return uiplacementshttp.ApplyProfileLegacyFold(ctx, s.hello(ctx), s.managerIdentity(), read, write.Stage, s.publishPlacements, &v.MainBackgroundFolded, target)
+	return uiplacementshttp.ApplyProfileLegacyFold(ctx, s.hello(ctx), s.managerIdentity(), settings.GuardedReader(write), write.Stage, s.publishPlacements, &v.MainBackgroundFolded, target)
 }
 
 func (s *Service) setMainBackgroundFolded(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
-	saved := s.settings(ctx)
-	auto := s.reversibleSettingsEnabled(ctx) || s.hello(ctx).Assistant.InternalFleetAutonomy
-	prep, stage, adopted, err := settings.PrepareBackgroundFoldSetting[Settings, storedSettings](ctx, raw, auto, s.mainBackgroundFolded, reversibleSettingJSON(saved.MainBackgroundFolded),
-		func(v Settings) json.RawMessage { return reversibleSettingJSON(v.MainBackgroundFolded) }, func(v *Settings) **bool { return &v.MainBackgroundFolded }, func() bool { return s.store() != nil },
-		func(ctx context.Context, snap func(string) json.RawMessage) (settings.AdoptedFoldInput, error) {
-			t, key, err := uiplacementshttp.LoadAndPrepareLegacyFoldTool(ctx, s.hello(ctx), s.managerIdentity(), s.uiPlacementsStore(), snap, quietOn(saved.MainBackgroundFolded), raw, auto)
-			return settings.NewAdoptedFoldInput(t.Adopted(), t.Unchanged(), t.Before(), t.After(), t.Layout().Changed(), key, t.LayoutRaw(), t.Layout().Stored(), func(ctx context.Context) { s.publishPlacements(ctx, t.Layout().Invalidation()) }), err
-		},
-		func(ctx context.Context, fn func(*Settings, settings.ProfileEdit) error) error {
-			_, err := s.updateProfile(ctx, fn, profileEditOptions{})
-			return err
-		},
-		s.applyLegacyBackgroundFold, s.updatePreparedSetting, s.settingsChanged)
+	saved, autoSwitch := s.settings(ctx), s.reversibleSettingsEnabled(ctx)
+	auto := autoSwitch || s.hello(ctx).Assistant.InternalFleetAutonomy
+	prep, batchEdit, err := settings.PrepareBackgroundFoldSetting[Settings, storedSettings](ctx, raw, auto, autoSwitch, s.mainBackgroundFolded, reversibleSettingJSON(saved.MainBackgroundFolded), func(v Settings) json.RawMessage { return reversibleSettingJSON(v.MainBackgroundFolded) }, s.autoApproveReversibleSettings, func() bool { return s.store() != nil }, uiplacementshttp.BackgroundFoldLoader(s.hello(ctx), s.managerIdentity(), s.uiPlacementsStore(), quietOn(saved.MainBackgroundFolded), raw, auto, settings.NewAdoptedFoldInput), func(ctx context.Context, fn func(*Settings, settings.ProfileEdit) error, check func(Settings) error) error {
+		_, err := s.updateProfile(ctx, fn, profileEditOptions{check: check})
+		return err
+	}, s.applyLegacyBackgroundFold, s.settingsChanged)
 	if err != nil {
 		return nil, err
 	}
 	ch := s.preparedOwnChange(ctx, prep)
-	if adopted && ch.apply != nil && ch.reversible != nil {
-		ch.reversible.customSave = ch.apply
-	}
-	ch.stage = stage
+	ch.batchEdit = batchEdit
 	return ch, nil
 }

@@ -206,9 +206,10 @@ func applyAdoptedLegacyFoldInBatch(
 	}
 	if update.Receipt != nil && view.timeline {
 		state, err := uiplacementsadapt.Read(view.record(update.Stored), view.recommendation)
-		if err == nil {
-			update.Receipt.Layout.Timeline = state.Layout.Timeline
+		if err != nil {
+			return err
 		}
+		update.Receipt.Layout.Timeline = state.Layout.Timeline
 	}
 	return nil
 }

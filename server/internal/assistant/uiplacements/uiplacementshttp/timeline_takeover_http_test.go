@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -11,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
+	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistant/uiplacements/uiplacementsadapt"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/settingshape"
@@ -479,4 +481,323 @@ func TestSettingUIPlacementsAdoptedLegacyLeafAtomicAndRestore(t *testing.T) {
 	requireTimelineClassPos(t, afterRestore, "global", "supervision", "outside")
 	requireTimelineClassPos(t, afterRestore, "global", "patrol_followup", "inside")
 	requireTimelineClassPos(t, afterRestore, "web:regular", "patrol_followup", "outside")
+}
+
+type failingReadStore struct {
+	*platformtest.MemStore
+	failKey string
+	readErr error
+	puts    int
+}
+
+func (s *failingReadStore) Setting(ctx context.Context, key string, out any) (bool, error) {
+	if key == s.failKey {
+		return false, s.readErr
+	}
+	return s.MemStore.Setting(ctx, key, out)
+}
+
+func (s *failingReadStore) PutSetting(ctx context.Context, key string, val any) error {
+	s.puts++
+	return s.MemStore.PutSetting(ctx, key, val)
+}
+
+func (s *failingReadStore) CompareSettingsRevisions(ctx context.Context, expected map[string]int64, values map[string]any) (map[string]int64, bool, error) {
+	s.puts++
+	return s.MemStore.CompareSettingsRevisions(ctx, expected, values)
+}
+
+func TestLegacyFoldToolReadFailureReturnsErrorWithoutWriting(t *testing.T) {
+	ctx := t.Context()
+	owner := assistantwire.UIPlacementOwnerRef{Kind: assistantwire.UIPlacementOwnerKindHubPublic, HubScope: "hub-err", ManagerID: "public-mgr"}
+	hello := assistantwire.Hello{UIPlacementsOwner: owner}
+	layoutKey := SettingKey(owner)
+
+	type testProfile struct {
+		MainBackgroundFolded *bool `json:"main_background_folded,omitempty"`
+	}
+
+	t.Run("store_read_error", func(t *testing.T) {
+		injected := errors.New("layout storage read failed")
+		st := &failingReadStore{MemStore: &platformtest.MemStore{}, failKey: layoutKey, readErr: injected}
+		seedProfile(t, st.MemStore, `{"main_background_folded":true}`)
+
+		if _, _, err := LoadAndPrepareLegacyFoldTool(ctx, hello, "public-mgr", st, func(string) json.RawMessage { return nil }, true, json.RawMessage(`false`), false); !errors.Is(err, injected) {
+			t.Fatalf("LoadAndPrepareLegacyFoldTool err = %v, want %v", err, injected)
+		}
+		writes := 0
+		_, _, err := settings.PrepareBackgroundFoldSetting[testProfile, testProfile](
+			ctx, json.RawMessage(`false`), false, false,
+			func(context.Context) bool { return true }, json.RawMessage(`true`),
+			func(p testProfile) json.RawMessage { return settings.SettingJSON(p.MainBackgroundFolded) },
+			func(context.Context, testProfile) bool { return false },
+			func() bool { return true },
+			BackgroundFoldLoader(hello, "public-mgr", st, true, json.RawMessage(`false`), false, settings.NewAdoptedFoldInput),
+			func(context.Context, func(*testProfile, settings.ProfileEdit) error, func(testProfile) error) error {
+				writes++
+				return nil
+			},
+			func(ctx context.Context, v *testProfile, w settings.ProfileEdit, target *bool) (func(context.Context), error) {
+				writes++
+				return ApplyProfileLegacyFold(ctx, hello, "public-mgr", settings.GuardedReader(w), w.Stage, func(context.Context, assistantwire.UIPlacementInvalidation) {}, &v.MainBackgroundFolded, target)
+			},
+			func(context.Context) {},
+		)
+		if !errors.Is(err, injected) {
+			t.Fatalf("PrepareBackgroundFoldSetting err = %v, want %v", err, injected)
+		}
+		if writes != 0 || st.puts != 0 {
+			t.Fatalf("read failure must not write: writes=%d puts=%d", writes, st.puts)
+		}
+		if !BackgroundFoldedFromProfileJSON(func() json.RawMessage { raw, _ := st.Raw(backgroundActivityProfileKey); return raw }()) {
+			t.Fatal("profile fold unexpectedly changed after read error")
+		}
+	})
+
+	t.Run("corrupt_adopted_layout_row", func(t *testing.T) {
+		st := &failingReadStore{MemStore: &platformtest.MemStore{}}
+		seedProfile(t, st.MemStore, `{"main_background_folded":true}`)
+		// Corrupt adopted timeline bucket (missing scope) triggers ReconcileTimelineFold error.
+		st.SetRaw(layoutKey, json.RawMessage(`{"owner":{"kind":"hub_public","hub_scope":"hub-err","manager_id":"public-mgr"},"revision":"r1","baseline":[],"overrides":[],"timeline":{"adopted":true,"baseline":[{"scope":""}],"overrides":[]}}`))
+
+		if _, err := PrepareLegacyFoldTool(func() json.RawMessage { raw, _ := st.Raw(layoutKey); return raw }(), owner, true, json.RawMessage(`false`), false); err == nil {
+			t.Fatal("PrepareLegacyFoldTool succeeded on corrupt adopted row, want error")
+		}
+		writes := 0
+		_, _, err := settings.PrepareBackgroundFoldSetting[testProfile, testProfile](
+			ctx, json.RawMessage(`false`), false, false,
+			func(context.Context) bool { return true }, json.RawMessage(`true`),
+			func(p testProfile) json.RawMessage { return settings.SettingJSON(p.MainBackgroundFolded) },
+			func(context.Context, testProfile) bool { return false },
+			func() bool { return true },
+			BackgroundFoldLoader(hello, "public-mgr", st, true, json.RawMessage(`false`), false, settings.NewAdoptedFoldInput),
+			func(context.Context, func(*testProfile, settings.ProfileEdit) error, func(testProfile) error) error {
+				writes++
+				return nil
+			},
+			func(ctx context.Context, v *testProfile, w settings.ProfileEdit, target *bool) (func(context.Context), error) {
+				writes++
+				return ApplyProfileLegacyFold(ctx, hello, "public-mgr", settings.GuardedReader(w), w.Stage, func(context.Context, assistantwire.UIPlacementInvalidation) {}, &v.MainBackgroundFolded, target)
+			},
+			func(context.Context) {},
+		)
+		if err == nil {
+			t.Fatal("PrepareBackgroundFoldSetting succeeded on corrupt adopted row, want error")
+		}
+		if writes != 0 || st.puts != 0 {
+			t.Fatalf("corrupt row must not write: writes=%d puts=%d", writes, st.puts)
+		}
+	})
+}
+
+func TestBackgroundFoldSettingPreparedUnadoptedThenTakenOverBeforeCommit(t *testing.T) {
+	ctx := t.Context()
+	type testProfile struct {
+		MainBackgroundFolded *bool  `json:"main_background_folded,omitempty"`
+		Sibling              string `json:"sibling,omitempty"`
+	}
+
+	for _, mode := range []string{"confirmation_apply", "auto_reversible_custom_save", "batch_profile_edit"} {
+		t.Run(mode, func(t *testing.T) {
+			st := &platformtest.MemStore{}
+			owner := assistantwire.UIPlacementOwnerRef{Kind: assistantwire.UIPlacementOwnerKindHubPublic, HubScope: "hub-mid", ManagerID: "public-mgr"}
+			hello := assistantwire.Hello{UIPlacementsOwner: owner}
+			layoutKey := SettingKey(owner)
+			seedProfile(t, st, `{"main_background_folded":true,"sibling":"keep"}`)
+
+			mux := http.NewServeMux()
+			published := 0
+			bridge := NewStoreBackgroundActivityBridge(func() Store { return st }, func(context.Context) {})
+			Routes(muxBinder(mux), "public-mgr", func() Store { return st }, func(context.Context, assistantwire.UIPlacementInvalidation) {}, nil, WithBackgroundActivityBridge(bridge))
+			const path = assistantwire.UIPlacementsPath + "?view=" + assistantwire.CapabilityUIPlacementsEntryPresentationV1 + "&timeline=1"
+			initial := response[assistantwire.UIPlacementState](t, uiPlacementRequest(mux, http.MethodGet, path, owner.HubScope, "full", nil), http.StatusOK)
+			if initial.Layout.Timeline == nil || initial.Layout.Timeline.Adopted {
+				t.Fatalf("expected unadopted initial layout: %+v", initial.Layout.Timeline)
+			}
+
+			applyFold := func(ctx context.Context, v *testProfile, w settings.ProfileEdit, target *bool) (func(context.Context), error) {
+				return ApplyProfileLegacyFold(ctx, hello, "public-mgr", settings.GuardedReader(w), w.Stage,
+					func(context.Context, assistantwire.UIPlacementInvalidation) { published++ }, &v.MainBackgroundFolded, target)
+			}
+			updateProfile := func(ctx context.Context, fn func(*testProfile, settings.ProfileEdit) error, check func(testProfile) error) error {
+				var cur testProfile
+				w, _, err := settings.ReadForEdit(ctx, st, &cur)
+				if err != nil {
+					return err
+				}
+				if check != nil {
+					if err := check(cur); err != nil {
+						return err
+					}
+				}
+				if err := fn(&cur, w); err != nil {
+					return err
+				}
+				raw, err := json.Marshal(cur)
+				if err != nil {
+					return err
+				}
+				return w.Put(ctx, map[string]any{settings.ProfileKey: json.RawMessage(raw)})
+			}
+
+			// 1. Prepare while timeline is still unadopted.
+			prep, batchEdit, err := settings.PrepareBackgroundFoldSetting[testProfile, testProfile](
+				ctx, json.RawMessage(`false`), mode == "auto_reversible_custom_save", false,
+				func(context.Context) bool { return true }, json.RawMessage(`true`),
+				func(p testProfile) json.RawMessage { return settings.SettingJSON(p.MainBackgroundFolded) },
+				func(context.Context, testProfile) bool { return true },
+				func() bool { return true },
+				BackgroundFoldLoader(hello, "public-mgr", st, true, json.RawMessage(`false`), mode == "auto_reversible_custom_save", settings.NewAdoptedFoldInput),
+				updateProfile, applyFold, func(context.Context) {},
+			)
+			if err != nil || prep.ApplyFunc() == nil || batchEdit == nil {
+				t.Fatalf("PrepareBackgroundFoldSetting = (%+v, batchEdit=%t, err=%v)", prep, batchEdit != nil, err)
+			}
+
+			// 2. Takeover happens while the prepared card/change is waiting to commit, adding a narrow scope override.
+			takeoverPatch := encode(t, assistantwire.UIPlacementPatch{
+				Owner: owner, Revision: initial.Layout.Revision,
+				Operations: []assistantwire.UIPlacementOp{
+					takeOverOp(initial, false),
+					timelinePositionOp("web:regular", "patrol_followup", "inside"),
+				},
+			})
+			response[assistantwire.UIPlacementReceipt](t, uiPlacementRequest(mux, http.MethodPatch, path, owner.HubScope, "full", takeoverPatch), http.StatusOK)
+
+			// 3. Commit the prepared change: every mode must run through applyFold and update both timeline & profile atomically.
+			switch mode {
+			case "auto_reversible_custom_save":
+				if prep.ReversibleImage() == nil || prep.ReversibleImage().CustomSave() == nil {
+					t.Fatal("expected customSave on reversible image even when prepared while unadopted")
+				}
+				if _, err := prep.ReversibleImage().CustomSave()(ctx); err != nil {
+					t.Fatalf("CustomSave after mid-flight takeover: %v", err)
+				}
+			case "batch_profile_edit":
+				req, ok, err := settings.ParseBatchRequest(json.RawMessage(`{"changes":[{"action":"set","key":"assistant.main_background_folded","value":false}]}`))
+				if err != nil || !ok {
+					t.Fatalf("ParseBatchRequest: ok=%t err=%v", ok, err)
+				}
+				bCtx, err := settings.BeginBatch[testProfile, testProfile](ctx, req, st, map[string]any{}, func(context.Context) string { return layoutKey }, nil, func(_ map[string]any, write func() error) error { return write() })
+				if err != nil {
+					t.Fatalf("BeginBatch: %v", err)
+				}
+				b := settings.BatchFrom[testProfile, testProfile](bCtx)
+				b.StageProfileEdit("assistant.main_background_folded", "saved", batchEdit)
+				commit, err := b.Prepare(nil, func(ctx context.Context) error {
+					var cur testProfile
+					w, _, err := settings.ReadForEdit(ctx, st, &cur)
+					if err != nil {
+						return err
+					}
+					if err := b.AssignWithEdit(ctx, &cur, w); err != nil {
+						return err
+					}
+					return b.Save(ctx, w, cur)
+				}, func(context.Context) {})
+				if err != nil {
+					t.Fatalf("Batch.Prepare: %v", err)
+				}
+				if _, err := commit(ctx); err != nil {
+					t.Fatalf("Batch commit after mid-flight takeover: %v", err)
+				}
+			default:
+				if _, err := prep.ApplyFunc()(ctx); err != nil {
+					t.Fatalf("Apply after mid-flight takeover: %v", err)
+				}
+			}
+
+			if published == 0 {
+				t.Fatal("expected placement invalidation after mid-flight takeover commit")
+			}
+			profileRaw, _ := st.Raw(backgroundActivityProfileKey)
+			if BackgroundFoldedFromProfileJSON(profileRaw) {
+				t.Fatalf("profile main_background_folded stayed true: %s", profileRaw)
+			}
+			if !strings.Contains(string(profileRaw), `"sibling":"keep"`) {
+				t.Fatalf("profile sibling lost: %s", profileRaw)
+			}
+			after := response[assistantwire.UIPlacementState](t, uiPlacementRequest(mux, http.MethodGet, path, owner.HubScope, "full", nil), http.StatusOK)
+			// All 7 historical global fold classes moved outside; narrow web:regular override stayed intact.
+			for _, classID := range []assistantwire.UIPlacementTimelineClassID{"supervision", "conversation_relay", "patrol_followup", "scheduled_task", "settled_approval", "extension_info", "task_done_notice"} {
+				requireTimelineClassPos(t, after, "global", classID, "outside")
+			}
+			requireTimelineClassPos(t, after, "web:regular", "patrol_followup", "inside")
+			rawLayout, _ := st.Raw(layoutKey)
+			if !bytes.Contains(rawLayout, []byte(`"mirrored_fold":false`)) {
+				t.Fatalf("mirrored_fold not updated to false: %s", rawLayout)
+			}
+		})
+	}
+}
+
+func TestAdoptedRowParseFailureStopsWriteWithoutLegacyFallback(t *testing.T) {
+	ctx := t.Context()
+	owner := assistantwire.UIPlacementOwnerRef{Kind: assistantwire.UIPlacementOwnerKindHubPublic, HubScope: "hub-corrupt", ManagerID: "layouts"}
+	layoutKey := SettingKey(owner)
+	baseRow, err := uiplacementsadapt.Initialize(uiplacementsadapt.Record{}, owner, "r1", publicRecommendation().Baseline)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rowMap map[string]json.RawMessage
+	if err := json.Unmarshal(baseRow.Stored, &rowMap); err != nil {
+		t.Fatal(err)
+	}
+	rowMap["timeline"] = json.RawMessage(`{"adopted":true,"baseline":[{"scope":""}],"overrides":[]}`)
+	corruptRow, err := json.Marshal(rowMap)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. uiplacementsadapt.Patch on a non-timeline batch must return an error when an adopted timeline fails to parse.
+	nonTimelinePatch := assistantwire.UIPlacementPatch{
+		Owner: owner, Revision: "r1",
+		Operations: []assistantwire.UIPlacementOp{{
+			Op:         assistantwire.UIPlacementOpSetVisibility,
+			Target:     &assistantwire.UIPlacementTarget{Scope: "global", RegionID: messageProcessBlocks, ID: messageBackgroundActivity},
+			Visibility: pinned,
+		}},
+	}
+	if rec, err := uiplacementsadapt.Patch(
+		uiplacementsadapt.Record{Stored: corruptRow, EntryPresentation: true, ComposerSlots: true},
+		presentationRecommendation(publicRecommendation(), true),
+		nonTimelinePatch, "r2",
+	); err == nil {
+		t.Fatalf("uiplacementsadapt.Patch silently fell back to legacy on corrupt adopted timeline: rec=%+v", rec)
+	}
+
+	// 2. Setting.Prepare (read) must return an error on a corrupt adopted row and not write.
+	st := &failingReadStore{MemStore: &platformtest.MemStore{}}
+	st.SetRaw(layoutKey, corruptRow)
+	seedProfile(t, st.MemStore, `{"main_background_folded":true}`)
+	bridge := NewStoreBackgroundActivityBridge(func() Store { return st }, func(context.Context) {})
+	setting := NewSetting("layouts", func(context.Context) assistantwire.Hello { return assistantwire.Hello{UIPlacementsOwner: owner} },
+		func() Store { return st }, func(context.Context, assistantwire.UIPlacementInvalidation) {}).
+		WithBackgroundActivityBridge(bridge)
+
+	if _, err := setting.Prepare(ctx, "set", json.RawMessage(bgSettingPinValue)); err == nil {
+		t.Fatal("Setting.Prepare succeeded on corrupt adopted row, want error")
+	}
+	if st.puts != 0 {
+		t.Fatalf("Setting.Prepare wrote %d times on corrupt row", st.puts)
+	}
+
+	// 3. Setting.PrepareRestore must return an error when the restore pre-image has a corrupt adopted timeline.
+	cleanRow, err := uiplacementsadapt.Initialize(uiplacementsadapt.Record{}, owner, "r-live", UpgradeBaseline())
+	if err != nil {
+		t.Fatal(err)
+	}
+	undo := undoLayout{Nonce: "n1", Scopes: []assistantwire.UIPlacementScope{"global"}, Previous: corruptRow}
+	reboundClean, err := uiplacementsadapt.RebindRevision(cleanRow, undo.revision())
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.SetRaw(layoutKey, reboundClean.Stored)
+	undoArgs, _ := json.Marshal(map[string]any{"action": "set", "key": "appearance.ui_placements", "value": map[string]any{"restore": undo}})
+	if _, err := setting.PrepareRestore(ctx, undoArgs); err == nil {
+		t.Fatal("Setting.PrepareRestore succeeded on corrupt adopted pre-image, want error")
+	}
+	if st.puts != 0 {
+		t.Fatalf("Setting.PrepareRestore wrote %d times on corrupt pre-image", st.puts)
+	}
 }

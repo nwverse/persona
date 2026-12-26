@@ -61,6 +61,7 @@ type BatchWrites[P, S any] struct {
 	batch         BatchRows
 	receipts      map[string]string
 	profile       []func(*P) error
+	profileEdits  []func(context.Context, *P, ProfileEdit) (func(context.Context), error)
 	notifyProfile bool
 	fold          bool
 	guard         func(map[string]any, func() error) error
@@ -153,6 +154,22 @@ func (b *BatchWrites[P, S]) Stage(key string, stage func(*BatchRows) error, assi
 	}
 }
 
+func (b *BatchWrites[P, S]) StageProfileEdit(key, applied string, edit func(context.Context, *P, ProfileEdit) (func(context.Context), error)) {
+	if b == nil || b.batch.err != nil || b.batch.store == nil {
+		return
+	}
+	if applied == "" {
+		applied = "Saved " + key + "."
+	}
+	if key == "assistant.main_background_folded" && b.fold {
+		b.batch.err = errors.New("conflicting background visibility changes")
+		return
+	}
+	b.receipts[key] = applied
+	b.profileEdits = append(b.profileEdits, edit)
+	b.notifyProfile = true
+}
+
 func (b *BatchWrites[P, S]) Fold(assign func(*P) error) {
 	if _, ok := b.receipts["assistant.main_background_folded"]; ok {
 		b.batch.err = errors.New("conflicting background visibility changes")
@@ -171,9 +188,26 @@ func (b *BatchWrites[P, S]) Assign(p *P) error {
 	return nil
 }
 
+func (b *BatchWrites[P, S]) AssignWithEdit(ctx context.Context, p *P, w ProfileEdit) error {
+	if err := b.Assign(p); err != nil {
+		return err
+	}
+	for _, edit := range b.profileEdits {
+		after, err := edit(ctx, p, w)
+		if err != nil {
+			return err
+		}
+		b.batch.AfterCommit(after)
+	}
+	return nil
+}
+
 // Save participates in the normal profile writer, including its migration guards.
 func (b *BatchWrites[P, S]) Save(ctx context.Context, w ProfileEdit, profile S) error {
 	b.batch.Put(ProfileKey, profile)
+	if err := w.MergeStaged(b.batch.Writing, b.batch.Put); err != nil {
+		return err
+	}
 	if b.batch.err != nil {
 		return b.batch.err
 	}
@@ -216,7 +250,7 @@ func (b *BatchWrites[P, S]) Prepare(trust map[string]bool, saveProfile func(cont
 	// The approval only needs the guarded revisions and staged replacements.
 	b.batch.rows = nil
 	write := b.commit
-	if len(b.profile) > 0 {
+	if len(b.profile) > 0 || len(b.profileEdits) > 0 {
 		write = saveProfile
 	}
 	return func(ctx context.Context) (map[string]string, error) {
