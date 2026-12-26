@@ -41,7 +41,7 @@ func TestPackedTypeScript(t *testing.T) {
 		"let a: string[]\n/[/*]/.test(b) /* z */ // y":     false,
 		"let a: string[]\r/[/*]/.test(b) /* z */ // y":     false,
 		"let a: string[]\u2028/[/*]/.test(b) /* z */ // y": false,
-		"let a: string[]\r\n/[/*]/.test(b) /* z */ // y":   false,
+		"a()\r\nb() // y":                                  false,
 		"a = b ||\n  /c/.test(d) // y":                     true,
 		"{ a() } /b/.test(c) // y":                         false,
 		"a = b as C<D> / e // y":                           false,

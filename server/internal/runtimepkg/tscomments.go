@@ -20,7 +20,7 @@ func packedTS(rel string, data []byte) []byte {
 }
 
 // stripTSComments returns src without the comments that stripJSComments removes. ok is false, and src comes back as it is, when src
-// does not lex, when a `/` in it could be read in two ways, when its lines do not all end in a line feed, or when the result has another
+// does not lex, when a `/` in it could be read in two ways, when it has a line end other than a line feed alone, or when the result has another
 // token or one on another line. No syntax tree tells of a wrong reading here, and what follows a `/` taken wrongly can look like a comment.
 func stripTSComments(src []byte) (out []byte, ok bool) {
 	stripped, _, ok := withoutComments(src, false)
