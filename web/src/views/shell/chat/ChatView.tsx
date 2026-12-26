@@ -2403,6 +2403,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       const off = l.row.getBoundingClientRect().top - viewTop - l.at;
       if (Math.abs(off) >= 0.5) {
         setScrollTop(sc, sc.scrollTop + off);
+        captureReadingAnchor(sc); // this scroll is not the reader's: the anchors go on from here
         holdLanding(1200);
       }
       return;
@@ -2414,7 +2415,10 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         scrollTop: sc.scrollTop, scrollHeight: height, clientHeight: sc.clientHeight,
         viewTop: sc.getBoundingClientRect().top, edgeAt: r.top, elTop: r.top,
       });
-      if (Math.abs(next.scrollTop - sc.scrollTop) >= 0.5) setScrollTop(sc, next.scrollTop);
+      if (Math.abs(next.scrollTop - sc.scrollTop) >= 0.5) {
+        setScrollTop(sc, next.scrollTop);
+        captureReadingAnchor(sc);
+      }
       clearTimeout(a.quiet);
       a.quiet = window.setTimeout(() => {
         if (anchor.current === a) {
@@ -2438,7 +2442,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       const shift = shiftAbove(changes, viewTop);
       if (shift) setScrollTop(sc, sc.scrollTop + shift);
     }
-  }, [holdLanding, restoreReadingAnchor, setScrollTop, sessionKey]);
+  }, [captureReadingAnchor, holdLanding, restoreReadingAnchor, setScrollTop, sessionKey]);
   const [topOverlayEl, setTopOverlayEl] = useState<HTMLDivElement | null>(null);
   const autoEarlierCountRef = useRef(0);
   // When the reader last scrolled by hand (a wheel, a finger, a key): only that re-arms the automatic earlier pages

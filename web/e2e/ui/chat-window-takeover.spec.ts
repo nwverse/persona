@@ -17,6 +17,10 @@ const items = (turns: number, chat = ""): Row[] => Array.from({ length: turns },
   ];
 }).flat();
 
+/** The same chat with a step before answer 48, folded to a line. */
+const STEP_IN_48 = items(TURNS).flatMap((item): Row[] => item.id !== "a48#0" ? [item]
+  : [{ ...item, id: "t48#0", kind: "tool_use", text: "", tool_name: "Bash", tool_input: { command: "ls" } }, item]).map((item, index) => ({ ...item, seq: index + 1 }));
+
 /** Brings a question 120 px under the view's top, paging up until it is there. */
 async function readUpTo(page: Page, turn: number) {
   await expect.poll(() => page.evaluate((question) => {
@@ -32,8 +36,8 @@ async function readUpTo(page: Page, turn: number) {
 
 /** Opens the chat and reads up to `READ`. The newest page is two turns, older ones ten. `warm`: another chat was a window
  *  before, so the window's code is there and takes over at once, with no rows drawn whole while it loads. */
-async function openReading(openApp: OpenAppFn, warm = false) {
-  const hub = { all: items(TURNS), older: 0 }, other = items(TURNS, "other-");
+async function openReading(openApp: OpenAppFn, warm = false, all = items(TURNS)) {
+  const hub = { all, older: 0 }, other = items(TURNS, "other-");
   let send: ((message: Record<string, unknown>) => void) | undefined;
   const chat = `/persona/${MAIN_ID}`;
   const page = await openApp({
@@ -71,11 +75,15 @@ async function openReading(openApp: OpenAppFn, warm = false) {
 }
 
 /** How far the question being read is under the view's top. */
-const place = (page: Page) => page.evaluate((question) => {
+const place = (page: Page, turn = READ) => page.evaluate((question) => {
   const view = document.querySelector("[data-chat-scroll]")!;
   const row = [...view.querySelectorAll("[data-user-bubble]")].find((el) => el.textContent?.includes(question));
   return row ? row.getBoundingClientRect().top - view.getBoundingClientRect().top : NaN;
-}, `Question ${READ}:`);
+}, `Question ${turn}:`);
+/** Until the window is there the page does not hear of scrolls, as when both come within a frame. */
+const holdScrollEvents = (page: Page) => page.evaluate(() => {
+  addEventListener("scroll", (event) => { if (!document.querySelector("[data-virtual-transcript]")) event.stopImmediatePropagation(); }, true);
+});
 const takenOver = async (page: Page) => {
   await expect(page.locator("[data-virtual-transcript]")).toHaveCount(1);
   await page.waitForTimeout(700); // the rows are measured
@@ -109,15 +117,34 @@ for (const by of [-60, 60]) test(`a scroll of ${by} px the page has not heard of
   await page.mouse.move(500, 300);
   await page.mouse.wheel(0, 200 - await page.evaluate(() => document.querySelector("[data-chat-scroll]")!.scrollTop));
   await page.waitForTimeout(700); // near the top, with the older page on its way
-  const before = await place(page);
-  await page.evaluate((px) => {
-    addEventListener("scroll", (event) => { if (!document.querySelector("[data-virtual-transcript]")) event.stopImmediatePropagation(); }, true);
-    document.querySelector("[data-chat-scroll]")!.scrollTop += px;
-  }, by);
+  const before = await place(page, 42);
+  await holdScrollEvents(page);
+  await page.evaluate((px) => { document.querySelector("[data-chat-scroll]")!.scrollTop += px; }, by);
   go();
   await expect.poll(() => hub.older).toBeGreaterThan(asked);
   await takenOver(page);
-  expect(Math.abs(await place(page) - before + by)).toBeLessThanOrEqual(2);
+  expect(Math.abs(await place(page, 42) - before + by)).toBeLessThanOrEqual(2);
+});
+
+// The chat keeps a search hit in place for 1.2 s, and what was just opened for 0.6 s.
+for (const held of ["search hit", "fold just opened"]) test(`a row above grows while a ${held} is held, just before the window takes over`, async ({ openApp }) => {
+  const { page, say } = await openReading(openApp, true, STEP_IN_48);
+  if (held === "search hit") {
+    await page.locator("header").getByRole("button", { name: /more/i }).last().click();
+    await page.getByRole("menuitem", { name: "Search in chat" }).click();
+    await page.locator("[data-chat-search] input").fill("Question 48:");
+    await page.locator("[data-search-result]").filter({ hasText: "Question 48:" }).click();
+    await expect(page.locator("[data-search-hit]")).toHaveCount(1);
+  } else await readUpTo(page, 48);
+  await page.addStyleTag({ content: '.grown [data-line="seg:u43#0"] > * { padding-top: 300px }' });
+  const before = await place(page, 48), scrolled = () => page.evaluate(() => document.querySelector("[data-chat-scroll]")!.scrollTop), was = await scrolled();
+  await holdScrollEvents(page);
+  if (held !== "search hit") await page.locator('[data-line="seg:u48#0"] button[aria-expanded]:not([aria-haspopup])').click();
+  await page.evaluate(() => document.documentElement.classList.add("grown"));
+  await expect.poll(async () => Math.round(await scrolled() - was)).toBe(300);
+  for (const turn of [1, 2]) say("user", `Question ${TURNS + turn}: and this?`);
+  await takenOver(page);
+  expect(Math.abs(await place(page, 48) - before)).toBeLessThanOrEqual(2);
 });
 
 test("older pages one after another, for the search", async ({ openApp }) => {
