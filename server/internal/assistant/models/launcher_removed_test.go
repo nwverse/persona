@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -490,6 +491,22 @@ func TestTaskFollowupAfterRemoval(t *testing.T) {
 			err := c.FinishAndCheckSendModel(t.Context(), "server", "side", "assistant", p, true, false)
 			if want != "" && (err != nil || p["launcher"] != want) || want == "" && err == nil {
 				t.Errorf("task %v, default %s, substitutes %v: on %v (%v), want %q", task, tc.def, tc.substitutes, p["launcher"], err, want)
+			}
+		}
+	}
+}
+
+// Refused, it is told where a change helps: in Model configuration when it follows the default, else in its own panel.
+func TestRefusalAfterRemovalSaysWhereToChoose(t *testing.T) {
+	for task, key := range map[bool]string{true: "assistant-start.launcher_no_substitute", false: "assistant-start.launcher_no_substitute_own"} {
+		tc := afterRemoval{profile: "key", def: "cx", model: "m", task: task} // the default is of another agent
+		_, _, switched := tc.component(t).ApplyLogicalSegmentDefault(t.Context(), "assistant", "server", "chat", "server",
+			"own", "claude", "claude", "own", tc.model, "", "", "", "", false, false, map[string]any{}, afterRemovalEngine)
+		unswitched := tc.sideFixture(t).FinishAndCheckSendModel(t.Context(), "server", "side", "assistant", map[string]any{"launcher": "own"}, true, false)
+		for way, err := range map[string]error{"switched": switched, "never switched": unswitched} {
+			var refusal *i18n.Message
+			if !errors.As(err, &refusal) || refusal.Key != key {
+				t.Errorf("task %v, %s: %v, want %s", task, way, err, key)
 			}
 		}
 	}
