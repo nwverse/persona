@@ -39,6 +39,11 @@
   voiding a receipt, and two writers submitting the same preview. Divide refunds
   by magnitude and negate the result so rounding reverses the original charge.
 
+- A group-wide equal split with an omitted participant list changes meaning when
+  someone joins (#42638). Pin earlier participants before expanding a roster and
+  recheck canceled plans too. Test a renamed schema after deleting the last group.
+  Editable field labels are unsuitable for identifying a previous installation.
+
 - Deriving a plan also copies compatible fields (#42377). A copied calendar link
   makes the next update ambiguous. Keep the duplicate as an independent plan,
   then test that an import still finds only the original booking. Validate the
