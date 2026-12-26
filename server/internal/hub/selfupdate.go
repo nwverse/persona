@@ -168,6 +168,7 @@ type updater struct {
 	controlledBoot      *update.Pending // set by boot before loading config or opening the database
 	cutoverShutdown     atomic.Pointer[update.Pending]
 	requestCutoverStop  context.CancelFunc
+	finishing           sync.Mutex // held by the one goroutine doing a confirmed update's remaining work; taken before mu
 
 	// refreshing is held by the one request reading latest.json for an install script (freshRelease); refreshTried
 	// is when one last did. releaseRead is when release was read: a read that worked (lastCheck is when the hub last
@@ -364,15 +365,16 @@ func BootRecoveryForTest(dir string, build int64) (bool, error) {
 func (u *updater) start(ctx context.Context) {
 	loadErr := u.load(ctx)
 	u.recordRolledBack(ctx)
-	p, ok := updateprogram.LoadAdoption(u.dir)
-	finish := u.finishConfirmation
-	if status, err := installState(u.dir).Inspect(); err == nil && status.Phase() == installupgrade.Committed() {
+	status, err := installState(u.dir).Inspect()
+	p, ok := updateprogram.FinishingUpdate(u.dir, status)
+	finish := func(ctx context.Context, _ update.Pending) { u.resumeFinishing(ctx) }
+	if err == nil && status.Phase() == installupgrade.Committed() {
 		p, ok = updateprogram.CommittedHubCandidate(u.dir, status)
 		finish = u.confirm
 		if ok && p.ToBuild == u.h.build.Number && u.controlledBoot == nil {
 			u.controlledProgress(status.CandidateID(), status.AttemptID(), proto.HubUpgradePhaseConfirming, nil)
 		}
-	} else if !ok || !p.InstallComplete {
+	} else if !ok {
 		p = update.Pending{}
 		ok, _ = update.Load(update.PendingPath(u.dir), &p)
 		finish = u.confirm
@@ -780,9 +782,44 @@ func (u *updater) confirm(ctx context.Context, p update.Pending) {
 	u.finishConfirmation(ctx, p)
 }
 
-// finishConfirmation can run again after boot. The adoption receipt stays until publication,
-// history and Web cleanup have finished.
+// finishConfirmation does what is left once p is confirmed.
 func (u *updater) finishConfirmation(ctx context.Context, p update.Pending) {
+	u.finishing.Lock()
+	defer u.finishing.Unlock()
+	u.finishLocked(ctx, p)
+}
+
+// resumeFinishing takes up a confirmed update that a stop or a failure left unfinished: when the hub starts and at
+// every update check. It returns what to tell the owner when it is still not done, "" otherwise. The record is read
+// under the lock, so work that has just been completed is not done again from an old copy.
+func (u *updater) resumeFinishing(ctx context.Context) string {
+	if !u.finishing.TryLock() {
+		return ""
+	}
+	defer u.finishing.Unlock()
+	u.mu.Lock()
+	active := u.updateActiveLocked()
+	u.mu.Unlock()
+	status, err := installState(u.dir).Inspect()
+	if active || err != nil {
+		return ""
+	}
+	p, ok := updateprogram.FinishingUpdate(u.dir, status)
+	if !ok || p.ToBuild != u.h.build.Number {
+		return ""
+	}
+	return u.finishLocked(ctx, p)
+}
+
+// finishLocked can run again for the same update: the adoption record, when p has one, stays until the packages, the
+// history and the Web cleanup are done, and the downloads stay with it. The caller holds u.finishing.
+func (u *updater) finishLocked(ctx context.Context, p update.Pending) string {
+	recorded := update.OwnsAdoption(u.dir, p)
+	var retained error
+	if recorded {
+		// Unread settings count as "node updates are off", which would skip the packages for good.
+		retained = u.load(ctx)
+	}
 	if u.edgeConfirmed != nil {
 		u.edgeConfirmed()
 	}
@@ -808,17 +845,26 @@ func (u *updater) finishConfirmation(ctx context.Context, p update.Pending) {
 	}
 	err := u.record(ctx, updateRecord{FromVersion: p.FromVersion, ToVersion: p.ToVersion, ToBuild: p.ToBuild, Started: p.Started,
 		Ended: time.Now(), Result: "updated", Reason: why, Auto: p.Auto, Source: p.HistorySource(), Commit: p.HistoryCommit(), Backup: p.Backup})
-	if err != nil && (p.Development != nil || p.ControlledAttempt != "") {
-		u.h.logf("update: confirmation cleanup retained: %v", err)
-		return
-	}
-	if p.WebPrev != "" && filepath.Dir(p.WebPrev) == filepath.Join(u.dir, "development") && strings.HasPrefix(filepath.Base(p.WebPrev), "web-previous-") {
-		if err := os.RemoveAll(p.WebPrev); err != nil {
-			u.h.logf("update: confirmation Web cleanup: %v", err)
-			return
+	if recorded {
+		retained = errors.Join(retained, err)
+		if p.Development == nil { // the next development build brings its own packages
+			retained = errors.Join(retained, nodeErr)
 		}
 	}
-	update.ClearAdoption(u.dir, p)
+	if retained == nil && p.WebPrev != "" && filepath.Dir(p.WebPrev) == filepath.Join(u.dir, "development") && strings.HasPrefix(filepath.Base(p.WebPrev), "web-previous-") {
+		retained = os.RemoveAll(p.WebPrev)
+	}
+	if retained == nil {
+		retained = update.ClearAdoption(u.dir, p)
+	}
+	if retained != nil {
+		u.h.logf("update: %s is confirmed but not finished, its record and downloads are kept for another try: %v", p.ToVersion, retained)
+		if why == "" {
+			why = su(u.h.userLang(), "err_finishing")
+		}
+		u.set("updated", "", why)
+		return why
+	}
 	u.pruneStaleDeployedCommits(p)
 	u.set("updated", "", why)
 	u.h.logf("update: %s -> %s confirmed", p.FromVersion, p.ToVersion)
@@ -835,6 +881,7 @@ func (u *updater) finishConfirmation(ctx context.Context, p update.Pending) {
 	if u.edgeRefresh != nil {
 		go u.refreshEdgeWhenIdle(ctx, false)
 	}
+	return ""
 }
 
 func (u *updater) hasRefreshProof() bool {
