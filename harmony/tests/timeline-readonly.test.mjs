@@ -435,3 +435,180 @@ test('all-outside adopted timeline omits both fold_classes and fold_background, 
   assert.equal(olderCalls[1].includes('fold_background'), false);
   await model.close();
 });
+
+test('policy change resets loaded folds, clears expansion cache, and fences in-flight latest responses for the same history', async () => {
+  let gateResolve;
+  const gate = new Promise(resolve => { gateResolve = resolve; });
+  let latestCalls = 0;
+  const { model, calls } = transcriptFixture(async (path) => {
+    if (path.includes('from_seq=')) {
+      return { items: [{ id: '12#0', seq: 12, role: 'assistant', kind: 'text', text: 'expanded-old' }], more: false };
+    }
+    if (path.includes('limit=80')) {
+      latestCalls += 1;
+      if (latestCalls === 1) {
+        return {
+          items: [
+            {
+              id: 'fold:old#0', seq: 10, role: 'assistant', kind: 'fold',
+              fold: { through_seq: 15, through_id: '15#0', scope: 'background', rounds: 2, categories: [{ kind: 'patrol', count: 2 }] },
+            },
+            { id: '20#0', seq: 20, role: 'assistant', kind: 'text', text: 'visible-tail' },
+          ],
+          history: 'h1',
+          to_seq: 20,
+          has_more: true,
+        };
+      }
+      if (latestCalls === 2) {
+        // Delayed response for old policy k1 that arrives after switching to k2 (same history 'h1').
+        await gate;
+        return {
+          items: [
+            {
+              id: 'fold:stale-k1#0', seq: 10, role: 'assistant', kind: 'fold',
+              fold: { through_seq: 15, through_id: '15#0', scope: 'background', rounds: 2, categories: [{ kind: 'patrol', count: 2 }] },
+            },
+            { id: '20#0', seq: 20, role: 'assistant', kind: 'text', text: 'stale-k1' },
+          ],
+          history: 'h1',
+          to_seq: 20,
+          has_more: true,
+        };
+      }
+      // Fresh authoritative response under new policy k2 (all outside, no fold placeholder).
+      return {
+        items: [
+          { id: '12#0', seq: 12, role: 'assistant', kind: 'text', text: 'unfolded-k2' },
+          { id: '20#0', seq: 20, role: 'assistant', kind: 'text', text: 'visible-tail' },
+        ],
+        history: 'h1',
+        to_seq: 20,
+        has_more: false,
+      };
+    }
+    return { items: [], history: 'h1' };
+  }, {
+    backgroundFold: true,
+    timeline: { foldClasses: 'patrol_followup', timelineMeta: true, policyKey: 'k1' },
+  });
+
+  // Load initial folded transcript under k1 and populate background fold expansion cache.
+  await model.latest();
+  assert.deepEqual(model.reducer.items.map(i => i.id), ['fold:old#0', '20#0']);
+  await model.expandBackgroundFold('fold:old#0');
+  assert.ok(model.getBackgroundFoldExpansion('fold:old#0'));
+
+  // Start an in-flight latest() under k1, then switch to k2 before it settles.
+  const inflight = model.latest();
+  model.setBackgroundFoldMode(true, { foldClasses: '', timelineMeta: true, policyKey: 'k2' });
+  assert.equal(model.getBackgroundFoldExpansion('fold:old#0'), undefined, 'policy change clears fold expansion cache');
+  gateResolve();
+  await inflight;
+  // Wait for the follow-up refresh triggered by fencing the stale in-flight response.
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+
+  assert.equal(latestCalls, 3, 'fenced stale response triggers a fresh latest under new policy');
+  assert.deepEqual(model.reducer.items.map(i => i.id), ['12#0', '20#0'], 'old fold placeholder is replaced, not merged');
+  assert.equal(calls.filter(p => p.includes('limit=80')).at(-1).includes('fold_classes'), false);
+  await model.close();
+});
+
+test('cached transcript snapshots are tagged with foldMode and rejected on open when timeline policy differs', async () => {
+  const store = new Map();
+  const local = {
+    async get(k) { return store.get(k) || ''; },
+    async put(k, v) { store.set(k, v); },
+    async remove(k) { store.delete(k); },
+  };
+  const row = { machine: 'm1', session: 'conv-cache', id: 'conv-cache', kind: 'conversation' };
+
+  // Seed disk with an untagged legacy folded snapshot.
+  const legacyPayload = JSON.stringify({
+    items: [{
+      id: 'fold:legacy#0', seq: 10, role: 'assistant', kind: 'fold',
+      fold: { through_seq: 12, through_id: '12#0', scope: 'background', rounds: 1, categories: [{ kind: 'patrol', count: 1 }] },
+    }],
+    covered: 12,
+    history: 'h1',
+    hasMore: false,
+    loadedOnce: true,
+  });
+  store.set('transcript:cache-key', legacyPayload);
+
+  // Opening under an adopted timeline policy must reject the untagged legacy snapshot and fetch fresh items.
+  const publishedTimeline = [];
+  const timelineModel = new TranscriptModel(
+    row,
+    {
+      transport: { send() {} },
+      async call(path) {
+        if (path.includes('limit=80')) {
+          return {
+            items: [{ id: '11#0', seq: 11, role: 'assistant', kind: 'text', text: 'fresh-timeline' }],
+            history: 'h1',
+            to_seq: 11,
+            has_more: false,
+          };
+        }
+        return { items: [], history: 'h1' };
+      },
+    },
+    local,
+    'cache-key',
+    items => publishedTimeline.push(items.map(i => i.id)),
+    () => {},
+    () => {},
+    () => {},
+    true,
+    {
+      autoRetry: false,
+      backgroundFold: true,
+      timeline: { foldClasses: 'patrol_followup', timelineMeta: true, policyKey: 'k1' },
+    },
+  );
+  await timelineModel.open();
+  // Wait for persistSnapshot to flush (first emit writes immediately since lastPersistAt === 0).
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(publishedTimeline.some(ids => ids.includes('fold:legacy#0')), false, 'incompatible legacy snapshot must not be restored');
+  assert.deepEqual(timelineModel.reducer.items.map(i => i.id), ['11#0']);
+
+  // Persisted snapshot is tagged with the active foldMode.
+  const persisted = JSON.parse(store.get('transcript:cache-key'));
+  assert.equal(persisted.foldMode, 'timeline:k1:1');
+  await timelineModel.close();
+
+  // Reopening under a different policy k2 must reject the k1 snapshot too.
+  const publishedK2 = [];
+  const k2Model = new TranscriptModel(
+    row,
+    {
+      transport: { send() {} },
+      async call() {
+        return {
+          items: [{ id: '12#0', seq: 12, role: 'assistant', kind: 'text', text: 'fresh-k2' }],
+          history: 'h1',
+          to_seq: 12,
+          has_more: false,
+        };
+      },
+    },
+    local,
+    'cache-key',
+    items => publishedK2.push(items.map(i => i.id)),
+    () => {},
+    () => {},
+    () => {},
+    true,
+    {
+      autoRetry: false,
+      backgroundFold: true,
+      timeline: { foldClasses: '', timelineMeta: true, policyKey: 'k2' },
+    },
+  );
+  await k2Model.open();
+  assert.equal(publishedK2.some(ids => ids.includes('11#0')), false, 'mismatched timeline snapshot must not be restored');
+  assert.deepEqual(k2Model.reducer.items.map(i => i.id), ['12#0']);
+  await k2Model.close();
+});

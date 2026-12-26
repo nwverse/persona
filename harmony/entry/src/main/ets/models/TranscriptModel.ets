@@ -226,6 +226,7 @@ export class TranscriptModel {
   // read disables it; incremental/range reads never use it. Unknown param is ignored by old hubs.
   private backgroundFoldEnabled: boolean = true;
   private timelineQuery: TranscriptTimelineQuery | undefined = undefined;
+  private foldPolicyEpoch: number = 0;
   // Session-memory-only expansion cache for scope="background" placeholders (never persisted).
   private readonly backgroundFoldCache: BackgroundFoldSessionCache = new BackgroundFoldSessionCache();
   private readonly backgroundFoldOps: Map<string, Promise<ExpandedBackgroundFold>> = new Map();
@@ -580,33 +581,48 @@ export class TranscriptModel {
   private backgroundFoldParam(): string {
     return transcriptFoldQueryParams(this.backgroundFoldEnabled, this.timelineQuery);
   }
+  private currentFoldModeKey(): string {
+    return transcriptFoldModeKey(this.backgroundFoldEnabled, this.timelineQuery);
+  }
+  private resetForFoldModeChange(): void {
+    this.foldPolicyEpoch++;
+    this.historyEpoch++;
+    this.fillOpId++;
+    this.bufferedOlder = undefined;
+    this.warmedBefore = -1;
+    this.backgroundFoldCache.clear();
+    this.backgroundFoldOps.clear();
+    this.settlePendingEffectWaiters();
+    this.memoryCache().delete(this.key);
+    this.cachedStamp = '';
+    this.lastPersistedPayload = '';
+    this.persistSequence++;
+    this.clearUnanchoredOverlay();
+    this.pendingAuthoritativeReplace = true;
+  }
   /** Temporarily switch list reads to the full-log shape (e.g. an explicit full transcript view). */
   setBackgroundFoldEnabled(enabled: boolean): void {
-    if (this.backgroundFoldEnabled === enabled) return;
+    const prevKey = this.currentFoldModeKey();
     this.backgroundFoldEnabled = enabled;
-    this.bufferedOlder = undefined;
-    this.warmedBefore = -1;
-  }
-  /** Update the read-only timeline fold query; invalidates any prefetched older page for the prior policy. */
-  setTimelineQuery(timeline: TranscriptTimelineQuery | undefined): void {
-    if (transcriptFoldModeKey(this.backgroundFoldEnabled, this.timelineQuery) ===
-      transcriptFoldModeKey(this.backgroundFoldEnabled, timeline)) {
-      this.timelineQuery = timeline;
-      return;
+    if (prevKey !== this.currentFoldModeKey()) {
+      this.resetForFoldModeChange();
     }
+  }
+  /** Update the read-only timeline fold query; resets & fences loaded/cached transcript state on policy change. */
+  setTimelineQuery(timeline: TranscriptTimelineQuery | undefined): void {
+    const prevKey = this.currentFoldModeKey();
     this.timelineQuery = timeline;
-    this.bufferedOlder = undefined;
-    this.warmedBefore = -1;
+    if (prevKey !== this.currentFoldModeKey()) {
+      this.resetForFoldModeChange();
+    }
   }
   /** Atomically update both legacy fold flag and timeline query for an open transcript. */
   setBackgroundFoldMode(enabled: boolean, timeline: TranscriptTimelineQuery | undefined): void {
-    const prevKey = transcriptFoldModeKey(this.backgroundFoldEnabled, this.timelineQuery);
-    const nextKey = transcriptFoldModeKey(enabled, timeline);
+    const prevKey = this.currentFoldModeKey();
     this.backgroundFoldEnabled = enabled;
     this.timelineQuery = timeline;
-    if (prevKey !== nextKey) {
-      this.bufferedOlder = undefined;
-      this.warmedBefore = -1;
+    if (prevKey !== this.currentFoldModeKey()) {
+      this.resetForFoldModeChange();
     }
   }
   getBackgroundFoldExpansion(foldId: string): ExpandedBackgroundFold | undefined {
@@ -689,21 +705,30 @@ export class TranscriptModel {
     try {
       const epoch = this.historyEpoch;
       const gen = this.driver.generation;
+      const expectedFoldMode = this.currentFoldModeKey();
       const memCached = this.memoryCache().get(this.key);
       const cached = memCached ? memCached : await this.local.get('transcript:' + this.key);
       if (!this.active) return;
+      let restored = false;
       if (cached && this.currentRead(epoch, gen)) {
         try {
           const snapshot = JSON.parse(cached) as TranscriptSnapshot;
-          this.observeHistory(snapshot.history);
-          await this.driver.openChat(snapshot);
-          this.pendingHistory = null;
-          this.lastPersistedPayload = cached;
-          this.emit();
+          const snapshotFoldMode = snapshot.foldMode ?? transcriptFoldModeKey(true, undefined);
+          if (snapshotFoldMode === expectedFoldMode) {
+            this.observeHistory(snapshot.history);
+            await this.driver.openChat(snapshot);
+            this.pendingHistory = null;
+            this.lastPersistedPayload = cached;
+            this.emit();
+            restored = true;
+          } else {
+            this.memoryCache().delete(this.key);
+          }
         } catch (_) {
           this.memoryCache().delete(this.key);
         }
-      } else if (this.currentRead(epoch, gen)) {
+      }
+      if (!restored && this.currentRead(epoch, gen)) {
         await this.driver.openChat(null);
       }
       if (!this.active) return;
@@ -718,6 +743,7 @@ export class TranscriptModel {
     if (this.refreshing) { this.refreshAgain = true; release(); return; }
     this.refreshing = true;
     let epoch = this.historyEpoch;
+    const policyEpoch = this.foldPolicyEpoch;
     const gen = this.driver.generation;
     const coveredBefore = this.driver.covered;
     const historyBefore = this.effectiveHistory();
@@ -725,6 +751,7 @@ export class TranscriptModel {
       // Keep commentary in chronological order. A legacy work fold can contain several public paragraphs.
       const data = await this.repository.call(this.path('limit=80&lazy_images=1' + this.backgroundFoldParam()));
       if (!this.active || gen !== this.driver.generation) return;
+      if (policyEpoch !== this.foldPolicyEpoch) { this.refreshAgain = true; return; }
       // An unscoped latest page can still be current if a push established the same history in the meantime.
       if (epoch !== this.historyEpoch && Wire.text(data, 'history') !== this.effectiveHistory()) { this.refreshAgain = true; return; }
       const batch = this.batch(data);
@@ -1417,7 +1444,15 @@ export class TranscriptModel {
     this.persistDirty = false;
     if (!this.liveSubscription) return Promise.resolve();
     const sequence = ++this.persistSequence;
-    const snapshot = this.currentSnapshot();
+    const base = this.currentSnapshot();
+    const snapshot: TranscriptSnapshot = {
+      items: base.items,
+      covered: base.covered,
+      history: base.history,
+      hasMore: base.hasMore,
+      loadedOnce: base.loadedOnce,
+      foldMode: this.currentFoldModeKey()
+    };
     const packer = TranscriptModel.snapshotPacker;
     let operation: Promise<void>;
     if (packer) {
@@ -1445,7 +1480,7 @@ export class TranscriptModel {
     if (!this.liveSubscription) return; // The visible chat owns its cache and WebSocket subscription.
     if (this.deferringCatchupPersist || ((!this._anchored || this._partial) && !allowUnanchoredPersist)) return; // Never persist unanchored, fallback, or mid-catch-up views.
     // Serialize the snapshot only when what it would hold changed, and write it at most every throttle period.
-    const stamp = JSON.stringify([this.publishedVersion, this.currentHistory(), this.currentCovered(), this.currentHasMore(), this.currentLoadedOnce()]);
+    const stamp = JSON.stringify([this.publishedVersion, this.currentHistory(), this.currentCovered(), this.currentHasMore(), this.currentLoadedOnce(), this.currentFoldModeKey()]);
     if (stamp === this.cachedStamp && !this.persistDirty) return;
     this.cachedStamp = stamp;
     this.persistDirty = true;
