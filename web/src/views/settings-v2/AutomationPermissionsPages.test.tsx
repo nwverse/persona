@@ -1301,7 +1301,7 @@ describe("Settings v2 PermissionsPage", () => {
       profile: {
         ...fullAssistantProfile,
         delivery_gate: "merged",
-        github_auth_status: { state: "missing", reason: "no token" },
+        github_auth_status: { state: "missing", reason: "cli_not_authenticated" },
       } as typeof fullAssistantProfile,
     });
     act(() => root.unmount());
@@ -1314,6 +1314,8 @@ describe("Settings v2 PermissionsPage", () => {
     expect(warn).not.toBeNull();
     expect(warn?.getAttribute("data-github-auth-state")).toBe("missing");
     expect(warn?.textContent).toContain(t("settings-assistantsettings.delivery_gate_github_auth_missing"));
+    expect(warn?.textContent).toContain(t("settings-assistantsettings.delivery_gate_github_auth_reason_cli_not_authenticated"));
+    expect(warn?.textContent).not.toContain("cli_not_authenticated");
 
     // Switching delivery_gate to off clears the blocking warning.
     const gateSelect = host.querySelector<HTMLSelectElement>('[data-settings-row="delivery-gate"] select')!;
@@ -1329,7 +1331,7 @@ describe("Settings v2 PermissionsPage", () => {
       profile: {
         ...fullAssistantProfile,
         delivery_gate: "live",
-        github_auth_status: { state: "error", reason: "401 unauthorized" },
+        github_auth_status: { state: "error", reason: "token_file_unreadable" },
       } as typeof fullAssistantProfile,
     });
     act(() => root.unmount());
@@ -1342,6 +1344,8 @@ describe("Settings v2 PermissionsPage", () => {
     expect(errWarn).not.toBeNull();
     expect(errWarn?.getAttribute("data-github-auth-state")).toBe("error");
     expect(errWarn?.textContent).toContain(t("settings-assistantsettings.delivery_gate_github_auth_error"));
+    expect(errWarn?.textContent).toContain(t("settings-assistantsettings.delivery_gate_github_auth_reason_token_file_unreadable"));
+    expect(errWarn?.textContent).not.toContain("token_file_unreadable");
 
     const repoBtn = host.querySelector<HTMLButtonElement>('[data-testid="delivery-gate-open-repositories"]')!;
     expect(repoBtn.textContent).toContain(t("settings-assistantsettings.delivery_gate_github_auth_open_connector"));
