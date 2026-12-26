@@ -1241,6 +1241,12 @@ func RenderRelay(r Relay) string { return render("assistant/relay", r) }
 // RenderRefused is passed into a running Codex turn when a tool call was refused (assistant/refused).
 func RenderRefused(reason string) string { return render("assistant/refused", reason) }
 
+// ruleRefusedHead starts assistant/refused_by_rule.
+const ruleRefusedHead = "<persona-rule-refused />"
+
+// RenderRefusedByRule is what a Codex turn is told when a rule of its session refused, not the user (assistant/refused_by_rule).
+func RenderRefusedByRule(reason string) string { return render("assistant/refused_by_rule", reason) }
+
 // CodexMemory tells the Codex assistant about the memory it shares with Claude (assistant/codex_memory).
 type CodexMemory struct {
 	Dir       string

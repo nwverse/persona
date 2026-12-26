@@ -163,7 +163,7 @@ func TestRapidValidRemoteResolution(t *testing.T) {
 		validSupervisor := true
 		if fromSupervisor {
 			validAction := false
-			if ix.Kind == proto.IxPermission && res.AnsweredBy == proto.AnsweredByAssistant && res.Allow != nil {
+			if ix.Kind == proto.IxPermission && res.AnsweredBy == proto.AnsweredByAssistant && res.Allow != nil && !cancel {
 				switch action {
 				case "", "accept":
 					validAction = allow

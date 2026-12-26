@@ -148,6 +148,8 @@ func ParseInjected(text string) *proto.Injected {
 		return nil
 	case !hasSrcMeta && (strings.HasPrefix(head, "Approval ") || strings.HasPrefix(head, "Question ")):
 		return parseLegacyApprovalResult(text)
+	case head == ruleRefusedHead && strings.TrimSpace(rest) != "":
+		return &proto.Injected{Kind: proto.InjectedSystem, State: "rule_refused", Line: "Persona 按这个会话的规则拦下了一个操作，没有执行"} // i18n-ignore: the hub words it for each reader
 	case head == "<persona-answer-again />" && strings.TrimSpace(rest) != "":
 		return &proto.Injected{Kind: proto.InjectedSystem, State: "answer_again", Line: "Persona 正在补问"}
 	case strings.HasPrefix(head, "<persona-wake"):

@@ -105,7 +105,7 @@ func Line(l i18n.Lang, in *proto.Injected) string {
 			return i18n.T(l, "injected.inbox_update", args)
 		case "ask_answered":
 			return i18n.T(l, "injected.ask_answered", args)
-		case "ask_expired", "ask_closed", "ask_todo_answered", "ask_todo_defaulted", "ask_todo_dropped", "answer_again", "restart_continued":
+		case "ask_expired", "ask_closed", "ask_todo_answered", "ask_todo_defaulted", "ask_todo_dropped", "answer_again", "restart_continued", "rule_refused":
 			return i18n.T(l, "injected."+in.State)
 		}
 		if in.State == "lost_tasks" {

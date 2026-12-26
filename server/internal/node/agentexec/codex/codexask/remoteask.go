@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -405,6 +406,15 @@ func RemoteUnanswered(reqErr, ctxErr error, res proto.Resolution, fromSupervisor
 		return "it was answered by another than its owner", true
 	}
 	return "the answer does not fit the question", true
+}
+
+// RefusalWords is what Codex is told besides a refusal: what the owner wrote, or what a rule of the session says, which is
+// shown as Persona's words and never as the owner's.
+func RefusalWords(res proto.Resolution) string {
+	if res.Reason != "" {
+		return prompts.RenderRefusedByRule(strings.TrimSpace(res.Message))
+	}
+	return prompts.RenderRefused(strings.TrimSpace(res.Message))
 }
 
 // TellTurn says text within the turn that r belongs to; it fails once that has ended. What a rule of the session has to say

@@ -145,7 +145,7 @@ func (c *codexRemote) request(m codexMessage, second bool) {
 		if codexask.RefusedFollowUp(m.Method, ix, res) {
 			sctx, stop := context.WithTimeout(c.ctx, 20*time.Second)
 			defer stop()
-			said := prompts.RenderRefused(strings.TrimSpace(res.Message))
+			said := codexask.RefusalWords(res)
 			if err := codexask.TellTurn(sctx, c.wire.call, r, said); err != nil && res.Reason == "" {
 				c.sendDecision(sctx, t.publicID, said) // the owner's words: a message then
 			} else if err != nil {
