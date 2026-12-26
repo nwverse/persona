@@ -135,16 +135,16 @@ func TestAListWithoutAnExtensionIsAskedForAgain(t *testing.T) {
 					}
 				}
 				look("the first", 1, 10*time.Second, false)
-				time.Sleep(14 * time.Second)
+				<-time.After(14 * time.Second)
 				look("soon after", 1, 0, false)
-				time.Sleep(time.Second)
+				<-time.After(time.Second)
 				look("when it is asked again", 2, 0, false)
-				time.Sleep(24 * time.Second) // ten for the question that nobody waits for, and fourteen
+				<-time.After(24 * time.Second) // ten for the question that nobody waits for, and fourteen
 				h.answer()
-				time.Sleep(time.Second)
+				<-time.After(time.Second)
 				look("the first after it answers again", 3, 0, false)
 				look("the next", 3, 0, true)
-				time.Sleep(4 * time.Minute)
+				<-time.After(4 * time.Minute)
 				look("minutes later", 3, 0, true)
 			})
 		})
