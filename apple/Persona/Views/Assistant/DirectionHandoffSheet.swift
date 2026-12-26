@@ -76,6 +76,18 @@ struct DirectionHandoffSheet: View {
             .themedGroupedPage()
             .navigationTitle("Hand Off Direction")
             .navigationBarTitleDisplayMode(.inline)
+            .navigationDestination(isPresented: reviewing) {
+                List {
+                    if sourceAvailable, case let .confirming(selected) = flow.phase {
+                        review(selected)
+                    } else if !sourceAvailable {
+                        unavailable
+                    }
+                }
+                .themedGroupedPage()
+                .navigationTitle("Review handoff")
+                .navigationBarTitleDisplayMode(.inline)
+            }
             .toolbar {
                 SheetClose(disabled: flow.isBusy) { dismissSheet() }
                 if sourceAvailable, flow.phase == .editing {
@@ -90,6 +102,17 @@ struct DirectionHandoffSheet: View {
             .interactiveDismissDisabled(flow.isBusy)
             .accessibilityIdentifier("direction-handoff-sheet")
         }
+    }
+
+    /// System Back and the interactive back gesture both return to the
+    /// frozen draft. A submission has already left the confirmation phase.
+    private var reviewing: Binding<Bool> {
+        Binding(get: {
+            if case .confirming = flow.phase { return true }
+            return false
+        }, set: { presented in
+            if !presented { flow.edit() }
+        })
     }
 
     /// Selection edits the form only. Changing a row never submits a handoff.
@@ -109,8 +132,8 @@ struct DirectionHandoffSheet: View {
             } else {
                 unavailable
             }
-        case .confirming(let selected):
-            if sourceAvailable { review(selected) } else { unavailable }
+        case .confirming:
+            editor
         case .submitting:
             Section { ProgressView("Handing off the direction…").themedRow() }
         case .checking:
@@ -221,9 +244,6 @@ struct DirectionHandoffSheet: View {
             Button("Hand off now", role: .destructive, action: confirm)
                 .themedRow()
                 .accessibilityIdentifier("direction-handoff-confirm")
-            Button("Back to choices", role: .cancel) { flow.edit() }
-                .themedRow()
-                .accessibilityIdentifier("direction-handoff-edit")
         }
     }
 

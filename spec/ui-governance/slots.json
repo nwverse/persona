@@ -548,7 +548,7 @@
         "apple/Persona/Views/Assistant/AssistantTopBar.swift": {
           "containers": ["bar", "body", "classicBar", "drawerRow", "shellBar", "shellRow"],
           "builders": ["menuItems", "sessionActions"],
-          "bindings": ["directionHandoffShortcut", "knowledgeShortcut", "menu", "namePill", "newChatShortcut", "sidebarFace"]
+          "bindings": ["knowledgeShortcut", "menu", "namePill", "newChatShortcut", "presentDirectionHandoff", "sidebarFace"]
         },
         "apple/Persona/Views/Chat/ChatView.swift": {
           "containers": ["devChrome", "headerRowOne", "sideHeader", "sideHeaderRows", "toolbar"],

@@ -151,8 +151,17 @@ struct AssistantTopBar: View {
         #endif
     }
 
-    @ViewBuilder private var newChatShortcut: some View {
-        if showsNewChatShortcut {
+    /// The registered conversation shortcuts share the trailing row. The
+    /// classic bar supplies its own compose button. Neither shortcut changes
+    /// the visibility of the other.
+    @ViewBuilder private func newChatShortcut(includingCompose: Bool) -> some View {
+        #if os(iOS)
+        if headerVisibility(.directionHandoff) == .pinned, model.canPresentHandoff(key) {
+            ShellCircleButton(symbol: Theme.Icon.directions, label: String(localized: "Hand Off Direction"),
+                              id: "assistant-direction-handoff", action: presentDirectionHandoff)
+        }
+        #endif
+        if includingCompose, showsNewChatShortcut {
             ShellCircleButton(symbol: Theme.Icon.compose, label: String(localized: "New Chat [Quick Actions ea4b29]"),
                               id: "assistant-new", action: newConversation)
                 .disabled(key == nil)
@@ -165,15 +174,6 @@ struct AssistantTopBar: View {
         headerVisibility(.directionHandoff) == .pinned && model.canPresentHandoff(key)
         #else
         false
-        #endif
-    }
-
-    @ViewBuilder private var directionHandoffShortcut: some View {
-        #if os(iOS)
-        if headerVisibility(.directionHandoff) == .pinned, model.canPresentHandoff(key) {
-            ShellCircleButton(symbol: Theme.Icon.directions, label: String(localized: "Hand Off Direction"),
-                              id: "assistant-direction-handoff", action: presentDirectionHandoff)
-        }
         #endif
     }
 
@@ -337,8 +337,7 @@ struct AssistantTopBar: View {
             .layoutPriority(1)
             Spacer(minLength: Theme.Space.s)
             knowledgeShortcut
-            directionHandoffShortcut
-            newChatShortcut
+            newChatShortcut(includingCompose: true)
         }
         .shellTopBarScaled()
         .padding(.horizontal, Theme.Space.l)
@@ -377,8 +376,7 @@ struct AssistantTopBar: View {
         return ShellSideRail(edge: edge) {
             sidebarFace
             knowledgeShortcut
-            directionHandoffShortcut
-            newChatShortcut
+            newChatShortcut(includingCompose: true)
         } switcher: {
             ShellSwitch(tab: $model.selectedTab, axis: .vertical) { menuItems(link) }
         }
@@ -401,8 +399,7 @@ struct AssistantTopBar: View {
             Spacer(minLength: Theme.Space.s)
             HStack(spacing: Theme.Space.s) {
                 knowledgeShortcut
-                directionHandoffShortcut
-                newChatShortcut
+                newChatShortcut(includingCompose: true)
             }
         }
         .shellTopBarScaled()
@@ -443,7 +440,7 @@ struct AssistantTopBar: View {
                 if showsKnowledgeShortcut || showsDirectionHandoffShortcut {
                     GlassGroup(spacing: Theme.Space.s) {
                         knowledgeShortcut
-                        directionHandoffShortcut
+                        newChatShortcut(includingCompose: false)
                     }
                 } else {
                     // Its room kept, empty, so the face stays in the middle.
@@ -453,7 +450,7 @@ struct AssistantTopBar: View {
                 GlassGroup(spacing: Theme.Space.s) {
                     HStack(spacing: Theme.Space.s) {
                         knowledgeShortcut
-                        directionHandoffShortcut
+                        newChatShortcut(includingCompose: false)
                         if showsNewChatShortcut {
                             Self.circle(Theme.Icon.compose, label: String(localized: "New Chat [Quick Actions ea4b29]"), id: "assistant-new") {
                                 Haptics.tap()
