@@ -1,8 +1,9 @@
 import Foundation
 
-/// Read-only question blocks parsed from either multiple structured `Question` items or the flattened multi-question
-/// text `orcahost` sends for installed apps (`"1. Q\n• Choice — desc\n\n2. Q2\n• Choice"`, #41220; mirrors web's
-/// `readQuestions` in `CardBlockedLine.tsx`).
+/// Read-only question blocks parsed from either multiple structured `Question` items or, only on a card answered
+/// elsewhere (`terminal_only: true` with `answer_in`), the exact flattened multi-question text `orcahost`'s
+/// `orcaToRead` (`answers.go`) sends for installed apps (`"1. Q\n• Choice — desc\n\n2. Q2\n• Choice"`, #41220, #42000;
+/// mirrors Android's `ReadOnlyQuestions.kt` from #41802). Every other question keeps its header, text, and body intact.
 nonisolated enum ReadQuestions {
     struct Choice: Equatable, Hashable, Identifiable, Sendable {
         var id: Int
@@ -19,45 +20,22 @@ nonisolated enum ReadQuestions {
         var options: [Choice]
     }
 
-    static func parse(_ questions: [Question]?) -> [Block] {
-        let qs = questions ?? []
-        if qs.count > 1 {
-            return structured(qs)
-        }
-        if qs.count == 1, qs[0].options.isEmpty, qs[0].question.contains("\n") {
-            let rawBlocks = splitBlankLines(qs[0].question)
-            let parsed: [Block] = rawBlocks.enumerated().map { index, block in
-                let lines = block.split(separator: "\n", omittingEmptySubsequences: true)
-                    .map { $0.trimmingCharacters(in: .whitespaces) }
-                    .filter { !$0.isEmpty }
-                var options: [Choice] = []
-                var qLines: [String] = []
-                for line in lines {
-                    if line.hasPrefix("• ") {
-                        let rest = String(line.dropFirst(2))
-                        if let sep = rest.range(of: " — ") {
-                            let label = String(rest[..<sep.lowerBound])
-                            let desc = String(rest[sep.upperBound...])
-                            options.append(Choice(id: options.count, label: label, description: desc.isEmpty ? nil : desc))
-                        } else {
-                            options.append(Choice(id: options.count, label: rest, description: nil))
-                        }
-                    } else {
-                        qLines.append(line)
-                    }
-                }
-                return Block(id: index, header: nil, question: qLines.joined(separator: "\n"),
-                             body: nil, bodyFormat: nil, options: options)
-            }
-            if parsed.count > 1 || parsed.contains(where: { !$0.options.isEmpty }) {
-                return parsed
-            }
+    private static let optionBulletPrefix = "• "
+    private static let optionDescriptionSeparator = " — "
+
+    static func parse(_ interaction: Interaction) -> [Block] {
+        let qs = interaction.questions ?? []
+        if qs.isEmpty { return [] }
+        if qs.count > 1 { return structured(qs) }
+        let only = qs[0]
+        if interaction.answeredElsewhere, let flattened = parseFlattenedOrca(only) {
+            return flattened
         }
         return structured(qs)
     }
 
-    static func isMulti(_ questions: [Question]?) -> Bool {
-        parse(questions).count > 1
+    static func isMulti(_ interaction: Interaction) -> Bool {
+        parse(interaction).count > 1
     }
 
     /// Plain copyable text representing all questions and their choices.
@@ -86,31 +64,67 @@ nonisolated enum ReadQuestions {
         .joined(separator: "\n\n")
     }
 
-    private static func splitBlankLines(_ text: String) -> [String] {
-        let normalized = text.replacingOccurrences(of: "\r\n", with: "\n")
-        var blocks: [String] = []
-        var current: [String] = []
-        for line in normalized.split(separator: "\n", omittingEmptySubsequences: false) {
-            if line.trimmingCharacters(in: .whitespaces).isEmpty {
-                if !current.isEmpty {
-                    blocks.append(current.joined(separator: "\n"))
-                    current.removeAll()
+    /// Parses the exact format produced by `orcahost`'s `orcaToRead` (`answers.go`) when flattening >= 2 questions:
+    /// sequential `1. ...`, `2. ...`, ..., `n. ...` blocks joined by `"\n\n"`, each block containing prompt lines
+    /// followed by zero or more `"• <label>"` or `"• <label> — <description>"` choice lines with no trailing prose
+    /// after choices.
+    private static func parseFlattenedOrca(_ only: Question) -> [Block]? {
+        let hasHeader = !(only.header?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        let hasBody = Question.hasBody(only.body)
+        if !only.options.isEmpty || hasHeader || hasBody || only.multiSelect {
+            return nil
+        }
+        let raw = only.question
+        guard raw.contains("\n\n") else { return nil }
+        let rawBlocks = raw.components(separatedBy: "\n\n")
+        guard rawBlocks.count >= 2 else { return nil }
+
+        var parsed: [Block] = []
+        parsed.reserveCapacity(rawBlocks.count)
+        for (index, block) in rawBlocks.enumerated() {
+            let prefix = "\(index + 1). "
+            let lines = block.components(separatedBy: "\n")
+            guard let first = lines.first, first.hasPrefix(prefix) else { return nil }
+            var promptLines = [first]
+            var options: [Choice] = []
+            var seenOption = false
+            for line in lines.dropFirst() {
+                if line.hasPrefix(optionBulletPrefix) {
+                    seenOption = true
+                    let rest = String(line.dropFirst(optionBulletPrefix.count))
+                    if let sep = rest.range(of: optionDescriptionSeparator) {
+                        let label = String(rest[..<sep.lowerBound])
+                        let desc = String(rest[sep.upperBound...])
+                        if label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            || desc.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            return nil
+                        }
+                        options.append(Choice(id: options.count, label: label, description: desc))
+                    } else {
+                        if rest.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            return nil
+                        }
+                        options.append(Choice(id: options.count, label: rest, description: nil))
+                    }
+                } else {
+                    if seenOption { return nil }
+                    promptLines.append(line)
                 }
-            } else {
-                current.append(String(line))
             }
+            let prompt = promptLines.joined(separator: "\n")
+            if prompt.dropFirst(prefix.count).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return nil
+            }
+            parsed.append(Block(id: index, header: nil, question: prompt, body: nil, bodyFormat: nil, options: options))
         }
-        if !current.isEmpty {
-            blocks.append(current.joined(separator: "\n"))
-        }
-        return blocks
+        return parsed
     }
 
     private static func structured(_ qs: [Question]) -> [Block] {
         qs.enumerated().map { index, q in
             Block(
                 id: index,
-                header: q.header.flatMap { $0.isEmpty ? nil : $0 },
+                header: q.header.flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 },
                 question: q.question,
                 body: q.body,
                 bodyFormat: q.bodyFormat,
