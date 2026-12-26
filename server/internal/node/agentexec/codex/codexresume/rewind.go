@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -66,14 +67,16 @@ func (o Options) PromptsAfter() *int { return o.promptsAfter }
 
 // Items are the items of one turn of an app-server's history, as thread/turns/list and thread/read answer them.
 type Items []struct {
-	Type    string `json:"type"`
-	Content []struct {
+	Type     string `json:"type"`
+	ClientID string `json:"clientId"`
+	Content  []struct {
 		Type string `json:"type"`
 		Text string `json:"text"`
 	} `json:"content"`
 }
 
-// UserTexts is what each user message among them says.
+// UserTexts is what each user message among them says. Persona's word on a refused action is none, as in the parsed conversation
+// that the counts are compared with.
 func (items Items) UserTexts() (texts []string) {
 	for _, item := range items {
 		if item.Type != "userMessage" {
@@ -85,7 +88,9 @@ func (items Items) UserTexts() (texts []string) {
 				parts = append(parts, part.Text)
 			}
 		}
-		texts = append(texts, strings.Join(parts, "\n"))
+		if text := strings.Join(parts, "\n"); !prompts.SaidByPersona(text, item.ClientID, len(texts) == 0) {
+			texts = append(texts, text)
+		}
 	}
 	return texts
 }

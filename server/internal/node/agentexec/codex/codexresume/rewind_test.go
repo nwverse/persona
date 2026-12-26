@@ -1,9 +1,11 @@
 package codexresume_test
 
 import (
+	"encoding/json"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexresume"
+	"github.com/nwverse/persona/server/internal/prompts"
 )
 
 func turn(id, status string, texts ...string) codexresume.Turn {
@@ -62,5 +64,24 @@ func TestResumeLauncherStaysInTheHome(t *testing.T) {
 		if got := codexresume.ResumeLauncher(tc.launcher, tc.argv, tc.found, tc.remote); got != tc.want {
 			t.Errorf("%q: %q want %q", tc.launcher, got, tc.want)
 		}
+	}
+}
+
+// Persona's word on a refused action is no message of the user's in a turn. The same words with another id are, and so are an older
+// version's when they open the turn.
+func TestUserTextsLeavePersonasWordsOut(t *testing.T) {
+	older := prompts.RenderRefused("Blocked by task boundary_constraints (write_denied): writes are off.")
+	raw, _ := json.Marshal([]map[string]any{
+		{"type": "userMessage", "content": []map[string]string{{"type": "text", "text": older}}},
+		{"type": "userMessage", "clientId": prompts.RefusalID + "t:c", "content": []map[string]string{{"type": "text", "text": "Read only."}}},
+		{"type": "userMessage", "clientId": nil, "content": []map[string]string{{"type": "text", "text": older}}},
+		{"type": "userMessage", "clientId": "app-1", "content": []map[string]string{{"type": "text", "text": older}}},
+	})
+	var items codexresume.Items
+	if err := json.Unmarshal(raw, &items); err != nil {
+		t.Fatal(err)
+	}
+	if got := items.UserTexts(); len(got) != 2 || got[0] != older || got[1] != older {
+		t.Fatalf("%q", got)
 	}
 }

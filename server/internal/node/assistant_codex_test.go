@@ -861,7 +861,7 @@ func TestCodexApprovals(t *testing.T) {
 	}
 	waitFor(t, "refusal passed on", func() bool {
 		s := f.sent("turn/steer")
-		return len(s) == 1 && strings.Contains(string(s[0].Params), "别删")
+		return len(s) == 1 && strings.Contains(string(s[0].Params), "别删") && strings.Contains(string(s[0].Params), `"owner-refusal:`)
 	})
 
 	// MCP tool calls: Persona's own run unasked, others are asked about.

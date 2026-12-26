@@ -105,7 +105,7 @@ func ResolveItem(f *transcript.File, targetItemID string) (prompt string, occurr
 				hasContent = true
 			case it.Role == "user" && it.Kind == proto.KindImage && it.ToolUseID == "":
 				hasContent = true
-			case it.Role == "system" && it.Kind == proto.KindNotice && (it.Wake || hasUserItem || transcript.IsRefusedNotice(it)):
+			case it.Role == "system" && it.Kind == proto.KindNotice && (it.Wake || hasUserItem):
 				matchText = false
 				hasContent = true
 			default:
