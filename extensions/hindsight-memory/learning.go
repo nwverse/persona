@@ -129,6 +129,29 @@ func (b *bank) ensureCreated(ctx context.Context) error {
 	})
 }
 
+// An authenticated remember update may move its existing document between
+// projects. The source, segment, visibility and classification stay fixed.
+// Shared references are content-addressed and must keep their original body.
+func (d documentRecord) canRelink(next documentRecord) bool {
+	if next.Source.Revision <= d.Source.Revision || d.projectID() == next.projectID() {
+		return false
+	}
+	global := scope{"global", "main"}
+	if strings.HasPrefix(next.Source.ID, "remember-") && next.Visibility == "private" {
+		return d.Scope == global && next.Scope == global
+	}
+	if !strings.HasPrefix(next.Source.ID, "shared:") || next.Visibility != "shared" || d.ContentHash != next.ContentHash {
+		return false
+	}
+	valid := func(r documentRecord) bool {
+		if r.projectID() == "" {
+			return r.Scope == global
+		}
+		return r.Scope == (scope{"project", r.projectID()})
+	}
+	return valid(d) && valid(next)
+}
+
 func (e *engine) retain(ctx context.Context, p retainRequest) (receipt, error) {
 	if err := p.validate(); err != nil {
 		return receipt{}, err
@@ -198,7 +221,11 @@ func (e *engine) retain(ctx context.Context, p retainRequest) (receipt, error) {
 	}
 	d := documentRecord{Project: p.Project, Topic: p.Topic, Source: p.Source, Scope: p.Scope, Visibility: p.Visibility, Categories: p.Categories, Digest: fingerprint, ContentHash: fmt.Sprintf("%x", sha256.Sum256([]byte(p.Content)))}
 	old, exists := b.state.Documents[id]
-	if exists && (old.Purged || old.Source.Revision > p.Source.Revision || old.Scope != p.Scope || canonicalVisibility(old.Visibility) != canonicalVisibility(p.Visibility) || old.projectID() != d.projectID() || !slices.Equal(old.Categories, p.Categories) || (old.Source.Revision == p.Source.Revision && old.Digest != fingerprint)) {
+	moved := old.Scope != p.Scope || old.projectID() != d.projectID()
+	if exists && (old.Purged || old.Source.Revision > p.Source.Revision ||
+		canonicalVisibility(old.Visibility) != canonicalVisibility(p.Visibility) || !slices.Equal(old.Categories, p.Categories) ||
+		moved && !(p.fromRPC && old.canRelink(d)) ||
+		old.Source.Revision == p.Source.Revision && old.Digest != fingerprint) {
 		return receipt{}, errConflict
 	}
 	if r, replay, err := b.previous(key, fingerprint, p.Scope, p.Visibility); replay || err != nil {

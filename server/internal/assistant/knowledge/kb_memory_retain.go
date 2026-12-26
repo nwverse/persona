@@ -148,6 +148,8 @@ func (c *Component) settleMemoryRetainEvent(ctx context.Context, e *kb.Engine, s
 				}
 			case errors.Is(err, kbwire.ErrRetainClassificationChanged):
 				c.host.Logf("kb: skipped memory retain at position %d because the source classification or identity changed", event.Position)
+			case errors.Is(err, kbwire.ErrRetainRememberConflict):
+				c.host.Logf("kb: skipped memory retain at position %d because the engine rejected the revised remembered document identity", event.Position)
 			case errors.Is(err, kbwire.ErrRetainClassifiedConflict):
 				c.host.Logf("kb: skipped memory retain at position %d because the engine rejected the classified source identity", event.Position)
 			case err != nil:

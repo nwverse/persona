@@ -512,10 +512,25 @@ func TestRetainContextReachesProvider(t *testing.T) {
 func TestHindsightRetainRevisionAndResume(t *testing.T) {
 	f, e := newFake(t)
 	p := fixtureRetain("alpha", "source", "atlas", "VIOLET-731", 1)
-	f.pauseRetain = true
-	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	// Interrupt only after submission. A wall-clock timeout can expire
+	// during bank creation, before there is a pending operation to fence.
+	started := make(chan struct{})
+	f.pauseRetain, f.retainStarted = true, started
+	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
+	go func() {
+		select {
+		case <-started:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
 	r, err := e.retain(ctx, p)
+	select {
+	case <-started:
+	default:
+		t.Fatal("retain did not reach the provider")
+	}
 	if err != nil || r.Status != "pending" || r.ProviderOperation == "" {
 		t.Fatalf("timeout receipt: %+v %v", r, err)
 	}

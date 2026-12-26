@@ -773,3 +773,25 @@ func TestSemanticDiversityAndClippingKeepRank(t *testing.T) {
 		t.Fatalf("rank inversion or broken UTF-8: %+v", got)
 	}
 }
+
+func TestMainFactsProjectSummary(t *testing.T) {
+	h := newHost(t)
+	if err := h.e.Store.PutProject(&kb.Project{Slug: "atlas", Name: "Atlas", Status: "active"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.e.Store.PutSummary(kb.KindProject, "atlas", "Release on Thursday."); err != nil {
+		t.Fatal(err)
+	}
+	ctx := WithMemoryPersonal(kbrel.WithCaller(t.Context(), kbrel.Caller{Known: true}), true)
+	entry := wire.MemoryEntry{ID: "a", Layer: "fact", Status: "active", SourceRef: "project:atlas", Text: "Release on Thursday.", Where: &wire.MemoryWhere{Mode: "limited", Places: []wire.MemoryPlaceRef{{Kind: "project", ID: "atlas"}}}}
+	c := NewWithSync(h, semanticReadFunc(func(_ wire.MemoryEntriesParams, owner bool) []wire.MemoryEntriesResult {
+		if !owner {
+			t.Fatal("expected owner grant")
+		}
+		return []wire.MemoryEntriesResult{{Tagged: true, Entries: []wire.MemoryEntry{entry}}}
+	}))
+	facts := c.MainFacts(ctx, "When is the atlas release scheduled?", nil)
+	if len(facts) != 1 || !facts[0].WorkerFact("atlas") || facts[0].WorkerFact("") || facts[0].WorkerFact("beta") {
+		t.Fatalf("project applicability: %+v", facts)
+	}
+}

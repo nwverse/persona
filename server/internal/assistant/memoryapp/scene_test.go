@@ -333,3 +333,20 @@ func TestAutoFactPolicy(t *testing.T) {
 		}
 	}
 }
+
+func TestOwnerProjectAutoFact(t *testing.T) {
+	place := proto.AssistantEntryPlace{Kind: proto.AssistantEntryPlaceProject, ID: "atlas"}
+	e := Entry{sceneMatched: true, record: wire.MemoryEntry{Layer: "fact", Status: "active"}, where: &proto.AssistantEntryWhere{Mode: proto.AssistantEntryApplicabilityLimited, Places: []proto.AssistantEntryPlace{place}}}
+	if !e.AutoFact() || e.WorkerFact("beta") || e.WorkerFact("") {
+		t.Fatal("owner or worker grant")
+	}
+	e.record.OriginSpace = "guest-a"
+	if e.AutoFact() {
+		t.Fatal("foreign space")
+	}
+	e.record.OriginSpace = ""
+	e.where.Excluded = []proto.AssistantEntryPlace{place}
+	if e.AutoFact() || e.WorkerFact("atlas") {
+		t.Fatal("excluded project")
+	}
+}

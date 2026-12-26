@@ -289,8 +289,15 @@ func (h *Manager) RetainMemorySource(ctx context.Context, consumer kbwire.EventC
 	err = fencedMemoryCaller{caller, current}.Call(callCtx, methodMemoryRetain, params, &raw)
 	if err != nil {
 		var remote *rpc.Error
-		if len(params.Categories) > 0 && errors.As(err, &remote) && remote.Code == "conflict" && current() && ctx.Err() == nil && memorypurge.CheckWork(ctx) == nil {
-			return kbwire.ErrRetainClassifiedConflict
+		if errors.As(err, &remote) && remote.Code == "conflict" && current() && ctx.Err() == nil && memorypurge.CheckWork(ctx) == nil {
+			if len(params.Categories) > 0 {
+				return kbwire.ErrRetainClassifiedConflict
+			}
+			// Older engines bind a remembered source to its original project.
+			// Only a definitive rejection of a revision can settle this event.
+			if material.Ref.Kind == kbwire.SourceRemember && material.Ref.Revision > 1 {
+				return kbwire.ErrRetainRememberConflict
+			}
 		}
 		return err
 	}

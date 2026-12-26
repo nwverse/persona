@@ -71,3 +71,48 @@ func TestMemoryRetainRememberSensitiveGrant(t *testing.T) {
 		t.Fatal("provider received an unauthorized sensitive remember")
 	}
 }
+
+func TestRememberRelinkConflictAdvancesCheckpoint(t *testing.T) {
+	c, e, store, _ := newSourceEventHarness(t)
+	if err := e.Store.PutProject(&kb.Project{Slug: "atlas", Name: "atlas", Status: "active"}); err != nil {
+		t.Fatal(err)
+	}
+	conflict := kbwire.ErrRetainRememberConflict
+	projects := map[kbwire.SourceID]string{}
+	calls, later := 0, false
+	p := sharedSummaryWriter{&retainTestProvider{configured: true, consumer: "writer", write: func(_ kbwire.DurableEvent, m kbwire.RetainMaterial) error {
+		calls++
+		if old, ok := projects[m.Ref.SourceID]; ok && old != m.Project {
+			return conflict
+		}
+		projects[m.Ref.SourceID] = m.Project
+		later = later || m.Ref.SourceID == "project:later"
+		return nil
+	}}}
+	c.BindExtensions(p)
+	put := func(body string, linked ...string) {
+		t.Helper()
+		id := kbwire.DocID("remember-0123456789abcdef01234567")
+		if _, err := e.PutUserDoc(kb.DocWrite{ID: id, Title: "Note", Body: body, Tags: kb.RememberTags, Projects: linked}, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.PublishRemember(string(id)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put("first")
+	now := time.Now()
+	if n, err := consumeRetainTest(t, c, e, store, p.consumer, now); n != 1 || err != nil {
+		t.Fatal(n, err)
+	}
+	put("second", "atlas")
+	putRetainSummary(t, e, "later", "Unrelated later summary.", nil)
+	stream := sourceEventHead(t, e, 3)
+	if n, err := consumeRetainTest(t, c, e, store, p.consumer, now.Add(time.Minute)); err != nil || n != 2 {
+		t.Fatalf("consumed %d: %v", n, err)
+	}
+	state, err := store.KBRetainCheckpoint(t.Context(), stream, p.consumer)
+	if err != nil || state.Position != 3 || !later || calls != 3 {
+		t.Fatalf("checkpoint=%d later=%v calls=%d err=%v", state.Position, later, calls, err)
+	}
+}

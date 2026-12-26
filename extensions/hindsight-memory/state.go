@@ -111,10 +111,11 @@ type documentRecord struct {
 	ContentHash string    `json:"content_hash"`
 	Operations  []string  `json:"operations,omitempty"`
 	Uncommitted bool      `json:"uncommitted,omitempty"`
+	Superseded  bool      `json:"superseded,omitempty"`
 	Purged      bool      `json:"purged,omitempty"`
 }
 
-func (d documentRecord) committed() bool { return !d.Uncommitted && !d.Purged }
+func (d documentRecord) committed() bool { return !d.Uncommitted && !d.Purged && !d.Superseded }
 
 func (d documentRecord) tags() []string {
 	tags := []string{managedTag, d.Scope.tag(), visibilityTag(d.Visibility), documentTag(d.Source.documentID())}
@@ -246,6 +247,24 @@ func (e *engine) bankFor(p partition) (*bank, error) {
 	return &bank{id: id, path: "/v1/default/banks/" + id, file: file, client: e.client, changed: e.changed}, nil
 }
 
+// A project summary has one current text. Retire its old private segment
+// only after the shared replacement passed provider readback. Keep the
+// original tags and operation lineage for retries and explicit erasure.
+func (s bankState) retirePrivateSummaries() {
+	latest := map[string]uint64{}
+	for _, d := range s.Documents {
+		if d.committed() && d.Visibility == "shared" && d.Project != "" && d.Source.ID == "project:"+d.Project && d.Scope == (scope{"project", d.Project}) {
+			latest[d.Source.ID] = max(latest[d.Source.ID], d.Source.Revision)
+		}
+	}
+	for id, d := range s.Documents {
+		if d.committed() && latest[d.Source.ID] > d.Source.Revision && d.Scope == (scope{"global", "main"}) && canonicalVisibility(d.Visibility) == "private" {
+			d.Superseded = true
+			s.Documents[id] = d
+		}
+	}
+}
+
 func (b *bank) loadState() (bankState, error) {
 	state := bankState{Documents: map[string]documentRecord{}, Models: map[string]modelRecord{}, Receipts: map[string]savedReceipt{}}
 	raw, err := os.ReadFile(b.file)
@@ -255,6 +274,7 @@ func (b *bank) loadState() (bankState, error) {
 	if err != nil || json.Unmarshal(raw, &state) != nil || state.Documents == nil || state.Models == nil || state.Receipts == nil {
 		return bankState{}, stateError()
 	}
+	state.retirePrivateSummaries()
 	return state, nil
 }
 
@@ -308,6 +328,7 @@ func (b *bank) update(ctx context.Context, fn func() error) error {
 }
 
 func (b *bank) save() error {
+	b.state.retirePrivateSummaries()
 	raw, err := json.Marshal(b.state)
 	if err != nil {
 		return stateError()

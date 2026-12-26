@@ -413,3 +413,26 @@ func TestProjectSummaryUpgradeUsesSeparateSharedSegment(t *testing.T) {
 		t.Fatal(next)
 	}
 }
+
+func TestRevisedRememberConflictIsTerminal(t *testing.T) {
+	h, _, binding := retainTestManager(t)
+	h.extensions.memory.replaceEngines(retainConfig(binding))
+	response := &rpc.Error{Code: "conflict"}
+	h.extensions.memory.caller = func(string) memoryCaller {
+		return memoryEngineCaller(func(context.Context, string, any, any) error { return response })
+	}
+	event, m := retainEvent(2, "second", "relinked note")
+	m.Ref.Kind, m.Ref.ChatID, m.Ref.SourceID, m.Ref.Revision = kbwire.SourceRemember, "", "remember-example", 2
+	m.Project = "atlas"
+	event.SourceRefs[0] = m.Ref
+	send := func() error {
+		return h.RetainMemorySource(t.Context(), h.MemoryRetainConsumer(), event, m, reserveTestRetain)
+	}
+	if err := send(); !errors.Is(err, kbwire.ErrRetainRememberConflict) {
+		t.Fatal(err)
+	}
+	response.Code = "not_ready"
+	if err := send(); !errors.Is(err, response) {
+		t.Fatalf("transient error: %v", err)
+	}
+}

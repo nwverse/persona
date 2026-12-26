@@ -269,7 +269,7 @@ func TestFourLabelObservationLineage(t *testing.T) {
 }
 
 func TestFourLabelHostRPC(t *testing.T) {
-	_, e := newFake(t)
+	f, e := newFake(t)
 	h := exttest.StartWith(t, manifest, exttest.Serve(t, program(e.client.http)), func(p *wire.InitializeParams) {
 		p.Config, _ = json.Marshal(e.cfg)
 		p.Extension.DataDir = e.dir
@@ -284,6 +284,16 @@ func TestFourLabelHostRPC(t *testing.T) {
 			t.Fatal(row, r, err)
 		}
 	}
+	// Give both pages the same ranking. The fake otherwise iterates a map,
+	// which can legitimately invalidate the cursor between requests.
+	f.mu.Lock()
+	for _, bank := range f.banks {
+		for id := range bank.units {
+			f.recallOrder = append(f.recallOrder, id)
+		}
+	}
+	slices.Sort(f.recallOrder)
+	f.mu.Unlock()
 	bad := rpcParams(fixtureGlobalRetain("project:beta", "bad", "shared"))
 	bad["project"] = "atlas"
 	if err := h.Call("memory.retain", bad, &receipt{}); err == nil {
@@ -320,4 +330,77 @@ func TestFourLabelHostRPC(t *testing.T) {
 			t.Fatal(got)
 		}
 	}
+}
+
+func TestRememberProjectRevision(t *testing.T) {
+	for _, v := range []string{"private", "shared"} {
+		t.Run(v, func(t *testing.T) {
+			_, e := newFake(t)
+			id := "remember-note"
+			if v == "shared" {
+				id = "shared:body:note"
+			}
+			p := fixtureGlobalRetain(id, "A planning note", v)
+			p.fromRPC = true
+			retainComplete(t, e, p)
+			q := p
+			q.Source.Revision, q.OperationID, q.Project = 2, "relink", "atlas"
+			if v == "shared" {
+				q.Scope = scope{"project", "atlas"}
+			}
+			retainComplete(t, e, q)
+			retainComplete(t, e, q)
+			if _, err := e.retain(t.Context(), p); err != errConflict {
+				t.Fatalf("stale revision: %v", err)
+			}
+			for _, project := range []string{"atlas", "beta"} {
+				env := entriesV2Params("", []string{project}, "planning")
+				env.Project, env.Visibility, env.Scope = project, audience(v), "owner"
+				if v == "shared" {
+					env.Scope = "worker"
+				}
+				page, err := e.answerEntries(t.Context(), env)
+				if err != nil || (project == "atlas" && len(page.Entries) != 1) || (project == "beta" && len(page.Entries) != 0) {
+					t.Fatalf("project %s: %+v %v", project, page, err)
+				}
+			}
+			q.Visibility, q.OperationID, q.Source.Revision = map[string]string{"private": "shared", "shared": "private"}[v], "change-visibility", 3
+			if _, err := e.retain(t.Context(), q); err != errConflict {
+				t.Fatalf("visibility changed: %v", err)
+			}
+		})
+	}
+}
+
+func TestSharedSummaryRetiresPrivateAfterCommit(t *testing.T) {
+	f, e := newFake(t)
+	old := fixtureGlobalRetain("project:atlas", "Old planning summary", "assistant_only")
+	old.Source.Segment = "legacy"
+	retainComplete(t, e, old)
+	check := func(want string) {
+		t.Helper()
+		env := entriesV2Params("", nil, "planning")
+		env.Scope, env.Visibility = "owner", "private"
+		page, err := e.answerEntries(t.Context(), env)
+		if err != nil || len(page.Entries) != 1 || page.Entries[0].Text != want {
+			t.Fatalf("want only %q, got %+v %v", want, page, err)
+		}
+	}
+	next := fixtureGlobalRetain(old.Source.ID, "New planning summary", "shared")
+	next.Scope, next.Project, next.Source.Segment, next.Source.Revision = scope{"project", "atlas"}, "atlas", "shared", 2
+	next.Async, next.OperationID = true, "publish"
+	f.pauseRetain = true
+	r, err := e.retain(t.Context(), next)
+	if err != nil || r.Status != "submitted" {
+		t.Fatalf("%+v %v", r, err)
+	}
+	check(old.Content)
+	f.mu.Lock()
+	f.pauseRetain = false
+	f.mu.Unlock()
+	r, err = e.operationReceipt(t.Context(), receiptRequest{access: access{partition: next.partition, Scopes: []scope{next.Scope}, Visibility: []string{next.Visibility}}, OperationID: next.OperationID})
+	mustComplete(t, r, err)
+	check(next.Content)
+	retainComplete(t, e, old)
+	check(next.Content)
 }

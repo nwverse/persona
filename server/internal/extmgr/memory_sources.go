@@ -760,8 +760,12 @@ func memoryPage(ctx context.Context, proc memoryCaller, params wire.MemoryEntrie
 		}
 		return wire.MemoryEntriesResult{}, 0, errors.New(repoWords(err.Error()))
 	}
-	v2, _ := proc.(memoryV2Caller)
-	page, err := decodeMemoryPage(raw, b.AnswerMost, drops, params, v2.includeAssistantOnly)
+	v2, negotiated := proc.(memoryV2Caller)
+	if !negotiated {
+		page, err := memoryPageOfCollect(raw, b.AnswerMost, drops)
+		return page, len(raw), err
+	}
+	page, err := decodeMemoryPage(raw, b.AnswerMost, drops, &params, v2.includeAssistantOnly)
 	return page, len(raw), err
 }
 
@@ -786,10 +790,10 @@ func memoryPageOf(raw json.RawMessage, most int) (wire.MemoryEntriesResult, erro
 // blocks whose JSON shape cannot decode. The blocks are first taken as raw
 // messages, so one wrong-typed dimension never fails the entry's outer decode.
 func memoryPageOfCollect(raw json.RawMessage, most int, drops *map[string]int) (wire.MemoryEntriesResult, error) {
-	return decodeMemoryPage(raw, most, drops, wire.MemoryEntriesParams{}, false)
+	return decodeMemoryPage(raw, most, drops, nil, false)
 }
 
-func decodeMemoryPage(raw json.RawMessage, most int, drops *map[string]int, params wire.MemoryEntriesParams, owner bool) (wire.MemoryEntriesResult, error) {
+func decodeMemoryPage(raw json.RawMessage, most int, drops *map[string]int, params *wire.MemoryEntriesParams, owner bool) (wire.MemoryEntriesResult, error) {
 	if len(raw) > most {
 		return wire.MemoryEntriesResult{}, fmt.Errorf("an answer of %d bytes, over %d", len(raw), most)
 	}
@@ -819,16 +823,20 @@ func decodeMemoryPage(raw json.RawMessage, most int, drops *map[string]int, para
 	}
 	for _, e := range *shape.Entries {
 		var rawEntry memoryEntryJSON
-		if json.Unmarshal(e, &rawEntry) != nil {
+		// A legacy provider owns its extra fields, including their JSON types.
+		if params == nil {
+			if json.Unmarshal(e, &rawEntry.legacyMemoryEntryJSON) != nil {
+				continue
+			}
+		} else if json.Unmarshal(e, &rawEntry) != nil || !rawEntry.allowed(*params, owner) {
 			continue
 		}
 		w := wire.MemoryEntry(rawEntry.memoryEntryWithoutTriple)
-		if !rawEntry.allowed(params, owner) {
-			continue
-		}
-		w.OriginSpace = mainSpace(w.OriginSpace)
-		if rawEntry.Space != "" {
-			w.OriginSpace = mainSpace(rawEntry.Space)
+		if params != nil {
+			w.OriginSpace = mainSpace(w.OriginSpace)
+			if rawEntry.Space != "" {
+				w.OriginSpace = mainSpace(rawEntry.Space)
+			}
 		}
 		decodeMemoryDimension(rawEntry.Where, &w.Where, drops, "where")
 		decodeMemoryDimension(rawEntry.Who, &w.Who, drops, "who")
@@ -843,13 +851,16 @@ func decodeMemoryPage(raw json.RawMessage, most int, drops *map[string]int, para
 type memoryEntryWithoutTriple wire.MemoryEntry
 
 type memoryEntryJSON struct {
+	legacyMemoryEntryJSON
+	Space      string `json:"space"`
+	Project    string `json:"project"`
+	Visibility string `json:"visibility"`
+}
+type legacyMemoryEntryJSON struct {
 	memoryEntryWithoutTriple
-	Space      string          `json:"space"`
-	Project    string          `json:"project"`
-	Visibility string          `json:"visibility"`
-	Where      json.RawMessage `json:"where"`
-	Who        json.RawMessage `json:"who"`
-	When       json.RawMessage `json:"when"`
+	Where json.RawMessage `json:"where"`
+	Who   json.RawMessage `json:"who"`
+	When  json.RawMessage `json:"when"`
 }
 
 // Check v2 labels before converting to the legacy wire entry. Older replies

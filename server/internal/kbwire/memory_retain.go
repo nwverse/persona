@@ -19,6 +19,7 @@ const (
 
 var (
 	ErrRetainClassificationChanged = errors.New("memory retain source classification changed before dispatch")
+	ErrRetainRememberConflict      = errors.New("memory engine rejected the revised remembered document identity")
 	ErrRetainClassifiedConflict    = errors.New("memory engine rejected the classified source identity")
 )
 

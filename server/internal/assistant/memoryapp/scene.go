@@ -356,22 +356,24 @@ func (e Entry) Searchable() bool {
 	return e.sceneMatched && r.Status == "active" && e.domain() != "health" && !slices.Contains(r.Subjects, "track:health") && len(r.Categories) == 0
 }
 
-// AutoFact excludes standing instructions and scoped entries whose
-// applicability a general worker lookup cannot establish.
-func (e Entry) AutoFact() bool {
-	r := e.record
-	return e.Searchable() && r.Layer == "fact" && r.OriginSpace == "" &&
-		!r.Standing && e.where == nil && e.who == nil && e.when == nil
-}
+// AutoFact is for authenticated main-conversation owner reads only.
+func (e Entry) AutoFact() bool { return e.automaticFact("", true) }
 
-// WorkerFact accepts a limited location only when the authenticated project
-// satisfies the entire restriction. Other applicability still fails closed.
-func (e Entry) WorkerFact(project string) bool {
-	if e.where != nil && project != "" && e.where.Mode == proto.AssistantEntryApplicabilityLimited && len(e.where.Places) == 1 {
-		place := e.where.Places[0]
-		if place.Kind == proto.AssistantEntryPlaceProject && string(place.ID) == project {
-			e.where = nil
-		}
+// WorkerFact requires the authenticated project to match any location grant.
+func (e Entry) WorkerFact(project string) bool { return e.automaticFact(project, false) }
+
+func (e Entry) automaticFact(project string, owner bool) bool {
+	r := e.record
+	if !e.Searchable() || r.Layer != "fact" || r.OriginSpace != "" || r.Standing || e.who != nil || e.when != nil {
+		return false
 	}
-	return e.AutoFact()
+	w := e.where
+	if w == nil {
+		return true
+	}
+	if w.Mode != proto.AssistantEntryApplicabilityLimited || len(w.Places) != 1 || len(w.Excluded) != 0 || len(w.Reincluded) != 0 {
+		return false
+	}
+	place := w.Places[0]
+	return place.Kind == proto.AssistantEntryPlaceProject && place.ID != "" && (owner || string(place.ID) == project)
 }

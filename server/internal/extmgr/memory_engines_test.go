@@ -630,7 +630,7 @@ func TestMemoryLabelIsolation(t *testing.T) {
 		if tc.project != "" {
 			p.Projects = []string{tc.project}
 		}
-		page, err := decodeMemoryPage(raw, 4096, nil, p, tc.owner)
+		page, err := decodeMemoryPage(raw, 4096, nil, &p, tc.owner)
 		var ids []string
 		for _, entry := range page.Entries {
 			if mainSpace(entry.OriginSpace) == mainSpace(tc.space) {
@@ -649,8 +649,16 @@ func TestLegacyProjectSummaryCannotBecomeShared(t *testing.T) {
  {"id":"private","source_ref":"project:atlas","project":"atlas","visibility":"owner_only"},
  {"id":"other","source_ref":"project:other","project":"atlas","visibility":"shared"},
  {"id":"work","source_ref":"project:atlas","project":"atlas","visibility":"shared"}]}`)
-	page, err := decodeMemoryPage(raw, 4096, nil, wire.MemoryEntriesParams{Projects: []string{"atlas"}}, false)
+	page, err := decodeMemoryPage(raw, 4096, nil, &wire.MemoryEntriesParams{Projects: []string{"atlas"}}, false)
 	if err != nil || len(page.Entries) != 1 || page.Entries[0].ID != "work" {
 		t.Fatal(page, err)
+	}
+}
+
+func TestLegacyMemoryPageIgnoresV2Labels(t *testing.T) {
+	raw := json.RawMessage(`{"tagged":true,"has_more":false,"entries":[{"id":"a","source_ref":"project:atlas","project":"atlas","space":"blue","origin_space":"main","visibility":"team"},{"id":"b","visibility":["legacy"],"project":true}]}`)
+	page, err := memoryPageOf(raw, 4096)
+	if err != nil || len(page.Entries) != 2 || page.Entries[0].OriginSpace != "main" {
+		t.Fatalf("legacy page: %+v %v", page, err)
 	}
 }
