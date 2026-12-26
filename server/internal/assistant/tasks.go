@@ -1196,6 +1196,9 @@ func trustedTask(covered func(key string) bool, t PlanTask) bool {
 // repoLookup bounds asking a machine which repository a task's directory is in.
 const repoLookup = 5 * time.Second
 
+// folderLookup bounds asking it what a task's directory is, where the task cannot start without the answer.
+const folderLookup = 12 * time.Second
+
 type taskDirRPCCache struct {
 	now       func() time.Time // tests override to advance cache expiry deterministically
 	dirStatus platform.AnswerCache[string]
@@ -1281,35 +1284,43 @@ func (s *Service) resolveTaskRepo(ctx context.Context, t *PlanTask) {
 }
 
 // askReposAhead asks which repositories a plan's tasks run in while the check of its start goes on, which does not need to
-// know that of a task in place. The answers are kept for resolveTaskRepo. silent: this computer did not say in the time
-// that the question has, so there is no use in asking it again right after.
-func (s *Service) askReposAhead(ctx context.Context, tasks, edits []PlanTask) (silent func(machine string) bool) {
+// know that of a task in place. The answers are kept for resolveTaskRepo. silent: the task's folder was asked about in
+// vain for as long as resolveTaskRepo would, so there is no use in doing it again right after.
+func (s *Service) askReposAhead(ctx context.Context, tasks, edits []PlanTask) (silent func(PlanTask) bool) {
 	var mu sync.Mutex
 	missed := map[string]bool{}
 	for i, t := range tasks {
 		if i < len(edits) {
 			t.Machine, t.Cwd = cmp.Or(edits[i].Machine, t.Machine), cmp.Or(edits[i].Cwd, t.Cwd)
 		}
-		if t.Machine == "" || t.Cwd == "" || t.scratchWorkspace() || t.spaceWorkspace() || !s.placeTask(ctx, &t) {
+		if t.Skipped || t.Machine == "" || t.Cwd == "" || t.scratchWorkspace() || t.spaceWorkspace() {
 			continue
 		}
 		go func() {
 			var err error
 			defer func() {
-				if errors.Is(err, context.DeadlineExceeded) {
-					mu.Lock()
-					missed[t.Machine] = true
-					mu.Unlock()
+				if err != nil {
+					s.logf("tasks: asking ahead for the repository of %s on %s: %v", taskRunDir(t), t.Machine, err)
 				}
 			}()
-			defer rpc.CatchHandlerPanic("asking for a task's repository ahead", &err)
-			_, err = s.taskWorktreeStatus(ctx, t.Machine, taskRunDir(t), repoLookup)
+			defer rpc.CatchHandlerPanic("asking ahead for a task's repository", &err)
+			if !s.placeTask(ctx, &t) {
+				return
+			}
+			wait, cancel := context.WithTimeout(ctx, repoLookup)
+			defer cancel()
+			// The check may join this read for a task whose folder it does need, and has more time for it.
+			if _, err = s.taskWorktreeStatus(wait, t.Machine, taskRunDir(t), folderLookup); errors.Is(err, context.DeadlineExceeded) {
+				mu.Lock()
+				defer mu.Unlock()
+				missed[taskDirCacheKey(t.Machine, taskRunDir(t))] = true
+			}
 		}()
 	}
-	return func(machine string) bool {
+	return func(t PlanTask) bool {
 		mu.Lock()
 		defer mu.Unlock()
-		return missed[machine]
+		return missed[taskDirCacheKey(t.Machine, taskRunDir(t))]
 	}
 }
 

@@ -39,6 +39,8 @@ type slowBox struct {
 	times  []string           // asked, each with when it came
 	open   int                // questions on their way
 	change chan struct{}      // closed when the answers change: what was never answered fails then
+
+	restarted func() *assistant.Service // an assistant that knows nothing yet of any computer
 }
 
 func (h *slowBox) DeviceCall(ctx context.Context, p assistant.DeviceCall) (json.RawMessage, error) {
@@ -162,9 +164,12 @@ func slowCard(t *testing.T, tasks ...map[string]any) (*slowBox, *assistant.Servi
 		}
 	}
 	id := createPlanID(t, svc, rows)
-	fresh := newService(assistant.Options{Hub: h, Store: func() assistant.Store { return database }, Logf: safeTestLogf(t)})
-	t.Cleanup(fresh.Close)
-	return h, fresh, id
+	h.restarted = func() *assistant.Service {
+		fresh := newService(assistant.Options{Hub: h, Store: func() assistant.Store { return database }, Logf: safeTestLogf(t)})
+		t.Cleanup(fresh.Close)
+		return fresh
+	}
+	return h, h.restarted(), id
 }
 
 // cardReview is a check's answer. What an older hub does not send is read as its zero value.
@@ -436,6 +441,21 @@ func TestAChangeStartsAfresh(t *testing.T) {
 	permHTTP(t, svc, http.MethodPut, "/api/v1/assistant", map[string]any{"default_permission_mode": "acceptEdits"}, "", http.StatusOK)
 	if !prepared(nil) {
 		t.Error("the default permission changed")
+	}
+}
+
+// Start with nothing kept of its card, and a computer that needs seven seconds to say what the task's folder is. Start asks
+// for the same thing also for its own use, and that must not cut the check's question short.
+func TestStartWaitsForASlowFolder(t *testing.T) {
+	t.Parallel()
+	h, svc, id := slowCard(t, slowCards["a folder to look at"])
+	review := look(t.Context(), svc, id, nil)
+	if review.ReadyCount != 1 {
+		t.Fatal(review.row())
+	}
+	h.answers(only("worktree.status", 7*time.Second), "opus", "gpt-6")
+	if started := start(t.Context(), h.restarted(), id, review); started.code != http.StatusOK || started.took > checkTime {
+		t.Errorf("Start after %s: %d; asked %s", started.took, started.code, h.timeline())
 	}
 }
 

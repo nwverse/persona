@@ -409,7 +409,7 @@ func (s *Service) resolveTaskWorkspaceForDispatch(ctx context.Context, t *PlanTa
 				t.WorkspaceInferred = true
 				return s.resolveContainerTask(ctx, t)
 			}
-			st, err := s.taskWorktreeStatus(ctx, t.Machine, t.Cwd, 12*time.Second)
+			st, err := s.taskWorktreeStatus(ctx, t.Machine, t.Cwd, folderLookup)
 			if err != nil {
 				return fmt.Errorf("%s: %w", i18n.T(s.lang(ctx), "assistant-tasks_workspace.infer", i18n.Args{"machine": t.Machine}), err)
 			}

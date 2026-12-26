@@ -176,7 +176,7 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 		}
 	}
 	supervisors := make([]string, len(p.Tasks))
-	checked, silent := ctx, func(string) bool { return false } // the review's context, not longer than a card may take
+	checked, silent := ctx, func(PlanTask) bool { return false } // the review's context, not longer than a card may take
 	if opts.permissions != nil {
 		if !ownerStarts(ctx) || automatic != nil {
 			return nil, planInvalid{i18n.Err("assistant-tasks.review_permissions")}
@@ -328,7 +328,7 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 			if err := s.resolveTaskWorkspace(folder, &p.Tasks[i]); err != nil {
 				return nil, planInvalid{err}
 			}
-			if silent(p.Tasks[i].Machine) {
+			if silent(p.Tasks[i]) {
 				platform.PassOver(folder, p.Tasks[i].Machine)
 			}
 			s.resolveTaskRepo(folder, &p.Tasks[i]) // where it runs after the card's edits (its workspace, not the plan's cwd)
