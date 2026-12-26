@@ -761,7 +761,10 @@ func (s *Service) turnJudged(ctx context.Context, todo string, c taskDoneCheck, 
 	if e := b.doc.Turns[todo]; b.again[todo] {
 		if owes && e.Judged != nil { // put back: what follows is owed once more, for the work as it is now
 			j := *e.Judged
-			j.Work, j.Owed, e.Judged, e.Work = c.work, true, &j, c.work
+			if !e.Work.Equal(c.work) {
+				e.Work, e.RecoveredEndAt = c.work, time.Time{}
+			}
+			j.Work, j.Owed, e.Judged = c.work, true, &j
 			b.doc.Turns[todo] = e
 			return closed, storeTurnsLocked(ctx, s, func(doc taskTurnsDoc) bool {
 				return doc.Turns[todo].owed() && doc.Turns[todo].judgedWork().Equal(c.work)
@@ -1574,10 +1577,11 @@ func (s *Service) recoverUnjudgedResumed(ctx context.Context, t Todo, curRaw []p
 			}
 			roundbind.HandleMatchedRecoveredTurn(e.State == turnDone, e.State == turnInterrupted, e.deferredAction() != nil, e.JudgeFailures > 0, e.Judged != nil, e.judgedAt(), jSkip, runCur, e.At, progKind, progAt, autoDoneSkip(cur, workAt, true) == "",
 				markLooked, markRec, func() {
-					if unstored = e.Judged != nil && putBack && !taskWorkAt(s, cur.ID).Before(resumedAt); unstored {
+					heard, settling := s.turnStartHeard(cur.ID)
+					if unstored = e.Judged != nil && !forAccept && (settling || heard && !taskWorkAt(s, cur.ID).Before(resumedAt)); unstored {
 						markLooked() // this manager heard that start: it puts the judgment back at the turn's end (settleTurn)
 						return
-					} else if e.Judged != nil && putBack {
+					} else if e.Judged != nil && putBack && e.Judged.Work.Before(resumedAt) { // else it is back already
 						_, answer := turnread.Exchange(items)
 						answer = s.taskAnswer(ctx, target.MachineID, target.SessionID, items, answer)
 						if unstored = s.turnAgain(ctx, cur, e, target, answer, cmp.Or(turnread.ReplyItem(items).TS, target.SaidAt()), workAt, true); unstored {

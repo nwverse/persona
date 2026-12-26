@@ -245,6 +245,31 @@ func (c *cutTask) state(s *assistant.Service) string {
 	return readStaleTodo(c.t, s, cutTaskID).Supervision.State
 }
 
+// noted is whether the ledger says that the supervisor was told what the verdict calls for.
+func (c *cutTask) noted() bool {
+	c.t.Helper()
+	var doc struct {
+		Turns map[string]struct {
+			Signal struct {
+				Told *time.Time `json:"told"`
+			} `json:"signal"`
+		} `json:"turns"`
+	}
+	if _, err := c.database.Setting(c.t.Context(), "assistant.task_turns", &doc); err != nil {
+		c.t.Fatal(err)
+	}
+	return doc.Turns[cutTaskID].Signal.Told != nil
+}
+
+// settlesAfter sets how long an agent must be at rest before its turn's end is taken up, and returns what it was.
+func (c *cutTask) settlesAfter(ms int64) (was int64) {
+	h := c.hub.resumeFakeHub
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	was, h.hello.DoneDelayMS = h.hello.DoneDelayMS, ms
+	return was
+}
+
 // recovered is whether the ledger says that nothing is left to do for the round that a start opened.
 func (c *cutTask) recovered() bool {
 	c.t.Helper()
@@ -651,7 +676,7 @@ func TestNextManagerPutsTheVerdictBack(t *testing.T) {
 	for _, tc := range []struct {
 		name, verdict, kind, state string
 		swept                      bool
-	}{{"done", "done", "review", "pending_review", false}, {"not done", "not_done", "idle", "", false}, {"swept", "done", "review", "pending_review", true}} {
+	}{{"done", "done", "review", "pending_review", false}, {"needs user", "needs_user", "idle", "", false}, {"swept", "done", "review", "pending_review", true}} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := newVerdictTask(t, tc.verdict, tc.kind)
 			// stands: the task is as its verdict left it, or as a start did.
@@ -665,13 +690,12 @@ func TestNextManagerPutsTheVerdictBack(t *testing.T) {
 			c.works(s)
 			c.finishes(s, "done", "All tests pass.")
 			c.told()
-			if !pollUntil(5*time.Second, stands(s, true)) {
+			if !pollUntil(5*time.Second, c.noted) || !pollUntil(5*time.Second, stands(s, true)) {
 				t.Fatal("what follows the verdict is not done")
 			}
 			stop()
 
-			soon := c.hub.hello.DoneDelayMS // no manager runs now
-			c.hub.hello.DoneDelayMS = time.Hour.Milliseconds()
+			soon := c.settlesAfter(time.Hour.Milliseconds())
 			s, _ = restartOnHoldingHub(t, &holdingHub{rrHub: c.hub}, c.database)
 			rr5NodeSessions(s, "box", c.rest)
 			c.works(s)
@@ -687,7 +711,7 @@ func TestNextManagerPutsTheVerdictBack(t *testing.T) {
 				stop()
 			}
 			s.Close()
-			c.hub.hello.DoneDelayMS = soon
+			c.settlesAfter(soon)
 			s, _ = c.next(nil)
 			if !pollUntil(20*time.Second, stands(s, true)) {
 				t.Fatalf("the task is %q, still owed %v", c.state(s), c.owed())
