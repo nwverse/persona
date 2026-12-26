@@ -17,9 +17,10 @@ const items = (turns: number, chat = ""): Row[] => Array.from({ length: turns },
   ];
 }).flat();
 
-/** The same chat with a step before answer 48, folded to a line. */
-const STEP_IN_48 = items(TURNS).flatMap((item): Row[] => item.id !== "a48#0" ? [item]
-  : [{ ...item, id: "t48#0", kind: "tool_use", text: "", tool_name: "Bash", tool_input: { command: "ls" } }, item]).map((item, index) => ({ ...item, seq: index + 1 }));
+/** The same chat with steps before each answer, or before one of them, folded to a line. */
+const withSteps = (count: number, only?: number) => items(TURNS).flatMap((item): Row[] => item.role === "user" || only && item.id !== `a${only}#0` ? [item]
+  : [...Array.from({ length: count }, (_, n): Row => ({ ...item, id: `t${n}-${item.id}`, kind: "tool_use", text: "", tool_name: "Bash", tool_input: { command: `ls ${n}` } })), item])
+  .map((item, index) => ({ ...item, seq: index + 1 }));
 
 /** Brings a question `to` px under the view's top, paging up until it is there, and stays until it holds: rows come in
  *  plain and are drawn in full a moment later, and a jump the page has not heard of yet is then not kept. */
@@ -154,7 +155,7 @@ const unanswered = (turn: number) => items(TURNS).filter((item) => item.id !== `
 const scrolledTo = (page: Page) => page.evaluate(() => document.querySelector("[data-chat-scroll]")!.scrollTop);
 
 for (const kept of ["search hit", "fold just opened", "question with no answer, in an Agent's chat,"]) test(`a row above grows while a ${kept} is kept in place`, async ({ openApp }) => {
-  const agent = kept.includes("Agent"), { page, ask } = await openReading(openApp, { warm: true, agent, all: agent ? unanswered(48) : STEP_IN_48 });
+  const agent = kept.includes("Agent"), { page, ask } = await openReading(openApp, { warm: true, agent, all: agent ? unanswered(48) : withSteps(1, 48) });
   if (kept === "search hit") await pick(page, 48);
   else await readUpTo(page, 48, agent ? -10 : 120);
   await page.addStyleTag({ content: '.grown [data-line="seg:u43#0"] > * { padding-top: 300px }' });
@@ -184,13 +185,14 @@ for (const kept of ["search hit", "question with no answer, in an Agent's chat,"
 });
 
 test("a link to a message in an older page, where the window takes over on the way", async ({ openApp }) => {
-  const all = items(TURNS), page = await openApp({
-    path: `/persona/${MAIN_ID}?at=${encodeURIComponent("u45#0")}`, viewport: { width: 1000, height: 760 },
+  const all = withSteps(14), page = await openApp({
+    path: `/persona/${MAIN_ID}?at=${encodeURIComponent("u45#0")}`, viewport: { width: 1000, height: 760 }, reducedMotion: "no-preference",
     api: ({ path, search }) => {
       const query = new URLSearchParams(search);
       if (path !== `/sessions/${MACHINE.id}/${MAIN_ID}/items` || query.get("user_inputs") === "1") return undefined;
-      const range = all.filter((item) => item.seq < Number(query.get("before_seq") ?? Infinity)), shown = range.slice(-30); // 15 turns a page
-      return { body: { items: shown, history: "one", from_seq: shown[0]!.seq - 1, to_seq: shown.at(-1)!.seq, has_more: shown.length < range.length } };
+      const range = all.filter((item) => item.seq < Number(query.get("before_seq") ?? Infinity)), first = range.filter((item) => item.role === "user").at(-15)?.seq ?? 1;
+      const shown = range.filter((item) => item.seq >= first);
+      return { body: { items: shown, history: "one", from_seq: first - 1, to_seq: shown.at(-1)!.seq, has_more: shown.length < range.length } };
     },
   });
   await takenOver(page);
