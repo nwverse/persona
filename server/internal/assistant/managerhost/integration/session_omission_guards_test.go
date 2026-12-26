@@ -381,6 +381,10 @@ func TestOrphanWatchFailsClosedOnIncompleteSnapshotAndReusesFallback(t *testing.
 }
 
 func TestLogicalDevicesRequestWiringThroughBusHub(t *testing.T) {
+	dsn := os.Getenv(dbtest.Env)
+	if dsn == "" {
+		t.Skip(dbtest.Env + " is required for LogicalDevices BusHub wiring test")
+	}
 	now := time.Now().UTC().Truncate(time.Second)
 	const sid = "3cc4dd5e-6ff7-4890-abcd-ef0123456789"
 	const aliasID = "alias-worker-3cc4"
@@ -424,7 +428,14 @@ func TestLogicalDevicesRequestWiringThroughBusHub(t *testing.T) {
 
 	hubURL, peerReady := startLocalBusTestServer(t, []assistant.Device{{ID: "box", Name: "box", Online: true, Reachable: true}})
 	bh := assistant.NewBusHub(assistant.BusOptions{Hub: hubURL, Token: "jb_test", Devices: devs, Backoff: 10 * time.Millisecond})
-	st := &platformtest.MemStore{}
+	st, err := db.Open(t.Context(), dsn, db.ManagerSet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if err := st.TruncateForTest(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	svc := assistant.New(assistant.Options{
 		Hub:     bh,
 		Devices: devs,
