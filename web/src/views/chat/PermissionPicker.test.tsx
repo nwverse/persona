@@ -536,7 +536,7 @@ describe("the pick drawn before the hub answers (#6476)", () => {
 });
 
 // #8261: a session of an agent that is not Claude Code lists the modes it takes (Paseo's Grok): the chip names its own
-// approval "Launcher default" (no mode reported is it), the menu offers that and Full access alone, and a pick goes to
+// approval "Computer's setting" (no mode reported is it), the menu offers that and Full access alone, and a pick goes to
 // the session as any mode does.
 describe("a session that lists its modes (#8261)", () => {
   const grok = (permission_mode?: string) => ({ machine_id: "mac", session_id: "g1", agent: "paseo", agent_label: "Grok", source_kind: "runtime", status: "idle",

@@ -5,7 +5,7 @@
 // Full access shown disabled with its reason where the agent can't take it) without Plan mode, which is the + panel's
 // check row (`usePlanMode`); each mode's description is its row's tooltip. A Persona conversation keeps all its modes
 // (#2416) in the same words. A session that lists its own modes (#8261, Paseo's Grok, OpenCode, Codex) has those two
-// rows alone, "Launcher default" and Full access, a switch both ways.
+// rows alone, "Computer's setting" and Full access, a switch both ways.
 import { memo, useCallback, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { ComposerLayout } from "../shell/chat/composer-layout/host";
 import { activityOf } from "../../lib/format";

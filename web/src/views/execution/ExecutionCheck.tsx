@@ -6,13 +6,13 @@
 import { useEffect, useState } from "react";
 import { t } from "../../i18n";
 import {
-  channelLabel, cleanSpec, pickOfSpec, reportBlocked, runtimeLabel, verdictBlocks,
+  cleanSpec, pickOfSpec, reportBlocked, verdictBlocks,
   type ExecutionCatalog, type ExecutionSpec, type SpecPick,
 } from "../../lib/execution";
 import { Button, cx } from "../../ui/atoms";
 import { useExecutionCatalog, useVerdict } from "./hooks";
 import { RouteFields } from "./RouteFields";
-import { VerdictNote } from "./VerdictNote";
+import { specText, VerdictNote } from "./VerdictNote";
 
 export interface ExecutionCheckProps {
   machine: string;
@@ -96,10 +96,10 @@ export function ExecutionCheck({ machine, launcher, model, effort, runtime, chan
     onPick(pickOfSpec(alt));
   };
   const current = spec ?? {};
-  const routeText = [runtimeLabel(current.runtime), channelLabel(catalog, current.channel)].filter(Boolean).join(" · ");
+  const routeText = specText(catalog, { runtime: current.runtime, channel: current.channel });
   return (
     <div data-execution-check="" className="flex flex-col gap-2">
-      <VerdictNote verdict={verdict} catalog={catalog} busy={disabled} onReplace={(alt) => take({ ...alt, model: alt.model ?? model, effort: alt.effort ?? effort })} />
+      <VerdictNote verdict={verdict} catalog={catalog} machine={machine} busy={disabled} onReplace={(alt) => take({ ...alt, model: alt.model ?? model, effort: alt.effort ?? effort })} />
       <div className={cx("flex flex-wrap items-center", quiet ? "gap-x-1.5 gap-y-0.5 px-1" : "gap-2")}>
         <RouteToggle open={open} quiet={quiet} onToggle={() => (setRoute(cleanSpec({ runtime: current.runtime, channel: current.channel })), setOpen((o) => !o))} disabled={disabled} />
         {!open && routeText && (
@@ -111,7 +111,7 @@ export function ExecutionCheck({ machine, launcher, model, effort, runtime, chan
       {open && (
         <div data-execution-route="" className="flex flex-col gap-2 rounded-control border border-line p-2.5">
           <RouteFields catalog={catalog} machine={machine} spec={route} onChange={setRoute} dimensions={["runtime", "channel"]} disabled={disabled} />
-          <VerdictNote verdict={routeVerdict} catalog={catalog} busy={disabled} onReplace={(alt) => setRoute(cleanSpec({ runtime: alt.runtime, channel: alt.channel }))} />
+          <VerdictNote verdict={routeVerdict} catalog={catalog} machine={machine} busy={disabled} onReplace={(alt) => setRoute(cleanSpec({ runtime: alt.runtime, channel: alt.channel }))} />
           <Button
             size="sm"
             tone="secondary"
