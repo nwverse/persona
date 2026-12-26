@@ -670,14 +670,14 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		}
 	}
 	orchestrates := scope == nil && s.planSupervisorOrchestrates(ctx, machine, sessionID, a.Tasks)
-	var policy TrackPolicy
+	var redact, confirmOutbound bool
 	var space string
 	if scope == nil {
-		policy, space = s.applyPlanPrivacy(ctx, machine, sessionID, a.Tasks)
+		redact, confirmOutbound, space = s.applyPlanPrivacy(ctx, machine, sessionID, a.Tasks)
 	}
 	var round schedule.Task
 	var inRound bool
-	if scope == nil && !policy.ConfirmOutbound {
+	if scope == nil && !confirmOutbound {
 		if round, inRound = s.schedule().ScheduledRoundOf(ctx, machine, sessionID); inRound && round.GrantEligible() && s.schedule().ClaudeConversation(ctx, machine, sessionID) {
 			for i := range a.Tasks { // the card offers to let this schedule start these by itself
 				a.Tasks[i].Schedule, a.Tasks[i].ScheduleTitle, a.Tasks[i].ScheduleBasis = round.ID, round.LabelIn(s.lang(ctx)), round.RunGrantBasis
@@ -714,7 +714,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		return "", errors.New("standing authorization was revoked for a target directory; ask the owner to confirm this work in the main conversation")
 	}
 	step := planOwnerStep(p.Tasks)
-	hardGate := policy.ConfirmOutbound || step != "" || standingRevoked || requestedTerminalCleanup ||
+	hardGate := confirmOutbound || step != "" || standingRevoked || requestedTerminalCleanup ||
 		(scope == nil && hasWritable && turnProv == schedule.TurnUnknown) ||
 		slices.ContainsFunc(p.Tasks, func(task PlanTask) bool { return task.RequestGate != "" || task.continuationNeedsOwner(orchestrates) })
 	readonlyChange := slices.ContainsFunc(p.Tasks, func(t PlanTask) bool { return t.ReadonlyScopeChange })
@@ -738,7 +738,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 			cp.ID = pending.ID
 			auditPlan = &cp
 		}
-		if (!readonlyChange || eligible) && s.tryAutonomousTaskPlan(ctx, machine, sessionID, policy.ConfirmOutbound, step, auditPlan, eligible) {
+		if (!readonlyChange || eligible) && s.tryAutonomousTaskPlan(ctx, machine, sessionID, confirmOutbound, step, auditPlan, eligible) {
 			automatic, auditedFleet = true, eligible
 			if readonlyChange {
 				ctx = taskapp.WithAuditedStart(ctx, machine)
@@ -843,7 +843,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 			machineName = m.Name
 		}
 		body := strings.Join(titles, i18n.T(l, "assistant-tasks.list_sep"))
-		if policy.Redact {
+		if redact {
 			title, body = s.redactedNotice(ctx, l, space)
 		}
 		s.push(withCard(ctx, planCardSource(step)), Notification{CardID: p.ID, Subtitle: machineName, DeviceID: here, SessionID: sessionID, Title: title, Body: body})
@@ -963,7 +963,10 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 	}
 	return b.String() + quotaPreviewNotes(s.lang(ctx), started.Tasks, quotaPreviews) + links, nil
 }
-func (s *Service) applyPlanPrivacy(ctx context.Context, machine, sessionID string, tasks []PlanTask) (TrackPolicy, string) {
+
+// applyPlanPrivacy marks tasks with the privacy verdict on their words. redact is the space policy's; confirmOutbound is
+// the verdict's, which also knows whether the plan stays inside the privacy boundary.
+func (s *Service) applyPlanPrivacy(ctx context.Context, machine, sessionID string, tasks []PlanTask) (redact, confirmOutbound bool, space string) {
 	var out strings.Builder
 	for _, t := range tasks {
 		out.WriteString(t.Title + "\n")
@@ -977,18 +980,16 @@ func (s *Service) applyPlanPrivacy(ctx context.Context, machine, sessionID strin
 		boundary = privacy.BoundaryInside()
 	}
 	verdict, u := s.privacyDecide(ctx, out.String(), sessionID, space, boundary)
-	policy := policyOf(u)
-	policy.ConfirmOutbound = verdict.RequiresOwnerConfirmation()
-	if policy.ConfirmOutbound && u.Known {
+	confirmOutbound = verdict.RequiresOwnerConfirmation()
+	if confirmOutbound && u.Known {
 		for i := range tasks {
 			tasks[i].MemoryTopic = slices.Clone(u.Categories)
 		}
 	}
-	confirmOutbound := policy.ConfirmOutbound
 	for i := range tasks {
 		tasks[i].ConfirmOutbound = &confirmOutbound
 	}
-	return policy, space
+	return usageTables.PolicyOf(u).Redacts(), confirmOutbound, space
 }
 func (s *Service) appendPlanFeed(ctx context.Context, sessionID string, plan *TaskPlan, now time.Time) {
 	stored := *s.planWithSpace(ctx, plan)

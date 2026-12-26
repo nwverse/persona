@@ -365,7 +365,7 @@ func (n *Node) runtimeAsk(ctx context.Context, h *runtimeConn, params json.RawMe
 		}
 	}
 	if h.assistantEnvironment() && ix.Kind == proto.IxPermission && strings.EqualFold(ix.ToolName, "Bash") && isAsstSession {
-		requestMode := runtimeextras.AssistantCommandRequestMode(rt == agyRuntimeID, ix.SessionID == assistantSid, interactionPermissionMode)
+		requestMode := runtimeextras.AssistantCommandRequestMode(localAgyCompactionRuntime(h), ix.SessionID == assistantSid, interactionPermissionMode)
 		if resAny, handled, err := n.runtimeAssistantCommandGate(ctx, ix, assistantSid, sessionCwd, execCwd, hasRow, s, requestMode); handled || err != nil {
 			res, _ := resAny.(proto.Resolution)
 			res, _, err = recheckRO(res, err)

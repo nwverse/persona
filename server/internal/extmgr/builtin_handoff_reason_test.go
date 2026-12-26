@@ -116,6 +116,20 @@ func TestMarketHandoffStates(t *testing.T) {
 			t.Fatalf("a look installed it: %+v", row)
 		}
 	})
+	t.Run("off by default and never saved", func(t *testing.T) {
+		h, phone, store := unsavedBuiltinHub(t, false)
+		publishFixtureMarket(t, h, phone, fixtureMarketDir(t, "9.9.9"))
+		if p := h.extensions.reg.SnapshotExact(standardID); p.Record.Enabled || !p.Record.MemoryOnlyBuiltin() {
+			t.Fatalf("not a switched-off, never saved built-in: %+v", p.Record)
+		}
+		if page, list := handoffShown(t, h, phone, standardID); page != handoffDisabled || list != handoffDisabled {
+			t.Fatalf("handoff = %q, %q", page, list)
+		}
+		if review := reviewShown(t, h, phone, ""); len(review.HandoffReview) != 0 {
+			t.Fatalf("a switched-off built-in is offered: %+v", review.HandoffReview)
+		}
+		requireNoRow(t, store)
+	})
 	t.Run("module switched off", func(t *testing.T) {
 		const id = "weekly-review"
 		if _, ok := builtinext.LookupProgram(id); !ok {
