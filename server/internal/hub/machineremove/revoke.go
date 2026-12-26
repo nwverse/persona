@@ -588,17 +588,11 @@ func UnrevokeMachine(ctx context.Context, p RevokePort, id wireids.MachineID, ac
 	}
 	book.Remove(id)
 	if uid != "" {
-		aliases := book.MachinesByUID(uid)
-		for _, m := range p.MachinesWithUID(uid) {
-			if m != "" && m != id && book.IsRevoked(m, "") && !slices.Contains(aliases, m) {
-				aliases = append(aliases, m)
-			}
-		}
+		aliases := revokedAliasesForUID(book, p, uid, id)
+		aliasFailed := false
 		for _, aliasID := range aliases {
-			if aliasID == "" || aliasID == id {
-				continue
-			}
 			if aRemoved, aErr := p.PersistUnrevoke(ctx, aliasID); aErr != nil {
+				aliasFailed = true
 				p.Logf("machines: unrevoke alias %q (uid=%q): %v", aliasID, uid, aErr)
 			} else {
 				if aRemoved {
@@ -607,7 +601,7 @@ func UnrevokeMachine(ctx context.Context, p RevokePort, id wireids.MachineID, ac
 				book.Remove(aliasID)
 			}
 		}
-		if book.RemoveStandaloneUID(uid) {
+		if !aliasFailed && !hasRevokedUIDAlias(book, p, uid) && book.RemoveStandaloneUID(uid) {
 			removed = true
 		}
 	}
@@ -761,7 +755,7 @@ func ServeUnrevoke(ctx context.Context, p RevokePort, from wireids.HubID, params
 	if idUID == "" {
 		idUID = p.ResolveUID(id)
 	}
-	idAliases := book.MachinesByUID(idUID)
+	idAliases := revokedAliasesForUID(book, p, idUID, id)
 	res, err := UnrevokeMachine(ctx, p, id, viaCenter, viaCenter)
 	if err != nil {
 		return nil, err
@@ -773,6 +767,7 @@ func ServeUnrevoke(ctx context.Context, p RevokePort, from wireids.HubID, params
 		}
 	}
 	unrevoked := res.Unrevoked
+	originFailed := false
 	if c.OriginID != "" && c.OriginID != id {
 		originUID := c.MachineUID
 		if existing, ok := book.Lookup(c.OriginID); ok && existing.MachineUID != "" {
@@ -781,8 +776,9 @@ func ServeUnrevoke(ctx context.Context, p RevokePort, from wireids.HubID, params
 		if originUID == "" {
 			originUID = p.ResolveUID(c.OriginID)
 		}
-		originAliases := book.MachinesByUID(originUID)
+		originAliases := revokedAliasesForUID(book, p, originUID, c.OriginID)
 		if oRes, oErr := UnrevokeMachine(ctx, p, c.OriginID, viaCenter, viaCenter); oErr != nil {
+			originFailed = true
 			p.Logf("machines: member unrevoke origin %q: %v", c.OriginID, oErr)
 		} else {
 			if oRes.Unrevoked {
@@ -797,11 +793,10 @@ func ServeUnrevoke(ctx context.Context, p RevokePort, from wireids.HubID, params
 		}
 	}
 	if c.MachineUID != "" {
-		for _, aliasID := range book.MachinesByUID(c.MachineUID) {
-			if aliasID == "" || aliasID == id || aliasID == c.OriginID {
-				continue
-			}
+		uidAliasFailed := false
+		for _, aliasID := range revokedAliasesForUID(book, p, c.MachineUID, id, c.OriginID) {
 			if aRes, aErr := UnrevokeMachine(ctx, p, aliasID, viaCenter, viaCenter); aErr != nil {
+				uidAliasFailed = true
 				p.Logf("machines: member unrevoke uid alias %q: %v", aliasID, aErr)
 			} else {
 				if aRes.Unrevoked {
@@ -810,13 +805,39 @@ func ServeUnrevoke(ctx context.Context, p RevokePort, from wireids.HubID, params
 				book.clearDirectFloorLocked(aliasID)
 			}
 		}
-		if book.RemoveStandaloneUID(c.MachineUID) {
+		if !originFailed && !uidAliasFailed && !hasRevokedUIDAlias(book, p, c.MachineUID) && book.RemoveStandaloneUID(c.MachineUID) {
 			unrevoked = true
 			p.PushDevicesConfig()
 			p.BroadcastChanged()
 		}
 	}
 	return meshUnrevokeAnswer{Unrevoked: unrevoked}, nil
+}
+
+func revokedAliasesForUID(book *RevokeBook, p RevokePort, uid devicewire.NodeUID, exclude ...wireids.MachineID) []wireids.MachineID {
+	if uid == "" {
+		return nil
+	}
+	var aliases []wireids.MachineID
+	appendUnique := func(m wireids.MachineID) {
+		if m == "" || slices.Contains(exclude, m) || slices.Contains(aliases, m) {
+			return
+		}
+		aliases = append(aliases, m)
+	}
+	for _, m := range book.MachinesByUID(uid) {
+		appendUnique(m)
+	}
+	for _, m := range p.MachinesWithUID(uid) {
+		if m != "" && book.IsRevoked(m, "") {
+			appendUnique(m)
+		}
+	}
+	return aliases
+}
+
+func hasRevokedUIDAlias(book *RevokeBook, p RevokePort, uid devicewire.NodeUID) bool {
+	return len(revokedAliasesForUID(book, p, uid)) > 0
 }
 
 // SyncFromCenter reconciles a member hub's revocation blacklist against its center's authoritative
