@@ -1611,8 +1611,10 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     ...segs.flatMap((seg) => seg.user && !seg.user.injected ? [seg.user] : []),
     ...taggedSeen(live.items),
   ], [segs, live.items]);
-  // Only the hub's tie finds one that waits to go again, or whose answer this page no longer hears.
-  const sentOf = (p: Pending): Sent => ({ ...pendingSent(p), idOnly: Boolean(p.waits || (p.posting && !p.queueAccepted && !messageOpen(mid, sid, p.id))) });
+  // Only the hub's tie finds one that waits to go again, or whose answer this page no longer hears. Not one that the
+  // Agent's queue had (handoff): it went in, so its words are enough.
+  const unheard = (p: Pending) => p.posting && !p.queueAccepted && !messageOpen(mid, sid, p.id);
+  const sentOf = (p: Pending): Sent => ({ ...pendingSent(p), idOnly: Boolean(p.waits || (unheard(p) && !p.handoff)) });
   const composerSent = () => pending.map(sentOf);
   useEffect(() => {
     // what a reload interrupted, once the hub's first page can tell what went in (a cached page cannot),
@@ -1651,7 +1653,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     const drop = new Set([...shown].map((p) => p.id));
     const key = outboxKey(mid, sid);
     for (const p of shown) {
-      if (p.posting && !p.queueAccepted && untied.has(p.id)) keepInChat(mid, sid, pendingRecord(p), untied.get(p.id));
+      if (p.posting && !p.queueAccepted && untied.has(p.id) && !(p.handoff && unheard(p))) keepInChat(mid, sid, pendingRecord(p), untied.get(p.id));
       else {
         discardOutbox(mid, sid, p.id); // a copy another view of this chat brought back
         forgetOutgoing(key, p.id);
@@ -1692,7 +1694,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
             editGroupId: p.meta?.editGroupId,
             reuseImagesFromItemId: p.meta?.reuseImagesFromItemId,
             afterRewind: p.meta?.afterRewind,
-          });
+          }, undefined, p.handoff);
         }
       }
       setPending((ps) => ps.filter((p) => !drop.has(p.id)));

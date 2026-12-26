@@ -491,8 +491,8 @@ describe("who keeps a message's id, a line or a page", () => {
     const row = (patch: Partial<Session>) => act(async () => {
       store.upsertSession({ ...store.getState().sessions[MID]!.find((x) => x.session_id === SID)!, status: "working", state: "working", ...patch });
     });
-    async function queueIt() {
-      await open();
+    async function queueIt(first = true) {
+      if (first) await open();
       await row({});
       await settled(200);
       hub.expectSend("send", WORDS);
@@ -532,6 +532,53 @@ describe("who keeps a message's id, a line or a page", () => {
       if (when === "after") await leaves();
       await settled(420_000);
       expect(shown()).toEqual([want]);
+    });
+
+    // The queue had it, so the hub has it: what the bubble says is the same whether this page still hears the answer or not.
+    const here = ["stays", "another assistant is chosen"] as const;
+    const maybeSwitch = async (who: (typeof here)[number]) => { if (who !== "stays") await act(async () => chooseManager("other")); };
+
+    it.each(here.flatMap((who) => (["queued", "unsure"] as const).flatMap((how) => (["not sure", "cannot be read"] as const).map((said) => [who, how, said] as const))))(
+      "still says after the turn that it was delivered, when it left without a line (%s, %s, %s)", async (who, how, said) => {
+      await queueIt();
+      await maybeSwitch(who);
+      receipt = RECEIPTS[said];
+      await answer(how);
+      await leaves();
+      await settled(70_000);
+      expect(shown()).toEqual([WAITS]);
+      await row({ status: "idle", state: "idle", updated_at: new Date().toISOString() });
+      await settled(5_000);
+      expect(shown()).toEqual([WAITS]);
+    });
+
+    it.each(here.flatMap((who) => ([["read", []], ["no such send", [LOST]]] as const).map(([said, want]) => [who, said, want] as const)))(
+      "has its receipt read by itself also when this page read one before (%s, %s)", async (who, said, want) => {
+      await open();
+      const earlier = crypto.randomUUID();
+      receipt = RECEIPTS["not sure"];
+      await act(async () => outbox.keepFailed(MID, SID, { id: earlier, text: "An earlier one", images: [], at: Date.now() }, new TypeError("Failed to fetch")));
+      await settled(3_000);
+      await act(async () => outbox.discardOutbox(MID, SID, earlier));
+      await queueIt(false);
+      await maybeSwitch(who);
+      receipt = RECEIPTS[said];
+      await answer("queued");
+      await leaves();
+      await settled(66_000); // it says so 60 s after it left the queue
+      expect(shown()).toEqual(want);
+    });
+
+    it.each(here.flatMap((who) => (["queued", "unsure"] as const).map((how) => [who, how] as const)))(
+      "is not drawn beside a line with its words that came once it had left the queue (%s, %s)", async (who, how) => {
+      await queueIt();
+      await maybeSwitch(who);
+      receipt = RECEIPTS["went in"];
+      await leaves();
+      await words();
+      await answer(how);
+      await settled(3_000);
+      expect(shown()).toEqual([]);
     });
 
     it("goes when another account signs in", async () => {
