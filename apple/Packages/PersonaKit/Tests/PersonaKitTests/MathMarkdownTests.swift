@@ -60,7 +60,9 @@ struct MathMarkdownTests {
         let md = "| Area | **Cost ($)** | Note |\n|---|---|---|\n| $x^2$ | **is $y$ now** | per/$ |\n| \\(z\\) | $5 | $6 |"
         #expect(MathMarkdown.rewrite(md) == "| Area | **Cost ($)** | Note |\n|---|---|---|\n| \(img("x^2")) | **is** \(img("y")) **now** | per/$ |\n| \(img("z")) | $5 | $6 |")
         #expect(MathMarkdown.rewrite("| a | b |\n|---|---|\n| `x | $y$` |") == "| a | b |\n|---|---|\n| `x | \(img("y"))` |", "a `|` ends a cell in code too")
-        // An escaped `|` does not end a cell.
+        // An escaped `|` does not end a cell, nor does one after two backslashes (`| one\\|two | c |` has two cells in cmark-gfm).
+        #expect(MathMarkdown.rewrite("| a | b |\n|---|---|\n| $p\\\\|q$ | c |").hasSuffix(" | c |"))
+        #expect(MathMarkdown.rewrite("| a | b |\n|---|---|\n| $p\\\\|q$ | c |").contains(MathMarkdown.scheme))
         #expect(MathMarkdown.rewrite("| a | b |\n|---|---|\n| $p\\|q$ | c |") == "| a | b |\n|---|---|\n| \(img("p\\|q")) | c |")
     }
 
@@ -73,6 +75,11 @@ struct MathMarkdownTests {
         }
         #expect(MathMarkdown.rewrite("| a | b |\n|---|---|\n$$|x|$$").hasSuffix("\n```math\n|x|\n```"))
         #expect(MathMarkdown.rewrite("| a | b |\n|---|---|\n$$y$$\nwhere $|x|$ holds").hasSuffix("```\nwhere \(img("|x|")) holds"))
+        // As cmark-gfm reads them: indented code is no header, no delimiter row and no row, and a list item's table is over with it.
+        for before in ["    | h | h |\n|---|---|", "| h | h |\n    |---|---|", "| a | b |\n|---|---|\n| 1 | 2 |\n    code | here",
+                       "- | a | b |\n  |---|---|\n  | 1 | 2 |", "- | a | b |\n|---|---|"] {
+            #expect(MathMarkdown.rewrite(before + "\n$|x|$ holds") == before + "\n\(img("|x|")) holds", "\(before)")
+        }
         #expect(MathMarkdown.rewrite("| one | two |\n|---|\n$|x|$ here").contains(img("|x|")), "a delimiter row of another width makes no table")
         #expect(MathMarkdown.rewrite("Title | x\n---\n$|x|$ here").contains(img("|x|")), "a heading's underline")
     }

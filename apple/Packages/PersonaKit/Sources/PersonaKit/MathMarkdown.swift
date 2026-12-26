@@ -16,7 +16,7 @@ public nonisolated enum MathMarkdown {
         var out: [String] = []
         var fence: MarkdownFence?
         var block: (end: String, lines: [String])?
-        var table: Int? // in a table, this many quote markers deep
+        var table: Table?
         let lines = md.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
         for (n, line) in lines.enumerated() {
             let t = line.trimmingCharacters(in: .whitespaces)
@@ -41,11 +41,12 @@ public nonisolated enum MathMarkdown {
                 out.append(line)
                 continue
             }
-            table = table.flatMap { goesOn($0, t) ? $0 : nil } ?? (n + 1 < lines.count ? opens(t, lines[n + 1]) : nil)
-            if line.hasPrefix("    ") || line.hasPrefix("\t") {
+            if isIndentedCode(line) {
+                table = nil
                 out.append(line)
                 continue
             }
+            table = table.flatMap { goesOn($0, line, t) ? $0 : nil } ?? (n + 1 < lines.count ? opens(t, lines[n + 1]) : nil)
             if t == "$$" || t == "\\[" {
                 block = (t == "$$" ? "$$" : "\\]", [])
                 table = nil
@@ -150,25 +151,38 @@ public nonisolated enum MathMarkdown {
 
     // MARK: - Tables
 
-    /// Whether `t` is the header row of a table: over a delimiter row of as many cells, in the same quote, after a list
-    /// item's marker or not. How many quote markers deep; nil when it is not one.
-    private static func opens(_ t: String, _ next: String) -> Int? {
-        guard next.contains("|"), t.contains("|") else { return nil }
-        let (depth, head) = CJKEmphasis.unquoted(t), (under, divider) = CJKEmphasis.unquoted(next.trimmingCharacters(in: .whitespaces))
-        guard depth == under, AnswerParts.isDelimiterRow(divider), AnswerParts.atxLevel(head) == nil,
-              AnswerParts.cells(CJKEmphasis.listContent(head) ?? head) == AnswerParts.cells(divider) else { return nil }
-        return depth
+    /// A table: how many quote markers deep, and whether its header is on a list item's own line.
+    private struct Table {
+        var depth: Int
+        var inItem: Bool
     }
 
-    /// Whether the table `depth` quote markers deep goes on with `t`: until a blank line or one that starts another block.
-    private static func goesOn(_ depth: Int, _ t: String) -> Bool {
+    private static func isIndentedCode(_ line: String) -> Bool { line.hasPrefix("    ") || line.hasPrefix("\t") }
+
+    /// The table whose header row is `t`: over a delimiter row of as many cells, in the same quote, after a list item's marker
+    /// or not; nil when it is not one.
+    private static func opens(_ t: String, _ next: String) -> Table? {
+        guard next.contains("|"), t.contains("|") else { return nil }
+        let (depth, head) = CJKEmphasis.unquoted(t), (under, divider) = CJKEmphasis.unquoted(next.trimmingCharacters(in: .whitespaces))
+        let item = CJKEmphasis.listContent(head)
+        // Under a list item's text the delimiter row is indented with it; under anything else that much is code, or none is a
+        // new paragraph's line.
+        guard depth == under, depth > 0 || (item == nil ? !isIndentedCode(next) : next.first?.isWhitespace == true),
+              AnswerParts.isDelimiterRow(divider), AnswerParts.atxLevel(head) == nil,
+              AnswerParts.cells(item ?? head) == AnswerParts.cells(divider) else { return nil }
+        return Table(depth: depth, inItem: item != nil)
+    }
+
+    /// Whether `table` goes on with `line` (trimmed: `t`): until a blank line, one that starts another block, or one that is out
+    /// of its list item.
+    private static func goesOn(_ table: Table, _ line: String, _ t: String) -> Bool {
         let (quotes, rest) = CJKEmphasis.unquoted(t)
-        return quotes == depth && !rest.isEmpty && AnswerParts.atxLevel(rest) == nil && !AnswerParts.isThematicBreak(rest)
+        return quotes == table.depth && !rest.isEmpty && (!table.inItem || table.depth > 0 || line.first?.isWhitespace == true) && AnswerParts.atxLevel(rest) == nil && !AnswerParts.isThematicBreak(rest)
             && CJKEmphasis.listContent(rest) == nil
     }
 
     /// A table's row, each cell rewritten on its own. A cell ends at every `|` without a backslash right before it, in code
-    /// too, as the app's parser (cmark-gfm) reads it.
+    /// too, as the app's parser (cmark-gfm) reads it: of `\\|` it takes the second backslash with the `|`.
     private static func row(_ line: String) -> String {
         var out = "", cell = "", escaped = false
         for ch in line {
