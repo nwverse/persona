@@ -262,18 +262,16 @@ func (s *Service) backgroundMatcher(ctx context.Context, machine string) backgro
 		return backgroundMatch{}
 	}
 	base, bgMachine, cfgMachine, mainID := s.cachedBackgroundSettings(ctx)
-	if base == "" {
+	return s.backgroundMatchOf(ctx, machine, base, cmp.Or(bgMachine, cfgMachine), mainID)
+}
+
+// backgroundMatchOf is backgroundMatcher for the background supervisor base, the machine its route goes to and the main
+// conversation as the caller read them (the inventory: from the settings as last read).
+func (s *Service) backgroundMatchOf(ctx context.Context, machine, base, routeMachine, mainID string) backgroundMatch {
+	if machine == "" || base == "" {
 		return backgroundMatch{}
 	}
-	if cfgMachine == "" && bgMachine == "" {
-		cfg := s.settings(ctx)
-		bgMachine = cfg.BackgroundSupervisorMachineID
-		cfgMachine = cfg.MachineID
-		if mainID == "" {
-			mainID = cfg.Main
-		}
-	}
-	authorized := s.sameMachine(machine, cmp.Or(bgMachine, cfgMachine))
+	authorized := s.sameMachine(machine, routeMachine)
 	if !authorized {
 		s.origins.mu.Lock()
 		if s.originsLocked(ctx) {

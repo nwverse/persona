@@ -718,9 +718,12 @@ func (s *Service) decorateInventory(machine string, list []proto.Session, comple
 	if s.devs != nil {
 		held = s.devs.HeldMessages(machine, lang)
 	}
+	cfg, cfgKnown := s.cachedSettingsRead() // the settings as last read: the decoration waits on no store (#41936)
 	if complete {
 		list = s.addHeldRows(machine, list, held)
-		list = s.preserveOfflineConversations(context.Background(), s.settings(context.Background()), machine, list)
+		if cfgKnown { // before the first profile, offline conversations are not kept in this list
+			list = s.preserveOfflineConversations(context.Background(), cfg, machine, list)
+		}
 	}
 	// A done turn nobody has seen is Just finished when it ended after this (#9751).
 	finishedSince := time.Now().Add(-justFinishedFor(s.triageCfg(context.Background())))
@@ -730,7 +733,7 @@ func (s *Service) decorateInventory(machine string, list []proto.Session, comple
 	suggested := s.suggestNext().Suggestions(machine)
 	quiet := s.quietMarks(machine)       // turns of task Agents that had no output (silent_turns.go)
 	upstream := s.upstreamMarks(machine) // consecutive no-work upstream 5xx turns (fleet_upstream.go)
-	bgMatch := s.backgroundMatcher(context.Background(), machine)
+	bgMatch := s.backgroundMatchOf(context.Background(), machine, cfg.BackgroundSupervisor, cmp.Or(cfg.BackgroundSupervisorMachineID, cfg.MachineID), cfg.Main)
 	startedMatch := s.startedAssistantMatcher(context.Background(), m)
 	if !slices.Contains(opts, resolvedAssistantSpaces) {
 		s.logicalHistory().FillPlaceholderSpaces(machine, list, nil)
@@ -1057,7 +1060,8 @@ func (s *Service) supervisedQuietUnreadEnabled() bool {
 	if p != nil {
 		return p.SupervisedTasksQuietUnread
 	}
-	return s.supervisedTasksQuietUnread(context.Background())
+	cfg, _ := s.cachedSettingsRead() // as last read, waiting on no store; before the first profile, off (its default)
+	return cfg.supervisedTasksQuietUnreadOn()
 }
 
 // supervisedSessionDigested reports whether (machine, session) belongs to an assistant/leader-dispatched supervised task under the opt-in supervised_tasks_quiet_unread mode and has not been replied to by the owner.
