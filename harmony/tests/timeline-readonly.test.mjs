@@ -40,11 +40,7 @@ registerHooks({
     ` };
     if (url.endsWith('.ets')) {
       const src = readFileSync(new URL(url), 'utf8').replace(/@ObservedV2\s*/g, '').replace(/@Trace\s+/g, '');
-      return { format: 'module', shortCircuit: true, source: stripTypeScriptTypes(src, { mode: 'transform' }) };
-    }
-    if (url.endsWith('.ts')) {
-      const src = readFileSync(new URL(url), 'utf8');
-      return { format: 'module', shortCircuit: true, source: stripTypeScriptTypes(src, { mode: 'transform' }) };
+      return { format: 'module', shortCircuit: true, source: stripTypeScriptTypes(src) };
     }
     return next(url, context);
   },
@@ -341,7 +337,7 @@ test('adopted timeline sends timeline_meta=1 and fold_classes on latest and befo
     if (path.includes('limit=80')) {
       return {
         items: [foldAtStart, { id: '20#0', seq: 20, role: 'user', kind: 'text', text: 'latest' }],
-        history: 'h1', from_seq: 10, to_seq: 20, has_more: true,
+        history: 'h1', to_seq: 20, has_more: true,
       };
     }
     if (path.includes('before_seq=')) {
@@ -353,7 +349,7 @@ test('adopted timeline sends timeline_meta=1 and fold_classes on latest and befo
     if (path.includes('after_seq=')) {
       return {
         items: [{ id: '21#0', seq: 21, role: 'assistant', kind: 'text', text: 'incremental' }],
-        history: 'h1', from_seq: 20, to_seq: 21, more_after: false,
+        history: 'h1', from_seq: 0, to_seq: 21, more_after: false,
       };
     }
     if (path.includes('from_seq=')) {

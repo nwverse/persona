@@ -212,7 +212,7 @@ export class UIPlacementReads {
       if (this.active !== connection || !connection.available) return 'blocked';
       const layout = decodePlacementLayout(receipt, connection.owner);
       if (layout && layout.revision !== request.revision) {
-        this.publishReceiptPreview(connection, receipt, layout, read.recommendation);
+        this.publishReceiptPreview(connection, receipt, layout, read);
       } else {
         outcome = 'failed';
       }
@@ -237,14 +237,16 @@ export class UIPlacementReads {
   }
 
   private publishReceiptPreview(connection: PlacementConnection, receipt: Record<string, Object> | undefined,
-    layout: UIPlacementLayout, recommendation: UIPlacementRecommendation): void {
-    const preview: UIPlacementRead = { layout, recommendation };
+    layout: UIPlacementLayout, previous: UIPlacementRead): void {
+    const preview: UIPlacementRead = { layout, recommendation: previous.recommendation };
     // A receipt previews the new layout and undo marker until the authoritative GET completes;
     // it never overwrites connection.current or the authoritative cache.
     const protectedUndo = decodePlacementProtectedUndo(
       receipt?.['protected_undo'] as Object | undefined, layout.revision);
     if (protectedUndo) preview.protectedUndo = protectedUndo;
     if (connection.view) preview.entryPresentation = true;
+    if (connection.timeline && previous.effectiveTimeline) preview.effectiveTimeline = previous.effectiveTimeline;
+    if (connection.timelineV2) preview.timelineV2 = true;
     this.publish(preview);
   }
 
