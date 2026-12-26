@@ -94,6 +94,7 @@ async function setupSession(t, {
     runtime = createAgyRuntime({
       home, agyDir: config, agyBin: binary, policyRoot, socketPath: node.path,
       log: (line) => logsOut.push(line),
+      ownDisk: () => true, // wherever the tests run
       ...runtimeOpts,
       ...extraOpts,
     })
@@ -1148,6 +1149,25 @@ for (const status of ['RUNNING', 'IDLE']) {
     })
   }
 }
+
+// Whoever works on it may be on another computer then. A turn of this companion's own is known all the same.
+test('with its data on a shared disk, a conversation without an owner stays at work, and a cut turn does not', async (t) => {
+  const fx = await setupSession(t, { triggerStale: 'none', summaryStatus: 'CASCADE_RUN_STATUS_IDLE' })
+  nativeState(fx, 'IDLE', 6, { ago: 3600_000 })
+  let looks = 0, asked
+  const opts = { ...deadOwner, deadLook, cutCommandMs: 40, staleNativeWorkingMs: 24 * 3600_000, ownDisk: (dir) => { asked = dir; return false },
+    processes: async () => { looks++; return { oldest_agy: null, commands: {} } } }
+  await fx.restart(opts)
+  await until('it was asked where the data is', () => asked === fx.config, SLOW)
+  await new Promise((ok) => setTimeout(ok, 5 * deadLook.betweenMs))
+  assert.deepEqual([fx.row()?.status, looks], ['working', 0])
+  startsBackgroundCommand(fx)
+  nativeState(fx, 'IDLE', 7)
+  writeFileSync(join(fx.brainDir, STALE_WORKING), 'p:999991:999992\n')
+  await fx.restart(opts)
+  await until('its turn was cut, and its command is gone', () => fx.row()?.turn_error === cutCommandText.ended, SLOW)
+  assert.notEqual(fx.row().status, 'working')
+})
 
 // The transcript of a turn that started a command in the background and has not heard of its end.
 // kept: which of its steps the record still has.

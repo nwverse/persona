@@ -54,7 +54,7 @@ func TestCutBackgroundCommandIsToldOnce(t *testing.T) {
 		t.Fatalf("the supervisor was told %q", first)
 	}
 	for range 2 {
-		list(proto.StatusIdle, proto.StateIdle, "The session stopped, and its background command is gone too.", 12)
+		list(proto.StatusIdle, proto.StateIdle, "The session stopped, and its background command no longer runs on this computer. If it has work elsewhere (Docker, another computer), check that before you start it again.", 12)
 		list(proto.StatusIdle, proto.StateIdle, running, 12)
 	}
 	if pollUntil(time.Second, func() bool { return len(told()) > 1 }) {

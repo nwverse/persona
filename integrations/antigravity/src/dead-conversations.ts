@@ -1,5 +1,6 @@
-import { readFileSync } from "node:fs";
+import { readFileSync, readlinkSync, statSync } from "node:fs";
 import { uptime } from "node:os";
+import { join } from "node:path";
 
 // Antigravity keeps a conversation's status in its database, and nobody corrects it when the process that worked on it
 // is killed. Persona knows the owner of the turns it drives (STALE_WORKING); of a subagent's or a terminal's conversation
@@ -22,6 +23,33 @@ export function bootedAt(): number {
     const stat = readFileSync("/proc/1/stat", "utf8");
     return hostStarted() + Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19]) * 10;
   } catch { return NaN; }
+}
+
+/** The first process namespace of a Linux host (PROC_PID_INIT_INO): whoever is in it sees every process, a container's too. */
+const HOST_PIDS = "pid:[4026531836]";
+
+/** What onOwnDisk asks the system: the device a directory is on once its links are followed, and this process's namespace. */
+interface Disks {
+  platform: NodeJS.Platform;
+  device(path: string): number;
+  pids(): string;
+}
+const disks: Disks = { platform: process.platform, device: path => statSync(path).dev, pids: () => readlinkSync("/proc/self/ns/pid") };
+
+/**
+ * Whether what runs here is all that can write to Antigravity's data. Another computer or container that shares a
+ * directory has an agy that nobody here sees, and its conversations would look dead. So the data must be on the disk of
+ * the system, or, for a process that sees the whole host, on a disk that the host has itself: a network's file system has
+ * a device number without a driver. What cannot be told counts as shared.
+ */
+export function onOwnDisk(dir: string, { platform, device, pids }: Disks = disks): boolean {
+  try {
+    const system = device(platform === "darwin" ? "/private/var" : "/"); // a Mac's own "/" is read-only and a disk apart
+    return ["", "brain", "conversations"].every(name => { // each can be a link to somewhere else
+      const at = device(join(dir, name));
+      return at === system || platform === "linux" && pids() === HOST_PIDS && (at >> 8 & 0xfff) > 0;
+    });
+  } catch { return false; }
 }
 
 /** What runs of Antigravity, as Persona's node program reads it (server/internal/node/agentexec/agy/agyprocs). */
@@ -108,7 +136,7 @@ export function cutTurnLeft(waited: number[], unsure: number[], services: number
  */
 export const cutCommandText: Record<CommandLeft, string> = {
   running: "The session stopped, but its background command is still running. Do not start it again.",
-  ended: "The session stopped, and its background command is gone too.",
+  ended: "The session stopped, and its background command no longer runs on this computer. If it has work elsewhere (Docker, another computer), check that before you start it again.",
   unknown: "The session stopped. Its background command may still be running: check before starting it again.",
 };
 

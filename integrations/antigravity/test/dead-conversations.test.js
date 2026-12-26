@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict'
-import { uptime } from 'node:os'
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs'
+import { tmpdir, uptime } from 'node:os'
+import { join } from 'node:path'
 import { test } from 'node:test'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { agyProcesses, askSparingly, bootedAt, commandLeft, createDeadConversations } from '../lib/dead-conversations.js'
+import { agyProcesses, askSparingly, bootedAt, commandLeft, createDeadConversations, onOwnDisk } from '../lib/dead-conversations.js'
 
 const ID = 'bbbbbbbb-1111-4222-8333-444444444444'
 const QUIET = 40, BETWEEN = 25, TIMES = { quietMs: QUIET, betweenMs: BETWEEN, restMs: 40 }
@@ -142,4 +144,37 @@ test('the node program is asked what runs, and nothing is claimed when it does n
 test('the computer was started before this process', () => {
   const booted = bootedAt()
   assert.ok(booted > 0 && booted < Date.now() - process.uptime() * 1000, `started at ${booted}`)
+})
+
+// Devices as Linux numbers them: 0xfc00 is a disk (major 252); an overlay's, a network's and any other without a driver have major 0.
+const DISK = 0xfc00, OVERLAY = 0x10009f, NETWORK = 0x100068, HOST = 'pid:[4026531836]', CONTAINER = 'pid:[4026549966]'
+for (const [name, own, { platform = 'linux', system = DISK, data = system, brain = data, conversations = data, pids = HOST }] of [
+  ['a Linux host, on the disk of the system', true, {}],
+  ['a Linux host, on another disk of its own', true, { data: 0x811 }],
+  ['a Linux host, on a network disk', false, { data: NETWORK }],
+  ['a container, on its own file system', true, { system: OVERLAY, pids: CONTAINER }],
+  ['a container, on a volume, though that is a disk', false, { system: OVERLAY, data: DISK, pids: CONTAINER }],
+  ['a container, on a network disk', false, { system: OVERLAY, data: NETWORK, pids: CONTAINER }],
+  ['a container, with the conversations linked to a volume', false, { system: OVERLAY, conversations: NETWORK, pids: CONTAINER }],
+  ['a container, with the records linked to a volume', false, { system: OVERLAY, brain: NETWORK, pids: CONTAINER }],
+  ['a Linux that does not say whose processes it shows', false, { data: 0x811, pids: null }],
+  ['a directory that cannot be read', false, { conversations: null }],
+  ['a Mac, on its own disk', true, { platform: 'darwin' }],
+  ['a Mac, on another disk', false, { platform: 'darwin', data: 0x811 }],
+]) {
+  test(`whose data directory it is: ${name}`, () => {
+    const at = { '/': system, '/private/var': platform === 'darwin' ? system : null, '/data': data, '/data/brain': brain, '/data/conversations': conversations }
+    const known = (value) => { if (value == null) throw new Error('unreadable'); return value }
+    assert.equal(onOwnDisk('/data', { platform, device: (path) => known(at[path.replaceAll('\\', '/')]), pids: () => known(pids) }), own)
+  })
+}
+
+test('whose data directory it is, as this system says: a link is followed, and one to nowhere is not known', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-disk-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  for (const name of ['real/brain', 'real/conversations']) mkdirSync(join(dir, name), { recursive: true })
+  symlinkSync(join(dir, 'real'), join(dir, 'link'))
+  symlinkSync(join(dir, 'none'), join(dir, 'lost'))
+  assert.equal(onOwnDisk(join(dir, 'link')), onOwnDisk(join(dir, 'real')))
+  assert.equal(onOwnDisk(join(dir, 'lost')), false)
 })

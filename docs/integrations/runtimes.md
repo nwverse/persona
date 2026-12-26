@@ -1269,7 +1269,10 @@ Antigravity does not correct a status when the process that worked on the conver
   still runs, or processes that cannot be read, leave the row as it is. Open files are no evidence: `agy` closes a
   conversation's database while a command runs. A subagent runs in its parent's `agy`, so with a parent that was cut it is
   settled once it was quiet for a minute, unless something was written to it since (`settleSubagents`). An `agy` on
-  another computer or in another container that writes to the same data directory is not seen. What runs is read by
+  another computer or in another container that writes to the same data directory is not seen, so none of this is done
+  unless the directory is this system's alone (`onOwnDisk`, links followed): on the system's own disk, or, outside a
+  container, on a disk that the host has itself. With the data on a network disk, in a volume of a container, or where
+  that cannot be read, a conversation without an owner that died goes on showing that it works. What runs is read by
   Persona's node program (`node agy-processes`, `agentexec/agy/agyprocs`), which the companion starts only when a
   conversation has been at work without a write for a minute, or when a turn is found cut. It asks once a minute at most
   for each conversation, and for ten minutes not again while the `agy` that runs longest lives. No answer within five

@@ -2,7 +2,7 @@ import { isMemoryNote, memoryPrompt } from "../../runtime-sdk/lib/assistant-memo
 import { AGY_RULE_MAX_BYTES } from "./policy.js";
 import { execFile } from "node:child_process";
 import { createQueuedInputs, queueNotice } from "./queued-inputs.js";
-import { agyProcesses, askSparingly, bootedAt, createDeadConversations, cutCommandText, cutTurnLeft } from "./dead-conversations.js";
+import { agyProcesses, askSparingly, bootedAt, createDeadConversations, cutCommandText, cutTurnLeft, onOwnDisk } from "./dead-conversations.js";
 import { CONVERSATION_ID, createWorkProgress, CUT_TURN, exportProgress, FOREGROUND_LIMIT_MS, ownedTasks, parseStaleWorking, promptProbeMs, STALE_WORKING, unknownOutcomeText } from "./work-progress.js";
 import { atOrAfter, buildPromptBlocks, capturePendingInput, comparableInput, createPromptRetries, EMPTY_RESPONSE, exportedWork, observePromptTool, promptWork, PromptSession } from "./prompt-session.js";
 import { promptTextDigest, readPromptNotices, readPromptRetries, writePromptNotices, writePromptRetries } from "./prompt-notice.js";
@@ -1025,7 +1025,10 @@ function settleDead({ id, waits, steps, writtenAt }) {
   rt.sessionsChanged(0);
 }
 const lookForDead = createDeadConversations({
-  suspects: () => stopped ? [] : [...readConversationStates()].flatMap(([id, native]) => ownerlessAtWork(id, native) ?? []),
+  suspects: () => {
+    const found = stopped ? [] : [...readConversationStates()].flatMap(([id, native]) => ownerlessAtWork(id, native) ?? []);
+    return found.length && (options.ownDisk ?? onOwnDisk)(agyDir) ? found : []; // else an agy elsewhere may be at work on them
+  },
   dead: settleDead, processes, lives: pid => !pidDead(pid), log,
 }, options.deadLook);
 // A subagent runs in its parent's agy, so it was cut with it, unless something was written to it since. Somebody may have
