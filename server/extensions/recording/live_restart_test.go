@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"sync"
 	"testing"
@@ -422,5 +423,59 @@ func TestADrainKeepsTheLastSentence(t *testing.T) {
 			}
 			wantStored(t, host, "live.json", "the last words")
 		})
+	}
+}
+
+// A bot that restarts with the extension finds its meeting, with what was captured so far, as its uploads left it.
+func TestARestartedBotFindsItsMeeting(t *testing.T) {
+	const over, note = "1f8fad5b-d9cb-469f-a165-70867728950e", "2f8fad5b-d9cb-469f-a165-70867728950e"
+	host := newCaptureHost(t)
+	app := host.start(t)
+	u := phoneSays(7, seg(0, 1, "captured so far"))
+	u["capture"] = map[string]any{"kind": "lark", "meeting_id": "m-1", "owner": "owner-1", "page_token": "page-1"}
+	u["calendar"] = map[string]any{"title": "Weekly", "attendees": []any{"Ada"}}
+	put := upload(t, app, botMeeting, u)
+	if got := put["meeting"]; !sameJSON(t, got, `{"capture":{"kind":"lark","meeting_id":"m-1","owner":"owner-1","page_token":"page-1"}}`) {
+		t.Errorf("the answer's meeting = %v, want the capture as stored", got)
+	}
+	u["revision"], u["capture"] = 8, map[string]any{"kind": "lark", "meeting_id": "m-1", "owner": "owner-2"}
+	put = upload(t, app, botMeeting, u)
+	if got, _ := put["meeting"].(map[string]any)["capture"].(map[string]any); got["owner"] != "owner-1" {
+		t.Errorf("the answer's owner = %v, want the first one", got["owner"])
+	}
+	ended := phoneSays(1)
+	ended["complete"] = true
+	upload(t, app, over, ended)
+	plain := phoneSays(1)
+	delete(plain, "capture")
+	upload(t, app, note, plain)
+
+	before := send(t, app.capture.Handler(), http.MethodGet, "/capture/active?kind=lark", nil)["active"].([]any)
+	app = host.start(t)
+	host.mu.Lock()
+	clear(host.reads) // the reads of the start that follows
+	host.recs["3f8fad5b-d9cb-469f-a165-70867728950e"] = &hostRecord{parts: map[kbdoc.DocKind][]byte{kbdoc.DocMeta: []byte("{")}}
+	host.mu.Unlock()
+	after := send(t, app.capture.Handler(), http.MethodGet, "/capture/active?kind=lark", nil)["active"].([]any)
+	if len(before) != 1 || len(after) != 1 {
+		t.Fatalf("active before = %v, after the restart = %v; want the one meeting", before, after)
+	}
+	if !reflect.DeepEqual(after, before) {
+		t.Errorf("active after the restart = %v, want %v as before it", after, before)
+	}
+	if got := after[0].(map[string]any)["capture"].(map[string]any)["owner"]; got != "owner-1" {
+		t.Errorf("the meeting is for %v, want the owner kept", got)
+	}
+	send(t, app.capture.Handler(), http.MethodGet, "/capture/active?kind=lark", nil)
+	host.mu.Lock()
+	reads := host.reads[over]
+	host.mu.Unlock()
+	if reads > 1 {
+		t.Errorf("a finished recording was read %d times, want once", reads)
+	}
+
+	upload(t, app, botMeeting, func() map[string]any { u["revision"] = 9; u["complete"] = true; return u }())
+	if left := send(t, app.capture.Handler(), http.MethodGet, "/capture/active?kind=lark", nil)["active"].([]any); len(left) != 0 {
+		t.Errorf("active after the end = %v, want none", left)
 	}
 }

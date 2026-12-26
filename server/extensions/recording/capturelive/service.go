@@ -45,6 +45,8 @@ type Service struct {
 	hubRefs    HubSegmentsLoader
 	liveHints  LiveHints
 
+	openCaptures func(ctx context.Context) ([]string, error)
+
 	maxRequestBytes int64
 
 	// now and the waits are fixed in production; tests set them.
@@ -135,6 +137,7 @@ func New(opts ...Option) (*Service, error) {
 		eventSink:       cfg.eventSink,
 		hubRefs:         cfg.hubSegments,
 		liveHints:       cfg.liveHints,
+		openCaptures:    cfg.openCaptures,
 		now:             time.Now,
 		livePrepareWait: livePrepareWait,
 		liveEndWait:     liveEndWait,

@@ -32,7 +32,9 @@ type recordingState struct {
 	attendance        string
 	attendees         []string
 
-	segments []segmentWire // the recorder's own text, as its latest upload has it
+	// The latest upload's content: its revision and the recorder's own text.
+	uploadRevision int64
+	segments       []segmentWire
 
 	capture       captureWire
 	room          *roomViewWire

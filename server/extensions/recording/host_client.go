@@ -83,6 +83,11 @@ type runtimeApp struct {
 	guardIDs     map[string]struct{}
 	guardScanned bool
 
+	// The meetings a bot had open when this process started (openCaptures), nil until they were looked for.
+	capturesMu   sync.Mutex
+	captureIDs   []string
+	captureFound bool
+
 	// Photo forwarding retry bookkeeping.
 	photoMu      sync.Mutex
 	photoPending map[string]struct{}
@@ -206,6 +211,7 @@ func newRuntimeApp(hub *ext.Hub, token string) (*runtimeApp, error) {
 		capturelive.WithCaptionAskHandler(app.captionAsk),
 		capturelive.WithLiveEventSink(publishFeedEvent(hub)),
 		capturelive.WithLiveHints(app.liveHints),
+		capturelive.WithOpenCaptures(app.openCaptures),
 		capturelive.WithHubSegments(func(ctx context.Context, id string) ([]livealgo.TranscriptSegment, error) {
 			h, err := docs.ReadHubTranscript(ctx, id)
 			if err != nil {

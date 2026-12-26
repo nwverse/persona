@@ -2,6 +2,7 @@ package recordingext
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/nwverse/persona-extensions/extensions/recording/internal/recording/docwriter"
@@ -140,6 +141,33 @@ func (a *runtimeApp) materialChanged(ctx context.Context, id string) {
 	if a.background != nil {
 		a.background.wakeUp()
 	}
+}
+
+// openCaptures is the recordings a meeting bot had open when this process started, by what is stored. They are looked
+// for once: one opened later comes through an upload, which the capture itself knows.
+func (a *runtimeApp) openCaptures(ctx context.Context) ([]string, error) {
+	a.capturesMu.Lock()
+	defer a.capturesMu.Unlock()
+	if a.captureFound {
+		return a.captureIDs, nil
+	}
+	all, err := a.listRecordingIDs(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var open []string
+	for _, id := range all {
+		switch state, err := a.recordingState(ctx, id); {
+		case errors.Is(err, docwriter.ErrNotFound), docwriter.IsRecordingDeleted(err), errors.Is(err, docwriter.ErrInvalidRequest):
+			// Gone, or its documents are damaged: the other meetings are found all the same.
+		case err != nil:
+			return nil, err
+		case state.OpenCapture():
+			open = append(open, id)
+		}
+	}
+	a.captureIDs, a.captureFound = open, true
+	return open, nil
 }
 
 // captureDocs is the document writer of a live capture: an upload that leaves it recording has the reminders look at
