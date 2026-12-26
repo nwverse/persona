@@ -115,6 +115,91 @@ func TestPollEndConfirmationPreventsPrematureLeaveOnSingleTransientAnomaly(t *te
 		}
 	})
 
+	t.Run("recovered immediate poll non-strict 131006 requires 3 confirmations", func(t *testing.T) {
+		dir := t.TempDir()
+		st, err := store.Open(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		now := time.Date(2026, 12, 26, 11, 5, 0, 0, time.UTC)
+		rec := store.MeetingRecord{
+			ID:            "mt_recover_nonstrict_131006",
+			BotID:         "bot1",
+			MeetingID:     "vc_recover_nonstrict",
+			MeetingNo:     "555666777",
+			Topic:         "Recovered Non-Strict Check",
+			Status:        "active",
+			JoinedAt:      now.Add(-2 * time.Hour),
+			LinesCount:    1,
+			PollPageToken: "tok_prev",
+		}
+		if err := st.SaveMeeting(rec); err != nil {
+			t.Fatal(err)
+		}
+
+		var pollCalls atomic.Int32
+		var leaveCalls atomic.Int32
+		fakeFeishu := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/open-apis/auth/v3/tenant_access_token/internal":
+				_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "tenant_access_token": "tok", "expire": 7200})
+			case "/open-apis/vc/v1/bots/events":
+				n := pollCalls.Add(1)
+				if n <= 2 {
+					// Two non-strict 131006 errors starting on the first recovered poll must NOT finalize yet.
+					_ = json.NewEncoder(w).Encode(map[string]any{"code": 131006, "msg": "meeting has ended"})
+					return
+				}
+				// Third poll recovers live, proving the 3-poll strict requirement carried across the sequence.
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"code": 0,
+					"data": map[string]any{
+						"page_token": "tok_recovered_live",
+						"items": []map[string]any{
+							{"event_id": "ev_rec_live", "speaker_name": "Carol", "content": "Meeting still live", "event_type": "transcript"},
+						},
+					},
+				})
+			case "/open-apis/vc/v1/bots/leave":
+				leaveCalls.Add(1)
+				_ = json.NewEncoder(w).Encode(map[string]any{"code": 0})
+			default:
+				_ = json.NewEncoder(w).Encode(map[string]any{"code": 0})
+			}
+		}))
+		defer fakeFeishu.Close()
+
+		shutdownCtx, shutdownCancel := context.WithCancel(context.Background())
+		defer shutdownCancel()
+
+		mgr := NewManager(st, nil, nil)
+		mgr.SetShutdownContext(shutdownCtx)
+		mgr.now = func() time.Time { return now }
+		mgr.pollInterval = 30 * time.Millisecond
+		mgr.pollEndConfirmDelay = 15 * time.Millisecond
+
+		bot := store.BotConfig{ID: "bot1", Name: "Bot1", Enabled: true, AppID: "cli_1", AppSecret: "sec_1"}
+		client := feishu.NewClient("cli_1", "sec_1", "feishu").WithBaseURL(fakeFeishu.URL)
+
+		if resumed := mgr.RecoverActiveMeetings(shutdownCtx, []store.BotConfig{bot}, func(store.BotConfig) *feishu.Client { return client }); resumed != 1 {
+			t.Fatalf("expected 1 resumed meeting, got %d", resumed)
+		}
+
+		waitUntil(t, 2*time.Second, func() bool {
+			got, ok := st.FindMeeting("bot1", rec.ID)
+			return ok && got.LinesCount >= 2 && got.PollPageToken == "tok_recovered_live"
+		})
+		if leaveCalls.Load() != 0 {
+			t.Fatalf("expected 0 BotLeaveMeeting calls when 3rd poll recovers, got %d", leaveCalls.Load())
+		}
+		shutdownCancel()
+		waitUntil(t, 2*time.Second, func() bool {
+			mgr.mu.Lock()
+			defer mgr.mu.Unlock()
+			return mgr.activeByBot["bot1"] == nil
+		})
+	})
+
 	t.Run("single transient ended status then live poll clears pending confirmation", func(t *testing.T) {
 		st, err := store.Open(t.TempDir())
 		if err != nil {
@@ -492,6 +577,79 @@ func TestGenerateAndDeliverSummaryRetriesTransient502AndSendsCardOnce(t *testing
 		}
 		if startCalls.Load() != 3 {
 			t.Fatalf("expected 3 StartConversation attempts (2 transient + 1 ok), got %d", startCalls.Load())
+		}
+		if cardSends.Load() != 1 {
+			t.Fatalf("expected summary card sent exactly once, got %d", cardSends.Load())
+		}
+	})
+
+	t.Run("retries WaitForAnswer transient session error status and delivers once", func(t *testing.T) {
+		var startCalls atomic.Int32
+		var cardSends atomic.Int32
+
+		fakeHub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodPost && r.URL.Path == "/api/v1/assistant/conversations":
+				n := startCalls.Add(1)
+				_ = json.NewEncoder(w).Encode(map[string]any{"machine_id": "m1", "session_id": fmt.Sprintf("sum-wait-%d", n)})
+			case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/info"):
+				if strings.Contains(r.URL.Path, "sum-wait-1") {
+					_ = json.NewEncoder(w).Encode(map[string]any{"status": "error"})
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"status": "done"})
+			case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/items"):
+				if strings.Contains(r.URL.Path, "sum-wait-1") {
+					_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}})
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"items": []map[string]any{
+						{"role": "assistant", "kind": "text", "text": "Recovered summary after WaitForAnswer error."},
+					},
+				})
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer fakeHub.Close()
+
+		fakeFeishu := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.URL.Path == "/open-apis/auth/v3/tenant_access_token/internal":
+				_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "tenant_access_token": "tok", "expire": 7200})
+			case strings.HasPrefix(r.URL.Path, "/open-apis/im/v1/messages"):
+				cardSends.Add(1)
+				_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]string{"message_id": "om_card_w"}})
+			default:
+				_ = json.NewEncoder(w).Encode(map[string]any{"code": 0})
+			}
+		}))
+		defer fakeFeishu.Close()
+
+		st, err := store.Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		mgr := NewManager(st, hub.New(fakeHub.URL, "hub-tok"), nil)
+		mgr.summaryPollEvery = 10 * time.Millisecond
+		mgr.summaryRetryMaxAttempts = 5
+		mgr.summaryRetryInitialWait = 10 * time.Millisecond
+		mgr.summaryRetryMaxWait = 30 * time.Millisecond
+
+		bot := store.BotConfig{ID: "bot1", Name: "Bot1", OwnerOpenID: "ou_owner_1"}
+		rec := store.MeetingRecord{ID: "mt_sum_wait_1", BotID: "bot1", MeetingID: "vc_sum_wait_1", Topic: "Wait Retry"}
+		client := feishu.NewClient("cli_1", "sec_1", "feishu").WithBaseURL(fakeFeishu.URL)
+
+		sum, err := mgr.generateAndDeliverSummary(rec, bot, client, []string{"Alice: Done"}, newParticipantDirectory(), "ou_bot")
+		if err != nil {
+			t.Fatalf("expected summary to succeed after WaitForAnswer error retry, got: %v", err)
+		}
+		if sum != "Recovered summary after WaitForAnswer error." {
+			t.Fatalf("unexpected summary: %q", sum)
+		}
+		if startCalls.Load() != 2 {
+			t.Fatalf("expected 2 StartConversation calls (1 failed session + 1 retry), got %d", startCalls.Load())
 		}
 		if cardSends.Load() != 1 {
 			t.Fatalf("expected summary card sent exactly once, got %d", cardSends.Load())
