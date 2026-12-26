@@ -26,8 +26,9 @@
 
 /* A table wider than its column fades out at the right edge while there is more to scroll to, and is whole at the end.
    The table itself fades, so this fits whatever it lies on. The mask cuts what is drawn outside the table's box, as the
-   light theme's outline is, so there a frame over the table, its header included, draws it and fades alike. A table the keyboard scrolls has its
-   focus ring and no fade. A link the keyboard reaches is scrolled to clear of the fade. */
+   light theme's outline is, so there a frame over the table, its header included, draws it and fades alike (in Safari,
+   which gives a pseudo-element no timeline from here, its right line stays). A table the keyboard scrolls has its focus
+   ring and no fade. A link the keyboard reaches is scrolled to clear of the fade. */
 @property --md-table-edge {
   syntax: "<length>";
   inherits: false;
