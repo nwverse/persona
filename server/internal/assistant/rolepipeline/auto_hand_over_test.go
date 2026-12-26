@@ -446,17 +446,22 @@ func TestTheNextStageIsHandedOverToo(t *testing.T) {
 
 // The owner handed it over themselves, took it back and was refused: they know, and so does the supervisor.
 func TestAStageTheOwnerHandedOverIsNotHandedOverAgain(t *testing.T) {
-	h, now := refusedReview(t)
-	if _, _, err := Recover(context.Background(), h, "t1", assistantwire.RolePipelineRecoverRequest{
-		Action: assistantwire.RolePipelineRecoveryActionHandoffSupervisor, IdempotencyKey: "owner"}, now); err != nil {
-		t.Fatal(err)
-	}
-	h.ownerRetries(t, now.Add(time.Minute))
-	h.refuse(t, assistantwire.RolePipelineStartRefused, now.Add(2*time.Minute))
-	h.sweeps(t, now.Add(3*time.Minute), time.Hour)
-	h.wasTold(t, first)
-	if p := h.doc(t); p.HandedOffToSupervisor || !stageNotStarted(p) {
-		t.Fatalf("%+v", p)
+	for _, mute := range []bool{false, true} { // confirmed or not
+		h, now := refusedReview(t)
+		h.mute = mute
+		if _, _, err := Recover(context.Background(), h, "t1", assistantwire.RolePipelineRecoverRequest{
+			Action: assistantwire.RolePipelineRecoveryActionHandoffSupervisor, IdempotencyKey: "owner"}, now); (err != nil) != mute {
+			t.Fatal(err)
+		}
+		h.mute = false
+		h.ownerRetries(t, now.Add(time.Minute))
+		h.sweep(t, now.Add(time.Minute)) // what is left of the first is given up
+		h.refuse(t, assistantwire.RolePipelineStartRefused, now.Add(2*time.Minute))
+		h.sweeps(t, now.Add(3*time.Minute), time.Hour)
+		h.wasTold(t, first)
+		if p := h.doc(t); p.HandedOffToSupervisor || !stageNotStarted(p) {
+			t.Fatalf("confirmed %v: %+v", !mute, p)
+		}
 	}
 }
 

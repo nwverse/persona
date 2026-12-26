@@ -50,7 +50,7 @@ func mayHandOver(p *assistantwire.RolePipeline) bool {
 
 // handOvers counts what the manager did for the current stage in this round: to is how often it named supervisor, and
 // made says that a hand-over to anybody was not given up, so whoever took the stage back since knows of it. One the owner
-// made themselves counts for that too.
+// made themselves counts for that too, whatever became of its message.
 func handOvers(p *assistantwire.RolePipeline, supervisor string) (made bool, to int) {
 	count := func(key string, stale bool) {
 		rest, ours := strings.CutPrefix(key, autoHandOverStage(p))
@@ -64,7 +64,7 @@ func handOvers(p *assistantwire.RolePipeline, supervisor string) (made bool, to 
 	}
 	for _, op := range p.RecoveryOps {
 		count(op.Key, op.Stale)
-		made = made || op.Action == assistantwire.RolePipelineRecoveryActionHandoffSupervisor && !op.Stale && op.StageIndex == p.Current && op.ReworkRounds == p.ReworkRounds
+		made = made || op.Action == assistantwire.RolePipelineRecoveryActionHandoffSupervisor && !autoHandOverOp(&op) && op.StageIndex == p.Current && op.ReworkRounds == p.ReworkRounds
 	}
 	for key, receipt := range p.RecoveryReceipts { // older ones
 		count(key, receipt.Stale)
