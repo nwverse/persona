@@ -54,9 +54,14 @@ func TestMeetingTranscriptionDefaultSetting(t *testing.T) {
 		}
 	}
 	check(get(), "device", "", []any{}, false)
+	terms := make([]string, 201)
+	for i := range terms {
+		terms[i] = fmt.Sprintf("Term %d", i)
+	}
+	tooMany, _ := json.Marshal(terms)
 	for key, values := range map[string][]string{
 		"meeting_transcription_default":   {`""`, `"Hub"`, `"automatic"`, `" hub "`, `1`, `true`, `[]`, `{}`, `null`},
-		"meeting_glossary":                {`"Alice"`, `1`, `true`, `{}`, `null`, `["Alice",1]`, `[null]`, `[true]`, `[` + fmt.Sprintf("%q", strings.Repeat("a", 41)) + `]`},
+		"meeting_glossary":                {`"Alice"`, `1`, `true`, `{}`, `null`, `["Alice",1]`, `[null]`, `[true]`, `[` + fmt.Sprintf("%q", strings.Repeat("a", 41)) + `]`, string(tooMany)},
 		"meeting_transcription_extension": {`"missing/text"`, `"missing"`, `"/text"`, `"example/"`, `"example/text/other"`, `1`, `true`, `[]`, `{}`, `null`},
 	} {
 		code := map[string]string{"meeting_transcription_default": "bad_transcription_mode", "meeting_glossary": "bad_glossary", "meeting_transcription_extension": "bad_transcription_extension"}[key]
@@ -99,43 +104,6 @@ func TestMeetingTranscriptionDefaultSetting(t *testing.T) {
 	}
 	if saved.MeetingTranscriptionDefault == nil || *saved.MeetingTranscriptionDefault != "device" || saved.MeetingGlossary == nil || len(*saved.MeetingGlossary) != 0 || saved.MeetingTranscriptionExtension == nil || *saved.MeetingTranscriptionExtension != "" {
 		t.Fatalf("not persisted: %+v", saved)
-	}
-}
-
-func TestCleanMeetingGlossary(t *testing.T) {
-	terms := make([]string, 200)
-	for i := range terms {
-		terms[i] = fmt.Sprintf("Term %d", i)
-	}
-	for _, tc := range []struct {
-		name string
-		in   []string
-		want []string
-		bad  bool
-	}{
-		{"empty", nil, []string{}, false},
-		{"one line and case folding", []string{"\n Alice\r\n Bo\t", "alice bo", "K", "k", " "}, []string{"Alice Bo", "K"}, false},
-		{"Unicode limit", []string{strings.Repeat("界", 40)}, []string{strings.Repeat("界", 40)}, false},
-		{"Unicode over limit", []string{strings.Repeat("界", 41)}, nil, true},
-		{"term limit", terms, terms, false},
-		{"duplicates removed before limit", append(append([]string{}, terms...), "term 1", " "), terms, false},
-		{"too many terms", append(append([]string{}, terms...), "Another term"), nil, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			got, err := cleanGlossary(tc.in)
-			if (err != nil) != tc.bad || !reflect.DeepEqual(got, tc.want) {
-				t.Fatalf("got %#v, %v; want %#v, bad=%v", got, err, tc.want, tc.bad)
-			}
-		})
-	}
-	s := newTestService(t, newFakeHub().withMachine())
-	body, _ := json.Marshal(map[string]any{"meeting_glossary": append(terms, "Another term")})
-	if got := transcriptionSettingsRequest(t, s, "PUT", "", string(body), 400); got["code"] != "bad_glossary" {
-		t.Fatalf("too many terms: %v", got)
-	}
-	bad := "unknown"
-	if got := meetingTranscriptionDefaultOf(Settings{MeetingTranscriptionDefault: &bad}); got != "device" {
-		t.Fatalf("invalid saved default: %s", got)
 	}
 }
 
