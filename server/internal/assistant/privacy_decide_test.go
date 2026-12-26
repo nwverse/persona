@@ -35,17 +35,16 @@ func TestPrivacyDecideSpaceTimeoutAndCustodyBoundary(t *testing.T) {
 	f.infoTagFails, f.devices = true, platformtest.RelayDevices()
 	f.mu.Unlock()
 	checks := platformtest.OutboundChecks{
-		Confirm: s.confirmOutboundTo, Mutate: s.confirmCrossSpaceMutation, Send: s.toolConversationSend, RunTool: s.runTool, Action: s.Action,
+		Confirm: s.outboundGate().ConfirmTo, Mutate: s.confirmCrossSpaceMutation, Send: s.toolConversationSend, RunTool: s.runTool, Action: s.Action,
 		PlanConfirm: func(ctx context.Context, m, caller, tm, cwd, title, prompt string) bool {
 			_, confirm, _ := s.applyPlanPrivacy(ctx, m, caller, []PlanTask{{Title: title, Machine: tm, Cwd: cwd, Prompt: prompt}})
 			return confirm
 		},
 		Follow: func(ctx context.Context, m, caller, tm, ts string) string {
-			target, agent := Device{ID: tm}, proto.Session{SessionID: ts}
-			if s.ownedAgentFollowUp(ctx, m, caller, target, agent) {
+			if s.outboundGate().OwnFollowUp(ctx, m, caller, tm, ts) {
 				return "o"
 			}
-			return map[bool]string{true: "i", false: "-"}[s.sameOwnerInternalAgentSend(ctx, m, caller, target, agent)]
+			return map[bool]string{true: "i", false: "-"}[s.outboundGate().WorkspaceSend(ctx, m, caller, tm, ts)]
 		},
 		Pending: s.pendingQuestions, TagCalls: f.infoTagCalls, Await: func() (proto.Interaction, bool) { return awaitCard(s) },
 		Kept: func(to, from, text string) bool { return hasRelayFrom(s, to, from, text) }, Main: func(t *testing.T, id string) { setSettings(t, s, func(v *Settings) { v.Main = id }) },
@@ -57,7 +56,7 @@ func TestPrivacyDecideSpaceTimeoutAndCustodyBoundary(t *testing.T) {
 	f.infoTagFails, f.infoTag = false, `{"categories":["legal_id"]}`
 	f.mu.Unlock()
 	checks.CheckDescendant(t, ctx)
-	checks.CheckLocalTask(t, ctx, s.confirmOutbound, store.AddInfoCategories)
+	checks.CheckLocalTask(t, ctx, s.outboundGate().Confirm, store.AddInfoCategories)
 	checks.CheckTrackPolicies(t, func(slug string) (bool, bool, bool) {
 		p := s.trackPolicy(ctx, slug)
 		return p.ConfirmsOutbound(), p.Redacts(), p.DeniesMainRead()

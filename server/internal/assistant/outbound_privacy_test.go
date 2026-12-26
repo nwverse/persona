@@ -331,7 +331,7 @@ func TestSameOwnerInternalAgentSendExemptsManagedWorkspaceDelegation(t *testing.
 			e.f.mu.Unlock()
 			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 			defer cancel()
-			if ok, _, err := e.s.confirmOutboundTo(ctx, "server", tc.caller, "mac", tc.worker.SessionID, false, "a2a_send", "Delegate work", "summary", nil); !ok || err != nil {
+			if ok, _, err := e.s.outboundGate().ConfirmTo(ctx, "server", tc.caller, "mac", tc.worker.SessionID, false, "a2a_send", "Delegate work", "summary", nil); !ok || err != nil {
 				t.Fatalf("local handoff: %v %v", ok, err)
 			}
 			res, err := e.s.runTool(ctx, "server", tc.caller, "agent_send", standingJSON(t, tc.args))
@@ -361,7 +361,7 @@ func TestSameOwnerInternalAgentSendStillGatesIsolatedAndExternalBoundaries(t *te
 		}
 		e.sessions("mac", healthWorker)
 		e.f.setSessions("mac", healthWorker)
-		if e.s.sameOwnerInternalAgentSend(t.Context(), "server", "lead1", Device{ID: "mac"}, healthWorker) {
+		if e.s.outboundGate().WorkspaceSend(t.Context(), "server", "lead1", "mac", healthWorker.SessionID) {
 			t.Fatal("same-space Redact/Health track must never be exempted")
 		}
 	})
@@ -374,7 +374,7 @@ func TestSameOwnerInternalAgentSendStillGatesIsolatedAndExternalBoundaries(t *te
 		}
 		e.sessions("mac", healthWorker)
 		e.f.setSessions("mac", healthWorker)
-		if e.s.sameOwnerInternalAgentSend(t.Context(), "server", "lead1", Device{ID: "mac"}, healthWorker) {
+		if e.s.outboundGate().WorkspaceSend(t.Context(), "server", "lead1", "mac", healthWorker.SessionID) {
 			t.Fatal("cross-space Redact target must never be exempted")
 		}
 	})
@@ -387,14 +387,14 @@ func TestSameOwnerInternalAgentSendStillGatesIsolatedAndExternalBoundaries(t *te
 		}
 		e.sessions("mac", extWorker)
 		e.f.setSessions("mac", extWorker)
-		if e.s.sameOwnerInternalAgentSend(t.Context(), "server", "lead1", Device{ID: "mac"}, extWorker) {
+		if e.s.outboundGate().WorkspaceSend(t.Context(), "server", "lead1", "mac", extWorker.SessionID) {
 			t.Fatal("external non-Persona runtime target must never be exempted")
 		}
 	})
 
 	t.Run("private just-me turn stays gated", func(t *testing.T) {
-		needsRecordingModule(t) // Just me is the recording module's
 		e := newRouteEnv(t, nil, true)
+		startRecording(e.s) // Just me is the recording module's
 		worker := proto.Session{SessionID: "worker-jm", Cwd: "/code/app", Status: proto.StatusIdle, StartedByPersona: true}
 		e.sessions("mac", worker)
 		e.f.setSessions("mac", worker)
@@ -403,7 +403,7 @@ func TestSameOwnerInternalAgentSendStillGatesIsolatedAndExternalBoundaries(t *te
 		if !e.s.meetingHooks().JustMeNow("server", "lead1") {
 			t.Fatal("fixture did not activate Just me turn")
 		}
-		if e.s.sameOwnerInternalAgentSend(t.Context(), "server", "lead1", Device{ID: "mac"}, worker) {
+		if e.s.outboundGate().WorkspaceSend(t.Context(), "server", "lead1", "mac", worker.SessionID) {
 			t.Fatal("private Just me turn must never be exempted")
 		}
 	})
@@ -416,7 +416,7 @@ func TestSameOwnerInternalAgentSendStillGatesIsolatedAndExternalBoundaries(t *te
 		}
 		e.sessions("mac", otherWorker)
 		e.f.setSessions("mac", otherWorker)
-		if e.s.sameOwnerInternalAgentSend(t.Context(), "server", "lead1", Device{ID: "mac"}, otherWorker) {
+		if e.s.outboundGate().WorkspaceSend(t.Context(), "server", "lead1", "mac", otherWorker.SessionID) {
 			t.Fatal("worker owned by another manager must never be exempted")
 		}
 	})
@@ -428,25 +428,25 @@ func TestSameOwnerInternalAgentSendStillGatesIsolatedAndExternalBoundaries(t *te
 		worker := proto.Session{SessionID: "worker-side", Cwd: "/code/app", Status: proto.StatusIdle, StartedByPersona: true}
 		e.sessions("mac", worker)
 		e.f.setSessions("mac", worker)
-		if e.s.sameOwnerInternalAgentSend(t.Context(), "server", "side-chat", Device{ID: "mac"}, worker) {
-			t.Fatal("non-supervisor side chat must not bypass confirmOutbound")
+		if e.s.outboundGate().WorkspaceSend(t.Context(), "server", "side-chat", "mac", worker.SessionID) {
+			t.Fatal("non-supervisor side chat must not bypass the outbound gate")
 		}
 	})
 
-	t.Run("ownedAgentFollowUp during Just me turn stays gated", func(t *testing.T) {
-		needsRecordingModule(t) // Just me is the recording module's
+	t.Run("OwnFollowUp during Just me turn stays gated", func(t *testing.T) {
 		e := newRouteEnv(t, nil, true)
+		startRecording(e.s) // Just me is the recording module's
 		worker := e.agents[0]
 		e.s.meetingHooks().JustMeSent("server", "lead1")
 		e.s.meetingHooks().JustMeStarted("server", "lead1", true, false)
 		if !e.s.meetingHooks().JustMeNow("server", "lead1") {
 			t.Fatal("fixture did not activate Just me turn")
 		}
-		if e.s.ownedAgentFollowUp(t.Context(), "server", "lead1", Device{ID: "mac"}, worker) {
-			t.Fatal("ownedAgentFollowUp must never bypass confirmOutbound during Just me turn")
+		if e.s.outboundGate().OwnFollowUp(t.Context(), "server", "lead1", "mac", worker.SessionID) {
+			t.Fatal("OwnFollowUp must never bypass the outbound gate during Just me turn")
 		}
-		if e.s.sameOwnerInternalAgentSend(t.Context(), "server", "lead1", Device{ID: "mac"}, worker) {
-			t.Fatal("sameOwnerInternalAgentSend must never bypass confirmOutbound during Just me turn")
+		if e.s.outboundGate().WorkspaceSend(t.Context(), "server", "lead1", "mac", worker.SessionID) {
+			t.Fatal("WorkspaceSend must never bypass the outbound gate during Just me turn")
 		}
 		e.s.noInfoTag = false
 		e.f.fakeModel(t)
@@ -464,7 +464,7 @@ func TestSameOwnerInternalAgentSendStillGatesIsolatedAndExternalBoundaries(t *te
 		}()
 		card, ok := awaitCard(e.s)
 		if !ok || card.ToolName != "agent_send" {
-			t.Fatalf("expected confirmOutbound privacy card during Just me turn, got ok=%v card=%+v", ok, card)
+			t.Fatalf("expected the outbound gate's privacy card during Just me turn, got ok=%v card=%+v", ok, card)
 		}
 		if _, err := e.s.Action(ctx, Action{Op: "answer", InteractionID: card.ID, Answer: json.RawMessage(`{"allow":false}`)}); err != nil {
 			t.Fatal(err)
@@ -509,34 +509,34 @@ func TestSameOwnerInternalAgentSendStillGatesIsolatedAndExternalBoundaries(t *te
 		e.s.todos.activeBySession[[2]string{"mac", worker.SessionID}] = "todo_from_health"
 		e.s.todos.mu.Unlock()
 
-		if e.s.sameOwnerInternalAgentSend(t.Context(), "server", "lead1", Device{ID: "mac"}, worker) {
-			t.Fatal("worker linked to Health-originated task must not bypass confirmOutbound via sameOwnerInternalAgentSend")
+		if e.s.outboundGate().WorkspaceSend(t.Context(), "server", "lead1", "mac", worker.SessionID) {
+			t.Fatal("worker linked to Health-originated task must not bypass the outbound gate via WorkspaceSend")
 		}
-		if e.s.ownedAgentFollowUp(t.Context(), "server", "lead1", Device{ID: "mac"}, worker) {
-			t.Fatal("worker linked to Health-originated task must not bypass confirmOutbound via ownedAgentFollowUp")
+		if e.s.outboundGate().OwnFollowUp(t.Context(), "server", "lead1", "mac", worker.SessionID) {
+			t.Fatal("worker linked to Health-originated task must not bypass the outbound gate via OwnFollowUp")
 		}
 	})
 
 	t.Run("outward reader, noted Health space, and spoofed home machine stay gated", func(t *testing.T) {
 		e := newRouteEnv(t, nil, true)
 		worker := e.agents[0]
-		if e.s.sameOwnerInternalAgentSend(withOutwardReader(t.Context()), "server", "lead1", Device{ID: "mac"}, worker) {
-			t.Fatal("outwardReader context must never bypass confirmOutbound")
+		if e.s.outboundGate().WorkspaceSend(withOutwardReader(t.Context()), "server", "lead1", "mac", worker.SessionID) {
+			t.Fatal("outwardReader context must never bypass the outbound gate")
 		}
-		if e.s.ownedAgentFollowUp(withOutwardReader(t.Context()), "server", "lead1", Device{ID: "mac"}, worker) {
-			t.Fatal("ownedAgentFollowUp with outwardReader context must never bypass confirmOutbound")
+		if e.s.outboundGate().OwnFollowUp(withOutwardReader(t.Context()), "server", "lead1", "mac", worker.SessionID) {
+			t.Fatal("OwnFollowUp with outwardReader context must never bypass the outbound gate")
 		}
-		if e.s.sameOwnerInternalAgentSend(t.Context(), "rogue-box", "lead1", Device{ID: "mac"}, worker) {
-			t.Fatal("spoofed home machine must never bypass confirmOutbound")
+		if e.s.outboundGate().WorkspaceSend(t.Context(), "rogue-box", "lead1", "mac", worker.SessionID) {
+			t.Fatal("spoofed home machine must never bypass the outbound gate")
 		}
 		e.s.noteConversationSpaces(t.Context(), []db.ConversationSpace{
 			{MachineID: "mac", SessionID: worker.SessionID, Space: SpaceHealth},
 		})
-		if e.s.sameOwnerInternalAgentSend(t.Context(), "server", "lead1", Device{ID: "mac"}, worker) {
-			t.Fatal("noted Health space target must never bypass confirmOutbound")
+		if e.s.outboundGate().WorkspaceSend(t.Context(), "server", "lead1", "mac", worker.SessionID) {
+			t.Fatal("noted Health space target must never bypass the outbound gate")
 		}
-		if e.s.ownedAgentFollowUp(t.Context(), "server", "lead1", Device{ID: "mac"}, worker) {
-			t.Fatal("ownedAgentFollowUp to noted Health space target must never bypass confirmOutbound")
+		if e.s.outboundGate().OwnFollowUp(t.Context(), "server", "lead1", "mac", worker.SessionID) {
+			t.Fatal("OwnFollowUp to noted Health space target must never bypass the outbound gate")
 		}
 	})
 }
