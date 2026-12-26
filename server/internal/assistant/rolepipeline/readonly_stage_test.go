@@ -123,6 +123,16 @@ func TestReviewThatCouldNotStartSaysWhy(t *testing.T) {
 			return HandoffStage(t.Context(), h, "t1", p, 2)
 		}
 	}
+	// the computer answers only once the stage is on its way there
+	delivered := func(session assistantwire.RolePipelineSessionID) func(h *reviewStartHost, p *assistantwire.RolePipeline) error {
+		return func(h *reviewStartHost, p *assistantwire.RolePipeline) error {
+			if err := PrepareDelivery(p, assistantwire.RolePipelineStageSession{StageIndex: 2, MachineID: "box", ReadOnly: true}, "", time.Now()); err != nil {
+				t.Fatal(err)
+			}
+			h.pipeline = p
+			return errors.Join(refused, FinishDelivery(t.Context(), h.Delivery("t1"), p.Delivery, session, "", fmt.Errorf("start: %w", refused), time.Now()))
+		}
+	}
 	for _, tc := range []struct {
 		name, want, kind string
 		status           int
@@ -135,6 +145,8 @@ func TestReviewThatCouldNotStartSaysWhy(t *testing.T) {
 		{"its launcher is over its limit", needsYou, "start_refused", 503, false, start(&assistantwire.LaunchRefusalError{Code: assistantwire.LaunchFailChannelUnavailable, Message: "over its limit"})},
 		{"a failure that may pass", needsYou, "start_refused", 503, false, start(errors.New("dial /secret/path: timeout"))},
 		{"another Agent refusal", needsYou, "start_refused", 503, false, start(&rpc.Error{Code: "adapter_busy", Message: "busy"})},
+		{"the computer refuses it as it starts", "the Agent chosen for @review cannot be held to read-only", "start_refused", 0, true, delivered("")},
+		{"an Agent that started is refused", needsYou, assistantwire.RolePipelineAgentNotTaken, 0, false, delivered("s_new")},
 		{"the reviewer reports it", needsYou, "", 0, false, func(h *reviewStartHost, _ *assistantwire.RolePipeline) error {
 			_, _, err := h.ApplyReceipt(t.Context(), "t1", assistantwire.RolePipelineReceipt{StageIndex: 2, Kind: assistantwire.RoleReceiptBlocked, Summary: refused.Message}, 0, time.Now())
 			return errors.Join(err, errors.New("reported"))
