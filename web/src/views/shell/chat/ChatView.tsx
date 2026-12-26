@@ -59,7 +59,7 @@ import { lazyPage } from "../../../lib/lazy-page";
 import { acceptOutgoing, canRecoverEdgeAuthToDraft, claimedLines, degradePendingToUnconfirmed, discardOutbox, FAILED_RETENTION_MS, forgetOutgoing, inSendOrder, isFastSettleCommand, keepFailed, keepInChat, keepOutgoing, noteWritten, outboxEntry, outboxKey, outboxSent, outboxWentIn, outboxWhileLoading, placeFailed, pruneOutboxBefore, registerOutboxRecheck, relayNotice, restoreOutbox, retryCompactionWaiters, retryOutbox, SENT_GRACE_MS, settleOutbox, standsInChat, takeFromChat, type DeliveryReply } from "../../../lib/outbox";
 import { effectiveRequestedModel } from "../../../lib/model-change";
 import { apiOp } from "../../../lib/ops";
-import { beginMessageSend, markMessageQueued, messageOpen, messageWentIn, observeMessageItems, resumeMessageHandoff, settleMessageEcho, settleMessageWithdrawn, useMessageFeedback, useMessageFeedbackDelivered, useMessageFeedbackFlightId } from "../../../lib/message-send";
+import { beginMessageSend, markMessageQueued, messageFeedback, messageOpen, messageWentIn, observeMessageItems, resumeMessageHandoff, settleMessageEcho, settleMessageWithdrawn, useMessageFeedback, useMessageFeedbackDelivered, useMessageFeedbackFlightId } from "../../../lib/message-send";
 import { claimRestore, noteOwnSend, ownSend, withdrawnOwnSend } from "../../../lib/own-sends";
 import { conversationKey, pickedLauncher, pickedModel, usePickedLauncher, usePickedModel } from "../../../lib/assistant-chat";
 import { splitSkillDraft } from "../../../lib/skill-mentions";
@@ -1108,6 +1108,15 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     () => partitionPendingForRender(pending, ownQueued, state, withdrawnQueuedIds),
     [pending, ownQueued, state, withdrawnQueuedIds],
   );
+  // Sends are serialized. If the oldest queue POST is still open when its feedback times out,
+  // the socket replay may be missing too. Check the newest page without retrying the write.
+  const postingId = sendingQueue.find((p) => p.posting)?.id;
+  const postingFeedback = useMessageFeedback(mid, sid, postingId ?? "");
+  useEffect(() => {
+    if (!postingId || postingFeedback !== "unknown") return;
+    const resolved = () => !messageOpen(mid, sid, postingId) || messageFeedback(mid, sid, postingId) !== "unknown";
+    live.catchUp?.(resolved, { canRead: () => !resolved() });
+  }, [mid, sid, postingId, postingFeedback, live.catchUp]);
   const waitingInputs = session?.capabilities?.queue_withdraw;
   const optimisticQueue = useMemo(
     () => withWaitingInputs(sendingQueue, waitingInputs, new Set([...pending, ...outbox].map((p) => p.id).concat(takenBack))),
@@ -1620,7 +1629,11 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     ...taggedSeen(live.items),
   ], [segs, live.items]);
   // Only the hub's tie finds one that waits to go again, or whose answer this page no longer hears.
-  const sentOf = (p: Pending): Sent => ({ ...pendingSent(p), idOnly: Boolean(p.waits || (p.posting && !p.queueAccepted && !messageOpen(mid, sid, p.id))) });
+  const sentOf = (p: Pending): Sent => {
+    const unanswered = p.posting && !p.queueAccepted;
+    const needsId = unanswered && (!messageOpen(mid, sid, p.id) || messageFeedback(mid, sid, p.id) === "unknown");
+    return { ...pendingSent(p), idOnly: Boolean(p.waits || needsId) };
+  };
   const composerSent = () => pending.map(sentOf);
   useEffect(() => {
     // what a reload interrupted, once the hub's first page can tell what went in (a cached page cannot),
