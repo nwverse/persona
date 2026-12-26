@@ -5,8 +5,10 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -252,4 +254,118 @@ func CleanLauncherModels(in []proto.AgentModel, maxModels, maxText int, clip fun
 		models = append(models, m)
 	}
 	return models
+}
+
+// CLIMark is written into every connector wrapper on the assistant's PATH so stale wrappers can be removed
+// without touching plugin gate commands.
+const CLIMark = "# a connector's command line, on the assistant's PATH while it is signed in (node/clicall.go)"
+
+// WriteCLIs writes the signed-in connectors' command wrappers into bin and removes wrappers whose connector is gone.
+func WriteCLIs(bin, nodeBin string, clis map[string]string, shellQuote func(string) string) {
+	want := map[string]string{}
+	for name, id := range clis {
+		want[name] = "#!/bin/sh\n" + CLIMark + "\nexec " + shellQuote(nodeBin) + " tool --cli " + shellQuote(id) + " \"$@\"\n"
+	}
+	entries, _ := os.ReadDir(bin)
+	for _, e := range entries {
+		if _, keep := want[e.Name()]; keep {
+			continue
+		}
+		p := filepath.Join(bin, e.Name())
+		if b, err := os.ReadFile(p); err == nil && (strings.Contains(string(b), CLIMark) || strings.Contains(string(b), "Telegram through the hub")) {
+			_ = os.Remove(p)
+		}
+	}
+	if len(want) == 0 {
+		return
+	}
+	_ = os.MkdirAll(bin, 0o755)
+	for name, wrapper := range want {
+		p := filepath.Join(bin, name)
+		if cur, err := os.ReadFile(p); err == nil && string(cur) == wrapper {
+			continue
+		}
+		_ = os.WriteFile(p, []byte(wrapper), 0o755)
+	}
+}
+
+// UnheldBackgroundEndTimes collects shell/monitor background tasks of a resting runtime session that are no longer
+// held by the runtime, mapped to their last sign of life.
+func UnheldBackgroundEndTimes(s *proto.Session, held []string, at time.Time, lastOutput func([]proto.BackgroundTask) time.Time) map[proto.BackgroundTaskID]time.Time {
+	if s.Status == proto.StatusWorking || s.Status == proto.StatusBlocked || len(s.Background) == 0 {
+		return nil
+	}
+	gone := map[proto.BackgroundTaskID]time.Time{}
+	for _, t := range s.Background {
+		if t.ID == "" || t.Kind != proto.BackgroundTaskKindShell && t.Kind != proto.BackgroundTaskKindMonitor ||
+			slices.Contains(held, string(t.ID)) {
+			continue
+		}
+		end := at
+		if !t.StartedAt.IsZero() && end.Before(t.StartedAt) {
+			end = t.StartedAt
+		}
+		if out := lastOutput([]proto.BackgroundTask{t}); out.After(end) {
+			end = out
+		}
+		gone[t.ID] = end
+	}
+	return gone
+}
+
+// MergeUniqueBackground appends entries from extra whose IDs are not already present in base.
+func MergeUniqueBackground(base, extra []proto.BackgroundTask) []proto.BackgroundTask {
+	seen := make(map[proto.BackgroundTaskID]bool, len(base)+len(extra))
+	for _, task := range base {
+		seen[task.ID] = true
+	}
+	for _, task := range extra {
+		if !seen[task.ID] {
+			base = append(base, task)
+			seen[task.ID] = true
+		}
+	}
+	return base
+}
+
+// Lineage returns pid and its ancestors, nearest first, up to limit entries (stopping at init/errors/cycles).
+func Lineage(pid, limit int, parent func(int) (int, error)) []int {
+	var out []int
+	for range limit {
+		out = append(out, pid)
+		next, err := parent(pid)
+		if err != nil || next <= 1 || next == pid {
+			break
+		}
+		pid = next
+	}
+	return out
+}
+
+// OutermostEnv returns key from the ancestor closest to the root in line.
+func OutermostEnv(line []int, key string, envOf func(int) map[string]string) string {
+	for i := len(line) - 1; i >= 0; i-- {
+		if v := envOf(line[i])[key]; v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// FirstMapMatch returns the first value in m matching an element of pids.
+func FirstMapMatch(pids []int, m map[int]string) (string, bool) {
+	for _, p := range pids {
+		if id, ok := m[p]; ok {
+			return id, true
+		}
+	}
+	return "", false
+}
+
+// StrictDescendant reports whether pid strictly descends from ancestor within limit hops.
+func StrictDescendant(pid, ancestor, limit int, parent func(int) (int, error)) bool {
+	if pid <= 1 || ancestor <= 1 || pid == ancestor {
+		return false
+	}
+	return slices.Contains(Lineage(pid, limit, parent)[1:], ancestor)
 }

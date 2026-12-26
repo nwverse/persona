@@ -1,6 +1,7 @@
 package node
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -16,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantskills"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/nodecmd/localrpc"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/osproc"
@@ -93,35 +95,17 @@ func (n *Node) assistantProcessInLine(line []int, parent func(int) (int, error))
 	return "", nil, false
 }
 
-// assistantIn is the assistant conversation whose process is one of pids, the first one found.
 func assistantIn(pids []int, roots map[int]string) (string, bool) {
-	for _, p := range pids {
-		if id, ok := roots[p]; ok {
-			return id, true
-		}
-	}
-	return "", false
+	return runtimeextras.FirstMapMatch(pids, roots)
 }
 
 func strictDescendant(pid, ancestor int, parent func(int) (int, error)) bool {
-	if pid <= 1 || ancestor <= 1 || pid == ancestor {
-		return false
-	}
-	return slices.Contains(lineage(pid, parent)[1:], ancestor)
+	return runtimeextras.StrictDescendant(pid, ancestor, ancestorsMost, parent)
 }
 
 // lineage is pid and its ancestors, nearest first, as far as parent tells: up to ancestorsMost, init not included.
 func lineage(pid int, parent func(int) (int, error)) []int {
-	var out []int
-	for range ancestorsMost {
-		out = append(out, pid)
-		next, err := parent(pid)
-		if err != nil || next <= 1 || next == pid {
-			break
-		}
-		pid = next
-	}
-	return out
+	return runtimeextras.Lineage(pid, ancestorsMost, parent)
 }
 
 // nodeLineage is this node's process and its ancestors (a variable for tests, whose runtimes run in the node's
@@ -609,28 +593,7 @@ func (n *Node) cliCall(ctx context.Context, c net.Conn, req sockRequest) proto.T
 				if auth.sessionID == "" {
 					return proto.ErrorResult(proto.ToolErrorUnavailable, auth.refusalMsg, 0)
 				}
-				if n.peer == nil {
-					return proto.ErrorResult(proto.ToolErrorUnavailable, "Persona hub error: not connected", 0)
-				}
-				var res proto.ToolResult
-				isGuest, _, guestKind, guestTools, _ := n.guestSessionInfo(auth.sessionID, n.mcpCallerCwd(c, auth.sessionID))
-				if isGuest && (checkGuestToolsForKind(guestKind, guestTools) != nil || !slices.Contains(guestTools, req.Name)) {
-					return toolVisibilityDenied()
-				}
-				mcpSID := auth.sessionID
-				if isGuest {
-					mcpSID = n.guestMCPSessionID(auth.sessionID)
-				}
-				params := map[string]any{"name": req.Name, "args": req.Args, "session_id": mcpSID,
-					"assistant": false, "guest": isGuest}
-				n.putMCPCallerCwd(c, params, auth.sessionID)
-				n.putSourcePermission(c, params, auth.sessionID, req.Name, req.Args)
-				tvOwner := n.captureToolViewOwner(auth.sessionID)
-				if err := n.peer.Call(ctx, "mcp.call", params, &res); err != nil {
-					return proto.ErrorResult(proto.ToolErrorUnavailable, "Persona hub error: "+err.Error(), 0)
-				}
-				n.stripToolViewsForOwner(tvOwner, req.Name, &res)
-				return res
+				return n.callCLISession(ctx, c, req, auth.sessionID, false, false, true)
 			}
 		}
 	}
@@ -641,7 +604,7 @@ func (n *Node) cliCall(ctx context.Context, c net.Conn, req sockRequest) proto.T
 			// worker can never spoof another pane or Codex thread via request parameters. Non-A2A agent
 			// callerTools (task_plan, todo_decisions, …) stay unrouted here so they hit the assistant
 			// refusal below (#12096) instead of borrowing a forged pane.
-			if assistantwire.IsA2ATool(req.Name) || req.Name == assistantwire.ExpandEventTool || req.Name == assistantwire.AgentCommunicationTool || req.Name == "secret_store" || isOnePasswordReadTool(req.Name) || req.Name == assistantwire.ArtifactToolName || strings.HasPrefix(req.Name, "resource_") {
+			if isVerifiedCLITool(req.Name) {
 				session, assistant = n.a2aCaller(ctx, c, req, "")
 				if session == "" {
 					return proto.ErrorResult(proto.ToolErrorUnavailable, verifiedSessionRequiredMsg(req.Name), 0)
@@ -652,7 +615,7 @@ func (n *Node) cliCall(ctx context.Context, c net.Conn, req sockRequest) proto.T
 			}
 		} else {
 			session = n.cliAgentCaller(req)
-			if assistantwire.IsA2ATool(req.Name) || req.Name == assistantwire.ExpandEventTool || req.Name == assistantwire.AgentCommunicationTool || req.Name == "secret_store" || isOnePasswordReadTool(req.Name) || req.Name == assistantwire.ArtifactToolName || strings.HasPrefix(req.Name, "resource_") {
+			if isVerifiedCLITool(req.Name) {
 				claimed := req.SessionID
 				if claimed == "" && req.CodexThreadID != "" {
 					claimed = session
@@ -661,9 +624,10 @@ func (n *Node) cliCall(ctx context.Context, c net.Conn, req sockRequest) proto.T
 				if session == "" {
 					return proto.ErrorResult(proto.ToolErrorUnavailable, verifiedSessionRequiredMsg(req.Name), 0)
 				}
-			} else if session == "" && c != nil {
-				if pid, err := peerPID(c); err == nil {
-					line := lineage(pid, parentPID)
+			} else if line := n.peerLineage(c); len(line) > 0 {
+				if t3, inT3 := n.t3codeCodexCaller(line, parentPID, req); inT3 {
+					session = t3
+				} else if session == "" {
 					var inRuntime bool
 					if session, inRuntime = n.runtimeAgentCaller(line, req, ""); !inRuntime {
 						session = n.runtimeClaudeCaller(line, req.Name == "report_to_supervisor" && req.CodexThreadID == "" && req.SessionID == "")
@@ -672,40 +636,7 @@ func (n *Node) cliCall(ctx context.Context, c net.Conn, req sockRequest) proto.T
 			}
 		}
 		if session != "" {
-			if n.peer == nil {
-				return proto.ErrorResult(proto.ToolErrorUnavailable, "Persona hub error: not connected", 0)
-			}
-			if err := n.awaitStateLoaded(ctx); err != nil {
-				return toolVisibilityDenied()
-			}
-			var res proto.ToolResult
-			isGuest, _, guestKind, guestTools, _ := n.guestSessionInfo(session, n.mcpCallerCwd(c, session))
-			paneGuest := !isAsstCaller && req.SessionID == "" && req.Pane != "" && session == n.paneCaller(req.Pane)
-			if isGuest && ((!isAsstCaller && !paneGuest) || checkGuestToolsForKind(guestKind, guestTools) != nil || !slices.Contains(guestTools, req.Name)) {
-				return toolVisibilityDenied()
-			}
-			mcpSID := session
-			if isGuest {
-				mcpSID = n.guestMCPSessionID(session)
-			}
-			params := assistantwire.LocalToolCallParams(req.Name, req.Args, mcpSID, assistant, isGuest)
-			if assistantwire.IsResourceLaneTool(req.Name) {
-				params["verified_lane_caller"] = true
-			}
-			if req.Name == assistantwire.ExpandEventTool {
-				params["verified_event_caller"] = true
-			}
-			n.putMCPCallerCwd(c, params, session)
-			n.putSourcePermission(c, params, session, req.Name, req.Args)
-			if origin := n.assistantOrigin(session); origin != "" {
-				params["origin"] = origin
-			}
-			tvOwner := n.captureToolViewOwner(session)
-			if err := n.peer.Call(ctx, "mcp.call", params, &res); err != nil {
-				return proto.ErrorResult(proto.ToolErrorUnavailable, "Persona hub error: "+err.Error(), 0)
-			}
-			n.stripToolViewsForOwner(tvOwner, req.Name, &res)
-			return res
+			return n.callCLISession(ctx, c, req, session, assistant, isAsstCaller, false)
 		}
 		if req.Name == "task_spawn" {
 			return proto.ErrorResult(proto.ToolErrorUnavailable, "task_spawn is not available: no Agent session is known for this pane or Codex thread", 0)
@@ -811,6 +742,12 @@ func (n *Node) a2aAgentCallerCtx(ctx context.Context, pid int, parent func(int) 
 			// never fall back to a stale pane belonging to another session.
 			return n.verifiedCodexPaneCaller(ctx, line, req.Pane, req.CodexThreadID, claimed)
 		}
+		if id, inT3 := n.t3codeCodexThreadOf(thread, line, parent); inT3 {
+			if id != "" && (claimed == "" || claimed == id || n.codexSessionMatchesThread(claimed, thread)) {
+				return id
+			}
+			return ""
+		}
 		if id := n.taskCodexCaller(thread); id != "" {
 			if (claimed == "" || claimed == id) && !n.isAssistantSession(id) {
 				return id
@@ -879,16 +816,83 @@ func (n *Node) runtimeClaudeCaller(line []int, allowOutside bool) string {
 	return ""
 }
 
-// outermostCodexThread returns the CODEX_THREAD_ID carried by the ancestor closest to the root
-// in line (empty when none carries one). Taking the outermost binding prevents a child command
-// inside a Codex shell from overriding CODEX_THREAD_ID to impersonate another thread.
+// outermostCodexThread returns the CODEX_THREAD_ID carried by the ancestor closest to the root in line.
 func outermostCodexThread(line []int) string {
-	for i := len(line) - 1; i >= 0; i-- {
-		if t := paneEnvOfPID(line[i])["CODEX_THREAD_ID"]; t != "" {
-			return t
+	return runtimeextras.OutermostEnv(line, "CODEX_THREAD_ID", paneEnvOfPID)
+}
+
+func isVerifiedCLITool(name string) bool {
+	return assistantwire.IsA2ATool(name) || name == assistantwire.ExpandEventTool || name == assistantwire.AgentCommunicationTool || name == "secret_store" || isOnePasswordReadTool(name) || name == assistantwire.ArtifactToolName || strings.HasPrefix(name, "resource_")
+}
+
+func (n *Node) callCLISession(ctx context.Context, c net.Conn, req sockRequest, session string, assistant, isAsstCaller, desktop bool) proto.ToolResult {
+	if n.peer == nil {
+		return proto.ErrorResult(proto.ToolErrorUnavailable, "Persona hub error: not connected", 0)
+	}
+	if !desktop {
+		if err := n.awaitStateLoaded(ctx); err != nil {
+			return toolVisibilityDenied()
 		}
 	}
-	return ""
+	var res proto.ToolResult
+	isGuest, _, guestKind, guestTools, _ := n.guestSessionInfo(session, n.mcpCallerCwd(c, session))
+	paneGuest := !desktop && !isAsstCaller && req.SessionID == "" && req.Pane != "" && session == n.paneCaller(req.Pane)
+	if isGuest && ((!desktop && !isAsstCaller && !paneGuest) || checkGuestToolsForKind(guestKind, guestTools) != nil || !slices.Contains(guestTools, req.Name)) {
+		return toolVisibilityDenied()
+	}
+	mcpSID := session
+	if isGuest {
+		mcpSID = n.guestMCPSessionID(session)
+	}
+	params := assistantwire.LocalToolCallParams(req.Name, req.Args, mcpSID, assistant, isGuest)
+	if !desktop {
+		if assistantwire.IsResourceLaneTool(req.Name) {
+			params["verified_lane_caller"] = true
+		}
+		if req.Name == assistantwire.ExpandEventTool {
+			params["verified_event_caller"] = true
+		}
+	}
+	n.putMCPCallerCwd(c, params, session)
+	n.putSourcePermission(c, params, session, req.Name, req.Args)
+	if !desktop {
+		if origin := n.assistantOrigin(session); origin != "" {
+			params["origin"] = origin
+		}
+	}
+	tvOwner := n.captureToolViewOwner(session)
+	if err := n.peer.Call(ctx, "mcp.call", params, &res); err != nil {
+		return proto.ErrorResult(proto.ToolErrorUnavailable, "Persona hub error: "+err.Error(), 0)
+	}
+	n.stripToolViewsForOwner(tvOwner, req.Name, &res)
+	return res
+}
+
+func (n *Node) t3codeCodexCaller(line []int, parent func(int) (int, error), req sockRequest) (string, bool) {
+	return n.t3codeCodexCallerIn(line, parent, req, false)
+}
+
+func (n *Node) t3codeCodexCallerIn(line []int, parent func(int) (int, error), req sockRequest, allowReqThread bool) (string, bool) {
+	envThread := outermostCodexThread(line)
+	if envThread == "" && req.CodexThreadID == "" {
+		return "", false
+	}
+	thread := cmp.Or(envThread, map[bool]string{true: req.CodexThreadID}[allowReqThread])
+	if thread == "" || (envThread != "" && req.CodexThreadID != "" && envThread != req.CodexThreadID) {
+		_, inT3 := n.t3codeCodexThreadOf("", line, parent)
+		return "", inT3
+	}
+	return n.t3codeCodexThreadOf(thread, line, parent)
+}
+
+func (n *Node) peerLineage(c net.Conn) []int {
+	if c == nil {
+		return nil
+	}
+	if pid, err := peerPID(c); err == nil {
+		return lineage(pid, parentPID)
+	}
+	return nil
 }
 
 // codexSessionMatchesThread reports whether public session id represents raw Codex thread.
@@ -1321,38 +1325,8 @@ func (n *Node) assistantBin(cwd string) string {
 	return filepath.Join(n.dir, "assistant-bins", fmt.Sprintf("%x", sha256.Sum256([]byte(key))))
 }
 
-// cliMark is in every command line the node writes on the assistant's PATH: one it wrote and no longer has a
-// connector for goes, other files there (a plugin's gate commands) stay.
-const cliMark = "# a connector's command line, on the assistant's PATH while it is signed in (node/clicall.go)"
-
 // writeCLIs puts the signed-in connectors' command lines on the assistant's PATH (personad tool --cli <id>) and takes
-// away those whose connector is not, and the built-in Telegram's tg (personad tg) it wrote before Telegram became an
-// extension (#1704).
+// away those whose connector is not, and the built-in Telegram's tg (personad tg) (#1704).
 func (n *Node) writeCLIs(cwd string, clis map[string]string) {
-	bin := n.assistantBin(cwd)
-	want := map[string]string{}
-	for name, id := range clis {
-		want[name] = "#!/bin/sh\n" + cliMark + "\nexec " + shellQuote(n.bin) + " tool --cli " + shellQuote(id) + " \"$@\"\n"
-	}
-	entries, _ := os.ReadDir(bin)
-	for _, e := range entries {
-		if _, keep := want[e.Name()]; keep {
-			continue
-		}
-		p := filepath.Join(bin, e.Name())
-		if b, err := os.ReadFile(p); err == nil && (strings.Contains(string(b), cliMark) || strings.Contains(string(b), "Telegram through the hub")) {
-			_ = os.Remove(p)
-		}
-	}
-	if len(want) == 0 {
-		return
-	}
-	_ = os.MkdirAll(bin, 0o755)
-	for name, wrapper := range want {
-		p := filepath.Join(bin, name)
-		if cur, err := os.ReadFile(p); err == nil && string(cur) == wrapper {
-			continue
-		}
-		_ = os.WriteFile(p, []byte(wrapper), 0o755)
-	}
+	runtimeextras.WriteCLIs(n.assistantBin(cwd), n.bin, clis, shellQuote)
 }
