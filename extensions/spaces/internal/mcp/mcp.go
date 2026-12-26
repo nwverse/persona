@@ -24,7 +24,7 @@ import (
 const (
 	protocolVersion = "2025-06-18"
 	serverName      = "spaces"
-	serverVersion   = "0.6.0" // equal to the manifest version; TestServerVersionMatchesManifest holds it there
+	serverVersion   = "0.7.0" // equal to the manifest version; TestServerVersionMatchesManifest holds it there
 )
 
 // JSON-RPC 2.0 error codes.
@@ -52,6 +52,7 @@ var destructive = map[string]bool{
 	"space_write": true, "type_write": true, "entity_write": true, "delete": true,
 	"trip_setup": true, "trip_shift": true,
 	"trip_import_apply": true, "trip_restore_booking": true,
+	"trip_split_apply": true,
 }
 
 // table is the one list of tools. The manifest allows exactly the read-only ones.
@@ -88,6 +89,12 @@ var table = []Tool{
 		About: "List canceled plans still recoverable in Spaces. Their recorded costs are currently excluded from this trip."},
 	{Name: "trip_restore_booking", Input: restoreBookingInput, Run: runRestoreBooking,
 		About: "After owner confirmation restore a canceled local plan and its cost from trip_canceled. This does not rebook a reservation."},
+	{Name: "trip_expenses", Read: true, Input: expensesInput, Run: runExpenses,
+		About: "Read one enabled trip's group cost ledger, allocation coverage and a page of plans. Use member numbers from the group. Positive net means money to receive. Only give repayment suggestions when ready. Keep names and amounts private."},
+	{Name: "trip_split_preview", Read: true, Input: func() map[string]any { return splitInput(false) }, Run: runSplitPreview,
+		About: "Preview group setup, plan allocations, one reimbursement or correction, or visibility in Costs. Explain affected prices, travelers and balances in the owner's language. Nothing is saved. Never infer a payment was made."},
+	{Name: "trip_split_apply", Input: func() map[string]any { return splitInput(true) }, Run: runSplitApply,
+		About: "After owner approval save the exact trip_split_preview change to Spaces. This only updates trip records. No payment is sent. On a lost reply read trip_expenses before proposing another change."},
 }
 
 // Tools returns the tools in the order the server lists them.
@@ -683,7 +690,7 @@ func entityOf(sp *kernel.Space, w *kernel.World, e *kernel.Entity) entityOut {
 		out.Phase = string(w.Phase(e))
 		out.Moves = append(out.Moves, t.Moves(e.Status)...)
 		for _, p := range t.Props {
-			if travel.InternalCalendarValue(t, p.Key) {
+			if travel.InternalCalendarValue(t, p.Key) || travel.LedgerField(sp, t, p.Key) {
 				continue
 			}
 			if v := w.Value(e, p.Key); v != nil {
@@ -1026,7 +1033,7 @@ func writeEntity(b *kernel.Base, space string, in kernel.EntityInput, now time.T
 		if in.Values, err = relatedValues(sp, t, in.Values); err != nil {
 			return nil, nil, err
 		}
-		if err := travel.ManualValues(t, original, in.Values); err != nil {
+		if err := travel.ManualValues(sp, t, original, in.Values); err != nil {
 			return nil, nil, err
 		}
 	}

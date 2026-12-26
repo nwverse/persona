@@ -274,6 +274,50 @@ test('the live screen follows module.screen-share, and an older hub without modu
   assert.equal(client.screenShareModuleAllowed(), true);
 });
 
+test('the live screen follows the default assistant\'s running modules when only the roster changes', async () => {
+  const on = ['modules', 'module.mail', SCREEN_SHARE_MODULE_FEATURE], off = ['modules', 'module.mail'];
+  const setup = hello => {
+    const client = createClient();
+    client.demo = false; client.connected = true; client.ready = true;
+    client.profile.id = 'sample-hub'; client.profile.manager = 'shown';
+    client.features = hello; client.rememberedHubModules = extractPublishedModules(hello);
+    let fail = false, rows = [];
+    client.repository = { transport: { hello() {}, close() {} }, close() {}, async list(_path, _key, kind, _all, onRoster) {
+      if (fail) throw new Error('offline');
+      onRoster?.({ default: 'main' });
+      return rows.map(row => ResourceRow.from(row, kind));
+    } };
+    return { client, async roster(main, shown = on) {
+      rows = [{ id: 'main', default: true, ...main }, { id: 'shown', online: true, module_features: shown }];
+      await client.refreshManagerRoster();
+      return client.screenShareModuleAllowed();
+    }, async failedRead() { fail = true; await client.refreshManagerRoster(); fail = false; return client.screenShareModuleAllowed(); } };
+  };
+  const running = module_features => ({ online: true, module_features });
+
+  // The hello says on for the whole connection. The hub fills it from the default assistant, so the roster is read
+  // for that one too, never for the assistant shown.
+  const a = setup(on);
+  assert.equal(await a.roster(running(on), off), true);
+  assert.equal(await a.roster(running(off), on), false, 'switched off without a new hello');
+  assert.equal(a.client.mailModuleAllowed(), true);
+  assert.equal(await a.failedRead(), false, 'a failed read keeps the last answer');
+  assert.equal(await a.roster({ online: false }), false, 'a restart does not bring it back for a moment');
+  assert.equal(await a.roster(running(on)), true, 'switched on again without a new hello');
+
+  // Connected while it was off, then switched on: the old hello must not end a screen while the assistant restarts.
+  const b = setup(off);
+  assert.equal(await b.roster(running(on)), true);
+  assert.equal(await b.failedRead(), true);
+  assert.equal(await b.roster({ online: false }), true, 'offline is not switched off');
+
+  // An older hub lists no module_features: the hello decides, as before.
+  for (const [hello, want] of [[on, true], [off, false], [['ws_notify'], true]]) {
+    assert.equal(await setup(hello).roster({ online: true }, undefined), want);
+    assert.equal(await setup(hello).roster({ online: false }, undefined), want);
+  }
+});
+
 test('HubModules constants and module flag checks align with iOS HubModules.allows', () => {
   assert.equal(HUB_MODULES_MARKER, 'modules');
   assert.equal(HUB_MODULE_PREFIX, 'module.');

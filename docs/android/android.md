@@ -484,10 +484,14 @@ does on its own), so that one is a tap away and says what it needs. The web's si
 same rows (docs/protocol/protocol.md "Personal Agent source status", `bot`).
 
 - **Where**: on top of the Agents list, under Needs you and above Pinned and the computers, on the phone's page, in the
-  separate list and in the merged sidebar. It ships hidden, as every new entry (`docs/architecture/core-ui-governance.md`):
-  **Settings › Appearance › Interface layout › Other pages › Agents › Agents list › Bots › Show**, once for phones and once
-  for wide windows, stored on the hub (`core/agents.directory-bots`, `SecondaryAction.DirectoryBots`, Android only; Show
-  or Hide, since it has a place of its own). A hub that does not know the entry yet keeps it hidden.
+  separate list and in the merged sidebar.
+- **When it is shown (#42489)**: while one of the computers lists a bot's chat among its Agents, so for people who have bots
+  and use their engine in Persona, with nothing to set up. The hub decides it in the answer the app reads when it connects
+  (docs/protocol/protocol.md "Optional UI placements"); without a bot, and on a hub before #42489, it is hidden. **Settings ›
+  Appearance › Interface layout › Other pages › Agents › Agents list › Bots** says what holds now, and Show or Hide there wins
+  over that default from then on, once for phones and once for wide windows, stored on the hub
+  (`core/agents.directory-bots`, `SecondaryAction.DirectoryBots`, Android only; no More and no order, since it has a place of
+  its own). Restore goes back to the default.
 - **Rows** (`AgentsBots.kt`, drawn by `AgentBotRow`): the bot's letter on its own hue with its agent's mark, its name, and
   one line of what matters now: the question it asks (else Needs you), Working, Paused, Offline when its computer is out of
   reach, or its newest words (else what it is for). At the end how many of its items need the user, else when it was last
@@ -510,7 +514,7 @@ same rows (docs/protocol/protocol.md "Personal Agent source status", `bot`).
   runs stay folded under the Home Chat rather than unfolding.
   Until the bots are loaded, or when a bot has no row in the section (its computer is filtered out, a search matches its
   chat words instead of its name, History, or the Agent console's Running view), its chat stays reachable in the list. While
-  the Bots section is hidden (the default), or whenever a bot session remains in the list (including non-home bot chats and
+  the Bots section is hidden, or whenever a bot session remains in the list (including non-home bot chats and
   search results, and in the Forward sheet), its row draws a neutral **Bot** tag (`JTag` with decorative
   `PersonaIcons.personalAgents`, localized in `en`, `zh-Hans`, `ja`, spoken by TalkBack). Search matches `Session.bot.name`
   as well as the session's title so a bot's chat is found either way.

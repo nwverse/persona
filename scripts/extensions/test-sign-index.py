@@ -4,6 +4,7 @@ import importlib.util
 import json
 import os
 import pathlib
+import subprocess
 import sys
 import unittest
 from unittest import mock
@@ -239,6 +240,136 @@ class SigningTests(CatalogFixture, unittest.TestCase):
         with self.assertRaises(ValueError):
             sign_index.convert_legacy(source, sig_path, public, source)
         self.assertEqual(source.read_bytes(), payload)
+
+    def test_market_version_bool_is_not_accepted_as_integer(self):
+        for value in (True, False, 1.0, "1"):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(ValueError, "unsupported catalog payload"):
+                    catalog.validate_payload(dict(self.body, market_version=value))
+        self.assertEqual(catalog.validate_payload(dict(self.body)), self.body)
+
+    def test_download_count_fields_reject_bool_and_keep_plain_ints(self):
+        for field in ("downloads", "downloads_7d"):
+            with self.subTest(field=field, value=True):
+                entry = dict(self.entry)
+                entry[field] = True
+                with self.assertRaisesRegex(ValueError, field + " must be a nonnegative integer"):
+                    catalog.validate_payload(dict(self.body, extensions=[entry]))
+            with self.subTest(field=field, value=-1):
+                entry = dict(self.entry)
+                entry[field] = -1
+                with self.assertRaisesRegex(ValueError, field + " must be a nonnegative integer"):
+                    catalog.validate_payload(dict(self.body, extensions=[entry]))
+            entry = dict(self.entry)
+            entry[field] = 123
+            catalog.validate_payload(dict(self.body, extensions=[entry]))
+
+    def test_repository_id_rejects_bool_and_string(self):
+        generation = dict(self.body["generation"])
+        for value in (True, False, str(catalog.SOURCE_REPOSITORY_ID), 1.0):
+            with self.subTest(value=value):
+                generation["repository_id"] = value
+                with self.assertRaisesRegex(ValueError, "repository identity"):
+                    catalog.validate_generation(generation)
+        for repository, repository_id in catalog.CATALOG_REPOSITORIES:
+            candidate = dict(generation, repository=repository, repository_id=repository_id)
+            self.assertEqual(catalog.validate_generation(candidate), candidate)
+
+    def test_signature_rejects_non_string_and_malformed_fields_without_type_error(self):
+        payload = catalog.encode(self.body)
+        valid = self.signature(payload)
+        catalog.verify_signature(payload, valid)
+        mutations = {
+            "sig integer": {"sig": 123},
+            "sig null": {"sig": None},
+            "sig list": {"sig": []},
+            "sig object": {"sig": {}},
+            "sig empty": {"sig": ""},
+            "key_id integer": {"key_id": 42},
+            "key_id empty": {"key_id": ""},
+            "unknown field": {"obsolete": "x"},
+        }
+        for label, change in mutations.items():
+            with self.subTest(label=label):
+                bad = dict(valid, **change)
+                with self.assertRaises(ValueError) as caught:
+                    catalog.verify_signature(payload, bad)
+                self.assertNotIsInstance(caught.exception, TypeError)
+
+    def test_signature_rejects_malformed_base64_with_clear_error(self):
+        payload = catalog.encode(self.body)
+        valid = self.signature(payload)
+        for encoded in ("bad!", "!!!", "AA=="):
+            with self.subTest(encoded=encoded):
+                bad = dict(valid, sig=encoded)
+                with self.assertRaises(ValueError) as caught:
+                    catalog.verify_signature(payload, bad)
+                self.assertNotIsInstance(caught.exception, TypeError)
+
+    def test_public_key_rejects_non_string_and_malformed_base64(self):
+        with self.assertRaisesRegex(ValueError, "Ed25519 public key"):
+            catalog.public_raw(123)
+        with self.assertRaisesRegex(ValueError, "valid base64"):
+            catalog.public_raw("ed25519:!!!not-base64")
+        payload = catalog.encode(self.body)
+        valid = self.signature(payload)
+        with self.assertRaises(ValueError):
+            catalog.verify_signature(payload, valid, public_key=123)
+        with self.assertRaisesRegex(ValueError, "valid base64"):
+            catalog.verify_signature(payload, valid, public_key="ed25519:!!!not-base64")
+        self.assertEqual(len(catalog.public_raw(self.public)), 32)
+
+    def test_deeply_nested_json_is_rejected_with_a_bounded_error(self):
+        nested = "[" * 200000 + "]" * 200000
+        with self.assertRaisesRegex(ValueError, "nesting exceeds limit"):
+            catalog.loads(nested)
+        with self.assertRaisesRegex(ValueError, "nesting exceeds limit"):
+            catalog.verified_data(nested)
+
+    def test_loads_rejects_non_text_types_and_accepts_bytes(self):
+        for value in (123, None, ["x"], {"x": 1}):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(ValueError, "text or bytes"):
+                    catalog.loads(value)
+        self.assertEqual(catalog.loads(b'{"ok": true}'), {"ok": True})
+        self.assertEqual(catalog.loads(bytearray(b'{"ok": true}')), {"ok": True})
+
+    def test_verified_data_rejects_non_bytes_or_string(self):
+        for value in (123, None, [], {}, bytearray(b"{}")):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(ValueError, "UTF-8 text or bytes"):
+                    catalog.verified_data(value)
+
+    def test_verified_reads_are_bounded_by_the_catalog_limit(self):
+        self.assertEqual(catalog.MAX_CATALOG_BYTES, 16 * 1024 * 1024)
+        oversized = self.directory / "oversized.json"
+        oversized.write_bytes(b"x" * 32)
+        with mock.patch.object(catalog, "MAX_CATALOG_BYTES", 8):
+            with self.assertRaisesRegex(ValueError, "maximum supported size"):
+                catalog.verified(oversized)
+        exact = self.directory / "exact-limit.json"
+        exact.write_bytes(b"x" * 8)
+        with mock.patch.object(catalog, "MAX_CATALOG_BYTES", 8):
+            with self.assertRaises(ValueError) as caught:
+                catalog.verified(exact)
+        self.assertNotIn("maximum supported size", str(caught.exception))
+
+    def test_openssl_process_errors_become_a_generic_value_error(self):
+        timeout = subprocess.TimeoutExpired("openssl", 30)
+        missing = FileNotFoundError(2, "no such file", "openssl")
+        for side_effect in (timeout, missing):
+            with self.subTest(side_effect=type(side_effect).__name__):
+                with mock.patch.object(catalog.subprocess, "run", side_effect=side_effect):
+                    with self.assertRaises(ValueError) as caught:
+                        catalog.openssl("pkeyutl", "-verify")
+                self.assertEqual(str(caught.exception), "OpenSSL operation failed: pkeyutl")
+        completed = mock.Mock(returncode=1, stdout=b"", stderr=b"secret /tmp/key.pem path")
+        with mock.patch.object(catalog.subprocess, "run", return_value=completed):
+            with self.assertRaises(ValueError) as caught:
+                catalog.openssl("pkeyutl", "-verify")
+        self.assertEqual(str(caught.exception), "OpenSSL operation failed: pkeyutl")
+        self.assertNotIn("key.pem", str(caught.exception))
+        self.assertNotIn("/tmp", str(caught.exception))
 
 
 if __name__ == "__main__":
