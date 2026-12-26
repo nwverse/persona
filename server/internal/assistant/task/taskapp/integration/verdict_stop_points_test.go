@@ -275,6 +275,15 @@ func (c *cutTask) told() {
 	}
 }
 
+// toldAndJudgedOnce: a verdict that is put back is not told again, and the judge is not asked again.
+func (c *cutTask) toldAndJudgedOnce() {
+	c.t.Helper()
+	c.told()
+	if judged := c.hub.judgeCalls.Load(); judged != 1 {
+		c.t.Fatalf("the judge was asked %d times", judged)
+	}
+}
+
 // toldMoreThan: the supervisor was told more than n times, by now or within that long.
 func (c *cutTask) toldMoreThan(n int, within time.Duration) bool {
 	return pollUntil(within, func() bool { return len(c.messages()) > n })
@@ -589,9 +598,66 @@ func TestVerdictPutBackIsOwedAgain(t *testing.T) {
 	if !pollUntil(20*time.Second, waits(s)) {
 		t.Fatalf("the task is %q, still owed %v", c.state(s), c.owed())
 	}
+	c.toldAndJudgedOnce()
+}
+
+// TestPutBackWaitsForTheLedger: while the ledger cannot say that what follows a verdict is owed once more, nothing follows:
+// a manager that ended then would leave a task that waits for nobody. It is put back once the ledger can be saved.
+func TestPutBackWaitsForTheLedger(t *testing.T) {
+	fastSupervision(t)
+	c := newVerdictTask(t, "done", "review")
+	var down atomic.Bool
+	store := &refusingStore{DB: c.database, refuse: func(ledger, _ string) bool { return down.Load() && strings.Contains(ledger, `"owed":true`) }}
+	s, _ := c.next(store)
+	waits := func() bool { return !c.owed() && c.state(s) == "pending_review" }
+	c.works(s)
+	c.finishes(s, "done", "All tests pass.")
 	c.told()
-	if judged := c.hub.judgeCalls.Load(); judged != 1 {
-		t.Fatalf("the judge was asked %d times", judged)
+	if !pollUntil(5*time.Second, waits) {
+		t.Fatal("the task does not wait for its review")
+	}
+	down.Store(true)
+	c.staleStart(s)
+	if !pollUntil(20*time.Second, func() bool { return store.refused.Load() > 0 }) {
+		t.Fatal("the verdict was not put back")
+	}
+	if pollUntil(time.Second, func() bool { return c.state(s) == "pending_review" }) {
+		t.Fatal("the task waits for its review again, and the ledger does not say what is owed")
+	}
+	down.Store(false)
+	if !pollUntil(45*time.Second, waits) { // the end is looked at again after half a minute, or by the sweep
+		t.Fatalf("the task is %q, still owed %v", c.state(s), c.owed())
+	}
+	c.toldAndJudgedOnce()
+}
+
+// TestNextManagerPutsTheVerdictBack: a manager heard a stale start, which took the wait for review off the task, and ended
+// before the agent was seen at rest. The next one puts the verdict back.
+func TestNextManagerPutsTheVerdictBack(t *testing.T) {
+	fastSupervision(t)
+	for _, verdict := range []struct{ name, kind, state string }{{"done", "review", "pending_review"}, {"not_done", "idle", ""}} {
+		t.Run(verdict.name, func(t *testing.T) {
+			c := newVerdictTask(t, verdict.name, verdict.kind)
+			s, stop := c.next(nil)
+			resumed := func(s *assistant.Service) bool { return readStaleTodo(t, s, cutTaskID).Supervision.ResumedAt != nil }
+			c.works(s)
+			c.finishes(s, "done", "All tests pass.")
+			c.told()
+			if !pollUntil(5*time.Second, func() bool { return !c.owed() && c.state(s) == verdict.state }) {
+				t.Fatal("what follows the verdict is not done")
+			}
+			c.works(s)
+			if verdict.name == "done" && !pollUntil(5*time.Second, func() bool { return resumed(s) }) {
+				t.Fatal("the start was not heard")
+			}
+			stop()
+			c.agent(nil, proto.StatusIdle, time.Now().UTC().Add(time.Second), c.rest.Rev+1)
+			s, _ = c.next(nil)
+			if !pollUntil(20*time.Second, func() bool { return !c.owed() && !resumed(s) && c.state(s) == verdict.state }) {
+				t.Fatalf("the task is %q, resumed %v, still owed %v", c.state(s), resumed(s), c.owed())
+			}
+			c.toldAndJudgedOnce()
+		})
 	}
 }
 

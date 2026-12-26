@@ -746,16 +746,16 @@ func (s *Service) turnStartHeard(id string) (heard, settling bool) {
 }
 
 // turnJudged keeps todo's judgment on the ledger (c; err: the judge could not say; skip: not judged; one turnAgain puts
-// back is there already) and, unless it closes the task (WouldClose), its round's close in the same write (closed; for
-// a Re-check with no turn, the close alone). stored: the store has it; only then may what it causes follow, which a
-// supervised task's judgment is saved as owing until it did (Owed).
+// back is there, and owes once more) and, unless it closes the task (WouldClose), its round's close in the same write
+// (closed; for a Re-check with no turn, the close alone). stored: the store has it; only then may what it causes
+// follow, which a supervised task's judgment is saved as owing until it did (Owed).
 func (s *Service) turnJudged(ctx context.Context, todo string, c taskDoneCheck, err error, skip string) (closed time.Time, stored bool) {
 	t, _ := s.todoNow(todo)
 	b := &s.tasks.turns
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if !s.turnsLocked(ctx) {
-		return closed, b.again[todo]
+		return closed, false
 	}
 	owes := skip == "" && !c.WouldClose && t.Supervision != nil
 	if e := b.doc.Turns[todo]; b.again[todo] {
@@ -763,7 +763,9 @@ func (s *Service) turnJudged(ctx context.Context, todo string, c taskDoneCheck, 
 			j := *e.Judged
 			j.Work, j.Owed, e.Judged = c.work, true, &j
 			b.doc.Turns[todo] = e
-			storeTurnsLocked(ctx, s, func(doc taskTurnsDoc) bool { return doc.Turns[todo].owed() })
+			return closed, storeTurnsLocked(ctx, s, func(doc taskTurnsDoc) bool {
+				return doc.Turns[todo].owed() && doc.Turns[todo].judgedWork().Equal(c.work)
+			})
 		}
 		return closed, true
 	}
@@ -1023,8 +1025,9 @@ func (s *Service) turnsUntold(ctx context.Context, list []superviseSignal) {
 // receipt, notice or report. A judgment it never got (the manager stopped between the receipt and the judgment) is
 // made now. One it has is put back, without asking the model again, when a start was heard since (a stale working row
 // that came after the turn's end): that start took the check off the todo and the review wait off the ledger, and no
-// turn followed it. What the supervisor decided since the judgment stands.
-func (s *Service) turnAgain(ctx context.Context, t Todo, e taskTurn, last proto.Session, text string, replyAt, since time.Time, worked bool) {
+// turn followed it. What the supervisor decided since the judgment stands. unstored: the ledger could not say that what
+// follows is owed once more, so nothing was done: the end is looked at again.
+func (s *Service) turnAgain(ctx context.Context, t Todo, e taskTurn, last proto.Session, text string, replyAt, since time.Time, worked bool) (unstored bool) {
 	current, ok := s.todoNow(t.ID)
 	if !ok || s.tasks.turns.judging.Stopped() { // stopped for good: the next service takes it up
 		return
@@ -1088,7 +1091,7 @@ func (s *Service) turnAgain(ctx context.Context, t Todo, e taskTurn, last proto.
 	b := &s.tasks.turns
 	roundbind.RunLocked(&b.mu, func() { b.again[t.ID] = true })
 	defer roundbind.RunLocked(&b.mu, func() { delete(b.again, t.ID) })
-	s.applyTaskDone(ctx, current, since, worked, c, err)
+	return s.applyTaskDone(ctx, current, since, worked, c, err)
 }
 
 func (s *Service) judgmentRunCurrent(ctx context.Context, id string, expected *db.TodoRun) bool {
@@ -1550,8 +1553,11 @@ func (s *Service) recoverUnjudgedResumed(ctx context.Context, t Todo, curRaw []p
 	markLooked := func() {
 		roundbind.RunLocked(&b.mu, func() { b.proofs.SaveResumed(cur.ID, resumedAt, target, conn, gen) })
 	}
+	unstored := false // the round's judgment could not be put back: the next look does it
 	markRec := func() {
-		roundbind.SaveTimeFlag(&b.mu, &b.doc.ResumedRecovered, cur.ID, resumedAt, func() bool { return s.turnsLocked(ctx) }, func() { s.saveTurnsLocked(ctx) })
+		if !unstored {
+			roundbind.SaveTimeFlag(&b.mu, &b.doc.ResumedRecovered, cur.ID, resumedAt, func() bool { return s.turnsLocked(ctx) }, func() { s.saveTurnsLocked(ctx) })
+		}
 	}
 	resumeOrSeen := func(todo Todo, turn taskTurn) {
 		roundbind.ResumeOrSupersede(roundbind.TurnPredatesRound(end.At, roundOpens(todo, turn.Work)...), func() bool { return s.turnSeen(ctx, todo.ID, target, end, &turn) }, markLooked, func() { s.resumeTurn(ctx, todo, turn) })
@@ -1566,7 +1572,14 @@ func (s *Service) recoverUnjudgedResumed(ctx context.Context, t Todo, curRaw []p
 				jSkip, runCur = e.Judged.Skip, s.judgmentRunCurrent(ctx, cur.ID, e.Judged.Run)
 			}
 			roundbind.HandleMatchedRecoveredTurn(e.State == turnDone, e.State == turnInterrupted, e.deferredAction() != nil, e.JudgeFailures > 0, e.Judged != nil, e.judgedAt(), jSkip, runCur, e.At, progKind, progAt, autoDoneSkip(cur, workAt, true) == "",
-				markLooked, markRec, func() { clearSupervisionResumed(ctx, s, cur.ID, workAt, nil) }, func() { s.autoFinishTaskMode(ctx, cur, workAt, true, true, nil) },
+				markLooked, markRec, func() {
+					if _, answer := turnread.Exchange(items); e.Judged != nil && !forAccept { // a start was heard, and a manager ended before it put the judgment back
+						unstored = s.turnAgain(ctx, cur, e, target, answer, cmp.Or(turnread.ReplyItem(items).TS, target.SaidAt()), workAt, true)
+					}
+					if !unstored {
+						clearSupervisionResumed(ctx, s, cur.ID, workAt, nil)
+					}
+				}, func() { s.autoFinishTaskMode(ctx, cur, workAt, true, true, nil) },
 				func() { s.discardTurnJudgment(ctx, cur.ID, e.Work, false); e.Judged = nil }, func() { resumeOrSeen(cur, e) })
 		},
 		func() int {

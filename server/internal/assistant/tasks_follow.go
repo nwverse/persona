@@ -1162,7 +1162,10 @@ func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard
 		return settleTaken
 	}
 	if again {
-		s.turnAgain(cctx, t, turn, last, text, replyAt, since, worked)
+		if s.turnAgain(cctx, t, turn, last, text, replyAt, since, worked) {
+			s.releaseReceipt(ctx, t.ID, machine, sid, reserved)
+			return settleLater
+		}
 		return settleTaken
 	}
 	skipZero := !read || stoppedOnPerson(last)
