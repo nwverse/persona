@@ -10,6 +10,8 @@ import (
 	"runtime"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/osproc"
 )
 
 const (
@@ -53,10 +55,11 @@ func start(t *testing.T, env string, words ...string) *exec.Cmd {
 	t.Helper()
 	c := exec.Command(words[0], words[1:]...)
 	c.Env = append(os.Environ(), env)
+	c.SysProcAttr = osproc.GroupAttr() // what it starts itself ends with it
 	if err := c.Start(); err != nil {
 		t.Skip(err)
 	}
-	t.Cleanup(func() { _ = c.Process.Kill(); _ = c.Wait() })
+	t.Cleanup(func() { _ = osproc.StopGroup(c.Process.Pid, true); _ = c.Process.Kill(); _ = c.Wait() })
 	return c
 }
 
