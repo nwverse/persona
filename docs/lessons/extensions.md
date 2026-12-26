@@ -8,6 +8,11 @@
   field names before decoding into a struct. A typo or a null value can otherwise look like omission.
   Test the saved limits after a rejected call and a corrected retry in the same session.
 
+- A saved trip can make an old preview's proposed date equal to the current departure
+  (#42281). Show the stale-preview message before treating it as a new request for
+  the same day. Test a redraw and a second save from the same old page state, and
+  check the write guard again from a separate storage handle.
+
 - Keep hub calls outside the usage store lock (#42218). A pending notification or quota lookup
   can otherwise block a local card. In tests, have the fake hub wait for a local read before replying.
 

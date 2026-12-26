@@ -355,6 +355,10 @@ func PrepareBatch(ctx context.Context, req BatchRequest, l i18n.Lang, hooks Batc
 			}
 		}
 
+		if ManagerKey(c.key) == RetiredCompactSummaryMaxBytesKey {
+			skipped = append(skipped, CompactSummaryMaxBytesRetiredNote)
+			continue
+		}
 		prep, err := hooks.prepareSetting(prepCtx, c.action, c.key, prepVal, l)
 		if err != nil {
 			var itemErr batchItemError

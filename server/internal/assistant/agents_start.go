@@ -224,9 +224,10 @@ func (s *Service) tabNameWithTimeout(ctx context.Context, prompt string, timeout
 }
 
 // nameStartedAgent records the dispatched Agent's initial Persona title. Use the actual tab label when the host
-// made the requested name unique. Default placeholders stay out of InitialTitle so background naming can replace them.
+// made the requested name unique. Default placeholders stay out of InitialTitle so background naming can replace them,
+// and runtime sessions (such as T3 Code) keep their own runtime-reported titles without a local placeholder overlay.
 func (s *Service) nameStartedAgent(ctx context.Context, machine string, c proto.Session, requested string) string {
-	if requested == "" || c.SessionID == "" {
+	if requested == "" || c.SessionID == "" || c.SourceKind == proto.SourceRuntime {
 		return requested
 	}
 	title := cmp.Or(c.HerdrTabName(), requested)
