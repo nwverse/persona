@@ -312,26 +312,33 @@ type codexSaidNo struct{}
 func (codexSaidNo) Error() string { return "no active turn to steer" }
 func (codexSaidNo) RPCCode() int  { return -32600 }
 
-// What the owner wrote is never lost and never starts a turn that is not needed: it goes into the running turn, there a second
-// time when Codex does not answer, and is a message only when it is known not to be in the conversation.
+// What the owner wrote goes into the running turn, there a second time when Codex does not answer, and is a message only when it
+// is known not to be in the conversation. What a rule says is never a message, and nothing is read for it.
 func TestTellTurnNeitherLosesNorRepeatsInATurnOfItsOwn(t *testing.T) {
 	const words = `Use "the other" <folder> & 另一个。` // i18n-ignore: what somebody wrote
 	silent := context.DeadlineExceeded
+	turn := func(id, status, said string) map[string]any {
+		return map[string]any{"id": id, "status": status, "items": []any{map[string]any{"text": said}}}
+	}
+	over := []error{silent, codexSaidNo{}}
 	for name, tc := range map[string]struct {
-		steers []error // what comes of each turn/steer
-		thread string  // what thread/read shows; "" when it does not answer either
-		noTurn bool
-		unsaid bool
-		failed bool
+		steers         []error          // what comes of each turn/steer
+		turns          []map[string]any // what Codex lists; nil when it does not answer either
+		rule, noTurn   bool
+		unsaid, failed bool
 	}{
-		"taken":                                 {steers: []error{nil}},
-		"the turn is over":                      {steers: []error{codexSaidNo{}}, unsaid: true, failed: true},
-		"no answer, then taken":                 {steers: []error{silent, nil}},
-		"no answer, but it is there":            {steers: []error{silent, silent}, thread: words},
-		"no answer, the turn over, it is there": {steers: []error{silent, codexSaidNo{}}, thread: words},
-		"no answer, and it is not there":        {steers: []error{silent, codexSaidNo{}}, thread: "something else", unsaid: true, failed: true},
-		"nothing answers any more":              {steers: []error{silent, silent}, failed: true},
-		"the request names no turn":             {noTurn: true, unsaid: true, failed: true},
+		"taken":                              {steers: []error{nil}},
+		"the turn is over":                   {steers: []error{codexSaidNo{}}, unsaid: true, failed: true},
+		"a rule's, the turn is over":         {steers: []error{codexSaidNo{}}, rule: true, failed: true},
+		"no answer, then taken":              {steers: []error{silent, nil}},
+		"no answer, and they are there":      {steers: over, turns: []map[string]any{turn("turn-8", "inProgress", ""), turn("turn-7", "completed", words)}},
+		"over without them":                  {steers: over, turns: []map[string]any{turn("turn-7", "completed", "something else")}, unsaid: true, failed: true},
+		"only an earlier turn has the words": {steers: over, turns: []map[string]any{turn("turn-7", "interrupted", ""), turn("turn-6", "completed", words)}, unsaid: true, failed: true},
+		"the turn still runs without them":   {steers: []error{silent, silent}, turns: []map[string]any{turn("turn-7", "inProgress", "")}, failed: true},
+		"Codex lists no such turn":           {steers: over, turns: []map[string]any{}, failed: true},
+		"nothing answers any more":           {steers: []error{silent, silent}, failed: true},
+		"a rule's, no answer":                {steers: []error{silent, silent}, rule: true, failed: true},
+		"the request names no turn":          {noTurn: true, unsaid: true, failed: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			steers := tc.steers
@@ -340,11 +347,11 @@ func TestTellTurnNeitherLosesNorRepeatsInATurnOfItsOwn(t *testing.T) {
 				r.TurnID = ""
 			}
 			unsaid, err := TellTurn(t.Context(), func(_ context.Context, method string, params, result any) error {
-				if method == "thread/read" {
-					if tc.thread == "" {
+				if method == "thread/turns/list" && !tc.rule {
+					if tc.turns == nil {
 						return silent
 					}
-					raw, _ := json.Marshal(map[string]any{"thread": map[string]any{"turns": []any{map[string]any{"text": tc.thread}}}})
+					raw, _ := json.Marshal(map[string]any{"data": tc.turns})
 					return json.Unmarshal(raw, result)
 				}
 				if raw := string(marshalJSON(params)); method != "turn/steer" || !strings.Contains(raw, string(marshalJSON(words))) || !strings.Contains(raw, "turn-7") {
@@ -353,7 +360,7 @@ func TestTellTurnNeitherLosesNorRepeatsInATurnOfItsOwn(t *testing.T) {
 				err := steers[0]
 				steers = steers[1:]
 				return err
-			}, r, words)
+			}, r, words, !tc.rule)
 			if unsaid != tc.unsaid || (err != nil) != tc.failed || len(steers) != 0 {
 				t.Fatalf("unsaid %v, %v, %d steers left", unsaid, err, len(steers))
 			}

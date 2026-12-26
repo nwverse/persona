@@ -1120,7 +1120,7 @@ func TaskTurnSource(
 			injected = prompts.ParseInjected(text)
 		}
 		if injected != nil {
-			if injected.Kind == proto.InjectedFollowup && prompts.ContinuesOwnWork(injected) {
+			if prompts.ContinuesOwnWork(injected) {
 				continue
 			}
 			return from, "injected"

@@ -428,12 +428,12 @@ func RefusalWords(res proto.Resolution) (text string, owners bool) {
 }
 
 // TellTurn says text within the turn that r belongs to. When Codex does not answer it says it once more: twice in one turn is
-// better than not at all. unsaid: the words are surely not in the conversation, because Codex refused them or it was read and
-// they are not there. The owner's words are a message then. A rule's never are: a rule refuses as often as Codex asks, and each
-// refusal would be one more turn, with nobody watching.
-func TellTurn(ctx context.Context, call func(ctx context.Context, method string, params, result any) error, r RemoteRequest, text string) (unsaid bool, err error) {
+// better than not at all. unsaid: the owner's words are surely not in the conversation, because Codex refused them or the turn
+// is over without them; they are a message then. What a rule or a supervisor says never is: a rule refuses as often as Codex
+// asks, and each refusal would be one more turn, with nobody watching. In doubt only err says so.
+func TellTurn(ctx context.Context, call func(ctx context.Context, method string, params, result any) error, r RemoteRequest, text string, owners bool) (unsaid bool, err error) {
 	if r.TurnID == "" {
-		return true, errors.New("the request names no turn")
+		return owners, errors.New("the request names no turn")
 	}
 	ask := func(method string, params map[string]any, result any) error {
 		ctx, stop := context.WithTimeout(ctx, 10*time.Second)
@@ -444,19 +444,33 @@ func TellTurn(ctx context.Context, call func(ctx context.Context, method string,
 		"input": []any{map[string]any{"type": "text", "text": text, "text_elements": []any{}}}}
 	var refused interface{ RPCCode() int }
 	if err = ask("turn/steer", steer, nil); err == nil || errors.As(err, &refused) {
-		return err != nil, err
+		return err != nil && owners, err
 	}
 	if ask("turn/steer", steer, nil) == nil {
 		return false, nil
 	}
-	var thread any
-	if ask("thread/read", map[string]any{"threadId": r.ThreadID, "includeTurns": true}, &thread) != nil {
+	var page struct {
+		Data []struct {
+			ID     string          `json:"id"`
+			Status string          `json:"status"`
+			Items  json.RawMessage `json:"items"`
+		} `json:"data"`
+	}
+	latest := map[string]any{"threadId": r.ThreadID, "sortDirection": "desc", "itemsView": "full", "limit": 3}
+	if !owners || ask("thread/turns/list", latest, &page) != nil {
 		return false, err
 	}
-	if strings.Contains(string(marshalJSON(thread)), string(marshalJSON(text))) {
-		return false, nil
+	for _, turn := range page.Data {
+		var items any
+		if turn.ID != r.TurnID || json.Unmarshal(turn.Items, &items) != nil {
+			continue
+		}
+		if strings.Contains(string(marshalJSON(items)), string(marshalJSON(text))) {
+			return false, nil
+		}
+		return turn.Status != "inProgress", err
 	}
-	return true, err
+	return false, err
 }
 
 // RefusedFollowUp reports whether a non-legacy permission denial with feedback

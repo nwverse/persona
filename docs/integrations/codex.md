@@ -174,7 +174,7 @@ not screen reading or typing into the terminal. Panes it cannot join retain the 
   - Approvals (commands, file changes, permissions, MCP tools) and Plan-mode `request_user_input` are app-server requests, converted to the same cards as the assistant's
     (with `agent: "codex"`, Codex's reason, and "Always Approve" = this session: `acceptForSession` / permission `scope: session`). Answers return through the protocol.
     If a reason accompanies a denial, return `decline`, then inject the reason as a message into this turn (`turn/steer`, like the assistant's `tellModel`).
-    Without an answer from Codex the words go into the turn once more. The owner's are sent as a message only when they are known not to be in the conversation, as when the turn is over.
+    Without an answer from Codex the words go into the turn once more. The owner's are sent as a message only when they are known not to be there: Codex says that the turn is over, or lists it as ended without them.
     What a rule of the session or a supervisor says never is, for each refusal would be one more turn; it is shown as Persona's line, not as the owner's words (`assistant/refused_by_persona`).
   - An answer that cannot get to Codex is not dropped in silence. Codex lists the choices of its own dialog (`availableDecisions`: accept, the
     execpolicy amendment, cancel). It takes `decline` although that is not listed: the command does not run and the turn goes on, where

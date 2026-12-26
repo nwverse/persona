@@ -17,7 +17,10 @@ func TestRefusedByPersonaIsNotTheUsersWords(t *testing.T) {
 	if !strings.Contains(said, "This Agent may only read.") || !strings.Contains(said, "not the user") {
 		t.Fatalf("the model is not told who refused, and why: %s", said)
 	}
-	for _, text := range []string{RenderRefused("Use the other folder."), personaRefusedHead, "Please explain " + said} {
+	if in := ParseInjected(said); !ContinuesOwnWork(in) || !SaidWithinTurn(in) {
+		t.Fatal("it stands in the turn that asked and opens nothing")
+	}
+	for _, text := range []string{RenderRefused("Use the other folder."), personaRefusedHead, personaRefusedHead + "\nWhat does this mean?", "Please explain " + said} {
 		if in := ParseInjected(text); in != nil {
 			t.Errorf("%q is shown as %+v", text, in)
 		}

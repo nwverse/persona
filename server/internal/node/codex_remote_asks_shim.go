@@ -144,7 +144,7 @@ func (c *codexRemote) request(m codexMessage, second bool) {
 		// Legacy denials carry their own feedback.
 		if codexask.RefusedFollowUp(m.Method, ix, res) {
 			said, owners := codexask.RefusalWords(res)
-			if unsaid, err := codexask.TellTurn(c.ctx, c.wire.call, r, said); unsaid && owners {
+			if unsaid, err := codexask.TellTurn(c.ctx, c.wire.call, r, said, owners); unsaid {
 				c.sendDecision(t.publicID, said)
 			} else if err != nil {
 				c.n.logf("codex %s: the refusal may have gone without its reason: %v", t.publicID, err)
