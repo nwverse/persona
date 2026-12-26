@@ -214,9 +214,9 @@ fun TimelinePlacementSettings(
                     takeoverWriteFailure = null
                 }
                 scopeChanged -> {
+                    result = outcome
                     pendingTakeover = null
                     takeoverWriteFailure = null
-                    if (outcome == UIPlacementEditResult.Conflict) result = UIPlacementEditResult.Conflict
                 }
                 outcome == UIPlacementEditResult.Conflict || contextChanged -> {
                     result = UIPlacementEditResult.Conflict

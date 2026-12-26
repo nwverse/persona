@@ -1064,7 +1064,7 @@ internal fun PlacementOptionGroup(
 ) {
     val hasReset = resetLabel != null && onReset != null
     val groupSize = items.size + if (hasReset) 1 else 0
-    if (groupSize > 0) Spacer(Modifier.height(Tokens.Space.s))
+    if (items.isNotEmpty()) Spacer(Modifier.height(Tokens.Space.s))
     val stacked = LocalDensity.current.fontScale >= 1.3f
     items.forEachIndexed { index, item ->
         key(item.id) {

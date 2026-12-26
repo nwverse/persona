@@ -566,10 +566,11 @@ class TimelinePlacementSettingsTest {
         rule.waitForIdle()
         rule.onNodeWithText("Apply timeline layout to all assistants?").assertExists()
 
-        // Once the in-flight write returns, the dialog closes instead of keeping a Regular edit open on Compact.
+        // Once the in-flight write returns, the dialog closes and surfaces the write failure in page status.
         gate.complete(UIPlacementEditResult.Failed)
         rule.waitForIdle()
         rule.onNodeWithText("Apply timeline layout to all assistants?").assertDoesNotExist()
+        rule.onNodeWithText("Couldn't confirm the change.", substring = true).assertExists()
     }
 
     @Test fun takeoverDialogShowsPageAccessStatusWithoutWriteFailureForNonReadyStates() {
