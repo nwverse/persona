@@ -8,13 +8,14 @@ import {
   type UIPlacementBucket,
   type UIPlacementClearTimelineOverride, type UIPlacementConfirmation,
   type UIPlacementID,
-  type UIPlacementLeaf, type UIPlacementOp, type UIPlacementPlan, type UIPlacementPlanChange, type UIPlacementPresetID,
+  type UIPlacementLeaf, type UIPlacementOp, type UIPlacementPlan, type UIPlacementPlanChange, type UIPlacementPlanChangeState,
+  type UIPlacementPresetID,
   type UIPlacementRegionID,
   type UIPlacementRevision, type UIPlacementScope, type UIPlacementSetTimelinePosition,
   type UIPlacementSetTimelineScene, type UIPlacementTakeOverTimeline, type UIPlacementTarget,
   type UIPlacementTimelineBucket,
   type UIPlacementTimelineClassID, type UIPlacementTimelineDisclosure, type UIPlacementTimelineGrouping,
-  type UIPlacementTimelineLeaf, type UIPlacementTimelinePosition, type UIPlacementTimelineStyle,
+  type UIPlacementTimelineLeaf, type UIPlacementTimelinePlanChange, type UIPlacementTimelinePosition, type UIPlacementTimelineStyle,
   type UIPlacementUndoGroupedAdoption,
 } from "./ui-placements-wire";
 
@@ -129,34 +130,47 @@ export function buildAdoptTimelineBaselineEdit(
   };
 }
 
-/** Whether a server diff-plan change is selected by default (`new` and `update` only; `overrides` and `dormant` stay unchecked). */
-export function isPlanChangeDefaultSelected(change: UIPlacementPlanChange): boolean {
+/** Whether a server diff-plan change (region or timeline) is selected by default (`new` and `update` only; `overrides` and `dormant` stay unchecked). */
+export function isPlanChangeDefaultSelected(change: { state: UIPlacementPlanChangeState }): boolean {
   return change.state === "new" || change.state === "update";
 }
 
-/** Return the set of opaque server keys checked by default for a server-computed plan. */
+/** Return every selectable item (region changes plus optional timeline changes) in a server-computed plan. */
+export function allPlanChangeItems(
+  plan: UIPlacementPlan,
+): readonly (UIPlacementPlanChange | UIPlacementTimelinePlanChange)[] {
+  return plan.timeline_changes?.length ? [...plan.changes, ...plan.timeline_changes] : plan.changes;
+}
+
+/** Return the set of all opaque server keys across both `changes` and `timeline_changes`. */
+export function allPlanKeys(plan: UIPlacementPlan): Set<string> {
+  return new Set(allPlanChangeItems(plan).map((change) => change.key));
+}
+
+/** Return the set of opaque server keys checked by default across both `changes` and `timeline_changes`. */
 export function defaultSelectedPlanKeys(plan: UIPlacementPlan): Set<string> {
-  return new Set(plan.changes.filter(isPlanChangeDefaultSelected).map((change) => change.key));
+  return new Set(allPlanChangeItems(plan).filter(isPlanChangeDefaultSelected).map((change) => change.key));
 }
 
 /** Filter a server-computed diff plan to one region while preserving its authoritative revision, digest, scope, and source. */
 export function filterPlanByRegion(plan: UIPlacementPlan, regionId: UIPlacementRegionID): UIPlacementPlan {
+  const { timeline_changes: _omitted, ...rest } = plan;
   return {
-    ...plan,
+    ...rest,
     changes: plan.changes.filter((change) => change.region_id === regionId),
   };
 }
 
 /**
  * Build the batch-exclusive `apply_plan` operation from a server-computed plan and user-checked opaque keys.
- * Keys are forwarded verbatim without client-side parsing or synthesis.
+ * Collects selected keys from both `changes` and `timeline_changes` verbatim without client-side parsing or synthesis.
  */
 export function buildApplyPlanEdit(
   plan: UIPlacementPlan,
   selectedKeys: ReadonlySet<string>,
 ): UIPlacementApplyPlan | undefined {
   const selected: string[] = [];
-  for (const change of plan.changes) {
+  for (const change of allPlanChangeItems(plan)) {
     if (selectedKeys.has(change.key)) selected.push(change.key);
   }
   if (!selected.length) return undefined;

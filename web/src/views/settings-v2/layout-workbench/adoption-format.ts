@@ -5,7 +5,8 @@ import type {
   UIPlacementID,
   UIPlacementPlanChange,
   UIPlacementPlanValue,
-  UIPlacementTimelineClassID,
+  UIPlacementTimelinePlanChange,
+  UIPlacementTimelinePosition,
 } from "../../../lib/ui-placements-wire";
 import type { WorkbenchItemDef, WorkbenchRegionDef } from "../interface-layout-catalog";
 import { TIMELINE_CLASS_META } from "./background-scene-model";
@@ -58,8 +59,8 @@ export function formatServerPlanValue(
       );
     }
     if (value.slot) parts.push(formatSlotValue(value.slot));
-    if (value.variant) {
-      parts.push(change.id ? entryVariantLabelFor(change.id, value.variant) : value.variant);
+    if (value.entry_variant) {
+      parts.push(change.id ? entryVariantLabelFor(change.id, value.entry_variant) : value.entry_variant);
     }
     return parts.length ? parts.join(" · ") : t("settings-ui-layout.adopt_value_unadopted");
   }
@@ -72,8 +73,8 @@ export function formatServerPlanValue(
     return formatSlotValue(value.slot);
   }
 
-  if (change.leaf === "entry_variant" && value.variant) {
-    return change.id ? entryVariantLabelFor(change.id, value.variant) : value.variant;
+  if (change.leaf === "entry_variant" && value.entry_variant) {
+    return change.id ? entryVariantLabelFor(change.id, value.entry_variant) : value.entry_variant;
   }
 
   if (change.leaf === "order" && value.order?.length) {
@@ -103,13 +104,32 @@ export function formatServerPlanValue(
     });
   }
 
-  if (change.leaf === "timeline_position" && value.position) {
-    return value.position === "inside"
-      ? t("settings-ui-layout.tl_pos_inside")
-      : t("settings-ui-layout.tl_pos_outside");
-  }
-
   return t("settings-ui-layout.copy_diff_value_default");
+}
+
+export function formatServerTimelinePlanValue(position: UIPlacementTimelinePosition | undefined): string {
+  if (!position) return t("settings-ui-layout.adopt_value_unadopted");
+  return position === "inside"
+    ? t("settings-ui-layout.tl_pos_inside")
+    : t("settings-ui-layout.tl_pos_outside");
+}
+
+export function serverTimelinePlanChangeMeta(
+  change: UIPlacementTimelinePlanChange,
+): { title: string; subtitle: string; icon: WorkbenchItemDef["icon"] } {
+  const meta = TIMELINE_CLASS_META[change.class_id];
+  if (meta) {
+    return {
+      title: t(meta.titleKey),
+      subtitle: t("settings-ui-layout.plan_field_timeline_position"),
+      icon: meta.icon,
+    };
+  }
+  return {
+    title: change.class_id,
+    subtitle: t("settings-ui-layout.plan_field_timeline_position"),
+    icon: "activity",
+  };
 }
 
 export function serverPlanChangeMeta(
@@ -121,24 +141,6 @@ export function serverPlanChangeMeta(
     return {
       title: t("settings-ui-layout.plan_adopt_recommended_order"),
       icon: "list",
-    };
-  }
-  if (change.leaf === "timeline_position") {
-    const timelineMeta = change.id
-      ? TIMELINE_CLASS_META[change.id as unknown as UIPlacementTimelineClassID]
-      : undefined;
-    if (timelineMeta) {
-      return {
-        title: t(timelineMeta.titleKey),
-        subtitle: t("settings-ui-layout.plan_field_timeline_position"),
-        icon: timelineMeta.icon,
-      };
-    }
-    const def = change.id ? catalogById.get(change.id) : undefined;
-    return {
-      title: def ? t(def.titleKey) : (change.id ?? t("settings-ui-layout.scene_timeline")),
-      subtitle: t("settings-ui-layout.plan_field_timeline_position"),
-      icon: def?.icon ?? "activity",
     };
   }
   if (change.id) {

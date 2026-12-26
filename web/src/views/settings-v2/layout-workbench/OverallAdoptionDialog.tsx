@@ -3,13 +3,23 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { t } from "../../../i18n";
-import { defaultSelectedPlanKeys, isPlanChangeDefaultSelected } from "../../../lib/ui-placements-edits";
+import {
+  allPlanChangeItems,
+  allPlanKeys,
+  defaultSelectedPlanKeys,
+  isPlanChangeDefaultSelected,
+} from "../../../lib/ui-placements-edits";
 import type { UIPlacementPlan } from "../../../lib/ui-placements-wire";
 import { Icon } from "../../../ui/icons";
 import { useModalBackground } from "../../../ui/modal-background";
 import { useEscapeClose, useModalFocus } from "../../../ui/overlay";
 import type { ResolvedWorkbenchRegion } from "../interface-layout-model";
-import { groupServerPlanByRegion, ServerPlanChangeRow } from "./ServerPlanChangeList";
+import {
+  groupServerPlanByRegion,
+  orderServerTimelineChanges,
+  ServerPlanChangeRow,
+  ServerTimelinePlanChangeRow,
+} from "./ServerPlanChangeList";
 import { scopeLabelFor } from "./useWorkbenchNavigation";
 
 export interface OverallAdoptionDialogProps {
@@ -47,7 +57,7 @@ export function OverallAdoptionDialog({
   useModalBackground(backdrop, dialog);
 
   const planKey = serverPlan
-    ? `${serverPlan.scope}|${serverPlan.revision}|${serverPlan.plan_digest}|${serverPlan.changes.length}`
+    ? `${serverPlan.scope}|${serverPlan.revision}|${serverPlan.plan_digest}|${serverPlan.changes.length}|${serverPlan.timeline_changes?.length ?? 0}`
     : "none";
   useEffect(() => {
     setSelected(serverPlan ? defaultSelectedPlanKeys(serverPlan) : new Set());
@@ -56,6 +66,10 @@ export function OverallAdoptionDialog({
   const serverRegionGroups = useMemo(
     () => (serverPlan ? groupServerPlanByRegion(serverPlan, regionsById) : []),
     [regionsById, serverPlan],
+  );
+  const serverTimelineGroup = useMemo(
+    () => orderServerTimelineChanges(serverPlan?.timeline_changes),
+    [serverPlan],
   );
 
   if (typeof document === "undefined") return null;
@@ -74,9 +88,10 @@ export function OverallAdoptionDialog({
   };
 
   const scopeLabel = serverPlan ? scopeLabelFor(serverPlan.scope) : "";
-  const totalChanges = serverPlan?.changes.length ?? 0;
-  const safeCount = serverPlan?.changes.filter(isPlanChangeDefaultSelected).length ?? 0;
-  const selectedChanges = (serverPlan?.changes ?? []).filter((c) => selected.has(c.key));
+  const allItems = serverPlan ? allPlanChangeItems(serverPlan) : [];
+  const totalChanges = allItems.length;
+  const safeCount = allItems.filter(isPlanChangeDefaultSelected).length;
+  const selectedChanges = allItems.filter((c) => selected.has(c.key));
   const selectedCount = selectedChanges.length;
   const selectedSafeCount = selectedChanges.filter(isPlanChangeDefaultSelected).length;
   const selectedOverrideCount = selectedChanges.filter((c) => c.state === "overrides").length;
@@ -161,7 +176,7 @@ export function OverallAdoptionDialog({
                     data-testid="uil-overall-adopt-select-all"
                     aria-pressed={isAllSelection}
                     disabled={busy || loading || totalChanges === 0}
-                    onClick={() => setSelected(new Set(serverPlan.changes.map((c) => c.key)))}
+                    onClick={() => setSelected(allPlanKeys(serverPlan))}
                   >
                     {t("settings-ui-layout.overall_adopt_select_all", { count: totalChanges })}
                   </button>
@@ -217,6 +232,37 @@ export function OverallAdoptionDialog({
                       </div>
                     </div>
                   ))}
+                  {serverTimelineGroup.changes.length > 0 && (
+                    <div className="uil-adopt-group" data-overall-adopt-timeline-group="true">
+                      <div className="uil-adopt-group-head uil-preset-group-head">
+                        <span className="uil-preset-group-title">
+                          <Icon name="activity" size={12} stroke={1.85} className="shrink-0 text-ink-2" />
+                          <span>{t("settings-ui-layout.scene_timeline")}</span>
+                        </span>
+                        <span className="uil-preset-group-count">
+                          {serverTimelineGroup.optInCount > 0
+                            ? t("settings-ui-layout.overall_adopt_region_counts_custom", {
+                                total: serverTimelineGroup.changes.length,
+                                custom: serverTimelineGroup.optInCount,
+                              })
+                            : t("settings-ui-layout.copy_diff_count", { count: serverTimelineGroup.changes.length })}
+                        </span>
+                      </div>
+                      <div className="uil-adopt-rows">
+                        {serverTimelineGroup.changes.map((change) => (
+                          <ServerTimelinePlanChangeRow
+                            key={change.key}
+                            plan={serverPlan}
+                            change={change}
+                            checked={selected.has(change.key)}
+                            busy={busy || loading}
+                            rowAttrPrefix="overall-adopt"
+                            onToggle={confirmToggle}
+                          />
+                        ))}
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
 

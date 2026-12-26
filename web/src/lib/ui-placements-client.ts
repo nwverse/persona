@@ -531,7 +531,8 @@ export async function fetchPublicUIPlacementPlan(options: {
       typeof plan.scope !== "string" ||
       plan.scope === "" ||
       plan.source?.kind !== options.source.kind ||
-      !Array.isArray(plan.changes)
+      !Array.isArray(plan.changes) ||
+      (plan.timeline_changes !== undefined && !Array.isArray(plan.timeline_changes))
     ) {
       throw new Error("Invalid public UI placement plan response");
     }

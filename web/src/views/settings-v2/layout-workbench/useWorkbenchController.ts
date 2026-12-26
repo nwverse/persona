@@ -6,6 +6,7 @@ import { getSidebarPrefs, resetSidebarPrefs } from "../../../lib/sidebar-pages";
 import { restoreSidebarPrefs } from "../../../lib/sidebar-page-more";
 import { fetchPublicUIPlacementPlan } from "../../../lib/ui-placements-client";
 import {
+  allPlanChangeItems,
   buildAdoptTimelineBaselineEdit,
   buildApplyPlanEdit,
   buildResetTimelineScopeOps,
@@ -628,15 +629,16 @@ export function useWorkbenchController(props: InterfaceLayoutPageProps = {}) {
 
   const serverOverallSummary = useMemo(() => {
     if (!useServerPlan || !serverRecPlan) return null;
-    const safeCount = serverRecPlan.changes.filter(isPlanChangeDefaultSelected).length;
-    const overrideCount = serverRecPlan.changes.filter((c) => c.state === "overrides").length;
-    const dormantCount = serverRecPlan.changes.filter((c) => c.state === "dormant").length;
+    const allItems = allPlanChangeItems(serverRecPlan);
+    const safeCount = allItems.filter(isPlanChangeDefaultSelected).length;
+    const overrideCount = allItems.filter((c) => c.state === "overrides").length;
+    const dormantCount = allItems.filter((c) => c.state === "dormant").length;
     return {
-      totalChanges: serverRecPlan.changes.length,
+      totalChanges: allItems.length,
       safeCount,
       overrideCount,
       dormantCount,
-      regionCount: serverRegionSummaries.size,
+      regionCount: serverRegionSummaries.size + ((serverRecPlan.timeline_changes?.length ?? 0) > 0 ? 1 : 0),
       digest: serverRecPlan.plan_digest,
       scope: serverRecPlan.scope,
     };
