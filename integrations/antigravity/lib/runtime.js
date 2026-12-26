@@ -5856,15 +5856,15 @@ async function runQueue(rawId, pid, runner, entry) {
         break;
       }
       const done = runner.turn;
-      let followUp;
-      if (done && !done.yielded && !done.cancelled && !done.pendingDetach && !done.failed && !cancelling.has(rawId)) {
-        const usedPolicy = entry.policyFollowUpCount || 0;
+      const ran = entry;
+      const chooseFollowUp = () => {
+        if (!done || done.yielded || done.cancelled || done.pendingDetach || done.failed || cancelling.has(rawId)) return;
+        const usedPolicy = ran.policyFollowUpCount || 0;
         const canPolicy = !!done.gateRuleDenials?.length && usedPolicy < MAX_GATE_RULE_FOLLOW_UPS;
         const followUps = [...done.refusals || [], ...canPolicy ? [formatGateRuleFollowUp(done.gateRuleDenials)] : []];
-        if (followUps.length) {
-          followUp = { params: refusalFollowUpParams(rawId, pid, followUps, { isAsst: entry.isAsst, params: entry.params, acp: runner.acp, nonOwner: canPolicy || done.hasNonOwnerRefusal }), envSeq: runner.acp?.pendingAssistantEnv ? ++envSeq : entry.envSeq, cwd: entry.cwd, isAsst: entry.isAsst, hasPolicy: false, prevPolicy: entry.nextPolicy, nextPolicy: entry.nextPolicy, preserveLatest: true, policyFollowUpCount: usedPolicy + (canPolicy ? 1 : 0), queueText: "", images: [] };
-        }
-      }
+        if (followUps.length) return { params: refusalFollowUpParams(rawId, pid, followUps, { isAsst: ran.isAsst, params: ran.params, acp: runner.acp, nonOwner: canPolicy || done.hasNonOwnerRefusal }), envSeq: runner.acp?.pendingAssistantEnv ? ++envSeq : ran.envSeq, cwd: ran.cwd, isAsst: ran.isAsst, hasPolicy: false, prevPolicy: ran.nextPolicy, nextPolicy: ran.nextPolicy, preserveLatest: true, policyFollowUpCount: usedPolicy + (canPolicy ? 1 : 0), queueText: "", images: [] };
+      };
+      let followUp = chooseFollowUp();
       const head = () => {
         const first = queueHead(pid);
         if (first?.recovered) return;
@@ -5883,7 +5883,7 @@ async function runQueue(rawId, pid, runner, entry) {
             void recoverStuckIdleSession(rawId, "queue_expired", { acp: runner.acp });
             return;
           }
-          if (runner.waiting && native?.open && !head.reject && !handoffEligible(rawId, runner, head) &&
+          if (runner.waiting && native?.open && nextOptions.ready() && !head.reject && !handoffEligible(rawId, runner, head) &&
               !hasActiveBackgroundWork(rawId, runner.acp)) {
             runner.acp?.cancel(rawId, "idle_prompt_close").catch(() => {});
             native.settle(false);
@@ -5905,7 +5905,10 @@ async function runQueue(rawId, pid, runner, entry) {
         runner.waiting = false;
         const finish = runner.finishPending;
         runner.finishPending = undefined;
-        finish?.();
+        if (finish?.()) { // the turn went on after it was settled: what it asks for next is known only now
+          followUp = chooseFollowUp();
+          entry = head();
+        }
         if (!native?.open) flushDeferredMcpInvalidation(runner, rawId);
         if (!entry || abandoned()) break;
         // finish() may have invalidated MCP; never bind a continuation that verifyMcp would reject.
@@ -5972,6 +5975,18 @@ const invalidateMcpForTurn = () => {
 };
 const endedAs = result => {
   if (result?.stopReason === "cancelled") !turn.cancelled && !cancelling.has(rawId) && turn.gateRuleDenials?.length ? turn.gateStopped = true : turn.cancelled = true;
+};
+// An error that agy streamed as the words of its reply.
+const streamedFailure = (result, model) => {
+  const streamed = result?.stopReason === "cancelled" ? null : streamedErrorInfo(turn.streamingText);
+  if (!streamed) return;
+  if (streamedNotFound(turn.streamingText)) streamed.turn_error_code = "runtime_retry_stopped";
+  turn.streamingText = "";
+  turn.streamedError = streamed;
+  const error = new Error(streamed.turn_error);
+  error.acpFailureLogged = true;
+  log(acpErrorLog("session/prompt", error, acp.loadedSessions.get(rawId)?.acpModel ?? model, false));
+  return error;
 };
 const fail = err => {
 turn.failed=!0,turn.signInReplaced=err?.signInReplaced===!0,turn.signInReplaced||noteAccountTrouble(acp,turn.streamedError||err),err.code!=="echo_unconfirmed"&&(prepared||!readyResolve)&&!stopped&&!turn.cancelled&&!turn.pendingDetach&&!cancelling.has(rawId)&&!isInterruptedErrorText(err.message)&&promptFailures.set(rawId,{input:inputKey(rawId),clientMsgId:turn.clientMsgId,inputCount:turn.inputCount,userText:comparableInput(turn.userText),startedAt:Date.parse(turn.startedIso)||turn.startedAt,fields:{
@@ -6246,16 +6261,8 @@ const { result: nativeResult, failure, semantic } = await nativePrompt.run(block
     }
     result = retry.result;
   } else if (failure) throw failure;
-  const streamed = result?.stopReason === "cancelled" ? null : streamedErrorInfo(turn.streamingText);
-  if (streamed) {
-    if (streamedNotFound(turn.streamingText)) streamed.turn_error_code = "runtime_retry_stopped";
-    turn.streamingText = "";
-    turn.streamedError = streamed;
-    const error = new Error(streamed.turn_error);
-    error.acpFailureLogged = true;
-    log(acpErrorLog("session/prompt", error, acp.loadedSessions.get(rawId)?.acpModel ?? rejectedOptions.nativeModel, false));
-    throw error;
-  }
+  const streamed = streamedFailure(result, rejectedOptions.nativeModel);
+  if (streamed) throw streamed;
   const channel = personaSessions.get(rawId)?.channel?.id; // "native" is this launcher's own sign-in
   noteTurnEnd(turn, {
     id: rawId, brainDir: brainDirOf(rawId), launcher: channel && channel !== "native" ? channel : launcherName,
@@ -6277,10 +6284,15 @@ const { result: nativeResult, failure, semantic } = await nativePrompt.run(block
     ) : err),!prepared&&hasPolicy&&nextPolicy!==prevPolicy)try{syncPolicy(policyRoot,rawId,prevPolicy)}catch{}fail(err)}finally{
   if (released(turn) && runner.nativePrompt?.open && !turn.cancelled) runner.finishPending = () => {
     // Work that came after it was settled is what the request ended with: as an error or a stop, if that is how it ended.
-    const ended = !released(turn) && runner.nativePrompt.ended;
-    if (ended?.failure) fail(ended.failure);
-    else if (ended) endedAs(ended.result);
-    finish();
+    const ended = !released(turn) && !turn.cancelled && !cancelling.has(rawId) && !stopped && !archived.has(rawId) && runner.nativePrompt.ended;
+    try {
+      const failure = ended && (ended.failure ?? streamedFailure(ended.result));
+      if (failure) fail(failure);
+      else if (ended) endedAs(ended.result);
+    } finally {
+      finish();
+    }
+    return !!ended;
   };
   else finish();
   rollbackMigrate();

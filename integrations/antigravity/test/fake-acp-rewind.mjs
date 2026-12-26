@@ -517,7 +517,14 @@ input.on('line', (line) => {
         if (heldPrompt !== finish) return
         if (late && existsSync(`${directory}/${late}`)) { // the stream brings the reply after the record
           late = undefined
-          update({ sessionUpdate: 'agent_message_chunk', content: { text: plan.reply } })
+          update({ sessionUpdate: 'agent_message_chunk', content: { text: plan.lateText ?? plan.reply } })
+          if (plan.lateAsk) {
+            pendingPermission = { permId: 'late-perm', promptId: null, sessionId }
+            send({ id: 'late-perm', method: 'session/request_permission', params: {
+              sessionId, toolCall: { toolCallId: 'late-tool', name: 'run_command', rawInput: { CommandLine: 'echo late' } },
+              options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }, { optionId: 'reject', name: 'Reject', kind: 'reject_once' }],
+            } })
+          }
         }
         if (existsSync(`${directory}/${plan.holdUntil}`)) {
           heldPrompt = undefined

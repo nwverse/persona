@@ -316,3 +316,36 @@ test('next returns once the request has ended, whatever the foreground says by t
     assert.equal(await next, queued)
   }
 })
+
+test('the end of an earlier request does not end a turn whose own message agy may still work on', { timeout: 1_500 }, async () => {
+  const releases = []
+  const acp = { proc: {}, prompt: (_id, _blocks, options) => { options.onSent?.(); return new Promise((resolve) => { releases.push(resolve) }) } }
+  const session = new PromptSession(acp, 's1')
+  for (const continuing of [false, true]) { // the second message joins the open request
+    const run = session.run([{ type: 'text', text: 'hold' }], { cancelled: () => false, continuing, stopSteering: () => {}, drain: () => false })
+    session.settle()
+    assert.deepEqual(await run, { semantic: true })
+  }
+  let ready = false, returned = false
+  const next = session.next(() => undefined, { abandoned: () => false, ready: () => ready, compatible: () => true, timeoutMs: 60_000, expired: () => {} })
+    .then(() => { returned = true })
+  releases[0]({ stopReason: 'end_turn' })
+  await new Promise((ok) => setImmediate(ok))
+  assert.deepEqual([session.open, session.ended, returned], [false, undefined, false])
+  ready = true // the record settles it
+  session.wake()
+  await next
+})
+
+test('a message waits anew for an idle request once the foreground has settled', { timeout: 1_500 }, async () => {
+  const { session, close } = await openPromptSession()
+  let ready = false, abandoned = false
+  const expired = [], first = { id: 'incompatible' }
+  const next = session.next(() => first, {
+    abandoned: () => abandoned, ready: () => ready, compatible: () => false, timeoutMs: 20,
+    expired: () => { expired.push(ready); if (ready) abandoned = true; else setImmediate(() => { ready = true; session.wake() }) },
+  })
+  assert.equal(await next, undefined)
+  assert.deepEqual(expired, [false, true])
+  close()
+})

@@ -407,7 +407,7 @@ test('normal turn completion while DB stays RUNNING persists stale mark across r
 
 // The record of a reply can be read before the stream has brought it. The turn settles by the record, the late words make it
 // look at work again, and then the request ends: nothing else comes that could settle it.
-async function answeredTurn(t, { late = true, background = false, end = {} } = {}) {
+async function answeredTurn(t, { late = true, background = false, end = {}, resolve } = {}) {
   const fx = await setupSession(t, {
     triggerStale: 'none',
     summaryStatus: 'CASCADE_RUN_STATUS_IDLE',
@@ -417,6 +417,7 @@ async function answeredTurn(t, { late = true, background = false, end = {} } = {
     ],
   })
   const prompts = () => fx.calls().filter((c) => c.method === 'session/prompt')
+  if (resolve) fx.node.resolve = resolve
   await fx.node.peer.call('session.send', { session_id: SESSION, text: 'Read the file' })
   await until('the message is with agy', () => prompts().length === 1, SLOW)
   const at = new Date().toISOString(), step = (type, fields) => ({ type, status: 'DONE', created_at: at, ...fields })
@@ -446,7 +447,7 @@ for (const background of [false, true]) {
       await t.test(late ? 'late words' : 'none', async (t) => {
         const { fx, release } = await answeredTurn(t, { late, background })
         release()
-        await until('the turn ends with its request', () => fx.runtime.idle() && fx.row()?.status !== 'working', 3000)
+        await until('the turn ends with its request', () => fx.runtime.idle() && fx.row()?.status !== 'working', SLOW)
         rows.push(shown(fx.row()))
       })
     }
@@ -460,21 +461,41 @@ test('a message that waits for such a turn goes out when the request ends', asyn
   const { fx, prompts, release } = await answeredTurn(t)
   assert.equal((await fx.node.peer.call('session.send', { session_id: SESSION, text: 'And the next one' }))?.queued, true)
   release()
-  await until('it is sent at once', () => prompts().length === 2, 3000)
+  await until('it is sent then', () => prompts().length === 2, SLOW)
   await until('it is answered', () => fx.runtime.idle() && fx.row()?.last_text === 'And the next.', SLOW)
+})
+
+test('a message for another model does not cut off such a turn', async (t) => {
+  const { fx, prompts, release } = await answeredTurn(t)
+  assert.equal((await fx.node.peer.call('session.send', { session_id: SESSION, text: 'And the next one', model: 'test-model' }))?.queued, true)
+  await new Promise((ok) => setTimeout(ok, 400)) // longer than an idle request is left open for it
+  assert.deepEqual([fx.calls().filter((c) => c.method === 'session/cancel').length, prompts().length, fx.row()?.status], [0, 1, 'working'])
+  release()
+  await until('it is answered', () => fx.runtime.idle() && fx.row()?.last_text === 'And the next.', SLOW)
+})
+
+test('what such a turn was refused meanwhile is said to agy when its request ends', async (t) => {
+  const { fx, prompts, release } = await answeredTurn(t, { end: { lateAsk: true },
+    resolve: () => ({ allow: false, message: 'Use the saved report instead.', reason: 'readonly_write', answered_by: 'assistant' }) })
+  await until('the refusal is given', () => fx.node.asked.length === 1, SLOW)
+  release()
+  await until('it is said', () => prompts().length === 2, SLOW)
+  assert.match(prompts()[1].params.prompt[0].text, /Use the saved report instead\./)
 })
 
 for (const [name, [end, row]] of Object.entries({
   'fails': [{ endError: 'The model stopped.' }, { status: 'idle', turn_error: 'The model stopped.' }],
   'is lost with its process': [{ endExit: true }, { status: 'idle', turn_error: 'agy acp exited (1)', turn_error_kind: 'transient' }],
+  'streams an error as its last words': [{ lateText: '⚠ Agent execution terminated due to error.' },
+    { status: 'idle', turn_error: 'Agent execution terminated due to error.', turn_error_kind: 'user' }],
   'is stopped by agy': [{ stopReason: 'cancelled' }, { status: 'idle' }],
-  'is stopped by the user': [{}, { status: 'idle' }],
+  'is stopped by the user': [{ stopReason: 'cancelled' }, { status: 'idle' }],
 })) {
   test(`such a turn is not done when its request ${name}`, async (t) => {
     const { fx, release } = await answeredTurn(t, { end })
     if (name.endsWith('user')) await fx.node.peer.call('session.interrupt', { session_id: SESSION })
     else release()
-    await until('the turn ends', () => fx.runtime.idle() && fx.row()?.status !== 'working', 3000)
+    await until('the turn ends', () => fx.runtime.idle() && fx.row()?.status !== 'working', SLOW)
     const { last_text: words, background, ...rest } = shown(fx.row())
     assert.deepEqual([words, rest], ['Read it.', { status: undefined, turn_error: undefined, turn_error_kind: undefined, turn_error_code: undefined, ...row }])
   })
