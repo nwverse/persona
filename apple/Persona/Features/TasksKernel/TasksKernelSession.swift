@@ -232,10 +232,14 @@ final class TasksKernelSession {
         unconfirmed = rosterError ?? NotConfirmed(offline: nextPersonalAccess == .offline)
         discoveryLoaded = true
 
+        // Whose list it is, once that is known: another assistant's goes, also while this one is away.
+        let ticket = effectiveManager.flatMap { manager in
+            if personalStore?.manager != manager { personalStore = nil }
+            return visit.flatMap { kept?.confirm(manager, for: $0) }
+        }
+
         // Personal To-dos store lifecycle (isolated from Core Tasks).
         if nextPersonalAccess == .available, let manager = effectiveManager {
-            let ticket = visit.flatMap { kept?.confirm(manager, for: $0) }
-            if personalStore?.manager != manager { personalStore = nil }
             if personalClient == nil || personalStore == nil {
                 let client = PersonalTodosClient(transport: transport, manager: manager)
                 personalClient = client

@@ -17,16 +17,15 @@ final class PersonalTodosKept {
     private nonisolated static let name = "personal-todos-page"
 
     /// Whose list a copy is. All of it has to be known and the same, or there is no copy: with all assistants shown and the default one not
-    /// known yet, none is shown.
+    /// known yet, none is shown. The server and the account on it are the group and the credential, which that server gave to this phone.
+    /// Not the address: the same server has several, and the app moves between them.
     private nonisolated struct Owner: Codable, Equatable, Sendable {
         var group: String
-        var hubURL: String
         var token: String
         var manager: String
 
         init(_ key: TasksKernelScopeKey, _ manager: TaskManagerID) {
             group = key.group
-            hubURL = key.hubURL
             token = key.tokenFingerprint
             self.manager = manager.rawValue
         }
@@ -130,6 +129,7 @@ final class PersonalTodosKept {
         let new = Visit(id: nextID(), key: key, manager: manager, ticket: nextID())
         visit = new
         dropIfNotOwned()
+        if held == nil { warm() } // one on disk that is not its goes too, once it was read
         return new.id
     }
 
