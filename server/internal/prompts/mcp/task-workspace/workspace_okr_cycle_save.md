@@ -1,4 +1,4 @@
-{{if eq .Lang "ja"}}方向の OKR 周期と指標・環境系列の定義を作成または更新します。新規作成では expected_revision を 0 にし、更新では現在の revision を指定してください。status を active にするには target_accepted が必要です。指標の baseline、target、definition_version と、系列の env_fingerprint、role を明示します。归因結果や delta を送信しても受け付けられません。{{else if eq .Lang "en"}}Create or update a direction OKR cycle and its metric and environment-series definitions. Use expected_revision 0 to create and the current revision to update. Activating a cycle requires target_accepted. Give each metric its baseline, target and definition_version, and each series its env_fingerprint and role. Producer-supplied attribution state or delta values are not accepted.{{else}}创建或更新方向 OKR 周期及其指标、环境序列定义。新建时 expected_revision 为 0，更新时传入当前 revision。激活周期需要 target_accepted。请明确指标的 baseline、target、definition_version，以及序列的 env_fingerprint 和 role。不接受上报方自报的归因状态或 delta。{{end}}{{template "shared/mcp_language" .}}
+{{if eq .Lang "ja"}}方向の OKR 周期と指標・環境系列の定義を作成または更新します。新規作成では expected_revision を 0 にし、更新では現在の revision を指定してください。status を active にするには target_accepted が必要です。指標の baseline、target、definition_version と、系列の env_fingerprint、role、正の expected_cadence（ナノ秒）を明示します。归因結果や delta を送信しても受け付けられません。{{else if eq .Lang "en"}}Create or update a direction OKR cycle and its metric and environment-series definitions. Use expected_revision 0 to create and the current revision to update. Activating a cycle requires target_accepted. Give each metric its baseline, target and definition_version, and each series its env_fingerprint, role and positive expected_cadence (nanoseconds). Producer-supplied attribution state or delta values are not accepted.{{else}}创建或更新方向 OKR 周期及其指标、环境序列定义。新建时 expected_revision 为 0，更新时传入当前 revision。激活周期需要 target_accepted。请明确指标的 baseline、target、definition_version，以及序列的 env_fingerprint、role 和大于 0 的 expected_cadence（纳秒）。不接受上报方自报的归因状态或 delta。{{end}}{{template "shared/mcp_language" .}}
 
 ```json
 {
@@ -69,14 +69,14 @@
       "items": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["id", "metric_id", "env_fingerprint", "role"],
+        "required": ["id", "metric_id", "env_fingerprint", "role", "expected_cadence"],
         "properties": {
           "id": {"type": "string"},
           "metric_id": {"type": "string"},
           "env_fingerprint": {"type": "string"},
           "role": {"type": "string", "enum": ["primary", "control", "history"]},
           "baseline_observation_id": {"type": "string"},
-          "expected_cadence": {"type": "integer", "minimum": 0},
+          "expected_cadence": {"type": "integer", "minimum": 1},
           "stale_after": {"type": "integer", "minimum": 0}
         }
       }
