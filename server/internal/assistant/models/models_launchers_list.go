@@ -737,6 +737,11 @@ func (c *Component) ResolveLauncherModel(ctx context.Context, machine, launcher,
 	if c.isCustomModel(ctx, machine, launcher, model) {
 		return model, true
 	}
+	if managed && manualSavedModel(managedLauncher, model) {
+		// A row the user added by hand survives an upstream list that omits it. Accept the saved spelling without
+		// triggering a catalog refresh; the catalog check above only governs discovered rows.
+		return model, true
+	}
 	if managed {
 		if matched, ok := c.resolveSyncedGatewayCatalogModel(ctx, managedLauncher, model); ok {
 			return matched, true

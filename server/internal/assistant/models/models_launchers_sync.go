@@ -370,6 +370,11 @@ func UnlistedGatewayModel(l StoredLauncher, model string) (string, bool) {
 	if _, ok := gatewayCatalogMatchedModel(l, model); ok {
 		return model, false
 	}
+	if manualSavedModel(l, model) {
+		// The row was typed by hand and saved with the launcher; a complete discovery that no longer lists the id
+		// cannot withdraw a model the user explicitly declared (ProviderModel.Manual provenance).
+		return model, false
+	}
 	// Use the launcher's existing tier aliases; this check adds no alias vocabulary of its own.
 	if alias, err := resolveAPITierAlias(l, model); err == nil && alias != model {
 		if _, ok := gatewayCatalogMatchedModel(l, alias); ok {
@@ -377,6 +382,22 @@ func UnlistedGatewayModel(l StoredLauncher, model string) (string, bool) {
 		}
 	}
 	return model, true
+}
+
+// manualSavedModel reports whether model is a hand-typed row in the launcher's saved model list. The marker is
+// persistence metadata for a row the user added through the add-by-id form (proto.ProviderModel.Manual), so the
+// upstream discovery list omitting the id does not make that model unavailable.
+func manualSavedModel(l StoredLauncher, model string) bool {
+	model = strings.TrimSpace(model)
+	if model == "" {
+		return false
+	}
+	for _, m := range l.Models {
+		if m.Manual && strings.TrimSpace(m.ID) == model {
+			return true
+		}
+	}
+	return false
 }
 
 // gatewayCatalogMatchedModel reports whether model matches an entry in l's synced gateway catalog, returning
