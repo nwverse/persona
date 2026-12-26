@@ -120,10 +120,7 @@ func TestEditQueueUsesFreshMetaAndReconcilesSettle(t *testing.T) {
 
 	// Populate the meta cache so n.meta stays stale within metaMinInterval.
 	cached := func() []string {
-		st, err := os.Stat(p)
-		if err != nil {
-			t.Fatal(err)
-		}
+		st, _ := os.Stat(p)
 		return n.meta(p, st).queue
 	}
 	if q := cached(); !slices.Equal(q, []string{"first"}) {
