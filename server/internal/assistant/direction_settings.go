@@ -22,10 +22,6 @@ func directionAutoReviewPolicySettingKey(id string) string {
 	return settings.DirectionAutoReviewPolicyKey(id)
 }
 
-func directionAutoReviewPolicySettingID(key string) (string, bool) {
-	return settings.DirectionAutoReviewPolicyID(key)
-}
-
 // directionOwnSettings adds the current directions to the ordinary settings catalog. Reads stay available to every
 // assistant conversation; toolPersonaSettings enforces the write boundary (main, or own active lead for prompt).
 func (s *Service) directionOwnSettings(ctx context.Context) []ownSetting {

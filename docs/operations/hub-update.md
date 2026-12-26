@@ -417,6 +417,13 @@ runs but cannot be asked (no answer, no permission, a truncated reply) has not c
 A manual attempt stops waiting after two hours; it does not force a restart at that deadline.
 When only computers were in the way at that deadline, the message names the computer and the reason instead of saying
 the assistant and Agents were busy.
+A refusal at the last moment, when the new program is already in place, puts the old one back and waits again; the status
+then names the computer and the reason too.
+**Apply backup** for a version from before backup policy version 11 also puts the tool links back into the layout that
+version reads, with the built-in assistant stopped so that nothing writes there. The assistant's own computers can only be
+asked through it, so they confirm that they are idle, and take no new work for six seconds, right before it stops. The last
+question before the switch then goes to the other managers' computers only. If anything fails after that, the assistant is
+started again.
 After a confirmed update the hub also replaces its front process (`hub edge`), which holds the port. It asks for that
 every 30 seconds until every computer confirms that it is idle and the installed program passes its upgrade check,
 without a deadline. The hub's log says what the wait is for when a reason is new, and then at most once an hour for

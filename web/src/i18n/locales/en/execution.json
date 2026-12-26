@@ -3,6 +3,7 @@
   "channel_shell": "Computer launcher {name}",
   "model_default": "Default model",
   "blocked_generic": "This combination can't run here.",
+  "runtime_missing": "{machine} doesn’t have {runtime}.",
   "alternatives": "Try instead:",
   "bridged_experimental": "Compatibility bridge (experimental)",
   "automatic": "Automatic",
