@@ -89,7 +89,7 @@ func (c *Component) searchRecall(ctx context.Context, e *kb.Engine, query, kind 
 	}
 	// The private read requires an explicit personal-memory grant and a known caller.
 	personal, _ := ctx.Value(memoryPersonalKey{}).(bool)
-	includeAssistantOnly := personal && caller != nil && (space == "" || space == "main")
+	includeAssistantOnly := guest == "" && personal && caller != nil && (space == "" || space == "main")
 	readCtx, cancel := context.WithTimeout(ctx, semanticSearchTimeout)
 	defer cancel()
 	params := wire.MemoryEntriesParams{Query: query, Space: space}

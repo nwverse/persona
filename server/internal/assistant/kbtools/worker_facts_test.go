@@ -289,11 +289,13 @@ func TestHandoffSharedGrantAndRevocation(t *testing.T) {
 
 func TestGuestRecallIsBoundToAuthenticatedPartition(t *testing.T) {
 	h := newHost(t)
+	h.outward = true
 	if _, err := h.e.ApplyUser(kb.KindProject, "ordinary", kb.UserUpdate{}); err != nil {
 		t.Fatal(err)
 	}
 	for _, space := range []string{"", "studio"} {
 		ctx := WithGuestMemory(kbrel.WithCaller(t.Context(), kbrel.Caller{Known: true, Guest: true, Space: space}), "session-one")
+		ctx = WithMemoryPersonal(ctx, true)
 		want := guestPartition(ctx)
 		if want == "" || want == "main" || space != "" && space != want {
 			t.Fatal(want)
