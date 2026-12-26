@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-// A main chat's copy saved before copies said they are whole (#42166) can miss turns in between, and nothing in it tells.
+// A Persona chat's copy saved before copies said they are whole (#42166) can miss turns in between, and nothing in it tells.
 // It is there to read while the hub cannot be asked. It is never continued, saved again, or taken for the whole chat.
 import { IDBFactory } from "fake-indexeddb";
 import { act } from "react";
@@ -28,18 +28,20 @@ import { getState } from "../../lib/store";
 import { resetStalePullsForTests, useTranscript, type Transcript } from "./useTranscript";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
-let signIns = 0, root: Root, shown: Transcript, scope: string, following = true;
+let signIns = 0, root: Root, shown: Transcript, scope: string, following = true, assistant = false;
 const item = (id: string, seq: number, role: Item["role"] = "assistant", more: Partial<Item> = {}): Item => ({ id, seq, role, kind: "text", text: id, ts: "2026-11-15T10:00:00Z", ...more });
 /** Turn n: its question on line 10n, its answer on the next. */
 const turns = (...ns: number[]) => ns.flatMap((n) => [item(`q${n}`, n * 10, "user"), item(`a${n}`, n * 10 + 1)]);
-const ids = (items: Item[] | undefined = shown.items) => items?.map((row) => row.id).join(" ");
-const names = (...ns: number[]) => ids(turns(...ns));
+const row = (items: Item[]) => items.map((it) => it.id).join(" ");
+const names = (...ns: number[]) => row(turns(...ns));
+const ids = () => row(shown.items);
+const savedIds = (page: FeedCache | null) => page ? row(page.items) : "nothing";
 
-function Probe({ sid, updatedAt }: { sid: string; updatedAt?: string }) {
-  shown = useTranscript("m", sid, { cache: sid === "main" ? { scope, manager: "", main: true } : undefined, updatedAt, isFollowing: () => following });
+function Probe({ sid, updatedAt, pane }: { sid: string; updatedAt?: string; pane?: boolean }) {
+  shown = useTranscript("m", sid, { cache: sid === "main" && !pane ? { scope, manager: "", main: true } : undefined, updatedAt, assistant, isFollowing: () => following });
   return null;
 }
-const open = (sid = "main", updatedAt?: string) => act(async () => root.render(<Probe sid={sid} updatedAt={updatedAt} />));
+const open = (sid = "main", updatedAt?: string, pane = false) => act(async () => root.render(<Probe sid={sid} updatedAt={updatedAt} pane={pane} />));
 const tick = (ms = 5) => act(async () => { await new Promise((resolve) => setTimeout(resolve, ms)); });
 async function until(check: () => boolean) {
   for (let i = 0; i < 500; i++) { if (check()) return; await tick(); }
@@ -52,15 +54,15 @@ const saved = async (sid = "main") => (await import("../../lib/feed-cache-idb"))
 /** What is saved comes to be exactly these rows, and says that none is missing. */
 async function savesOnly(rows: string, sid = "main") {
   let page = await saved(sid);
-  for (let i = 0; i < 300 && ids(page?.items) !== rows; i++) { await tick(10); page = await saved(sid); }
-  expect([ids(page?.items), page?.whole]).toEqual([rows, true]);
+  for (let i = 0; i < 300 && savedIds(page) !== rows; i++) { await tick(10); page = await saved(sid); }
+  expect([savedIds(page), page?.whole]).toEqual([rows, true]);
   return page!;
 }
 /** What the version before leaves: turns 4 to 12 are missing. */
 async function leave(items = turns(1, 2, 3, 13, 14), sid = "main") {
-  const page: FeedCache = { machineID: "m", sessionID: sid, items, hasMore: false, history: "h", coveredSeq: items.at(-1)!.seq, updatedAt: Date.now(), timelineKey: "r" };
-  expect(await (await import("../../lib/feed-cache-idb")).writeFeedCachePage(scope, page)).toBe(true);
+  const page: FeedCache = { machineID: "m", sessionID: sid, items, hasMore: false, history: "h", coveredSeq: items.at(-1)!.seq, updatedAt: Date.now(), timelineKey: "r", ...(sid === "main" ? { manager: "" } : {}) };
   if (sid === "main") expect(writeFeedCache(scope, page)).toBe(true);
+  expect(await (await import("../../lib/feed-cache-idb")).writeFeedCachePage(scope, page)).toBe(true);
   clearMemoryPages();
 }
 /** Opens the chat while the hub is away: all of the old copy is there to read. */
@@ -80,7 +82,7 @@ beforeEach(async () => {
   Object.assign(getState(), { assistant: null });
   localStorage.clear();
   localStorage.setItem("persona.token", `test-credential-${++signIns}`);
-  clearMemoryPages(); scope = feedCacheScope()!; following = true;
+  clearMemoryPages(); scope = feedCacheScope()!; following = true; assistant = false;
   await vi.dynamicImportSettled();
   await (await import("../../lib/feed-cache-sync")).clearFeedCacheSync();
   calls.length = 0;
@@ -92,7 +94,7 @@ it("gives way to the newest page once the hub is back, on screen and in what is 
   await leave();
   await openAway();
   await tick(60);
-  expect(ids((await saved())?.items)).toBe(names(1, 2, 3, 13, 14)); // kept until there is something better
+  expect(savedIds(await saved())).toBe(names(1, 2, 3, 13, 14)); // kept until there is something better
   act(() => { void shown.refresh!(); });
   expect(calls.at(-1)!.path).not.toContain("after_seq");
   await answer(newest(14, 15));
@@ -119,6 +121,83 @@ it("stays on screen under someone who reads further up, and is not saved again",
   await elsewhere();
   await open();
   expect([ids(), shown.hasMore]).toEqual([names(14, 15), true]);
+});
+
+it("gives way on a reload by hand once the reader is back at the end", async () => {
+  await leave();
+  await openAway();
+  following = false;
+  act(() => { void shown.refresh!(); });
+  await answer(newest(14, 15));
+  expect(ids()).toBe(names(1, 2, 3, 13, 14, 15));
+  following = true;
+  act(() => { void shown.refresh!(); });
+  await answer(newest(14, 15));
+  expect([ids(), shown.hasMore]).toEqual([names(14, 15), true]);
+});
+
+const push = (n: number) => act(async () => listener!.items!({ history: "h", items: turns(n), from_seq: n * 10 - 9, to_seq: n * 10 + 1 } as never));
+it("is not saved with a message that follows it, as long as the newest page cannot be had", async () => {
+  await leave();
+  await openAway();
+  await push(15);
+  expect(ids()).toBe(names(1, 2, 3, 13, 14, 15));
+  await tick(1500); // past the time a save waits
+  const page = await saved();
+  expect([savedIds(page), page?.whole]).toEqual([names(1, 2, 3, 13, 14), undefined]);
+});
+
+it("is not saved out of the rows kept on screen: a message after the page from the socket", async () => {
+  await leave();
+  await openAway();
+  following = false;
+  await act(async () => listener!.items!({ ...newest(14, 15), from_seq: 139 } as never));
+  await until(() => ids() === names(1, 2, 3, 13, 14, 15));
+  await push(16);
+  await savesOnly(names(14, 15, 16));
+});
+
+it("is not saved out of the rows kept on screen: a rewritten history that cannot be read", async () => {
+  await leave();
+  await openAway();
+  following = false;
+  act(() => { void shown.refresh!(); });
+  await answer(newest(14, 15));
+  await savesOnly(names(14, 15));
+  await act(async () => listener!.items!({ history: "h2", items: [], from_seq: 1, to_seq: 1 } as never));
+  await until(() => calls.length > 0);
+  await fail();
+  await push(16); // still of the history on screen
+  await tick(1500);
+  expect(savedIds(await saved())).toBe("nothing"); // the other history's rows are gone, these are not theirs
+});
+
+it("is not taken for a whole one when the view starts over with its rows kept on screen", async () => {
+  await leave();
+  await openAway();
+  following = false;
+  act(() => { void shown.refresh!(); });
+  await answer(newest(14, 15));
+  calls.length = 0;
+  assistant = true;
+  await open();
+  expect(ids()).toBe(names(1, 2, 3, 13, 14, 15));
+  await until(() => calls.length > 0);
+  expect(calls.at(-1)!.path).not.toContain("after_seq");
+  await answer(newest(14, 15));
+  await push(16);
+  await savesOnly(names(14, 15, 16));
+});
+
+it("is not taken for a whole one by another view of the chat, such as a split pane", async () => {
+  await leave();
+  await open("main", undefined, true);
+  await until(() => calls.length === 1);
+  expect(calls[0].path).not.toContain("after_seq");
+  await answer(newest(14, 15));
+  await until(() => ids() === names(14, 15));
+  expect(shown.hasMore).toBe(true);
+  await savesOnly(names(14, 15));
 });
 
 it("gives way as well when the hub's first word comes over the socket", async () => {
@@ -166,7 +245,7 @@ it.each([
   ["a report", [...launch, ...turns(2, 3), ...report, ...turns(14)]],
 ])("does not pass for the newest two turns with %s in it", async (_, items) => {
   await leave(items);
-  expect(ids(readFeedCache(scope)?.items)).toMatch(/^q[13] /); // over the hole
+  expect(savedIds(readFeedCache(scope))).toMatch(/^q[13] /); // over the hole
   await open();
   expect(ids()).toMatch(/^q[13] /); // there at once, as ever
   await until(() => calls.length === 1);

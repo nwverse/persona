@@ -211,8 +211,8 @@ test("at the top while the hub is away for a moment", async ({ page, openApp }) 
   expect(await shown(page)).toEqual([7, 8]);
   hub.offline = true;
   answer();
-  await page.waitForTimeout(700);
+  await page.waitForTimeout(3500); // the request tries again by itself: only then has the first read failed
   hub.offline = false;
-  await expect(page.locator("[data-chat-scroll]")).toContainText("Answer 9.", { timeout: 15_000 });
+  await expect(page.locator("[data-chat-scroll]")).toContainText("Answer 9.", { timeout: 20_000 });
   await expect(question(page, 6)).toBeAttached();
 });

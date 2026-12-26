@@ -858,9 +858,10 @@ export function useTranscript(mid: string, sid: string, opts: {
     } : null;
     if (preserved) outdated = null; // this chat is on screen already
     const seed = preserved ?? cached;
-    // A main chat's copy from before copies said they are whole may miss turns in between. It is there to read, and is
-    // neither continued nor saved: the newest page is asked for and takes its place.
-    const sound = (page: { whole?: boolean }) => page.whole ?? !cacheScope;
+    // A Persona chat's copy from before copies said they are whole may miss turns in between, whichever view reads it (a
+    // split pane has no cacheScope; its copies name a manager, an Agent chat's do not). It is there to read, and is neither
+    // continued nor saved: the newest page is asked for and takes its place.
+    const sound = (page: { whole?: boolean; manager?: string }) => page.whole ?? !(cacheScope || assistant || page.manager !== undefined);
     let holed = Boolean(seed && !sound(seed)); // `latest` may miss turns
     let shownHoled = holed; // the rows on screen may
     let seedPage: FeedCache | null = cached;
@@ -1034,9 +1035,9 @@ export function useTranscript(mid: string, sid: string, opts: {
     // The newest page takes the place of rows that may miss turns. Not under someone who reads further up: their rows stay
     // until the chat is opened again, and only the page is saved.
     const mend = (page: Item[], fallback?: boolean): "" | "replace" | "keep" | "covers" => {
-      if (!holed || fallback || !page.length) return "";
-      if (!(itemsRef.current[0]?.seq < page[0].seq)) return "covers";
-      return following.current?.() === false ? "keep" : "replace";
+      const reading = following.current?.() === false;
+      if (!(holed || shownHoled && !reading) || fallback || !page.length) return "";
+      return !(itemsRef.current[0]?.seq < page[0].seq) ? "covers" : reading ? "keep" : "replace";
     };
     const saveShown = () => { latest = itemsRef.current; holed = shownHoled; };
     const boundLatestWindow = () => {
