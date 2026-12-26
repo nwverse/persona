@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"path/filepath"
 	"strings"
 	"time"
@@ -684,6 +685,7 @@ func (n *Node) attachCodexWait(ctx context.Context, w *codexWait, thread, how st
 			n.agents[thread] = row
 		}
 		if n.onAgentsList[w.id] {
+			n.onAgentsList = maps.Clone(n.onAgentsList)
 			delete(n.onAgentsList, w.id)
 			n.onAgentsList[thread] = true
 		}

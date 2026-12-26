@@ -1,12 +1,16 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/curate"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/memsrc"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/overview"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/portrait"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
@@ -21,20 +25,20 @@ func TestUpdateConfigFields(t *testing.T) {
 	t.Cleanup(func() { overview.SetExitApplicabilityMerge("") })
 
 	const (
-		memory       = iota // includes person exports, standing traces and the page pool
-		refresh             // also reset overview and portrait refresh deduplication
-		dropPortrait        // also discard the saved portrait projection
+		memory          = iota // includes person exports, standing traces and the page pool
+		refresh                // also reset overview and portrait refresh deduplication
+		rebuildPortrait        // invalidate the portrait rebuild key but retain the current snapshot
 	)
 	reads := map[string]struct {
 		raw    string
 		effect int
 	}{
-		"Language":                      {`{"language":"en"}`, dropPortrait},
-		"Timezone":                      {`{"timezone":"UTC"}`, dropPortrait},
-		"StandingAutoPromote":           {`{"standing_auto_promote":"active"}`, dropPortrait},
-		"AllowS6CorroboratedFourFacets": {`{"allow_s6_corroborated_four_facets":false}`, dropPortrait},
-		"ApplicabilityMerge":            {`{"applicability_merge":"shadow"}`, dropPortrait},
-		"ClaimsRead":                    {`{"claims_read":"on"}`, dropPortrait},
+		"Language":                      {`{"language":"en"}`, rebuildPortrait},
+		"Timezone":                      {`{"timezone":"UTC"}`, rebuildPortrait},
+		"StandingAutoPromote":           {`{"standing_auto_promote":"active"}`, rebuildPortrait},
+		"AllowS6CorroboratedFourFacets": {`{"allow_s6_corroborated_four_facets":false}`, rebuildPortrait},
+		"ApplicabilityMerge":            {`{"applicability_merge":"shadow"}`, rebuildPortrait},
+		"ClaimsRead":                    {`{"claims_read":"on"}`, rebuildPortrait},
 		"OverviewStanding":              {`{"overview_standing":"single"}`, refresh},
 		"OverviewPrincipleV2":           {`{"overview_principle_v2":"shadow"}`, refresh},
 		"OverviewPrincipleV2Error":      {`{"overview_principle_v2":"invalid"}`, refresh},
@@ -102,7 +106,8 @@ func TestUpdateConfigFields(t *testing.T) {
 			m := &a.memCache
 			m.memValid, m.ppValid, m.traceExtrasValid, m.exitValid, m.aliasValid = true, true, true, true, true
 			a.ovRefreshValid, a.portraitRefOK, a.portraitHasFP = true, true, true
-			a.portraitSnap = portrait.New("zh-Hans")
+			pt := portrait.New("zh-Hans")
+			a.portraitSnap = pt
 			if err := a.UpdateConfig(raw); err != nil {
 				t.Fatal(err)
 			}
@@ -115,9 +120,9 @@ func TestUpdateConfigFields(t *testing.T) {
 			if a.ovRefreshValid != (tc.effect < refresh) || a.portraitRefOK != (tc.effect < refresh) {
 				t.Fatal("incorrect refresh deduplication state")
 			}
-			drop := tc.effect == dropPortrait
-			if (a.portraitSnap == nil) != drop || a.portraitHasFP == drop || (a.portraitSeq == 1) != drop {
-				t.Fatal("incorrect portrait snapshot, fingerprint or sequence")
+			rebuild := tc.effect == rebuildPortrait
+			if a.portraitSnap != pt || a.portraitHasFP == rebuild || (a.portraitSeq == 1) != rebuild {
+				t.Fatal("incorrect retained portrait snapshot, fingerprint or sequence")
 			}
 			if err := a.UpdateConfig(raw); err != nil {
 				t.Fatal(err)
@@ -183,4 +188,149 @@ func TestUpdateConfigReadLanguageAndCutoff(t *testing.T) {
 	if a.serviceAsOfDay() != "2026-01-01" || a.profileSnapshot(old.State).Lang != "zh-Hans" {
 		t.Fatal("clearing overrides did not restore hub defaults")
 	}
+}
+
+func TestUpdateConfigRetainsAndRebuildsPortrait(t *testing.T) {
+	t.Setenv(curate.StandingAutoPromoteEnv, "")
+	t.Setenv(curate.ClaimsReadEnv, "")
+	t.Setenv(curate.ApplicabilityMergeEnv, "")
+	t.Cleanup(func() { overview.SetExitApplicabilityMerge("") })
+
+	dir := t.TempDir()
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := func() time.Time { return time.Date(2026, 12, 26, 1, 0, 0, 0, time.UTC) }
+	a := &app{
+		hubLoc:      time.UTC,
+		pubDebounce: time.Hour, // keep the refresh pending until the test drains it explicitly
+		c: &curate.Curator{
+			St: st, Cfg: curate.Defaults(), Loc: time.UTC, Lang: "zh-Hans",
+			Live: &curate.Live{}, Now: now,
+		},
+	}
+	a.openOverview(dir)
+	a.openLedger(dir)
+	t.Cleanup(a.Close)
+
+	const entryID = "i-update-config-portrait"
+	st.Lock()
+	st.S.ActiveDays = []string{"2026-12-25"}
+	st.S.Entries[entryID] = &entry.Entry{
+		ID: entryID, Facet: entry.Persona, Status: entry.Stable, Origin: entry.SelfReport,
+		Text: "I like pruning herbs in the quiet morning", Count: 2, First: "2026-12-25", Last: "2026-12-25",
+		Evidence: []entry.Evidence{{
+			Source: entry.SrcAssistant, Ref: "chats/update-config-portrait", Day: "2026-12-25",
+			Role: "user", Who: entry.WhoSelf, Quote: "I like pruning herbs in the quiet morning",
+		}},
+	}
+	zh := portrait.Build(st.S, portrait.BuildOptions{
+		Now: now(), Lang: "zh-Hans", DataThrough: "2026-12-25",
+		ApplicabilityMerge: a.applicabilityMergeMode(),
+	})
+	if zh.BioOverview == "" {
+		st.Unlock()
+		t.Fatal("fixture did not produce a portrait overview")
+	}
+	a.c.Publish()
+	st.Unlock()
+	if err := a.saveAndSetPortrait(dir, zh, false); err != nil {
+		t.Fatal(err)
+	}
+	a.c.OnPublish = a.onPublish
+	liveSeq := a.c.Live.Snapshot().Seq
+	portraitSeq := func() uint64 {
+		a.portraitMu.RLock()
+		defer a.portraitMu.RUnlock()
+		return a.portraitSeq
+	}
+
+	overviewEntry := func(label string) memsrc.Entry {
+		t.Helper()
+		res, _, err := a.memoryPage(memsrc.Params{
+			Contribution: memorySourceID, Limit: 100, ResidentBytes: 8192, AsOfDay: "2026-12-25",
+		})
+		if err != nil {
+			t.Fatalf("%s: memoryPage: %v", label, err)
+		}
+		for _, e := range res.Entries {
+			if e.ID == "portrait:overview" {
+				return e
+			}
+		}
+		t.Fatalf("%s: portrait carrier missing from memory.entries", label)
+		return memsrc.Entry{}
+	}
+	assertOverview := func(label, bio string) {
+		t.Helper()
+		e := overviewEntry(label)
+		if !strings.Contains(e.Text, bio) {
+			t.Fatalf("%s: portrait overview %q does not contain rebuilt bio %q", label, e.Text, bio)
+		}
+	}
+
+	assertOverview("before UpdateConfig", zh.BioOverview)
+
+	if err := a.UpdateConfig([]byte(`{"language":"en"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if got := a.portraitLoadedSnapshot(); got != zh {
+		t.Fatalf("immediately after language update portrait snapshot changed or disappeared: %p", got)
+	}
+	a.portraitMu.RLock()
+	hasFP, refOK := a.portraitHasFP, a.portraitRefOK
+	a.portraitMu.RUnlock()
+	if hasFP || refOK {
+		t.Fatal("language update did not invalidate the portrait fingerprint and refresh key")
+	}
+	assertOverview("immediately after language update", zh.BioOverview)
+
+	a.DrainPublish()
+	if got := a.c.Live.Snapshot().Seq; got != liveSeq {
+		t.Fatalf("config refresh unexpectedly published new state: seq %d -> %d", liveSeq, got)
+	}
+	en := a.portraitLoadedSnapshot()
+	if en == nil || en.Lang != "en" {
+		t.Fatalf("portrait after scheduled refresh = %+v, want lang en", en)
+	}
+	if en.BioOverview == zh.BioOverview {
+		t.Fatalf("language rebuild did not change the deterministic bio: %q", en.BioOverview)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, portrait.FileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	diskPT, err := portrait.ParseBytes(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if diskPT.Lang != "en" {
+		t.Fatalf("portrait.json lang = %q, want en", diskPT.Lang)
+	}
+	assertOverview("after language rebuild", en.BioOverview)
+
+	seqBeforePolicy := portraitSeq()
+	if err := a.UpdateConfig([]byte(`{"language":"en","standing_auto_promote":"active"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if got := a.portraitLoadedSnapshot(); got != en {
+		t.Fatalf("immediately after policy update portrait snapshot changed or disappeared: %p", got)
+	}
+	a.portraitMu.RLock()
+	hasFP, refOK, seqAfterPolicy := a.portraitHasFP, a.portraitRefOK, a.portraitSeq
+	a.portraitMu.RUnlock()
+	if hasFP || refOK || seqAfterPolicy != seqBeforePolicy+1 {
+		t.Fatalf("policy update did not reset portrait rebuild state: hasFP=%v refOK=%v seq=%d (before=%d)",
+			hasFP, refOK, seqAfterPolicy, seqBeforePolicy)
+	}
+	assertOverview("immediately after policy update", en.BioOverview)
+	a.DrainPublish()
+	if got := a.portraitLoadedSnapshot(); got == nil || got.Lang != "en" {
+		t.Fatalf("portrait after policy refresh = %+v, want retained en snapshot", got)
+	}
+	if got := portraitSeq(); got <= seqAfterPolicy {
+		t.Fatalf("policy publish refresh did not reload/rebuild the portrait: seq %d -> %d", seqAfterPolicy, got)
+	}
+	assertOverview("after policy rebuild", a.portraitLoadedSnapshot().BioOverview)
 }

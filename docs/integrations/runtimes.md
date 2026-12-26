@@ -508,12 +508,22 @@ To avoid going to the computer and clicking every time, the plugin is split into
   (the Dockerfile, `deploy.sh` and `publish.sh` all run it), so node always carries the plugin from the same build as itself. A build that skipped generation carries no package and offers nothing.
   The compressed form never leaves the program that carries it. The archive is named `packages-<hash>.tar.gz` although it is zstd: before a released program installs a new one,
   it looks for such a name inside it (`update.CheckRuntimePackages`) and refuses a program that has none.
-- **Packed without comments** (#28442): `Generate` packs the `.js` and `.mjs` files of the runtime packages (`Packages`, not `Assets`) without their `//` and `/* */` comments
-  (`server/internal/runtimepkg/jscomments.go`). Every line break stays, so line numbers in stack traces still match the files in `integrations/`. A leading `#!` line stays, and so do
+- **Packed without comments and layout** (#28442, #42431): `Generate` packs the `.js` and `.mjs` files of the runtime packages (`Packages`, not `Assets`) without their `//` and `/* */` comments,
+  the spaces that no two tokens need, and the line breaks that cannot end a statement (`server/internal/runtimepkg/jscomments.go`). A leading `#!` line stays, and so do
   `/*!` comments, comments naming `@license` or `@preserve`, and HTML-like comments (`<!--`, `-->`, which are code in a module). Each file is parsed before and after with
-  `github.com/tdewolff/parse/v2/js`. If either does not parse, or the two syntax trees differ, the file is packed as it is; `TestRuntimePackagesStripCleanly` fails when a file in
+  `github.com/tdewolff/parse/v2/js`. If either does not parse, or the two syntax trees differ, the file keeps its lines; `TestRuntimePackagesStripCleanly` fails when a file in
   `integrations/` would fall back that way. The package hash is computed over the packed files, which is what a loader hashes after unpacking. A runtime started straight from an
-  `integrations/` checkout hashes its commented files, so node offers it its own package once ("Which wins" below).
+  `integrations/` checkout hashes its own files, so node offers it its own package once ("Which wins" below).
+- **A stack trace of a packed script** names lines that `integrations/` does not have. Token for token the two files are the same, so the place can be found again. From `server/`, with the
+  package's hash (it is in the path of the file, `runtime-packages/<package>/<hash>/`, and in hello) and one or more places:
+
+  ```sh
+  go run ./internal/runtimepkg/gen -src ../integrations -find <package hash> antigravity/lib/runtime.js:12:3456
+  # integrations/antigravity/lib/runtime.js:345:12	<that line>
+  ```
+
+  It looks at the sources in the checkout first, then at the last 300 commits that touched `integrations/`, and says at which commit it found the package. When the packer itself has
+  changed since, check out the commit the program was built from.
 - **Flow**: hello carries `package: {name, hash}`; when node carries a package with the same name and a different hash, the reply includes `update: {name, hash, version}`.
   The SDK passes it to `onUpdate`; the loader fetches the files with `runtime.package`, checks paths, sizes and hashes, and writes them to `<store>/<hash>/` (written alongside and then renamed, so there's never a half-written version).
   It then **waits until the phone has no cards from this runtime** (`rt.busy()`, at most 2 hours), stops the old one, imports the new one and starts it. If the new one fails to start, it goes back to the old one

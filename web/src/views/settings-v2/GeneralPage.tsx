@@ -20,6 +20,7 @@ import { ordered, useSidebarPrefs } from "../../lib/sidebar-pages";
 import { showTurnedOnPage } from "../../lib/sidebar-page-more";
 import { setStarredEnabled, useStarredSetting } from "../../lib/starred-summary";
 import {
+  resolveStartPageKey,
   startPageGone,
   useExtensionPagesKnown,
   useStartPage,
@@ -377,7 +378,8 @@ function StartAndChatCard() {
   )
     .filter((k) => k !== "settings")
     .map((k) => byKey.get(k)!);
-  const listed = !startKey || byKey.has(startKey);
+  const resolvedStartKey = resolveStartPageKey(startKey, (k) => byKey.has(k));
+  const listed = !resolvedStartKey || byKey.has(resolvedStartKey);
   const gone =
     !listed &&
     online &&
@@ -415,7 +417,7 @@ function StartAndChatCard() {
         stackOnNarrow
       >
         <select
-          value={startKey}
+          value={resolvedStartKey}
           onChange={(e) => void chooseStartPage(e.target.value)}
           aria-label={t("settings.start_page_open_on")}
           className={cx(settingsFieldClass, "min-w-36 max-sm:w-full")}
@@ -427,7 +429,7 @@ function StartAndChatCard() {
             </option>
           ))}
           {!listed && (
-            <option value={startKey} disabled>
+            <option value={resolvedStartKey} disabled>
               {gone ? t("settings.start_page_unavailable") : t("settings.start_page_checking")}
             </option>
           )}

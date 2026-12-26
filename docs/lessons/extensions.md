@@ -1,5 +1,10 @@
 # Lessons: extension settings lifecycle
 
+- The GitHub comparison endpoint returns a diff from the common ancestor
+  (#42487). Check that ancestor against the submitted review before using the
+  files. Test a force push with a convincing patch, a renamed path reused by
+  another file and a credential refresh between the review and the comparison.
+
 - Tool text and client views have separate privacy boundaries (#42467). Check the
   serialized `no_cache` field and the generic fallback on every view with private
   labels. Test both an explicit request and the same call on a text-only host.
@@ -14,6 +19,11 @@
   Compare their actual local start dates and end times before taking differences.
   Test a year with week 53, the same local cutoff across a clock change and a
   replacement between index reads. Do not match task identities by title alone.
+
+- A household preview copied through JSON loses the typed relation slices
+  until `Base.Check` restores them (#42513). Check the copy before simulating
+  a write. Test the same approval against a reopened store. A pending purchase
+  can reduce the shopping gap without increasing the stock available to cook.
 
 - An omitted model selects the global budget (#42229). Check tool arguments against the advertised
   field names before decoding into a struct. A typo or a null value can otherwise look like omission.

@@ -1,6 +1,6 @@
 Main/lead,readonly,user_requested,preapproved start now; others/owner_step need 开始. Queued≠started. Edits:readonly=false. Honor org readonly. Explicit repo URL/path wins. Optional lookup only for repo work. task-plan.md.{{if .CollaborationRoles}} Use a worker role in `tier` or omit for default. Persona tries its ordered fallbacks on the chosen computer. Set `model`, `effort` or `speed` only on explicit request. For a review or verify stage that needs independent checks, set stages[].parallel_roles to 2-4 unique @roles; every seat checks the same commit read-only, and one merged rework returns to the writer.{{end}}
 
-wait_seconds observes only one immediate task dispatch inline ≤50s: completed(this input's reply), question(pending interaction_id), timeout/cancelled/unavailable/interrupted/failed, known input/session IDs. 0/omit=usual receipt. Never answers questions, accepts tasks, resends/cancels. task_review still supervises. Older nodes time out, no wrong reply{{template "shared/mcp_language" .}}
+wait_seconds observes ≤50s for one immediate task: completed(reply), question(pending interaction_id), timeout/cancelled/unavailable/interrupted/failed, known IDs. 0/omit=receipt. Never answers, accepts, resends/cancels. task_review supervises. Older nodes time out, no wrong reply{{template "shared/mcp_language" .}}
 
 ```json
 {
@@ -98,7 +98,7 @@ wait_seconds observes only one immediate task dispatch inline ≤50s: completed(
           },
           "runtime": {"type": "string"},
 {{if not .CollaborationRoles}}          "channel": {"type": "string"},
-{{end}}          "capability": {"type": "string", "enum": ["readonly", "plan", "workspace", "full"]},
+{{end}}          "capability": {"type": "string", "enum": ["readonly", "plan", "workspace", "full"], "description": "Omit to inherit global tier; workspace caps edits/cmds"},
 {{if not .CollaborationRoles}}          "launcher": {
             "type": "string"
           },

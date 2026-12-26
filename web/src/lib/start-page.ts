@@ -14,7 +14,7 @@ import { feedCacheScope } from "./feed-cache";
 import { useChosenManager } from "./manager-choice";
 import { NAV_PAGES } from "./persona-nav";
 import { adoptOverview, getOverviewPrefs, isSection, keepSections, noteOverviewKept, noteSectionsLocal, onOverviewSaved, overviewChosen, overviewElsewhere, overviewKept, readOverview, sectionsLocal, type CardEntry, type SectionEntry } from "./overview-cards";
-import { adoptSidebarOmitted, adoptSidebarPrefs, chosen, getSidebarOmitted, getSidebarPrefs, onSidebarPrefsSaved, pageKey, readPrefs, type SidebarEdit } from "./sidebar-pages";
+import { adoptSidebarOmitted, adoptSidebarPrefs, chosen, getSidebarOmitted, getSidebarPrefs, onSidebarPrefsSaved, pageKey, readPrefs, readSidebarOmitted, type SidebarEdit } from "./sidebar-pages";
 import { getHiddenNavPages, hasSidebarVisibility, isProtectedNavPage, setNavPageHidden } from "./sidebar-display";
 import { isResumed } from "./reconnect";
 import { navigate, parse, type Route } from "./router";
@@ -63,6 +63,14 @@ export function noteStartPageSynced(e?: unknown) {
 
 const LEGACY_HEALTH_START_KEY = "health";
 const HEALTH_EXTENSION_START_KEY = "p:health/home";
+
+/** Resolve a saved start-page key against the currently listed sidebar keys: legacy built-in "health" maps onto
+ *  standalone "p:health/home" once installed, without mutating the stored preference. */
+export function resolveStartPageKey(key: string, hasKey: (k: string) => boolean): string {
+  return key === LEGACY_HEALTH_START_KEY && !hasKey(LEGACY_HEALTH_START_KEY) && hasKey(HEALTH_EXTENSION_START_KEY)
+    ? HEALTH_EXTENSION_START_KEY
+    : key;
+}
 
 /** The route a page's key opens; null for the main chat and for a key this version does not know. */
 export function startRoute(key: string): Route | null {
@@ -161,9 +169,20 @@ export async function patchSidebarVisibility(op: "omit_page" | "restore_page", k
   const hello = helloOverview;
   const result = await api<{ sidebar_omitted?: unknown }>("/navigation", { method: "PATCH", json: { op, page } });
   if (!Array.isArray(result.sidebar_omitted)) throw new Error("Missing sidebar_omitted");
+  let latestOmitted = result.sidebar_omitted;
+  // Restoring standalone Health also clears a legacy "health" omission so the read-time fallback never re-hides it.
+  if (op === "restore_page" && page === HEALTH_EXTENSION_START_KEY && readSidebarOmitted(latestOmitted).has(LEGACY_HEALTH_START_KEY)) {
+    const cleaned = await api<{ sidebar_omitted?: unknown }>("/navigation", { method: "PATCH", json: { op: "restore_page", page: LEGACY_HEALTH_START_KEY } });
+    if (Array.isArray(cleaned.sidebar_omitted)) latestOmitted = cleaned.sidebar_omitted;
+  }
   if (hello === helloOverview && scope === feedCacheScope()) {
-    for (const key of getHiddenNavPages()) if (pageKey(key) === page) setNavPageHidden(key, false);
-    if (version === omissionVersion) adoptSidebarOmitted(result.sidebar_omitted);
+    for (const k of getHiddenNavPages()) {
+      const ck = pageKey(k);
+      if (ck === page || (op === "restore_page" && page === HEALTH_EXTENSION_START_KEY && ck === LEGACY_HEALTH_START_KEY)) {
+        setNavPageHidden(k, false);
+      }
+    }
+    if (version === omissionVersion) adoptSidebarOmitted(latestOmitted);
   }
   return "saved";
 }

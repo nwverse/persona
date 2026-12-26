@@ -1,6 +1,6 @@
 {
   "name": "task_plan",
-  "description": "Main/lead,readonly,user_requested,preapproved start now; others/owner_step need 开始. Queued≠started. Edits:readonly=false. Honor org readonly. Explicit repo URL/path wins. Optional lookup only for repo work. task-plan.md.\n\nwait_seconds observes only one immediate task dispatch inline ≤50s: completed(this input's reply), question(pending interaction_id), timeout/cancelled/unavailable/interrupted/failed, known input/session IDs. 0/omit=usual receipt. Never answers questions, accepts tasks, resends/cancels. task_review still supervises. Older nodes time out, no wrong reply",
+  "description": "Main/lead,readonly,user_requested,preapproved start now; others/owner_step need 开始. Queued≠started. Edits:readonly=false. Honor org readonly. Explicit repo URL/path wins. Optional lookup only for repo work. task-plan.md.\n\nwait_seconds observes ≤50s for one immediate task: completed(reply), question(pending interaction_id), timeout/cancelled/unavailable/interrupted/failed, known IDs. 0/omit=receipt. Never answers, accepts, resends/cancels. task_review supervises. Older nodes time out, no wrong reply",
   "input_schema": {
     "type": "object",
     "required": [
@@ -311,7 +311,8 @@
                 "plan",
                 "workspace",
                 "full"
-              ]
+              ],
+              "description": "Omit to inherit global tier; workspace caps edits/cmds"
             },
             "launcher": {
               "type": "string"

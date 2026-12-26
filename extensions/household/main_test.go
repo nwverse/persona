@@ -104,8 +104,8 @@ func TestManifest(t *testing.T) {
 
 func TestManifestMCPToolsMatchesCode(t *testing.T) {
 	d := parseManifest(t)
-	if d.Version != "0.3.0" {
-		t.Fatalf("version = %q, want 0.3.0", d.Version)
+	if d.Version != "0.4.0" {
+		t.Fatalf("version = %q, want 0.4.0", d.Version)
 	}
 	if d.Engines.ExtensionProtocol != 1 || d.Engines.Persona != ">=202612060546" {
 		t.Fatalf("engines = %+v, want extension_protocol=1 persona=>=202612060546", d.Engines)
@@ -151,8 +151,8 @@ func TestManifestMCPToolsMatchesCode(t *testing.T) {
 			t.Errorf("%s: manifest input_schema differs from mcp.Tools():\ngot:  %s\nwant: %s", ct.Name, mt.InputSchema, codeSchemaBytes)
 		}
 	}
-	if readCount != 6 || writeCount != 9 {
-		t.Fatalf("access split = %d read / %d write, want 6 read / 9 write", readCount, writeCount)
+	if readCount != 6 || writeCount != 10 {
+		t.Fatalf("access split = %d read / %d write, want 6 read / 10 write", readCount, writeCount)
 	}
 }
 

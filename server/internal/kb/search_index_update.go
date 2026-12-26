@@ -395,6 +395,9 @@ func (u *indexUpdate) indexFiles(ctx context.Context) ([]*dirEnt, error) {
 				return err
 			}
 		}
+		if d.Type()&os.ModeSymlink != 0 && isProjectLogShardRel(rel) {
+			return nil
+		}
 		parentRel := filepath.ToSlash(filepath.Dir(rel))
 		if parentRel == "." {
 			parentRel = ""

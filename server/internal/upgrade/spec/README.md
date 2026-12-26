@@ -106,30 +106,30 @@ Every individual TLC run is well under the 60 s budget (typically < 1 s).
 
 Each row is machine-checked by [`tools/anchor_check.py`](tools/anchor_check.py)
 against [`tools/anchors.tsv`](tools/anchors.tsv); the suite fails if a symbol is
-renamed or removed. Line numbers are approximate at `24c3dc11cfb`; the symbol
+renamed or removed. Line numbers are approximate at `600cde2ef98`; the symbol
 pattern is the durable anchor.
 
 | Fact | Production anchor |
 | --- | --- |
-| Phase vocabulary + `preFencePhases` | `server/internal/upgrade/install_state.go:63-103` |
-| Rollback verdict / fence block | `install_state.go:181` (`rollbackVerdict`) |
-| **B1** lock-first `ClaimRollback` | `install_state.go:333` |
-| **B3** `RollbackPrograms` (restore + resolved/receipt write) | `install_state.go:390` |
-| Durable fence `markCutoverMayCommit` | `install_state.go:421` |
-| `RecordCommitted` / `RecordCommitUnknown` / `Resolve` | `install_state.go:434 / 439 / 450` |
-| `pending.json` path | `server/internal/update/install.go:240` (`PendingPath`) |
-| `RestoreAll` | `update/install.go:171` |
+| Phase vocabulary + `preFencePhases` | `server/internal/upgrade/install_state.go:64-101` |
+| Rollback verdict / fence block | `install_state.go:218` (`rollbackVerdict`) |
+| **B1** lock-first `ClaimRollback` | `install_state.go:370` |
+| **B3** `RollbackPrograms` (restore + resolved/receipt write) | `install_state.go:427` |
+| Durable fence `markCutoverMayCommit` | `install_state.go:460` |
+| `RecordCommitted` / `RecordCommitUnknown` / `Resolve` | `install_state.go:485 / 490 / 501` |
+| `pending.json` path | `server/internal/update/install.go:245` (`PendingPath`) |
+| `RestoreAll` | `update/install.go:176` |
 | Watch driver / rename target / history marker | `server/internal/update/watch.go:31 / 98 / 81` |
-| **B2** `Unclaim` (`.watch` → pending) | `update/watch.go:104` |
-| **B2** boot calls `Unclaim` before the phase branch | `server/internal/hub/updateprogram/boot.go:43` |
-| Real boot recovery entry for drills | `hub/selfupdate.go:470` (`BootRecoveryForTest`) |
-| Begin-cutover save callback wiring | `server/internal/hub/selfupdate_cutover.go:49` |
-| Watchdog atomic claim before rename | `server/internal/hubcli/updatewatch.go:58` |
+| **B2** `Unclaim` (`.watch` → pending) | `update/watch.go:126` |
+| **B2** boot calls `Unclaim` before the phase branch | `server/internal/hub/updateprogram/boot.go:94` |
+| Real boot recovery entry for drills | `hub/selfupdate.go:355` (`BootRecoveryForTest`) |
+| Begin-cutover save callback wiring | `server/internal/hub/selfupdate_cutover.go:41` |
+| Watchdog atomic claim before rename | `server/internal/hubcli/updatewatch.go:61` |
 | Restored-group SHA-256 identity | `server/internal/update/restore_identity.go:17` |
-| **B3** strict `ReconcileNoAttemptPending` gate | `server/internal/upgrade/retired_rollback.go:23` |
+| **B3** strict `ReconcileNoAttemptPending` gate | `server/internal/upgrade/retired_rollback.go:47` |
 | Hub built-in writer admission | `server/internal/upgrade/builtin.go:5` (`AdmitBuiltin`) |
 | Solo manager startup admission / block | `server/internal/managerupdate/controlled.go:243` |
-| Guardian `previous_restored` receipt | `server/internal/managerupdate/transaction.go:446` |
+| Guardian `previous_restored` receipt | `server/internal/managerupdate/transaction.go:210` |
 
 ## The four-gate anti-vacuity proof
 
@@ -287,6 +287,6 @@ logs/graphs, and trace reports.
 `.github/workflows/upgrade-formal.yml` runs this suite only when upgrade
 state-machine paths change (`server/internal/upgrade/**`,
 `server/internal/update/**`, `server/internal/hub/selfupdate*.go`,
-`server/internal/hubcli/**`, `server/internal/managerupdate/**`, the spec and
+`server/internal/hub/updateprogram/**`, `server/internal/hubcli/**`, `server/internal/managerupdate/**`, the spec and
 the gate itself). Ordinary PRs do not start the job. The jar is cached under a
 key that embeds its SHA-256 and is checksum-verified on every run.

@@ -313,7 +313,7 @@ func (s *Service) setModuleSwitch(ctx context.Context, raw json.RawMessage) (*ow
 }
 
 func (s *Service) layoutSetting() uiplacementshttp.Setting {
-	return uiplacementshttp.NewBackgroundLinkedSetting(s.managerIdentity(), s.hello, s.uiPlacementsStore, s.publishPlacements, s.settingsChanged)
+	return uiplacementshttp.NewBackgroundLinkedSetting(s.managerIdentity(), s.hello, s.uiPlacementsStore, s.publishPlacements, s.settingsChanged).WithBots(s.listsBot)
 }
 
 func (s *Service) allOwnSettings(ctx context.Context) []ownSetting {

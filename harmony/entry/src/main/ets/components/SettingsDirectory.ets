@@ -339,7 +339,7 @@ export struct SettingsDirectory {
     return listed.concat(LOCAL_SEARCH_ROUTES.filter((id:string)=>!listed.includes(id) && settingLabel(id,this.label).toLocaleLowerCase()===query));
   }
   private rows(group:string):string[] {
-    const screens=this.model.machines.some((machine:ResourceRow):boolean=>{
+    const screens=this.model.screenShareModuleAllowed() && this.model.machines.some((machine:ResourceRow):boolean=>{
       const data=machine.data();
       return ['computer','browser'].some((service:string):boolean=>{
         const capability=Wire.object(data,service);

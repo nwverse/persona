@@ -297,9 +297,18 @@ func (c *findCache) probeDir(dir, rel string) *dirListing {
 	}
 	c.dirReads.Add(1)
 	des, err := os.ReadDir(dir)
-	ents := make([]dirEnt, len(des))
-	for i, d := range des {
-		ents[i] = newDirEnt(rel, d.Name(), d.IsDir())
+	ents := make([]dirEnt, 0, len(des))
+	for _, d := range des {
+		if d.Type()&os.ModeSymlink != 0 {
+			childRel := d.Name()
+			if rel != "" {
+				childRel = rel + "/" + childRel
+			}
+			if isProjectLogShardRel(childRel) {
+				continue
+			}
+		}
+		ents = append(ents, newDirEnt(rel, d.Name(), d.IsDir()))
 	}
 	l := &dirListing{ents: ents}
 	l.bytes = dirListingBytes(dir, l)

@@ -1419,7 +1419,9 @@ func (a *app) UpdateConfig(raw json.RawMessage) error {
 		a.portraitMu.Lock()
 		a.portraitRefOK = false
 		if portraitChanged {
-			a.portraitSnap = nil
+			// Keep serving the previous portrait until the publish refresh rebuilds it.
+			// Dropping the pointer here leaves memory.entries without a portrait carrier
+			// whenever no later state publish occurs, including read-only instances.
 			a.portraitHasFP = false
 			a.portraitSeq++
 		}
@@ -1442,6 +1444,13 @@ func (a *app) UpdateConfig(raw json.RawMessage) error {
 	}
 	if readChanged {
 		a.invalidateMemoryCaches("config")
+	}
+	publishRefresh := false
+	if refreshCfgChanged && a.c != nil && a.c.Live != nil && a.c.OnPublish != nil {
+		if snap := a.c.Live.Snapshot(); snap != nil && snap.State != nil {
+			a.onPublish(snap.State)
+			publishRefresh = true
+		}
 	}
 	if modelRouteChanged {
 		log.Printf("enkeep-memory: model route updated (mode=%s, primary=%d, fallback=%d)",
@@ -1499,7 +1508,7 @@ func (a *app) UpdateConfig(raw json.RawMessage) error {
 		log.Printf("enkeep-memory: wire_applicability is now %t (active=%t, reincluded=%t)",
 			enabled, active, reincluded)
 	}
-	if (claimsReadChanged || standingProfileChanged || wireApplicabilityChanged) && a.c != nil && a.c.OnPublish != nil {
+	if !publishRefresh && (claimsReadChanged || standingProfileChanged || wireApplicabilityChanged) && a.c != nil && a.c.OnPublish != nil {
 		a.warmMemoryPoolAsync()
 	}
 	if cfg.PauseBackground {

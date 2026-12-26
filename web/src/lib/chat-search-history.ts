@@ -38,8 +38,10 @@ export async function loadEarlierForSearch(o: {
     await o.frame();
     await o.frame();
     const after = o.get();
+    const nowFirst = after.items[0]?.seq ?? Infinity;
+    if (nowFirst > firstSeq && !after.error) continue; // newer rows took the place of these: on from the first of them
     // nothing older came: failed if an error stands (the same text as an earlier failure counts), else just nothing
-    if ((after.items[0]?.seq ?? Infinity) >= firstSeq) return after.error ? "load_failed" : "no_progress";
+    if (nowFirst >= firstSeq) return after.error ? "load_failed" : "no_progress";
     o.onPage(page + 1);
     if (!after.hasMore) return "start";
   }

@@ -376,7 +376,7 @@ func (s *Service) askInChannel(ctx context.Context, id string, ix proto.Interact
 }
 
 // channelInteractionEnded handles a card being over (answered anywhere, withdrawn, expired). What was sent as text
-// cannot be taken back: it only stops waiting, and a reply is then an ordinary message. inChat means the card was
+// cannot be taken back: it only stops waiting, and a reply just after is told so (AnswerAsk). inChat means the card was
 // taken back because the user wrote in the conversation, so their next words are no late answer to it.
 func (s *Service) channelInteractionEnded(ix proto.Interaction, inChat bool) {
 	channelpace.InteractionEnded(context.Background(), channelPorts{s}, ix, inChat)
@@ -637,11 +637,11 @@ func (p channelPorts) SaveStateLocked(ctx context.Context) error { return p.s.sa
 func (p channelPorts) BindingCurrent(b channelpace.Binding) bool {
 	return p.s.chans.bindingCurrent(bindingFromChannelpace(b))
 }
-func (p channelPorts) LastEnded(id string) (*channel.Ask, time.Time, bool) {
-	return p.s.chans.mem.LastEnded(id)
+func (p channelPorts) EndedAsks(id string) []*channel.Ask {
+	return p.s.chans.mem.EndedAsks(id, p.s.chans.clock())
 }
-func (p channelPorts) DeleteLastEnded(id string) { p.s.chans.mem.DeleteLastEnded(id) }
-func (p channelPorts) Now() time.Time            { return p.s.chans.clock() }
+func (p channelPorts) ForgetEnded(id string, a *channel.Ask) { p.s.chans.mem.ForgetEnded(id, a) }
+func (p channelPorts) Now() time.Time                        { return p.s.chans.clock() }
 func (p channelPorts) PutAwayIDs() (ids map[string]bool) {
 	p.s.fleet.withLock(func() { ids = screencard.PutAwayIDs(p.s.fleet.screenDetached) })
 	return ids

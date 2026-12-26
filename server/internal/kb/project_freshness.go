@@ -6,7 +6,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"io"
 	"os"
 	"slices"
@@ -133,18 +132,16 @@ type projectTimeline struct {
 
 func (s *Store) projectTimeline(p *Project, inspect bool) projectTimeline {
 	out := projectTimeline{ok: true, hash: evidenceHash(nil), valid: map[string]bool{}, newer: map[string]int{}}
-	f, err := os.Open(s.path(KindProject, p.Slug, "log.md"))
-	if err != nil {
-		out.ok = errors.Is(err, os.ErrNotExist)
-		return out
-	}
-	defer f.Close()
-	info, err := f.Stat()
+	stream, err := s.openProjectLogStream(p.Slug)
 	if err != nil {
 		out.ok = false
 		return out
 	}
-	size := info.Size()
+	defer stream.Close()
+	size := stream.Size()
+	if size == 0 {
+		return out
+	}
 	floor := size
 	cutoffs := map[string]int64{}
 	if inspect {
@@ -154,7 +151,7 @@ func (s *Store) projectTimeline(p *Project, inspect bool) projectTimeline {
 				floor = 0
 				continue
 			}
-			if span, ok := rec.timelineRangeIn(f, size); ok {
+			if span, ok := rec.timelineRangeIn(stream, size); ok {
 				out.valid[field] = true
 				floor = min(floor, span.Through)
 				cutoffs[field] = span.Through
@@ -165,7 +162,7 @@ func (s *Store) projectTimeline(p *Project, inspect bool) projectTimeline {
 	// linesBack includes an empty segment after the final newline. end is
 	// the exclusive byte position including the line's newline, if present.
 	pos, newline := size, int64(0)
-	err = linesBack(f, size, logChunk, func(line []byte) bool {
+	err = linesBack(stream, size, logChunk, func(line []byte) bool {
 		end := pos + newline
 		pos -= int64(len(line))
 		if bytes.HasPrefix(line, []byte("- ")) {
@@ -188,10 +185,10 @@ func (s *Store) projectTimeline(p *Project, inspect bool) projectTimeline {
 		return out.count <= projectLogWindow || end > floor
 	})
 	slices.Reverse(out.lines)
-	out.hash, out.ok = timelineHash(f, out.from, out.end, size)
+	out.hash, out.ok = timelineHash(stream, out.from, out.end, size)
 	out.ok = out.ok && err == nil
 	if inspect && out.ok && out.end > 0 {
-		out.prefixHash, out.ok = timelineHash(f, 0, out.end, size)
+		out.prefixHash, out.ok = timelineHash(stream, 0, out.end, size)
 	}
 	return out
 }

@@ -10,7 +10,7 @@ Claude Code: secret_env maps names to owner-approved references (op://vault/item
 
 For large tasks set ultracode: true (costlier multi-agent work), never in the prompt. Requires Claude Code 2.1.284+ and node support. Check receipt or agents_list for fallback. Respect org readonly. Do not retry refusals.
 
-wait_seconds observes ≤50s after dispatch; inline observation JSON has known input/session IDs and completed (this input's reply), question (pending interaction_id), timeout/cancelled/unavailable/interrupted/failed. Never answers questions, accepts tasks, resends, or cancels. Normal task_review supervision applies. Older nodes time out (no unrelated reply).{{template "shared/mcp_language" .}}
+wait_seconds observes ≤50s: inline JSON has known IDs and completed(reply), question(pending interaction_id), timeout/cancelled/unavailable/interrupted/failed. Never answers, accepts, resends/cancels. task_review supervises. Older nodes time out.{{template "shared/mcp_language" .}}
 
 ```json
 {
@@ -77,7 +77,8 @@ wait_seconds observes ≤50s after dispatch; inline observation JSON has known i
     },
 {{end}}    "capability": {
       "type": "string",
-      "enum": ["readonly", "plan", "workspace", "full"]
+      "enum": ["readonly", "plan", "workspace", "full"],
+      "description": "Omit to inherit global tier; workspace caps edits/cmds (acceptEdits)"
     },
 {{if not .CollaborationRoles}}    "launcher": {
       "type": "string",

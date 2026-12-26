@@ -2228,7 +2228,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const pageToReadingLine = useCallback((line: string, stopped: () => boolean) => loadEarlierForSearch({
     get: () => trNow.current,
     load: async () => {
-      await loadWithScrollAnchor(trNow.current.loadEarlier);
+      await loadWithScrollAnchor(() => trNow.current.loadEarlier({ afterNewest: true }));
       // A large page can finish its request before the React transition has put its rows on screen.
       const read = earlierRead.current;
       const until = performance.now() + GIVE_UP_MS;
@@ -4574,7 +4574,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     prioritizeFeedHistory();
     const outcome = await loadEarlierForSearch({
       get: () => trNow.current,
-      load: () => loadWithScrollAnchor(trNow.current.loadEarlier),
+      load: () => loadWithScrollAnchor(() => trNow.current.loadEarlier({ afterNewest: true })),
       frame: nextFrame,
       stopped,
       onPage,
@@ -4591,7 +4591,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     }
     sourcePages.current++;
     void loadWithScrollAnchor(async () => {
-      const page = await tr.loadEarlier();
+      const page = await tr.loadEarlier({ afterNewest: true });
       if (!page) setSourceTarget(null);
       return page;
     });
@@ -4822,10 +4822,12 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // Short pages may never produce a scroll event. Keep paging until the top is out of reach. A history rewrite can
   // land on an empty main timeline (all rows are hidden background rounds); its epoch/history change must re-run this
   // even when the item array is replaced in the same commit, and the rewrite branch has already released the guard.
+  // Someone who goes to the top while the newest page is read (at first, or again as the connection comes) asks for nothing:
+  // it is asked once that page is there.
   useEffect(() => {
     loadEarlierNearTop();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tr.items, tr.loading, tr.replacing, tr.replaceEpoch, tr.history, earlier.stretches, earlier.hasMore, earlier.loadingEarlier, earlier.loadEarlier, earlier.due, collapsed, detachBackground, timelineHasVisibleRows]);
+  }, [tr.items, tr.loading, tr.anchored, tr.pageEpoch, tr.replacing, tr.replaceEpoch, tr.history, earlier.stretches, earlier.hasMore, earlier.loadingEarlier, earlier.loadEarlier, earlier.due, collapsed, detachBackground, timelineHasVisibleRows]);
 
   // A rewrite guard can be armed by a surface that disappears in a later frame: the temporary outbox bubble of a send
   // the session queue then dedupes, or a pending bubble that settles. Also recovers when enabling detachment on an

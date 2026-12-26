@@ -21,7 +21,7 @@ import {
   type SidebarRowDisplayKey,
 } from "../../../lib/sidebar-display";
 import { useSidebarIconMode } from "../../../lib/sidebar-icons";
-import { arrangeSections, pageKey as canonicalPageKey, readSidebarOmitted, removePageGroup, placePage, sidebarPageEnabled, useSidebarOmitted, type SidebarPrefs } from "../../../lib/sidebar-pages";
+import { arrangeSections, pageKey as canonicalPageKey, projectLegacyHealthOmitted, readSidebarOmitted, removePageGroup, placePage, sidebarPageEnabled, useSidebarOmitted, type SidebarPrefs } from "../../../lib/sidebar-pages";
 import { addPageGroup, movePage, renamePageGroup } from "../../../lib/sidebar-page-more";
 import { useLoadedStarredCount, useStarredSetting } from "../../../lib/starred-summary";
 import { patchSidebarVisibility } from "../../../lib/start-page";
@@ -134,13 +134,12 @@ export function useWorkbenchSidebar(sidebarPrefs: SidebarPrefs, applyLocalEdit: 
     [localHiddenPages],
   );
 
-  const combinedHiddenPages = useMemo(
-    () =>
-      localHiddenPages.size
-        ? readSidebarOmitted([...localHiddenPages, ...sharedOmittedPages])
-        : sharedOmittedPages,
-    [localHiddenPages, sharedOmittedPages],
-  );
+  const combinedHiddenPages = useMemo(() => {
+    const raw = localHiddenPages.size
+      ? readSidebarOmitted([...localHiddenPages, ...sharedOmittedPages])
+      : sharedOmittedPages;
+    return projectLegacyHealthOmitted(purePages.map((p) => p.k), sidebarPrefs, raw) ?? raw;
+  }, [localHiddenPages, sharedOmittedPages, purePages, sidebarPrefs]);
 
   const localOnlyHiddenPages = useMemo(() => {
     if (!canonicalLocalHidden.size) return canonicalLocalHidden;

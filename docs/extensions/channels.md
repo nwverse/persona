@@ -145,7 +145,7 @@ While the assistant process is restarting or disconnected from hub, **receivers 
 3. **Commands**: treat a leading `/` as a command first; the pipeline implements `/help`, `/new [first message]`, `/main`, `/stop`, `/status` uniformly. Channels can add their own (the Lark bot's `/list`, `/agents`, `/start`).
    Send unknown commands into the chat unchanged (they might belong to the chat, such as `/compact`).
    On a routed thread or topic, `/new` starts it over (its next message opens a new chat) and `/stop` and `/status` act on its chat. The channel keeps its `target`.
-4. **Answer a question**: if this channel has a pending text question (`asks: text`) still in hub's pending list (`interactions.list`), this message is its answer. Drop questions already answered elsewhere and treat this as an ordinary message; a terminal's question whose card is put away while its screen cannot be read stays for the card to come back. A reply that reads as its answer is told so meanwhile, and goes to no earlier question.
+4. **Answer a question**: if this channel has a pending text question (`asks: text`) still in hub's pending list (`interactions.list`), this message is its answer. Questions answered elsewhere are dropped. For ten minutes, a reply that reads as the answer to one of them, while only earlier questions wait, is told once that it was handled and which question still waits; the next reply answers that one. A terminal's question whose card is put away while its screen cannot be read stays for the card to come back; a reply that reads as its answer is told so meanwhile, and goes to no earlier question. Either reply with a picture or a file is an ordinary message, and answers nothing.
 5. **Target**: if replying to a target-bound message (`threads`), send to that target; otherwise send to the channel's `target`. If main chat doesn't exist yet, create a chat and set it as main chat; a chat created by `new` becomes the target afterward.
    With no saved mode, a thread-capable channel accepts its opaque `thread` key or a complete structured topic.
    The thread's first message starts a conversation. A saved `thread_mode` selects the routing policy, and
@@ -200,8 +200,8 @@ While the assistant process is restarting or disconnected from hub, **receivers 
   | Something to fill in on the phone, a form, or a terminal screen whose options can't be read | Say "This needs to be handled in the App" |
 
   With several pending questions, a reply answers the most recently sent one. If the channel can't send proactively yet (WeChat: the owner hasn't sent a message, so there is no `context_token`), don't record it as "asked in the channel"; it can still be answered in the App.
-- **Answered elsewhere** (App, watch, notification buttons, computer, another channel): change `buttons` cards to "✓ Answered: …", withdrawn / expired ones to "Ended"; remove `text` questions from the waiting list,
-  so the next reply becomes an ordinary message (sent text can't be withdrawn; don't send another interruption).
+- **Answered elsewhere** (App, watch, notification buttons, computer, another channel): change `buttons` cards to "✓ Answered: …", withdrawn / expired ones to "Ended"; remove `text` questions from the waiting list
+  (sent text can't be withdrawn; don't send another interruption). A reply to one within ten minutes is told that it was handled; any other is an ordinary message.
 
 ### Push and sync
 

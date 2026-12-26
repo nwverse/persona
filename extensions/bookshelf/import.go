@@ -107,7 +107,11 @@ func copyNew(src, dst string) error {
 	if err != nil {
 		return err
 	}
-	if _, err = io.Copy(out, in); err == nil {
+	n, err := io.Copy(out, io.LimitReader(in, maxBookBytes+1))
+	if err == nil && n > maxBookBytes {
+		err = &tooLargeError{mb: maxBookBytes >> 20}
+	}
+	if err == nil {
 		err = out.Sync()
 	}
 	if cerr := out.Close(); err == nil {
