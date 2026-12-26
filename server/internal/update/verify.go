@@ -33,6 +33,15 @@ func VerifyRelease(ctx context.Context, dir string, m *Manifest) error {
 	if _, err := ParseNumber(strconv.FormatInt(m.Build, 10)); err != nil {
 		return err
 	}
+	if a := m.DeployedCommits; a != nil {
+		history, err := readReleaseDeployedCommits(dir)
+		if err != nil {
+			return err
+		}
+		if err := validateReleaseDeployedCommits(a, history, m.Commit); err != nil {
+			return err
+		}
+	}
 	edition, ok := nodeproto.ParseEdition(m.Edition)
 	if !ok {
 		return fmt.Errorf("the manifest names an unknown edition %q", m.Edition)

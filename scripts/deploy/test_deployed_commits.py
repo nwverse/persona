@@ -110,6 +110,18 @@ class DeployedCommitsTest(unittest.TestCase):
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertIn(f"{self.old} fix: written for the previous tracker (#31)", out.read_text().splitlines())
 
+    def test_release_overlay_embeds_the_generated_history(self):
+        out = self.base / "deployed-commits.txt"
+        overlay = self.base / "overlay.json"
+        run = self.run_script("--out", str(out), "--commit", self.deployed, "--no-open-prs", "--go-overlay", str(overlay))
+        self.assertEqual(run.returncode, 0, run.stderr)
+        replacements = {Path(target).name: Path(src) for target, src in json.loads(overlay.read_text())["Replace"].items()}
+        self.assertEqual(replacements["deployed-commits.txt"].resolve(), out.resolve())
+        self.assertIn("//go:embed deployed-commits.txt", replacements["release_history_data.go"].read_text())
+        # A "# base:" anchor can precede the commit rows after the upstream baseline feature landed.
+        first_commit_line = next(line for line in out.read_text().splitlines() if line and not line.startswith("#"))
+        self.assertTrue(first_commit_line.startswith(self.deployed + " "))
+
     def test_open_prs_from_github_cli(self):
         self.fake_gh([{"number": 41, "headRefOid": self.head}, {"number": 42, "headRefOid": self.other},
                       {"number": 43, "headRefOid": "f" * 40}])

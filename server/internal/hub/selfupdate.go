@@ -384,7 +384,7 @@ func (u *updater) start(ctx context.Context) {
 		u.pruneDownloads(p.ToBuild)
 		go finish(ctx, p)
 	} else {
-		u.pruneDownloads(0)
+		updateprogram.StartupHistoryAndPrune(u.h.cfg.dir, u.dir, u.h.build.Commit, 0, u.removeDownloads, u.h.logf)
 		if !ok && u.edgeRefresh != nil && u.h.slot != nil && u.h.slot.Serving() && (loadErr != nil || u.hasRefreshProof()) {
 			go u.refreshEdgeWhenIdle(ctx, true)
 		}
@@ -789,7 +789,7 @@ func (u *updater) resumeFinishing(ctx context.Context) string {
 }
 
 func (u *updater) finishDeps() updateprogram.FinishDeps {
-	return updateprogram.FinishDeps{Dir: u.dir, Build: u.h.build.Number, Logf: u.h.logf, Load: u.load, EdgeConfirmed: u.edgeConfirmed,
+	return updateprogram.FinishDeps{Dir: u.dir, Build: u.h.build.Number, ConfigDir: u.h.cfg.dir, Commit: u.h.build.Commit, Logf: u.h.logf, Load: u.load, EdgeConfirmed: u.edgeConfirmed,
 		Text:    func(name string) string { return su(u.h.userLang(), name) },
 		Active:  func() bool { u.mu.Lock(); defer u.mu.Unlock(); return u.updateActiveLocked() },
 		Publish: u.publishConfirmed, Record: u.record,

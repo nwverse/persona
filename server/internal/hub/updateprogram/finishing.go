@@ -17,8 +17,11 @@ import (
 type finishDeps struct {
 	Dir   string
 	Build int64
-	Logf  func(string, ...any)
-	Text  func(name string) string // a hub-selfupdate text in the owner's language
+	// ConfigDir holds deployed-commits.txt next to the hub state; Commit is the running build's full SHA.
+	ConfigDir string
+	Commit    string
+	Logf      func(string, ...any)
+	Text      func(name string) string // a hub-selfupdate text in the owner's language
 	// Active reports an update or a confirmation under way: that goroutine finishes its own update.
 	Active        func() bool
 	Load          func(context.Context) error // reads the settings, which say whether packages are wanted
@@ -84,6 +87,9 @@ func finish(ctx context.Context, d FinishDeps, p update.Pending) string {
 	if d.EdgeConfirmed != nil {
 		d.EdgeConfirmed()
 	}
+	// Publish the release history before the staged directory is removed. A missing, invalid or fallback history
+	// only logs; it never blocks the update, and a retained record lets Resume run this again.
+	InstallDeployedHistory(d.ConfigDir, d.Dir, StagedDir(d.Dir, p.ToBuild), d.Commit, p.DeployedCommits, d.Logf)
 	packagesErr, why := d.Publish(ctx, p), ""
 	if packagesErr != nil {
 		why = d.Text("err_computer_packages")

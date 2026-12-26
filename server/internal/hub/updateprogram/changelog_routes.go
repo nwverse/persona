@@ -36,7 +36,7 @@ type changelogDeps struct {
 	FullOwner     func(*http.Request) bool
 	RequestLang   func(*http.Request) i18n.Lang
 	AutoPopup     func(context.Context) (bool, error)
-	Head          func() string
+	Head          func() (headSHA, buildCommit string)
 	DataDir       func() string
 	History       func() *update.DeploymentFiles
 	Summary       func(path string, count int, start bool, generate func(context.Context) (assistantwire.ChangelogSummaryDraft, error)) (assistantwire.ChangelogSummaryDraft, bool)
@@ -86,12 +86,13 @@ func getChangelog(w http.ResponseWriter, r *http.Request, deps ChangelogDeps) {
 		popup = changelogwire.SettingStateFor(auto)
 	}
 	locale := i18n.Resolve(q.Get("lang")).Or(deps.RequestLang(r))
+	headSHA, buildCommit := deps.Head()
 	out := changelogwire.Response{
-		HeadSHA: deps.Head(), Locale: string(locale),
+		HeadSHA: headSHA, Locale: string(locale),
 		AutoPopupEnabled: auto, SummaryStatus: changelogwire.Empty, Truncated: true,
 		Highlights: []changelogwire.Highlight{}, Changes: []changelogwire.Change{},
 	}
-	if history := deps.History().For(out.HeadSHA, update.DeployedCommitPaths(deps.DataDir())); history != nil {
+	if history := deps.History().ForBuild(out.HeadSHA, buildCommit, update.DeployedCommitPaths(deps.DataDir())); history != nil {
 		out.HeadSHA = history.Head()
 		out.SinceSHA, out.Changes, out.Truncated = history.ChangesSince(q.Get("since"))
 	}

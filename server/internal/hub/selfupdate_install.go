@@ -402,7 +402,7 @@ func (u *updater) installCandidate(parent context.Context, auto bool, candidate 
 		}
 		p := update.Pending{FromVersion: u.h.version, FromBuild: u.h.build.Number, ToVersion: m.Version, ToBuild: m.Build,
 			Target: target, Started: started, Online: u.onlineIDs(), Auto: auto, PID: os.Getpid(), Args: os.Args,
-			HealthURL: updateprogram.HealthURL(u.h.cfg.Listen), Nodes: nodes, HubPreflight: m.HubPreflight, Development: r.Development, Backup: backup}
+			HealthURL: updateprogram.HealthURL(u.h.cfg.Listen), Nodes: nodes, HubPreflight: m.HubPreflight, Development: r.Development, Backup: backup, DeployedCommits: artifacts.DeployedCommits()}
 		if pendingRecovery = update.HasPendingRecovery(u.dir); pendingRecovery {
 			fail(errUpgradeRecovery)
 			return

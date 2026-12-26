@@ -219,6 +219,10 @@ jobs:
           RELEASE_CHANNEL: ${{ needs.plan.outputs.channel }}
           RUSTUP_TOOLCHAIN: '1.98.0'
           PERSONA_RELEASE_BUILD: ${{ needs.plan.outputs.build }}
+          # The history sidecar is generated from the exact pinned target commit; the plan drives the
+          # manifest's version/channel/notes and artifact binding.
+          PERSONA_RELEASE_COMMIT: ${{ needs.plan.outputs.commit }}
+          PERSONA_RELEASE_REPOSITORY: ${{ github.repository }}
           PERSONA_RELEASE_PLAN: ${{ github.workspace }}/release/plan.json
           PERSONA_PUBLISH_CORE: '1'
           # The hosted TypeScript project needs more than Node's default 2 GB; keep the first-screen budget unchanged.
@@ -233,6 +237,12 @@ jobs:
             test -f "$path"
             cp "$path" "release/downloads/${path##*/}"
           done
+          # The plan can pin a green-CI target older than the history sidecar: its publish.sh builds no
+          # deployed-commits.txt and its manifest omits deployed_commits, which bind_cli_web accepts.
+          # Newer targets ship the asset and bind_cli_web checks its digest and commit.
+          if [ -f build-publish/bin/deployed-commits.txt ]; then
+            cp build-publish/bin/deployed-commits.txt release/downloads/
+          fi
           result=0
           python3 scripts/operations/release_pr.py --repository "${{ github.repository }}" --channel "${{ needs.plan.outputs.channel }}" bind-cli-web --plan release/plan.json --downloads release/downloads || result=$?
           if [[ "$result" -ne 0 ]]; then

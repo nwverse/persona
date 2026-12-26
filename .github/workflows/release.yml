@@ -194,6 +194,8 @@ jobs:
       - uses: actions/checkout@v4
         if: steps.owner.outputs.release_pr == 'false'
         with:
+          fetch-depth: 0
+          filter: blob:none
           persist-credentials: false
       - name: Select reusable Release build
         if: steps.owner.outputs.release_pr == 'false'
@@ -209,6 +211,8 @@ jobs:
         env:
           VERSION: ${{ needs.desktop-gate.outputs.version }}
           PERSONA_RELEASE_BUILD: ${{ steps.resume.outputs.number }}
+          PERSONA_RELEASE_COMMIT: ${{ github.sha }}
+          PERSONA_RELEASE_REPOSITORY: ${{ github.repository }}
           PERSONA_RELEASE_PLAN: ${{ runner.temp }}/plan.json
           NO_DEPLOY: '1'
           RELEASE_CHANNEL: ${{ contains(github.ref_name, '-') && 'beta' || 'release' }}
@@ -268,7 +272,9 @@ jobs:
               gzip -n -9 -c "$bin" > "$bin.gz"
             done
           done
-          (cd build-publish/bin && shasum -a 256 -- *.gz > ci-SHA256SUMS && printf '%s\n' "$VERSION" > VERSION)
+          history=""
+          if [ -f build-publish/bin/deployed-commits.txt ]; then history=deployed-commits.txt; fi
+          (cd build-publish/bin && shasum -a 256 -- *.gz ${history:+"$history"} > ci-SHA256SUMS && printf '%s\n' "$VERSION" > VERSION)
           python3 scripts/release/resume_github_release.py restore --repository "$GH_REPO" --tag "$RELEASE_TAG" --commit "$COMMIT" --directory build-publish --resume "$RUNNER_TEMP/release-resume.json" --plan "$RUNNER_TEMP/plan.json"
           if [ "$has_manifest" != True ]; then
             notes="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["changelog"])' "$RUNNER_TEMP/plan.json")"
@@ -285,7 +291,7 @@ jobs:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          for f in build-publish/bin/*.gz build-publish/install.sh build-publish/bin/VERSION build-publish/bin/ci-latest.json build-publish/bin/ci-SHA256SUMS; do
+          for f in build-publish/bin/*.gz build-publish/install.sh build-publish/bin/VERSION build-publish/bin/deployed-commits.txt build-publish/bin/ci-latest.json build-publish/bin/ci-SHA256SUMS; do
             test -f "$f" || continue
             name="${f##*/}"
             case "$name" in
