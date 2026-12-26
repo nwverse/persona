@@ -375,9 +375,32 @@ struct WebMarkdownImages: ImageProvider {
     func makeImage(url: URL?) -> some View {
         if let url, ReplyImages.isWeb(url.absoluteString) || ReplyImages.isLocal(url.absoluteString) {
             ReplyPictureRun(block: ReplyImageBlock(all: [ReplyImage(url: url.absoluteString, alt: "")], shown: 0 ..< 1))
+        } else if let url, let tex = MathMarkdown.tex(url) {
+            LoneFormula(tex: tex)
         } else {
             DefaultImageProvider.default.makeImage(url: url)
         }
+    }
+}
+
+/// A formula with no words beside it in its table cell: MarkdownUI takes a cell of pictures alone for a run of them and asks
+/// for each here, not as a picture in a line (`MathInlineImages`). Its source until it is drawn, and when KaTeX cannot read it.
+struct LoneFormula: View {
+    let tex: String
+    @State private var drawn: UIImage?
+
+    var body: some View {
+        let points = RenderedText.points
+        Group {
+            if let image = drawn ?? MarkdownRenderer.shared.cached(.inlineMath, tex, dark: false, points: points) {
+                Text(InlineFormula.lineImage(image, points: points)) // on the line's baseline, as `formulaBaselines` sets it
+            } else {
+                Text(tex).font(Theme.Font.code)
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(tex)
+        .task(id: tex) { drawn = try? await MarkdownRenderer.shared.image(.inlineMath, tex, dark: false, points: points, cancellable: true) }
     }
 }
 
