@@ -29,7 +29,7 @@ import { loadPages } from "../../lib/lazy-page";
 import { resetManagerChoice, setRosterDefault } from "../../lib/manager-choice";
 import { defaultReplyMode } from "../../lib/reply-translation-mode";
 import { writeSettingsScrollMode } from "../../lib/settings/scroll-mode";
-import { resetStartPage, setStartPage } from "../../lib/start-page";
+import { keepStartPage } from "../../lib/start-page";
 import { getState, reset as resetStore } from "../../lib/store";
 import { getTranslatePrefs } from "../../lib/translate";
 import { SettingsV2Shell } from "./SettingsV2Shell";
@@ -468,7 +468,7 @@ describe("Settings v2 GeneralPage", () => {
         { extension: "health", extension_name: "Health", id: "home", title: "Health", placement: "nav_page", icon: "heart" },
       ]),
     );
-    setStartPage("health");
+    keepStartPage("health");
     try {
       history.replaceState(null, "", "/settings?tab=general");
       await act(async () => {
@@ -487,7 +487,7 @@ describe("Settings v2 GeneralPage", () => {
       expect([...select.options].some((o) => o.disabled)).toBe(false);
       expect(row.textContent).not.toContain("isn't available");
     } finally {
-      resetStartPage();
+      keepStartPage("");
       resetStore();
       resetManagerChoice();
     }
