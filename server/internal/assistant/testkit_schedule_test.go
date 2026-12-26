@@ -365,11 +365,6 @@ func briefFollowing(t *testing.T, items []InboxItem, now time.Time, loc *time.Lo
 	return briefRunnerForTest(t).Following(toBriefInboxSignals(items), now, loc)
 }
 
-func briefDayBound(t *testing.T, d *prompts.BriefDay) {
-	t.Helper()
-	briefRunnerForTest(t).BoundDay(d)
-}
-
 // briefEnv is a bot and an assistant as the board's tests have them, with helpers for what the briefing lists.
 type briefEnv struct{ *boardEnv }
 

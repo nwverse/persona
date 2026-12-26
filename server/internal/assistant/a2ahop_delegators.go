@@ -64,14 +64,8 @@ func (s *Service) a2aSessionsOn(ctx context.Context, machine string) []proto.Ses
 func (s *Service) a2aSave(ctx context.Context, st a2aStore, t *a2aTask) error {
 	return s.a2aHop.A2ASave(ctx, st, t)
 }
-func (s *Service) a2aValidateSendOpts(ctx context.Context, c a2aCaller, opts a2aSendOpts) (a2aSendOpts, error) {
-	return s.a2aHop.A2AValidateSendOpts(ctx, c, opts)
-}
 func (s *Service) a2aStart(ctx context.Context, st a2aStore, cfg assistantwire.A2AConfig, c a2aCaller, to a2aRef, id string, contextID string, text string, wake bool, launch *a2aLaunch, sendOpts ...a2aSendOpts) (*a2aTask, error) {
 	return s.a2aHop.A2AStart(ctx, st, cfg, c, to, id, contextID, text, wake, launch, sendOpts...)
-}
-func (s *Service) a2aLaunchPermissionMode(ctx context.Context, caller a2aRef, requested string) (string, error) {
-	return s.a2aHop.A2ALaunchPermissionMode(ctx, caller, requested)
 }
 func (s *Service) a2aGet(ctx context.Context, st a2aStore, cfg assistantwire.A2AConfig, c a2aCaller, id string) (*a2aTask, error) {
 	return s.a2aHop.A2AGet(ctx, st, cfg, c, id)
@@ -440,7 +434,7 @@ func newA2AHopPorts(s *Service) assembly.A2AHopPorts {
 			st := s.settings(ctx)
 			return a2ahop.SettingsView{
 				Main:                      st.Main,
-				OrchestrationPolicy:       st.OrchestrationPolicy,
+				RelayMaxHops:              st.relayHopLimit(),
 				RelayNoInterruptOwnerTurn: st.RelayNoInterruptOwnerTurn,
 			}
 		},

@@ -5002,6 +5002,7 @@ final class AppModel {
                         }
                         if sourceObservedAt >= (interactionSourceObservedAt[ix.uid] ?? .distantPast) {
                             updated.terminalOnly = ix.terminalOnly
+                            updated.answerIn = ix.answerIn
                             updated.questionSourceUnavailable = ix.questionSourceUnavailable
                             interactionSourceObservedAt[ix.uid] = sourceObservedAt
                         }
@@ -5684,6 +5685,13 @@ final class AppModel {
             if SavedPromptStore.concerns(eventManager: manager, shownManager: api?.shownManager) {
                 SavedPromptStore.shared.reload()
             }
+        case .messageReactions(let key, let manager, let history, let revision):
+            #if os(iOS)
+            if let hub = link(group) {
+                hub.reactionSessions.changed(machine: key.machineID, session: key.sessionID, manager: manager,
+                                            defaultID: hub.managerRoster()?.defaultID, history: history, revision: revision)
+            }
+            #endif
         case .starredMessages(let manager):
             #if os(iOS)
             if isHub { StarredStore.shared.invalidate(manager: manager) }
@@ -5752,6 +5760,7 @@ final class AppModel {
             // This belongs to the connection's public owner, independently of the shown assistant.
             link(group)?.uiPlacements.invalidate(event)
             #if os(iOS)
+            if let hub = link(group), hub.hello.readOnly { hub.reactionSessions.refreshPlacement(hub) }
             if isHub, event.owner.managerId.rawValue == promptPlacementManager {
                 SavedPromptStore.shared.placements.invalidate(event)
             }
@@ -6026,6 +6035,7 @@ final class AppModel {
         case .inbox: "inbox"
         case .todos: "todos"
         case .savedPrompts: "assistant_saved_prompts"
+        case .messageReactions: MessageReactions.event
         case .starredMessages: "assistant_starred"
         case .assistantNotifications: "assistant_notifications"
         case .assistantWatches: "assistant_watches"
@@ -6114,6 +6124,45 @@ final class AppModel {
     /// session's source allows. Every place that answers or greys a card asks this.
     func canAnswer(_ ix: Interaction) -> Bool { ix.canAnswer(session: session(ix.sessionKey)) }
 
+    /// Whether the app may act on a pending card (`resolve`, web publish/decline, screen stepping, rule suggestions):
+    /// checks the latest copy in `interactions` so a card that became supervisor-held, delivery-locked, or unanswerable
+    /// is refused even when the caller holds an earlier value (#42000).
+    func canActOnCard(_ ix: Interaction) -> Bool {
+        let current = interactions[ix.uid] ?? ix
+        return current.answerableHere && !current.answerLocked && canAnswer(current)
+    }
+
+    /// Publishes a `web_publish` card's draft only when the app may answer that card (`canActOnCard`, #42000).
+    /// Returns nil without contacting the hub when the card is locked, supervisor-held, or disconnected.
+    func publishArtifactDraft(
+        for ix: Interaction,
+        id: WebPublishing.DraftID,
+        expectedRevision: Int64,
+        contentSHA256: String,
+        lifetime: WebPublishing.Lifetime? = nil,
+        autoUpdate: Bool
+    ) async throws -> WebPublishing.Artifact? {
+        guard canActOnCard(ix), let client = api(ix.group) else { return nil }
+        return try await client.publishArtifactDraft(
+            id: id,
+            expectedRevision: expectedRevision,
+            contentSHA256: contentSHA256,
+            lifetime: lifetime,
+            autoUpdate: autoUpdate
+        )
+    }
+
+    /// Declines a `web_publish` card's draft only when the app may answer that card (`canActOnCard`, #42000).
+    /// Returns nil without contacting the hub when the card is locked, supervisor-held, or disconnected.
+    func declineArtifactDraft(
+        for ix: Interaction,
+        id: WebPublishing.DraftID,
+        expectedRevision: Int64
+    ) async throws -> WebPublishing.Draft? {
+        guard canActOnCard(ix), let client = api(ix.group) else { return nil }
+        return try await client.declineArtifactDraft(id: id, expectedRevision: expectedRevision)
+    }
+
     /// Why the app can't answer the card, said under it (#6868); nil where it can.
     func answerBlock(_ ix: Interaction) -> AnswerBlock? { ix.answerBlock(session: session(ix.sessionKey)) }
 
@@ -6141,7 +6190,8 @@ final class AppModel {
         // To the hub of the interaction's own group (docs/protocol/multi-hub.md「Connections and routing」).
         // A stopped Agent's work card still takes the answers that send it nothing: put off, or dismissed (#6839).
         let current = interactions[ix.uid] ?? ix
-        guard !current.answerLocked, canAnswer(current) || current.isLocalResolution(r),
+        guard current.answerableHere, !current.answerLocked,
+              canAnswer(current) || (current.codexSourceBlock == nil && current.isLocalResolution(r)),
               let api = api(ix.group) else { return }
         if let phrase = r.ownerApprovalPhrase {
             guard ix.ownerApprovalPhrase == phrase else { return }
@@ -7475,6 +7525,18 @@ final class AppModel {
         Haptics.success()
         Task { await refreshBranchOverlay(key) }
         return result
+    }
+
+    /// Puts a message back into `key`'s composer in place of its draft. One that led with comments puts them back over the
+    /// box as cards, the words in it (iOS; the web does the same).
+    func putIntoComposer(_ key: SessionKey, _ text: String) {
+        if let split = MessageComments.inBubble(text) {
+            composerComments[key] = split.comments
+            drafts[key] = [split.quote.map { $0.components(separatedBy: "\n").map { "> " + $0 }.joined(separator: "\n") }, split.rest]
+                .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n\n")
+        } else {
+            drafts[key] = text
+        }
     }
 
     /// Outcome of Phase 1 of an in-place message edit (`POST /rewind` with `reason: "edit"`, #18238).

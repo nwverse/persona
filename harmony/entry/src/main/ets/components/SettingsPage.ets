@@ -1805,8 +1805,11 @@ export struct SettingsPage {
           }.constraintSize({minHeight:38}).padding({left:13,right:13,top:Tokens.spaceXs,bottom:Tokens.spaceXs}).borderRadius(Tokens.radiusCapsule).backgroundColor(Colors.surface)
             .responseRegion({ x: 0, y: -3, width: '100%', height: Tokens.controlBar }).bindMenu(this.scheduleCreateMenu).id('schedules.create')
           Blank().layoutWeight(1)
-          Button({type:ButtonType.Circle}) { SymbolGlyph(Symbols.refresh).fontSize('16vp').fontColor([Colors.ink]) }
-            .width(38).height(38).padding(0).backgroundColor(Colors.surface).accessibilityText(tr('refresh'))
+          Button({type:ButtonType.Circle}) { SymbolGlyph(Symbols.refresh).fontSize('17vp').fontColor([Colors.ink]) }
+            .width(38).height(38).padding(0).backgroundColor(Colors.surface)
+            .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.floatingBorder(this.env.dark), radius: 19 })
+            .shadow(PhoneStyle.floatingElevation(this.env.dark))
+            .accessibilityText(tr('refresh'))
             .responseRegion(ButtonStyles.touchRegion(38))
             .onClick(() => this.management.load('schedules',this.model)).id('schedules.refresh')
         }.width('100%')
@@ -1818,14 +1821,15 @@ export struct SettingsPage {
       ForEach(this.visibleSchedules, (binding: BoundRow<ManagementRow>) => {
         ListItem() {
           Column() {
-            Row({space:10}) {
-              Stack() { SymbolGlyph(Symbols.calendar).fontSize('18vp').fontColor([Colors.teal]) }.width(32).height(32).backgroundColor(Colors.control).borderRadius(Tokens.radiusControl)
+            Row({space:8}) {
+              Stack() { SymbolGlyph(Symbols.calendar).fontSize('16vp').fontColor([Colors.teal]) }.width(28).height(28).backgroundColor(Colors.control).borderRadius(Tokens.radiusControl)
               Column({space:4}) {
                 Text(binding.value.title)
                   .fontSize(Tokens.typeSize('cardTitle', this.env.isCompactSlab))
                   .minFontScale(Tokens.typeMinScale('cardTitle'))
                   .maxFontScale(Tokens.typeMaxScale('cardTitle'))
                   .fontWeight(FontWeight.Medium).fontColor(Colors.ink).maxLines(2)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
                 if (Wire.text(binding.value.raw, 'cron_text') || Wire.text(binding.value.raw, 'cron') || binding.value.detail || this.scheduleTaskOutcomeLabel(binding.value.raw))
                   Text(
                     [
@@ -1838,6 +1842,7 @@ export struct SettingsPage {
                     .maxFontScale(Tokens.typeMaxScale('caption'))
                     .fontFeature(Tokens.tabularNumerals)
                     .fontColor(Colors.secondary).maxLines(2)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
                 if (resolveScheduleExecutionSummary(binding.value.raw, tr).continuing) {
                   Text(resolveScheduleExecutionSummary(binding.value.raw, tr).summaryLine)
                     .fontSize(Tokens.typeSize('label', this.env.isCompactSlab))
@@ -1851,11 +1856,17 @@ export struct SettingsPage {
               }.layoutWeight(1).alignItems(HorizontalAlign.Start)
               Toggle({type:ToggleType.Switch,isOn:Wire.bool(binding.value.raw,'enabled')}).selectedColor(Colors.positive)
                 .onChange((enabled:boolean) => { Haptics.tap(); this.management.setScheduleEnabled(this.model,binding.value,enabled); }).accessibilityText(binding.value.title)
-              Button({type:ButtonType.Circle}) { Image(Symbols.more).width(18).height(18).fillColor(Colors.secondary) }
-                .width(31).height(31).padding(0).backgroundColor(Colors.control).accessibilityText(tr('more'))
-                .responseRegion(ButtonStyles.touchRegion(31)).bindMenu(this.scheduleMenu(binding.value))
+              Button({type:ButtonType.Circle}) {
+                Row({ space: 2.5 }) {
+                  Circle().width(3).height(3).fill(Colors.secondary)
+                  Circle().width(3).height(3).fill(Colors.secondary)
+                  Circle().width(3).height(3).fill(Colors.secondary)
+                }.accessibilityLevel('no')
+              }
+                .width(28).height(28).padding(0).backgroundColor(Color.Transparent).accessibilityText(tr('more'))
+                .responseRegion(ButtonStyles.touchRegion(28)).bindMenu(this.scheduleMenu(binding.value))
                 .id('schedule.menu.' + binding.value.id)
-            }.width('100%')
+            }.width('100%').alignItems(VerticalAlign.Center)
             if (binding.value.scheduleTags.length) {
               ScheduleTagBadges({ tags: binding.value.scheduleTags }).margin({ top: Tokens.spaceS })
             }
@@ -1976,6 +1987,7 @@ export struct SettingsPage {
                 .minFontScale(Tokens.typeMinScale('bodyUi'))
                 .maxFontScale(Tokens.typeMaxScale('bodyUi'))
                 .fontColor(Colors.ink).maxLines(2)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
               Text(this.scheduleRunMetaText(binding.value.raw))
                 .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
                 .minFontScale(Tokens.typeMinScale('caption'))
@@ -2011,7 +2023,7 @@ export struct SettingsPage {
           .maxFontScale(Tokens.typeMaxScale('secondary'))
           .fontColor(Colors.danger).padding(Tokens.inset)
       }
-    }.scrollBar(BarState.Off).width('100%').height('100%').padding({left:16,right:16,top:6,bottom:12}).backgroundColor(Colors.grouped)
+    }.scrollBar(BarState.Off).contentEndOffset(36).width('100%').height('100%').padding({left:16,right:16,top:6,bottom:12}).backgroundColor(Colors.grouped)
       .bindSheet($$this.scheduleEditOpen, this.scheduleForm(), { title: { title: tr(this.management.scheduleDraft.id ? 'edit' : 'create') }, height: SheetSize.LARGE, showClose: true,
         onDisappear: (): void => { this.management.cancelSchedule(); } })
   }

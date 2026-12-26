@@ -52,7 +52,7 @@ import (
 const (
 	archivedKey     = convpins.ArchiveKey
 	relayKey        = "assistant.relay"
-	relayMaxHops    = 3                // hops from the user's own message; an answer adds none
+	relayMaxHops    = autonomy.DefaultRelayMaxHops
 	relayPairMax    = 20               // messages from one conversation to another …
 	relayFromMax    = 30               // … and from one conversation to any (a cost cap: past it they queue, #10400) …
 	relayWindow     = 10 * time.Minute // … in this long
@@ -603,7 +603,7 @@ func (s *Service) relayAdmitLocked(r relayRoute, from, to string, now time.Time,
 		}
 	}
 	hop, answer := b.hopLocked(from, to, now)
-	if maxHops := autonomy.RelayMaxHops(s.settings(context.Background()).OrchestrationPolicy, relayMaxHops); hop > maxHops {
+	if maxHops := s.settings(context.Background()).relayHopLimit(); hop > maxHops {
 		if !r.fromMain {
 			return relayAdmission{}, fmt.Errorf("not sent: this would be hop %d from the user's own message (at most %d). Tell the user what you have instead", hop, maxHops)
 		}

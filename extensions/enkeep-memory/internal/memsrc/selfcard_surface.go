@@ -465,6 +465,9 @@ func pageWithSelfCardSurface(ctx context.Context, st *store.State, base *poolBas
 	selfCardItems := make([]item, 0, len(selfCardSurface.Entries))
 	selfCardIDs := make(map[string]bool, len(selfCardSurface.Entries))
 	for _, e := range selfCardSurface.Entries {
+		if p.ExitQuarantine.Has(e.ID) {
+			continue
+		}
 		ee := e
 		ee.Standing = true
 		selfCardIDs[ee.ID] = true
@@ -554,7 +557,7 @@ func pageWithSelfCardSurface(ctx context.Context, st *store.State, base *poolBas
 				}
 			}
 			ci := base.items[i]
-			if skipBase(ci.id()) {
+			if skipBase(ci.id()) || p.ExitQuarantine.Has(ci.id()) {
 				continue
 			}
 			ent := entryOfCompactWithCtx(st, ci, &renderCtx)
@@ -578,7 +581,7 @@ func pageWithSelfCardSurface(ctx context.Context, st *store.State, base *poolBas
 				}
 			}
 			ci := base.items[i]
-			if skipBase(ci.id()) {
+			if skipBase(ci.id()) || p.ExitQuarantine.Has(ci.id()) {
 				continue
 			}
 			ent := entryOfCompactWithCtx(st, ci, &renderCtx)

@@ -14,39 +14,30 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-// Interaction cards mirror the app's choices and close when answered anywhere. They cover conversations
-// the bot drives, eligible direct approvals, or everything with all_cards; sensitive content stays off Lark.
-// Host.AskView supplies content and Host.AskRoute placement. Buttons/commands live in card_actions.go and
-// commands.go; pushes and sync mirrors are the core's feishu_push.go.
+// Interaction cards mirror app choices and close when answered anywhere; sensitive content stays off Lark.
 
-// feishuInteraction: a new card (interaction.announced).
-func (s core) feishuInteraction(ix proto.Interaction) {
+func (s core) feishuInteraction(ix proto.Interaction) { s.feishuInteractionWithTrack(ix, true) }
+func (s core) feishuInteractionWithTrack(ix proto.Interaction, track bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	if !s.feishuCardWanted(ctx, ix) {
-		return
+	if s.feishuCardAdmit(ctx, ix, track) {
+		_ = s.postInteractionCard(ctx, ix)
 	}
-	_ = s.postInteractionCard(ctx, ix)
 }
-
-// feishuCardWanted admits driven conversations, eligible direct approvals or all_cards, subject to privacy boundaries.
 func (s core) feishuCardWanted(ctx context.Context, ix proto.Interaction) bool {
+	return s.feishuCardAdmit(ctx, ix, false)
+}
+func (s core) feishuCardAdmit(ctx context.Context, ix proto.Interaction, track bool) bool {
 	f, ready := s.feishuFeatures(ctx)
-	if !ready || !f.Cards {
-		return false
+	return s.t.scopePending.Admit(ix, f, ready, track,
+		func() bool { return s.botDrives(ctx, ix) }, func() bool { return s.h.AskDirect(ctx, ix) },
+		func() bool { return s.h.AskPersonaStarted(ctx, ix) }, func() bool { return s.h.AskSensitive(ctx, ix) },
+		func() bool { return s.interactionEnded(ix) })
+}
+func (s core) feishuSessionVerified(machine string, sessionIDs []string) {
+	for _, ix := range s.t.scopePending.Take(machine, sessionIDs, s.h.SameMachine) {
+		go s.feishuInteractionWithTrack(ix, false)
 	}
-	if ix.Private {
-		return false // a Just me turn's card: never on Lark (meeting_justme.go)
-	}
-	if s.botDrives(ctx, ix) {
-		return true
-	}
-	eligible := s.h.AskDirect(ctx, ix)
-	if !eligible && !f.AllCards {
-		return false
-	}
-	// The direct write-approval route is independent of all_cards, but not of the sensitive-content boundary.
-	return !s.h.AskSensitive(ctx, ix)
 }
 
 // botCardLook reports an interaction as waiting, finally over, or unknown from the hub queue/history.
@@ -105,22 +96,23 @@ func (s core) postInteractionCard(ctx context.Context, ix proto.Interaction) err
 	post := &botCardPost{done: make(chan struct{}), card: botCard{Ix: ix}}
 	dc := &s.t.detached
 	dc.mu.Lock()
-	s.book(ctx, func(b chatBook) {
-		if current, ok := b.Card(ix.ID); ok {
-			if !current.Ix.CreatedAt.IsZero() && !ix.CreatedAt.IsZero() && ix.CreatedAt.Before(current.Ix.CreatedAt) {
-				return // a newer post won while this older occurrence was in flight
+	if d, ok := dc.cards[ix.ID]; !ok || differentBotCardOccurrence(d.card.Ix, ix) {
+		s.book(ctx, func(b chatBook) {
+			if current, ok := b.Card(ix.ID); ok {
+				if !current.Ix.CreatedAt.IsZero() && !ix.CreatedAt.IsZero() && ix.CreatedAt.Before(current.Ix.CreatedAt) {
+					return
+				}
+				if !differentBotCardOccurrence(current.Ix, ix) {
+					return
+				}
+				old := current
+				replaced = &old
 			}
-			if !differentBotCardOccurrence(current.Ix, ix) {
-				return
-			}
-			old := current
-			replaced = &old
-		}
-		// The in-flight claim carries the occurrence too. An old terminal event or
-		// callback can no longer delete a replacement's placeholder by ID alone.
-		b.KeepCard(ix.ID, &botCard{Ix: ix})
-		claimed = true
-	})
+			// Keep the occurrence on the in-flight claim so stale callbacks cannot clear a replacement.
+			b.KeepCard(ix.ID, &botCard{Ix: ix})
+			claimed = true
+		})
+	}
 	if claimed {
 		if dc.posting == nil {
 			dc.posting = map[string]*botCardPost{}
@@ -300,6 +292,7 @@ func (s core) feishuInteractionDone(ix proto.Interaction, how string) {
 
 // feishuInteractionEnded closes a card; inChat suppresses b.ended because the user replied in the conversation.
 func (s core) feishuInteractionEnded(ix proto.Interaction, how string, inChat bool) {
+	s.t.scopePending.Clear(ix)
 	var c botCard
 	ok := false
 	// A card posted before a restart is in the chat's state, which book reads first.
@@ -532,6 +525,9 @@ func (s core) topicThreadForAnchorLocked(chatID, messageID string) string {
 // after this runs), so each is closed only once the history says it ended for good (botCardLook). One that may still
 // be waiting is looked at again a little later, once (again).
 func (s core) closeEndedBotCards(ctx context.Context, pending map[string]proto.Interaction, again bool) {
+	if pending != nil {
+		s.t.scopePending.Prune(pending)
+	}
 	type candidate struct {
 		card     botCard
 		replaced bool

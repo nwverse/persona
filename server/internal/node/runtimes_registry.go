@@ -29,9 +29,10 @@ var errOriginTokenRevoked = errors.New("origin_token was revoked during attestat
 
 // runtimeRegistry is the node's registry of connected runtimes.
 type runtimeRegistry struct {
-	mu     sync.Mutex
-	serial int
-	conns  map[int]*runtimeConn
+	mu       sync.Mutex
+	roModeMu sync.Mutex // serializes read-only bind cleanup against delayed mode commits; order: roModeMu -> mu/b.mu
+	serial   int
+	conns    map[int]*runtimeConn
 	// Only a node-directed start can bind protected command input to a session.
 	inputBindings map[string]*runtimeInputBinding
 	// owner: session id -> the runtime listing it (the newest connection wins when two list the same id).
@@ -59,10 +60,12 @@ type runtimeRegistry struct {
 	unclaimed map[string]unclaimedID
 	// unlisted: runtime id -> the Claude transcripts it names as sessions of its own that it does not list, kept a
 	// while after it left (runtimeunlisted.go).
-	unlisted map[string]unlistedOf
+	unlisted map[string]runtimereg.Unlisted
 	// away: runtime id -> the rows of its last list whose conversation is a Claude transcript here, listed as not
 	// running for a while after it left (runtimeaway.go).
-	away map[string]awayOf
+	away map[string]runtimereg.Away
+	// forkLines caches each Claude transcript's fork lineage by path (runtimealiases.go).
+	forkLines *runtimereg.ForkLineCache
 	// rejoins: when the runtime socket opened and when each built-in companion the node relaunches last left, to tell
 	// a runtime that is coming back from one that is away (runtimeextras.Rejoins). Set when made, then only read.
 	rejoins *runtimeextras.Rejoins
@@ -109,9 +112,18 @@ type runtimeRegistry struct {
 	// OS process is still alive. Keyed by worker PID; guarded by b.mu.
 	closedWorkers map[int]closedAssistantWorker
 	// initialListGen increments on every runtime's first runtime.sessions delivery; guarded by b.mu.
-	initialListGen       uint64
-	lastFirstListed      string
-	desktopMembershipRev uint64
+	initialListGen          uint64
+	lastFirstListed         string
+	desktopMembershipRev    uint64
+	pendingROStarts         map[*runtimeConn]int
+	pendingROSessions       map[string]int
+	windowTaintedROSessions map[*runtimeConn]map[uint64]map[string]bool
+	taintedROSessions       map[string]bool
+	taintedKnownROSessions  map[string]bool
+	taintedWindowOwner      map[string]*runtimeConn
+	roTaintSeq              uint64
+	taintedWindowSeq        map[string]uint64
+	windowKnownOwners       map[*runtimeConn]map[uint64]map[string]bool
 }
 
 const (
@@ -181,11 +193,19 @@ type unclaimedID struct {
 const maxKnown = 8192
 
 func newRuntimeRegistry() *runtimeRegistry {
-	return &runtimeRegistry{conns: map[int]*runtimeConn{}, owner: map[string]*runtimeConn{}, watching: map[string]int{},
-		lastHistory: map[string]string{}, watchParents: map[string]context.Context{}, known: map[string]knownSession{},
-		remoteSessions: map[string]struct{}{}, unclaimed: map[string]unclaimedID{}, warned: map[string]bool{},
-		lastInstance: map[string]string{}, lastDataDir: map[string]string{}, originStarts: map[string]*pendingOriginStart{},
-		guestStarts: map[string]*pendingGuestStart{}, rejoins: runtimeextras.NewRejoins(time.Now()), cards: resident.NewCardTimes("")}
+	return &runtimeRegistry{conns: map[int]*runtimeConn{}, owner: map[string]*runtimeConn{}, watching: map[string]int{}, lastHistory: map[string]string{}, watchParents: map[string]context.Context{}, known: map[string]knownSession{}, remoteSessions: map[string]struct{}{}, unclaimed: map[string]unclaimedID{}, warned: map[string]bool{}, lastInstance: map[string]string{}, lastDataDir: map[string]string{}, originStarts: map[string]*pendingOriginStart{}, guestStarts: map[string]*pendingGuestStart{}, rejoins: runtimeextras.NewRejoins(time.Now()), cards: resident.NewCardTimes(""), forkLines: runtimereg.NewForkLineCache(4000), pendingROStarts: map[*runtimeConn]int{}, pendingROSessions: map[string]int{}, taintedKnownROSessions: map[string]bool{}, windowTaintedROSessions: map[*runtimeConn]map[uint64]map[string]bool{}, taintedROSessions: map[string]bool{}, taintedWindowSeq: map[string]uint64{}, taintedWindowOwner: map[string]*runtimeConn{}, windowKnownOwners: map[*runtimeConn]map[uint64]map[string]bool{}}
+}
+
+func (b *runtimeRegistry) forkLineCache() *runtimereg.ForkLineCache {
+	if b == nil {
+		return nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.forkLines == nil {
+		b.forkLines = runtimereg.NewForkLineCache(4000)
+	}
+	return b.forkLines
 }
 
 // setHostOff replaces how launcher ownership excludes engine runtimes the serving node does not enable.
@@ -212,54 +232,28 @@ func (b *runtimeRegistry) withShell(runtime, shell []proto.Launcher) []proto.Lau
 	out := runtimereg.MergeShellLaunchers(runtime, shell)
 	// MergeShellLaunchers kept the shell slice's backing array semantics; the
 	// warning path below needs the same name index, so rebuild it.
-	names := map[string]int{}
-	for i, l := range shell {
-		names[l.Name] = i
-	}
 	var agyRuntime *proto.Launcher
-	for _, l := range runtime {
-		if l.Source == agyAgent && l.Name == agyAgent && l.Agent == agyAgent && l.Assistant && b.discoveredAgyAssistant() != nil {
-			cp := l
+	for _, launcher := range runtime {
+		if launcher.Source == agyAgent && launcher.Name == agyAgent && launcher.Agent == agyAgent && launcher.Assistant && b.discoveredAgyAssistant() != nil {
+			cp := launcher
 			agyRuntime = &cp
 		}
-		if i, exists := names[l.Name]; exists && !shell[i].RuntimeFallback && !runtimereg.PathWrapperOf(shell[i], l) {
-			b.mu.Lock()
-			b.warnOnce("shell launcher "+l.Name, "runtime %s: launcher %q has the name of a launcher in the login shell, which a start in a terminal host "+
-				"runs instead; a start whose host is %s runs its own", l.Source, l.Name, l.Source)
-			b.mu.Unlock()
-		}
 	}
-	if agyRuntime != nil {
-		for i, l := range out {
-			if l.Agent == agyAgent && !l.RemoteAgent && !l.Assistant && hasDiscoveredAgyWrapperEnv(l.Name) {
-				out[i].Assistant = true
-				// Carry the connected local companion's verified supervision channel capability;
-				// BuiltinCompanion stays false so discovered wrappers keep their shell-channel / opt-in class.
-				out[i].SupervisionPolicy = agyRuntime.SupervisionPolicy
-				if out[i].PermissionModes == 0 && agyRuntime.PermissionModes != 0 {
-					out[i].PermissionModes = agyRuntime.PermissionModes
-				}
-				if l.Name == agyAgent && out[i].Model == "" && agyRuntime.Model != "" {
-					out[i].Model = agyRuntime.Model
-				}
-			}
-		}
+	for _, l := range runtimeextras.ShellLauncherConflicts(runtime, shell) {
+		b.mu.Lock()
+		b.warnOnce("shell launcher "+l.Name, "runtime %s: launcher %q has the name of a launcher in the login shell, which a start in a terminal host "+"runs instead; a start whose host is %s runs its own", l.Source, l.Name, l.Source)
+		b.mu.Unlock()
 	}
+	runtimeextras.ApplyAgyShellAssistantMetadata(out, agyRuntime, hasDiscoveredAgyWrapperEnv)
 	return out
 }
-
-// shellLauncherNames are explicit shell launchers, excluding discovered CLI fallbacks that connected runtimes may
-// own (none before the first list; nothing is run to get them).
 func shellLauncherNames() map[string]bool {
 	launcherCache.Lock()
 	defer launcherCache.Unlock()
-	names := make(map[string]bool, len(launcherCache.list))
-	for _, l := range launcherCache.list {
-		if !l.RuntimeFallback {
-			names[l.Name] = true
-		}
-	}
-	return names
+	return runtimeextras.ShellLauncherNames(len(launcherCache.list), func(i int) (string, bool) {
+		l := launcherCache.list[i]
+		return l.Name, l.RuntimeFallback
+	})
 }
 
 // hello records h's runtime.hello unless another process holds the same runtime id. A ready connection with that id
@@ -286,8 +280,7 @@ func (b *runtimeRegistry) registerHello(h *runtimeConn, hello runtimeHello, rese
 	case daemon != "" && hello.Runtime != daemon:
 		return nil, nil, &rpc.Error{Code: "runtime_conflict", Message: fmt.Sprintf("daemon %s said hello as %q", daemon, hello.Runtime)}
 	case daemon == "" && reserved != nil && reserved(hello.Runtime):
-		return nil, nil, &rpc.Error{Code: "runtime_conflict",
-			Message: fmt.Sprintf("runtime id %q is reserved by a daemon in daemons.json; give this runtime another id", hello.Runtime)}
+		return nil, nil, &rpc.Error{Code: "runtime_conflict", Message: fmt.Sprintf("runtime id %q is reserved by a daemon in daemons.json; give this runtime another id", hello.Runtime)}
 	}
 	prevInstance := b.lastInstance[hello.Runtime]
 	prevDataDir := b.lastDataDir[hello.Runtime]
@@ -311,8 +304,7 @@ func (b *runtimeRegistry) registerHello(h *runtimeConn, hello runtimeHello, rese
 		}
 		proc = proc.InPlaceOf(was, agent, hello.Runtime)
 		if daemon != "" && onSocket {
-			return nil, nil, &rpc.Error{Code: "runtime_conflict",
-				Message: fmt.Sprintf("runtime id %q is in use by a runtime on this machine's socket", hello.Runtime)}
+			return nil, nil, &rpc.Error{Code: "runtime_conflict", Message: fmt.Sprintf("runtime id %q is in use by a runtime on this machine's socket", hello.Runtime)}
 		}
 		if preempt != nil && preempt(o, hello) {
 			if instance != "" {
@@ -328,8 +320,7 @@ func (b *runtimeRegistry) registerHello(h *runtimeConn, hello runtimeHello, rese
 			continue
 		}
 		if instance != hello.Instance {
-			return nil, nil, &rpc.Error{Code: "runtime_conflict",
-				Message: fmt.Sprintf("another process is connected to this node as runtime %q", hello.Runtime)}
+			return nil, nil, &rpc.Error{Code: "runtime_conflict", Message: fmt.Sprintf("another process is connected to this node as runtime %q", hello.Runtime)}
 		}
 		if oDir != "" && cleanHelloDir != "" && filepath.Clean(oDir) != cleanHelloDir {
 			staleDirChanged = true
@@ -405,6 +396,7 @@ func (b *runtimeRegistry) registerHello(h *runtimeConn, hello runtimeHello, rese
 	b.drainConnWorkersLocked(h)
 	h.mu.Lock()
 	h.hello, h.ready, h.proc = hello, true, proc
+	h.capGen++
 	h.mu.Unlock()
 	if isAgyDesktopRuntimeHello(hello) {
 		for sid := range b.unclaimed {
@@ -719,27 +711,11 @@ func (b *runtimeRegistry) claimHandoverAtGen(h, from *runtimeConn, id string, is
 	}
 	var memRev uint64
 	if isDesktop {
-		if b.hasPreHelloConnLocked(time.Now()) {
-			return 0, b.awayErr(agyDesktopRuntimeID)
+		rev, err := b.checkDesktopClaimLocked(h, from, id, expectGen)
+		if err != nil {
+			return 0, err
 		}
-		if rt, _, unlisted := b.unlistedDesktopByPrefixLocked(id); unlisted {
-			return 0, b.awayErr(rt)
-		}
-		other := 0
-		matched := false
-		for _, p := range b.listedDesktopPeersByPrefixLocked(id) {
-			if from != nil && p.c == from {
-				continue
-			}
-			other++
-			if p.c == h && p.gen == expectGen {
-				matched = true
-			}
-		}
-		if other != 1 || !matched {
-			return 0, b.awayErr(h.label())
-		}
-		memRev = b.desktopMembershipRev
+		memRev = rev
 	}
 	h.mu.Lock()
 	if from != nil {
@@ -752,7 +728,78 @@ func (b *runtimeRegistry) claimHandoverAtGen(h, from *runtimeConn, id string, is
 	h.mu.Unlock()
 	return memRev, nil
 }
-
+func (b *runtimeRegistry) checkDesktopClaimLocked(h, from *runtimeConn, id string, expectGen uint64) (uint64, error) {
+	if b.hasPreHelloConnLocked(time.Now()) {
+		return 0, b.awayErr(agyDesktopRuntimeID)
+	}
+	if rt, _, unlisted := b.unlistedDesktopByPrefixLocked(id); unlisted {
+		return 0, b.awayErr(rt)
+	}
+	other, matched := runtimeextras.DesktopClaimPeers(b.listedDesktopPeersByPrefixLocked(id), h, from, func(p runtimePeerGen, c *runtimeConn) bool { return p.c == c }, func(p runtimePeerGen) uint64 { return p.gen }, expectGen)
+	if other != 1 || !matched {
+		return 0, b.awayErr(h.label())
+	}
+	return b.desktopMembershipRev, nil
+}
+func (b *runtimeRegistry) otherConnHasSessionLocked(h *runtimeConn, id string) bool {
+	return runtimeextras.AnyOtherConnHasSession(b.conns, h, id, func(o *runtimeConn) bool { return o.superseded }, func(o *runtimeConn, sid string) bool {
+		o.mu.Lock()
+		defer o.mu.Unlock()
+		return slices.ContainsFunc(o.sessions, func(row proto.Session) bool { return row.SessionID == sid })
+	})
+}
+func (b *runtimeRegistry) acceptForkID(h *runtimeConn, id string, isDesktop bool, gen, capGen uint64, strict bool, plainStartSeq uint64, roWindowID uint64, bindingFacts, stateBindingFacts func() (ids []string, runtimeID string, dispatch, conflict bool), persist func()) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if _, _, err := b.checkPeerGenLocked(h, isDesktop, gen, true); err != nil {
+		return err
+	}
+	if b.owner[id] != nil && b.owner[id] != h {
+		return b.awayErr(h.label())
+	}
+	if isDesktop {
+		if _, err := b.checkDesktopClaimLocked(h, nil, id, gen); err != nil {
+			return err
+		}
+	}
+	var ids, stateIDs []string
+	boundRT, dispatch, conflict, stateRT, stateDispatch, stateConflict := "", false, false, "", false, false
+	if bindingFacts != nil {
+		ids, boundRT, dispatch, conflict = bindingFacts()
+	}
+	if stateBindingFacts != nil {
+		stateIDs, stateRT, stateDispatch, stateConflict = stateBindingFacts()
+	}
+	if conflict || stateConflict {
+		return b.awayErr(h.label())
+	}
+	if strict {
+		parentIDs := runtimeextras.AppendUniqueNonEmpty(append(append([]string{}, ids...), stateIDs...))
+		if runtimeextras.ReadonlyAcceptBlocked(id, parentIDs, roWindowID, 0, b.pendingROSessions, b.windowTaintedROSessions, h, b.taintedROSessions, b.taintedKnownROSessions, runtimeIDRe.MatchString) ||
+			b.otherConnHasSessionLocked(h, id) || (boundRT != "" && boundRT != h.id()) || (stateRT != "" && stateRT != h.id()) {
+			return b.awayErr(h.label())
+		}
+	} else {
+		if b.isPendingReadonlyLocked(ids...) || b.isPendingReadonlyLocked(stateIDs...) {
+			return b.awayErr(h.label())
+		}
+		blocked, _ := runtimeextras.PlainStartTaintDecision(id, b.taintedROSessions, b.taintedKnownROSessions, b.taintedWindowSeq, b.pendingROSessions, runtimeextras.WindowContains(b.windowTaintedROSessions, id), boundRT, dispatch || stateDispatch, "", b.taintedWindowOwner[id] == h, plainStartSeq)
+		if blocked || boundRT != "" || stateRT != "" || dispatch || stateDispatch {
+			return b.awayErr(h.label())
+		}
+	}
+	h.mu.Lock()
+	if h.superseded || h.profileGen != gen || (strict && h.capGen != capGen) {
+		h.mu.Unlock()
+		return b.awayErr(h.label())
+	}
+	b.remember(h, id, time.Now())
+	h.mu.Unlock()
+	if persist != nil {
+		persist()
+	}
+	return nil
+}
 func (b *runtimeRegistry) askablePeers(id string) []runtimePeerGen {
 	if b == nil {
 		return nil
@@ -1943,8 +1990,7 @@ func (b *runtimeRegistry) demoteAttestedWorker(h *runtimeConn, sessionID string)
 }
 
 func closedWorkerAlive(wpid int, entry closedAssistantWorker, parent func(int) (int, error)) bool {
-	return runtimereg.WorkerAlive(wpid, entry.runtimePID, entry.procID, entry.runtimeProcID, parent,
-		func(pid, ancestor int, p runtimereg.ParentOf) bool { return strictDescendant(pid, ancestor, p) })
+	return runtimereg.WorkerAlive(wpid, entry.runtimePID, entry.procID, entry.runtimeProcID, parent, strictDescendant)
 }
 
 func closedWorkerSameRuntime(entry closedAssistantWorker, runtimePID int, runtimeProcID osproc.ProcIdentity) bool {
@@ -2290,6 +2336,11 @@ func (b *runtimeRegistry) remove(h *runtimeConn) []string {
 	bumpDesktop := !h.ready || isAgyDesktopRuntimeHello(h.hello)
 	h.mu.Unlock()
 	delete(b.conns, h.serial)
+	for id, owner := range b.taintedWindowOwner {
+		if owner == h {
+			delete(b.taintedWindowOwner, id)
+		}
+	}
 	if bumpDesktop {
 		b.desktopMembershipRev++
 	}
@@ -2421,7 +2472,11 @@ func (b *runtimeRegistry) takeSessionList(h *runtimeConn, list []proto.Session, 
 		return nil, nil
 	}
 	b.recordProcessesLocked(h, list)
+	pendingCount := b.pendingROStarts[h]
 	h.mu.Lock()
+	if pendingCount > 0 {
+		runtimeextras.TaintUnknownReadonlySessionsByWindow(pendingCount, runtimeextras.SessionIDSet(h.sessions), list, b.windowTaintedROSessions, h, b.taintedWindowSeq, b.taintedWindowOwner, b.windowKnownOwners, &b.roTaintSeq)
+	}
 	h.sessions = list
 	h.sessionsGen.Add(1)
 	if !h.sessionsListed {
@@ -2433,20 +2488,9 @@ func (b *runtimeRegistry) takeSessionList(h *runtimeConn, list []proto.Session, 
 	}
 	h.sessionsListed = true
 	if len(h.closed) > 0 {
-		keepClosed := make(map[string]bool, len(h.closed))
-		for _, s := range list {
-			if !h.closed[s.SessionID] {
-				continue
-			}
-			if s.Starting || s.Status == proto.StatusWorking || s.Status == proto.StatusBlocked {
-				delete(h.stopCauses, s.SessionID)
-				continue
-			}
-			// Keep the closed mark only while an in-flight pre-close snapshot still reports
-			// the session idle/done (not starting, working, blocked, offline, or archived).
-			if !s.Archived && (s.Status == proto.StatusIdle || s.Status == proto.StatusDone) {
-				keepClosed[s.SessionID] = true
-			}
+		keepClosed, staleClosed := runtimeextras.ClosedSessionsToKeep(list, h.closed)
+		for _, id := range staleClosed {
+			delete(h.stopCauses, id)
 		}
 		if len(keepClosed) == 0 {
 			h.closed = nil
@@ -2515,6 +2559,66 @@ func (b *runtimeRegistry) takeSessionList(h *runtimeConn, list []proto.Session, 
 	}
 	h.mu.Unlock()
 	return rewatch, driven
+}
+
+// beginReadonlyStart allocates a window only when allow succeeds under the registry lock; allow must not re-enter it.
+// The returned finish always releases the window; ok reports whether the start may proceed.
+func (b *runtimeRegistry) beginReadonlyStart(h *runtimeConn, allow func() bool, predictedIDs ...string) (uint64, func(bool, ...string), bool) {
+	noop := func(bool, ...string) {}
+	if b == nil || h == nil {
+		return 0, noop, false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if allow != nil && !allow() {
+		return 0, noop, false
+	}
+	windowID, finish := runtimeextras.BeginReadonlyWindowByID(&b.roTaintSeq, &b.pendingROStarts, h, &b.pendingROSessions, &b.windowTaintedROSessions, &b.taintedROSessions, &b.taintedKnownROSessions, &b.taintedWindowSeq, &b.taintedWindowOwner, &b.windowKnownOwners, runtimeextras.OwnerIDSet(b.owner), predictedIDs...)
+	return windowID, func(succeeded bool, finalIDs ...string) {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		finish(succeeded, finalIDs...)
+	}, true
+}
+
+// beginPlainStart validates a plain start against pending windows and live state under one lock. It predicts no ID:
+// a plain start never skips window taint; causal reclaim happens when the returned row is accepted.
+func (b *runtimeRegistry) beginPlainStart(h *runtimeConn, checkIDs []string, stateStillPlain func() bool) (uint64, bool) {
+	if b == nil || h == nil {
+		return 0, false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.isPendingReadonlyLocked(checkIDs...) || (stateStillPlain != nil && !stateStillPlain()) {
+		return b.roTaintSeq, false
+	}
+	return b.roTaintSeq, true
+}
+func (b *runtimeRegistry) isPendingReadonly(h *runtimeConn, ids ...string) bool {
+	if b == nil {
+		return false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.isPendingReadonlyLocked(ids...)
+}
+func (b *runtimeRegistry) isPendingReadonlyLocked(ids ...string) bool {
+	if b == nil {
+		return false
+	}
+	return runtimeextras.AnyReadonlySessionPending(ids, b.pendingROSessions, runtimeextras.WindowMaps(b.windowTaintedROSessions), b.taintedROSessions, runtimeIDRe.MatchString)
+}
+
+// readonlySnapshot reads pending-window and persisted binding state under one registry lock so a late gate cannot mix
+// pre-close binding with post-close pending state. Lock order is b.mu then the session-state lock in lookup.
+func (b *runtimeRegistry) readonlySnapshot(ids []string, lookup func(...string) (string, bool, bool, string, bool)) (pending bool, rt string, persistedSandbox, dispatch bool, cwd string, conflict bool) {
+	if b != nil {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		pending = b.isPendingReadonlyLocked(ids...)
+	}
+	rt, persistedSandbox, dispatch, cwd, conflict = lookup(ids...)
+	return
 }
 
 // assistantRuntimeByPrefix returns the newest ready assistant runtime matching id's session prefix.
@@ -2871,10 +2975,8 @@ func (h *runtimeConn) formLauncherLocked(l runtimeLauncher) proto.Launcher {
 	modelRun := builtinCompanion || h.localAgy && agent == agyAgent
 	inboxPolicy := builtinCompanion && assistant && h.inboxPolicyLocked()
 	guestIsolation := builtinCompanion && assistant && h.guestIsolationLocked()
-	enforceReadonly := h.supportsEnforcedReadonlyLocked()
-	return proto.Launcher{Name: l.Name, Model: l.Model, Source: h.hello.Runtime, Agent: agent, QuotaScope: runtimeQuotaScope(h.hello.Runtime, l.Name), PromptOptional: l.PromptOptional,
-		Assistant: assistant, SupervisionPolicy: assistant && h.hello.Caps.SupervisionPolicy, InboxPolicy: inboxPolicy, GuestIsolation: guestIsolation, EnforceReadonly: enforceReadonly, AssistantFor: assistantFor, AutoAccept: l.AutoAccept, DisplayName: l.DisplayName, PermissionModes: modes,
-		BuiltinCompanion: builtinCompanion, ModelRun: modelRun}
+	enforceReadonly := h.supportsEnforcedReadonlyLockedForLauncher(l.Name, "")
+	return proto.Launcher{Name: l.Name, Model: l.Model, Source: h.hello.Runtime, Agent: agent, QuotaScope: runtimeQuotaScope(h.hello.Runtime, l.Name), PromptOptional: l.PromptOptional, Assistant: assistant, SupervisionPolicy: assistant && h.hello.Caps.SupervisionPolicy, InboxPolicy: inboxPolicy, GuestIsolation: guestIsolation, EnforceReadonly: enforceReadonly, AssistantFor: assistantFor, AutoAccept: l.AutoAccept, DisplayName: l.DisplayName, PermissionModes: modes, BuiltinCompanion: builtinCompanion, ModelRun: modelRun}
 }
 
 // launcherRuntime is the runtime offering a launcher name, nil when none does.

@@ -55,7 +55,7 @@ func codexHomeTag(home string) string {
 	return hex.EncodeToString(sum[:6])
 }
 
-// claudeDesktopEnvironmentID builds the qualified saved-environment id.
-func claudeDesktopEnvironmentID(profile, account, id string) string {
+// EnvironmentID builds the qualified saved-environment id.
+func EnvironmentID(profile, account, id string) string {
 	return "claude-environment:" + codexHomeTag(folderKey(filepath.Clean(profile))+"\x00"+account) + ":" + id
 }

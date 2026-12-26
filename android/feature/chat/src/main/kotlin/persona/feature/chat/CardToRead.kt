@@ -34,6 +34,7 @@ import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -44,6 +45,8 @@ import persona.core.contracts.Question
 import persona.core.contracts.Session
 import persona.core.contracts.SessionKey
 import persona.core.contracts.SettingsApprovalDiff
+import persona.core.designsystem.HostingEngine
+import persona.core.designsystem.JHostingEngineMark
 import persona.core.designsystem.JButton
 import persona.core.designsystem.JButtonKind
 import persona.core.designsystem.JButtonSize
@@ -148,9 +151,8 @@ fun CardToReadNote(
 ) {
     val palette = PersonaTheme.palette
     val res = LocalResources.current
-    val message = remember(interaction.answerIn, interaction.terminalOnly, interaction.kind, res) {
-        cardToReadMessage(res, interaction)
-    }
+    val message = cardToReadMessage(res, interaction)
+    val engine = interaction.answerInDisplayName?.let { HostingEngine.fromId(it) }
     val iconTop = if (LocalDensity.current.fontScale >= 1.2f) Tokens.Space.xs else Tokens.Space.xxs
     val guidance: @Composable (Modifier) -> Unit = { m ->
         Row(
@@ -158,19 +160,21 @@ fun CardToReadNote(
             horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s),
             verticalAlignment = Alignment.Top,
         ) {
-            JIcon(
+            if (engine is HostingEngine.Known) {
+                JHostingEngineMark(engine.known, Tokens.Size.iconXS, Modifier.padding(top = iconTop))
+            } else JIcon(
                 PersonaIcons.screen,
                 null,
                 modifier = Modifier.padding(top = iconTop),
                 size = Tokens.Size.markS,
-                tint = palette.ink3,
+                tint = palette.detailInk,
                 decorative = true,
             )
             Text(
                 message,
                 modifier = Modifier.weight(1f),
                 style = PersonaTheme.type.caption,
-                color = palette.ink2,
+                color = palette.ink,
             )
         }
     }
@@ -219,9 +223,6 @@ fun CardToReadNote(
 
 private const val CollapsedCommandLines = 4
 
-private fun commandExceedsCollapsedPreview(command: String): Boolean =
-    command.split('\n').sumOf { maxOf(1, (it.length + 35) / 36) } > CollapsedCommandLines
-
 /**
  * Read-only permission body for a card answered elsewhere (#41220): shows the description, expandable
  * selectable command or tool summary, and expandable raw tool input without any answer controls.
@@ -239,7 +240,8 @@ internal fun CardToReadPermissionBody(interaction: Interaction, full: Boolean) {
     val whole = interaction.showsWholeCardLinks
     val codeText = if (diff == null) bashCommand ?: summary.text.text().takeIf { summary.monospace } else null
     var expanded by rememberSaveable(interaction.id, codeText) { mutableStateOf(false) }
-    val folds = codeText != null && !full && commandExceedsCollapsedPreview(codeText)
+    var overflows by remember(interaction.id, codeText) { mutableStateOf(false) }
+    val folds = codeText != null && !full && (expanded || overflows)
     var showInput by remember(interaction.id, interaction.toolInput) { mutableStateOf(false) }
 
     SelectableOnItsOwn {
@@ -247,7 +249,7 @@ internal fun CardToReadPermissionBody(interaction: Interaction, full: Boolean) {
             interaction.reason?.takeIf { interaction.fromOtherAgent && it.isNotBlank() }?.let {
                 CardLinkText(
                     it,
-                    style = PersonaTheme.type.callout.copy(color = palette.ink2),
+                    style = PersonaTheme.type.callout.copy(color = palette.detailInk),
                     whole = whole,
                 )
             }
@@ -257,20 +259,25 @@ internal fun CardToReadPermissionBody(interaction: Interaction, full: Boolean) {
                 summary.description?.let { desc ->
                     CardLinkText(
                         desc,
-                        style = PersonaTheme.type.callout.copy(color = palette.ink2),
+                        style = PersonaTheme.type.callout.copy(color = palette.detailInk),
                         whole = whole,
                     )
                 }
                 JCodeBlock(
-                    codeText,
+                    remember(codeText) { AnnotatedString(codeText) },
                     modifier = Modifier.testTag("card-to-read-command"),
-                    maxLines = if (full || expanded || !folds) Int.MAX_VALUE else CollapsedCommandLines,
+                    maxLines = if (full || expanded) Int.MAX_VALUE else CollapsedCommandLines,
+                    onTextLayout = { result ->
+                        // Wrapping depends on the actual phone width, script and text size.
+                        overflows = result.lineCount > CollapsedCommandLines ||
+                            result.isLineEllipsized(result.lineCount - 1)
+                    },
                 )
                 val extra = summary.text.text()
                 if (bashCommand != null && extra != bashCommand && extra != summary.description) {
                     CardLinkText(
                         extra,
-                        style = PersonaTheme.type.callout.copy(color = palette.ink2),
+                        style = PersonaTheme.type.callout.copy(color = palette.detailInk),
                         whole = whole,
                     )
                 }
@@ -283,7 +290,7 @@ internal fun CardToReadPermissionBody(interaction: Interaction, full: Boolean) {
                 summary.description?.let { desc ->
                     CardLinkText(
                         desc,
-                        style = PersonaTheme.type.caption.copy(color = palette.ink2),
+                        style = PersonaTheme.type.caption.copy(color = palette.detailInk),
                         whole = whole,
                     )
                 }
@@ -421,7 +428,7 @@ internal fun CardToReadQuestionsBody(interaction: Interaction, full: Boolean) {
                                             CardLinkText(
                                                 desc,
                                                 modifier = Modifier.padding(start = Tokens.Space.m),
-                                                style = PersonaTheme.type.caption.copy(color = palette.ink2),
+                                                style = PersonaTheme.type.caption.copy(color = palette.detailInk),
                                                 inlineCodeStyle = true,
                                             )
                                         }
@@ -478,7 +485,7 @@ internal fun CardToReadScreenBody(
                     Text(
                         stringResource(R.string.chat_screen_command_ids, command.requestId, command.toolUseId),
                         style = PersonaTheme.type.caption,
-                        color = palette.ink2,
+                        color = palette.detailInk,
                     )
                 } else {
                     (interaction.dialog?.detail ?: fallback?.detail)?.let { CardLinkText(it) }
@@ -499,7 +506,7 @@ internal fun CardToReadScreenBody(
                             CardLinkText(
                                 detail,
                                 modifier = Modifier.padding(start = Tokens.Space.m),
-                                style = PersonaTheme.type.caption.copy(color = palette.ink2),
+                                style = PersonaTheme.type.caption.copy(color = palette.detailInk),
                             )
                         }
                     }

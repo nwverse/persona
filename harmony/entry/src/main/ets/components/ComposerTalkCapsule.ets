@@ -42,7 +42,7 @@ export struct ComposerHoldHint {
     .constraintSize({ minHeight: this.minHeight })
     .justifyContent(FlexAlign.Start)
     .alignItems(VerticalAlign.Center)
-    .padding({ left: 10, right: 8 })
+    .padding({ left: Tokens.gap, right: Tokens.gap })
     .borderRadius(Tokens.radiusCapsule)
     .backgroundColor(this.pressed ? Colors.pressOverlay : Color.Transparent)
     .hitTestBehavior(HitTestMode.None)
@@ -64,7 +64,7 @@ export struct ComposerTalkModeButton {
     Button({ type: ButtonType.Circle }) {
       SymbolGlyph(this.modeOn ? $r('sys.symbol.keyboard') : $r('sys.symbol.waveform'))
         .fontSize(String(this.symbolSize) + 'vp')
-        .fontWeight(FontWeight.Medium)
+        .fontWeight(FontWeight.Regular)
         .fontColor([this.ink])
     }
     .attributeModifier(ButtonStyles.quiet)

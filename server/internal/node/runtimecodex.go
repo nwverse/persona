@@ -1,7 +1,6 @@
 package node
 
 import (
-	"encoding/json"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
@@ -21,10 +20,6 @@ import (
 // namesCodexThread: a row of session id names Codex thread t as its conversation.
 func namesCodexThread(id, t string) bool {
 	return rolloutUUID(t) && runtimeIDRe.MatchString(id)
-}
-
-func runtimeCodexThreads(params json.RawMessage) map[string]string {
-	return runtimereg.ParseCodexThreads(params, namesCodexThread)
 }
 
 // setCodexThreads replaces the Codex threads this runtime's sessions are (nil: none).
@@ -87,7 +82,7 @@ func (b *runtimeRegistry) codexThreads() map[string]codexClaim {
 					out, used = map[string]codexClaim{}, map[string]time.Time{}
 				}
 				c := codexClaim{session: s.SessionID, live: s.Status != proto.StatusOffline}
-				if p, ok := out[t]; !ok || runsThreadBefore(c, s.UpdatedAt, p, used[t]) {
+				if p, ok := out[t]; !ok || runtimereg.SelectCodexThread(c.session, c.live, s.UpdatedAt, p.session, p.live, used[t]) {
 					out[t], used[t] = c, s.UpdatedAt
 				}
 			}
@@ -95,15 +90,4 @@ func (b *runtimeRegistry) codexThreads() map[string]codexClaim {
 		h.mu.Unlock()
 	}
 	return out
-}
-
-// runsThreadBefore: of two sessions naming one Codex thread, a (last used at) is the one the thread is listed as.
-func runsThreadBefore(a codexClaim, at time.Time, b codexClaim, bt time.Time) bool {
-	if a.live != b.live {
-		return a.live
-	}
-	if !at.Equal(bt) {
-		return at.After(bt)
-	}
-	return a.session < b.session
 }

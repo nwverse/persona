@@ -1,6 +1,10 @@
 package memsrc
 
-import "strings"
+import (
+	"strings"
+
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
+)
 
 // Unified recall contract.
 //
@@ -147,7 +151,8 @@ type RecallRequest struct {
 	// wire-invisible like other evaluation hooks.
 	NowDay string `json:"-"`
 	// SpaceDomains supplies Hub-resolved space->domain mappings (wire-invisible).
-	SpaceDomains map[string]string `json:"-"`
+	SpaceDomains   map[string]string     `json:"-"`
+	ExitQuarantine *entry.ExitQuarantine `json:"-"`
 }
 
 // RecallResponse is the unified recall result.

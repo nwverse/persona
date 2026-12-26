@@ -824,7 +824,7 @@ export struct PhoneAllChats {
             })
           }
         }
-      }.width('100%').layoutWeight(1).cachedCount(5).padding({ bottom: this.batchSelection.active ? 132 : 0 })
+      }.width('100%').layoutWeight(1).scrollBar(BarState.Off).cachedCount(5).padding({ bottom: this.batchSelection.active ? 132 : 0 })
     }.width('100%').height('100%').backgroundColor(Colors.canvas)
       if (this.batchSelection.active) {
         Column() {

@@ -5,6 +5,7 @@ import type { AgentPhase } from "../../lib/agent-view-wire";
 import { href } from "../../lib/router";
 import type { Session } from "../../lib/types";
 import { cx, IconButton, StatePill } from "../../ui/atoms";
+import { BotMark } from "../../ui/ChannelMark";
 import { contextMenuProps } from "../../ui/context-menu";
 import { Icon } from "../../ui/icons";
 import type { MenuAt } from "../../ui/menu-model";
@@ -95,6 +96,7 @@ export const AgentsDirectoryRow = memo(function AgentsDirectoryRow({
           <span className="min-w-0 truncate text-card-title font-medium text-ink">
             {title}
           </span>
+          {s.bot && <BotMark />}
           <StatePill state={state} awaiting={awaiting} waiting={waiting} />
           {pending > 0 && (
             <span

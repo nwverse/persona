@@ -87,6 +87,7 @@ import persona.feature.assistant.R
 data class OverviewActions(
     val onOpenMainChat: () -> Unit = {},
     val onOpenTodo: (String) -> Unit = {},
+    val onViewFinished: (OverviewUnreadItem.TodoFinished) -> Unit = {},
     val onOpenTodos: () -> Unit = {},
     val onOpenAgent: (SessionKey) -> Unit = {},
     val onOpenAgents: () -> Unit = {},
@@ -495,7 +496,10 @@ private fun OverviewUnreadRow(item: OverviewUnreadItem, actions: OverviewActions
                 subtitle = stringResource(R.string.assistant_overview_unread_todo_subtitle),
                 subtitleLines = 1,
                 modifier = Modifier.testTag("overview-unread-todo-${item.todo.id}"),
-                onClick = { actions.onOpenTodo(item.todo.id) },
+                onClick = {
+                    actions.onViewFinished(item)
+                    actions.onOpenTodo(item.todo.id)
+                },
                 leading = { JIcon(PersonaIcons.done, null, tint = palette.done.dot) },
             )
         }

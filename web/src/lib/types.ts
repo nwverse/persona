@@ -663,6 +663,14 @@ export interface Session {
   topic_summary?: ConversationTopicSummary;
   /** Optional driver capability descriptor attached by a newer hub; omitted on older hubs. */
   driver?: DriverDescriptorWire;
+  /** Present on a bot's session (`home`: the bot's open Home Chat, #42034); absent for every other session. */
+  bot?: SessionBot;
+}
+
+export interface SessionBot {
+  id: string;
+  name?: string;
+  home?: boolean;
 }
 
 /** Lightweight Conversation Topics rollup attached to an assistant conversation row when a durable board exists
@@ -1528,7 +1536,7 @@ export interface Launcher {
    *  (`default`, sent as no mode) and, where it has one, Full access. Such a launcher's start also takes only the efforts
    *  its model lists (lib/launcher-models.ts `effortRule`). Absent: Claude Code's five, or none. */
   permission_modes?: string[];
-  /** The resolved permission mode that "Launcher default" runs in on this computer (GET /machines/{mid}/launchers). */
+  /** The resolved permission mode that "Computer's setting" runs in on this computer (GET /machines/{mid}/launchers). */
   default_permission_mode?: string;
   /** A Codex launcher the computer starts in a shell pane the user picked (Run agent here), keeping that pane when the
    *  start fails (#5504); absent from an older computer, where Run agent here offers Claude Code only. */

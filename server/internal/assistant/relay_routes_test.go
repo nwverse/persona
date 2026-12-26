@@ -81,23 +81,7 @@ func TestRelayMainNotCutOffAtTheLastHop(t *testing.T) {
 // conversation's own messages to it stay under the per-pair cap.
 func TestRelayMainAndLeaderStillCutOff(t *testing.T) {
 	s, send := routedChain(t)
-	sent := 0
-	for ; sent < 100; sent++ {
-		from, to := "lead-1", "main"
-		if sent%2 == 1 {
-			from, to = to, from
-		}
-		forgetRate(s)
-		if _, err := send(from, to); err != nil {
-			if !strings.Contains(err.Error(), "hop") {
-				t.Fatalf("cut by %v, not the hops", err)
-			}
-			break
-		}
-	}
-	if sent != 2*relayMaxHops {
-		t.Fatalf("%d messages went before the cut, want %d", sent, 2*relayMaxHops)
-	}
+	checkRelayExchanges(t, s, send, "lead-1", "main", relayMaxHops)
 	forgetRate(s)
 	for i := range relayPairMax {
 		if _, err := send("main", "lead-3"); err != nil {

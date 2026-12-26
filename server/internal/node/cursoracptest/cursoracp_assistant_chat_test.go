@@ -208,12 +208,12 @@ func TestCursorAssistantSignedOut(t *testing.T) {
 		want[i18n.T(l, "rpc-errors.assistant_cursor_signed_out")] = true
 	}
 	_, err := c.callRaw("assistant.send", map[string]any{"launcher": "cursor", "text": "new chat"})
-	if rpcCodeOf(err) != cursor.ECodeCursorACPAuthRequired || !want[err.Error()] {
+	if rpcCodeOf(err) != cursor.CodeACPAuthRequired || !want[err.Error()] {
 		t.Fatalf("new chat while signed out: code=%q err=%v", rpcCodeOf(err), err)
 	}
 	waitUntil(t, 8*time.Second, "the refusal in the running conversation", func() bool {
 		if _, err := c.callRaw("assistant.send", map[string]any{"session_id": c.sid, "text": "still there?"}); err != nil {
-			return rpcCodeOf(err) == cursor.ECodeCursorACPAuthRequired && want[err.Error()]
+			return rpcCodeOf(err) == cursor.CodeACPAuthRequired && want[err.Error()]
 		}
 		for _, it := range c.sessionItems(c.sid) {
 			if strings.Contains(it.Text, "cursor-agent login") {
@@ -238,8 +238,18 @@ func TestCursorAssistantSignedOutAfterTheWorkerEnded(t *testing.T) {
 	c := startAssistantChat(t, home, "f6f6f6f6-1111-4222-8333-444444444444", nil)
 	c.say(map[string]any{"launcher": "cursor", "text": "signed in"})
 	c.waitReply("signed in")
-	pid, _ := findTrace(t, c.trace, "spawn")[0]["pid"].(float64)
-	waitUntil(t, 8*time.Second, "the idle worker to end", func() bool { return syscall.Kill(int(pid), 0) != nil })
+	// Opening the conversation and prompting it may each have started a worker.
+	waitUntil(t, 8*time.Second, "the idle workers to end", func() bool {
+		for _, ev := range findTrace(t, c.trace, "spawn") {
+			if pid, _ := ev["pid"].(float64); syscall.Kill(int(pid), 0) == nil {
+				return false
+			}
+		}
+		return true
+	})
+	if row := c.findSessionRow(c.sid); row == nil || row.Status != proto.StatusDone {
+		t.Fatalf("the conversation after its worker ended = %+v, want still done", row)
+	}
 
 	flag := filepath.Join(home, ".cursor", "signed-out")
 	if err := os.WriteFile(flag, nil, 0o600); err != nil {
@@ -247,7 +257,7 @@ func TestCursorAssistantSignedOutAfterTheWorkerEnded(t *testing.T) {
 	}
 	_, err := c.callRaw("session.send", map[string]any{"session_id": c.sid, "text": "still there?", "client_msg_id": "cold-1"})
 	var refused *rpc.Error
-	if !errors.As(err, &refused) || refused.Code != cursor.ECodeCursorACPAuthRequired {
+	if !errors.As(err, &refused) || refused.Code != cursor.CodeACPAuthRequired {
 		t.Fatalf("send while signed out: %v", err)
 	}
 	var data struct {

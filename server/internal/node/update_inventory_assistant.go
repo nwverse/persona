@@ -3,9 +3,11 @@ package node
 import (
 	"context"
 	"errors"
+	"strconv"
+
+	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
-	"strconv"
 )
 
 func (n *Node) observeUpdateAssistant(ctx context.Context, p *assistantProc) ([]nodeclient.UpdateActivity, string, error) {
@@ -22,7 +24,7 @@ func (n *Node) observeUpdateAssistant(ctx context.Context, p *assistantProc) ([]
 		return nil, "", errors.New("assistant app-server is starting or disconnected")
 	}
 	key := "owned:" + strconv.Itoa(p.cmd.Process.Pid)
-	reader := &codexRemote{spec: proto.CodexServer{ID: key}, generation: updateDigest([]any{p.cmd.Process.Pid, p.born}), wire: c, ready: true}
+	reader := &codexRemote{spec: proto.CodexServer{ID: key}, generation: doctor.UpdateDigest([]any{p.cmd.Process.Pid, p.born}), wire: c, ready: true}
 	observation, err := reader.observeUpdateThreads(ctx)
 	if err != nil {
 		return nil, "", err
@@ -45,7 +47,7 @@ func (n *Node) observeUpdateAssistant(ctx context.Context, p *assistantProc) ([]
 	p.mu.Unlock()
 	rows := []nodeclient.UpdateActivity{}
 	for _, row := range observation.Threads {
-		activity := updateCodexActivity(key, row, observation.Revision)
+		activity := doctor.UpdateCodexActivity(key, row, observation.Revision)
 		if row.ID == id {
 			activity.PendingInteractions += pending
 			activity.Compacting = compacting
@@ -55,7 +57,7 @@ func (n *Node) observeUpdateAssistant(ctx context.Context, p *assistantProc) ([]
 		}
 		rows = append(rows, activity)
 	}
-	revision := updateDigest(rows)
+	revision := doctor.UpdateDigest(rows)
 	if revision == "" {
 		return nil, "", errors.New("owned assistant revision unavailable")
 	}

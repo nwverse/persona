@@ -119,18 +119,24 @@ class SpaceProWave59TranslationTest {
         coordinator.setTargetLanguage("ja")
         coordinator.setDisplayMode(ReplyTranslationMode.Translation)
         assertTrue(coordinator.translateMessage("m1", "> Line1\n> Line2\n`code()`\nFallbackSource!"))
-        assertEquals(SpatialTranslationPhase.Ready, coordinator.state.value.activeEntry?.phase)
+        val m1Entry = coordinator.state.value.activeEntry!!
+        assertEquals(SpatialTranslationPhase.Ready, m1Entry.phase)
         assertEquals(
             "> 行1\n> 行2\n`code()`\nFallbackSource!",
-            coordinator.state.value.activeEntry?.renderedTranslation,
+            m1Entry.renderForMode(ReplyTranslationMode.Translation),
         )
+        // Bilingual mode pairs original source with translated blocks via ReplyTranslationAssembler.
+        val bilingual = m1Entry.renderForMode(ReplyTranslationMode.Bilingual)
+        assertTrue(bilingual.contains("Line1\nLine2"))
+        assertTrue(bilingual.contains("> 行1\n> 行2"))
+        assertFalse(m1Entry.toString().contains("FallbackSource"))
         assertEquals(1, fake.startCalls)
 
         // Identical request hits bounded LRU cache with zero extra RPCs.
         assertTrue(coordinator.translateMessage("m1", "> Line1\n> Line2\n`code()`\nFallbackSource!"))
         assertEquals(1, fake.startCalls)
 
-        // Code-only reply with empty blocks and verbatim suffix succeeds instead of ERROR_EMPTY_RESULT.
+        // Code-only reply with empty blocks and verbatim suffix succeeds in both modes.
         fake.startHandler = { _, _ ->
             ReplyTranslationAnswer(
                 id = "job-suffix",
@@ -142,12 +148,51 @@ class SpaceProWave59TranslationTest {
             )
         }
         assertTrue(coordinator.translateMessage("m-code", "```kotlin\nval x = 1\n```"))
-        assertEquals("```kotlin\nval x = 1\n```", coordinator.state.value.activeEntry?.renderedTranslation)
+        val codeEntry = coordinator.state.value.activeEntry!!
+        assertEquals("```kotlin\nval x = 1\n```", codeEntry.renderForMode(ReplyTranslationMode.Translation))
+        assertEquals("```kotlin\nval x = 1\n```", codeEntry.renderForMode(ReplyTranslationMode.Bilingual))
 
-        // Legacy whole-text response works cleanly.
+        // Streaming Bilingual mode surfaces partial deltas live, and Error phase renders empty.
+        var streamState = SpatialTranslationReducer.applyTranslating(
+            SpatialTranslationState(hubGeneration = 1L),
+            hubGeneration = 1L,
+            messageId = "m-live",
+            targetLanguage = "ja",
+            sourceFingerprint = 1L,
+            sourceText = "Hello",
+        )
+        streamState = SpatialTranslationReducer.applyStreamEvents(
+            streamState,
+            hubGeneration = 1L,
+            messageId = "m-live",
+            events = listOf(
+                ReplyTranslationEvent(type = "start", blocks = listOf(ReplyTranslationBlock(id = "b1", source = "Hello"))),
+                ReplyTranslationEvent(type = "delta", id = "b1", text = "こん"),
+            ),
+        ).first
+        val liveBilingual = streamState.entries["m-live"]!!.renderForMode(ReplyTranslationMode.Bilingual)
+        assertTrue(liveBilingual.contains("Hello"))
+        assertTrue(liveBilingual.contains("こん"))
+        val failedState = SpatialTranslationReducer.applyEntryError(
+            streamState,
+            hubGeneration = 1L,
+            messageId = "m-live",
+            errorKey = SpatialTranslationPolicy.ERROR_REQUEST_FAILED,
+            errorDetail = "boom",
+        )
+        assertEquals("", failedState.entries["m-live"]!!.renderForMode(ReplyTranslationMode.Translation))
+        assertEquals("", failedState.entries["m-live"]!!.renderForMode(ReplyTranslationMode.Bilingual))
+
+        // Legacy whole-text response honors both Translation-only and Bilingual modes.
         fake.startHandler = { _, _ -> ReplyTranslationAnswer(id = null, text = "你好世界") }
         assertTrue(coordinator.translateMessage("m2", "Hello world", targetOverride = "zh-Hans"))
-        assertEquals("你好世界", coordinator.state.value.activeEntry?.renderedTranslation)
+        val m2Entry = coordinator.state.value.activeEntry!!
+        assertEquals("你好世界", m2Entry.renderForMode(ReplyTranslationMode.Translation))
+        assertEquals("Hello world\n\n你好世界", m2Entry.renderForMode(ReplyTranslationMode.Bilingual))
+        // Identical source and wholeTranslation with trailing whitespace must not duplicate.
+        fake.startHandler = { _, _ -> ReplyTranslationAnswer(id = null, text = "Same text\n") }
+        assertTrue(coordinator.translateMessage("m2b", "Same text"))
+        assertEquals("Same text\n", coordinator.state.value.activeEntry!!.renderForMode(ReplyTranslationMode.Bilingual))
 
         // Dismiss with untrimmed ID cancels remote job cleanly.
         val pollStarted = CompletableDeferred<Unit>()

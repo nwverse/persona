@@ -1175,6 +1175,11 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 				"Applies from the next relay delivery",
 			Value: "true or false",
 		},
+		RelayMaxHopsKey: {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_relay_max_hops"),
+			About: "Maximum automatic request hops between conversations after an owner message. The first reply costs no hop. Defaults to 3, or 5 under autonomous. Changes apply to the next relay. The separate round-trip and rate limits still apply.",
+			Value: fmt.Sprintf(`a whole number from 1 to %d, or "default" to follow the current policy`, relayHopCeiling),
+		},
 		"assistant.relay_queue_alert_minutes": {
 			Title: "Queue-wait timeout reminder for conversation messages",
 			About: "0 (the default): queued wake-intended conversation_send messages wait silently until delivered. " +
@@ -1616,6 +1621,7 @@ var CardTitleKeys = map[string]string{
 	ParkWatchAutoApproveKey:                         "title_park_watch_auto_approve",
 	"assistant.urgent_relay":                        "title_urgent_relay",
 	"assistant.relay_no_interrupt_owner_turn":       "title_relay_no_interrupt_owner_turn",
+	RelayMaxHopsKey:                                 "title_relay_max_hops",
 	"assistant.relay_queue_alert_minutes":           "title_relay_queue_alert_minutes",
 	"model_profiles.bindings":                       "title_model_bindings",
 	"model_profiles.tiers":                          "title_model_tiers",

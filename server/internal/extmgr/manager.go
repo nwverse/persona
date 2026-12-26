@@ -153,8 +153,8 @@ type Options struct {
 	// BuiltinExecutable overrides the binary used for compiled standard extensions. Production leaves it empty and
 	// runs the current personad executable; an integration harness can point it at a separately built personad.
 	BuiltinExecutable string
-	// TranscriptionChanged invalidates the assistant's availability cache after an extension registry change.
-	// It must not block or call back into the registry; nil means no observer.
+	// TranscriptionChanged invalidates the assistant's availability cache after an extension registry change, and when the
+	// recording extension starts or stops. It must not block or call back into the registry; nil means no observer.
 	TranscriptionChanged func()
 	// TranscriptionBridgeTarget resolves the owner's chosen transcription contribution ref and the installation
 	// identity that choice is pinned to, for the runtime-instance-scoped transcription stream seam (Wave C2c,

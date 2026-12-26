@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -151,7 +152,11 @@ func (g gatewayPort) Endpoint(probe any, ownSettings, configDir, cwd, home strin
 	return endpoint
 }
 func (g gatewayPort) SettingsDefaultMode(args []string, cwd, configDir, home string) string {
-	return claudeSettingsDefaultMode(args, cwd, configDir, home)
+	return claude.SettingsDefaultMode(
+		claudeManagedSettingsFiles(),
+		[][]string{claudeManagedSettingsDirs, claudeLinuxManagedSettingsDirs},
+		args, cwd, configDir, home,
+	)
 }
 func (g gatewayPort) AgentType(launcher string) string { return launcherAgentType(launcher) }
 func (g gatewayPort) Getenv(key string) string         { return os.Getenv(key) }
@@ -218,6 +223,19 @@ func (n *Node) runtimeModeAckOf(id string) runtimeModeAck {
 	defer n.mu.Unlock()
 	return n.modes[id].ack
 }
+
+// clearModesOnReadonlyBind drops stale mode ack/cache after a bind so a delayed event cannot resurrect bypass.
+func (n *Node) clearModesOnReadonlyBind(id string, h *runtimeConn) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.modes == nil {
+		n.modes = map[string]sessionModes{}
+	}
+	m := n.modes[id]
+	m.ack = runtimeModeAck{}
+	m.Mode = runtimeextras.ClearWritableMode(m.Mode)
+	n.modes[id] = m
+}
 func (n *Node) noteModes(id, mode, effort string) {
 	now := time.Now()
 	n.mu.Lock()
@@ -257,6 +275,7 @@ func (n *Node) writeModes(id, cwd, mode, effort string, explicit, modelEffort bo
 		}
 	}
 	n.state.updateOrCreate(id, sessionState{Cwd: cwd}, func(st *sessionState) bool {
+		mode = runtimeextras.ReadonlyWriteMode(st.DispatchReadonly, st.EnforceReadonlyRuntime != "", mode)
 		patch := modelpool.PlanModesWrite(st.Cwd, st.AppMode, st.AppModeExplicit, st.AppEffort, st.ModelEffort, cwd, mode, effort, explicit, modelEffort)
 		changed := patch.Changed()
 		if patch.SetCwd() {
@@ -530,10 +549,12 @@ func (d updateDeps) TryCodexEffort(ctx context.Context, id, mode, effort string)
 func (d updateDeps) ValidAssistantSessionModes(ctx context.Context, id, mode, effort string) error {
 	return d.n.validAssistantSessionModes(ctx, id, mode, effort)
 }
-func (d updateDeps) AssistantOrigin(id string) string     { return d.n.assistantOrigin(id) }
-func (d updateDeps) ConversationAgent(id string) string   { return d.n.conversationAgent(id) }
-func (d updateDeps) RuntimeAssistant(id string) bool      { return d.n.runtimeAssistant(id) }
-func (d updateDeps) IsDispatchReadonly(id string) bool    { return d.n.isDispatchReadonly(id) }
+func (d updateDeps) AssistantOrigin(id string) string   { return d.n.assistantOrigin(id) }
+func (d updateDeps) ConversationAgent(id string) string { return d.n.conversationAgent(id) }
+func (d updateDeps) RuntimeAssistant(id string) bool    { return d.n.runtimeAssistant(id) }
+func (d updateDeps) IsDispatchReadonly(id string) bool {
+	return d.n.isReadonlyProtected(nil, id)
+}
 func (d updateDeps) ValidModes(mode, effort string) error { return validModes(mode, effort) }
 func (d updateDeps) HasCodexPath(id string) bool          { return d.n.codexPath(id) != "" }
 func (d updateDeps) HasTraexPath(id string) bool          { return d.n.traexPath(id) != "" }
@@ -702,7 +723,16 @@ func (d updateDeps) AssistantEnv(h any, cwd, id string) any {
 func (d updateDeps) RuntimeAgent(h any) string { return h.(*runtimeConn).agent() }
 func (d updateDeps) ApplyAgySessionParams(ctx context.Context, h any, id, launcher string, params json.RawMessage) (json.RawMessage, error) {
 	data := rawMap(params)
-	if err := d.n.applyAgySessionParams(ctx, h.(*runtimeConn), id, launcher, data, false, true); err != nil {
+	rc := h.(*runtimeConn)
+	sendMode, _ := data["permission_mode"].(string)
+	_, enforceRO, _, gateErr := d.n.readonlyCallGate(ctx, rc, id, sessionState{}, rc.currentProfileGen(), rc.currentCapGen(), false, sendMode, false, true)
+	if gateErr != nil {
+		return nil, gateErr
+	}
+	if enforceRO && rc.agent() != agyAgent {
+		data["enforce_readonly"] = true
+	}
+	if err := d.n.applyAgySessionParams(ctx, rc, id, launcher, data, enforceRO, true); err != nil {
 		return nil, err
 	}
 	b, err := json.Marshal(data)
@@ -724,12 +754,26 @@ func (d updateDeps) CloseUnattested(ctx context.Context, h any, id string) {
 }
 func (d updateDeps) CallSessionModes(ctx context.Context, h any, params json.RawMessage) (string, error) {
 	rc := h.(*runtimeConn)
+	data := rawMap(params)
+	sid, _ := data["session_id"].(string)
+	mode, _ := data["permission_mode"].(string)
+	prevEnforce, _ := data["enforce_readonly"].(bool)
+	if sb, ok := data["readonly_sandbox"].([]any); ok && len(sb) > 0 {
+		prevEnforce = true
+	}
+	_, enforce, _, err := d.n.readonlyCallGate(ctx, rc, sid, sessionState{}, 0, 0, prevEnforce, mode, true, true)
+	if err != nil {
+		return "", err
+	}
+	if enforce && d.n.runtimes != nil && d.n.runtimes.ownerOf(sid) != nil && d.n.runtimes.ownerOf(sid) != rc {
+		return "", readonlyStartUnsupported()
+	}
 	cctx, cancel := context.WithTimeout(ctx, runtimeSendCallTimeout(rc))
 	defer cancel()
 	var res struct {
 		PermissionMode string `json:"permission_mode"`
 	}
-	err := rc.peer.Call(cctx, "session.modes", params, &res)
+	err = rc.peer.Call(cctx, "session.modes", params, &res)
 	return res.PermissionMode, err
 }
 func (d updateDeps) IsAgyAutoUnavailable(err error) bool {

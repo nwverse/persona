@@ -1248,8 +1248,9 @@ struct AssistantView: View {
     private static func newChatMissed(_ line: String, model: AppModel) {
         UserDefaults.standard.set("\(Date.now.formatted(.iso8601)) \(line)", forKey: NewChatCheck.defaultsKey)
         #if os(iOS)
-        if ErrorReportQueue.shared.write(ErrorReports.report(kind: "log", level: "warning", message: line)), let group = model.hub?.group {
-            model.flushErrorReports(group)
+        let report = ErrorReports.report(kind: "log", level: "warning", message: line)
+        Task {
+            if await ErrorReportQueue.shared.writeInBackground(report), let group = model.hub?.group { model.flushErrorReports(group) }
         }
         #endif
     }

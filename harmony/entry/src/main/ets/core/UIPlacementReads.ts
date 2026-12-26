@@ -202,7 +202,7 @@ export class UIPlacementReads {
       if (this.active !== connection || !connection.available) return 'blocked';
       const layout = decodePlacementLayout(receipt, connection.owner);
       if (layout && layout.revision !== request.revision) {
-        this.acceptReceipt(connection, receipt, layout, read.recommendation);
+        this.publishReceiptPreview(connection, receipt, layout, read.recommendation);
       } else {
         outcome = 'failed';
       }
@@ -218,21 +218,24 @@ export class UIPlacementReads {
     } finally {
       connection.writing = false;
     }
-    // Keep reads and writes ordered. A failed or unconfirmed write is reconciled by GET without replaying it.
-    if (outcome !== 'ready' || connection.invalidated) await this.refresh(connection, outcome);
-    else this.publishStatus('ready');
+    // Always reconcile writes by rereading the authoritative snapshot for the same owner and view.
+    // The receipt only provides an immediate preview until that reread finishes and never populates the cache.
+    await this.refresh(connection, outcome);
+    if (this.active !== connection || !connection.available) return 'blocked';
+    if (outcome === 'ready' && !connection.current) return 'unavailable';
     return outcome;
   }
 
-  private acceptReceipt(connection: PlacementConnection, receipt: Record<string, Object> | undefined,
+  private publishReceiptPreview(connection: PlacementConnection, receipt: Record<string, Object> | undefined,
     layout: UIPlacementLayout, recommendation: UIPlacementRecommendation): void {
-    const next: UIPlacementRead = { layout, recommendation };
-    // A receipt replaces the undo marker: decode the new marker bound to the new revision, or clear the
-    // previous one when the receipt carries none (for example after the undo consumes it).
+    const preview: UIPlacementRead = { layout, recommendation };
+    // A receipt previews the new layout and undo marker until the authoritative GET completes;
+    // it never overwrites connection.current or the authoritative cache.
     const protectedUndo = decodePlacementProtectedUndo(
       receipt?.['protected_undo'] as Object | undefined, layout.revision);
-    if (protectedUndo) next.protectedUndo = protectedUndo;
-    this.accept(connection, next);
+    if (protectedUndo) preview.protectedUndo = protectedUndo;
+    if (connection.view) preview.entryPresentation = true;
+    this.publish(preview);
   }
 
   private accept(connection: PlacementConnection, value: UIPlacementRead): void {

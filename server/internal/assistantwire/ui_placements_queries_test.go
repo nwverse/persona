@@ -1,7 +1,10 @@
 package assistantwire
 
 import (
+	"encoding/json"
 	"net/url"
+	"slices"
+	"strings"
 	"testing"
 )
 
@@ -26,6 +29,27 @@ func TestValidUIPlacementOptionalQueries(t *testing.T) {
 	}
 }
 
+func TestValidUIPlacementResolvedQuery(t *testing.T) {
+	if !ValidUIPlacementResolvedQuery(url.Values{}) {
+		t.Fatal("empty query rejected")
+	}
+	for _, host := range UIPlacementHosts {
+		if !ValidUIPlacementResolvedQuery(url.Values{UIPlacementResolvedQuery: {string(host)}}) {
+			t.Errorf("valid host %q rejected", host)
+		}
+	}
+	for _, query := range []url.Values{
+		{UIPlacementResolvedQuery: {""}},
+		{UIPlacementResolvedQuery: {"desktop"}},
+		{UIPlacementResolvedQuery: {"web:regular"}},
+		{UIPlacementResolvedQuery: {"web", "ios"}},
+	} {
+		if ValidUIPlacementResolvedQuery(query) {
+			t.Errorf("invalid resolved query accepted: %q", query)
+		}
+	}
+}
+
 func TestUIPlacementCapabilitiesIncludesNegotiatedExtrasOnlyWhenPresent(t *testing.T) {
 	all := []string{
 		CapabilityUIPlacementsEntryPresentationV1, CapabilityUIPlacementsTimelineV1, CapabilityUIPlacementsComposerSlotsV1,
@@ -35,5 +59,26 @@ func TestUIPlacementCapabilitiesIncludesNegotiatedExtrasOnlyWhenPresent(t *testi
 	}
 	if got := UIPlacementCapabilities(nil); len(got) != 1 || got[0] != CapabilityUIPlacementsV1 {
 		t.Fatalf("base capabilities = %v", got)
+	}
+	// Unimplemented convergence capabilities are never advertised yet.
+	future := append(slices.Clone(all),
+		CapabilityUIPlacementsResolvedV1, CapabilityUIPlacementsPlanV1, CapabilityUIPlacementsTimelineV2)
+	got := UIPlacementCapabilities(future)
+	for _, unreleased := range []string{CapabilityUIPlacementsResolvedV1, CapabilityUIPlacementsPlanV1, CapabilityUIPlacementsTimelineV2} {
+		if slices.Contains(got, unreleased) {
+			t.Fatalf("unimplemented capability %q advertised in %v", unreleased, got)
+		}
+	}
+}
+
+func TestUIPlacementStateOmitsResolvedWhenUnset(t *testing.T) {
+	data, err := json.Marshal(UIPlacementState{
+		Effective: []UIPlacementBucket{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), `"resolved"`) {
+		t.Fatalf("legacy state unexpectedly serialized resolved: %s", data)
 	}
 }

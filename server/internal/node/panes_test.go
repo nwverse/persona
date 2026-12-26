@@ -11,13 +11,14 @@ import (
 
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // streamingHerdr: the default herdr (Bin == "") streams and can be driven, as the fake-RPC pane tests assume.
 func streamingHerdr() {
-	observeSupport.Set("", true)
-	controlSupport.Set("", true)
+	classic.ObserveSupport.Set("", true)
+	classic.ControlSupport.Set("", true)
 }
 
 func paneSnapshot(cwd string) map[string]any {
