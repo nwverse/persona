@@ -3,8 +3,12 @@
 // 4 non-protected blocks. `core/message.answer-body` is HOST-PROTECTED / NON-HIDEABLE (reorderable only).
 import type { ShellContribution } from "../../core/ui-contracts";
 import type { PublicPlacements } from "../../lib/ui-placements-client";
-import { effectiveUIPlacements, orderPlacementGroup } from "../../lib/ui-placements-effective";
-import { projectUIPlacements, webUIPlacementScope, type UIPlacementFormFactor } from "../../lib/ui-placements-projection";
+import type { UIPlacementFormFactor } from "../../lib/ui-placements-projection";
+import {
+  releasedBackgroundActivitySpec,
+  releasedMessageProcessBlocksSpec,
+} from "../../lib/ui-placements-released";
+import { resolveRegionPlacements } from "../../lib/ui-placements-resolve";
 import type { UIPlacementVisibility } from "../../lib/ui-placements-wire";
 
 type ProcessBlock = Extract<ShellContribution, { role: "display-mode"; region: "core/message.process-blocks" }>;
@@ -76,33 +80,26 @@ function describeBlocks(order: readonly MessageProcessBlockID[]): ProjectedMessa
 
 export const DEFAULT_MESSAGE_PROCESS_BLOCKS = describeBlocks(DEFAULT_PROCESS_BLOCK_ORDER);
 
+const PROTECTED_PROCESS_BLOCKS: ReadonlySet<MessageProcessBlockID> = new Set([MESSAGE_ANSWER_BODY]);
+
 export function projectMessageProcessBlocks(
   placements: PublicPlacements | undefined,
   formFactor: UIPlacementFormFactor,
 ): ProjectedMessageProcessBlocks {
   if (!placements) return DEFAULT_MESSAGE_PROCESS_BLOCKS;
-  const bucket = projectUIPlacements(
-    placements.layout,
-    placements.recommendation,
-    webUIPlacementScope(formFactor),
-  ).find((item) => item.region_id === MESSAGE_PROCESS_BLOCKS_REGION);
-  if (!bucket?.entries?.length) return DEFAULT_MESSAGE_PROCESS_BLOCKS;
+  const resolved = resolveRegionPlacements(placements, formFactor, releasedMessageProcessBlocksSpec(), {
+    protectedIds: PROTECTED_PROCESS_BLOCKS,
+  });
+  if (!resolved.live) return DEFAULT_MESSAGE_PROCESS_BLOCKS;
 
-  const visById = new Map<string, UIPlacementVisibility>();
-  for (const entry of bucket.entries) {
-    if (!entry.binding?.hosts.includes("web") || !entry.visibility) continue;
-    visById.set(entry.id, entry.visibility);
-  }
-  if (!visById.size) return DEFAULT_MESSAGE_PROCESS_BLOCKS;
-
-  const fullOrder = orderPlacementGroup(DEFAULT_PROCESS_BLOCK_ORDER, visById);
+  const fullOrder = resolved.order;
   const order = fullOrder.filter((id) => {
     // Host-protected guard: answer-body can NEVER be hidden.
     if (id === MESSAGE_ANSWER_BODY) return true;
-    return visById.get(id) !== "hidden";
+    return resolved.visibility[id] !== "hidden";
   });
 
-  return DEFAULT_PROCESS_BLOCK_ORDER.every((id, index) => id === order[index])
+  return DEFAULT_PROCESS_BLOCK_ORDER.every((id, index) => id === order[index]) && order.length === DEFAULT_PROCESS_BLOCK_ORDER.length
     ? DEFAULT_MESSAGE_PROCESS_BLOCKS : describeBlocks(order);
 }
 
@@ -117,13 +114,10 @@ export function projectBackgroundActivityFolded(
   formFactor: UIPlacementFormFactor = "regular",
 ): boolean | undefined {
   if (!placements) return undefined;
-  const bucket = effectiveUIPlacements(placements, webUIPlacementScope(formFactor)).find(
-    (item) => item.region_id === MESSAGE_PROCESS_BLOCKS_REGION,
-  );
-  const entry = bucket?.entries?.find(
-    (item) => item.id === MESSAGE_BACKGROUND_ACTIVITY && item.binding?.hosts.includes("web"),
-  );
-  if (entry?.visibility === "hidden") return true;
-  if (entry?.visibility === "pinned") return false;
+  const resolved = resolveRegionPlacements(placements, formFactor, releasedBackgroundActivitySpec());
+  const entry = resolved.byId.get(MESSAGE_BACKGROUND_ACTIVITY);
+  if (!entry || entry.source === "released") return undefined;
+  if (entry.visibility === "hidden") return true;
+  if (entry.visibility === "pinned") return false;
   return undefined;
 }
