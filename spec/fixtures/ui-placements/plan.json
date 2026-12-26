@@ -50,7 +50,7 @@
               "target": {
                 "visibility": "hidden",
                 "slot": "in-composer-left",
-                "variant": "compact"
+                "entry_variant": "compact"
               },
               "state": "new"
             },
@@ -89,10 +89,10 @@
               "leaf": "entry_variant",
               "write_scope": "web:regular",
               "current": {
-                "variant": "compact"
+                "entry_variant": "compact"
               },
               "target": {
-                "variant": "full"
+                "entry_variant": "full"
               },
               "state": "dormant"
             },
@@ -191,7 +191,9 @@
                 "preset_id": "compact_focus"
               },
               "selected": [
-                "core/message.process-blocks:core/message.background-activity:timeline_position"
+                "core/agents.history-actions::limit",
+                "timeline:mode_change:position",
+                "timeline:patrol_followup:position"
               ]
             }
           ]
@@ -213,18 +215,34 @@
           "plan_digest": "plan-digest-preset-1",
           "changes": [
             {
-              "key": "core/message.process-blocks:core/message.background-activity:timeline_position",
-              "region_id": "core/message.process-blocks",
-              "id": "core/message.background-activity",
-              "leaf": "timeline_position",
-              "write_scope": "global",
+              "key": "core/agents.history-actions::limit",
+              "region_id": "core/agents.history-actions",
+              "leaf": "limit",
+              "write_scope": "web:regular",
               "current": {
-                "position": "outside"
+                "limit": 0
               },
               "target": {
-                "position": "inside"
+                "limit": 3
               },
               "state": "update"
+            }
+          ],
+          "timeline_changes": [
+            {
+              "key": "timeline:mode_change:position",
+              "class_id": "mode_change",
+              "write_scope": "global",
+              "current": "outside",
+              "target": "inside",
+              "state": "update"
+            },
+            {
+              "key": "timeline:patrol_followup:position",
+              "class_id": "patrol_followup",
+              "write_scope": "global",
+              "target": "inside",
+              "state": "new"
             }
           ]
         },

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"sync"
@@ -58,11 +59,45 @@ type Spool struct {
 	replayMu sync.Mutex
 	logf     func(string, ...any)
 	rewrites int // how often writeLocked replaced (or removed) the file, under spoolMu: tests count them
+	// held is what the notifications' own calls do (notices.go), by id, under spoolMu: true while one is on its way,
+	// false once it left the spool that way. A replay sends neither, also when it read the file before.
+	held map[string]bool
 }
 
 var spoolMu sync.Mutex // one spool file per process
 
-func OpenSpool(path string) *Spool { return &Spool{path: path} }
+func OpenSpool(path string) *Spool { return &Spool{path: path, held: map[string]bool{}} }
+
+// hold marks a notification whose own call is on its way.
+func (s *Spool) hold(id string) {
+	spoolMu.Lock()
+	defer spoolMu.Unlock()
+	s.held[id] = true
+}
+
+// letGo is the end of that call; delivered: it took the notification out of the spool.
+func (s *Spool) letGo(id string, delivered bool) {
+	spoolMu.Lock()
+	defer spoolMu.Unlock()
+	if delete(s.held, id); delivered {
+		s.held[id] = false
+	}
+}
+
+// ownCall says whether id's own call is on its way, or took it out of the spool.
+func (s *Spool) ownCall(id string) (onItsWay, delivered bool) {
+	spoolMu.Lock()
+	defer spoolMu.Unlock()
+	on, known := s.held[id]
+	return on, known && !on
+}
+
+// newPass forgets what left the spool before a replay reads it; replayMu is held.
+func (s *Spool) newPass() {
+	spoolMu.Lock()
+	defer spoolMu.Unlock()
+	maps.DeleteFunc(s.held, func(_ string, on bool) bool { return !on })
+}
 
 func (s *Spool) log(format string, args ...any) {
 	if s.logf != nil {

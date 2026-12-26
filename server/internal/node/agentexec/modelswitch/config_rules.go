@@ -134,6 +134,7 @@ func SameCacheWarmExecution(current, stored Execution) bool {
 		current.IsMain != stored.IsMain ||
 		current.Interactive != stored.Interactive ||
 		current.Visitor != stored.Visitor ||
+		current.FixedInstructions != stored.FixedInstructions ||
 		current.SupervisionInstructions != stored.SupervisionInstructions ||
 		current.SessionProfile != stored.SessionProfile ||
 		AssistantOriginToolPolicy(current.Origin) != AssistantOriginToolPolicy(stored.Origin) {
@@ -213,10 +214,13 @@ func (m Execution) IsRouter() bool {
 	return m.SessionProfile.IsRouter()
 }
 
-// SystemLayer is the joined supervision policy, style card, and optional router system prompt.
+// SystemLayer is the joined fixed instructions, supervision policy, style card, and optional router system prompt.
 func (m Execution) SystemLayer() string {
 	return joinInstructionRemainderAndPolicy(
-		joinInstructionRemainderAndPolicy(m.SupervisionInstructions, m.StyleInstructions),
+		joinInstructionRemainderAndPolicy(
+			joinInstructionRemainderAndPolicy(m.FixedInstructions, m.SupervisionInstructions),
+			m.StyleInstructions,
+		),
 		m.SystemPrompt,
 	)
 }

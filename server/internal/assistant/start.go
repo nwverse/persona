@@ -344,9 +344,7 @@ func (s *Service) prepareSpaceOnce(ctx context.Context, machine, space string, o
 	return prep.Cwd, true, nil
 }
 
-// preparedState is what prepareSpaceIf gave a node for a directory: the CLAUDE.md, the plugin skills (skillDigests),
-// built-in guide selection, denied track directories (trackDenyDirs, as JSON), and the track's kind and categories.
-// The node build and settings skill default can change even when the instructions stay the same.
+// preparedState is what prepareSpaceIf gave a node for a directory.
 type preparedState struct {
 	md, skills, deny, nodeVersion string
 	supervisionRef                string // Full main policy for direct or slim guided instructions.
@@ -370,7 +368,6 @@ func skillDigests(raw json.RawMessage) (string, bool) { return instprep.SkillDig
 const instructionsEvery = time.Minute
 
 // instructionsLoop refreshes instructions at startup and while conversations stay open (#3235).
-// The node reloads changed instructions on the next idle message (assistantProc.instructionsStale).
 func (s *Service) instructionsLoop(ctx context.Context) {
 	t := time.NewTicker(instructionsEvery)
 	defer t.Stop()
@@ -716,13 +713,9 @@ func (s *Service) startOnResult(ctx context.Context, machine string, p StartPara
 	} else if (p.Runtime != "" || p.Channel != "") && p.GuestTools == nil && !p.TaskExecution {
 		s.models().KeepStartRoutePick(ctx, &sess, p.Runtime, p.Channel, p.Model, p.Effort)
 	}
-	if startup := ctx.Value(supervisionStartup{}); startup != nil && sess.SessionID != "" {
-		if role, ok := startup.(supervisionrole.Role); ok {
-			// The node has accepted both the compact policy and this id. Record that exact baseline before any follow-up
-			// can find the new process working; a pre-id record could not identify the process it belonged to.
-			if err := s.recordAcceptedSupervisionRole(context.WithoutCancel(ctx), machine, sess.SessionID, role); err != nil {
-				s.logf("record accepted assistant supervision role: %v", err)
-			}
+	if role, ok := s.supervisionPolicyOf().AcceptedStartRole(ctx.Value(supervisionStartup{}), params); ok && sess.SessionID != "" {
+		if err := s.recordAcceptedSupervisionRole(context.WithoutCancel(ctx), machine, sess.SessionID, role); err != nil {
+			s.logf("record accepted assistant supervision role: %v", err)
 		}
 	}
 	if res.CodexTitle && p.GuestTools == nil && !p.Untitled && sess.SessionID != "" {
