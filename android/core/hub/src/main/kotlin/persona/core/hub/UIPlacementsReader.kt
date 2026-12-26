@@ -1,6 +1,7 @@
 package persona.core.hub
 
 import java.io.IOException
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -150,12 +151,17 @@ class UIPlacementsReader internal constructor(
 
     override suspend fun edit(preview: UIPlacementSnapshot, change: UIPlacementEdit): UIPlacementEditResult {
         val session = active.value ?: return UIPlacementEditResult.Unavailable
-        // An edit survives closing Settings. A socket or assistant change retires its request and response.
+        // An edit survives closing Settings. A socket or assistant change retires its request and response, but once
+        // the write returns a receipt (valid -> Saved, invalid -> Failed) that outcome stands.
+        val receiptOutcome = AtomicReference<UIPlacementEditResult?>(null)
+        val job = session.scope.async {
+            session.save(preview, change) { receiptOutcome.set(it) }
+        }
         return try {
-            session.scope.async { session.save(preview, change) }.await()
+            job.await()
         } catch (_: CancellationException) {
             currentCoroutineContext().ensureActive()
-            UIPlacementEditResult.Unavailable
+            receiptOutcome.get() ?: UIPlacementEditResult.Unavailable
         }
     }
 
@@ -211,7 +217,11 @@ class UIPlacementsReader internal constructor(
             readLatest()
         }
 
-        suspend fun save(preview: UIPlacementSnapshot, change: UIPlacementEdit): UIPlacementEditResult = requests.withLock {
+        suspend fun save(
+            preview: UIPlacementSnapshot,
+            change: UIPlacementEdit,
+            onReceiptOutcome: (UIPlacementEditResult) -> Unit = {},
+        ): UIPlacementEditResult = requests.withLock {
             val shown = state.value
             if (!current || shown.access != UIPlacementAccess.Ready) return@withLock UIPlacementEditResult.Unavailable
             if (shown.snapshot !== preview) return@withLock UIPlacementEditResult.Conflict
@@ -220,32 +230,52 @@ class UIPlacementsReader internal constructor(
             editor.value = shown.copy(access = UIPlacementAccess.Saving)
             val result = try {
                 val receipt = write(socket, owner, patch)
-                // Keep the receipt as an immediate preview while the authoritative GET for the same owner and view
-                // runs. An absent undo marker (older Hub or consumed/stale undo) decodes to null and clears it.
-                val acceptedSnapshot = preview.copy(
-                    layout = receipt.layout,
-                    protectedUndo = receipt.protectedUndo,
-                    // Clear server-computed effective/resolved while the immediate preview awaits the authoritative
-                    // GET so projection recomputes from the updated layout + released defaults.
-                    effective = null,
-                    resolved = null,
-                )
-                if (acceptPreview(acceptedSnapshot)) UIPlacementEditResult.Saved else UIPlacementEditResult.Failed
+                val validReceipt = receipt.layout.owner == owner && receipt.layout.revision.raw.isNotBlank()
+                if (!validReceipt) {
+                    onReceiptOutcome(UIPlacementEditResult.Failed)
+                    UIPlacementEditResult.Failed
+                } else {
+                    onReceiptOutcome(UIPlacementEditResult.Saved)
+                    // Keep the receipt as an immediate preview while the authoritative GET for the same owner and view
+                    // runs, only while this session is still current (never install or cache a retired session's data).
+                    // Clear server-computed effective/resolved so the preview recomputes from updated layout + released defaults.
+                    if (current) {
+                        val acceptedSnapshot = preview.copy(
+                            layout = receipt.layout,
+                            protectedUndo = receipt.protectedUndo,
+                            effective = null,
+                            resolved = null,
+                        )
+                        acceptPreview(acceptedSnapshot)
+                    }
+                    UIPlacementEditResult.Saved
+                }
             } catch (failure: IOException) {
                 (failure as? HubFailure).layoutEditResult()
             } catch (_: SerializationException) {
                 UIPlacementEditResult.Failed
             }
-            if (!current) return@withLock UIPlacementEditResult.Unavailable
+            if (result == UIPlacementEditResult.Saved) {
+                if (current) {
+                    // PATCH receipts omit server-resolved layout fields. Always reread the same owner and view once
+                    // after a successful write without waiting on WebSocket invalidations. If the connection switches
+                    // during reread, the commit already succeeded so the result stays Saved.
+                    try {
+                        readLatest()
+                    } catch (cancelled: CancellationException) {
+                        if (current) throw cancelled
+                    }
+                }
+                return@withLock UIPlacementEditResult.Saved
+            }
+            if (!current) return@withLock if (result == UIPlacementEditResult.Failed) result else UIPlacementEditResult.Unavailable
             when (result) {
-                // PATCH receipts omit server-resolved layout fields. Always reread the same owner and view once after
-                // a successful write without waiting on WebSocket invalidations.
-                UIPlacementEditResult.Saved -> readLatest()
                 UIPlacementEditResult.Unavailable -> unavailable()
                 // The edit may have raced another writer or lost its receipt. Re-read once and leave the choice to the user.
                 UIPlacementEditResult.Conflict, UIPlacementEditResult.Failed -> readLatest()
+                UIPlacementEditResult.Saved -> Unit
             }
-            if (!current) return@withLock UIPlacementEditResult.Unavailable
+            if (!current) return@withLock if (result == UIPlacementEditResult.Failed) result else UIPlacementEditResult.Unavailable
             result
         }
 

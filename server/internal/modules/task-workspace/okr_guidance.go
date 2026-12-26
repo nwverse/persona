@@ -23,6 +23,10 @@ type okrDirectionReader interface {
 	Direction(context.Context, modapi.WorkspaceDirectionID) (modapi.WorkspaceDirection, error)
 }
 
+func okrGuidancePrefix(direction string) []byte {
+	return []byte("g/" + okrIDHash(direction) + "/")
+}
+
 func okrGuidanceKey(direction, tenure string) string {
 	return "g/" + okrIDHash(direction) + "/" + okrIDHash(tenure)
 }

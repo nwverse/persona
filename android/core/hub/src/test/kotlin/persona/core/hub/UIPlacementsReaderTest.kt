@@ -199,7 +199,8 @@ class UIPlacementsReaderTest {
         runCurrent()
         receipts.send(UIPlacementReceipt(layout(owner, "late").layout))
         runCurrent()
-        assertEquals(UIPlacementEditResult.Unavailable, switched.await())
+        // The write got a valid receipt, so the caller learns it Saved while the retired owner's snapshot is discarded.
+        assertEquals(UIPlacementEditResult.Saved, switched.await())
         assertEquals(layout(secondOwner, "fresh"), reader.state.value.snapshot)
         assertEquals(UIPlacementEditResult.Conflict, reader.edit(oldPreview, visibilityEdit()))
         assertEquals(listOf(owner, owner), writes.map { it.owner })
@@ -856,12 +857,13 @@ class UIPlacementsReaderTest {
         // Immediate preview r2 is visible while socket 1's post-write GET is still suspended.
         assertEquals(UIPlacementRevision("r2"), reader.state.value.snapshot?.layout?.revision)
 
-        // Disconnect mid-reread; once socket 1's late non-cancellable response finishes, it is discarded.
+        // Disconnect mid-reread; once socket 1's late non-cancellable response finishes, it is discarded, while the
+        // already-committed write still reports Saved.
         connection.currentHello.value = null
         oldSocketRead.complete(layout(owner, "stale-old-socket"))
         runCurrent()
         assertEquals(UIPlacementAccess.Unavailable, reader.state.value.access)
-        assertEquals(UIPlacementEditResult.Unavailable, editing.await())
+        assertEquals(UIPlacementEditResult.Saved, editing.await())
 
         // Reconnect on socket 2: cached preview r2 stays visible while socket 2's authoritative GET is in flight.
         connection.announce(2, owner)
@@ -879,6 +881,48 @@ class UIPlacementsReaderTest {
         assertEquals(UIPlacementAccess.Ready, reader.state.value.access)
         assertEquals(UIPlacementRevision("r2"), reader.state.value.snapshot?.layout?.revision)
         assertEquals("reconnected-authoritative", reader.state.value.snapshot?.recommendation?.digest)
+    }
+
+    @Test fun validReceiptAfterConnectionSwitchReportsSavedWithoutInstallingOrCachingOldData() = runTest {
+        val connection = TestConnection()
+        val receiptGate = CompletableDeferred<UIPlacementReceipt>()
+        val reads = mutableListOf<Long>()
+        val reader = UIPlacementsReader(
+            backgroundScope,
+            connection,
+            null,
+            { _, _, _ -> withContext(NonCancellable) { receiptGate.await() } },
+        ) { socket, target ->
+            reads.add(socket.generation)
+            if (socket.generation == 1L) layout(target, "r1")
+            else layout(target, "r2-socket2").copy(
+                recommendation = UIPlacementRecommendation(digest = "socket2-authoritative"),
+            )
+        }
+
+        connection.announce(1, owner)
+        runCurrent()
+        val initial = requireNotNull(reader.state.value.snapshot)
+        val editing = async { reader.edit(initial, visibilityEdit()) }
+        runCurrent()
+        assertEquals(UIPlacementAccess.Saving, reader.state.value.access)
+
+        // Connection switches to socket 2 before socket 1's PATCH receipt returns.
+        connection.announce(2, owner)
+        receiptGate.complete(UIPlacementReceipt(layout(owner, "r2-old-socket").layout))
+        runCurrent()
+        // Valid receipt reports Saved, never installs or caches old socket's data, and socket 2's GET owns state.
+        assertEquals(UIPlacementEditResult.Saved, editing.await())
+        assertEquals(listOf(1L, 2L), reads)
+        assertEquals(UIPlacementAccess.Ready, reader.state.value.access)
+        assertEquals(UIPlacementRevision("r2-socket2"), reader.state.value.snapshot?.layout?.revision)
+        assertEquals("socket2-authoritative", reader.state.value.snapshot?.recommendation?.digest)
+
+        // Going offline on socket 3 proves the cache holds socket 2's authoritative snapshot, not socket 1's receipt.
+        connection.announce(3, owner, capable = false)
+        runCurrent()
+        assertEquals(UIPlacementAccess.Unavailable, reader.state.value.access)
+        assertEquals(UIPlacementRevision("r2-socket2"), reader.state.value.snapshot?.layout?.revision)
     }
 
     @Test fun privateWriteRereadsSamePrivateOwnerWithoutCrossingIntoPublicView() =
@@ -1012,7 +1056,8 @@ class UIPlacementsReaderTest {
         selection.value = selection.value.copy(manager = "second", generation = 1)
         receipt.complete(UIPlacementReceipt(layout(privateOwner("first"), "late").layout))
         runCurrent()
-        assertEquals(UIPlacementEditResult.Unavailable, saving.await())
+        // Valid receipt reports Saved while discarding the retired assistant's data.
+        assertEquals(UIPlacementEditResult.Saved, saving.await())
         assertEquals(layout(privateOwner("second"), "current"), reader.state.value.snapshot)
         assertEquals(UIPlacementEditResult.Conflict, reader.edit(stale, promptEdit()))
         assertEquals(listOf(privateOwner("first")), sent)

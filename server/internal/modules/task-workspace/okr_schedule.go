@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/modapi"
+	"github.com/nwverse/persona/server/internal/modules/task-workspace/okr/okrwire"
 )
 
 // okrCollectionSlot is the built-in schedules slot declared in module.json.
@@ -146,21 +147,59 @@ func (s *okrStore) reconcileCollections(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
-// reconcileBoundTenure validates the authoritative seat for an existing
-// binding. A ended direction, changed tenure or vanished direction retires the
-// exact referenced task; an active tenure is reconciled to the desired arming.
+// hasActiveCycle reports whether (direction, tenure) currently points to an
+// active cycle snapshot, independent of collection authorization.
+func (s *okrStore) hasActiveCycle(ctx context.Context, direction, tenure string) (bool, error) {
+	active, err := s.get(ctx, okrStateCollection, okrActiveKey(direction, tenure))
+	if err != nil || active == nil {
+		return false, err
+	}
+	ptr, err := okrDecode[okrActivePointer](active)
+	if err != nil {
+		return false, err
+	}
+	if string(ptr.DirectionID) != direction || string(ptr.TenureID) != tenure || ptr.CycleID == "" {
+		return false, nil
+	}
+	snapshot, _, err := s.cycle(ctx, direction, tenure, string(ptr.CycleID))
+	if err != nil {
+		return false, err
+	}
+	c := snapshot.Cycle
+	return c.ID == ptr.CycleID && c.DirectionID == ptr.DirectionID && c.TenureID == ptr.TenureID && c.Status == okrwire.CycleStatusActive, nil
+}
+
+// reconcileBoundTenure validates the authoritative seat and active cycle for an
+// existing binding. An ended direction, changed tenure, vanished direction or
+// empty binding (no active cycle) retires the exact referenced task; an active
+// tenure with an active cycle is reconciled to the desired arming.
 func (s *okrStore) reconcileBoundTenure(ctx context.Context, key string, b collectionBinding) error {
+	if s.directions == nil {
+		return s.retireBoundTask(ctx, key, b.Task)
+	}
 	dir, err := s.directions.Direction(ctx, modapi.WorkspaceDirectionID(b.Direction))
 	if err != nil || !dir.EndedAt.IsZero() || dir.TenureID != modapi.WorkspaceTenureID(b.Tenure) || dir.TenureID == "" {
+		return s.retireBoundTask(ctx, key, b.Task)
+	}
+	hasActive, err := s.hasActiveCycle(ctx, string(dir.ID), b.Tenure)
+	if err != nil {
+		return err
+	}
+	if !hasActive {
 		return s.retireBoundTask(ctx, key, b.Task)
 	}
 	return s.reconcileActiveTenure(ctx, string(dir.ID), b.Tenure, key, &b)
 }
 
 func (s *okrStore) reconcileNewTenure(ctx context.Context, dir modapi.WorkspaceDirection) error {
+	direction := string(dir.ID)
 	tenure := string(dir.TenureID)
-	key := collectionKey(string(dir.ID), tenure)
-	return s.reconcileActiveTenure(ctx, string(dir.ID), tenure, key, nil)
+	hasActive, err := s.hasActiveCycle(ctx, direction, tenure)
+	if err != nil || !hasActive {
+		return err
+	}
+	key := collectionKey(direction, tenure)
+	return s.reconcileActiveTenure(ctx, direction, tenure, key, nil)
 }
 
 func (s *okrStore) reconcileActiveTenure(ctx context.Context, direction, tenure, key string, b *collectionBinding) error {
