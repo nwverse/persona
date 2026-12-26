@@ -78,13 +78,11 @@ func TestClaudeDesktopOpenFailureNeverResumesTerminal(t *testing.T) {
 			} else {
 				writeDesktopEntry(t, first, sidA, sidA, false, nil, "")
 			}
-			oldOpen := openDesktopLink
 			var links []string
-			openDesktopLink = func(_ context.Context, link string) error {
+			t.Cleanup(desktop.OverrideOpenLinkForTest(func(_ context.Context, link string) error {
 				links = append(links, link)
 				return errors.New("desktop URI handler unavailable")
-			}
-			t.Cleanup(func() { openDesktopLink = oldOpen })
+			}))
 			terminal.reply("session.snapshot", snapshot(nil, nil, nil, nil))
 			terminal.reset()
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -131,7 +129,7 @@ func TestClaudeDesktopPendingImportChecksBeforeOpening(t *testing.T) {
 					local = sidB
 				}
 				entry := writeDesktopEntry(t, first, local, sidA, false, nil, "")
-				readClaudeDesktopIndex(home) // observe the local session's exact association before deletion
+				desktop.ReadIndex(home) // observe the local session's exact association before deletion
 				if err := os.Remove(entry); err != nil {
 					t.Fatal(err)
 				}
@@ -139,12 +137,10 @@ func TestClaudeDesktopPendingImportChecksBeforeOpening(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			oldOpen := openDesktopLink
-			openDesktopLink = func(context.Context, string) error {
+			t.Cleanup(desktop.OverrideOpenLinkForTest(func(context.Context, string) error {
 				t.Error("refused session opened the desktop app")
 				return errors.New("unexpected open")
-			}
-			t.Cleanup(func() { openDesktopLink = oldOpen })
+			}))
 			handled, err := n.sendThroughDesktopApp(context.Background(), sidA, tc.text, nil)
 			if !handled || refusalCode(err) != tc.code {
 				t.Fatalf("handled=%v err=%v", handled, err)
@@ -159,13 +155,11 @@ func TestClaudeDesktopPendingImportWaitsForPersistedOwnership(t *testing.T) {
 	useDesktopDirs(t)
 	n.state.beginLoad()
 	defer n.state.endLoad()
-	oldOpen := openDesktopLink
 	opened := make(chan string, 1)
-	openDesktopLink = func(_ context.Context, link string) error {
+	t.Cleanup(desktop.OverrideOpenLinkForTest(func(_ context.Context, link string) error {
 		opened <- link
 		return errors.New("desktop URI handler unavailable")
-	}
-	t.Cleanup(func() { openDesktopLink = oldOpen })
+	}))
 	type result struct {
 		handled bool
 		err     error
@@ -209,10 +203,8 @@ func TestClaudeDesktopResumeRejectsUnsupportedSettingsBeforeImport(t *testing.T)
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			n, _ := testNode(t)
-			oldDirs, oldOpen := claudeDesktopDirs, openDesktopLink
-			claudeDesktopDirs = func(string) []string { t.Fatal("an invalid recovery inspected the desktop index"); return nil }
-			openDesktopLink = func(context.Context, string) error { t.Fatal("an invalid recovery opened the app"); return nil }
-			t.Cleanup(func() { claudeDesktopDirs, openDesktopLink = oldDirs, oldOpen })
+			t.Cleanup(desktop.OverrideDirsForTest(func(string) []string { t.Fatal("an invalid recovery inspected the desktop index"); return nil }))
+			t.Cleanup(desktop.OverrideOpenLinkForTest(func(context.Context, string) error { t.Fatal("an invalid recovery opened the app"); return nil }))
 			if _, err := n.resumeDesktopSession(context.Background(), runtimeStartParams{Resume: sidA, Model: tc.model, Effort: tc.effort, PermissionMode: tc.mode, DesktopProjectID: tc.project}); err == nil {
 				t.Fatal("invalid recovery settings were accepted")
 			}

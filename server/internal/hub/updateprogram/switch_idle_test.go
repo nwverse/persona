@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
+	"pgregory.net/rapid"
 )
 
 func idleNodeInfo() proto.NodeInfo {
@@ -187,4 +189,29 @@ func TestPlannedSwitchIgnoresOnlyRelayedQueue(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPlannedSwitchQueueRelayedProperties(t *testing.T) {
+	rapid.Check(t, func(t *rapid.T) {
+		own := rapid.SliceOfN(rapid.String(), 0, 6).Draw(t, "own")
+		relayed := rapid.SliceOfN(rapid.String(), 0, 6).Draw(t, "relayed")
+		queued := append(slices.Clone(own), relayed...)
+		before := slices.Clone(queued)
+		rows := []proto.Session{{SessionID: "s", Status: proto.StatusDone, State: proto.StateIdle,
+			Queued: queued, QueuedRelayed: uint16(len(relayed))}}
+		wantBusy := len(own) > 0
+		peer := &switchProbePeer{}
+		source := NewIdleSource(peer, time.Time{}, idleNodeInfo(), "owner", "box", rows, nil, true, true)
+		if busy := source.refusal == "session_busy_or_unknown"; busy != wantBusy {
+			t.Fatalf("idle check refusal %q, want busy=%t", source.refusal, wantBusy)
+		}
+		listed := AppendSwitchBlockers(nil, "box", "Box", rows, nil, func(proto.Session) string { return "title" })
+		if busy := len(listed) != 0; busy != wantBusy {
+			t.Fatalf("busy list %+v, want busy=%t", listed, wantBusy)
+		}
+		if len(rows[0].Queued) != len(before) || !slices.Equal(rows[0].Queued, before) ||
+			rows[0].QueuedRelayed != uint16(len(relayed)) {
+			t.Fatalf("the check changed the kept row: %+v", rows[0])
+		}
+	})
 }

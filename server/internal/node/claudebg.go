@@ -7,7 +7,6 @@ import (
 	"slices"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/peer"
@@ -24,32 +23,14 @@ import (
 
 const claudeAgentsList = "这个标签停在 Claude Code 的 agents 列表上：打开终端，用方向键选中一个会话、回车进去后再发消息"
 
-// parkedClaudeSessions are the sessions only parked claudes have open, each with the background job it went to. The
-// selection state machine lives in node/agentexec/claude (ParkedSessions); this adapts the node process registry and keeps
-// the node parkedJob shape the placement code reads.
-func parkedClaudeSessions(procs []claudeProc) map[string]parkedJob {
+// parkedClaudeSessions are the sessions only parked claudes have open, each with the background job it went to.
+func parkedClaudeSessions(procs []claudeProc) map[string]claude.ParkedJob {
 	in := make([]claude.ParkedProcess, 0, len(procs))
 	for _, c := range procs {
 		in = append(in, claude.NewParkedProcess(c.Kind, c.JobID, c.ParkedJobID, c.SessionID, c.Name))
 	}
-	core := claude.ParkedSessions(in)
-	out := make(map[string]parkedJob, len(core))
-	for id, j := range core {
-		out[id] = parkedJob{SessionID: j.SessionID(), Name: j.Name()}
-	}
-	return out
+	return claude.ParkedSessions(in)
 }
-
-// parkedJob is the live background session a parked session went to: its id and name ("" when it is not running).
-type parkedJob struct{ SessionID, Name string }
-
-// shownIn is the job's session when the pane shows it (its name is the pane's title), else "".
-func (j parkedJob) shownIn(a host.Agent) string {
-	return claude.ParkedJobShownIn(j.SessionID, j.Name, a.Title, validID)
-}
-
-// onAgentsList is a parked session's pane on the agents list, idle: the state herdr reads off the title is not its.
-func onAgentsList(a host.Agent) host.Agent { return claude.OnAgentsList(a) }
 
 // agentsListRefusal refuses a message to a parked session whose pane is on the agents list, nil for any other.
 func (n *Node) agentsListRefusal(id string) error {
@@ -299,10 +280,10 @@ func (a bgw9bPort) Meta(path string, st os.FileInfo) claude.BgMetaView {
 	return a.n.meta(path, st)
 }
 func (a bgw9bPort) ReadDesktopIndex() desktop.ClaudeDesktopIndex {
-	return readClaudeDesktopIndex(a.n.home)
+	return desktop.ReadIndex(a.n.home)
 }
 func (a bgw9bPort) DesktopTurnUnread(id string, idx desktop.ClaudeDesktopIndex) bool {
-	return a.n.desktopTurnUnread(id, idx)
+	return a.n.desktopSeen.TurnUnread(a.n.dir, id, idx, desktop.AttendedNow, func() int64 { return time.Now().UnixMilli() })
 }
 func (a bgw9bPort) ShownModel(id, model string) string { return a.n.shownModel(id, model) }
 func (a bgw9bPort) CcPluginCaps(id string, pid int) claude.BgPluginCaps {
@@ -448,20 +429,6 @@ func peerSessionClass(n *Node, c claudeProc, id string) string {
 	return n.bgFlow().PeerSessionClassAt(context.Background(), bgw9bToProc(c), id)
 }
 
-// liveClaudePane returns a readable terminal pane hosting claude c, or "".
-func (n *Node) liveClaudePane(c claudeProc, id string) string {
-	return n.bgFlow().LiveClaudePane(bgw9bToProc(c), id)
-}
-
-// claudeSettingsDefaultMode reads permissions.defaultMode from the effective settings hierarchy.
-func claudeSettingsDefaultMode(args []string, cwd, configDir, home string) string {
-	return claude.SettingsDefaultMode(
-		claudeManagedSettingsFiles(),
-		[][]string{claudeManagedSettingsDirs, claudeLinuxManagedSettingsDirs},
-		args, cwd, configDir, home,
-	)
-}
-
 // peerSessionModeAt reads the current permission mode from pane, transcript or argv evidence.
 func peerSessionModeAt(ctx context.Context, n *Node, c claudeProc, id string) string {
 	return n.bgFlow().PeerSessionModeAt(ctx, bgw9bToProc(c), id)
@@ -543,9 +510,11 @@ const (
 // tmuxEnv is tmux's own variable in a pane's processes.
 const tmuxEnv = "TMUX"
 
-// paneEnvKeys are the variables read from a process's environment.
-var paneEnvKeys = []string{
-	herdrPaneEnv, herdrSessionEnv, herdrSocketEnv, herdrCorePaneEnv,
-	orcaPaneEnv, orcaLegacyPaneEnv, botmuxPaneEnv, ternPaneEnv, rexPaneEnv,
-	tmuxEnv, "CODEX_THREAD_ID",
+// paneEnvKeys returns the variables read from a process's environment.
+func paneEnvKeys() []string {
+	return []string{
+		herdrPaneEnv, herdrSessionEnv, herdrSocketEnv, herdrCorePaneEnv,
+		orcaPaneEnv, orcaLegacyPaneEnv, botmuxPaneEnv, ternPaneEnv, rexPaneEnv,
+		tmuxEnv, "CODEX_THREAD_ID",
+	}
 }
