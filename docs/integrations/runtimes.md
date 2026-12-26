@@ -1271,8 +1271,8 @@ Antigravity does not correct a status when the process that worked on the conver
   settled once it was quiet for a minute, unless something was written to it since (`settleSubagents`). An `agy` on
   another computer or in another container that writes to the same data directory is not seen. So a conversation without an
   owner is judged only when its data is on this system's own disk, links followed (`onOwnDisk`): in a container on its own
-  file system, on a Linux host on a disk of the host, on a Mac on the disk with the homes. With the data on a network
-  disk, in a volume of a container, or where that cannot be read, one that died goes on showing that it works. A folder of
+  file system, on a Linux host on one of the file systems that one computer has alone (`LOCAL_DISK`), on a Mac on the disk
+  with the homes. With the data on a network disk, in a volume of a container, or where that cannot be read, one that died goes on showing that it works. A folder of
   this disk that is lent to a container, or over the network, is not noticed. Subagents of a cut turn are settled on any
   disk. What runs is read by
   Persona's node program (`node agy-processes`, `agentexec/agy/agyprocs`), which the companion starts only when a

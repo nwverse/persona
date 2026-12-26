@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs'
+import { mkdtempSync, rmSync, symlinkSync } from 'node:fs'
 import { tmpdir, uptime } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -147,47 +147,51 @@ test('the computer was started before this process', () => {
 })
 
 const HOST = 'pid:[4026531836]', CONTAINER = 'pid:[4026549966]'
-// Lines of /proc/self/mountinfo: a disk, an overlay, a network's file system, a volume of btrfs, and a folder of the host's own disk.
-const mount = (at, number, type, root = '/') => `36 35 ${number} ${root} ${at} rw,relatime shared:7 - ${type} source rw`
-const DISK = '252:0', NETWORK = '0:360', roots = { host: mount('/', DISK, 'ext4'), overlay: mount('/', '0:794', 'overlay') }
-const HOME = '/home/me', DATA = [`${HOME}/agy`, `${HOME}/agy/brain`, `${HOME}/agy/conversations`]
-for (const [name, own, table, { pids = HOST, links = {} } = {}] of [
-  ['a host, on the disk of the system', true, [roots.host]],
-  ['a host, on another disk of its own', true, [roots.host, mount('/home', '8:17', 'xfs')]],
-  ['a host, on another volume of btrfs', true, [mount('/', '0:31', 'btrfs'), mount('/home', '0:42', 'btrfs')]],
-  ['a host, on another volume of ZFS', true, [roots.host, mount(HOME, '0:51', 'zfs')]],
-  ['a host, on a network disk', false, [roots.host, mount('/home', NETWORK, 'nfs4')]],
-  ['a host, on a network disk over another of its own', false, [roots.host, mount('/home', '8:17', 'xfs'), mount('/home', NETWORK, 'nfs4')]],
-  ['a host, linked to a network disk', false, [roots.host, mount('/shared disk', NETWORK, 'gpfs').replace('shared disk', 'shared\\040disk')], { links: { [DATA[0]]: '/shared disk/agy' } }],
-  ['a host, beside a network disk with a name like it', true, [roots.host, mount('/home/m', NETWORK, 'nfs4')]],
-  ['a container, on its own file system', true, [roots.overlay, mount('/work', DISK, 'ext4')], { pids: CONTAINER }],
-  ['a container, on a volume, though that is a disk', false, [roots.overlay, mount('/home', DISK, 'ext4')], { pids: CONTAINER }],
-  ['a container, on a folder of the disk that it is on itself', false, [mount('/', DISK, 'ext4', '/containers/one'), mount(DATA[0], DISK, 'ext4', '/home/me/agy')], { pids: CONTAINER }],
-  ['a container, with only the records on a volume', false, [roots.overlay, mount(DATA[1], NETWORK, 'fuse')], { pids: CONTAINER }],
-  ['a container, with only the conversations linked to a volume', false, [roots.overlay, mount('/work', NETWORK, 'gpfs')], { pids: CONTAINER, links: { [DATA[2]]: '/work/conversations' } }],
-  ['a Linux that does not say whose processes it shows', false, [roots.host], { pids: null }],
-  ['a Linux that does not say what is mounted', false, []],
-  ['a directory that cannot be read', false, [roots.host], { links: { [DATA[2]]: null } }],
+// Lines of /proc/self/mountinfo, by number: where, what kind, and how many optional fields.
+const MOUNTS = ['21 1 252:0 / / rw,relatime - ext4 /dev/vda1 rw', '22 21 0:794 / / rw shared:1 - overlay overlay rw', '23 21 8:17 / /home rw shared:7 master:2 - xfs /dev/sdb1 rw',
+  '24 21 0:42 /home /home rw - btrfs /dev/sdc rw', '25 21 0:51 / /home rw shared:9 - zfs tank/home rw', '26 21 0:360 / /home rw shared:3 - nfs4 server:/home rw', '27 21 3151:72 / /home rw - lustre server:/home rw',
+  '28 21 252:0 /home/me/agy /home/me/agy rw - ext4 /dev/vda1 rw', '29 21 0:33 / /home rw - fuse.sshfs me@example.com: rw', '30 21 0:9 / / rw - nfs server:/root rw'].join('\n') + '\n'
+const DATA = ['/agy', '/agy/brain', '/agy/conversations']
+for (const [name, own, on, pids = HOST] of [
+  ['a host, on the disk of the system', true, 21],
+  ['a host, on another disk', true, 23],
+  ['a host, on a volume of btrfs', true, 24],
+  ['a host, on a volume of ZFS', true, 25],
+  ['a host, on a network disk', false, 26],
+  ['a host, on a network disk that has a number like a disk of its own', false, 27],
+  ['a host, on another computer through FUSE', false, 29],
+  ['a host that started from the network', false, 30],
+  ['a host, with only the records on a network disk', false, [21, 26, 21]],
+  ['a host, with only the conversations on a network disk', false, [21, 21, 26]],
+  ['a container, on its own file system', true, 22, CONTAINER],
+  ['a container on a disk, on its own file system', true, 21, CONTAINER],
+  ['a container, on a volume, though that is a disk', false, 23, CONTAINER],
+  ['a container, on a folder of the disk that it is on itself', false, 28, CONTAINER],
+  ['a container, with only the data directory on a volume', false, [26, 22, 22], CONTAINER],
+  ['a Linux that does not say whose processes it shows', false, 21, null],
+  ['a mount that came after the list was read', false, 99],
+  ['a directory that cannot be read', false, [21, 21, null]],
 ]) {
   test(`whose data it is: ${name}`, () => {
-    const known = (value) => { if (value == null) throw new Error('unreadable'); return value }
-    assert.equal(onOwnDisk(DATA, { platform: 'linux', real: (path) => known(path in links ? links[path] : path), mounts: () => table.join('\n') + '\n', pids: () => known(pids) }), own)
+    const known = (value) => { if (value == null) throw new Error('unreadable'); return `${value}` }
+    assert.equal(onOwnDisk(DATA, { platform: 'linux', mounts: () => MOUNTS, mount: (path) => known([on].flat().at([on].flat().length > 1 ? DATA.indexOf(path) : 0)), pids: () => known(pids) }), own)
   })
 }
 
 test('whose data it is on a Mac, and on a system that is not known', () => {
   const at = { '/': 1, '/private/var': 2, '/Users/me/agy': 2, '/Volumes/other/agy': 3 }
-  const system = (platform, links = {}) => ({ platform, real: (path) => links[path] ?? path, disk: (path) => at[path] })
+  const system = (platform) => ({ platform, disk: (path) => at[path], pids: () => HOST, mounts: () => MOUNTS, mount: () => '21' })
   assert.equal(onOwnDisk(['/Users/me/agy'], system('darwin')), true, 'the disk with the homes is not the one of "/"')
   assert.equal(onOwnDisk(['/Users/me/agy', '/Volumes/other/agy'], system('darwin')), false)
-  assert.equal(onOwnDisk(['/Users/me/agy'], system('darwin', { '/Users/me/agy': '/Volumes/other/agy' })), false)
   assert.equal(onOwnDisk(['/Users/me/agy'], system('win32')), false)
 })
 
-test('whose data it is, as this system says', { skip: process.platform === 'win32' }, (t) => {
-  assert.equal(onOwnDisk([process.platform === 'darwin' ? '/private/var' : '/']), process.platform === 'darwin' || existsSync('/proc/self/mountinfo'))
-  const lost = join(mkdtempSync(join(tmpdir(), 'agy-disk-')), 'lost')
-  t.after(() => rmSync(join(lost, '..'), { recursive: true, force: true }))
-  symlinkSync('nowhere', lost)
-  assert.equal(onOwnDisk([lost]), false)
+test('whose data it is, as this system says: a link is followed', { skip: process.platform === 'win32' }, (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-disk-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  for (const [link, to] of [['here', dir], ['there', '/dev'], ['lost', '/nowhere']]) symlinkSync(to, join(dir, link))
+  if (process.platform === 'darwin') assert.equal(onOwnDisk([dir, join(dir, 'here')]), true)
+  assert.equal(onOwnDisk([join(dir, 'here')]), onOwnDisk([dir]))
+  assert.equal(onOwnDisk([join(dir, 'there')]), false)
+  assert.equal(onOwnDisk([join(dir, 'lost')]), false)
 })

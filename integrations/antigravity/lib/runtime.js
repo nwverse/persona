@@ -1028,7 +1028,12 @@ const lookForDead = createDeadConversations({
   suspects: () => {
     const found = stopped ? [] : [...readConversationStates()].flatMap(([id, native]) => ownerlessAtWork(id, native) ?? []);
     // Where somebody else can write, an agy that nobody here sees may be at work on them.
-    return found.filter(({ id }) => (options.ownDisk ?? onOwnDisk)([agyDir, join(agyDir, "brain"), join(conversationDir(id), "conversations")]));
+    const asked = new Map();
+    return found.filter(({ id }) => {
+      const dir = conversationDir(id);
+      if (!asked.has(dir)) asked.set(dir, (options.ownDisk ?? onOwnDisk)([agyDir, join(agyDir, "brain"), join(dir, "conversations")]));
+      return asked.get(dir);
+    });
   },
   dead: settleDead, processes, lives: pid => !pidDead(pid), log,
 }, options.deadLook);

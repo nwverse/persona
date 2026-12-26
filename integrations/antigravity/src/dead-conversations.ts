@@ -1,4 +1,4 @@
-import { readFileSync, readlinkSync, realpathSync, statSync } from "node:fs";
+import { closeSync, openSync, readFileSync, readlinkSync, statSync } from "node:fs";
 import { uptime } from "node:os";
 
 // Antigravity keeps a conversation's status in its database, and nobody corrects it when the process that worked on it
@@ -27,42 +27,43 @@ export function bootedAt(): number {
 /** The first process namespace of a Linux host (PROC_PID_INIT_INO): whoever is in it sees every process, a container's too. */
 const HOST_PIDS = "pid:[4026531836]";
 
+/** File systems on a disk that one computer has alone. Lustre and others that are shared have disk numbers too. */
+const LOCAL_DISK = /^(ext[234]|xfs|btrfs|zfs|f2fs|bcachefs|jfs|ntfs3|fuseblk|vfat|exfat)$/;
+
 /** What onOwnDisk asks the system. */
 interface Disks {
   platform: NodeJS.Platform;
-  /** a path with its links followed, and the number of the disk that it is on */
-  real(path: string): string;
+  /** the number of the disk that a path is on, its links followed */
   disk(path: string): number;
-  /** /proc/self/mountinfo, and the process namespace that this process is in */
+  /** /proc/self/mountinfo, the number there of what a path is on, its links followed, and this process's namespace */
   mounts(): string;
+  mount(path: string): string | undefined;
   pids(): string;
 }
 const disks: Disks = {
-  platform: process.platform, real: realpathSync, disk: path => statSync(path).dev,
+  platform: process.platform, disk: path => statSync(path).dev,
   mounts: () => readFileSync("/proc/self/mountinfo", "utf8"), pids: () => readlinkSync("/proc/self/ns/pid"),
+  mount: path => {
+    const fd = openSync(path, "r");
+    try { return /^mnt_id:\s*(\d+)/m.exec(readFileSync(`/proc/self/fdinfo/${fd}`, "utf8"))?.[1]; } finally { closeSync(fd); }
+  },
 };
 
 /**
  * Whether all paths are on this system's own disk. Another computer or container that shares Antigravity's data has an agy
  * that nobody here sees, and its conversations would look dead. In a container only its own file system is its own, and not
- * what is mounted into it. A host has its disks too: those with a driver, and btrfs and ZFS, which number each volume by
- * itself. Of a Mac it is the disk with the homes. What cannot be told counts as shared. That a folder of this disk is
- * lent to a container or over the network does not show here.
+ * what is mounted into it. Of a Mac it is the disk with the homes. What cannot be told counts as shared. That a folder of
+ * this disk is lent to a container or over the network does not show here.
  */
-export function onOwnDisk(paths: string[], { platform, real, disk, mounts, pids }: Disks = disks): boolean {
+export function onOwnDisk(paths: string[], { platform, disk, mounts, mount, pids }: Disks = disks): boolean {
   try {
-    if (platform === "darwin") return paths.every(path => disk(real(path)) === disk("/private/var"));
+    if (platform === "darwin") return paths.every(path => disk(path) === disk("/private/var"));
     if (platform !== "linux") return false;
     const host = pids() === HOST_PIDS;
-    const table = mounts().trim().split("\n").map(line => {
-      const fields = line.split(" ");
-      return { at: fields[4]!.replace(/\\(\d{3})/g, (_, code) => String.fromCharCode(parseInt(code, 8))), number: fields[2]!, type: fields[fields.indexOf("-") + 1]! };
-    });
+    const table = mounts().split("\n").map(line => line.split(" "));
     return paths.every(path => {
-      const file = real(path);
-      const { at, number, type } = table.filter(mount => mount.at === "/" || `${file}/`.startsWith(`${mount.at}/`))
-        .reduce((last, mount) => mount.at.length < last.at.length ? last : mount); // of two at one place the later one is seen
-      return at === "/" || host && (!number.startsWith("0:") || type === "btrfs" || type === "zfs");
+      const id = mount(path), fields = table.find(line => line[0] === id)!; // its fields: proc_pid_mountinfo(5)
+      return host ? LOCAL_DISK.test(fields[fields.indexOf("-") + 1]!) : fields[4] === "/";
     });
   } catch { return false; }
 }
