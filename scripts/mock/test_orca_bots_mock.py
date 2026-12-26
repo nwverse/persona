@@ -110,8 +110,12 @@ class OrcaBotsMockTests(unittest.TestCase):
         self.assertEqual(self.bots(call)["Inbox sorter"]["bot"]["sessionId"], module.chat_of("sorter"))
         call("GET", "/mock/orca-bots?old=1")
         self.assertFalse(any("bot" in r for r in self.bots(call).values()))
+        self.assertFalse(any("bot" in s for s in namespace["SESSIONS"]))
+        call("GET", "/mock/orca-bots?sources=off")
+        self.assertEqual(call("GET", "/api/v1/agents")[1]["sources"], [])
         registry.reset()
         self.assertEqual(self.bots(call)["Docs helper"]["bot"]["status"], "idle")
+        self.assertTrue(all(s["bot"]["home"] is True for s in namespace["SESSIONS"]))
 
     def test_the_conversation_page_and_a_send(self):
         _, _, call, module, pushed = mount()

@@ -34,6 +34,7 @@ import { ultracodeMarkShown } from "../../lib/ultracode";
 import { PHONE, useMedia } from "../../lib/viewport";
 import { CodingAgentAvatar } from "../../ui/CodingAgentAvatar";
 import { BackgroundStallHint } from "../../ui/BackgroundStallHint";
+import { OriginMark } from "../../ui/ChannelMark";
 import { cx } from "../../ui/atoms";
 import { contextMenuProps } from "../../ui/context-menu";
 import { Icon } from "../../ui/icons";
@@ -351,6 +352,7 @@ export const AgentChatListRow = memo(function AgentChatListRow({
             >
               {title}
             </span>
+            {s.bot && <OriginMark origin="bot" size={14} />}
             {ultra && <UltraMark size={10} />}
           </span>
 
@@ -412,7 +414,7 @@ export const AgentChatListRow = memo(function AgentChatListRow({
                 <span className="truncate">{modelLabel}</span>
               </span>
             )}
-            {source && (
+            {!s.bot && source && (
               <span className="inline-flex items-center rounded bg-inset px-1 py-px" title={sourceName(source)}>
                 {sourceName(source)}
               </span>

@@ -1,12 +1,13 @@
 // A bot among the personal Agents (a row with `bot`, lib/agents.ts): the page its row opens, and the line that says what
 // matters now. Both are the hub's own answer put into words; nothing here works out a state or a count.
 import { t } from "../i18n";
-import { personalAgentDraftKey, type AgentSession } from "./agents";
+import { personalAgentDraftKey, type AgentSession, type AgentSourceStatus } from "./agents";
 import { sessionRowKey } from "./child-sessions";
 import { conversationKeyDeleted } from "./conversation-deleted";
 import { sendLinkText, storedPageDraft, storePageDraft } from "./drafts";
 import type { Route } from "./router";
 import { phaseName, stateName } from "./state-labels";
+import type { Session } from "./types";
 
 /** Where a personal Agent's row leads. A bot whose chat the hub names: that chat on its computer, the ordinary Agent chat
  *  with its questions, approvals, Stop and pictures. Everything else, a bot whose chat no list has included: its own
@@ -56,4 +57,111 @@ export function botLine(s: Pick<AgentSession, "bot" | "previewText">): { state: 
     default:
       return { state: "idle", text: s.previewText?.trim() || bot?.purpose?.trim() || "" };
   }
+}
+
+const EMPTY_KEYS: ReadonlySet<string> = new Set();
+
+/** Whether personal-Agent sources are configured and enabled so the sidebar's Bots section can be shown. */
+export function botSourcesReady(sources: readonly AgentSourceStatus[] | null | undefined): boolean {
+  return Boolean(sources?.length)
+    && !sources.some((s) => !s.enabled || ["missing", "disabled", "no_accounts"].includes(s.setup ?? "") || s.accounts?.length === 0);
+}
+
+/** Chat row keys (`s:<mid>/<sid>`) represented by `rows` (excluding `going`). */
+export function botRowKeys(
+  rows: readonly Pick<AgentSession, "id" | "bot">[],
+  going?: ReadonlySet<string>,
+): ReadonlySet<string> {
+  let keys: Set<string> | undefined;
+  let anyRow = false;
+  for (const r of rows) {
+    if (going?.has(r.id)) continue;
+    anyRow = true;
+    const mid = r.bot?.machineId;
+    const sid = r.bot?.sessionId;
+    if (mid && sid) {
+      keys ??= new Set();
+      keys.add(sessionRowKey(mid, sid));
+    }
+  }
+  return anyRow && keys ? keys : EMPTY_KEYS;
+}
+
+export interface ListedBotHomesInput {
+  layoutShown: boolean;
+  loaded: boolean;
+  sources: readonly AgentSourceStatus[] | null | undefined;
+  rows: readonly Pick<AgentSession, "id" | "bot">[];
+  going?: ReadonlySet<string>;
+}
+
+/** Pure rule for which bot Home Chat keys currently have a row in the shown Bots section (#42034). */
+export function listedBotHomeKeys({ layoutShown, loaded, sources, rows, going }: ListedBotHomesInput): ReadonlySet<string> {
+  if (!layoutShown || !loaded || !botSourcesReady(sources)) return EMPTY_KEYS;
+  return botRowKeys(rows, going);
+}
+
+/** Whether `s` is a bot Home Chat already represented in the shown Bots section (#42034). */
+export function isOmittedBotHome(
+  s: Pick<Session, "machine_id" | "session_id" | "bot">,
+  botHomeKeys: ReadonlySet<string>,
+): boolean {
+  return Boolean(s.bot?.home) && botHomeKeys.size > 0 && botHomeKeys.has(sessionRowKey(s.machine_id, s.session_id));
+}
+
+/** Omit bot Home Chats represented in the shown Bots section, keeping the original array when nothing changes (#42034). */
+export function omitListedBotHomes<S extends Pick<Session, "machine_id" | "session_id" | "bot">>(
+  sessions: readonly S[],
+  botHomeKeys: ReadonlySet<string>,
+): readonly S[] {
+  if (!botHomeKeys.size) return sessions;
+  let out: S[] | undefined;
+  for (let i = 0; i < sessions.length; i++) {
+    const s = sessions[i]!;
+    if (isOmittedBotHome(s, botHomeKeys)) out ??= sessions.slice(0, i);
+    else if (out) out.push(s);
+  }
+  return out ?? sessions;
+}
+
+// Active local search/filter in the sidebar's Bots section so omitted bot Home Chats stay strictly in sync with drawn rows.
+export interface PersonalAgentsFilterState {
+  query: string;
+  ids: ReadonlySet<string> | null;
+}
+
+let personalFilter: PersonalAgentsFilterState = { query: "", ids: null };
+const filterListeners = new Set<() => void>();
+const notifyFilter = () => filterListeners.forEach((l) => l());
+
+export function getPersonalAgentsFilter(): PersonalAgentsFilterState {
+  return personalFilter;
+}
+
+export function subscribePersonalAgentsFilter(listener: () => void): () => void {
+  filterListeners.add(listener);
+  return () => { filterListeners.delete(listener); };
+}
+
+export function setPersonalAgentsQuery(query: string) {
+  if (personalFilter.query === query) return;
+  personalFilter = { ...personalFilter, query };
+  notifyFilter();
+}
+
+export function setPersonalAgentsFilteredIds(ids: ReadonlySet<string> | null) {
+  if (personalFilter.ids === ids) return;
+  if (personalFilter.ids && ids && personalFilter.ids.size === ids.size) {
+    let same = true;
+    for (const id of ids) if (!personalFilter.ids.has(id)) { same = false; break; }
+    if (same) return;
+  }
+  personalFilter = { ...personalFilter, ids };
+  notifyFilter();
+}
+
+export function resetPersonalAgentsFilter() {
+  if (!personalFilter.query && personalFilter.ids === null) return;
+  personalFilter = { query: "", ids: null };
+  notifyFilter();
 }

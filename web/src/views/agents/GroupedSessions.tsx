@@ -68,6 +68,8 @@ export interface GroupedSource<T> {
   activeAt?: (row: T) => number;
   /** Row identities excluded from rendered section rows (e.g. in-flight launches shown under Starting). */
   excludeIdentities?: ReadonlySet<string>;
+  /** Optional predicate excluding rows from rendered section rows. */
+  excludeRow?: (row: T) => boolean;
   /** The list's own noteRows: hears each page of rows a section reads. */
   noteRows?: (rows: readonly T[]) => void;
 }
@@ -326,6 +328,7 @@ function GroupSection<T>({ group, first, startsOpen, dimension, kind, scope, sou
     onExcluded(key, left);
     return () => onExcluded(key, 0);
   }, [onExcluded, key, left]);
+  if (!folded && left > 0 && shownCount === 0 && !heldRows.length) return null;
   // a space whose name another of its computer's spaces has says where it is (#13522); without computer headings, a
   // space or a directory names its computer only when the groups are on several, and a project only when all of its
   // directories are on that one (a repository checked out on two computers is not either's, #16877)
@@ -403,7 +406,7 @@ function GroupRows<T>({ group, dimension, scope, source, renderRow, onExcluded, 
   heldRows: readonly T[]; hideIds?: ReadonlySet<string>; onRows?: (rows: readonly T[]) => void; priority: number;
   isOpen?: (row: T) => boolean; locating?: boolean; onLocateMiss?: () => void;
 }) {
-  const { path, identity, compare, removeIdentity, event, summary, roots, crossMachineHierarchy, parentOf, rowOrder, excludeIdentities, hold = false, noteRows } = source;
+  const { path, identity, compare, removeIdentity, event, summary, roots, crossMachineHierarchy, parentOf, rowOrder, excludeIdentities, excludeRow, hold = false, noteRows } = source;
   // rows only: the section's numbers are the ones its heading already has. A runtime section passes over the hints that
   // name none of its rows (#9176): with several open, each read for every agent's update anywhere.
   const follows = event === "sessions_list";
@@ -452,18 +455,20 @@ function GroupRows<T>({ group, dimension, scope, source, renderRow, onExcluded, 
   }, [list, heading, group.count, page.loaded]);
   const [limit, setLimit] = useState<number>(SESSION_LIST_METRICS.groupPreview);
   const unheldRows = useMemo(
-    () => excludeIdentities?.size ? page.rows.filter((row) => !excludeIdentities.has(identity(row))) : page.rows,
-    [page.rows, excludeIdentities, identity],
+    () => excludeIdentities?.size || excludeRow
+      ? page.rows.filter((row) => !excludeIdentities?.has(identity(row)) && !excludeRow?.(row))
+      : page.rows,
+    [page.rows, excludeIdentities, excludeRow, identity],
   );
   const excluded = page.rows.length - unheldRows.length;
   const shownBase = useMemo(() => {
     const base = hideIds?.size ? unheldRows.filter((row) => !hideIds.has(identity(row))) : unheldRows;
     if (!heldRows.length) return base;
     const seenIds = new Set(base.map(identity));
-    const extras = heldRows.filter((row) => !seenIds.has(identity(row)) && (!excludeIdentities?.size || !excludeIdentities.has(identity(row))));
+    const extras = heldRows.filter((row) => !seenIds.has(identity(row)) && !excludeIdentities?.has(identity(row)) && !excludeRow?.(row));
     if (!extras.length) return base;
     return [...base, ...extras].sort(rowOrder?.compare ?? compare);
-  }, [unheldRows, hideIds, heldRows, excludeIdentities, identity, rowOrder, compare]);
+  }, [unheldRows, hideIds, heldRows, excludeIdentities, excludeRow, identity, rowOrder, compare]);
   const timeSort = useSidebarTimeSort();
   const rowTimeSort = source.byUpdate && source.activeAt ? timeSort : "off";
   const stabilizeRows = rowTimeSort !== "off";

@@ -1367,3 +1367,176 @@ describe("Sidebar locate with a kept Agents snapshot (#41657)", () => {
     expect(resolveAgentsLocateMiss({ ...base, target: { archived: true }, anyFilter: true })).toBe("hidden-by-filter");
   });
 });
+
+describe("Sidebar locate for omitted bot.home sessions (#42034)", () => {
+  let host: HTMLDivElement;
+  let root: Root;
+
+  const machine: Machine = { id: "m1", name: "Mac Studio", online: true };
+  const mainConv: Session = {
+    machine_id: "m1",
+    manager: "assistant",
+    session_id: "c-main",
+    title: "Persona",
+    assistant: true,
+    cwd: "",
+    status: "idle",
+    state: "idle",
+    updated_at: "2026-12-09T09:00:00Z",
+  };
+  const botHome: Session = {
+    machine_id: "m1",
+    session_id: "s-bot-home",
+    title: "Release Home",
+    cwd: "/bots/release",
+    space_kind: "orca",
+    space_id: "bots::release",
+    space_name: "release",
+    status: "working",
+    state: "working",
+    updated_at: "2026-12-09T09:05:00Z",
+    bot: { id: "bot_release", name: "Release bot", home: true },
+  };
+  const plain: Session = {
+    machine_id: "m1",
+    session_id: "s-plain",
+    title: "Ordinary Agent",
+    cwd: "/code/app",
+    space_kind: "orca",
+    space_id: "app::main",
+    space_name: "app",
+    status: "working",
+    state: "working",
+    updated_at: "2026-12-09T09:04:00Z",
+  };
+  const botRow: AgentSession = {
+    id: "bot_release:endpoint",
+    source: "bot_release",
+    sessionKey: "endpoint",
+    accountId: "release",
+    provider: "bot",
+    title: "Release bot",
+    kind: "bot",
+    canSend: true,
+    unreadCount: 0,
+    rankTimeMs: 100,
+    bot: { machineId: "m1", sessionId: "s-bot-home", agent: "claude", status: "working" },
+  };
+
+  beforeEach(async () => {
+    await initI18n("en");
+    localStorage.clear();
+    reset();
+    resetAgents();
+    resetAgentsDisplay();
+    clearSidebarLocate();
+    writeSidebarDerivedNav(false);
+    vi.stubGlobal("fetch", vi.fn((url: string) => {
+      const path = new URL(url, "http://hub.invalid").pathname;
+      const body = path === "/api/v1/assistant"
+        ? { machine_id: "m1", main: "c-main", name: "Assistant", conversations: [mainConv] }
+        : path === "/api/v1/machines"
+          ? { machines: [machine] }
+          : path === "/api/v1/sessions"
+            ? { sessions: [botHome, plain] }
+            : path === "/api/v1/agents"
+              ? { sources: [{ source: "bot_release", enabled: true }] }
+              : path === "/api/v1/agents/sessions"
+                ? { sessions: [botRow] }
+                : path === "/api/v1/agents/display"
+                  ? { grouping: "machine", sort: "priority", style: "list" }
+                  : {};
+      return Promise.resolve(new Response(JSON.stringify(body), { headers: { "Content-Type": "application/json" } }));
+    }));
+    upsertSession(mainConv);
+    upsertSession(botHome);
+    upsertSession(plain);
+    host = document.createElement("div");
+    document.body.append(host);
+    root = createRoot(host);
+  });
+
+  afterEach(async () => {
+    act(() => root.unmount());
+    host.remove();
+    clearSidebarLocate();
+    reset();
+    resetAgents();
+    resetAgentsDisplay();
+    writeSidebarDerivedNav(false);
+    vi.unstubAllGlobals();
+    localStorage.clear();
+    await initI18n("zh-Hans");
+  });
+
+  it.each([false, true])("routes Locate directly to the Bots row when Bots is folded without opening Agents or switching tabs (derived=%s)", async (derived) => {
+    const toastSpy = vi.spyOn(atoms, "toast");
+    const scrolls = document.createElement("style");
+    scrolls.textContent = "[data-row-scroller]{overflow-y:auto}";
+    document.head.append(scrolls);
+    const list = () => host.querySelector<HTMLElement>("[data-row-scroller]")!;
+    const botLink = () => host.querySelector<HTMLAnchorElement>('a[href="/s/m1/s-bot-home"]');
+    const botHeading = (el: Element) => el.matches("[data-sidebar-group-heading]") && Boolean(el.textContent?.includes(t("sidebar.personal_agents")));
+    const botToggle = () => [...host.querySelectorAll<HTMLButtonElement>("[data-sidebar-group-heading] button")]
+      .find((b) => b.textContent?.includes(t("sidebar.personal_agents")));
+    const height = vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockImplementation(function (this: HTMLElement) {
+      return this === list() ? 500 : 32;
+    });
+    const layout = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      if (this === list()) return new DOMRect(0, 0, 280, 500);
+      if (botHeading(this)) return headingAt(list(), 80, 26);
+      if (botLink() && (this === botLink() || this.contains(botLink()!)) && !this.contains(list()) && !this.querySelector("[data-sidebar-group-heading]")) {
+        return drawnAt(list(), 110, 42);
+      }
+      return new DOMRect(0, 0, 280, 500);
+    });
+
+    try {
+      await refreshAssistant();
+      await refreshAgentsDisplay();
+      await act(async () => { await refreshAgentSessions(); });
+      await act(async () => { await refresh(); });
+      writeSidebarDerivedNav(derived);
+      localStorage.setItem("fold:personal-agents", "1");
+      localStorage.setItem("fold:agents", "1");
+      localStorage.setItem("persona.sidebarPrimaryTab", "chats");
+      setAgentGrouping("machine");
+
+      await act(async () => {
+        root.render(
+          <>
+            <Sidebar route={{ name: "session", mid: "m1", sid: "s-bot-home" }} onSearch={() => {}} onNewAgent={() => {}} />
+            <Toasts />
+          </>,
+        );
+      });
+      await flush(10);
+
+      expect(botToggle()?.getAttribute("aria-expanded")).toBe("false");
+      // Only the Bots row exists (even while folded inside Collapse, Agents omitted it).
+      expect(host.querySelectorAll('a[href="/s/m1/s-bot-home"]').length).toBe(1);
+
+      act(() => void list().dispatchEvent(new Event("wheel", { bubbles: true })));
+      list().scrollTop = 900;
+      await flush();
+
+      act(() => void locateInSidebar(sidebarLocateTarget({ mid: "m1", sid: "s-bot-home" })));
+      await soon(() => expect(botToggle()?.getAttribute("aria-expanded")).toBe("true"));
+      await soon(() => expect(getPendingSidebarLocate()).toBeNull());
+      expect(toastSpy).not.toHaveBeenCalled();
+      expect(localStorage.getItem("fold:personal-agents")).toBe("1");
+      if (!derived) {
+        const agentsBtn = [...host.querySelectorAll<HTMLButtonElement>("[data-sidebar-agents] button")]
+          .find((b) => b.textContent?.trim() === "Agents");
+        expect(agentsBtn?.getAttribute("aria-expanded")).toBe("false");
+      } else {
+        expect(localStorage.getItem("persona.sidebarPrimaryTab")).toBe("chats");
+      }
+    } finally {
+      toastSpy.mockRestore();
+      layout.mockRestore();
+      height.mockRestore();
+      scrolls.remove();
+    }
+  });
+});

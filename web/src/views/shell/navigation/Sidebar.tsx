@@ -20,6 +20,7 @@ import { useSidebarEngaged } from "../../../lib/sidebar-engaged";
 import { setChatList, useChatList } from "../../../lib/agent-chat-list";
 import { SectionAdd } from "../../SectionAdd";
 import { AgentsAdd } from "../../agents/AgentsAdd";
+import { resolveBotLocateTarget, useHasOmittedBotHomes, useSidebarBotHomes } from "../../agents/bot-homes";
 import { isSidebarAgent } from "../../../lib/sidebar-agent";
 import { launchDisplayEngine } from "../../../lib/new-agent-open";
 import { markHighlightsUnsupported, useHighlightsEnabled, useShownGrouping } from "../../../lib/agents-grouping";
@@ -29,6 +30,7 @@ import { storedValue, storeValue } from "../../../lib/compatibility";
 import { Fragment, lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from "react";
 import { t } from "../../../i18n";
 import { NARROW, useMedia } from "../../../lib/viewport";
+import { isOmittedBotHome, omitListedBotHomes } from "../../../lib/agent-bot";
 import { AGENT_FILTERS, agentFilter, applyFilter, arrangeSpaces, extendKept, filterCounts, isAgentIntroduced, isBotmux, isSpaceMuted, matchesFilter, matchingKeys, removeKept, shownFilters, unreadOf, withoutBotmux, type AgentFilter, type FilterCounts } from "../../../lib/agent-filter";
 import type { AgentDimensionFilters, AgentFacetCounts } from "../../../lib/agent-chatlist-filter";
 import { DEFAULT_DIMENSION_FILTERS, hasActiveDimensionFilters, pagedFilterOf, setAgentListFilters, useAgentListFilters } from "../../../lib/agent-list-filters";
@@ -530,11 +532,13 @@ function SidebarDefault({ route, onSearch: rawOnSearch, onNewAgent, onNavigate, 
   const showPending = workBrowserReady && (!agentBrowser || !codeProjectsLabs || agentsPageInDrawer) && !codeProjectsSelected;
   const showPendingBrowser = useCallback(() => setAgentBrowser(false), []);
   const showAgentBrowser = useCallback(() => setAgentBrowser(true), []);
+  const botHomeKeys = useSidebarBotHomes(true);
   const botmuxHiddenForLocate = useBotmuxHidden();
   const locate = useSidebarLocate({
     active,
     activeKey,
     routeIdentity: routePath(route),
+    resolveTarget: (req) => resolveBotLocateTarget(req, botHomeKeys),
     onStart: (req) => {
       if (!showPending || !req.session || agentsPageInDrawer) return;
       const target = getSession(req.session.machineId, req.session.sessionId);
@@ -1187,7 +1191,11 @@ function PendingAgents({ route, reg, hover, go, onNewAgent, onNavigate, onShowAg
   const interactions = useScopedInteractions();
   const answered = useStore((s) => s.answered);
   const machines = useScopedMachines();
-  const rows = useMemo(() => sidebarPending(sessions, interactions, answered), [sessions, interactions, answered]);
+  const botHomeKeys = useSidebarBotHomes(true);
+  const rows = useMemo(() => sidebarPending(sessions, interactions, answered).filter((row) => {
+    const s = row.session ?? getSession(row.machineId, row.sessionId);
+    return !s || !isOmittedBotHome(s, botHomeKeys);
+  }), [sessions, interactions, answered, botHomeKeys]);
   const shellEntry = useShellEntry();
   const goShell = useGoShell(go, route);
   const [folded, toggle] = useFolded("work-pending", false, { all: false });
@@ -1440,9 +1448,11 @@ function ChosenAgentsBlock(props: AgentsBlockProps) {
   // a hub without todos shows by machine, a by-todo choice kept for when it has them; to-dos that cannot be read, by
   // status until they can
   const shown: OrdinaryAgentGrouping = codeProjectsActive ? "repo" : ordinaryShown;
+  const botHomeKeys = useSidebarBotHomes(true);
+  const hasOmittedBot = useHasOmittedBotHomes(botHomeKeys);
   // One set of groupings either way (#6662): the paged list draws them all but By repository, whose worktree level needs
-  // every session, and By to-do only on a hub that lists sessions by to-do; pins need the complete list too.
-  const pageable = !activeOnly && shown !== "state" && pagedAgentList({ bounded, byTodo, todosSupported, pins, stored: grouping, several }) && !chatList && pagedFilterOf(dimFilters) !== null;
+  // every session, and By to-do only on a hub that lists sessions by to-do; pins and omitted bot Home Chats need the complete list too.
+  const pageable = !activeOnly && !hasOmittedBot && shown !== "state" && pagedAgentList({ bounded, byTodo, todosSupported, pins, stored: grouping, several }) && !chatList && pagedFilterOf(dimFilters) !== null;
   // The paged list is a chunk of its own, asked for as the block shows, before the hub has answered; the last list
   // stays until it is in.
   const answered = useStore((s) => s.loaded);
@@ -1482,9 +1492,10 @@ function HighlightsAgentsBlock({
   const locateCtx = useSidebarLocateContext();
   const locateReq = locateCtx.request;
   const botmuxHidden = useBotmuxHidden();
+  const botHomeKeys = useSidebarBotHomes(true);
   const locateSession = locateReq?.session ? getSession(locateReq.session.machineId, locateReq.session.sessionId) : undefined;
   const hiddenByFilter = Boolean(locateReq?.session && botmuxHidden && locateSession && isBotmux(locateSession));
-  const hiddenByDir = Boolean(locateReq?.session && locateSession && (locateSession.hidden_by_directory || locateSession.hidden_in_agents || locateSession.archived));
+  const hiddenByDir = Boolean(locateReq?.session && locateSession && (locateSession.hidden_by_directory || locateSession.hidden_in_agents || locateSession.archived || isOmittedBotHome(locateSession, botHomeKeys)));
   useEffect(() => {
     if (!locateReq?.session) return;
     if (hiddenByFilter) locateCtx.report(locateReq.id, "hidden-by-filter");
@@ -1796,11 +1807,12 @@ function BoundedAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate,
   const locateCtx = useSidebarLocateContext();
   const locateReq = locateCtx.request;
   const botmuxHidden = useBotmuxHidden();
+  const botHomeKeys = useSidebarBotHomes(true);
   const locateTarget = locateReq?.session ? getSession(locateReq.session.machineId, locateReq.session.sessionId) : undefined;
   const quickHidden = Boolean(
     locateReq?.session && (
       (botmuxHidden && locateTarget && isBotmux(locateTarget))
-      || (locateTarget && (locateTarget.hidden_by_directory || locateTarget.hidden_in_agents || locateTarget.archived))
+      || (locateTarget && (locateTarget.hidden_by_directory || locateTarget.hidden_in_agents || locateTarget.archived || isOmittedBotHome(locateTarget, botHomeKeys)))
       || (dimFilters.machines.length > 0 && !dimFilters.machines.includes(locateReq.session.machineId))
     ),
   );
@@ -2046,7 +2058,7 @@ function BoundedAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate,
     locateReq?.session
     && locateSession
     && !launches.some((l) => l.machineId === locateReq.session!.machineId && l.id === locateReq.session!.sessionId)
-    && (locateSession.hidden_by_directory || locateSession.hidden_in_agents || locateSession.archived),
+    && (locateSession.hidden_by_directory || locateSession.hidden_in_agents || locateSession.archived || isOmittedBotHome(locateSession, botHomeKeys)),
   );
   useEffect(() => {
     if (!locateReq?.session) return;
@@ -2100,7 +2112,7 @@ function BoundedAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate,
         {launches.map((launch) => <NavRow key={launch.id} k={sessionRowKey(launch.machineId, launch.id)} reg={reg} hover={hover} active={activeKey === sessionRowKey(launch.machineId, launch.id)} to={{ name: "session", mid: launch.machineId, sid: launch.id }} go={go} icon={launch.phase === "failed" ? "retry" : "agent"} agent={launch.phase === "failed" ? undefined : launchDisplayEngine(launch)} label={launch.text || baseName(launch.cwd) || t("sidebar.launch_untitled")} hint={launch.phase === "failed" ? t("sidebar.launch_failed") : t("sidebar.launch_background")} />)}
       </Section>}
       {/* the fallback is as tall as the list's own first frame: its count's line, still empty, and the loading line */}
-      <Suspense fallback={<><div className="py-2 text-xs">{"\u00a0"}</div><ListLoading /></>}><PagedSessionList root={runtimeAgents} path={RUNTIME_AGENTS_PATH} identity={runtimeIdentity} compare={runtimeOrder} removeIdentity={runtimeRemoval} parentOf={sideFold ? undefined : runtimeParentIdentity} excludeIdentities={inFlightLaunchIds} event="sessions_list" grouping={pagedGrouping}
+      <Suspense fallback={<><div className="py-2 text-xs">{"\u00a0"}</div><ListLoading /></>}><PagedSessionList root={runtimeAgents} path={RUNTIME_AGENTS_PATH} identity={runtimeIdentity} compare={runtimeOrder} removeIdentity={runtimeRemoval} parentOf={sideFold ? undefined : runtimeParentIdentity} excludeIdentities={inFlightLaunchIds} excludeRow={botHomeKeys.size ? excludeBotHome : undefined} event="sessions_list" grouping={pagedGrouping}
         activeAt={runtimeActiveAt} needsYou={rowNeedsYou} isOpen={(s) => activeKey === rowKey(s)}
         openSession={openPagedSession} locating={Boolean(locateReq?.session) && !pagedHiddenByFilter && !pagedAbsent} onLocateMiss={onPagedLocateMiss}
         catalog={catalog} justFinished={justFinished} placeOf={runtimePlace} holdCounts={holdCounts} noteRows={noteHomeRows}
@@ -2231,11 +2243,12 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
   const locateCtx = useSidebarLocateContext();
   const locateReq = locateCtx.request;
   const botmuxHidden = useBotmuxHidden();
+  const botHomeKeys = useSidebarBotHomes(true);
   const locateTarget = locateReq?.session ? getSession(locateReq.session.machineId, locateReq.session.sessionId) : undefined;
   const quickHidden = Boolean(
     locateReq?.session && (
       (botmuxHidden && locateTarget && isBotmux(locateTarget))
-      || (locateTarget && (locateTarget.hidden_by_directory || locateTarget.hidden_in_agents || locateTarget.archived))
+      || (locateTarget && (locateTarget.hidden_by_directory || locateTarget.hidden_in_agents || locateTarget.archived || isOmittedBotHome(locateTarget, botHomeKeys)))
       || (dimFilters.machines.length > 0 && !dimFilters.machines.includes(locateReq.session.machineId))
     ),
   );
@@ -2271,8 +2284,16 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
     const primary = folded && pagedTransport && !every.length ? summaryAgents : every;
     return [visible(primary), pagedTransport ? visible(summaryAgents) : []];
   }, [every, summaryAgents, pagedTransport, folded, inFlightLaunchKeys]);
-  const all = useScoped(agents);
-  const previewAll = useScoped(previewAgents);
+  const allBeforeBots = useScoped(agents);
+  const previewBeforeBots = useScoped(previewAgents);
+  const all = useMemo(() => omitListedBotHomes(allBeforeBots, botHomeKeys) as Session[], [allBeforeBots, botHomeKeys]);
+  const previewAll = useMemo(() => omitListedBotHomes(previewBeforeBots, botHomeKeys) as Session[], [previewBeforeBots, botHomeKeys]);
+  const omittedBotMachines = useMemo(() => {
+    if (!botHomeKeys.size || all.length === allBeforeBots.length) return null;
+    const ids = new Set<string>();
+    for (const s of allBeforeBots) if (isOmittedBotHome(s, botHomeKeys)) ids.add(s.machine_id);
+    return ids;
+  }, [allBeforeBots, all.length, botHomeKeys]);
   // the list as the hub has it now, kept for the next reload (lib/agents-snapshot.ts)
   useEffect(() => { if (!snapshot && loaded && !hubUnreachable) keepAgentsSnapshot(currentMachines, agents); }, [snapshot, loaded, hubUnreachable, currentMachines, agents]);
   const mutes = useStore((s) => s.mutes);
@@ -2522,9 +2543,9 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
       pins,
       hideEmpty: filtered,
       keepMachine: visibleShellTrees ? (id) => Boolean(visibleShellTrees[id]?.length) : undefined,
-    });
+    }).filter((m) => m.sessions.length > 0 || !omittedBotMachines?.has(m.machine.id) || Boolean(visibleShellTrees?.[m.machine.id]?.length));
     return byUpdate ? activity.machineTreeByUpdate(built) : smartTrees ? smartTrees.machineTree(built) : priority ? priority.machineTree(built) : built;
-  }, [shownGrouping, machines, unpinned, pins, filtered, visibleShellTrees, byUpdate, activity, smartTrees, priority]);
+  }, [shownGrouping, machines, unpinned, pins, filtered, visibleShellTrees, omittedBotMachines, byUpdate, activity, smartTrees, priority]);
   // By machine, the computers as tabs over the list (the owner, 2026-12-04): All, or one computer's workspaces alone
   const [machineTab, setMachineTab] = useState(() => storedValue(MACHINE_TAB_KEY) ?? "");
   const chooseMachineTab = useCallback((id: string) => {
@@ -2643,6 +2664,10 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
     );
     if (inVisible) return;
     const target = getSession(machineId, sessionId) ?? every.find(match);
+    if (target && isOmittedBotHome(target, botHomeKeys)) {
+      locateCtx.report(locateReq.id, "missing");
+      return;
+    }
     const status = resolveAgentsLocateMiss({
       target,
       botmuxExcluded: Boolean(botmuxHidden && target && isBotmux(target)),

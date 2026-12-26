@@ -3,7 +3,7 @@ import { useRpgRoleIcons } from "../../../ui/RpgRoleIcon";
 // agents. Imports only SidebarParts among the sidebar's files.
 import { lazy, Suspense, createContext, memo, useCallback, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentPropsWithRef, type ReactNode } from "react";
 import { formatList, t } from "../../../i18n";
-import { agentRoute, agentRowOpen, takeDraftAlong } from "../../../lib/agent-bot";
+import { agentRoute, agentRowOpen, botSourcesReady, setPersonalAgentsFilteredIds, setPersonalAgentsQuery, takeDraftAlong } from "../../../lib/agent-bot";
 import { awaitsReply, justFinished, sessionSource, sourceName } from "../../../lib/agent-groups";
 import { arrangeSessions, isDefaultView, refreshAgentSessions, removeSection, togglePin, totalUnread, updateAgentPrefs, useAgentList, useAgentPrefs, type AgentSession } from "../../../lib/agents";
 import { stateCount, stateName } from "../../../lib/state-labels";
@@ -677,9 +677,11 @@ export const SessionRow = memo(function SessionRow({ s: row, spawned, k, reg, ho
   const leadActive = subtaskNeeds || subtaskRunning || subtaskStarting;
   // where it was opened, marked at the row's end: not on a tab with several panes (endRoom), where a herdr tab is a
   // terminal by definition, each pane's row under it says so, and the mark's room is the title's
-  const source = showState && !s.assistant && !endRoom ? sessionSource(s) : undefined;
-  // a Persona conversation the hub opened by itself (#3758, #5195, #25038): what opened it, in the source mark's place
-  const origin = source ? undefined : autoOrigin(s, background, taskChats) ?? (movedLark && isLarkOriginatedConversation(s) ? "lark_agent" : undefined);
+  const botSession = showState && !s.assistant && Boolean(s.bot);
+  const source = showState && !s.assistant && !endRoom && !botSession ? sessionSource(s) : undefined;
+  // a Persona conversation the hub opened by itself (#3758, #5195, #25038): what opened it, in the source mark's place;
+  // a bot's session kept in the Agents list wears the Bot mark in that same registered origin slot (#42034)
+  const origin = botSession ? "bot" : source ? undefined : autoOrigin(s, background, taskChats) ?? (movedLark && isLarkOriginatedConversation(s) ? "lark_agent" : undefined);
   const hasTabAssociation = !!(s.slot_id?.trim() || s.tab_id?.trim());
   const primaryTab = sessionDisplayTab(s, preferTab);
   const associatedTab = hasTabAssociation && !primaryTab ? tabLabel(s) : "";
@@ -1383,7 +1385,7 @@ export const PersonalAgents = memo(function PersonalAgents(props: { reg: RegFn; 
   const bounded = pageable && chunk === "in";
   const loaded = answered && !(pageable && chunk === "coming"); // the section comes with its rows
   // Keep the subscription mounted while hidden so setup changes can reveal the section without a reload.
-  if (!loaded || !sources?.length || sources.some((s) => !s.enabled || ["missing", "disabled", "no_accounts"].includes(s.setup ?? "") || s.accounts?.length === 0)) return null;
+  if (!loaded || !botSourcesReady(sources)) return null;
   return bounded ? <BoundedPersonalAgents {...props} /> : <LegacyPersonalAgents {...props} />;
 });
 
@@ -1399,6 +1401,7 @@ function BoundedPersonalAgents({ reg, hover, activeKey, go }: { reg: RegFn; hove
   hasRowRef.current = hasRow;
   const registerFallback = locateCtx.registerFallback;
   useEffect(() => registerFallback?.((key) => hasRowRef.current(key)), [registerFallback]);
+  useEffect(() => () => setPersonalAgentsFilteredIds(null), []);
   const locateBotKey = locateCtx.request ? botChatKey(locateCtx.request.key) : null;
   const locatingBot = Boolean(locateBotKey && hasRow(locateBotKey));
   const [folded, toggle] = useFolded("personal-agents", false, { holds: activeKey.startsWith("a:") || locatingBot });
@@ -1406,7 +1409,7 @@ function BoundedPersonalAgents({ reg, hover, activeKey, go }: { reg: RegFn; hove
   if (!page.loaded || !page.rows.some((s) => !going.has(s.id))) return null;
   const isOpen = (s: AgentSession) => agentRowOpen(s, locateBotKey ?? activeKey);
   return <Section top title={t("sidebar.personal_agents")} folded={folded} onToggle={toggle} right={<GroupCount n={page.total} label={t("sidebar.agent_count", { count: page.total })} />}>
-    {!folded && <PagedSessionList root={personalSessions} path="/agents/sessions" identity={personalIdentity} compare={personalOrder} event="agents" personal label={accounts.label} accountMark={accounts.accountMark} isOpen={isOpen} locating={locatingBot}
+    {!folded && <PagedSessionList root={personalSessions} path="/agents/sessions" identity={personalIdentity} compare={personalOrder} event="agents" personal label={accounts.label} accountMark={accounts.accountMark} isOpen={isOpen} locating={locatingBot} onVisibleRows={setPersonalAgentsFilteredIds}
       renderRow={(s) => (going.has(s.id) ? null : <AgentRow s={s} reg={reg} hover={hover} active={agentRowOpen(s, activeKey)} go={go} pinned={prefs.pins.includes(s.id)} onMenu={onMenu} />)} />}
     {rowMenu && <Suspense fallback={null}><PersonalAgentMenu anchor={rowMenu.el} onClose={() => setRowMenu(null)} prefs={prefs} session={rowMenu.s} /></Suspense>}
   </Section>;
@@ -1429,7 +1432,12 @@ const LegacyPersonalAgents = memo(function LegacyPersonalAgents({ reg, hover, ac
     }
   };
   const prefs = useAgentPrefs();
-  const [q, setQ] = useState("");
+  const [q, setQState] = useState("");
+  const setQ = useCallback((next: string) => {
+    setPersonalAgentsQuery(next);
+    setQState(next);
+  }, []);
+  useEffect(() => () => setPersonalAgentsQuery(""), []);
   const [searching, setSearching] = useState(false);
   const [all, setAll] = useState<Record<string, boolean>>({});
   const groups = useMemo(() => (loaded && sessions.length ? arrangeSessions(sessions, prefs, q) : []), [loaded, sessions, prefs, q]);
