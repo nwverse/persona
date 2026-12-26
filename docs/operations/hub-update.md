@@ -420,7 +420,7 @@ the assistant and Agents were busy.
 After a confirmed update the hub also replaces its front process (`hub edge`), which holds the port. It asks for that
 every 30 seconds until every computer confirms that it is idle and the installed program passes its upgrade check,
 without a deadline. The hub's log says what the wait is for when a reason is new, and then at most once an hour for
-each; `personad hub doctor` names the reason, the computer if one is in the way, and since when.
+each; `personad hub doctor` names the reason, the computer if one is in the way, and how long it has waited.
 Choosing **Update now** explicitly bypasses this Hub wait and can interrupt local or connection-owned
 conversations. Independent remote resident-node conversations can survive a Hub reconnection.
 The idle check is not a lock against new turns: a turn starting during the subsequent backup/switch

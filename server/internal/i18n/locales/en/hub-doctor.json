@@ -122,8 +122,8 @@
   "web_push_route": "Through {service}",
   "web_push_stale": "{route}, but subscribed with an earlier key: it subscribes again the next time a Persona page opens in it",
   "item_front": "Front process",
-  "front_wait_computer": "Still runs the previous program: since {since} it waits for {computer} to confirm that it is idle ({reason})",
-  "front_wait": "Still runs the previous program: since {since} it waits for the computers to confirm that they are idle ({reason})",
-  "front_wait_check": "Still runs the previous program since {since}: the installed one does not pass its upgrade check. See personad upgrade check",
+  "front_wait_computer": "Still runs the previous program: it has waited {waited} for {computer} to confirm that it is idle ({reason})",
+  "front_wait": "Still runs the previous program: it has waited {waited} for the computers to confirm that they are idle ({reason})",
+  "front_wait_check": "Still runs the previous program after {waited}: the installed one does not pass its upgrade check. See personad upgrade check",
   "front_reason_old": "the Persona on it is too old to confirm this"
 }

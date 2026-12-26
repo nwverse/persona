@@ -165,7 +165,7 @@ func (w *FrontWait) View() *FrontWaitView {
 	return &FrontWaitView{Since: w.since, MachineID: w.what.machine, Machine: w.machine, Reason: w.what.reason}
 }
 
-// ReportDoctorFrontWait asks the running hub through get whether its front process waits, and for what. A hub that
+// ReportDoctorFrontWait asks the running hub through get whether its front process waits, for how long and for what. A hub that
 // does not say (an older one) leaves the doctor as it was.
 func ReportDoctorFrontWait(ctx context.Context, get func(context.Context, string) (*http.Response, error), l i18n.Lang, info func(item, detail string)) {
 	resp, err := get(ctx, "/api/v1/hub/update")
@@ -183,7 +183,7 @@ func ReportDoctorFrontWait(ctx context.Context, get func(context.Context, string
 	if who == "" {
 		who = body.Wait.MachineID
 	}
-	key, args := "hub-doctor.front_wait", i18n.Args{"since": body.Wait.Since.Local().Format("2006-01-02 15:04"), "reason": frontWaitReason(l, body.Wait.Reason)}
+	key, args := "hub-doctor.front_wait", i18n.Args{"waited": waitedFor(time.Since(body.Wait.Since)), "reason": frontWaitReason(l, body.Wait.Reason)}
 	switch {
 	case body.Wait.Reason == frontNotReady:
 		key = "hub-doctor.front_wait_check"
@@ -191,6 +191,14 @@ func ReportDoctorFrontWait(ctx context.Context, get func(context.Context, string
 		key, args["computer"] = "hub-doctor.front_wait_computer", i18n.Verbatim(who)
 	}
 	info(i18n.T(l, "hub-doctor.item_front"), i18n.T(l, key, args))
+}
+
+// waitedFor is d to the minute, as "2h5m": the hub's own clock would say its time zone, which is not the reader's.
+func waitedFor(d time.Duration) string {
+	if d < time.Minute {
+		return max(d, 0).Round(time.Second).String()
+	}
+	return strings.TrimSuffix(d.Round(time.Minute).String(), "0s")
 }
 
 func frontWaitReason(l i18n.Lang, reason string) string {

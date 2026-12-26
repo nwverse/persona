@@ -172,6 +172,14 @@ func TestWatchSlotRemembersBothChecks(t *testing.T) {
 	}
 }
 
+func TestWaitedFor(t *testing.T) {
+	for d, want := range map[time.Duration]string{-time.Second: "0s", 40 * time.Second: "40s", 5 * time.Minute: "5m", 2*time.Hour + 5*time.Minute + 20*time.Second: "2h5m", 50 * time.Hour: "50h0m"} {
+		if got := waitedFor(d); got != want {
+			t.Errorf("%v: %q, want %q", d, got, want)
+		}
+	}
+}
+
 // The event goes to every app, whoever is signed in there; the wait is for the hub's owner.
 func TestUpdateEventLeavesTheFrontWaitOut(t *testing.T) {
 	l := newFrontLog()
@@ -199,7 +207,7 @@ func TestWaitForRefreshNotesItsRefusals(t *testing.T) {
 }
 
 func TestDoctorSaysWhatTheFrontProcessWaitsFor(t *testing.T) {
-	since := time.Date(2026, 12, 26, 9, 30, 0, 0, time.Local)
+	since := time.Now().Add(-2*time.Hour - 5*time.Minute)
 	wait := func(rest string) string {
 		return `{"version":"v1","front_process_wait":{"since":"` + since.Format(time.RFC3339) + `",` + rest + `}}`
 	}
@@ -209,7 +217,7 @@ func TestDoctorSaysWhatTheFrontProcessWaitsFor(t *testing.T) {
 		want   []string
 	}{
 		"a computer": {200, wait(`"machine_id":"m1","machine":"Studio","reason":"native_idle_rpc_failed"`),
-			[]string{"Front process", "2026-12-26 09:30", "Studio", "Not responding to the idle check"}},
+			[]string{"Front process", "waited 2h5m for Studio", "Not responding to the idle check"}},
 		"no name":              {200, wait(`"machine_id":"m1","reason":"device_offline"`), []string{"m1", "Offline or reconnecting"}},
 		"work":                 {200, wait(`"machine_id":"m1","machine":"Studio","reason":"conversation_turn"`), []string{"Work in progress"}},
 		"an old Persona":       {200, wait(`"machine_id":"m1","machine":"Studio","reason":"native_idle_unsupported"`), []string{"Studio", "too old"}},
