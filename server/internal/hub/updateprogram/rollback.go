@@ -131,42 +131,44 @@ func FinishPreCutoverRollback(d RollbackDeps, p update.Pending, reason string) e
 // FailedControlledStart rolls back a controlled candidate that failed to start before crossing the commit fence.
 func FailedControlledStart(d RollbackDeps, p update.Pending, cause error, reason string) error {
 	state, err := InstallState(d.Dir).Inspect()
-	if err == nil && MatchesAttempt(state, p) && (state.Phase() == installupgrade.Prepared() || state.Phase() == installupgrade.Quiesced()) {
+	if decideRecovery(recoveryFacts{event: candidateStartFailed, status: state, record: p, readable: true}).step == stepRollBack {
 		return errors.Join(cause, Rollback(d, p, reason))
 	}
 	return errors.Join(installupgrade.ErrInstallState, cause, err)
 }
 
-// RestoreEdgeUpdate restores a failed Edge-activated update when the journal still permits pre-commit rollback.
+// RestoreEdgeUpdate restores a failed Edge-activated update when the journal still permits pre-commit rollback. The Edge
+// claims the pending marker the way the watchdog does before it touches a program, so a confirmation that retired the
+// marker first keeps its update, and one that comes later finds the marker gone and yields.
 func RestoreEdgeUpdate(dir string, build int64, cause error, logf func(string, ...any)) (string, bool, error) {
 	if logf == nil {
 		logf = func(string, ...any) {}
 	}
-	var p update.Pending
-	ok, err := update.Load(update.PendingPath(dir), &p)
-	store := InstallState(dir)
-	if err != nil || !ok || (build != 0 && p.ToBuild != build) {
-		status, inspectErr := store.Inspect()
-		// Confirmation retires pending before resolving the attempt. The serving build still owns the commit.
-		if err == nil && !ok && inspectErr == nil && build != 0 && status.Phase() == installupgrade.Committed() &&
-			status.Intent().IsCutoverBuild(build) {
-			return "", false, fmt.Errorf("%w: %w", hubedge.ErrUpdateCommitted, installupgrade.ErrInstallState)
-		}
-		if inspectErr != nil || status.Phase() != installupgrade.NoAttempt() {
-			return "", false, errors.Join(installupgrade.ErrInstallState, inspectErr)
-		}
+	store, pending := InstallState(dir), update.PendingPath(dir)
+	p, step, err := decideEdgeRestore(dir, build)
+	if step != stepRollBack {
 		return "", false, err
 	}
-	if err := store.RollbackPrograms(p.ControlledAttempt, func() error { return update.RestoreAll(p) }); err != nil {
+	lost := false
+	// The journal grants the rollback first (durably, for a controlled switch); only then may the marker move.
+	err = store.RollbackPrograms(p.ControlledAttempt, func() error {
+		if err := update.ClaimPending(pending); err != nil {
+			lost = errors.Is(err, os.ErrNotExist)
+			return fmt.Errorf("claim the pending marker: %w", err)
+		}
+		if err := update.RestoreAll(p); err != nil {
+			return errors.Join(err, update.ReturnClaim(pending)) // the update stays under way, as it was
+		}
+		return nil
+	})
+	if lost && p.ControlledAttempt == "" {
+		return "", false, nil // confirmed, or rolled back by the candidate itself
+	}
+	if err != nil {
+		// The journal can have moved on between the read and its lock: what it says now decides.
 		if p.ControlledAttempt != "" && errors.Is(err, installupgrade.ErrInstallState) {
-			if status, inspectErr := store.Inspect(); inspectErr == nil {
-				id, _ := installupgrade.ParseAttemptID(p.ControlledAttempt)
-				if status.Resolved(id) {
-					return "", false, nil
-				}
-				if MatchesAttempt(status, p) && status.Phase() == installupgrade.Committed() {
-					return "", false, fmt.Errorf("%w: %w", hubedge.ErrUpdateCommitted, err)
-				}
+			if _, step, now := decideEdgeRestore(dir, build); step == stepContinue || step == stepConfirm {
+				return "", false, now
 			}
 		}
 		logf("hub edge: restore %s: %v", p.Prev, err)
@@ -180,11 +182,29 @@ func RestoreEdgeUpdate(dir string, build int64, cause error, logf func(string, .
 	if err := update.Save(update.RolledBackPath(dir), update.RolledBack{FromVersion: p.FromVersion, ToVersion: p.ToVersion,
 		ToBuild: p.ToBuild, Started: p.Started, At: time.Now(), Reason: reason, Auto: p.Auto, Development: p.Development, Backup: p.Backup}); err != nil {
 		logf("hub edge: save rollback marker: %v", err)
-		return "", false, err
+		return "", false, errors.Join(err, update.ReturnClaim(pending))
 	}
-	if err := os.Remove(update.PendingPath(dir)); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := update.RetireClaim(pending); err != nil {
 		return "", false, err
 	}
 	update.ClearDevelopmentAdoption(dir, p)
 	return p.RunPath(), true, nil
+}
+
+// decideEdgeRestore reads the records for an update the Edge has to undo. The error is what the Edge gets when the
+// step is not to go back.
+func decideEdgeRestore(dir string, build int64) (update.Pending, recoveryStep, error) {
+	status, inspectErr := InstallState(dir).Inspect()
+	f, loadErr := readRecoveryFacts(dir, status)
+	f.role, f.event, f.build = edgeRole, confirmationOverdue, build
+	d := decideRecovery(f)
+	switch d.step {
+	case stepRollBack:
+		return d.record, d.step, nil
+	case stepContinue:
+		return d.record, d.step, loadErr
+	case stepConfirm:
+		return d.record, d.step, fmt.Errorf("%w: %w", hubedge.ErrUpdateCommitted, installupgrade.ErrInstallState)
+	}
+	return d.record, d.step, errors.Join(installupgrade.ErrInstallState, inspectErr)
 }

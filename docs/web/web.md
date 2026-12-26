@@ -1926,7 +1926,7 @@ while the answer and interaction cards stay visible. Leader conversations use th
 menu offers a session-only **Expand full log / Restore default folding** row (`leader-view-full`) that overrides the
 default fold for that conversation until it is switched back or the conversation changes; it never writes hub settings.
 Needs you groups rows by the task's supervising conversation (`needsYouBySupervisor`,
-`lib/assistant-entries.ts`) when more than one has rows. `e2e/background-rounds.mjs` checks the unified fold in a real
+`lib/assistant-entries-tray.ts`) when more than one has rows. `e2e/background-rounds.mjs` checks the unified fold in a real
 browser with synthetic data across wide/narrow and light/dark, opens each folded group, exercises the session menu and
 the settings read/write/linkage, and takes the screenshots; with the master switch off every background round renders in
 full.
@@ -4307,7 +4307,7 @@ resumes the conversation's earlier session of it.
 
 ## Claude Code ultracode (#3428)
 
-The web's controls for Claude Code's session-only ultracode switch (server and semantics: [protocol.md](../protocol/protocol.md) "Claude Code ultracode", #3427). Rules and requests are `lib/ultracode.ts` (pure, with unit tests); the views are `views/chat/Ultracode.tsx`.
+The web's controls for Claude Code's session-only ultracode switch (server and semantics: [protocol.md](../protocol/protocol.md) "Claude Code ultracode", #3427). Rules and requests are `lib/ultracode.ts` (pure, with unit tests); the views are `views/chat/Ultracode.tsx` (the mark), `UltracodeChip.tsx`, `UltracodeControls.tsx` and `UltracodeLostNote.tsx`.
 
 - **Where**: only when the hub lists the `ultracode` feature (an older hub shows nothing), on a Claude Code agent whose thinking effort can change now (the composer's mode chips, not offline), never in a Persona conversation (the main one included).
 - **Chat**: a row in the model panel, in the flyout of the model that runs, under its controls (`UltracodeSwitchRow` as the panel's `currentExtra`, #5032; "Model pill and model panel" above): the workflow mark, `ultracode`, a `Switch` (moved from `views/settings/SettingsParts.tsx` to `ui/atoms.tsx`; Settings still imports it from there and looks the same) and one line: what it does ("Runs every task as a multi-agent workflow · uses a lot of quota · this session only"), "Applies next turn" while `ultracode_pending`, or the node's `ultracode_note` in the caution color. The switch applies at once with its own `POST …/modes {"ultracode": true|false}` (never together with model or effort); Enter / Space on it are its own, not a pick. A session that has the switch (Claude Code, not offline, no read-only source) always has the model pill, so the flyout's row is the only one.

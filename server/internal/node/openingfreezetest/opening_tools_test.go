@@ -115,10 +115,10 @@ func listsOf(t *testing.T, path string) []string {
 }
 
 type listConversation struct {
-	launcher string
-	tools    func(session string) string // the file its processes list to
-	prepare  func(session string)        // before its first restart
-	host     bool
+	launcher  string
+	tools     func(session string) string // the file its processes list to
+	prepare   func(session string)        // before its first restart
+	newThread func()                      // before a second conversation
 }
 
 // testToolListFrozen drives one conversation of c through a changed catalog, an eviction, a node restart and a
@@ -141,7 +141,7 @@ func testToolListFrozen(t *testing.T, home string, store *hubStore, c listConver
 		var reply struct {
 			SessionID string `json:"session_id"`
 		}
-		h.callOnceSettled(session, "assistant.send", params, &reply)
+		h.mustSendSettled(params, &reply)
 		if session != "" {
 			reply.SessionID = session
 		}
@@ -182,8 +182,16 @@ func testToolListFrozen(t *testing.T, home string, store *hubStore, c listConver
 		t.Fatalf("after a restart (%d lists, then %d) the conversation advertises\n%s\nwant\n%s", before, len(lists), lists[len(lists)-1], want)
 	}
 
+	if c.newThread != nil {
+		c.newThread()
+	}
+	b := send("", "a new conversation")
+	if lists := listsOf(t, c.tools(b)); b == a || !strings.Contains(lists[len(lists)-1], "brand_new") || strings.Contains(lists[len(lists)-1], "kb_search") {
+		t.Fatalf("a new conversation (%s) advertises\n%s", b, lists[len(lists)-1])
+	}
+
 	if c.launcher == "fixture-agy" {
-		h.callOnceSettled(a, "assistant.compact", map[string]any{"session_id": a}, nil)
+		h.mustCall("assistant.compact", map[string]any{"session_id": a}, nil)
 	} else {
 		send(a, "TRIGGER_COMPACT")
 	}
@@ -191,16 +199,16 @@ func testToolListFrozen(t *testing.T, home string, store *hubStore, c listConver
 		return strings.Contains(string(store.getState(a)), `"needs_refresh":true`)
 	})
 	h.waitIdle(a)
-	before = len(listsOf(t, c.tools(a)))
-	h.sendUntilRefreshed(a, func() { send(a, "after the compaction") }, func() {
-		if lists := listsOf(t, c.tools(a)); lists[len(lists)-1] != want {
-			t.Fatalf("a message taken before the refresh changed the list to\n%s", lists[len(lists)-1])
+	current := afterCompaction(t, store, a, want, func() string {
+		before = len(listsOf(t, c.tools(a)))
+		send(a, "after the compaction")
+		if lists = listsOf(t, c.tools(a)); len(lists) == before {
+			return want // the process with the old list took it
 		}
+		return lists[len(lists)-1]
 	})
-	lists = listsOf(t, c.tools(a))
-	current := lists[len(lists)-1]
-	if len(lists) == before || !strings.Contains(current, "brand_new") || strings.Contains(current, "kb_search") {
-		t.Fatalf("after a compaction (%d lists, then %d) the conversation advertises\n%s", before, len(lists), current)
+	if !strings.Contains(current, "brand_new") || strings.Contains(current, "kb_search") {
+		t.Fatalf("after a compaction the conversation advertises\n%s", current)
 	}
 	waitUntil(t, 10*time.Second, "refreshed list recorded", func() bool {
 		return strings.Contains(string(store.getState(a)), "brand_new")
@@ -213,6 +221,22 @@ func testToolListFrozen(t *testing.T, home string, store *hubStore, c listConver
 		t.Fatalf("the refreshed list changed to\n%s\nwant\n%s", lists[len(lists)-1], current)
 	}
 	stop()
+}
+
+// afterCompaction sends until the conversation takes the current opening and returns it. A message that reaches a runtime
+// still finishing the compaction's turn goes in on the old one, byte for byte, and leaves the record to the next.
+func afterCompaction(t *testing.T, store *hubStore, session, old string, send func() string) string {
+	t.Helper()
+	for range 4 {
+		if got := send(); got != old {
+			return got
+		}
+		if !strings.Contains(string(store.getState(session)), `"needs_refresh":true`) {
+			t.Fatalf("the record was refreshed but the conversation still runs on\n%s", old)
+		}
+	}
+	t.Fatal("four messages after a compaction all went in on the old opening")
+	return ""
 }
 
 func listFixture(t *testing.T, prefix string) (home, bin string) {
@@ -263,6 +287,11 @@ func TestCodexToolListFrozenUntilCompaction(t *testing.T) {
 		launcher: "codex",
 		tools:    func(string) string { return filepath.Join(home, "trace", "tools") },
 		prepare:  func(string) { t.Setenv("PERSONA_FAKE_CODEX_LOOKUP_HOME", "1") },
+		newThread: func() {
+			if err := os.WriteFile(filepath.Join(home, "trace", "next-thread"), []byte(codexRawThreadB), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		},
 	}, noRuntime)
 }
 
@@ -307,7 +336,7 @@ func TestAntigravitySkillListFrozenUntilCompaction(t *testing.T) {
 		var reply struct {
 			SessionID string `json:"session_id"`
 		}
-		h.callOnceSettled(session, "assistant.send", params, &reply)
+		h.mustSendSettled(params, &reply)
 		if session == "" {
 			session = reply.SessionID
 		}
@@ -364,17 +393,12 @@ func TestAntigravitySkillListFrozenUntilCompaction(t *testing.T) {
 	if _, got := send("", "a new conversation"); !strings.Contains(got, "): Replaced") || !strings.Contains(got, "): Added") || strings.Contains(got, "): Second") {
 		t.Fatalf("a new conversation gets\n%s", got)
 	}
-	h.callOnceSettled(a, "assistant.compact", map[string]any{"session_id": a}, nil)
+	h.mustCall("assistant.compact", map[string]any{"session_id": a}, nil)
 	waitUntil(t, 10*time.Second, "needs_refresh persisted", func() bool {
 		return strings.Contains(string(store.getState(a)), `"needs_refresh":true`)
 	})
 	h.waitIdle(a)
-	var got string
-	h.sendUntilRefreshed(a, func() { _, got = send(a, "after the compaction") }, func() {
-		if got != want {
-			t.Fatalf("a message taken before the refresh changed the policy to\n%s", got)
-		}
-	})
+	got := afterCompaction(t, store, a, want, func() string { _, policy := send(a, "after the compaction"); return policy })
 	if !strings.Contains(got, "): Replaced") || !strings.Contains(got, "): Added") || strings.Contains(got, "): Second") {
 		t.Fatalf("after a compaction\n%s", got)
 	}

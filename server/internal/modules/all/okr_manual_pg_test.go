@@ -1,4 +1,4 @@
-//go:build !persona_without_health && !persona_core_only
+//go:build !persona_without_task_workspace && !persona_core_only
 
 package all
 
@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"sync"
 	"testing"
 	"time"
@@ -18,11 +19,55 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/db/dbtest"
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/modules/task-workspace"
 	"github.com/nwverse/persona/server/internal/modules/task-workspace/okr"
 	"github.com/nwverse/persona/server/internal/modules/task-workspace/okr/okrwire"
 )
+
+func TestMain(m *testing.M) { os.Exit(dbtest.Main(m)) }
+
+var pgOkrTemplate = sync.OnceValues(func() (string, error) {
+	ctx := context.Background()
+	u, err := dbtest.Template(ctx, os.Getenv(dbtest.Env))
+	if err != nil {
+		return "", err
+	}
+	d, err := db.Open(ctx, u, db.ManagerSet)
+	if err != nil {
+		return "", err
+	}
+	d.Close()
+	return db.DatabaseName(u), nil
+})
+
+func pgOkrDB(t *testing.T) *db.DB {
+	t.Helper()
+	base := os.Getenv(dbtest.Env)
+	if base == "" {
+		t.Skip("PERSONA_TEST_DATABASE_URL not set")
+	}
+	template, err := pgOkrTemplate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, err := dbtest.Copy(t.Context(), base, template)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := dbtest.Return(dbtest.ForTest(context.Background(), t.Name()), base, u); err != nil {
+			t.Logf("dbtest: database not reused: %v", err)
+		}
+	})
+	d, err := db.Open(t.Context(), u, db.ManagerSet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(d.Close)
+	return d
+}
 
 // pgOkrSpaceRecords binds the kernel record engine to the task-workspace
 // module space, exactly as the manager host does for a loaded module.
@@ -450,7 +495,7 @@ type pgOkrEnv struct {
 
 func newPgOkrEnv(t *testing.T, name string) *pgOkrEnv {
 	t.Helper()
-	database := healthDB(t)
+	database := pgOkrDB(t)
 
 	direction := "pg-" + name
 	tenure := "term"
