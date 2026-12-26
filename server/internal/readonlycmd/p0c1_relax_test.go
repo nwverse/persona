@@ -85,6 +85,11 @@ func TestP0C1StaticRelaxationAndRedlines(t *testing.T) {
 		"wc -l docs/*.md",
 		"go list ./...",
 		"go list -json ./...",
+		"go list -export=false ./...",
+		"go list --export=false ./...",
+		"go list -json=ImportPath,Dir ./...",
+		"go list --json=ImportPath,Dir ./...",
+		"go list --deps -mod=readonly ./...",
 		`jq 'if .a > 1 then .a + 1 else 0 end' data.json`,
 		`jq '.. | objects' data.json`,
 		`jq '"\(.id): \(.name)"' data.json`,
@@ -136,6 +141,14 @@ func TestP0C1StaticRelaxationAndRedlines(t *testing.T) {
 		`awk '{print $1 | "sh"}' app.log`,
 		`awk '{print ENVIRON["HOME"]}' app.log`,
 		`go list -toolexec=sh ./...`,
+		`go list -export ./...`,
+		`go list -export=true ./...`,
+		`go list --export=true ./...`,
+		`go list -json= ./...`,
+		`go list -json=Dir, ./...`,
+		`go list -json=../bad ./...`,
+		`go list ---json ./...`,
+		`go list -export=false .env`,
 	}
 	for _, cmd := range redlineDenied {
 		if v := evalStatic(cmd); v.Allowed {
