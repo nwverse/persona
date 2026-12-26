@@ -278,8 +278,8 @@ describe("OverviewDigest", () => {
     expect(host.querySelector('[data-testid="digest-charts"]')).toBeNull();
   });
 
-  it("keeps ranked items when a legacy category digest contains only Ungrouped", async () => {
-    fetchMock.mockResolvedValue({ ...fixture, clusters: [{ key: "ungrouped", total: 3, open: 1 }] });
+  it("keeps ranked items when all axes are ungrouped", async () => {
+    fetchMock.mockResolvedValue({ ...ungrouped, top_n: fixture.top_n });
     act(() => root.render(<OverviewDigest />));
     await flush();
     expect(host.querySelector('[data-digest-item="todo_ask_1"]')).not.toBeNull();
@@ -288,9 +288,9 @@ describe("OverviewDigest", () => {
     expect(host.querySelector('[data-testid="digest-charts"]')).toBeNull();
   });
 
-  it("keeps a single named project reachable when categories are ungrouped", async () => {
+  it.each([true, undefined])("keeps a single named project reachable with ungrouped categories (has_named_clusters=%s)", async (hint) => {
     fetchMock.mockImplementation(async (axis: string) => ({
-      ...ungrouped, axis, has_named_clusters: true,
+      ...ungrouped, axis, has_named_clusters: hint,
       clusters: axis === "project" ? [{ key: "garden", label: "Garden", total: 1, open: 1 }] : ungrouped.clusters,
     }));
     act(() => root.render(<OverviewDigest />));
