@@ -76,6 +76,26 @@ it("charges only requested parts, once per part, with individual and aggregate l
   await expect(aggregate.file("notes.txt")!.async("string")).rejects.toThrow();
 });
 
+it("refunds aggregate budget when a deflated entry fails inflation", async () => {
+  const { readDocumentZip } = await import("./document-archive");
+  const { DocumentPreviewLimit } = await import("./document-preview-limits");
+  const zip = new JSZip();
+  zip.file("bad.txt", "12345678", { createFolders: false, compression: "DEFLATE" });
+  zip.file("good.txt", "abcdefgh", { createFolders: false, compression: "STORE" });
+  const bytes = await zip.generateAsync({ type: "arraybuffer" });
+  const view = new DataView(bytes);
+  const start = 30 + view.getUint16(26, true) + view.getUint16(28, true);
+  new Uint8Array(bytes, start, 2).set([0xff, 0xff]);
+
+  const archive = await readDocumentZip(bytes, new AbortController().signal, {
+    entries: 10,
+    partBytes: 8,
+    totalBytes: 8,
+  });
+  await expect(archive.file("bad.txt")!.async("string")).rejects.toThrow(DocumentPreviewLimit);
+  await expect(archive.file("good.txt")!.async("string")).resolves.toBe("abcdefgh");
+});
+
 it("accounts for cells across sheets before CSV conversion", () => {
   const sheet = XLSX.utils.aoa_to_sheet([["Team", "Total"], ["West", 12]]);
   const book = { SheetNames: ["May", "June"], Sheets: { May: sheet, June: sheet } };
