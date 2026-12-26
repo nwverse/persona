@@ -227,7 +227,7 @@ func TestTheUsageGetsWhatIsLeftOfACheck(t *testing.T) {
 				if spent, checking := platform.ExtraLeft(check); !checking || spent != extra {
 					t.Fatal(spent, checking)
 				}
-				time.Sleep(extra - left) // the questions before
+				<-time.After(extra - left) // the questions before
 				for _, want := range []time.Duration{left, 0} {
 					start := time.Now()
 					if read(c, check); time.Since(start) != want {
@@ -237,7 +237,7 @@ func TestTheUsageGetsWhatIsLeftOfACheck(t *testing.T) {
 				if name == "which accounts of Antigravity there are" && (!platform.Owed(check) || len(platform.Unanswered(check)) > 0) {
 					t.Errorf("owed %t, unanswered %v", platform.Owed(check), platform.Unanswered(check))
 				}
-				time.Sleep(time.Minute) // the question ends behind
+				<-time.After(time.Minute) // the question ends behind
 			})
 		})
 	}
@@ -378,7 +378,7 @@ func TestACheckGoesOnWithout(t *testing.T) {
 				var q platform.Questions
 				check := platform.WithQuestions(t.Context(), &q, time.Minute, extra)
 				platform.ExtraLeft(check)
-				time.Sleep(extra - left) // the questions before
+				<-time.After(extra - left) // the questions before
 				start := time.Now()
 				tc.read(t, c, check)
 				if took := time.Since(start); took > left {
@@ -387,7 +387,7 @@ func TestACheckGoesOnWithout(t *testing.T) {
 				if silent := platform.Unanswered(check); len(silent) > 0 || platform.Owed(check) != tc.settle {
 					t.Errorf("unanswered %v, owed %t", silent, platform.Owed(check))
 				}
-				time.Sleep(time.Minute) // what was asked ends behind
+				<-time.After(time.Minute) // what was asked ends behind
 				if h.hangs = false; tc.after != nil {
 					tc.after(t, c)
 				}

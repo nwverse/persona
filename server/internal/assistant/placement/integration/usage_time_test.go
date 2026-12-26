@@ -241,7 +241,7 @@ func TestAStartKnowsTheUsage(t *testing.T) {
 				return tasks[0].Error
 			}
 			for deadline := time.Now().Add(20 * time.Second); len(hub.started()) == 0 && said() == "" && time.Now().Before(deadline); {
-				time.Sleep(50 * time.Millisecond)
+				<-time.After(50 * time.Millisecond)
 			}
 			if got := hub.started(); fmt.Sprint(got) != fmt.Sprint(tc.want) || !strings.Contains(said(), tc.says) {
 				t.Errorf("started %v, want %v; the task says %q", got, tc.want, said())
