@@ -707,12 +707,16 @@ struct ProviderWizard: View {
         } action: { pickPreset(p.id, from: .pick) }
     }
 
+    private func toggleExpanded(_ id: String) {
+        openPresetGroup = openPresetGroup == id ? nil : id
+    }
+
     /// A provider group: one row, then its variants as a second step when opened.
     private func presetGroupRow(_ g: LauncherPresetGroup) -> some View {
         let open = openPresetGroup == g.id
         return VStack(alignment: .leading, spacing: 0) {
             Button {
-                openPresetGroup = open ? nil : g.id
+                toggleExpanded(g.id)
             } label: {
                 HStack(spacing: Theme.Space.m) {
                     ThemedIcon(Theme.Icon.ai).foregroundStyle(Theme.accent)

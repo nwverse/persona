@@ -52,23 +52,23 @@ export type PresetPickEntry =
 
 /** One entry per provider group, at its first preset's place; ungrouped presets and groups of one stay one row each. */
 export function presetPickEntries(presets: LauncherPreset[]): PresetPickEntry[] {
-  const out: PresetPickEntry[] = [];
+  const result: PresetPickEntry[] = [];
   const groups = new Map<string, Extract<PresetPickEntry, { kind: "group" }>>();
   for (const p of presets) {
     const id = p.group?.trim();
     if (!id) {
-      out.push({ kind: "preset", key: p.id, preset: p });
+      result.push({ kind: "preset", key: p.id, preset: p });
       continue;
     }
     let group = groups.get(id);
     if (!group) {
       group = { kind: "group", key: id, title: p.group_name?.trim() || id, description: p.group_description?.trim() || undefined, presets: [] };
       groups.set(id, group);
-      out.push(group);
+      result.push(group);
     }
     group.presets.push(p);
   }
-  return out.flatMap((e) => (e.kind === "group" && e.presets.length === 1 ? [{ kind: "preset" as const, key: e.presets[0]!.id, preset: e.presets[0]! }] : [e]));
+  return result.flatMap((e) => (e.kind === "group" && e.presets.length === 1 ? [{ kind: "preset" as const, key: e.presets[0]!.id, preset: e.presets[0]! }] : [e]));
 }
 
 /** "Where do I get a key?"'s link: the preset's signup page when it is a web address, else "". */
