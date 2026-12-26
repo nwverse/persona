@@ -862,6 +862,35 @@ describe("TaskOutcomesSection primary-model comparison", () => {
     expect(host.querySelectorAll("[data-task-row]")).toHaveLength(3);
   });
 
+  it("connects the project, sort, search and original task controls", async () => {
+    const fixture = modelFixture();
+    hub.fixture = { ...fixture, tasks: fixture.tasks.map((task, i) => ({ ...task, project_name: i === 2 ? "Docs" : "Web" })) };
+    await show(<TaskOutcomesSection range={2} />);
+    const change = async (suffix: string, value: string) => {
+      const select = host.querySelector<HTMLSelectElement>(`select[data-ui-placement$=".${suffix}"]`)!;
+      await act(async () => {
+        select.value = value;
+        select.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+    };
+    await change("sort", "rework");
+    expect(host.querySelector("[data-model-compare-row]")?.getAttribute("data-model-compare-row")).toBe("model-alpha");
+    await change("order", "time");
+    expect(host.querySelector("[data-task-row]")?.getAttribute("data-task-row")).toBe("t_a2");
+    await change("project", "name:Web");
+    expect(host.querySelectorAll("[data-model-compare-row]")).toHaveLength(1);
+    expect(host.querySelectorAll("[data-task-row]")).toHaveLength(2);
+    const input = host.querySelector<HTMLInputElement>('input[type="search"]')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "no match");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(host.querySelector("[data-task-row]")).toBeNull();
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-ui-placement$=".reset"]')!.click());
+    await act(async () => host.querySelector<HTMLButtonElement>("[data-task-row=t_a2]")!.click());
+    expect(document.querySelector<HTMLAnchorElement>('[role="dialog"] a')?.href).toMatch(/\/todos\/t_a2$/);
+  });
+
   it("links a dynamic headline to reworked tasks and excludes pending usage", async () => {
     const [first, second, other] = modelFixture().tasks;
     hub.fixture = { ...OUTCOMES_FIXTURE, tasks: [

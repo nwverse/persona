@@ -156,7 +156,7 @@ function ModelRow({ row, max, phone, selected, onPick, pending, showUsage }: {
   const projected = projectTaskOutcomes(publicPlacements, phone ? "compact" : "regular");
   const model = outcomeModelLabel(row.model);
   const net = (
-    <span className="flex min-w-0 items-center justify-end gap-2">
+    <span className="flex min-w-0 items-center justify-end gap-2" title={showUsage ? t("dispatch.review.hot") + " · " + formatTokens(row.reworkTokens) : undefined}>
       {showUsage && max > 0 && (
         <span className="flex min-w-0 flex-1" aria-hidden="true">
           <span className="flex h-2 justify-end overflow-hidden rounded-full bg-accent" style={{ width: pctWidth(row.netTokens, max) }}>
@@ -194,7 +194,7 @@ function ModelRow({ row, max, phone, selected, onPick, pending, showUsage }: {
   const style = "block w-full px-3 py-2.5 text-label text-ink tabular-nums";
   return projected.modelVisible ? (
     <button type="button" data-ui-placement={TASK_OUTCOMES_MODEL} data-model-compare-row={row.model}
-      className={cx(style, selected ? "bg-accent-tint" : "hover:bg-hover")} aria-pressed={selected}
+      title={t("dispatch.review.drill", { model })} className={cx(style, selected ? "bg-accent-tint" : "hover:bg-hover")} aria-pressed={selected}
       onClick={() => onPick(selected ? "" : row.model)}>
       {contents}
     </button>
@@ -218,7 +218,6 @@ function sortedModels(summaries: PrimaryModelSummary[], key: string) {
   return [...summaries].sort((a, b) => value(b) - value(a));
 }
 
-
 function reviewSummary(groups: PrimaryModelSummary[], pending: boolean, showUsage: boolean) {
   const net = groups.reduce((sum, group) => sum + group.netTokens, 0);
   const reworked = groups.reduce((sum, group) => sum + group.reworkTokens, 0);
@@ -234,9 +233,8 @@ function reviewSummary(groups: PrimaryModelSummary[], pending: boolean, showUsag
     : small ? t("dispatch.review.few", { n })
     : showUsage && net ? t("dispatch.review.headline", { n, share: pct(reworked / net) })
     : t("dispatch.review.single", { n });
-  return { net, reworked, n, judged, passed, small, lead, headline };
+  return { net, n, judged, passed, small, lead, headline };
 }
-
 
 function ReconcileStrip({ data }: { data: TaskOutcomesResponse }) {
   const state = reconciliationState(data);
@@ -371,7 +369,7 @@ function OutcomeRow({ task, phone, onOpen, showUsage }: { showUsage: boolean; ta
         </span>
         {evidence && <span className="mt-1 block">{evidence}</span>}
       </span>
-      <span className="truncate text-label text-ink-2">{result}</span>
+      <span className="wrap-anywhere text-label text-ink-2">{result}</span>
       <span className="text-right text-label text-ink-2 tabular-nums" title={showUsage ? netTip : undefined}>{showUsage ? formatTokens(netTokens) : "—"}</span>
       <span className="text-right text-label text-ink-3 tabular-nums">{durationText(task.durationSeconds)}</span>
       {projected.openDetailVisible
@@ -493,13 +491,13 @@ export function TaskOutcomesSection({ range }: { range: number }) {
   const list = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (!projected.searchVisible) setSearch("");
-    if (!projected.modelVisible && !projected.focusVisible) setModel("");
+    if (!projected.modelVisible && !(projected.focusVisible && projected.resetVisible)) setModel("");
     if ((!projected.filterUpgradedVisible && filter === "upgraded") ||
       (!projected.filterUnknownVisible && filter === "unknown") ||
-      (!projected.reworkVisible && !projected.focusVisible && filter === "rework")) setFilter("all");
+      (!projected.reworkVisible && !(projected.focusVisible && projected.resetVisible) && filter === "rework")) setFilter("all");
     if (!projected.openDetailVisible) closeDetail();
   }, [projected.searchVisible, projected.modelVisible, projected.focusVisible, projected.filterUpgradedVisible,
-    projected.filterUnknownVisible, projected.reworkVisible, projected.openDetailVisible, filter, closeDetail]);
+    projected.filterUnknownVisible, projected.reworkVisible, projected.resetVisible, projected.openDetailVisible, filter, closeDetail]);
   const clearFilters = useCallback(() => {
     setModel("");
     setSearch("");
@@ -523,7 +521,14 @@ export function TaskOutcomesSection({ range }: { range: number }) {
   }, [days, clearFilters]);
   useEffect(() => setLimit(TASK_LIST_PREVIEW), [filter, search, order]);
   const all = useMemo(() => data ? [...data.tasks, ...data.openTasks] : [], [data]);
-  const projects = useMemo(() => new Map(all.map(task => [projectId(task), { id: projectId(task), name: task.projectName || task.projectKey || t("dispatch.review.none") }])), [all]);
+  const projects = useMemo(() => {
+    const options = new Map<string, { id: string; name: string }>();
+    for (const task of all) {
+      const id = projectId(task);
+      options.set(id, { id, name: task.projectName || task.projectKey || t("dispatch.review.none") });
+    }
+    return Array.from(options.values());
+  }, [all]);
   const types = Array.from(new Set(all.map(task => task.taskType)));
   const visibleTasks = useMemo(() => all.filter(task =>
     (!projected.projectVisible || !project || projectId(task) === project) &&
@@ -534,6 +539,7 @@ export function TaskOutcomesSection({ range }: { range: number }) {
   const open = useMemo(() => visibleTasks.filter((x) => x.status === "open"), [visibleTasks]);
   const isOpen = projected.filterOpenVisible && pending;
   const cohort = isOpen ? open : delivered;
+  const median = useMemo(() => medianSeconds(cohort.map(task => task.durationSeconds ?? 0)), [cohort]);
   const groups = useMemo(() => summarizeByPrimaryModel(cohort), [cohort]);
   const selected = groups.find(g => g.model === model);
   const showUsage = reconciliationState(data).ok;
@@ -551,9 +557,9 @@ export function TaskOutcomesSection({ range }: { range: number }) {
   }, [cohort, selected, filter, activeOrder, search, showUsage]);
   const toggleExpanded = () => setLimit(v => v >= tasks.length ? TASK_LIST_PREVIEW : v + TASK_LIST_PREVIEW);
   const [sort, setSort] = useState("net");
-  const key = !projected.sortVisible || (isOpen && sort === "first") || (!showUsage && sort === "net")
+  const modelOrder = !projected.sortVisible || (isOpen && sort === "first") || (!showUsage && sort === "net")
     ? (showUsage ? "net" : "tasks") : sort;
-  const sorted = useMemo(() => sortedModels(groups, key), [groups, key]);
+  const sorted = useMemo(() => sortedModels(groups, modelOrder), [groups, modelOrder]);
   const { net, n, judged, passed, small, lead, headline } = reviewSummary(groups, isOpen, showUsage);
   const rates = data?.rates;
   const route = rates?.routeFulfillmentRate;
@@ -579,11 +585,11 @@ export function TaskOutcomesSection({ range }: { range: number }) {
               {types.map(ty => <option key={ty} value={ty}>{taskTypeLabel(ty)}</option>)}
             </select>
           )}
-          {projected.projectVisible && projects.size > 1 && (
+          {projected.projectVisible && projects.length > 1 && (
             <select data-ui-placement={TASK_OUTCOMES_PROJECT} aria-label={t("dispatch.detail.project")}
               value={project} className={cx(selectClass, "max-w-48")} onChange={e => { setProject(e.target.value); clearFilters(); }}>
               <option value="">{t("dispatch.review.projects")}</option>
-              {Array.from(projects.values()).map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
+              {projects.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
             </select>
           )}
           {projected.filterOpenVisible && (
@@ -607,7 +613,7 @@ export function TaskOutcomesSection({ range }: { range: number }) {
           {!showUsage && (data.reconciliation ? <ReconcileStrip data={data} /> : <p className="text-meta text-ink-2">{t("dispatch.tasks.rate_na")}</p>)}
           {cohort.length ? <>
             <div className="rounded-card bg-surface px-4 py-3 shadow-card">
-              <h3 className="text-base font-semibold text-ink" data-outcome-headline>{headline}</h3>
+              <h3 className="text-base font-semibold text-ink" aria-live="polite" data-outcome-headline>{headline}</h3>
               {!isOpen && n > 0 && showUsage && <p className="mt-1 text-meta text-ink-2">
                 {lead && t("dispatch.review.lead", { model: outcomeModelLabel(lead.model), n: lead.reworkTasks, net: formatTokens(lead.reworkTokens) })}
                 {" "}{t("dispatch.review.whole")}
@@ -616,7 +622,7 @@ export function TaskOutcomesSection({ range }: { range: number }) {
               <div className="mt-3 flex flex-wrap items-center gap-x-5 gap-y-2 border-t border-line pt-2 text-label text-ink-2 tabular-nums">
                 {showUsage && <span>{t("dispatch.review.net")} <b className="text-ink">{formatTokens(net)}</b></span>}
                 {!isOpen && <span>{t("dispatch.metric.first_pass")} <b className="text-ink">{small ? t("dispatch.sample.small") : pct(passed / judged)}</b> {passed} / {judged}</span>}
-                <span>{t("dispatch.review.median")} <b className="text-ink">{durationText(medianSeconds(cohort.map(t => t.durationSeconds ?? 0)))}</b></span>
+                <span>{t("dispatch.review.median")} <b className="text-ink">{durationText(median)}</b></span>
                 {n > 0 && !isOpen && projected.resetVisible && projected.focusVisible && (
                   <button type="button" data-ui-placement={TASK_OUTCOMES_FOCUS} className="ml-auto text-accent-ink"
                     onClick={() => drill(lead?.model ?? "", true)}>{t("dispatch.review.focus")} →</button>
@@ -632,7 +638,7 @@ export function TaskOutcomesSection({ range }: { range: number }) {
                 </div>}
                 {projected.sortVisible && (
                   <select data-ui-placement={TASK_OUTCOMES_SORT} className={selectClass} aria-label={t("dispatch.review.modelsort")}
-                    value={key} onChange={e => setSort(e.target.value)}>
+                    value={modelOrder} onChange={e => setSort(e.target.value)}>
                     {showUsage && <option value="net">{t("dispatch.compare.col_net")} ↓</option>}
                     <option value="tasks">{t("dispatch.compare.col_tasks")} ↓</option>
                     {!isOpen && <option value="first">{t("dispatch.compare.col_first_pass")} ↓</option>}
