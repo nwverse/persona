@@ -29,6 +29,7 @@ import {
   uIPlacementRegionID,
   uIPlacementScope,
   type UIPlacementIndent,
+  type UIPlacementOwnerRef,
   type UIPlacementPlan,
   type UIPlacementPresetID,
   type UIPlacementScope,
@@ -63,6 +64,7 @@ import {
   buildResetRegionOps,
   buildSetIndentOp,
   buildSetVariantOp,
+  filterWorkbenchServerPlan,
   targetRegionIdForEntry,
   type ComposerDestination,
   type ResolvedSavedPromptPlacement,
@@ -627,15 +629,52 @@ export function useWorkbenchController(props: InterfaceLayoutPageProps = {}) {
     serverPresetRefreshSeq,
   ]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  const samePlacementOwner = (a: UIPlacementOwnerRef | undefined, b: UIPlacementOwnerRef | undefined): boolean =>
+    Boolean(a && b && a.kind === b.kind && a.hub_scope === b.hub_scope && a.manager_id === b.manager_id);
+
+  // Derived scope/owner-matched & workbench-filtered server plans: clears immediately when scope or owner
+  // switches (so another device's plan can never display or submit, and loadError renders on failure),
+  // while keeping the previous plan within the same scope/owner during revision refreshes to avoid flicker.
+  const activeServerRecPlan = useMemo(() => {
+    if (
+      !useServerPlan ||
+      !serverPlanScopeSupported ||
+      !serverRecPlan ||
+      !snapshot ||
+      serverRecPlan.scope !== effectiveScope ||
+      !samePlacementOwner(serverRecPlan.owner, snapshot.layout.owner)
+    ) {
+      return null;
+    }
+    return filterWorkbenchServerPlan(serverRecPlan, regionsById, layout.isEntryAvailable);
+  }, [effectiveScope, layout.isEntryAvailable, regionsById, serverPlanScopeSupported, serverRecPlan, snapshot, useServerPlan]);
+
+  const activeServerPresetPlan = useMemo(() => {
+    if (
+      !useServerPlan ||
+      !serverPlanScopeSupported ||
+      !pendingPresetId ||
+      !serverPresetPlan ||
+      !snapshot ||
+      serverPresetPlan.scope !== effectiveScope ||
+      serverPresetPlan.source.kind !== "preset" ||
+      serverPresetPlan.source.preset_id !== pendingPresetId ||
+      !samePlacementOwner(serverPresetPlan.owner, snapshot.layout.owner)
+    ) {
+      return null;
+    }
+    return filterWorkbenchServerPlan(serverPresetPlan, regionsById, layout.isEntryAvailable);
+  }, [effectiveScope, layout.isEntryAvailable, pendingPresetId, regionsById, serverPlanScopeSupported, serverPresetPlan, snapshot, useServerPlan]);
+
   const serverRegionSummaries = useMemo(() => {
     const map = new Map<
       string,
       { totalChanges: number; safeCount: number; overrideCount: number; dormantCount: number; plan: UIPlacementPlan }
     >();
-    if (!useServerPlan || !serverRecPlan) return map;
-    const regionIds = new Set<string>(serverRecPlan.changes.map((c) => c.region_id));
+    if (!activeServerRecPlan) return map;
+    const regionIds = new Set<string>(activeServerRecPlan.changes.map((c) => c.region_id));
     for (const rawId of regionIds) {
-      const regionPlan = filterPlanByRegion(serverRecPlan, uIPlacementRegionID(rawId));
+      const regionPlan = filterPlanByRegion(activeServerRecPlan, uIPlacementRegionID(rawId));
       const safeCount = regionPlan.changes.filter(isPlanChangeDefaultSelected).length;
       const overrideCount = regionPlan.changes.filter((c) => c.state === "overrides").length;
       const dormantCount = regionPlan.changes.filter((c) => c.state === "dormant").length;
@@ -648,11 +687,11 @@ export function useWorkbenchController(props: InterfaceLayoutPageProps = {}) {
       });
     }
     return map;
-  }, [serverRecPlan, useServerPlan]);
+  }, [activeServerRecPlan]);
 
   const serverOverallSummary = useMemo(() => {
-    if (!useServerPlan || !serverRecPlan) return null;
-    const allItems = allPlanChangeItems(serverRecPlan);
+    if (!activeServerRecPlan) return null;
+    const allItems = allPlanChangeItems(activeServerRecPlan);
     const safeCount = allItems.filter(isPlanChangeDefaultSelected).length;
     const overrideCount = allItems.filter((c) => c.state === "overrides").length;
     const dormantCount = allItems.filter((c) => c.state === "dormant").length;
@@ -661,11 +700,11 @@ export function useWorkbenchController(props: InterfaceLayoutPageProps = {}) {
       safeCount,
       overrideCount,
       dormantCount,
-      regionCount: serverRegionSummaries.size + ((serverRecPlan.timeline_changes?.length ?? 0) > 0 ? 1 : 0),
+      regionCount: serverRegionSummaries.size + ((activeServerRecPlan.timeline_changes?.length ?? 0) > 0 ? 1 : 0),
       digest: snapshot?.recommendation.digest ?? "",
-      scope: serverRecPlan.scope,
+      scope: activeServerRecPlan.scope,
     };
-  }, [serverRecPlan, serverRegionSummaries.size, snapshot?.recommendation.digest, useServerPlan]);
+  }, [activeServerRecPlan, serverRegionSummaries.size, snapshot?.recommendation.digest]);
 
   const overallAdoptionPlan = useMemo<OverallAdoptionPlan>(() => {
     if (useServerPlan) {
@@ -1337,7 +1376,7 @@ export function useWorkbenchController(props: InterfaceLayoutPageProps = {}) {
     overallAdoption: {
       useServerPlan,
       plan: overallAdoptionPlan,
-      serverPlan: serverRecPlan,
+      serverPlan: activeServerRecPlan,
       serverSummary: serverOverallSummary,
       loading: serverRecPlanLoading,
       loadError: serverRecPlanError,
@@ -1357,7 +1396,7 @@ export function useWorkbenchController(props: InterfaceLayoutPageProps = {}) {
       available: presetAvailable,
       open: pendingPresetId !== null && presetAvailable,
       plan: compactFocusPlan,
-      serverPlan: serverPresetPlan,
+      serverPlan: activeServerPresetPlan,
       loading: serverPresetLoading,
       loadError: serverPresetError,
       conflictNotice: presetConflictNotice,

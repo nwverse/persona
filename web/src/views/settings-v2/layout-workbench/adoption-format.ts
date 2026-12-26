@@ -100,10 +100,12 @@ function formatOrderList(
   order: readonly UIPlacementID[],
   catalogById: ReadonlyMap<string, WorkbenchItemDef>,
 ): string {
-  const labels = order.map((id) => {
+  const labels: string[] = [];
+  for (const id of order) {
     const def = catalogById.get(id);
-    return def ? t(def.titleKey) : id;
-  });
+    if (def) labels.push(t(def.titleKey));
+  }
+  if (!labels.length) return t("settings-ui-layout.copy_diff_value_default");
   if (labels.length <= 3) return labels.join(" · ");
   return t("settings-ui-layout.plan_order_summary", {
     items: labels.slice(0, 3).join(" · "),

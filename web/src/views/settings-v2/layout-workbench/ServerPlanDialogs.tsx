@@ -12,8 +12,7 @@ import type { UIPlacementPlan, UIPlacementScope } from "../../../lib/ui-placemen
 import { Icon } from "../../../ui/icons";
 import { useModalBackground } from "../../../ui/modal-background";
 import { useEscapeClose, useModalFocus } from "../../../ui/overlay";
-import type { WorkbenchItemDef } from "../interface-layout-catalog";
-import type { ResolvedWorkbenchRegion } from "../interface-layout-model";
+import { workbenchCatalogItemsById, type ResolvedWorkbenchRegion } from "../interface-layout-model";
 import {
   groupServerPlanByRegion,
   orderServerTimelineChanges,
@@ -55,10 +54,13 @@ export function ServerRegionAdoptionDialog({
     setSelected(defaultSelectedPlanKeys(serverPlan));
   }, [planKey]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const catalogById = useMemo(
-    () => new Map<string, WorkbenchItemDef>(resolved.region.items.map((item) => [item.id as string, item])),
-    [resolved.region.items],
-  );
+  const catalogById = useMemo(() => {
+    const byId = workbenchCatalogItemsById(resolved.region.id);
+    for (const item of resolved.region.items) {
+      if (!byId.has(item.id)) byId.set(item.id, item);
+    }
+    return byId;
+  }, [resolved.region.id, resolved.region.items]);
 
   const confirmToggle = (key: string) => {
     setSelected((prev) => {
@@ -553,6 +555,7 @@ export interface ServerPresetApplyDialogProps {
   serverPlan: UIPlacementPlan | null;
   loading?: boolean;
   loadError?: string | null;
+  regionsById?: ReadonlyMap<string, ResolvedWorkbenchRegion>;
   scope?: UIPlacementScope;
   presetId?: string;
   canWrite: boolean;
@@ -567,6 +570,7 @@ export function ServerPresetApplyDialog({
   serverPlan,
   loading = false,
   loadError = null,
+  regionsById,
   scope,
   presetId,
   canWrite,
@@ -593,8 +597,8 @@ export function ServerPresetApplyDialog({
   }, [serverPlanKey]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const serverGroupedChanges = useMemo(
-    () => (serverPlan ? groupServerPlanByRegion(serverPlan) : []),
-    [serverPlan],
+    () => (serverPlan ? groupServerPlanByRegion(serverPlan, regionsById) : []),
+    [regionsById, serverPlan],
   );
   const serverTimelineGroup = useMemo(
     () => orderServerTimelineChanges(serverPlan?.timeline_changes),

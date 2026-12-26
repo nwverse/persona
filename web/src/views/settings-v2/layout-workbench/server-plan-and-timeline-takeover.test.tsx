@@ -19,10 +19,13 @@ vi.hoisted(() => {
   })) as typeof window.matchMedia;
 });
 
+import { registerModule, resetModulesForTest } from "../../../core/module-host";
+import { forgetModuleSwitches } from "../../../core/module-switch";
 import { initI18n, t } from "../../../i18n";
 import { setPairedToken } from "../../../lib/api";
 import { UI_PLACEMENTS_FEATURE } from "../../../lib/early-contract";
 import { chooseManager, setRosterDefault } from "../../../lib/manager-choice";
+import { setRoster } from "../../../lib/managers";
 import { connect, reset } from "../../../lib/store";
 import {
   fetchPublicUIPlacementPlan,
@@ -46,6 +49,7 @@ import {
   UIPLACEMENT_TIMELINE_STYLES,
   uIPlacementID,
   uIPlacementManagerID,
+  uIPlacementPresetID,
   uIPlacementRegionID,
   uIPlacementRevision,
   uIPlacementScope,
@@ -284,6 +288,9 @@ describe("server-driven plan UI, error handling, and timeline takeover (#42204 /
     act(() => root.unmount());
     host.remove();
     reset();
+    setRoster(null);
+    resetModulesForTest();
+    forgetModuleSwitches();
     vi.unstubAllGlobals();
     await initI18n("zh-Hans");
   });
@@ -498,7 +505,6 @@ describe("server-driven plan UI, error handling, and timeline takeover (#42204 /
         scope: "web:regular",
         source: { kind: "recommendation" },
         selected: [
-          "core/agents.history-actions:core/agents.history-new:binding",
           "core/agents.history-actions:core/agents.history-filter:visibility",
           "core/composer.actions:core/composer.model:entry_variant",
           "core/agents.history-actions::order",
@@ -833,10 +839,11 @@ describe("server-driven plan UI, error handling, and timeline takeover (#42204 /
     );
 
     // Overall notice sits inside the fixed toolbar notice slot, not above the canvas.
+    // Unknown fixture entry core/agents.history-new is filtered out before counting.
     const toolbar = host.querySelector('[data-testid="uil-topbar-row-primary"]')!;
     const notice = host.querySelector<HTMLElement>('[data-testid="uil-overall-adopt-banner"]')!;
     expect(toolbar.contains(notice)).toBe(true);
-    expect(notice.dataset.overallAdoptTotal).toBe(String(recPlan.changes.length));
+    expect(notice.dataset.overallAdoptTotal).toBe(String(recPlan.changes.length - 1));
 
     // Per-region adopt trigger sits in the fixed region header, not inside the region list body.
     const regionTrigger = host.querySelector<HTMLButtonElement>(
@@ -858,6 +865,624 @@ describe("server-driven plan UI, error handling, and timeline takeover (#42204 /
     await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="uil-tools-trigger"]')!.click());
     await flush();
     expect(host.querySelector('[data-testid="uil-preset-trigger"]')).toBeNull();
+  });
+
+  it("filters unknown regions, controls, order IDs, and timeline classes from real server plans without leaking raw IDs or submitting them", async () => {
+    registerModule({
+      id: "voice",
+      feature: "module:voice",
+      title: () => "Voice",
+      description: () => "",
+      load: async () => ({}),
+    });
+    const webRegularExcerpt: UIPlacementPlan = {
+      owner: OWNER,
+      revision: uIPlacementRevision("r-filter-1"),
+      scope: uIPlacementScope("web:regular"),
+      source: { kind: "recommendation" },
+      plan_digest: "plan-filter-web-1",
+      changes: [
+        // Known regions/controls from real server plan output:
+        {
+          key: "core/conversation.header::limit",
+          region_id: uIPlacementRegionID("core/conversation.header"),
+          leaf: "limit",
+          write_scope: uIPlacementScope("web:regular"),
+          target: { limit: 4 },
+          state: "update",
+        },
+        {
+          key: "core/composer.trailing-actions:module/voice/call:binding",
+          region_id: uIPlacementRegionID("core/composer.trailing-actions"),
+          id: uIPlacementID("module/voice/call"),
+          leaf: "binding",
+          write_scope: uIPlacementScope("web:regular"),
+          target: { visibility: "pinned" },
+          state: "new",
+        },
+        {
+          key: "core/tasks.detail-toolbar:core/tasks.split:binding",
+          region_id: uIPlacementRegionID("core/tasks.detail-toolbar"),
+          id: uIPlacementID("core/tasks.split"),
+          leaf: "binding",
+          write_scope: uIPlacementScope("web:regular"),
+          target: { visibility: "hidden" },
+          state: "new",
+        },
+        // Mixed order change: includes unknown ID alongside known items -> kept, unknown ID omitted from rendered label.
+        {
+          key: "core/agents.history-actions::order",
+          region_id: uIPlacementRegionID("core/agents.history-actions"),
+          leaf: "order",
+          write_scope: uIPlacementScope("web:regular"),
+          current: {
+            order: [
+              uIPlacementID("core/agents.history-filter"),
+              uIPlacementID("core/agents.unknown-order-item"),
+              uIPlacementID("core/agents.history-refresh"),
+            ],
+          },
+          target: {
+            order: [
+              uIPlacementID("core/agents.history-refresh"),
+              uIPlacementID("core/agents.unknown-order-item"),
+              uIPlacementID("core/agents.history-filter"),
+            ],
+          },
+          state: "update",
+        },
+        // Order change with zero recognized displayable controls -> filtered out completely.
+        {
+          key: "core/conversation.header::order",
+          region_id: uIPlacementRegionID("core/conversation.header"),
+          leaf: "order",
+          write_scope: uIPlacementScope("web:regular"),
+          target: { order: [uIPlacementID("core/conversation.unknown-only")] },
+          state: "update",
+        },
+        // Unknown regions from real server plan output (41 items in legacy empty-baseline upgrades, targeting hidden):
+        {
+          key: "core/conversation.header-actions:core/conversation.team:binding",
+          region_id: uIPlacementRegionID("core/conversation.header-actions"),
+          id: uIPlacementID("core/conversation.team"),
+          leaf: "binding",
+          write_scope: uIPlacementScope("web:regular"),
+          target: { visibility: "hidden" },
+          state: "new",
+        },
+        {
+          key: "core/conversation.header-overflow:core/conversation.mark-read:binding",
+          region_id: uIPlacementRegionID("core/conversation.header-overflow"),
+          id: uIPlacementID("core/conversation.mark-read"),
+          leaf: "binding",
+          write_scope: uIPlacementScope("web:regular"),
+          target: { visibility: "hidden" },
+          state: "new",
+        },
+      ],
+      timeline_changes: [
+        {
+          key: "timeline:unknown_future_class:position",
+          class_id: "unknown_future_class" as UIPlacementPlan["timeline_changes"] extends (infer T)[] | undefined
+            ? T extends { class_id: infer C }
+              ? C
+              : never
+            : never,
+          write_scope: uIPlacementScope("global"),
+          current: "outside",
+          target: "inside",
+          state: "new",
+        },
+      ],
+    };
+
+    const iosCompactExcerpt: UIPlacementPlan = {
+      owner: OWNER,
+      revision: uIPlacementRevision("r-filter-1"),
+      scope: uIPlacementScope("ios:compact"),
+      source: { kind: "recommendation" },
+      plan_digest: "plan-filter-ios-1",
+      changes: [
+        // Known in workbench catalog:
+        {
+          key: "core/conversation.header::limit",
+          region_id: uIPlacementRegionID("core/conversation.header"),
+          leaf: "limit",
+          write_scope: uIPlacementScope("ios:compact"),
+          target: { limit: 3 },
+          state: "update",
+        },
+        {
+          key: "core/composer.actions:module/voice/call:binding",
+          region_id: uIPlacementRegionID("core/composer.actions"),
+          id: uIPlacementID("module/voice/call"),
+          leaf: "binding",
+          write_scope: uIPlacementScope("ios:compact"),
+          target: { visibility: "pinned" },
+          state: "new",
+        },
+        {
+          key: "core/agents.row-menu:core/agents.row-pin:binding",
+          region_id: uIPlacementRegionID("core/agents.row-menu"),
+          id: uIPlacementID("core/agents.row-pin"),
+          leaf: "binding",
+          write_scope: uIPlacementScope("ios:compact"),
+          target: { visibility: "more" },
+          state: "new",
+        },
+        // Unknown mobile-only controls from real ios:compact server plan:
+        {
+          key: "core/message.footer:core/message.select-messages:binding",
+          region_id: uIPlacementRegionID("core/message.footer"),
+          id: uIPlacementID("core/message.select-messages"),
+          leaf: "binding",
+          write_scope: uIPlacementScope("ios:compact"),
+          target: { visibility: "more" },
+          state: "new",
+        },
+        {
+          key: "core/composer.actions:core/composer.camera:binding",
+          region_id: uIPlacementRegionID("core/composer.actions"),
+          id: uIPlacementID("core/composer.camera"),
+          leaf: "binding",
+          write_scope: uIPlacementScope("ios:compact"),
+          target: { visibility: "more" },
+          state: "new",
+        },
+        {
+          key: "core/composer.actions:module/glasses/photo:binding",
+          region_id: uIPlacementRegionID("core/composer.actions"),
+          id: uIPlacementID("module/glasses/photo"),
+          leaf: "binding",
+          write_scope: uIPlacementScope("ios:compact"),
+          target: { visibility: "more" },
+          state: "new",
+        },
+      ],
+    };
+
+    const unknownOnlyPlan: UIPlacementPlan = {
+      owner: OWNER,
+      revision: uIPlacementRevision("r-filter-2"),
+      scope: uIPlacementScope("web:regular"),
+      source: { kind: "recommendation" },
+      plan_digest: "plan-unknown-only",
+      changes: [
+        {
+          key: "core/conversation.header-actions:core/conversation.team:binding",
+          region_id: uIPlacementRegionID("core/conversation.header-actions"),
+          id: uIPlacementID("core/conversation.team"),
+          leaf: "binding",
+          write_scope: uIPlacementScope("web:regular"),
+          target: { visibility: "hidden" },
+          state: "new",
+        },
+      ],
+    };
+
+    let currentSnap = makeBaseSnapshot({ revision: "r-filter-1" });
+    let useUnknownOnly = false;
+    const patchCalls: UIPlacementPatch[] = [];
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string, init?: RequestInit) => {
+        const url = new URL(input, window.location.origin);
+        const method = init?.method ?? "GET";
+        if (url.pathname === "/api/v1/navigation/placements/plan") {
+          const scope = url.searchParams.get("scope");
+          if (scope === "ios:compact") return Response.json(iosCompactExcerpt);
+          return Response.json(useUnknownOnly ? unknownOnlyPlan : webRegularExcerpt);
+        }
+        if (url.pathname === "/api/v1/navigation/placements") {
+          if (method === "GET") return Response.json(currentSnap);
+          if (method === "PATCH") {
+            const patch = JSON.parse(String(init?.body)) as UIPlacementPatch;
+            patchCalls.push(patch);
+            return Response.json({ layout: currentSnap.layout });
+          }
+        }
+        return Response.json({});
+      }),
+    );
+
+    connect();
+    MockSocket.last.onopen?.();
+    MockSocket.last.push({
+      type: "hello",
+      features: [UI_PLACEMENTS_FEATURE, "ui_placements_entry_presentation_v1", "ui_placements_plan_v1"],
+      ui_placements_owner: OWNER,
+    });
+    await act(async () => root.render(<InterfaceLayoutPage />));
+    await vi.waitFor(() =>
+      expect(host.querySelector('[data-testid="uil-overall-adopt-banner"]')).not.toBeNull(),
+    );
+
+    // 1. web:regular excerpt: only the 4 recognized items count and display; zero raw core/ or module/ IDs.
+    expect(
+      host.querySelector<HTMLElement>('[data-testid="uil-overall-adopt-banner"]')?.dataset.overallAdoptTotal,
+    ).toBe("4");
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="uil-overall-adopt-trigger"]')!.click());
+    await flush();
+
+    const webDialog = document.querySelector<HTMLElement>('[data-testid="uil-overall-adopt-dialog"]')!;
+    expect(webDialog.textContent).not.toMatch(/\b(?:core|module)\//);
+    const webCheckboxes = [...webDialog.querySelectorAll<HTMLInputElement>("[data-overall-adopt-checkbox]")];
+    expect(webCheckboxes).toHaveLength(4);
+    expect(webCheckboxes.every((cb) => cb.checked)).toBe(true);
+
+    // Submitting apply_plan omits unknown regions, unknown-only order, and unknown timeline class;
+    // HTTP 200 with unchanged revision (server no-op) is accepted as saved (dialog closes, no error).
+    await act(async () => webDialog.querySelector<HTMLButtonElement>('[data-testid="uil-overall-adopt-confirm"]')!.click());
+    await vi.waitFor(() => expect(document.querySelector('[data-testid="uil-overall-adopt-dialog"]')).toBeNull());
+    expect(patchCalls).toHaveLength(1);
+    expect(patchCalls[0]!.operations[0]).toEqual({
+      op: "apply_plan",
+      revision: "r-filter-1",
+      plan_digest: "plan-filter-web-1",
+      scope: "web:regular",
+      source: { kind: "recommendation" },
+      selected: [
+        "core/conversation.header::limit",
+        "core/composer.trailing-actions:module/voice/call:binding",
+        "core/tasks.detail-toolbar:core/tasks.split:binding",
+        "core/agents.history-actions::order",
+      ],
+    });
+    expect(host.querySelector('[data-testid="uil-conflict-banner"]')).toBeNull();
+
+    // 2. Switch to ios:compact: only the 3 recognized items display and submit; zero raw core/ or module/ IDs.
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="uil-scope-trigger"]')!.click());
+    await flush();
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-scope-value="ios:compact"]')!.click());
+    await vi.waitFor(() =>
+      expect(
+        host.querySelector<HTMLElement>('[data-testid="uil-overall-adopt-banner"]')?.dataset.overallAdoptScope,
+      ).toBe("ios:compact"),
+    );
+    expect(
+      host.querySelector<HTMLElement>('[data-testid="uil-overall-adopt-banner"]')?.dataset.overallAdoptTotal,
+    ).toBe("3");
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="uil-overall-adopt-trigger"]')!.click());
+    await flush();
+
+    const iosDialog = document.querySelector<HTMLElement>('[data-testid="uil-overall-adopt-dialog"]')!;
+    expect(iosDialog.textContent).not.toMatch(/\b(?:core|module)\//);
+    await act(async () => iosDialog.querySelector<HTMLButtonElement>('[data-testid="uil-overall-adopt-confirm"]')!.click());
+    await vi.waitFor(() => expect(patchCalls).toHaveLength(2));
+    expect(patchCalls[1]!.operations[0]).toEqual({
+      op: "apply_plan",
+      revision: "r-filter-1",
+      plan_digest: "plan-filter-ios-1",
+      scope: "ios:compact",
+      source: { kind: "recommendation" },
+      selected: [
+        "core/conversation.header::limit",
+        "core/composer.actions:module/voice/call:binding",
+        "core/agents.row-menu:core/agents.row-pin:binding",
+      ],
+    });
+
+    // 3. When a plan has only unknown regions/controls, both overall banner and region triggers stay hidden.
+    useUnknownOnly = true;
+    currentSnap = makeBaseSnapshot({ revision: "r-filter-2" });
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="uil-scope-trigger"]')!.click());
+    await flush();
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-scope-value="web:regular"]')!.click());
+    await flush(12);
+    expect(host.querySelector('[data-testid="uil-overall-adopt-banner"]')).toBeNull();
+    expect(host.querySelector('[data-testid="uil-region-adopt-trigger"]')).toBeNull();
+  }, 30_000);
+
+  it("never shows another device's plan after switching scope, shows loadError when new scope fails, and keeps same-scope banner steady on revision refresh", async () => {
+    const webPlan: UIPlacementPlan = {
+      owner: OWNER,
+      revision: uIPlacementRevision("r-sw-1"),
+      scope: uIPlacementScope("web:regular"),
+      source: { kind: "recommendation" },
+      plan_digest: "plan-sw-web-1",
+      changes: [
+        {
+          key: "core/conversation.header::limit",
+          region_id: uIPlacementRegionID("core/conversation.header"),
+          leaf: "limit",
+          write_scope: uIPlacementScope("web:regular"),
+          target: { limit: 4 },
+          state: "update",
+        },
+      ],
+    };
+    const webPresetPlan: UIPlacementPlan = {
+      owner: OWNER,
+      revision: uIPlacementRevision("r-sw-1"),
+      scope: uIPlacementScope("web:regular"),
+      source: { kind: "preset", preset_id: uIPlacementPresetID("compact_focus") },
+      plan_digest: "plan-sw-preset-web-1",
+      changes: [
+        {
+          key: "core/conversation.header::limit",
+          region_id: uIPlacementRegionID("core/conversation.header"),
+          leaf: "limit",
+          write_scope: uIPlacementScope("web:regular"),
+          target: { limit: 3 },
+          state: "update",
+        },
+      ],
+    };
+
+    let currentSnap = makeBaseSnapshot({ revision: "r-sw-1", withPresets: true });
+    let holdWebRec = false;
+    const webRecGate: { release: (() => void) | null } = { release: null };
+    let holdIosRec = false;
+    const iosRecGate: { release: (() => void) | null } = { release: null };
+    let failIosPreset = false;
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string) => {
+        const url = new URL(input, window.location.origin);
+        if (url.pathname === "/api/v1/navigation/placements/plan") {
+          const scope = url.searchParams.get("scope");
+          const source = url.searchParams.get("source");
+          if (scope === "ios:compact" && source === "preset" && failIosPreset) {
+            return Response.json({ error: "unavailable" }, { status: 503 });
+          }
+          if (scope === "ios:compact" && source === "recommendation") {
+            if (holdIosRec) {
+              await new Promise<void>((resolve) => {
+                iosRecGate.release = resolve;
+              });
+            }
+            return Response.json({ error: "unavailable" }, { status: 503 });
+          }
+          if (scope === "web:regular" && source === "preset") {
+            return Response.json(webPresetPlan);
+          }
+          if (holdWebRec) {
+            await new Promise<void>((resolve) => {
+              webRecGate.release = resolve;
+            });
+          }
+          return Response.json({ ...webPlan, revision: currentSnap.layout.revision, plan_digest: `plan-${currentSnap.layout.revision}` });
+        }
+        if (url.pathname === "/api/v1/navigation/placements") {
+          return Response.json(currentSnap);
+        }
+        return Response.json({});
+      }),
+    );
+
+    connect();
+    MockSocket.last.onopen?.();
+    MockSocket.last.push({
+      type: "hello",
+      features: [UI_PLACEMENTS_FEATURE, "ui_placements_entry_presentation_v1", "ui_placements_plan_v1"],
+      ui_placements_owner: OWNER,
+    });
+    await act(async () => root.render(<InterfaceLayoutPage />));
+    await vi.waitFor(() =>
+      expect(host.querySelector('[data-testid="uil-overall-adopt-banner"]')).not.toBeNull(),
+    );
+
+    // 1. Same scope, revision changes while refreshed plan is in-flight -> banner stays visible without flickering.
+    holdWebRec = true;
+    currentSnap = makeBaseSnapshot({ revision: "r-sw-2", withPresets: true });
+    await act(async () => {
+      MockSocket.last.push({ type: "ui_placements_changed", owner: OWNER });
+    });
+    await vi.waitFor(() => expect(publicPlacementsSnapshot()?.layout.revision).toBe("r-sw-2"));
+    expect(host.querySelector<HTMLElement>('[data-testid="uil-overall-adopt-banner"]')?.dataset.overallAdoptScope).toBe(
+      "web:regular",
+    );
+    webRecGate.release?.();
+    holdWebRec = false;
+    await flush(8);
+
+    // 2. Load web:regular preset plan, close it, then switch scope to ios:compact while ios plan is pending/failing.
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="uil-tools-trigger"]')!.click());
+    await flush();
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="uil-preset-trigger"]')!.click());
+    await vi.waitFor(() =>
+      expect(document.querySelector<HTMLElement>('[data-testid="uil-preset-dialog"]')?.dataset.presetScope).toBe(
+        "web:regular",
+      ),
+    );
+    await act(async () => document.querySelector<HTMLButtonElement>('[data-testid="uil-preset-cancel"]')!.click());
+    await flush();
+
+    holdIosRec = true;
+    failIosPreset = true;
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="uil-scope-trigger"]')!.click());
+    await flush();
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-scope-value="ios:compact"]')!.click());
+    await flush();
+
+    // Immediately while ios:compact plan is in-flight, web:regular banner & region trigger must be gone.
+    expect(host.querySelector('[data-testid="uil-overall-adopt-banner"]')).toBeNull();
+    expect(host.querySelector('[data-testid="uil-region-adopt-trigger"]')).toBeNull();
+
+    // Even after ios:compact recommendation fails, web:regular plan does not reappear.
+    iosRecGate.release?.();
+    await flush(8);
+    expect(host.querySelector('[data-testid="uil-overall-adopt-banner"]')).toBeNull();
+
+    // Opening preset on ios:compact when fetch fails displays loadError (never stale web:regular preset).
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="uil-tools-trigger"]')!.click());
+    await flush();
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="uil-preset-trigger"]')!.click());
+    await vi.waitFor(() =>
+      expect(document.querySelector('[data-testid="uil-preset-load-error"]')).not.toBeNull(),
+    );
+    expect(document.querySelector('[data-preset-region]')).toBeNull();
+  }, 30_000);
+
+  it("rejects mismatched plan scope/preset_id in fetchPublicUIPlacementPlan and treats no-op apply_plan 200 as saved while keeping non-plan unchanged revision as outcome_unknown", async () => {
+    const snap = makeBaseSnapshot({ revision: "r-noop-1" });
+    let planOverride: Partial<UIPlacementPlan> = {};
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string, init?: RequestInit) => {
+        const url = new URL(input, window.location.origin);
+        if (url.pathname === "/api/v1/navigation/placements/plan") {
+          return Response.json({
+            owner: OWNER,
+            revision: "r-noop-1",
+            scope: "web:regular",
+            source: { kind: "preset", preset_id: "compact_focus" },
+            plan_digest: "dig-1",
+            changes: [],
+            ...planOverride,
+          });
+        }
+        if (url.pathname === "/api/v1/navigation/placements") {
+          if (init?.method === "PATCH") {
+            // Unchanged revision receipt (server no-op on apply_plan; invalid/unknown outcome for other ops).
+            return Response.json({ layout: snap.layout });
+          }
+          return Response.json(snap);
+        }
+        return Response.json({});
+      }),
+    );
+
+    connect();
+    MockSocket.last.onopen?.();
+    MockSocket.last.push({
+      type: "hello",
+      features: [UI_PLACEMENTS_FEATURE, "ui_placements_entry_presentation_v1", "ui_placements_plan_v1"],
+      ui_placements_owner: OWNER,
+    });
+    await vi.waitFor(() => expect(publicPlacementsSnapshot()?.layout.revision).toBe("r-noop-1"));
+
+    // Mismatched scope is rejected.
+    planOverride = { scope: uIPlacementScope("ios:compact") };
+    await expect(
+      fetchPublicUIPlacementPlan({
+        scope: uIPlacementScope("web:regular"),
+        source: { kind: "preset", preset_id: uIPlacementPresetID("compact_focus") },
+      }),
+    ).rejects.toThrow(/Invalid public UI placement plan response/);
+
+    // Mismatched preset_id is rejected.
+    planOverride = {
+      scope: uIPlacementScope("web:regular"),
+      source: { kind: "preset", preset_id: uIPlacementPresetID("other_preset") },
+    };
+    await expect(
+      fetchPublicUIPlacementPlan({
+        scope: uIPlacementScope("web:regular"),
+        source: { kind: "preset", preset_id: uIPlacementPresetID("compact_focus") },
+      }),
+    ).rejects.toThrow(/Invalid public UI placement plan response/);
+
+    // No-op singleton apply_plan with unchanged revision resolves saved.
+    const applyRes = await patchPublicUIPlacements({
+      base: publicPlacementsSnapshot(),
+      formFactor: "regular",
+      scope: uIPlacementScope("web:regular"),
+      operations: [
+        {
+          op: "apply_plan",
+          revision: uIPlacementRevision("r-noop-1"),
+          plan_digest: "dig-1",
+          scope: uIPlacementScope("web:regular"),
+          source: { kind: "recommendation" },
+          selected: ["core/conversation.header::limit"],
+        },
+      ],
+    });
+    expect(applyRes).toEqual({ status: "saved", revision: "r-noop-1" });
+
+    // Non-apply_plan op with unchanged revision still resolves outcome_unknown.
+    const editRes = await patchPublicUIPlacements({
+      base: publicPlacementsSnapshot(),
+      formFactor: "regular",
+      scope: uIPlacementScope("web:regular"),
+      operations: [
+        {
+          op: "set_limit",
+          target: { region_id: uIPlacementRegionID("core/conversation.header") },
+          limit: 3,
+        },
+      ],
+    });
+    expect(editRes).toMatchObject({ status: "conflict", reason: "outcome_unknown" });
+  });
+
+  it("keeps main_background_folded checked by default in SettingsCopyDialog under timeline_v2 before takeover, and hides/omits it after takeover", async () => {
+    let currentSnap = makeBaseSnapshot({ revision: "r-copy-1", adopted: false });
+    const previewPayloads: Array<{ keys: string[] }> = [];
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string, init?: RequestInit) => {
+        const url = new URL(input, window.location.origin);
+        if (url.pathname === "/api/v1/navigation/placements") return Response.json(currentSnap);
+        if (url.pathname === "/api/v1/assistant/settings/copy/preview") {
+          const body = JSON.parse(String(init?.body)) as { keys: string[] };
+          previewPayloads.push(body);
+          return Response.json({
+            source: "layout-manager",
+            source_revision: "s1",
+            source_values: body.keys.map((key) => ({ key, value: true })),
+            targets: [{ manager: "second-manager", status: "ok", revision: "t1", changed_keys: body.keys }],
+          });
+        }
+        return Response.json({});
+      }),
+    );
+
+    connect();
+    MockSocket.last.onopen?.();
+    MockSocket.last.push({
+      type: "hello",
+      default_manager: "layout-manager",
+      managers: [
+        { id: "layout-manager", name: "Main", online: true },
+        { id: "second-manager", name: "Helper", online: true },
+      ],
+      features: [
+        UI_PLACEMENTS_FEATURE,
+        "ui_placements_entry_presentation_v1",
+        "ui_placements_timeline_v1",
+        "ui_placements_timeline_v2",
+      ],
+      ui_placements_owner: OWNER,
+    });
+    await vi.waitFor(() => expect(publicPlacementsSnapshot()?.layout.revision).toBe("r-copy-1"));
+
+    // Before takeover (v2 present, adopted=false): main_background_folded is visible, checked by default, and sent in preview.
+    setRoster({
+      default: "layout-manager",
+      managers: [
+        { id: "layout-manager", name: "Main", online: true, default: true },
+        { id: "second-manager", name: "Helper", online: true },
+      ],
+    });
+    await act(async () => root.render(<AssistantScopeBar assistantScoped />));
+    await flush(6);
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="settings-copy-open"]')!.click());
+    await vi.waitFor(() => expect(previewPayloads.length).toBeGreaterThanOrEqual(1));
+    const foldCheckboxBefore = document.querySelector<HTMLInputElement>(
+      '[data-settings-copy-key="main_background_folded"] input[type="checkbox"]',
+    );
+    expect(foldCheckboxBefore).not.toBeNull();
+    expect(foldCheckboxBefore?.checked).toBe(true);
+    expect(previewPayloads[0]!.keys).toContain("main_background_folded");
+
+    // Once timeline is taken over (adopted=true): main_background_folded disappears and is excluded from preview/apply keys.
+    currentSnap = makeBaseSnapshot({ revision: "r-copy-2", adopted: true });
+    await act(async () => {
+      MockSocket.last.push({ type: "ui_placements_changed", owner: OWNER });
+    });
+    await vi.waitFor(() => expect(publicPlacementsSnapshot()?.layout.timeline?.adopted).toBe(true));
+    await vi.waitFor(() =>
+      expect(document.querySelector('[data-settings-copy-key="main_background_folded"]')).toBeNull(),
+    );
+    await vi.waitFor(() =>
+      expect(previewPayloads.at(-1)?.keys).not.toContain("main_background_folded"),
+    );
   });
 
   it("ships all new plan and timeline-takeover strings across en, zh-Hans, and ja", () => {

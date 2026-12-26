@@ -225,7 +225,12 @@ function createPlacementStore(config: PlacementStoreConfig) {
         isAuthContextCurrent: () => isCurrent(connection),
       });
       if (!isCurrent(connection)) return blocked("owner_changed");
-      if (!boundLayout(receipt.layout, ownerKey(connection.owner)) || receipt.layout.revision === patch.revision) {
+      const isSingletonApplyPlan =
+        patch.operations.length === 1 && patch.operations[0]?.op === "apply_plan";
+      if (
+        !boundLayout(receipt.layout, ownerKey(connection.owner)) ||
+        (!isSingletonApplyPlan && receipt.layout.revision === patch.revision)
+      ) {
         return conflict("outcome_unknown");
       }
       // Acknowledgements can arrive out of order. Only GET publishes the canonical state used by the editor.
@@ -531,6 +536,7 @@ export async function fetchPublicUIPlacementPlan(options: {
       isAuthContextCurrent: current,
     });
     const planOwner = publicPlacementOwner(plan?.owner);
+    const expectedPresetId = options.source.kind === "preset" ? options.source.preset_id : undefined;
     if (
       !plan ||
       !planOwner ||
@@ -539,9 +545,9 @@ export async function fetchPublicUIPlacementPlan(options: {
       plan.revision === "" ||
       typeof plan.plan_digest !== "string" ||
       plan.plan_digest === "" ||
-      typeof plan.scope !== "string" ||
-      plan.scope === "" ||
+      plan.scope !== options.scope ||
       plan.source?.kind !== options.source.kind ||
+      (plan.source.preset_id ?? undefined) !== expectedPresetId ||
       !Array.isArray(plan.changes) ||
       (plan.timeline_changes !== undefined && !Array.isArray(plan.timeline_changes))
     ) {
