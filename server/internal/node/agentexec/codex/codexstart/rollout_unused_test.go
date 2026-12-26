@@ -53,8 +53,8 @@ func TestHasTurnUnlessCodexSaysNot(t *testing.T) {
 		{"no answer", `{}`, context.DeadlineExceeded, true},
 	} {
 		got := HasTurn("thread-1", func(_ context.Context, method string, params, reply any) error {
-			if p := params.(map[string]any); method != "thread/turns/list" || p["threadId"] != "thread-1" {
-				t.Fatalf("%s: asked %s %v", tc.name, method, p)
+			if p, err := json.Marshal(params); err != nil || method != "thread/turns/list" || string(p) != `{"threadId":"thread-1","limit":1}` {
+				t.Fatalf("%s: asked %s %s, %v", tc.name, method, p, err)
 			}
 			return errors.Join(json.Unmarshal([]byte(tc.reply), reply), tc.err)
 		}, func(err error) bool { return errors.Is(err, refusal) })

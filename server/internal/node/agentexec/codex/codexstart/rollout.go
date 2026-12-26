@@ -80,10 +80,14 @@ func Unused(path string, open RolloutOpener) bool {
 func HasTurn(thread string, call func(ctx context.Context, method string, params, reply any) error, refused func(error) bool) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
+	ask := struct {
+		Thread string `json:"threadId"`
+		Limit  int    `json:"limit"`
+	}{thread, 1}
 	var page struct {
 		Data []json.RawMessage `json:"data"`
 	}
-	err := call(ctx, "thread/turns/list", map[string]any{"threadId": thread, "limit": 1}, &page)
+	err := call(ctx, "thread/turns/list", ask, &page)
 	return err != nil && !refused(err) || len(page.Data) > 0
 }
 
