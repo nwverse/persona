@@ -1,0 +1,54 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { takenMessages } from '../lib/turn-record.js'
+
+const input = (content, client_msg_id) => ({ type: 'USER_INPUT', source: 'USER_EXPLICIT', content, client_msg_id })
+const one = { id: 'one', text: 'Look at the logs' }, two = { id: 'two', text: 'Then the tests' }
+const settled = { settled: true }
+
+for (const [what, sent, recorded, options, want] of [
+  ['an empty record of an idle Antigravity: it never took the message', [one], [], settled, ['unread']],
+  ['the same while it is still busy, or its record is behind', [one], [], {}, ['unknown']],
+  ['recorded with its id', [one], [input('anything', 'one')], {}, ['read']],
+  ['recorded without an id, by its words', [one], [input('Look at the logs')], {}, ['read']],
+  ['recorded another way than it was sent', [one], [input('<USER_REQUEST>photo 1</USER_REQUEST>')], {}, ['read']],
+  ['the same right after a cut: it can be a late record', [one], [input('<USER_REQUEST>photo 1</USER_REQUEST>')], { afterCut: true, settled: true }, ['unknown']],
+  ['the first of two is recorded', [one, two], [input('Look at the logs')], settled, ['read', 'unread']],
+  ['only the second of two is recorded', [one, two], [input('Then the tests')], settled, ['unread', 'read']],
+  ['a turn that worked, not right after a cut', [one], [], { work: true }, ['read']],
+  ['the same with a message that joined it', [one, two], [], { work: true, settled: true }, ['read', 'unread']],
+  ['work right after a cut can be the turn before', [one], [], { work: true, afterCut: true, settled: true }, ['unknown']],
+  ['the late record of the message before', [two], [input('Look at the logs')], { before: [one], settled: true }, ['unread']],
+  ['the late record of the message before, with its id', [two], [input('x', 'one')], { before: [one], settled: true }, ['unread']],
+  ['both are recorded', [two], [input('Look at the logs'), input('Then the tests')], { before: [one] }, ['read']],
+  ['the same words twice, one record: nobody can say whose', [{ text: 'Go on' }], [input('Go on')], { before: [{ text: 'Go on' }], settled: true }, ['unknown']],
+  ['the same words twice, both recorded', [{ text: 'Go on' }], [input('Go on'), input('Go on')], { before: [{ text: 'Go on' }] }, ['read']],
+  ['the same words twice, none recorded', [{ text: 'Go on' }], [], { before: [{ text: 'Go on' }], settled: true }, ['unread']],
+  ['nothing went out', [], [input('typed in the terminal')], settled, []],
+]) {
+  test(`taken: ${what}`, () => assert.deepEqual(takenMessages(sent, recorded, options), want))
+}
+
+test('taken: whatever the record misses, one that it has is never sent again, and none is given up before it is settled', () => {
+  let seed = 11
+  const next = n => (seed = seed * 48271 % 2147483647) % n
+  const texts = ['Go on', 'Look at the logs', 'Then the tests', 'Stop there']
+  for (let round = 0; round < 5000; round++) {
+    const message = i => ({ text: texts[next(texts.length)], ...next(2) ? { id: `m${round}-${i}` } : {} })
+    const before = Array.from({ length: next(3) }, (_, i) => message(i)), sent = Array.from({ length: 1 + next(3) }, (_, i) => message(9 + i))
+    const took = sent.map(() => next(2) === 1), late = before.map(() => next(2) === 1)
+    const record = message => input(message.text, message.id && next(2) ? message.id : undefined)
+    const recorded = [...before.filter((_, i) => late[i]), ...sent.filter((_, i) => took[i])].map(record)
+    const settled = next(2) === 1, work = next(2) === 1, afterCut = next(2) === 1
+    const got = takenMessages(sent, recorded, { before, settled, work, afterCut })
+    assert.equal(got.length, sent.length)
+    // A message whose words went out once has one answer. The same words sent twice are told apart only by an id.
+    sent.forEach((each, i) => {
+      const same = [...before, ...sent].filter(other => other.text === each.text).length > 1
+      if (took[i] && !same) assert.equal(got[i], 'read', `round ${round}`)
+      if (took[i]) assert.notEqual(settled && !same ? got[i] : 'read', 'unread', `round ${round}`)
+      if (!settled) assert.notEqual(got[i], 'unread', `round ${round}`)
+      if (!took[i] && !same && settled && !(i === 0 && work)) assert.equal(got[i], 'unread', `round ${round}`)
+    })
+  }
+})

@@ -22,11 +22,11 @@ declare module "*/runtime-sdk/lib/queue-journal.js" {
     write(id: string, json: string): void;
     validMarker(value: Marker): boolean;
     validEcho(value: Echo): boolean;
+    waits?(marker: Marker): boolean;
   }): {
     restore(id: string): Input<Marker>[];
     replace(id: string, before: Input<Marker>[], after: Input<Marker>[]): void;
     dispatch(id: string, input: Input<Marker>, marker: Marker): void;
-    release(id: string, input: Input<Marker>): void;
     remark(id: string, markers: Map<Input<Marker>, Marker>, receipts?: Receipt<Echo>[]): void;
     confirm(id: string, matches: Map<Input<Marker>, Echo>): Input<Marker>[] | undefined;
     amend(id: string, updates: Map<string, Echo>): Input<Marker>[] | undefined;

@@ -1,6 +1,7 @@
 import { isMemoryNote, memoryPrompt } from "../../runtime-sdk/lib/assistant-memory.js";
 import { AGY_RULE_MAX_BYTES } from "./policy.js";
 import { execFile } from "node:child_process";
+import { takenMessages } from "./turn-record.js";
 import { createQueuedInputs, queueNotice } from "./queued-inputs.js";
 import { CONVERSATION_ID, createWorkProgress, exportProgress, FOREGROUND_LIMIT_MS, ownedTasks, parseStaleWorking, promptProbeMs, STALE_WORKING, unknownOutcomeText } from "./work-progress.js";
 import { atOrAfter, buildPromptBlocks, capturePendingInput, comparableInput, createPromptRetries, EMPTY_RESPONSE, exportedWork, promptWork, PromptSession } from "./prompt-session.js";
@@ -54,6 +55,8 @@ function stepStatusFailed(step) {
 // A person's Stop is acknowledged once agy took the cancel, not when the turn finishes: the app unlocks at once and the
 // next status push settles the row. Programmatic callers (agent_interrupt, session.close, recovery) keep the full wait.
 const INTERACTIVE_INTERRUPT_SETTLE_MS = 450;
+// How long after a cut the turn that was cut can still write or stream.
+const AFTER_CUT_MS = 15_000;
 function createAgyRuntime(options={}) {
   const fileVersions = createFileVersions();
   const loadedPromptNoticeIds = new Set();
@@ -1948,15 +1951,21 @@ function backgroundTasks(rawId,steps,now=Date.now()){let tasks=backgroundCache.g
     if (next.length) queuedTurns.set(pid, next);
     else queuedTurns.delete(pid);
     rt.sessionsChanged(0);
+    goOn(rawId, pid);
   }
 
   // An attempt with an unknown outcome remains editable but can never be dispatched again.
-  const sendable = entry => !entry.input?.dispatch;
+  // One that Antigravity never took can.
+  const returned = entry => entry.input?.dispatch?.returned;
+  const sendable = entry => !entry.input?.dispatch || returned(entry) === "unread";
   const reviewIndexes = queue => queue.flatMap((entry, i) => sendable(entry) ? [] : [i]);
   const queueHead = pid => queuedTurns.get(pid)?.find(sendable);
   const markAsked = rawId => { const turn = promptTurns.get(toPersonaId(rawId)); if (turn) turn.askedOwner = true; };
-  // Antigravity gave a message back and nobody can say whether it was read: only the user sends what waits behind it.
-  const queueHeld = pid => !!queuedTurns.get(pid)?.[0]?.input?.dispatch?.returned;
+  // A message came back, and nobody can say whether it was read. What waited behind it stays until the user moves on.
+  const heldBack = (pid, entry) => {
+    const queue = queuedTurns.get(pid) ?? [], doubt = queue.findIndex(each => returned(each) === "unknown");
+    return doubt >= 0 && doubt < queue.indexOf(entry) && !!(entry.recovered || entry.behind);
+  };
   function shiftQueue(pid, entry) {
     const queue = queuedTurns.get(pid);
     const index = queue?.indexOf(entry) ?? -1;
@@ -1969,39 +1978,43 @@ function backgroundTasks(rawId,steps,now=Date.now()){let tasks=backgroundCache.g
   }
   function steerQueuedIntoTurn(rawId, pid, turn) {
     const runner = activeTurns.get(pid), head = queueHead(pid);
-    if (runner?.turn === turn && !queueHeld(pid)) steerHead(rawId, pid, runner, head);
+    if (runner?.turn === turn && !heldBack(pid, head)) steerHead(rawId, pid, runner, head);
   }
   // Only what a person sent has an id. An input that left the journal is in Antigravity's record.
   const canReturn = (rawId, entry) => !entry.pin && (entry.input ? queuedInputs.contains(rawId, entry.input) : !!entry.params.client_msg_id);
+  const summaryUnreadable = acp => profileIdOf(acp?.channelSpec?.id) ? profileSummaryFailures.has(acp.channelSpec.id) : summaryReadFailure.count > 0;
   // Antigravity answered a turn's request as cancelled although the user did not press Stop: Send now cut the turn for
-  // another message (turn.cutFor), or Antigravity was still winding an earlier cut down. Its record has the messages of
-  // the turn in the order they went out, so the ones past the recorded ones were never taken. Whatever the turn did
-  // (words, a thought, a tool, a permission card) shows that its first message was. The others go back to the queue in
-  // their place. One that comes back twice in a row, or for which the record cannot say, goes back unconfirmed.
+  // another message (turn.cutFor), or Antigravity was still winding an earlier cut down. The messages of the turn that it
+  // never took go back to the queue, in their place (takenMessages). One that comes back twice in a row, or for which
+  // nobody can say, goes back unconfirmed.
   async function giveBackUntaken(rawId, pid, runner, turn) {
-    const sent = turn.sent ?? [], deadline = workClock() + (turn.cancelUnconfirmed ? 0 : interruptSettleMs);
-    const returns = entry => canReturn(rawId, entry);
-    if (!sent.some(returns)) return;
+    const sent = turn.sent ?? [], messages = sent.map(({ params }) => ({ id: params.client_msg_id, text: params.text || "" }));
+    const deadline = workClock() + (turn.cancelUnconfirmed ? 0 : interruptSettleMs), { unrecorded: before, afterCut } = runner;
+    const live = !!(turn.askedOwner || turn.pendingThought || turn.activeThoughtStep || promptWork(turn, []) ||
+      turn.liveSteps.some(step => !explicitInput(step)));
+    // A step of the model that was written after the first message went out.
+    const answers = step => step.type === "PLANNER_RESPONSE" && step.step_index > turn.exportedBaseMax && atOrAfter(Date.parse(step.created_at), sent[0].writtenAt);
+    let taken = [], quiet = "", since = 0;
     turn.cancelDeadline = Infinity; // the cancel is answered: what is awaited here is the record
-    let inputs = 0, quiet = "", since = 0, settled = false;
     for (;;) {
       if (stopped || turn.discardPending || archived.has(rawId) || rewinding.has(pid)) return;
-      const { steps, branch } = readTurnExport(rawId).exported, now = workClock();
-      inputs = Math.max(steps.filter(step => step.step_index > turn.exportedBaseMax && explicitInput(step)).length,
-        turn.askedOwner || turn.toolActivity || turn.pendingThought || turn.hadBackground || promptWork(turn, []) ? 1 : 0);
-      if (inputs >= sent.length) return;
-      const readable = turn.exportedBaseMax !== undefined && branch === turn.exportBranch && !summaryReadFailure.count &&
-        runner.acp?.proc && !runner.acp.closed;
-      const seen = readable && !isNativeBusy(rawId) ? `${steps.length}:${maxStepIndex(steps)}` : "";
+      const { steps, branch } = readTurnExport(rawId).exported, now = workClock(), last = maxStepIndex(steps);
+      const alive = runner.acp?.proc && !runner.acp.closed, known = turn.exportedBaseMax !== undefined && branch === turn.exportBranch;
+      const recorded = known ? steps.filter(step => step.step_index > turn.exportedBaseMax && explicitInput(step)) : [];
+      const seen = alive && known && !summaryUnreadable(runner.acp) && !isNativeBusy(rawId) &&
+        !(nativeStateOf(rawId)?.step_count > last + 1) ? `${steps.length}:${last}` : "";
       if (seen !== quiet) { quiet = seen; since = now; }
-      if (quiet && now - since >= handBackSettleMs) { settled = true; break; }
-      if (now >= deadline) break;
+      const settled = !!quiet && now - since >= handBackSettleMs;
+      const inRecord = takenMessages(messages, recorded, { before });
+      turn.unrecorded = messages.filter((_, i) => inRecord[i] !== "read");
+      taken = takenMessages(messages, recorded, { before, work: live || steps.some(answers), afterCut, settled });
+      if (settled || !alive || now >= deadline || !taken.some((each, i) => each !== "read" && canReturn(rawId, sent[i]))) break;
       await waitBounded(new Promise(() => {}), exportPollMs);
     }
-    const back = sent.slice(inputs).filter(returns);
+    const back = sent.filter((entry, i) => taken[i] !== "read" && canReturn(rawId, entry));
     if (!back.length) return;
     // What the page already showed of the ones that had joined the turn goes too.
-    const joined = new Set(sent.slice(Math.max(inputs, 1)).map(entry => entry.liveInput).filter(Boolean));
+    const joined = new Set(back.filter(entry => entry !== sent[0]).map(entry => entry.liveInput).filter(Boolean));
     if (joined.size) {
       turn.liveSteps = turn.liveSteps.filter(step => !joined.has(step));
       turn.deferredSteers = turn.deferredSteers?.filter(({ input }) => !joined.has(input));
@@ -2012,25 +2025,48 @@ function backgroundTasks(rawId,steps,now=Date.now()){let tasks=backgroundCache.g
     putBack(rawId, pid, turn, back);
     for (const entry of back) {
       entry.givenBack = turn.cutFor ? 0 : (entry.givenBack ?? 0) + 1;
-      storeQueue(pid, "send", () => queuedInputs.giveBack(rawId, entry.input, settled && entry.givenBack < 2 ? undefined
-        : { ordinal: turn.inputCount + 1, after: turn.exportedBaseMax ?? -1, at: entry.writtenAt }));
+      const outcome = taken[sent.indexOf(entry)] === "unread" && entry.givenBack < 2 ? "unread" : "unknown";
+      const marker = { ordinal: turn.inputCount + 1, after: turn.exportedBaseMax ?? -1, at: entry.writtenAt };
+      try {
+        if (!entry.input) throw queueFailure();
+        queuedInputs.giveBack(rawId, entry.input, marker, outcome);
+      } catch { // the saved queue cannot be written: this copy of the queue has to know
+        if (outcome === "unknown") entry.input = { ...entry.input ?? acceptedInput(rawId, entry), dispatch: { ...marker, returned: outcome } };
+      }
+      if (outcome === "unknown") for (const other of queuedTurns.get(pid)) other.behind ||= other !== entry && other !== turn.cutFor;
     }
-    log(JSON.stringify({ event: "agy_queue_given_back", session: rawId, count: back.length, settled, held: queueHeld(pid) }));
+    turn.givenBack = back;
+    log(JSON.stringify({ event: "agy_queue_given_back", session: rawId, count: back.length, unconfirmed: back.filter(entry => !sendable(entry)).length }));
+    rt.sessionsChanged(0);
     return back;
   }
-  // The message that Send now asked for goes first, then the ones that were in its way, then the rest.
-  function putBack(rawId, pid, turn, back, unsent = false) {
-    const asked = entry => entry === turn.cutFor, queue = queuedTurns.get(pid) ?? [];
-    const next = [...queue.filter(asked), ...back, ...queue.filter(entry => !asked(entry))], stored = back.every(entry => entry.input);
-    if (unsent) return queuedTurns.set(pid, next); // they never waited in the journal
-    for (const entry of back) {
-      entry.input ??= acceptedInput(rawId, entry);
-      Object.assign(entry, { continuation: undefined, steerFailed: false, resolve: undefined, reject: undefined });
+  // The message that Send now was pressed for goes first, then the ones that were in its way, then the rest.
+  function putBack(rawId, pid, turn, back) {
+    const asked = entry => entry === turn.cutFor, queue = (queuedTurns.get(pid) ?? []).filter(entry => !back.includes(entry));
+    const next = [...queue.filter(asked), ...back, ...queue.filter(entry => !asked(entry))];
+    const fresh = back.filter(entry => !entry.input && entry.params.client_msg_id);
+    for (const entry of back) Object.assign(entry, { continuation: undefined, steerFailed: false, resolve: undefined, reject: undefined });
+    for (const entry of fresh) entry.input = acceptedInput(rawId, entry);
+    try {
+      if (fresh.length) replaceQueue(pid, next);
+      else queuedTurns.set(pid, next);
+    } catch { // the saved queue cannot be written: they wait here all the same
+      for (const entry of fresh) entry.input = undefined;
+      queuedTurns.set(pid, next);
     }
-    if (stored) queuedTurns.set(pid, next);
-    else replaceQueue(pid, next);
-    turn.givenBack = back;
     rt.sessionsChanged(0);
+  }
+  // The message in doubt has left the queue: the user took it back, or it is in the record after all. The rest goes on.
+  function goOn(rawId, pid) {
+    const queue = queuedTurns.get(pid) ?? [];
+    if (!queue.some(entry => entry.behind) || queue.some(entry => returned(entry) === "unknown")) return;
+    for (const entry of queue) entry.behind = false;
+    const first = queueHead(pid), runner = activeTurns.get(pid);
+    if (runner) runner.nativePrompt?.wake();
+    else if (first && !first.recovered && !hasLiveWork(pid) && !isNativeBusy(rawId)) {
+      shiftQueue(pid, first).fromQueue = true;
+      startQueue(rawId, pid, first, true);
+    }
   }
   function steerHead(rawId, pid, runner, head) {
     if (!head || head.recovered || !sendable(head) || !runner?.steer || runner.steeringHead ||
@@ -5755,6 +5791,7 @@ async function sendTurn(params, preserveLatest = false, policyFollowUpCount = 0)
     }
     const ready = release && !waiting && promiseForEntry(entry);
     if (!ready) entry.input = acceptedInput(rawId, entry);
+    entry.behind = queue.some(each => heldBack(pid, each));
     const autoDrain = !runner && waiting?.parkedBeforeWrite && !waiting.recovered && !hasLiveWork(pid) && !isNativeBusy(rawId);
     replaceQueue(pid, [...queue, entry]);
     if (autoDrain) {
@@ -5840,7 +5877,12 @@ async function runQueue(rawId, pid, runner, entry) {
   try {
     while (entry) {
       let refusal;
-      try {
+      runner.unrecorded = runner.turn?.unrecorded;
+      runner.afterCut = !!runner.turn?.cancelled || Date.now() - (selfCancels.get(rawId) ?? 0) < AFTER_CUT_MS;
+      // The record of a message that came back can still arrive while it waits.
+      if (returned(entry)) await checkEchoes(rawId, exportedTranscriptOf(rawId).steps);
+      const late = !!returned(entry) && !queuedInputs.contains(rawId, entry.input);
+      if (!late) try {
         // only with a change waiting: an await here would move the setup window steers land in
         if (!entry.pin && !entry.continuation && pendingModels.waiting(rawId)) await applyPendingBeforeTurn(rawId, entry);
         await runTurn(rawId, pid, runner, entry);
@@ -5850,8 +5892,10 @@ async function runQueue(rawId, pid, runner, entry) {
         if (definiteRefusal(error)) refusal = error;
       }
       const { turn } = runner;
-      if (turn?.cutFor && !turn.written && !turn.givenBack && !turn.discardPending && !refusal && !stopped && !archived.has(rawId) &&
-          !entry.input?.dispatch && canReturn(rawId, entry)) {
+      if (late) {
+        log(`agy took a returned input after all (${pid})`);
+      } else if (turn?.cutFor && !turn.written && !turn.givenBack && !turn.discardPending && !refusal && !stopped &&
+          !archived.has(rawId) && sendable(entry) && canReturn(rawId, entry)) {
         putBack(rawId, pid, turn, [entry]); // Send now cut the turn before anything reached Antigravity
       } else if (refusal && !runner.turn?.written && !stopped && !archived.has(rawId)) {
         refuseQueued(rawId, pid, entry, refusal);
@@ -5885,7 +5929,7 @@ async function runQueue(rawId, pid, runner, entry) {
       }
       const head = () => {
         const first = queueHead(pid);
-        if (first?.recovered || first !== runner.asked && queueHeld(pid)) return;
+        if (first?.recovered || first !== runner.asked && heldBack(pid, first)) return;
         return (!done?.cancelled && followUp) || first;
       };
       const native = runner.nativePrompt;
@@ -6208,8 +6252,9 @@ const { result: nativeResult, failure, semantic } = await nativePrompt.run(block
       }
     },
   });
-  if ((nativeResult?.stopReason === "cancelled" || semantic && turn.cancelled) && !pin && !recovery && !turn.compaction &&
-      !turn.discardPending && !turn.gateRuleDenials?.length && (turn.cutFor || !turn.cancelled && !cancelling.has(rawId))) {
+  if ((nativeResult?.stopReason === "cancelled" || semantic && turn.cancelled || failure && (runner.afterCut || turn.cutFor || isInterruptedErrorText(failure.message))) &&
+      !pin && !recovery && !turn.compaction && !turn.discardPending &&
+      (turn.cutFor || !turn.gateRuleDenials?.length && !turn.cancelled && !cancelling.has(rawId))) {
     const back = await giveBackUntaken(rawId, pid, runner, turn);
     if (back?.includes(entry)) {
       turn.written = false; // finish() takes what the page already showed of it back
@@ -6219,7 +6264,7 @@ const { result: nativeResult, failure, semantic } = await nativePrompt.run(block
   }
   if (semantic || turn.compactStopping && (nativeResult?.stopReason === "cancelled" || isInterruptedErrorText(failure?.message)) ||
       silentFinishTailNoiseSuppressed(rawId, turn, failure)) return;
-  if (entry.input?.dispatch && !turn.written) throw queueRejected(pid, "send", "pending_dispatch", unconfirmedQueue());
+  if (!sendable(entry) && !turn.written) throw queueRejected(pid, "send", "pending_dispatch", unconfirmedQueue());
   if (continuation && !turn.written) {
     turn.failed = true;
     entry.steerFailed = true;
@@ -6228,7 +6273,10 @@ const { result: nativeResult, failure, semantic } = await nativePrompt.run(block
   }
   if (recovery && !replaySent && (recoveryBlocked() || recoveryOptionsChanged(recovery.options))) throw recovery.error;
   let result = nativeResult;
-  const retry = pin || recovery || steered || continuation ? undefined : await retryPrompt(rawId, turn, {
+  // The late record of a message that came back stands before this turn's own, so an empty answer cannot be told from a full one.
+  const lateRecord = runner.unrecorded?.length && turn.exportedBaseMax !== undefined && readTurnExport(rawId).exported.steps
+    .filter(step => step.step_index > turn.exportedBaseMax && explicitInput(step)).length > turn.sent?.length;
+  const retry = pin || recovery || steered || continuation || lateRecord ? undefined : await retryPrompt(rawId, turn, {
     result, failure, cancelled: () => turn.yielded || cancelled(), allowAuthRetry: attempt === 0, closeError: () => acp.closeError,
     send: () => (turn.liveStep = null, nativePrompt.run(blocks, { cancelled, continuing: false, stopSteering() {}, drain: () => false })),
   });
@@ -6281,7 +6329,7 @@ const { result: nativeResult, failure, semantic } = await nativePrompt.run(block
 }
 }finally{
   if (pin && !turn.written) readyReject?.(idleSendFailure());
-  runner.setupPending=!1;if(runner.pendingSteers?.length){const undelivered=runner.pendingSteers.splice(0);!stopped&&!archived.has(rawId)&&!turn.discardPending&&(turn.cutFor?putBack(rawId,pid,turn,undelivered,!0):queuedTurns.set(pid,[...undelivered,...queuedTurns.get(pid)||[]]),rt.sessionsChanged(0))}(promptTurns.get(pid)===turn||activeTurns.get(pid)?.turn===turn)&&cancelling.delete(rawId)}}
+  runner.setupPending=!1;if(runner.pendingSteers?.length){const undelivered=runner.pendingSteers.splice(0);!stopped&&!archived.has(rawId)&&!turn.discardPending&&(turn.cutFor?putBack(rawId,pid,turn,undelivered):queuedTurns.set(pid,[...undelivered,...queuedTurns.get(pid)||[]]),rt.sessionsChanged(0))}(promptTurns.get(pid)===turn||activeTurns.get(pid)?.turn===turn)&&cancelling.delete(rawId)}}
 function getQueue(pid) {
   checkQueue(toAgyId(pid));
   const queue = queuedTurns.get(pid);
@@ -6308,6 +6356,7 @@ function editQueue({ session_id, keep, expected_queue, expected_unconfirmed }) {
   }
   activeTurns.get(pid)?.nativePrompt?.wake();
   rt.sessionsChanged(0);
+  goOn(toAgyId(pid), pid);
   return { queue, ...(images.some(Boolean) ? { images } : {}) };
 }
 async function sendNow(params) {
@@ -6320,7 +6369,7 @@ async function sendNow(params) {
   const queue = getQueue(pid), head = queue.find(sendable);
   if (!head) throw queueRejected(pid, "send_now", "no_sendable_head", unconfirmedQueue());
   // The node and the hub also ask by themselves for a queue that stands still. That never goes past a message in doubt.
-  if (automatic && queueHeld(pid)) {
+  if (automatic && heldBack(pid, head)) {
     throw queueRejected(pid, "send_now", "given_back", new RpcError(unknownOutcomeText(), "queue_changed", { delivered: "none" }));
   }
   if (!runner) {
@@ -6379,6 +6428,7 @@ async function sendNow(params) {
     }));
     return startQueue(rawId, pid, first);
   }
+  runner.asked = head;
   if (runner.acp && detectStuckIdleSession(rawId, runner.acp)) {
     const recovered = await recoverStuckIdleSession(rawId, "send_now", { acp: runner.acp });
     if (recovered) {
@@ -6414,7 +6464,7 @@ async function sendNow(params) {
     }
   }
   if (runner?.turn) {
-    runner.asked = runner.turn.cutFor = head;
+    runner.turn.cutFor = head;
     await cancelPrompt(rawId, runner.turn);
   }
   rt.sessionsChanged(0);

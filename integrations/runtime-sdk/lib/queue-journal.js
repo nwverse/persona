@@ -4,7 +4,8 @@
 const MAX_BYTES = 64 * 1024 * 1024 // An edit returns the whole queue in a single RPC frame.
 const MAX_RECEIPTS = 512
 
-export function createQueueJournal({ owner, read, write, validMarker, validEcho }) {
+// waits: a marker of an input that came back unread. It can go out again, and its late echo still confirms it.
+export function createQueueJournal({ owner, read, write, validMarker, validEcho, waits = () => false }) {
   const sessions = new Map()
   const unavailable = new Set()
 
@@ -96,27 +97,16 @@ export function createQueueJournal({ owner, read, write, validMarker, validEcho 
   }
 
   function dispatch(id, input, marker) {
-    if (input.dispatch) return
+    const prior = input.dispatch
+    if (prior && !waits(prior)) return
     const state = sessions.get(id)
     if (!state?.inputs.includes(input)) throw new Error('The input was withdrawn')
     input.dispatch = marker
     try {
       save(id, state.inputs)
     } catch (error) {
-      delete input.dispatch
-      throw error
-    }
-  }
-
-  // The driver saw that a dispatched input was never taken: it waits again, in its place.
-  function release(id, input) {
-    const state = sessions.get(id), marker = input.dispatch
-    if (!marker || !state?.inputs.includes(input)) return
-    delete input.dispatch
-    try {
-      save(id, state.inputs)
-    } catch (error) {
-      input.dispatch = marker
+      if (prior) input.dispatch = prior
+      else delete input.dispatch
       throw error
     }
   }
@@ -162,7 +152,7 @@ export function createQueueJournal({ owner, read, write, validMarker, validEcho 
   }
 
   return {
-    restore, replace, dispatch, release, remark, confirm, amend,
+    restore, replace, dispatch, remark, confirm, amend,
     state: id => sessions.get(id),
     unavailable: id => unavailable.has(id),
     clear(id) {
@@ -177,7 +167,7 @@ export function createQueueJournal({ owner, read, write, validMarker, validEcho 
       const receipt = state?.receipts.find(match)
       if (receipt) return receipt.echo ? 'confirmed' : 'withdrawn'
       const input = state?.inputs.find(match)
-      if (input) return input.dispatch ? 'uncertain' : 'waiting'
+      if (input) return input.dispatch && !waits(input.dispatch) ? 'uncertain' : 'waiting'
     },
   }
 }

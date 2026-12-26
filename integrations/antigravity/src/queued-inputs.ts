@@ -17,8 +17,9 @@ interface Dispatch {
   at: number;
   /** Every other send of the same words: later ones, and earlier ones that Antigravity could still take. */
   others?: OtherSend[];
-  /** Antigravity gave it back, and nothing says for sure that it was not read. Only the user moves on from here. */
-  returned?: true;
+  /** It came back. unread: its record shows that Antigravity never took it, so it waits again; a late record still settles
+   *  it. unknown: nobody can say, and only the user moves on from here. */
+  returned?: "unread" | "unknown";
 }
 
 interface Echo {
@@ -568,6 +569,7 @@ export function createQueuedInputs(agyDir: string, identity: SessionIdentity, op
     owner,
     read: file.read,
     write: (id, json) => file.write(id, json, true),
+    waits: d => d.returned === "unread",
     validMarker: d => Number.isSafeInteger(d?.ordinal) && d.ordinal > 0 &&
       Number.isSafeInteger(d.after) && Number.isSafeInteger(d.at) && d.at > 0 &&
       (d.others === undefined || Array.isArray(d.others) && d.others.length <= MAX_OTHERS &&
@@ -1918,18 +1920,16 @@ export function createQueuedInputs(agyDir: string, identity: SessionIdentity, op
     checkTrackedFiles,
     /** running: whether the turn that the message goes into still runs. */
     dispatch(rawId: string, input: QueuedInput, ordinal: number, after: number, running = () => false) {
-      if (input.dispatch) return; // written once more after a refusal that delivered nothing
+      if (input.dispatch && input.dispatch.returned !== "unread") return; // written once more after a refusal that delivered nothing
       const at = Date.now();
       journal.dispatch(rawId, input, { ordinal, after, at });
       noteSend(rawId, input.text, input.images, at, running, input, input);
     },
-    /** Antigravity gave a message back. sent: when and where it went out, unless its record shows that it never took the
-     *  message, which then waits again. */
-    giveBack(rawId: string, input: QueuedInput, sent?: Dispatch) {
-      if (!sent) return journal.release(rawId, input);
-      const marker = { ...sent, ...input.dispatch, returned: true as const };
+    /** Antigravity gave a message back. sent: when and where it went out, for one that did not come from the queue. */
+    giveBack(rawId: string, input: QueuedInput, sent: Dispatch, returned: "unread" | "unknown") {
+      const marker = { ...sent, ...input.dispatch, returned };
       if (input.dispatch) journal.remark(rawId, new Map([[input, marker]]));
-      else journal.dispatch(rawId, input, marker); // it went out directly, not from the queue
+      else journal.dispatch(rawId, input, marker);
     },
     /** A message goes out directly, not from the queue. */
     sentDirectly(rawId: string, text: string, images: readonly { mime: string; data: string }[], running = () => false, by?: object) {
