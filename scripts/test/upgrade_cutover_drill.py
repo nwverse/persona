@@ -848,7 +848,10 @@ class Lab:
         }
         helper = "legacy-webdev.py" if role == "legacy" else "webdev.py"
         if role == "development":
-            request["from_hub_preflight"] = POLICY
+            # As the Hub does: what the program itself declares, its own client floor included.
+            exported = self.run("export-saved", [self.root / role, "hub", "preflight", "--export"], capture=True)
+            request["from_hub_preflight"] = json.loads(exported)["hub_preflight"]
+            require(declares_policy(request["from_hub_preflight"]), "saved program declares the drill's policy")
         request_path = self.directory / "snapshot-request.json"
         write_json(request_path, request)
         with request_path.open("rb") as source:
