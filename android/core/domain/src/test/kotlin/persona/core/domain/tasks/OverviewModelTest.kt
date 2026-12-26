@@ -22,6 +22,26 @@ import persona.core.domain.sort.AgentPreferences
 
 class OverviewModelTest {
 
+    @Test fun unreadCompletionsExpireIndividuallyAndOnlySeenSinceThisFinishCounts() {
+        val done = Instant.parse("2026-12-03T09:00:00Z")
+        val task = Todo(id = "first", itemType = "task", doneAt = done.toString())
+        val rows = listOf(
+            task,
+            task.copy(id = "again", doneAt = done.plusSeconds(60).toString(), seenAt = done.toString()),
+            task.copy(id = "seen", seenAt = done.toString()),
+            task.copy(id = "quiet", quiet = true),
+            task.copy(id = "cancelled", cancelledAt = done.toString()),
+            task.copy(id = "personal", itemType = "personal"),
+        )
+        fun at(time: Long) = buildOverviewSnapshot(rows, emptyList(), emptyList(), nowMs = time)
+        val expiry = done.toEpochMilli() + JUST_DONE_MS
+        assertEquals(listOf("unread-todo:again", "unread-todo:first"), at(expiry - 1).unread.map { it.key })
+        assertEquals(expiry, at(expiry - 1).nextFinishExpiryMs)
+        assertEquals("unread-todo:again", at(expiry).unread.single().key)
+        assertEquals(expiry + 60_000, at(expiry).nextFinishExpiryMs)
+        assertEquals(null, at(expiry + 60_000).nextFinishExpiryMs)
+    }
+
     @Test fun greetingBucketsCoverWholeDay() {
         assertEquals(OverviewGreetingBucket.LateNight, overviewGreetingBucket(2))
         assertEquals(OverviewGreetingBucket.Morning, overviewGreetingBucket(8))

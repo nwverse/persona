@@ -1,6 +1,7 @@
 package node
 
 import (
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 
 	"context"
@@ -193,7 +194,7 @@ func TestConfigureExtraPath(t *testing.T) {
 // still nothing of the node's own PATH.
 func TestHerdrServerEnvHasToolDirs(t *testing.T) {
 	environ := []string{"HOME=/Users/me", "PATH=/Users/me/.persona/bin:/usr/bin"}
-	got := herdrServerEnv(environ, "/bin/zsh", []string{"/opt/tools/bin", "/Users/me/.local/share/mise/shims"})
+	got := termherdr.ServerEnv(environ, "/bin/zsh", []string{"/opt/tools/bin", "/Users/me/.local/share/mise/shims"})
 	if !slices.Contains(got, "PATH=/usr/bin:/bin:/usr/sbin:/sbin:/opt/tools/bin:/Users/me/.local/share/mise/shims") {
 		t.Fatalf("env %q", got)
 	}

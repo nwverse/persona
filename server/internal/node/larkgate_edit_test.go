@@ -27,8 +27,8 @@ import (
 func unwrapEditedHookCommand(t *testing.T, wrapped, wantEdited string) string {
 	t.Helper()
 	wantNotice := proto.EditedExecutionErrorNotice(wantEdited)
-	tail := editedCommandWrapMiddle + shellSingleQuote(wantNotice) + editedCommandWrapSuffix
-	if !strings.HasPrefix(wrapped, editedCommandWrapPrefix) || !strings.HasSuffix(wrapped, tail) {
+	tail := larkgate.EditedCommandWrapMiddle + larkgate.ShellSingleQuote(wantNotice) + larkgate.EditedCommandWrapSuffix
+	if !strings.HasPrefix(wrapped, larkgate.EditedCommandWrapPrefix) || !strings.HasSuffix(wrapped, tail) {
 		t.Fatalf("wrapped command missing expected error-notice wrapper:\ngot:  %q\nwant tail: %q", wrapped, tail)
 	}
 	tree, err := syntax.NewParser().Parse(strings.NewReader(wrapped), "")
@@ -47,11 +47,11 @@ func unwrapEditedHookCommand(t *testing.T, wrapped, wantEdited string) string {
 	if !ok || len(printfCall.Args) != 3 {
 		t.Fatalf("wrapper printf call has unexpected args: %q", wrapped)
 	}
-	gotNotice, dyn := executionWord(printfCall.Args[2])
+	gotNotice, dyn := larkgate.ExecutionWord(printfCall.Args[2])
 	if dyn || gotNotice != wantNotice {
 		t.Fatalf("wrapper printf notice = (%q, dyn=%v), want (%q, false)", gotNotice, dyn, wantNotice)
 	}
-	return wrapped[len(editedCommandWrapPrefix) : len(wrapped)-len(tail)]
+	return wrapped[len(larkgate.EditedCommandWrapPrefix) : len(wrapped)-len(tail)]
 }
 
 func newLarkEditRig(t *testing.T, answer func(proto.Interaction) proto.Resolution, user ...proto.LarkRule) *spaceRig {
@@ -169,7 +169,7 @@ func TestLarkEditHookRetiresOriginalAndGrantsOnlyEditedCallOnce(t *testing.T) {
 	}
 	updatedCommand, _ := updated["command"].(string)
 	innerCommand := unwrapEditedHookCommand(t, updatedCommand, edited)
-	v := classifyLark(innerCommand, r.n.policyConfig().Gates, cwd, r.n.larkCLIRisk(r.n.policyConfig()))
+	v := larkgate.ClassifyLark(innerCommand, r.n.policyConfig().Gates, cwd, r.n.larkCLIRisk(r.n.policyConfig()))
 	if len(v.Calls) != 1 || v.Other || v.Unparsed || v.Unknown || v.Unsure || v.Deny != "" {
 		t.Fatalf("updated command is not the same one standalone call: %q\n%+v", innerCommand, v)
 	}
@@ -177,11 +177,11 @@ func TestLarkEditHookRetiresOriginalAndGrantsOnlyEditedCallOnce(t *testing.T) {
 	if call.Method != http.MethodPost || call.Path != "/conversations/F1/messages" || call.Query != query || call.Gate != 0 || call.CLI {
 		t.Fatalf("edited call identity changed: %+v", call)
 	}
-	oldFields, _, ok := editableTextFields(body)
+	oldFields, _, ok := larkgate.EditableTextFields(body)
 	if !ok {
 		t.Fatal("test body is not editable")
 	}
-	newFields, newText, ok := editableTextFields(call.Body)
+	newFields, newText, ok := larkgate.EditableTextFields(call.Body)
 	if !ok || newText != edited {
 		t.Fatalf("edited body text = %q, %v; body %s", newText, ok, call.Body)
 	}
@@ -286,11 +286,11 @@ func TestLarkEditAcceptsStaticShellQuoting(t *testing.T) {
 			updated, _ := spec["updatedInput"].(map[string]any)
 			command, _ := updated["command"].(string)
 			inner := unwrapEditedHookCommand(t, command, "changed")
-			v := classifyLark(inner, r.n.policyConfig().Gates, cwd, r.n.larkCLIRisk(r.n.policyConfig()))
+			v := larkgate.ClassifyLark(inner, r.n.policyConfig().Gates, cwd, r.n.larkCLIRisk(r.n.policyConfig()))
 			if len(v.Calls) != 1 {
 				t.Fatalf("updated command %q parsed as %+v", inner, v)
 			}
-			_, text, ok := editableTextFields(v.Calls[0].Body)
+			_, text, ok := larkgate.EditableTextFields(v.Calls[0].Body)
 			if !ok || text != "changed" {
 				t.Fatalf("updated body = %q, %v", text, ok)
 			}
@@ -341,7 +341,7 @@ func TestLarkEditHookRetiresDetachedContinuationGrantByApprovalID(t *testing.T) 
 	updated, _ := spec["updatedInput"].(map[string]any)
 	command, _ := updated["command"].(string)
 	inner := unwrapEditedHookCommand(t, command, "edited after detach")
-	v := classifyLark(inner, r.n.policyConfig().Gates, cwd, r.n.larkCLIRisk(r.n.policyConfig()))
+	v := larkgate.ClassifyLark(inner, r.n.policyConfig().Gates, cwd, r.n.larkCLIRisk(r.n.policyConfig()))
 	if len(v.Calls) != 1 {
 		t.Fatalf("updated command = %q (%+v)", inner, v)
 	}
@@ -490,7 +490,7 @@ func TestLarkEditShellPayloadsStayInsideTheTextField(t *testing.T) {
 			updated, _ := spec["updatedInput"].(map[string]any)
 			command, _ := updated["command"].(string)
 			inner := unwrapEditedHookCommand(t, command, edited)
-			v := classifyLark(inner, r.n.policyConfig().Gates, cwd, r.n.larkCLIRisk(r.n.policyConfig()))
+			v := larkgate.ClassifyLark(inner, r.n.policyConfig().Gates, cwd, r.n.larkCLIRisk(r.n.policyConfig()))
 			if len(v.Calls) != 1 || v.Other || v.Unparsed || v.Unknown || v.Unsure || v.Deny != "" {
 				t.Fatalf("text escaped into shell syntax: %q\n%+v", inner, v)
 			}
@@ -498,7 +498,7 @@ func TestLarkEditShellPayloadsStayInsideTheTextField(t *testing.T) {
 			if call.Method != http.MethodPost || call.Path != "/conversations/F1/messages" || call.Query != "a=1" {
 				t.Fatalf("payload changed call identity: %+v", call)
 			}
-			fields, text, ok := editableTextFields(call.Body)
+			fields, text, ok := larkgate.EditableTextFields(call.Body)
 			if !ok || text != edited || string(fields["mentions"]) != "[]" || len(fields) != 2 {
 				t.Fatalf("payload changed another JSON field: %s", call.Body)
 			}
@@ -584,7 +584,7 @@ func TestLarkEditAppliesHotReloadedRulesAndGateReorderWithoutLeakingOriginalGran
 		updated, _ := spec["updatedInput"].(map[string]any)
 		cmd, _ := updated["command"].(string)
 		inner := unwrapEditedHookCommand(t, cmd, "reordered ok")
-		v := classifyLark(inner, r.n.policyConfig().Gates, cwd, r.n.larkCLIRisk(r.n.policyConfig()))
+		v := larkgate.ClassifyLark(inner, r.n.policyConfig().Gates, cwd, r.n.larkCLIRisk(r.n.policyConfig()))
 		if len(v.Calls) != 1 || v.Calls[0].Gate != 1 {
 			t.Fatalf("reordered updated command = %q (%+v)", inner, v)
 		}
@@ -641,9 +641,9 @@ func TestLarkEditExecutionWordEscapesAndFailClosedQuoting(t *testing.T) {
 			`echo "foo\`,
 			`lark-c\li\`,
 		} {
-			v := classifyLark(cmd, r.n.policyConfig().Gates, cwd, r.n.larkCLIRisk(r.n.policyConfig()))
+			v := larkgate.ClassifyLark(cmd, r.n.policyConfig().Gates, cwd, r.n.larkCLIRisk(r.n.policyConfig()))
 			if !v.Unparsed || !v.Other {
-				t.Errorf("classifyLark(%q) = %+v, want unparsed=true other=true", cmd, v)
+				t.Errorf("larkgate.ClassifyLark(%q) = %+v, want unparsed=true other=true", cmd, v)
 			}
 		}
 
