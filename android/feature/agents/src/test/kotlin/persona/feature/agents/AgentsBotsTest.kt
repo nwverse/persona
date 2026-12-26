@@ -29,6 +29,7 @@ import org.junit.Before
 import org.junit.Test
 import persona.core.contracts.Machine
 import persona.core.contracts.Session
+import persona.core.contracts.SessionBot
 import persona.core.contracts.SessionKey
 import persona.core.contracts.api.AgentBot
 import persona.core.contracts.api.AgentBotStatus
@@ -63,8 +64,8 @@ class AgentsBotsTest {
         Dispatchers.resetMain()
     }
 
-    private fun TestScope.start(bots: AgentBots? = service): AgentsViewModel {
-        val model = dependencies.let { AgentsViewModel(it.sessions(), it.interactions(), it.connection(), it.sender(), it.preferences(), botService = bots) }
+    private fun TestScope.start(bots: AgentBots? = service, botsShown: Boolean = true): AgentsViewModel {
+        val model = dependencies.let { AgentsViewModel(it.sessions(), it.interactions(), it.connection(), it.sender(), it.preferences(), botService = bots, initialBotsShown = botsShown) }
         models += model
         backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { model.page.collect {} }
         runCurrent()
@@ -242,5 +243,166 @@ class AgentsBotsTest {
         assertEquals("Watered", landed.rows.first().preview)
         val words = feedPage(feedSession("a")).withBots(listOf(garden.copy(preview = "Watered again"), mine, research))
         assertSame("nothing of the kind changed: the page itself", held, landCritical(held, words))
+    }
+
+    @Test fun coveredBotHomeChatsAreLeftOutEverywhereWhenShownAndReturnWhenHidden() = runTest {
+        val botHome = Session("laptop", "chat-mybot", title = "mybot", state = "working", cwd = "/home/example/bots/mybot",
+            repoRoot = "/home/example/bots/mybot", worktree = "/home/example/bots/mybot", paneId = "herdr:1:1",
+            bot = SessionBot("b-mybot", "mybot", home = true))
+        val botAsk = Session("box", "chat-Garden", title = "Garden", state = "needs_you", cwd = "/home/example/bots/garden",
+            repoRoot = "/home/example/bots/garden", worktree = "/home/example/bots/garden", bot = SessionBot("b-garden", "Garden", home = true))
+        val botNonHome = Session("laptop", "chat-side", title = "Bot side chat", state = "unread", cwd = "/home/example/site",
+            repoRoot = "/home/example/site", worktree = "/home/example/site", bot = SessionBot("b-mybot", "mybot", home = false))
+        val ordinary = Session("laptop", "login", title = "Fix login", state = "working", cwd = "/home/example/site",
+            repoRoot = "/home/example/site", worktree = "/home/example/site")
+        val botsService = FakeBots(listOf(mine, garden.copy(status = AgentBotStatus.NeedsYou, needsYou = 1, ask = "Water now?")))
+        val deps = agentsDependencies(
+            listOf(botHome, botAsk, botNonHome, ordinary),
+            listOf(Machine("laptop", "Laptop", online = true), Machine("box", "Build server", online = true)),
+            pins = listOf(botHome.key.path),
+        )
+        val model = AgentsViewModel(deps.sessions(), deps.interactions(), deps.connection(), deps.sender(), deps.preferences(),
+            botService = botsService, initialBotsShown = true)
+        models += model
+        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { model.page.collect {} }
+        runCurrent()
+
+        val shownPage = model.page.value
+        val shownIds = shownPage.list.groups.flatMap { it.rows }.map { it.id }.toSet()
+        assertEquals(listOf("mybot", "Garden"), shownPage.bots?.rows?.map { it.name })
+        assertFalse(botHome.key.path in shownIds)
+        assertFalse(botAsk.key.path in shownIds)
+        assertTrue(botNonHome.key.path in shownIds)
+        assertTrue(ordinary.key.path in shownIds)
+        assertEquals(2, shownPage.allCount)
+        assertEquals(2, shownPage.machineTotal)
+        assertEquals(mapOf("laptop" to 2, "box" to 0), shownPage.machineCounts.associate { it.machine.id to it.count })
+        assertFalse("empty computer box omitted", shownPage.list.machines.any { it.machine.id == "box" })
+        assertEquals(1, shownPage.list.counts[AgentQuickFilter.Working])
+        assertEquals(0, shownPage.list.counts[AgentQuickFilter.NeedsYou])
+        assertEquals(1, shownPage.list.counts[AgentQuickFilter.Unread])
+        assertTrue("cardless waiting row for covered bot omitted",
+            agentNeedsYouRows(emptyList(), shownPage.sessions, shownPage.settings) { false }.isEmpty())
+
+        // Tapping Working keeps the bot's Home Chat out.
+        model.filter(AgentQuickFilter.Working)
+        runCurrent()
+        assertEquals(setOf(ordinary.key.path), model.page.value.list.groups.flatMap { it.rows }.map { it.id }.toSet())
+
+        // Recently Used omits covered bot Home Chats too.
+        model.filter(AgentQuickFilter.All)
+        model.grouping(AgentGrouping.Recent)
+        runCurrent()
+        assertEquals(setOf(botNonHome.key.path, ordinary.key.path), model.page.value.list.groups.flatMap { it.rows }.map { it.id }.toSet())
+
+        // History range and Console Running have no Bots section, so bot Home Chats are not left out there.
+        model.setConsoleMode(AgentConsoleAgentsMode.Running)
+        runCurrent()
+        assertNull(model.page.value.bots)
+        assertTrue(botHome.key.path in model.page.value.list.groups.flatMap { it.rows }.map { it.id })
+        model.setConsoleMode(null)
+        runCurrent()
+        // History lists ended sessions with no Bots section.
+        model.range(AgentRange.History)
+        runCurrent()
+        assertNull(model.page.value.bots)
+        model.range(AgentRange.Running)
+        runCurrent()
+
+        // Hiding the Bots section returns every bot Home Chat and its counts.
+        model.setBotsShown(false)
+        runCurrent()
+        val hiddenPage = model.page.value
+        assertNull(hiddenPage.bots)
+        val hiddenIds = hiddenPage.list.groups.flatMap { it.rows }.map { it.id }.toSet()
+        assertTrue(botHome.key.path in hiddenIds)
+        assertTrue(botAsk.key.path in hiddenIds)
+        assertEquals(4, hiddenPage.allCount)
+        assertEquals(mapOf("laptop" to 3, "box" to 1), hiddenPage.machineCounts.associate { it.machine.id to it.count })
+        assertEquals(2, hiddenPage.list.counts[AgentQuickFilter.Working])
+        assertEquals(1, hiddenPage.list.counts[AgentQuickFilter.NeedsYou])
+        assertEquals(1, agentNeedsYouRows(emptyList(), hiddenPage.sessions, hiddenPage.settings) { false }.size)
+    }
+
+    @Test fun botHomeChatStaysReachableUntilBotsLoadAndMovesAtomicallyWithoutDuplicates() = runTest {
+        val botHome = Session("laptop", "chat-mybot", title = "mybot", state = "working", lastText = "unique-needle",
+            bot = SessionBot("b-mybot", "mybot", home = true))
+        val ordinary = Session("laptop", "login", title = "Fix login", state = "working")
+        val botsService = FakeBots(emptyList())
+        val deps = agentsDependencies(listOf(botHome, ordinary), listOf(Machine("laptop", "Laptop", online = true)))
+        val model = AgentsViewModel(deps.sessions(), deps.interactions(), deps.connection(), deps.sender(), deps.preferences(),
+            botService = botsService, initialBotsShown = true)
+        models += model
+        val emitted = mutableListOf<AgentsPageState>()
+        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { model.page.collect { if (it.loaded) emitted += it } }
+        runCurrent()
+
+        // Before bots load: no Bots section, Home Chat stays reachable in sessions list.
+        assertNull(model.page.value.bots)
+        assertTrue(botHome.key.path in model.page.value.list.groups.flatMap { it.rows }.map { it.id })
+
+        // Once bots arrive: moves atomically from sessions list to Bots section.
+        botsService.bots.value = listOf(mine)
+        runCurrent()
+        assertEquals(listOf("mybot"), model.page.value.bots?.rows?.map { it.name })
+        assertFalse(botHome.key.path in model.page.value.list.groups.flatMap { it.rows }.map { it.id })
+
+        // A display-only update on the bot still builds no new list.
+        val beforeUpdate = model.page.value
+        botsService.bots.value = listOf(mine.copy(preview = "Updated preview", status = AgentBotStatus.Idle))
+        runCurrent()
+        assertSame(beforeUpdate.list, model.page.value.list)
+
+        // Toggle hidden and back: no emission ever duplicates or drops the bot's chat.
+        model.setBotsShown(false)
+        runCurrent()
+        model.setBotsShown(true)
+        runCurrent()
+
+        assertTrue(emitted.isNotEmpty())
+        for (snapshot in emitted) {
+            val inBots = snapshot.bots?.rows.orEmpty().any { it.chat == botHome.key }
+            val inList = snapshot.list.groups.flatMap { it.rows }.any { it.session.key == botHome.key }
+            assertTrue("every emission places botHome in exactly one place (inBots=$inBots, inList=$inList)", inBots xor inList)
+        }
+
+        // A search that matches the chat's text (not the bot's name) hides the bot row and keeps the chat in search results.
+        model.query("unique-needle")
+        runCurrent()
+        assertNull(model.page.value.bots)
+        assertEquals(listOf(botHome.key.path), model.page.value.list.groups.flatMap { it.rows }.map { it.id })
+    }
+
+    @Test fun coldStartWaitsForDiskRestoreBeforePaintingSoBotHomeDoesNotFlicker() = runTest {
+        val botHome = Session("laptop", "chat-mybot", title = "mybot", state = "working",
+            bot = SessionBot("b-mybot", "mybot", home = true))
+        val ordinary = Session("laptop", "login", title = "Fix login", state = "working")
+        val botsService = FakeBots(emptyList(), initialRestored = false)
+        val sessionsRepo = object : persona.core.contracts.api.SessionsRepository {
+            override val machines = kotlinx.coroutines.flow.MutableStateFlow(listOf(Machine("laptop", "Laptop", online = true)))
+            override val sessions = kotlinx.coroutines.flow.MutableStateFlow(listOf(botHome, ordinary))
+            override val listStatus = kotlinx.coroutines.flow.MutableStateFlow(persona.core.contracts.api.SessionListStatus(loaded = false))
+            override suspend fun refresh() = Unit
+        }
+        val deps = agentsDependencies(listOf(botHome, ordinary), listOf(Machine("laptop", "Laptop", online = true)))
+        val model = AgentsViewModel(sessionsRepo, deps.interactions(), deps.connection(), deps.sender(), deps.preferences(),
+            botService = botsService, initialBotsShown = true)
+        models += model
+        val emitted = mutableListOf<AgentsPageState>()
+        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { model.page.collect { emitted += it } }
+        runCurrent()
+
+        // While bots disk snapshot is restoring and network has not loaded yet, do not flash botHome in sessions list.
+        assertTrue(emitted.none { it.list.groups.flatMap { g -> g.rows }.any { row -> row.session.key == botHome.key } })
+
+        // Once disk restore finishes with cached bots and network marks loaded, botHome appears only in Bots.
+        botsService.bots.value = listOf(mine)
+        botsService.restored.value = true
+        sessionsRepo.listStatus.value = persona.core.contracts.api.SessionListStatus(loaded = true)
+        runCurrent()
+
+        assertTrue(model.page.value.loaded)
+        assertEquals(listOf("mybot"), model.page.value.bots?.rows?.map { it.name })
+        assertTrue(emitted.none { it.list.groups.flatMap { g -> g.rows }.any { row -> row.session.key == botHome.key } })
     }
 }

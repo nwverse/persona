@@ -3,7 +3,7 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { registerModule, resetModulesForTest } from "../../core/module-host";
+import { moduleOn, resetModulesForTest } from "../../core/module-host";
 import { initI18n, t } from "../../i18n";
 import { setPairedToken } from "../../lib/api";
 import { UI_PLACEMENTS_FEATURE } from "../../lib/early-contract";
@@ -12,7 +12,7 @@ import { resetMessagePinsForTests } from "../../lib/message-pins";
 import { setStarredEnabled, setStarredSummary } from "../../lib/starred-summary";
 import { setStarredRows } from "../../lib/starred-rows";
 import { connect, reset as resetStore } from "../../lib/store";
-import { externalReview } from "../../modules/external-review/module";
+import { MODULES, registerModules } from "../../modules";
 import { optInModuleFeatures, optInModules } from "../../test/opt-in-modules";
 import { usageKey } from "../../lib/turn-usage";
 import type { PublicPlacements } from "../../lib/ui-placements-client";
@@ -145,7 +145,7 @@ async function connectHub(withPlacements = true) {
   FakeSocket.last.onopen?.();
   FakeSocket.last.push({
     type: "hello",
-    // The hub serves external reviews, a default-off module since #39824, so "Publish review snapshot…" is on offer.
+    // The hub offers reviews even when this client was built without them.
     features: [...(withPlacements ? [UI_PLACEMENTS_FEATURE] : []), ...optInModuleFeatures("external-review")],
     ...(withPlacements ? { ui_placements_owner: PUBLIC_OWNER } : {}),
   });
@@ -167,6 +167,8 @@ const SAMPLE_USAGE = usageKey({
   entries: [{ model: "claude-haiku-5-5", in: 100, out: 1200, cache_read: 0, cache_write: 0, cache_write_1h: 0 }],
 });
 
+const coreOnly = process.env.PERSONA_WEB_MODULES === "none";
+
 beforeEach(async () => {
   await initI18n("en");
   phoneMode = false;
@@ -175,8 +177,12 @@ beforeEach(async () => {
   localStorage.clear();
   resetStore();
   resetModulesForTest();
-  registerModule(externalReview);
+  const reviews = MODULES.filter(m => m.id === "external-review");
+  if (coreOnly) expect(MODULES).toEqual([]);
+  else expect(reviews).toMatchObject([{ defaultOff: true, feature: "module.external-review" }]);
+  registerModules(reviews);
   optInModules("external-review");
+  expect(moduleOn("external-review")).toBe(!coreOnly);
   resetMessagePinsForTests();
   clearCheckpointSession("m/s");
   setStarredRows(new Map());
@@ -404,7 +410,9 @@ describe("MessageActions + ReplyBar live `core/message.footer` integration", () 
     expect(inline).toEqual(expect.arrayContaining([parent, promote]));
     act(() => { host.querySelector("p")!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true })); });
     await flush(2);
-    expect(menuLabels().filter(label => overflowLabels().includes(label!))).toEqual([read, parent, review, pick]);
+    expect(menuLabels().filter(label => overflowLabels().includes(label!)))
+      .toEqual(coreOnly ? [read, parent, pick] : [read, parent, review, pick]);
+    if (coreOnly) expect(inline).not.toContain(review);
   });
 
   it.each(["desktop", "context", "touch", "long press"])("uses the same five choices for %s even before footer adoption", async surface => {
@@ -445,7 +453,13 @@ describe("MessageActions + ReplyBar live `core/message.footer` integration", () 
       act(() => host.querySelector<HTMLButtonElement>(`${bar} button[aria-label="${label}"]`)!.click());
     }
     await flush(3);
-    expect(menuLabels().filter(label => overflowLabels().includes(label!))).toEqual(overflowLabels());
+    const [read, parent, promote, review, pick] = overflowLabels();
+    expect(menuLabels().filter(label => overflowLabels().includes(label!)))
+      .toEqual(coreOnly ? [read, parent, promote, pick] : overflowLabels());
+    if (coreOnly) {
+      const buttons = host.querySelectorAll("[data-reply-bar] button, [data-reply-touch-bar] button");
+      expect([...buttons].map(el => el.getAttribute("aria-label"))).not.toContain(review);
+    }
     current = snapshot(true);
     FakeSocket.last.push({ type: "ui_placements_changed", owner: PUBLIC_OWNER });
     await flush();

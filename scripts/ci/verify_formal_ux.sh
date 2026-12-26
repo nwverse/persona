@@ -4,9 +4,9 @@
 #
 # Runs the three bounded TLA+ models (ChatScrollU4, ApprovalWaitU2 and ChatTimelineU7) through
 # the shared spec/formal/harness/ four anti-vacuity gates, exports real TypeScript JSONL traces
-# from web/src/lib/ux-formal-trace.test.ts for the two Wave 3 models, refines each model's traces
-# against its fresh TLC graph (ChatTimelineU7 uses its committed reference traces until the Wave 5
-# production emitters land), and runs the unconditional tamper self-test. This lane is deliberately
+# from web/src/lib/ux-formal-trace.test.ts for the two Wave 3 models and real Go JSONL traces from
+# server/internal/assistant/feedwindow/formal_trace_test.go for ChatTimelineU7, refines each model's
+# traces against its fresh TLC graph, and runs the unconditional tamper self-test. This lane is deliberately
 # not wired into any hosted GitHub Actions workflow; it never installs Java and fails fast when
 # JDK 17+/21 is absent.
 # The EXIT/INT/TERM trap terminates tracked background children before removing the temporary
@@ -113,6 +113,7 @@ harness_register_cleanup_path "$WORK"
 BUILD="$WORK/build"
 LOGD="$BUILD/logs"
 TRACE_DIR="$BUILD/traces"
+GO_TRACE_DIR="$TRACE_DIR/chat-timeline"
 mkdir -p "$BUILD" "$LOGD" "$TRACE_DIR"
 
 # Each concurrent TLC chain gets its own module copy, build dir and CDS archive so parallel
@@ -174,6 +175,13 @@ run_vitest_trace_bg() {
   printf '%s\n' "$rc" >"$rcfile"
 }
 
+run_go_chat_timeline_trace_bg() {
+  local log="$1" rcfile="$2"
+  local rc=0
+  ( cd "$REPO_ROOT/server" && PERSONA_CHAT_TIMELINE_TRACE_DIR="$GO_TRACE_DIR" go test -count=1 -run '^TestFormalTraceChatTimelineU7$' ./internal/assistant/feedwindow ) >"$log" 2>&1 || rc=$?
+  printf '%s\n' "$rc" >"$rcfile"
+}
+
 say "Anti-vacuity Gates 1-4 (three models) and real TypeScript trace export, in parallel"
 run_anti_vacuity_bg chat-gates chat-scroll-gates chat-scroll-gates "1,2,3" "$LOGD/gates-chat-scroll.log" "$BUILD/gates-chat-scroll.rc" &
 PID_CHAT_GATES=$!
@@ -203,6 +211,9 @@ fi
 run_vitest_trace_bg "$LOGD/vitest-trace.log" "$BUILD/vitest-trace.rc" &
 PID_VT=$!
 track_bg_pid "$PID_VT"
+run_go_chat_timeline_trace_bg "$LOGD/go-chat-timeline-trace.log" "$BUILD/go-chat-timeline-trace.rc" &
+PID_GO_TRACE=$!
+track_bg_pid "$PID_GO_TRACE"
 wait "$PID_CHAT_GATES" || true
 wait "$PID_APPR_GATES" || true
 wait "$PID_TL_GATES" || true
@@ -216,6 +227,7 @@ if [ -n "$PID_TL_MUTANTS" ]; then
   wait "$PID_TL_MUTANTS" || true
 fi
 wait "$PID_VT" || true
+wait "$PID_GO_TRACE" || true
 
 read_rc() {
   local file="$1"
@@ -238,6 +250,7 @@ if [ "${SKIP_MUTANTS:-0}" != "1" ]; then
   MUT_TL_RC="$(read_rc "$BUILD/mutants-chat-timeline.rc")"
 fi
 VT_RC="$(read_rc "$BUILD/vitest-trace.rc")"
+GO_TRACE_RC="$(read_rc "$BUILD/go-chat-timeline-trace.rc")"
 
 printf '\n-- ChatScrollU4 Gates 1-3 --\n'
 cat "$LOGD/gates-chat-scroll.log"
@@ -290,6 +303,19 @@ elif [ "$CHAT_TRACES" -lt 1 ] || [ "$APPR_TRACES" -lt 1 ]; then
 else
   ok "exported $CHAT_TRACES chat-scroll and $APPR_TRACES approval-wait JSONL trace files"
 fi
+GO_TRACES=0
+if [ "$GO_TRACE_RC" -eq 0 ] && [ -d "$GO_TRACE_DIR" ]; then
+  GO_TRACES="$(find "$GO_TRACE_DIR" -name '*.jsonl' | wc -l | tr -d ' ')"
+  if [ "$GO_TRACES" -ge 1 ]; then
+    cp "$GO_TRACE_DIR"/*.jsonl "$WORK/chat-timeline-gates/traces/"
+  fi
+fi
+if [ "$GO_TRACE_RC" -ne 0 ] || [ "$GO_TRACES" -lt 1 ]; then
+  bad "real Go ChatTimelineU7 trace test failed (rc=$GO_TRACE_RC, traces=$GO_TRACES, see $LOGD/go-chat-timeline-trace.log)"
+  tail -30 "$LOGD/go-chat-timeline-trace.log" >&2 || true
+else
+  ok "exported $GO_TRACES real Go ChatTimelineU7 JSONL trace files"
+fi
 
 validate_traces_bg() {
   local tag="$1" dot="$2" tdir="$3" log="$4" rcfile="$5"
@@ -332,7 +358,7 @@ printf '\n-- ChatScrollU4 trace refinement --\n'
 cat "$LOGD/trace-chat-scroll.log"
 printf '\n-- ApprovalWaitU2 trace refinement --\n'
 cat "$LOGD/trace-approval-wait.log"
-printf '\n-- ChatTimelineU7 reference trace refinement --\n'
+printf '\n-- ChatTimelineU7 reference and server trace refinement --\n'
 cat "$LOGD/trace-chat-timeline.log"
 
 if [ "$TR_CHAT_RC" -eq 0 ]; then
@@ -346,7 +372,7 @@ else
   bad "ApprovalWaitU2 trace refinement or tamper self-test failed (rc=$TR_APPR_RC)"
 fi
 if [ "$TR_TL_RC" -eq 0 ]; then
-  ok "ChatTimelineU7 reference traces refine the graph and tamper is rejected"
+  ok "ChatTimelineU7 reference and server traces refine the graph and tamper is rejected"
 else
   bad "ChatTimelineU7 trace refinement or tamper self-test failed (rc=$TR_TL_RC)"
 fi

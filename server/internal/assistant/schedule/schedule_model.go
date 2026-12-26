@@ -35,6 +35,30 @@ func (c *Component) HasOwnModel(ctx context.Context, t Task) (bool, error) {
 	return def.Binding != (assistantwire.ModelBinding{}), err
 }
 
+// withDefaultLauncher notes for t's start that its launcher is the owner's default for scheduled tasks, where t names nothing
+// of its own. A record with a model or an effort alone counts as named: the launcher saved with it does not say who chose it.
+func (c *Component) withDefaultLauncher(ctx context.Context, t Task) context.Context {
+	record, err := c.host.Models().ModelRecord(ctx, "task."+t.ID)
+	if err != nil || t.Tier != "" || record.Pool != "" || record.Binding != (assistantwire.ModelBinding{}) {
+		return ctx
+	}
+	return models.WithScheduledDefault(ctx, models.TaskDefaultPurpose(t.ID))
+}
+
+// KeepsFollowupModel is FollowupKeepsModel for message p, as it is sent or as the queue kept it. One that can't be told
+// keeps its own.
+func (c *Component) KeepsFollowupModel(ctx context.Context, machine, sid string, p map[string]any) bool {
+	msg, ok := p["message_source"].(*proto.MessageSource)
+	if !ok && p["message_source"] != nil {
+		raw, err := json.Marshal(p["message_source"])
+		if err != nil || json.Unmarshal(raw, &msg) != nil {
+			return true
+		}
+	}
+	keep, err := c.FollowupKeepsModel(ctx, machine, sid, msg)
+	return keep || err != nil
+}
+
 // FollowupKeepsModel covers task conversations created before pick seeding. The task identifies
 // the exception to following defaults. The session supplies what actually ran, even after a task edit.
 func (c *Component) FollowupKeepsModel(ctx context.Context, machine, sid string, msg *proto.MessageSource) (bool, error) {

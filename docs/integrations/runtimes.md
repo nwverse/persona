@@ -728,6 +728,15 @@ to use terminal panes, hooks, and the disk history reader below.
   fallback to terminal occurs only when the `acp` subcommand is missing or `initialize` handshake fails
   and a local terminal engine is available; authentication errors (`-32000`, prompting
   `cursor-agent login`) and environments without a terminal engine return explicit errors directly.
+- **Assistant chats.** Cursor can run Main Chat, and nothing else of the assistant's (no Inbox, guests, schedules or
+  supervision), while the bridge is connected and switched on. The bridge names no launcher of its own, so
+  `launchers.list` puts `assistant: true` on the shell's `cursor` launcher (`cursor.WithAssistantCap`), and the node
+  sends `launchers.changed` when the bridge connects, leaves or is switched: the hub keeps the last list it read. A
+  computer that does not advertise it is refused with a reason that names what to check there. A signed-out
+  `cursor-agent` refuses the message with `cursor_acp_auth_required` and `delivered: "none"`; it is never sent to
+  another launcher, tried again by itself or kept as one that may have gone in, and a message that was already waiting
+  stops there too. A sign-in that expires while the worker runs is met by the turn instead, which says the same words in
+  the language `session.send` named (`lang`; without it, the English text of an older manager's sends).
 - **Process isolation and recovery.** Each active session runs its own `cursor-agent [--model <id>] acp`
   subprocess with `cmd.Dir = cwd` and strips terminal pane variables (`HERDR_PANE_ID`, `HC_TERMINAL_ID`,
   `TMUX_PANE`) so user hooks in `~/.cursor/hooks.json` never mis-associate ACP turns with a pane.
@@ -1154,9 +1163,7 @@ enter `USER_REQUEST`, which agy copies into the checkpoint's user request list. 
 remove that pair. Durable user-request and provenance records (`forward`, `quote`, `quoted-message`,
 `message-source`, `owner-request`, `side-conversation`, `engine-switch`, `meeting-speech`, `selection`, `file`,
 `skill`, `workspace`) stay in `persona-context:///typed.txt` when passed through `context` so downstream history,
-pagination, and authorship readers see them in `USER_REQUEST`. One `skill-instructions` block goes there too: the mark of
-a message that joined a request on a model borrowed for supervision (`BORROWED_MODEL_CONTEXT`), because the transcript
-has to keep it (`docs/assistant/assistant.md`, "Background work holding Antigravity's request"). The native trajectory owns existing requests. Editing
+pagination, and authorship readers see them in `USER_REQUEST`. The native trajectory owns existing requests. Editing
 the exported logs cannot change them, so both readers still recognize historical
 `Content of persona-context:///typed.txt:` recovery/skill-instruction envelopes and the old
 `Content of persona-context:///snapshot.txt:` envelope (#12813, #32861, #35311). A complete trailing

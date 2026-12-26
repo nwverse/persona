@@ -5,6 +5,8 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import ungrouped from "../../../../../spec/fixtures/overview-digest/ungrouped.json";
+import { t } from "../../../i18n";
 import { OverviewDigest } from "./OverviewDigest";
 import type { OverviewDigest as DigestData } from "./digest-types";
 
@@ -122,6 +124,7 @@ describe("OverviewDigest", () => {
     expect(host.textContent).toContain("观测时间");
     expect(host.querySelector('time[datetime="2026-12-05T11:00:00Z"]')).not.toBeNull();
     expect(host.textContent).toContain("Engineering");
+    expect(host.textContent).toContain(t("overview-digest.cluster_ungrouped"));
     expect(host.textContent).toContain("1 活跃");
     expect(host.textContent).toContain("2 项");
     expect(host.querySelector('[data-testid="digest-charts"]')).not.toBeNull();
@@ -136,9 +139,11 @@ describe("OverviewDigest", () => {
     expect(fetchMock).toHaveBeenLastCalledWith("direction", 10);
   });
 
-  it("refetches after todo hub events settle and unsubscribes on unmount", async () => {
+  it("restores groups after a todo event and unsubscribes on unmount", async () => {
+    fetchMock.mockResolvedValueOnce(ungrouped);
     act(() => root.render(<OverviewDigest />));
     await flush();
+    expect(host.querySelector('[role="group"]')).toBeNull();
     const before = fetchMock.mock.calls.length;
     const listeners = hubListeners.get("todos");
     expect(listeners?.size).toBe(1);
@@ -147,6 +152,7 @@ describe("OverviewDigest", () => {
       await new Promise((resolve) => setTimeout(resolve, 300));
     });
     expect(fetchMock.mock.calls.length).toBe(before + 1);
+    expect(host.textContent).toContain("Engineering");
     act(() => root.unmount());
     expect(hubListeners.get("todos")?.size).toBe(0);
   });
@@ -259,20 +265,71 @@ describe("OverviewDigest", () => {
     expect(host.textContent).not.toContain("Historical project");
   });
 
-  it("suppresses a category chart with only one ungrouped cluster", async () => {
-    fetchMock.mockResolvedValue({ axis: "category", top_n: [], clusters: [{ key: "ungrouped", total: 3, open: 1 }] });
+  it("hides the entire cluster section when all axes are ungrouped, keeping the quiet priority list", async () => {
+    fetchMock.mockResolvedValue(ungrouped satisfies DigestData);
     act(() => root.render(<OverviewDigest />));
     await flush();
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(host.textContent).toContain(t("overview-digest.topn_empty"));
+    expect(host.textContent).not.toContain(t("overview-digest.clusters_title"));
+    expect(host.querySelector('[role="group"]')).toBeNull();
+    expect(host.textContent).not.toContain(t("overview-digest.cluster_ungrouped"));
     expect(host.querySelector('[data-testid="digest-charts"]')).toBeNull();
   });
 
-  it("suppresses a direction chart with only one ungrouped cluster", async () => {
+  it("keeps ranked items when all axes are ungrouped", async () => {
+    fetchMock.mockResolvedValue({ ...ungrouped, top_n: fixture.top_n });
+    act(() => root.render(<OverviewDigest />));
+    await flush();
+    expect(host.querySelector('[data-digest-item="todo_ask_1"]')).not.toBeNull();
+    expect(host.textContent).not.toContain(t("overview-digest.clusters_title"));
+    expect(host.textContent).not.toContain(t("overview-digest.cluster_ungrouped"));
+    expect(host.querySelector('[data-testid="digest-charts"]')).toBeNull();
+  });
+
+  it.each(["present", undefined])("keeps a single named project reachable with ungrouped categories (named_clusters=%s)", async (coverage) => {
+    fetchMock.mockImplementation(async (axis: string) => ({
+      ...ungrouped, axis, named_clusters: coverage,
+      clusters: axis === "project" ? [{ key: "garden", label: "Garden", total: 1, open: 1 }] : ungrouped.clusters,
+    }));
+    act(() => root.render(<OverviewDigest />));
+    await flush();
+    expect(host.textContent).not.toContain(t("overview-digest.cluster_ungrouped"));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const project = [...host.querySelectorAll("button")].find((b) => b.textContent === t("overview-digest.axis_project"));
+    await act(async () => { project!.click(); });
+    expect(host.textContent).toContain("Garden");
+    expect(host.querySelector('[data-testid="digest-charts"]')).not.toBeNull();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    fetchMock.mockResolvedValue({ ...ungrouped, axis: "project" });
+    vi.useFakeTimers();
+    try {
+      await act(async () => {
+        hubListeners.get("todos")?.forEach((listener) => listener());
+        await vi.advanceTimersByTimeAsync(300);
+      });
+      expect(host.textContent).not.toContain(t("overview-digest.clusters_title"));
+      expect(host.querySelector('[role="group"]')).toBeNull();
+      expect(host.querySelector('[data-testid="digest-charts"]')).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps the switch back to Category on an ungrouped legacy direction digest", async () => {
     act(() => root.render(<OverviewDigest />));
     await flush();
     fetchMock.mockResolvedValue({ axis: "direction", top_n: [], clusters: [{ key: "ungrouped", total: 3, open: 1 }] });
     const direction = [...host.querySelectorAll("button")].find((button) => button.textContent?.includes("方向"));
     await act(async () => { direction!.click(); await new Promise((resolve) => setTimeout(resolve, 0)); });
+    expect(host.textContent).not.toContain(t("overview-digest.cluster_ungrouped"));
     expect(host.querySelector('[data-testid="digest-charts"]')).toBeNull();
+    const category = [...host.querySelectorAll("button")].find((b) => b.textContent === t("overview-digest.axis_category"));
+    fetchMock.mockResolvedValue(fixture);
+    await act(async () => { category!.click(); });
+    expect(host.textContent).toContain("Engineering");
   });
 
   it("renders acceptance as verification, not an owner decision, and keeps its to-do deep link", async () => {

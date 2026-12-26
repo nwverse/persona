@@ -127,7 +127,13 @@ func (s *Service) newStrengthDraft(ctx context.Context, call assistantwire.Healt
 		return "", err
 	}
 	c := assistantwire.StrengthCard{ID: d.CardID, Conversation: d.Conversation, MachineID: d.MachineID, FeedID: "feed_" + randomHex(8), View: view, Version: 1, At: now}
-	if err := s.h.StrengthStore().HealthStrengthDraftCreate(ctx, d, c); err != nil {
+	if causal, ok := s.h.StrengthStore().(interface {
+		HealthStrengthDraftCreateCard(context.Context, assistantwire.StrengthDraft, *assistantwire.StrengthCard) error
+	}); ok {
+		if err := causal.HealthStrengthDraftCreateCard(ctx, d, &c); err != nil {
+			return "", err
+		}
+	} else if err := s.h.StrengthStore().HealthStrengthDraftCreate(ctx, d, c); err != nil {
 		return "", err
 	}
 	s.h.CardShown(ctx, c)
@@ -171,7 +177,13 @@ func (s *Service) showStrengthDraft(ctx context.Context, call assistantwire.Heal
 		return "", err
 	}
 	c := assistantwire.StrengthCard{ID: next.CardID, Conversation: next.Conversation, MachineID: next.MachineID, FeedID: "feed_" + randomHex(8), View: view, Version: 1, At: time.Now().UTC()}
-	if _, err := st.HealthStrengthDraftMove(ctx, id, d.Revision, old, c); err != nil {
+	if causal, ok := st.(interface {
+		HealthStrengthDraftMoveCard(context.Context, string, int64, json.RawMessage, *assistantwire.StrengthCard) (assistantwire.StrengthDraft, error)
+	}); ok {
+		if _, err := causal.HealthStrengthDraftMoveCard(ctx, id, d.Revision, old, &c); err != nil {
+			return "", err
+		}
+	} else if _, err := st.HealthStrengthDraftMove(ctx, id, d.Revision, old, c); err != nil {
 		return "", err
 	}
 	s.h.CardChanged(ctx, assistantwire.StrengthCard{ID: d.CardID, Conversation: d.Conversation, MachineID: d.MachineID, View: old, Version: d.CardVersion + 1, At: c.At})

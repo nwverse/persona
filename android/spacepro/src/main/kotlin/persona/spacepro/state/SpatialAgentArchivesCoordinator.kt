@@ -88,7 +88,7 @@ class SpatialAgentArchivesCoordinator(
             }
             throw ce
         } catch (error: Throwable) {
-            val (key, detail) = SpatialAgentArchivesPolicy.mapFailure(error)
+            val (key, detail) = SpatialAgentArchivesPolicy.mapFailure(error, fromList = true)
             synchronized(stateLock) {
                 if (hubGen != hubGenerationProvider() || seq != refreshSeq) return
                 _state.value = if (key == SpatialAgentArchivesPolicy.ERROR_UNSUPPORTED) {
@@ -144,7 +144,7 @@ class SpatialAgentArchivesCoordinator(
             }
             throw ce
         } catch (error: Throwable) {
-            val (errKey, detail) = SpatialAgentArchivesPolicy.mapFailure(error)
+            val (errKey, detail) = SpatialAgentArchivesPolicy.mapFailure(error, fromList = false)
             synchronized(stateLock) {
                 if (hubGen != hubGenerationProvider()) return false
                 _state.value = SpatialAgentArchivesReducer.applyError(

@@ -43,8 +43,7 @@ nonisolated enum WatchText {
 
     /// An HTML page a reply shows, by its name.
     static func page(_ page: ReplyPage) -> String {
-        let name = page.name.isEmpty ? String(localized: "Page [Reply Page]") : page.name
-        return String(localized: "[Page: \(name)]", comment: "Watch: stands in for an HTML page a reply shows; its title")
+        page.plainLabel
     }
 
     static func shown(_ raw: String) -> String {
@@ -102,10 +101,10 @@ nonisolated struct WatchMessage: Identifiable, Equatable, Sendable {
     /// watch cannot run one, and a hub from before the `visualizations` feature sends it the page itself.
     static func latest(_ page: [Item]) -> [WatchMessage] {
         var out: [WatchMessage] = []
-        for item in page.reversed() where (item.kind == .text || item.kind == .visualization) && !item.isWithdrawn {
+        for item in page.reversed() where ItemKind.answerKinds.contains(item.kind) && !item.isWithdrawn {
             let raw = item.text ?? ""
             let source = MessageSource.of(item)
-            let text = item.visualization.map { WatchText.page($0) } ?? WatchText.shown(source == nil ? raw : MessageSource.body(item))
+            let text = item.kind == .visualization ? item.pageLabel : WatchText.shown(source == nil ? raw : MessageSource.body(item))
             guard !text.isEmpty else { continue }
             out.append(WatchMessage(id: item.id, ts: item.ts, role: item.role, text: text, from: item.from,
                                     clientMsgID: item.clientMsgID, injected: Injected.of(item),

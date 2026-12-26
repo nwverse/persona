@@ -16,9 +16,9 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-// FileOperationKeep is how long a settled operation stays briefly so a client
+// fileOperationKeep is how long a settled operation stays briefly so a client
 // polling around the long POST's return can read the final state.
-const FileOperationKeep = 10 * time.Minute
+const fileOperationKeep = 10 * time.Minute
 
 type fileOperationEntry struct {
 	op      proto.FileOperation
@@ -47,7 +47,7 @@ func (o *OperationRegistry) Start(id, kind string) (*OperationReporter, error) {
 	defer o.mu.Unlock()
 	now := time.Now()
 	for key, entry := range o.entries {
-		if entry.op.State != proto.FileOperationRunning && now.Sub(entry.updated) > FileOperationKeep {
+		if entry.op.State != proto.FileOperationRunning && now.Sub(entry.updated) > fileOperationKeep {
 			delete(o.entries, key)
 		}
 	}

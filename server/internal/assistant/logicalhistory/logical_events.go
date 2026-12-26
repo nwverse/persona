@@ -66,6 +66,7 @@ func (s *Component) NodeEvent(machine, event string, raw json.RawMessage) bool {
 			return s.w.NodeEvent(machine, event, raw)
 		}
 		s.logical.index.InvalidateCoalesced()
+		s.logical.projCache.Invalidate()
 		rows, index, err := s.ReadLogicalIndex(false, true)
 		if err != nil {
 			return false

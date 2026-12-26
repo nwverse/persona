@@ -229,12 +229,15 @@ func AppendSwitchBlockers(out []BusyItem, mid, name string, rows []proto.Session
 }
 
 // plannedSwitchBlocks applies the same card discount as NewIdleSource before the
-// shared switch predicate. Native activity, queued work, uncertain states and
+// shared switch predicate, and leaves out the messages other conversations sent
+// (QueuedRelayed): the manager keeps those and delivers them after a restart
+// (#42059). Native activity, the runtime's own queue, uncertain states and
 // actual waiting prompts still block.
 func plannedSwitchBlocks(s *proto.Session, cards [2]int) bool {
 	if s.State == proto.StateNeedsYou && waitsOnlyUnwaited(s, cards) {
 		s.State, s.PendingInteractions = "", 0
 	}
+	s.Queued = s.Queued[:max(0, len(s.Queued)-int(s.QueuedRelayed))]
 	return proto.BlocksPlannedSwitch(*s)
 }
 

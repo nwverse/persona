@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -139,10 +140,10 @@ func TestRuntimeRowExtrasReadsAsEachAlone(t *testing.T) {
 		`{"sessions":null}`, `{"sessions":{}}`, `{}`, `[`,
 	} {
 		got := runtimeRowExtras(json.RawMessage(params), 4)
-		unlisted, said := unlistedTranscripts(json.RawMessage(params))
+		unlisted, said := runtimereg.ParseUnlistedTranscripts(json.RawMessage(params), validID)
 		each := rowExtras{resumeArgvs(json.RawMessage(params)), runtimeextras.Transcripts(json.RawMessage(params), namesTranscript),
 			runtimeextras.EarlierTranscripts(json.RawMessage(params), namesTranscript, validID),
-			runtimeCodexThreads(json.RawMessage(params)), runtimeAgyConversations(json.RawMessage(params)), unlisted, said, nil}
+			runtimereg.ParseCodexThreads(json.RawMessage(params), namesCodexThread), runtimeAgyConversations(json.RawMessage(params)), unlisted, said, nil}
 		if !reflect.DeepEqual(got, each) {
 			t.Errorf("%s:\nread %+v\nwas  %+v", params, got, each)
 		}
@@ -150,11 +151,11 @@ func TestRuntimeRowExtrasReadsAsEachAlone(t *testing.T) {
 	// An empty list says "none"; a push without the field, or with something else there, says nothing.
 	for params, want := range map[string]bool{`{"unlisted_transcripts":[]}`: true, `{"unlisted_transcripts":["x"]}`: true, `{}`: false,
 		`{"unlisted_transcripts":null}`: false, `{"unlisted_transcripts":"x"}`: false} {
-		if _, said := unlistedTranscripts(json.RawMessage(params)); said != want {
+		if _, said := runtimereg.ParseUnlistedTranscripts(json.RawMessage(params), validID); said != want {
 			t.Errorf("%s: said %v, want %v", params, said, want)
 		}
 	}
-	if got := runtimeCodexThreads(json.RawMessage(`{"sessions":[{"session_id":"paseo-c1","codex_thread":` + tr + `},{"session_id":"paseo-c2","codex_thread":"x"}]}`)); len(got) != 1 || got["paseo-c1"] != "0e000000-0000-4000-8000-0000000000ff" {
+	if got := runtimereg.ParseCodexThreads(json.RawMessage(`{"sessions":[{"session_id":"paseo-c1","codex_thread":`+tr+`},{"session_id":"paseo-c2","codex_thread":"x"}]}`), namesCodexThread); len(got) != 1 || got["paseo-c1"] != "0e000000-0000-4000-8000-0000000000ff" {
 		t.Errorf("codex threads read as %v", got)
 	}
 	if got := runtimeAgyConversations(json.RawMessage(`{"sessions":[{"session_id":"paseo-a1","agy_conversation":` + agyUpper + `},{"session_id":"paseo-a2","agy_conversation":"x"},{"session_id":"agy-2586fbd7-0a15-45b4-88d9-c9900c30a2f1","agy_conversation":` + agyUpper + `}]}`)); len(got) != 1 || got["paseo-a1"] != "2586fbd7-0a15-45b4-88d9-c9900c30a2f1" {

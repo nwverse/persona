@@ -50,13 +50,8 @@ A settings-revision mismatch returns `409 stale_settings`; a wrong password or a
 
 ### Runner nodes and Hub self-update
 
-During a blue-green Hub switch, sessions on a remote resident node (`node_update: true`)
-that explicitly announces the optional `node_runner_v1` capability do not block Hub self-update,
-including when automatic node updates are enabled. A deploying computer still blocks. Local
-nodes, ephemeral nodes, missing capabilities and non-slot restarts keep their existing policy.
-This does not authorize a node hot update: that separately requires `node_hot_update_v1`.
-There is no protocol-floor change; older hubs ignore the optional capability and newer hubs
-keep the conservative behavior for older nodes.
+The [Hub restart rules](../operations/hub-update.md#runner-nodes-and-hub-self-update) distinguish `session_host_v1`
+from the older `node_runner_v1`. See [node handover](#capability-gated-runner-handover) for changes to the node binary.
 
 
 ### Typed to-do conditions
@@ -850,7 +845,7 @@ The UUID is case-insensitive. The hub builds a digest from the operation kind, p
 
 For `/annotation-messages`, a paired full device and the UUID header are required. The body accepts `text`, optional `images`, and `client_msg_id` (set from the header). The hub admits only the exact machine and session in its current visible, writable view before entering the ordinary send path. This is a snapshot check, not a lock against changes on another process. A confirmed send returns `200 {"delivered":"yes","machine_id":"…","session_id":"…"}`; a queued or uncertain result is not confirmation. An older hub's 404 does not authorize retrying through `/messages` or selecting another destination.
 
-`GET /api/v1/ops/{id}` returns the record `{id,device_id,kind,target,digest,state,result,created_at,updated_at}`. `target` contains `path` / `query`. Once recorded, `result` is `{status,body,content_type?}`, where `body` is the base64 of the original HTTP response bytes. It returns 404 when the record doesn't exist or doesn't belong to the current device credential. The master token has no device ID, so its queries are not filtered by device ownership.
+`GET /api/v1/ops/{id}` returns the record `{id,device_id,kind,target,digest,state,result,created_at,updated_at,terminal?}`. `target` contains `path` / `query`. Once recorded, `result` is `{status,body,content_type?}`, where `body` is the base64 of the original HTTP response bytes. A `pending` operation (or an abandoned restart-recovered `unknown` with no result) past the hub's 15-minute execution bound (`updated_at`, falling back to `created_at`) is durably converged via `FinishClientOp` to `state: "unknown"` with a `504` `{"code":"op_timed_out","delivered":"unknown"}` result without overwriting any concurrently completed outcome or enabling blind duplicate retries. `terminal: true` is included when the receipt state will not transition further on its own (omitted while actively `pending`, within the 30-second slot-switch recovery grace, or awaiting an active to-do delivery settlement). It returns 404 when the record doesn't exist or doesn't belong to the current device credential. The master token has no device ID, so its queries are not filtered by device ownership.
 
 | `state` | Meaning and retry behavior |
 | --- | --- |
@@ -3088,7 +3083,7 @@ with its `shelved` rows), To verify, Parked, Persona reviewing and Finished.
 | POST | `/api/v1/sessions/{mid}/{sid}/rename` | `{"tab_name"?, "title"?}`: the tab uses `herdr tab rename`; the session name sends `/rename <name>` to the running claude (it writes `custom-title`) after the same checks as a message (409 `dialog_open` / `input_draft`, nothing typed; on Orca the box probe tells Claude's grey suggestion from a draft, #19353), and if it isn't running, appends the same `custom-title` line to the transcript directly. For assistant chats, `title` is also recorded as the user-given title (the hub's `assistant.titles`, no longer overwritten by automatic titles, `docs/assistant/assistant.md` ("Chat titles")); Codex assistant chats are only recorded on the hub. With an extension's token the title is only a hint: the hub still names a chat it started after its first turn (#3758) |
 | POST | `/api/v1/sessions/{mid}/{sid}/autoname` | #7432, hub feature `agent_autoname`, full devices only: the model names this Agent session now → `{"ok", "title", "title_source": "auto", "changed"}`, the list update sent before the answer. Asked by the user, so the automatic naming's limits and a hand-written name do not hold it back; Persona's own conversations are refused (400 `assistant_session`). Request, answer and error codes: "Naming an Agent on request". Answered by the manager (relayed by the hub to the computer's owner) |
 | GET / PUT | `/api/v1/mutes` | Mutes, same structure as pins and following a renamed space as they do, plus `allowed` (Agents with notifications turned on individually while their space is muted). Rule: the Agent itself in sessions → muted; in allowed → not muted; otherwise go by its space. Muted Agents / spaces get no notifications at all (done, needs you) and are shown dimmed on the phone; cached in hub memory, updated on PUT. GET returns the cached list when available; a failed initial read returns 500 (`code: internal`) without a mute list and is retried on the next read. Clients keep their previous copy on failure; only a successful read may replace it |
-| GET | `/api/v1/hub/update` | The hub's version and update state (`docs/operations/hub-update.md`): `{version, build, channel, can_update, why_not?, latest?{version, build, released, notes, newer, bad, held?}, state, progress?, busy:[{machine_id, machine, session_id?, title}], error?, auto, auto_notice, hide_update_notice, check_interval_minutes?, last_check?, confirmed, process}`; `check_interval_minutes` is the effective background-check interval (5–1440 minutes, default 60), omitted by older hubs; `process` is this hub process, numbers and times only: `{started_at, errors, errors_hours}`, when it started and how many errors it logged in the hour under way and the `errors_hours` − 1 (23) before it (since `started_at` when that is later; what its error reports count as errors, never what they said; `docs/operations/hub-update.md` ("Running since and errors")), absent from an older hub; `state`: `idle` / `checking` / `available` / `downloading` / `waiting_idle` / `restarting` / `confirming` / `updated` / `rolled_back` / `failed`; `busy` lists what a restart would interrupt (chats working or waiting for an answer, machines being redeployed); `auto_notice`: the user hasn't been told "automatic updates are on" yet; `hide_update_notice`: when true, clients hide routine update banners (`available`, `new_image`, `auto_on`, `client_compat_paused`) while keeping blocking compatibility alerts, active update progress, and rollback notices (omitted by older hubs, defaulting to false); `latest.held`: why automatic update won't install this newer version (its code may not include the commit this hub is running, `docs/operations/hub-update.md` ("No regression")), though a manual update still can; a Docker hub also has `image{name, tag, pinned}` (the image it runs; `pinned`: the tag is a version number, so `.env` must be changed first), `latest` is the newest release on the registry (`build` is 0, no `released`), and `POST …/check` asks the registry; all `/api/v1/hub/update` endpoints return 503 `internal` with a localized unavailable message when persisted update settings cannot be read. Failed reads are retried, and no settings/history write or automatic update proceeds from unread settings |
+| GET | `/api/v1/hub/update` | The hub's version and update state (`docs/operations/hub-update.md`): `{version, build, channel, can_update, why_not?, latest?{version, build, released, notes, newer, bad, held?}, state, progress?, busy:[{machine_id, machine, session_id?, title}], error?, auto, auto_notice, hide_update_notice, check_interval_minutes?, last_check?, confirmed, front_process_wait?, process}`; `front_process_wait` `{since, machine_id?, machine?, reason}` says since when the hub's front process waits to be replaced after an update, which computer cannot confirm that it is idle (none when no computer is in the way), and the reason, a code or the front process's own words (`docs/operations/hub-update.md`), absent when nothing waits and from an older hub, and never in the WebSocket event; `check_interval_minutes` is the effective background-check interval (5–1440 minutes, default 60), omitted by older hubs; `process` is this hub process, numbers and times only: `{started_at, errors, errors_hours}`, when it started and how many errors it logged in the hour under way and the `errors_hours` − 1 (23) before it (since `started_at` when that is later; what its error reports count as errors, never what they said; `docs/operations/hub-update.md` ("Running since and errors")), absent from an older hub; `state`: `idle` / `checking` / `available` / `downloading` / `waiting_idle` / `restarting` / `confirming` / `updated` / `rolled_back` / `failed`; `busy` lists what a restart would interrupt (chats working or waiting for an answer, machines being redeployed); `auto_notice`: the user hasn't been told "automatic updates are on" yet; `hide_update_notice`: when true, clients hide routine update banners (`available`, `new_image`, `auto_on`, `client_compat_paused`) while keeping blocking compatibility alerts, active update progress, and rollback notices (omitted by older hubs, defaulting to false); `latest.held`: why automatic update won't install this newer version (its code may not include the commit this hub is running, `docs/operations/hub-update.md` ("No regression")), though a manual update still can; a Docker hub also has `image{name, tag, pinned}` (the image it runs; `pinned`: the tag is a version number, so `.env` must be changed first), `latest` is the newest release on the registry (`build` is 0, no `released`), and `POST …/check` asks the registry; all `/api/v1/hub/update` endpoints return 503 `internal` with a localized unavailable message when persisted update settings cannot be read. Failed reads are retried, and no settings/history write or automatic update proceeds from unread settings |
 | POST | `/api/v1/hub/update/check` | Check now, returns the same as above |
 | POST | `/api/v1/hub/update` | `{"now"?: true}` start updating: download, verify, wait until the assistant and Agents are idle, replace, restart; `now` is "update now" after a second confirmation and doesn't wait for idle. Not a release build (`dev` / `docker`), or no newer version 409 (`error` explains; for Docker it gives the `docker compose pull` command) |
 | PUT | `/api/v1/hub/update/settings` | `{"auto"?: bool, "auto_notice_seen"?: bool, "auto_update_nodes"?: bool, "hide_update_notice"?: bool, "check_interval_minutes"?: number}`: the automatic update switch (on by default); changing `auto` also counts as having told the user; `check_interval_minutes` must be within 5–1440 or the hub refuses it with 409 `conflict` and a localized message, and a saved change reschedules the background loop and broadcasts `hub_update`; changing `hide_update_notice` broadcasts a `hub_update` event to connected clients; a failed save returns 503 `internal`. Retrying after storage recovery preserves update history and the bad-build list |
@@ -4748,7 +4743,7 @@ Server → client:
 | `assistant_saved_prompts` | No payload: the user's saved prompts changed (#7329); clients re-read `GET /api/v1/assistant/saved-prompts`. From another manager it carries `manager`, and only the shown manager's counts, as `assistant_schedule` |
 | `assistant_starred` | No snapshot payload. After a star is added or removed, the selected assistant’s clients re-read `GET /api/v1/assistant/starred`. The hub stamps `manager` on another manager’s update. |
 | `assistant_labs_seen` | `labs_seen` (string array): the assistant's committed set of seen Labs experiment IDs. The hub stamps `manager` on another manager's update. Clients union the array for that assistant, so a replay or concurrent receipt cannot put an unread indicator back. The normal assistant view supplies the set after a fresh connection. |
-| `assistant_settings` | `manager` identifies the assistant whose to-do Labs flag, folding or attention preferences changed. The hub stamps it for every sender, including the built-in assistant. Clients can re-read `GET /api/v1/assistant` for that manager. |
+| `assistant_settings` | `manager` identifies the assistant whose to-do Labs flag, folding or attention preferences changed, or whose hub transcription became available or unavailable for meetings or dictation. The hub stamps it for every sender, including the built-in assistant. Clients can re-read `GET /api/v1/assistant` for that manager. |
 | `assistant_notifications` | No payload: the assistant's notification log changed (a `notify_user` alert or a scheduled task's push was recorded, or one was marked handled or unhandled); clients showing the Inbox's History tab (formerly Notifications) re-read `GET /api/v1/assistant/notifications`. From another manager it carries `manager`, as `assistant_schedule` |
 | `assistant_watches` | No payload: the assistant's external watch rules changed (created, paused, resumed, deleted, or matched); clients showing watches re-read `GET /api/v1/assistant/watches`. From another manager it carries `manager`, as `assistant_schedule` |
 | `spending_cap_exceeded` | `notice` (`SpendingCapNotice`: `window` (`daily`/`monthly`), `period_start`, `resets_at`, `metric` (`cost_usd`/`tokens`/`calls`), `action` (`stop`/`ask_owner`/`warn_only`), `used_cost_usd?`, `limit_cost_usd?`, `used_tokens?`, `limit_tokens?`, `used_calls?`, `limit_calls?`, `source?`, `summary`): a spending window first crossed its cap; sent once per window together with the owner P0 push. Clients re-read `GET /api/v1/settings/spending-cap` for the snapshot. From another manager the hub stamps `manager` |
@@ -8401,6 +8396,48 @@ The three tail selectors are exclusive and cannot be combined with `since`, `pag
 The conversation's `clear_floor_at` bounds timeline and pending feed items. A cursor for another conversation or a
 clear floor that has changed receives HTTP 400. Use the existing `before_clear=1` mode to read pre-clear history.
 
+### Chat feed causal anchors (U7, `#40625`)
+
+Assistant feed items may carry four optional, backward-compatible causal fields: `turn_id` (the prose turn identity
+when the server can prove it), `after_item_id` (the transcript item after which the card renders; the same field name
+and meaning as a historical branch feed item), `causal_seq` (a positive, per-conversation monotonic sequence assigned
+when the server writes the item) and `causal_epoch` (the positive generation of the conversation that wrote it).
+Older managers and older stored rows omit all four or carry zero/absent values; clients must keep their existing
+wall-clock merge for such legacy feed items and must never infer an anchor from timestamps or body text.
+
+The assistant feed write path (including task and plan cards, receipts, notices, views, handoff updates and message
+cards) stores and emits the same causal fields on `assistant_feed` WebSocket frames, initial and paginated
+`GET /api/v1/assistant/conversations/{id}/feed` responses, tail and pending pages, and reconnect catch-up. Event-log
+resume replays the stored frame unchanged, and non-resume catch-up rereads the same rows, so out-of-order delivery,
+duplicates, pagination and reconnect converge on one server-assigned sequence and one epoch for every feed ID.
+`after_item_id` anchors a card to the turn or item that caused it; a card anchored to the turn's user item renders
+after the assistant reply of that turn and before the next user item (`U7-CAUSAL-PRECEDENCE`). Cards whose anchor is
+not in the loaded transcript window stay held until the page that contains it arrives (`U7-ANCHOR-RESOLUTION`);
+unanchored or legacy cards use the deterministic settled fallback (`U7-SETTLED-LIVENESS`).
+
+#### Clear floor and branch rewind for the feed
+
+The wire `clear_floor_seq` defined under "Direction conversation clearing" is the transcript segment's exclusive
+lower bound; the shared fixture mapping `clear_floor = clear_floor_seq + 1` applies to transcript and effective causal
+sequences. `assistant_feed.causal_seq` is an independent per-conversation feed counter and is never compared with the
+transcript `clear_floor_seq` coordinate. In the direction clear commit transaction the server atomically persists the
+feed clear fence in `assistant_feed_causal_state`: it advances `causal_epoch`, records that new generation as
+`clear_epoch`, records the highest pre-clear feed `causal_seq` as `clear_before_seq`, and keeps the next feed sequence
+strictly above `clear_before_seq`. Default (after-clear) reads drop every non-legacy feed card whose `causal_epoch` is
+older than `clear_epoch` or whose `causal_seq` is at or below `clear_before_seq`, so a pre-clear card with a high feed
+sequence and a clock-skewed timestamp cannot survive; cards written after the clear carry the newer epoch and a higher
+sequence and are retained. Legacy pre-U7 rows (`causal_epoch = 0` and `causal_seq = 0`) keep the existing
+`clear_floor_at` time window and are never given a fabricated sequence. The feed response includes `clear_floor_seq`
+alongside `clear_floor_at` after a clear commits, and `before_clear=1` reads earlier cards through the existing
+cursor.
+
+A committed historical branch rewind is an authoritative rewrite: it advances the causal epoch without changing the
+clear fence, archives every feed card whose `after_item_id` or `turn_id` names a removed item (or whose position is in
+the rewritten tail) across the conversation's complete feed history, without a 500-row pagination cap, and prunes
+those cards from active feed reads and catch-up logs, so a retracted card is never resurrected by reconnect,
+pagination or a stale replay. A replacement card written after the rewind carries the newer `causal_epoch` and starts
+with fresh resolution state.
+
 ## MCP tools (`personad mcp`)
 
 `personad mcp` handles each request separately (a tool waiting on the phone doesn't block other tools). When Claude Code sends `notifications/cancelled` (this turn was stopped), it cancels that call and doesn't answer; the socket to the node hangs up with it, and the hub withdraws its card via `rpc.cancel` (#3525, #2597).
@@ -9455,7 +9492,7 @@ The normative text, with every rule, limit and error, is [meeting-minutes.md](..
 - **Conversations**: the room is a guest conversation of kind `meeting` (Claude Code only, no runtime tools, meeting tools only, none of the owner's Claude Code instructions, settings or hooks), with `origin: "meeting"`; the follow-up is a normal Persona conversation with `origin: "meeting_followup"`; both have `origin_ref` the recording id. Message source `meeting` marks the room's header, batches, heard questions and forwarded photos. A message sent into an ended room is `409 meeting_ended`.
 - **Event**: `meeting_live` `{recording_id, changed, revs}`, content-free (`revs` are numbers: each changed part's revision, for `lines` the live log's length), at most one a second per recording; clients read only the newer parts (`GET …/live?parts=…`, lines `?from=` their next position, `GET …/photos` for `photos`, which has a revision on `GET …/live` but no field there: `?parts=photos` returns only `{"revs": {"photos": n}}`). Phase 5 adds `transcription` and `interim` (`revs.interim` moves with each caption); #17674 adds `speakers`.
 - **Settings** in `GET` / `PUT /api/v1/assistant` (phase 5): `meeting_transcription_default` (`device` until changed, or `hub`; else `400 bad_transcription_mode`), `meeting_glossary` (a list of strings, `[]` by default; trimmed, repeats dropped; more than 200 terms or one over 40 characters is `400 bad_glossary`), `meeting_transcription_extension` (`""` for the built-in voice extension's contribution, or `<extension id>/<contribution id>` naming an installed `transcription` contribution, else `400 bad_transcription_extension`), and the read-only `meeting_transcription_ready` (ignored on `PUT`). Changing them takes full credentials (`403 forbidden`); `persona_settings` changes only the default, after a confirmation card. The reminders while a meeting records (#22603): `meeting_quiet_minutes` (20; 0 never, else 5–240), `meeting_limit_minutes` (180; 0 never, else 30–720) and `meeting_quiet_auto_end` (`false`); out of bounds is `400 bad_meeting_guard` ([meeting-minutes.md](../assistant/meeting-minutes.md) "Reminders while a meeting records").
-- **Dictation** (#18439): `GET` / `PUT /api/v1/assistant` carries `dictation_transcription_mode` (`auto`, `hub`, or `device`, default `auto`), `dictation_transcription_extension` (empty follows the meeting choice, otherwise an installed transcription contribution), and cached read-only `dictation_transcription_ready`. Invalid choices return `bad_dictation_mode` or `bad_dictation_extension`. `GET /api/v1/assistant/dictation` upgrades with full credentials only, at most two sessions at once. The client sends `start` with an optional `lang` (a hint, never a lock; the iPhone omits it so mixed-language speech keeps the service's automatic detection), then PCM16 little-endian mono audio at 16 kHz in binary frames of at most 64 KiB. The hub replies `ready`, `interim`, `sentence`, `error`, or `done`; `stop` drains final results for up to 8 seconds (a Whisper-style service transcribes the last utterance only then) and `cancel` ends immediately. Sessions are bounded to five minutes and 9,600,000 bytes. Audio and recognized text are not stored by this bridge.
+- **Dictation** (#18439): `GET` / `PUT /api/v1/assistant` carries `dictation_transcription_mode` (`auto`, `hub`, or `device`, default `auto`), `dictation_transcription_extension` (empty follows the meeting choice, otherwise an installed transcription contribution), and cached read-only `dictation_transcription_ready` (the contribution can transcribe; it does not depend on recording). Invalid choices return `bad_dictation_mode` or `bad_dictation_extension`. `GET /api/v1/assistant/dictation` upgrades with full credentials only, at most two sessions at once. The client sends `start` with an optional `lang` (a hint, never a lock; the iPhone omits it so mixed-language speech keeps the service's automatic detection), then PCM16 little-endian mono audio at 16 kHz in binary frames of at most 64 KiB. The hub replies `ready`, `interim`, `sentence`, `error`, or `done`; `stop` drains final results for up to 8 seconds (a Whisper-style service transcribes the last utterance only then) and `cancel` ends immediately. Sessions are bounded to five minutes and 9,600,000 bytes. Audio and recognized text are not stored by this bridge.
 - **Minutes** items may cite a photo (`photo`, phase 3); in hub mode `detail.segments` items carry `source` (`hub`, `device`; a `source` the phone uploads is ignored); a phone segment fills in where the hub's sentences, taken together, cover no more than half of it, and every check of whether a recording has text counts that transcript, without Persona's echo. Hub-mode minutes wait for the final pass (the stored audio at 4×; at most 45 minutes after `complete`), and the hub deletes the meeting's audio once the minutes from the final transcript are written.
 - **Voice** (phase 4, `meeting` in the built-in voice extension's `features`): protocol 2 `start` with `mode: "meeting"`, `recording_id` and the room as `target`, checked by the extension with `GET …/live` (the hub's token): a room that is not that recording's or not `ready` is the fatal `not_meeting_room`; and `talk` frames (`{"type": "talk", "on": bool}`); audio only between them, in either transcription mode (the extension feeds the upstream silence outside them and drops the app's audio there). Any other call bound to a room is the fatal `meeting_room`. The user-speech gate always holds for a meeting call: its `speech_gate` neither turns it off nor brings Send Anyway. Details in [voice.md](../assistant/voice.md) "Meeting calls".
 - **Talk about this meeting** (phase 6, no flag): **Talk about this meeting** on any recording's detail writes into the follow-up through `…/followup`, by text or by a protocol 2 call bound to it; `kind` on `GET /api/v1/kb-search` and on the voice `search_knowledge` tool (`recordings` for meetings); the minutes push carries `recording_id` ("Recording sync" above).
@@ -10738,8 +10775,10 @@ existing items endpoint and continue using the returned page boundaries. Send `i
 `user_inputs=1` when the expanded navigation index is needed. Targeted item and navigation window requests still
 resolve older links through the public conversation. The conversation feed defaults to items created after the clear.
 Its `before_clear=1` mode pages earlier cards using the existing feed cursor. Keep that mode on continuation requests.
-The feed response includes `clear_floor_at` after a clear commits. The views, view actions, and inline card keys in the feed
-snapshot follow the same window. An explicitly addressed card retains its original identity.
+The feed response includes `clear_floor_at` and `clear_floor_seq` after a clear commits. Default feed reads apply
+the persisted causal clear fence (the epoch and pre-clear feed maximum described in "Chat feed causal anchors"), not
+the transcript `clear_floor_seq` coordinate. The views, view actions, and inline card keys in the feed snapshot follow
+the same window. An explicitly addressed card retains its original identity.
 
 ### Cache keepalive fields (#12786)
 
@@ -10914,8 +10953,13 @@ commands remain compatible; the additive manager table can remain in place.
 
 ### Capability-gated Runner handover
 
-All additions are optional and leave the node protocol floor unchanged. Old nodes keep
-`waiting_idle` and, when supported, `draining`; missing capabilities never authorize a hot switch.
+The [current node](../../server/internal/node/assistant_runner.go) advertises `session_host_v1` when it can
+hand over hosted sessions. The [manager](../../server/internal/devices/deploy_rpc.go) verifies `node.info.handover`
+and the new process instance before confirming a [session host update](../operations/node-update.md#session-host-handover).
+
+The [older deployment path](../../server/internal/devices/deploy_legacy.go) below applies when the predecessor
+lacks `session_host_v1`. These optional fields leave the node protocol floor unchanged. Older nodes without
+the hot-update capability keep `waiting_idle` and, when supported, `draining`.
 A node may announce `node_hot_update_v1` only when its commit path bounds starting work to
 30 seconds and admitted RPCs to 10 seconds, returning `node_update_busy` before switching
 if either cannot safely finish. The hub skips its idle polling only for that capability.
@@ -10943,7 +10987,7 @@ reported Runners whose nonempty version differs from the current node version. O
 is hidden. Machines explains that these conversations continue on the previous version and
 switch after finishing; it does not imply that the node update is still waiting for them.
 Old clients ignore added fields and unknown phases; new clients keep their generic deployment
-fallback for unknown phases. Capability production and Runner retirement are separate node work.
+fallback for unknown phases. See [node update operations](../operations/node-update.md#capability-gated-runner-handover) when troubleshooting this path.
 
 ### Queued question delivery feedback (#19397)
 

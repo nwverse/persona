@@ -22,7 +22,7 @@ items:
         note: The Bots page (#41199). A tap opens the bot's chat, also from the Messages page, Spotlight and the Open Personal Agent intent.
       android:
         status: shipped
-        note: A Bots section on top of the Agents list (#41195). It starts hidden (Settings › Appearance › Interface layout).
+        note: A Bots section on top of the Agents list (#41195), hidden by default (Settings › Appearance › Interface layout); when shown, covered `bot.home` chats leave the Agents list, and when hidden they carry a Bot mark (#42034).
       harmony:
         status: gap
         note: No Bots list yet; lists personal Agent rows in the Personal Agents sheet and opens their own messages without reading `bot`.
@@ -89,8 +89,8 @@ items:
         status: shipped
         note: List, confirmation, message menus and the refusal's action. The list's menu entry and the button on messages nobody typed start hidden (Interface Layout).
       ios:
-        status: gap
-        note: Keeps the eligibility.json rule.
+        status: shipped
+        note: Message menus on any turn and reply, the confirmation with the list behind it, and the way back under a refused, failed or interrupted turn.
       android:
         status: gap
         note: Keeps the eligibility.json rule.
@@ -99,10 +99,12 @@ items:
         note: Keeps the eligibility.json rule.
     exit_bar: Every client replays rewind_points.json.
     evidence:
-      issues: [40310]
+      issues: [40310, 41719]
       paths:
         - server/internal/transcript/rewind_point.go
         - server/internal/node/assistant_rewind.go
+        - apple/Shared/RewindPoints.swift
+        - apple/Persona/Views/Rewind/RewindPointSheet.swift
         - web/src/lib/rewind-points.ts
         - web/src/pages/rewind/RewindPicker.tsx
         - spec/fixtures/rewind-edit/rewind_points.json

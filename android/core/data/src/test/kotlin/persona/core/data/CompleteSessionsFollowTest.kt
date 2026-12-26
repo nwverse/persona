@@ -19,6 +19,30 @@ import org.junit.Test
 class CompleteSessionsFollowTest {
     private val complete = SessionListFilter(requiresCompleteMembership = true)
 
+    @Test fun returningToOverviewPicksUpAMissedWorkingTransitionWithOneDelta() = runTest {
+        val unread = Session("demo", "chat", state = "unread")
+        val hub = JournalHub(0).apply { add(unread) }
+        val connection = Connection().apply { lastHello = Hello(features = listOf("sessions_list")) }
+        val repository = HubSessionsRepository(hub, connection, backgroundScope)
+        connection.events.emit(connection.lastHello!!)
+        repository.setListFilter(complete)
+        connection.state.value = ConnectionState.Online
+        runCurrent()
+        val previousReads = hub.deltaReads
+        hub.add(unread.copy(state = "working"))
+        assertEquals(AgentState.Unread, repository.sessions.value.single().agentState)
+        repeat(3) { repository.requestSessionChanges() }
+        advanceTimeBy(100); runCurrent()
+        assertEquals(AgentState.Working, repository.sessions.value.single().agentState)
+        assertEquals(previousReads + 1, hub.deltaReads)
+        assertEquals(1, hub.baselines)
+        assertEquals(0, hub.legacyReads)
+        connection.state.value = ConnectionState.WaitingForNetwork
+        repository.requestSessionChanges()
+        advanceTimeBy(100); runCurrent()
+        assertEquals(previousReads + 1, hub.deltaReads)
+    }
+
     @Test fun onlyChangedHeldDecisionsInManagerDeltasReachTheReceiptBeforeTheRowIsPublished() = runTest {
         val hub = JournalHub(0)
         val failed = HeldAgentMessage("kept", state = "failed", error = "Not sent", computer = "Demo Mac")

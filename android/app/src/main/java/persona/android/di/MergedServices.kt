@@ -145,6 +145,9 @@ internal fun mergedSessions(stacks: GroupStacks): SessionsRepository = object : 
         )
     }
     override suspend fun refresh() = stacks.forEach { it.repositories.sessions.refresh() }
+    override fun requestSessionChanges() {
+        stacks.stacks.value.forEach { it.repositories.sessions.requestSessionChanges() }
+    }
     override suspend fun refreshMachine(machineId: String) = refreshOwnedSessions(machineId) { namespace, raw ->
         // Unlike the all-hubs refresh, this read proves this machine's own hub answered (#10671).
         stacks.use(namespace) { it.repositories.sessions.refreshMachine(raw) }

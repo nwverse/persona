@@ -324,10 +324,13 @@ type Store struct {
 	// legacyItemWriteFault is a test-only fault seam for the one-time legacy
 	// metadata reconciliation; it is consulted before each conditional write.
 	legacyItemWriteFault func(kind, id string) error
-	recordingReadWait    func()             // per-store read-entry observation for concurrency tests
-	itemMetaReadDone     func()             // per-store metadata-miss observation for cancellation tests
-	itemFullReads        atomic.Int64       // full-body Item reads, for N+1 regression assertions
-	recordingRemove      func(string) error // per-store commit fault injection
+	// legacyItemFullReads counts full-file reads performed by the legacy item
+	// reconciliation write path, for streaming-scan regression assertions.
+	legacyItemFullReads atomic.Int64
+	recordingReadWait   func()             // per-store read-entry observation for concurrency tests
+	itemMetaReadDone    func()             // per-store metadata-miss observation for cancellation tests
+	itemFullReads       atomic.Int64       // full-body Item reads, for N+1 regression assertions
+	recordingRemove     func(string) error // per-store commit fault injection
 	// kbdocRollbackWrite overrides the durable restore primitive used by a
 	// failed KBDoc group rollback. It is a test-only fault seam (nil means the
 	// normal archiveWrite); forward writes keep bypassing it so recovery and

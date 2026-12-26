@@ -1113,7 +1113,7 @@ It also lists the transcript every unarchived session of the index runs, however
 
 ### Unread when a turn ends unseen (#6477)
 
-A desktop app session's finished turn is Unread on the phone, and its finished push follows the hub's usual rules, as for a Codex App chat or a Claude in Tern (`node/claudedesktop_unread.go`).
+A desktop app session's finished turn is Unread on the phone, and its finished push follows the hub's usual rules, as for a Codex App chat or a Claude in Tern (`node/agentexec/claude/desktop/seen.go`).
 Before, its status file's `idle` was listed `idle`, which the hub takes as seen: no Unread, no push.
 
 - **What the app keeps:** no read state on disk. Its index records when it last brought a session into view (`lastFocusedAt`) and when a turn of it last began or ended (`lastTurnEdgeAt`).

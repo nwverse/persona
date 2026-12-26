@@ -2,47 +2,35 @@ package node
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
 	"strconv"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/nodeproto"
-	"github.com/nwverse/persona/server/internal/proto"
 )
 
-var updateInventoryInstance = newUUID()
-
-func updateDigest(value any) string {
-	// Only concrete JSON contract types reach here; none contains a channel,
-	// function or float. Still fail closed if that changes.
-	data, err := json.Marshal(value)
-	if err != nil {
-		return ""
-	}
-	h := sha256.Sum256(data)
-	return hex.EncodeToString(h[:])
-}
+func processExecPath(pid int) (string, error) { return doctor.ProcessExecPath(pid) }
 
 func (n *Node) updateInventory(ctx context.Context, target nodeclient.UpdateInventoryTarget) (nodeclient.UpdateInventory, error) {
-	return n.collectUpdateInventory(ctx, target, updateProcessCensus)
+	return n.collectUpdateInventory(ctx, target, func(ctx context.Context) ([]doctor.UpdateProcess, error) {
+		return doctor.UpdateProcessCensus(ctx, updateProcessArgv)
+	})
 }
 
-func (n *Node) collectUpdateInventory(ctx context.Context, target nodeclient.UpdateInventoryTarget, census func(context.Context) ([]updateProcess, error)) (nodeclient.UpdateInventory, error) {
+func (n *Node) collectUpdateInventory(ctx context.Context, target nodeclient.UpdateInventoryTarget, census func(context.Context) ([]doctor.UpdateProcess, error)) (nodeclient.UpdateInventory, error) {
 	out := nodeclient.UpdateInventory{Schema: 1, Capability: nodeproto.ManagerUpdateInventory, Target: target,
-		Instance: updateInventoryInstance, Version: n.Version, Sources: map[string]string{}, Rows: []nodeclient.UpdateActivity{}}
+		Instance: doctor.UpdateInventoryInstance(), Version: n.Version, Sources: map[string]string{}, Rows: []nodeclient.UpdateActivity{}}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	n.mu.Lock()
 	machine, epoch := n.machineID, n.engEpoch
 	n.mu.Unlock()
 	if target.Manager == "" || target.Manager == "assistant" || !validID(target.Main) ||
-		target.Machine == "" || machine != target.Machine || n.uid == "" || target.MachineUID != n.uid || !validUpdateRevision(target.AuthorityRevision) {
+		target.Machine == "" || machine != target.Machine || n.uid == "" || target.MachineUID != n.uid || !doctor.ValidUpdateRevision(target.AuthorityRevision) {
 		return out, errors.New("explicit update inventory identity conflicts or is unavailable")
 	}
 	if n.sessionScope != nil || n.state == nil || n.stateReady == nil || n.state.isLoading() {
@@ -86,7 +74,7 @@ func (n *Node) collectUpdateInventory(ctx context.Context, target nodeclient.Upd
 	}
 	r.mu.Unlock()
 	coveredEndpoints := map[string]bool{}
-	authorities := map[string]updateTerminalSource{}
+	authorities := map[string]doctor.UpdateTerminalSource{}
 	for _, spec := range config.Servers {
 		c := remotes[spec.ID]
 		if c == nil || c.spec != spec {
@@ -99,11 +87,11 @@ func (n *Node) collectUpdateInventory(ctx context.Context, target nodeclient.Upd
 		if _, duplicate := authorities[spec.Endpoint]; duplicate {
 			return out, errors.New("app-server endpoint has conflicting source identities")
 		}
-		authorities[spec.Endpoint] = updateTerminalSource{endpoint: spec.Endpoint, activity: observation}
+		authorities[spec.Endpoint] = doctor.UpdateTerminalSource{Endpoint: spec.Endpoint, Activity: observation}
 		out.Sources["app-server:"+spec.ID] = observation.Revision
 		for _, row := range observation.Threads {
 			row.ID = codexSourceID(spec.Home, row.ID, config.LegacyHome)
-			out.Rows = append(out.Rows, updateCodexActivity("app-server:"+spec.ID, row, observation.Revision))
+			out.Rows = append(out.Rows, doctor.UpdateCodexActivity("app-server:"+spec.ID, row, observation.Revision))
 		}
 		coveredEndpoints[spec.Endpoint] = true
 	}
@@ -111,7 +99,7 @@ func (n *Node) collectUpdateInventory(ctx context.Context, target nodeclient.Upd
 		return out, errors.New("app-server source set changed or is incomplete")
 	}
 	hostSources := map[string]string{}
-	terminalPIDs, err := n.observeUpdateHosts(ctx, before, authorities, hostSources)
+	terminalPIDs, err := doctor.ObserveUpdateHosts(ctx, n.hosts.All(), before, authorities, hostSources)
 	if err != nil {
 		return out, err
 	}
@@ -122,10 +110,8 @@ func (n *Node) collectUpdateInventory(ctx context.Context, target nodeclient.Upd
 	for _, p := range processes {
 		owned[p.cmd.Process.Pid] = true
 	}
-	for _, p := range before {
-		if !owned[p.PID] && !terminalPIDs[p.PID] && (p.Endpoint == "" || p.Endpoint == "stdio://" || !coveredEndpoints[p.Endpoint]) {
-			return out, fmt.Errorf("unobserved live agent process %d", p.PID)
-		}
+	if err := doctor.CheckUnobservedAgentProcesses(before, owned, terminalPIDs, coveredEndpoints); err != nil {
+		return out, err
 	}
 	finalRetained, err := n.observeUpdateRetained(ctx, target)
 	if err != nil {
@@ -143,11 +129,11 @@ func (n *Node) collectUpdateInventory(ctx context.Context, target nodeclient.Upd
 		if err != nil {
 			return out, err
 		}
-		if observation.Revision != authorities[spec.Endpoint].activity.Revision {
+		if observation.Revision != authorities[spec.Endpoint].Activity.Revision {
 			return out, errors.New("app-server activity changed during complete read")
 		}
 	}
-	if _, err := n.observeUpdateHosts(ctx, before, authorities, finalSources); err != nil {
+	if _, err := doctor.ObserveUpdateHosts(ctx, n.hosts.All(), before, authorities, finalSources); err != nil {
 		return out, err
 	}
 	if len(finalSources) != len(hostSources) {
@@ -178,38 +164,16 @@ func (n *Node) collectUpdateInventory(ctx context.Context, target nodeclient.Upd
 		sameRemotes = sameRemotes && r.remotes[id] == c
 	}
 	r.mu.Unlock()
-	if !unchanged || structure != finalStructure || updateDigest(before) != updateDigest(after) ||
-		updateDigest(config) != updateDigest(finalConfig) || !sameRemotes {
+	if !unchanged || structure != finalStructure || doctor.UpdateDigest(before) != doctor.UpdateDigest(after) ||
+		doctor.UpdateDigest(config) != doctor.UpdateDigest(finalConfig) || !sameRemotes {
 		return out, errors.New("node identity or source ownership changed during complete read")
 	}
 	if err := ctx.Err(); err != nil {
 		return out, err
 	}
-	out.Sources["owner-processes"] = updateDigest(after)
-	out.Sources["assistant-ownership"] = structure
-	out.Sources["codex-config"] = updateDigest(config)
-	// The persisted main is covered even when it has no live runtime. This is
-	// derived only after every live source answered; no historical status is used.
-	mainFound := false
-	for _, row := range out.Rows {
-		mainFound = mainFound || row.Session == target.Main
-	}
-	if !mainFound {
-		out.Rows = append(out.Rows, nodeclient.UpdateActivity{Source: "not-loaded", Session: target.Main, Status: proto.StatusOffline, Revision: structure})
-	}
-	sort.Slice(out.Rows, func(i, j int) bool {
-		a, b := out.Rows[i], out.Rows[j]
-		if a.Source != b.Source {
-			return a.Source < b.Source
-		}
-		return a.Session < b.Session
-	})
-	out.Revision, err = nodeclient.InventoryRevision(out)
-	if err != nil {
+	if err := doctor.FinalizeUpdateInventory(&out, target.Main, structure, doctor.UpdateDigest(after), doctor.UpdateDigest(config)); err != nil {
 		return out, err
 	}
-	out.Complete = true
-	out.CompletedAt = time.Now().UTC()
 	return out, nil
 }
 
@@ -244,7 +208,7 @@ func (n *Node) updateAssistantSet() ([]*assistantProc, string) {
 	}
 	sort.Strings(keys)
 	sort.Slice(out, func(i, j int) bool { return fmt.Sprintf("%p", out[i]) < fmt.Sprintf("%p", out[j]) })
-	return out, updateDigest(keys)
+	return out, doctor.UpdateDigest(keys)
 }
 
 // Check the source owners before and after collecting their activity. Fresh
@@ -320,14 +284,4 @@ func (n *Node) updateSourceCoverage(ctx context.Context, processes []*assistantP
 		return errors.New("host configuration unavailable")
 	}
 	return nil
-}
-
-func updateCodexActivity(source string, row updateCodexThread, revision string) nodeclient.UpdateActivity {
-	return nodeclient.UpdateActivity{Source: source, Session: row.ID, Live: true, Status: row.Status,
-		Background: row.BackgroundTerminals, PendingInteractions: row.PendingInteractions, Revision: revision}
-}
-
-func validUpdateRevision(value string) bool {
-	data, err := hex.DecodeString(value)
-	return err == nil && len(data) == sha256.Size
 }

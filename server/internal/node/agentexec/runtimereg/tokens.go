@@ -17,21 +17,21 @@ const (
 	// through a cold start, the agy cold-start gate and the in-flight call.
 	DefaultOriginStartTTL  = nodeproto.SessionStartSeconds * time.Second
 	DefaultOriginQueuedTTL = 20 * time.Minute
-	MaxPendingStarts       = 256
+	maxPendingStarts       = 256
 	MaxOriginEpochs        = 4096
 )
 
 // PendingToken is the exported alias of the unexported token record. An alias
 // declares no app-exported-record; the node kernel aliases its root
 // pendingOriginStart/pendingGuestStart types onto the matching instantiation.
-type PendingToken[H comparable] = Token[H]
+type PendingToken[H comparable] = token[H]
 
-// Token is one single-use pending origin/guest attestation. H is the concrete
+// token is one single-use pending origin/guest attestation. H is the concrete
 // connection identity the node kernel owns (its *runtimeConn); the book treats
 // it opaquely and requires comparability so host identity is pointer equality.
 // Every field is unexported: the package starts at zero app-exported-record
 // counts, and the node kernel reaches the few white-box fields through accessors.
-type Token[H comparable] struct {
+type token[H comparable] struct {
 	host              H
 	token             string
 	origin            string
@@ -52,10 +52,10 @@ type Token[H comparable] struct {
 }
 
 // NewToken builds a pending token record.
-func NewToken[H comparable](host H, token, origin, launcher, cwd, kind string, tools []string, roomSessionID, expectedSessionID string, allowTransition bool, epoch uint64, now time.Time, ttl time.Duration) *Token[H] {
-	return &Token[H]{
+func NewToken[H comparable](host H, tok, origin, launcher, cwd, kind string, tools []string, roomSessionID, expectedSessionID string, allowTransition bool, epoch uint64, now time.Time, ttl time.Duration) *PendingToken[H] {
+	return &token[H]{
 		host:              host,
-		token:             token,
+		token:             tok,
 		origin:            origin,
 		launcher:          launcher,
 		cwd:               cwd,
@@ -69,61 +69,46 @@ func NewToken[H comparable](host H, token, origin, launcher, cwd, kind string, t
 	}
 }
 
-// TokenID returns the one-time token key.
-func (t *Token[H]) TokenID() string { return t.token }
-
 // Epoch returns the revocation epoch captured at begin.
-func (t *Token[H]) Epoch() uint64 { return t.epoch }
-
-// Aborted reports whether the token was aborted.
-func (t *Token[H]) Aborted() bool { return t.aborted }
+func (t *token[H]) Epoch() uint64 { return t.epoch }
 
 // SetAborted marks the token aborted (the node's white-box persist hook).
-func (t *Token[H]) SetAborted(v bool) { t.aborted = v }
-
-// AbortedPtr exposes the abort flag as a *bool for the bind fence.
-func (t *Token[H]) AbortedPtr() *bool { return &t.aborted }
-
-// Consumed reports whether the token was consumed.
-func (t *Token[H]) Consumed() bool { return t.consumed }
+func (t *token[H]) SetAborted(v bool) { t.aborted = v }
 
 // AttestedSession returns the session id recorded after attestation.
-func (t *Token[H]) AttestedSession() string { return t.attestedSessionID }
+func (t *token[H]) AttestedSession() string { return t.attestedSessionID }
 
 // ExpectedSession returns the bound session id.
-func (t *Token[H]) ExpectedSession() string { return t.expectedSessionID }
+func (t *token[H]) ExpectedSession() string { return t.expectedSessionID }
 
 // Host returns the owning connection identity.
-func (t *Token[H]) Host() H { return t.host }
-
-// Origin returns the attestation origin.
-func (t *Token[H]) Origin() string { return t.origin }
+func (t *token[H]) Host() H { return t.host }
 
 // Launcher returns the launcher captured at begin.
-func (t *Token[H]) Launcher() string { return t.launcher }
+func (t *token[H]) Launcher() string { return t.launcher }
 
 // Cwd returns the working directory captured at begin.
-func (t *Token[H]) Cwd() string { return t.cwd }
+func (t *token[H]) Cwd() string { return t.cwd }
 
 // Kind returns the guest kind.
-func (t *Token[H]) Kind() string { return t.kind }
+func (t *token[H]) Kind() string { return t.kind }
 
 // Tools returns the canonical guest tool allowlist.
-func (t *Token[H]) Tools() []string { return t.tools }
+func (t *token[H]) Tools() []string { return t.tools }
 
 // RoomSession returns the provisional guest room session id.
-func (t *Token[H]) RoomSession() string { return t.roomSessionID }
+func (t *token[H]) RoomSession() string { return t.roomSessionID }
 
 // AllowTransition reports whether the token permits an origin transition.
-func (t *Token[H]) AllowTransition() bool { return t.allowTransition }
+func (t *token[H]) AllowTransition() bool { return t.allowTransition }
 
 // AbortFlag returns a pointer to the abort flag for the bind fence.
-func (t *Token[H]) AbortFlag() *bool { return &t.aborted }
+func (t *token[H]) AbortFlag() *bool { return &t.aborted }
 
 // SetVisitorBinding installs the confirmation required before the new worker may run.
-func (t *Token[H]) SetVisitorBinding(confirm func(string) error) { t.confirmVisitor = confirm }
+func (t *token[H]) SetVisitorBinding(confirm func(string) error) { t.confirmVisitor = confirm }
 
-func (t *Token[H]) ConfirmVisitor(id string) error {
+func (t *token[H]) ConfirmVisitor(id string) error {
 	if t.confirmVisitor != nil {
 		return t.confirmVisitor(id)
 	}
@@ -131,10 +116,10 @@ func (t *Token[H]) ConfirmVisitor(id string) error {
 }
 
 // SetKnownBefore records the session ids already known on the node before a fresh start.
-func (t *Token[H]) SetKnownBefore(before map[string]bool) { t.knownBefore = before }
+func (t *token[H]) SetKnownBefore(before map[string]bool) { t.knownBefore = before }
 
 // KnownBefore reports whether sid was already known on the node before this start began.
-func (t *Token[H]) KnownBefore(sid string) bool { return t != nil && t.knownBefore[sid] }
+func (t *token[H]) KnownBefore(sid string) bool { return t != nil && t.knownBefore[sid] }
 
 // CanonicalTools trims, drops empty entries, sorts and deduplicates guest tool
 // allowlists so attestation matches the companion's normalized policy.
@@ -149,8 +134,8 @@ func CanonicalTools(tools []string) []string {
 	return slices.Compact(out)
 }
 
-// PruneExpired drops expired records. Callers hold the registry lock.
-func PruneExpired[H comparable](tokens map[string]*Token[H], now time.Time) {
+// pruneExpired drops expired records. Callers hold the registry lock.
+func pruneExpired[H comparable](tokens map[string]*PendingToken[H], now time.Time) {
 	for tok, rec := range tokens {
 		if rec == nil || (!rec.expiresAt.IsZero() && !now.Before(rec.expiresAt)) {
 			delete(tokens, tok)
@@ -158,48 +143,16 @@ func PruneExpired[H comparable](tokens map[string]*Token[H], now time.Time) {
 	}
 }
 
-// PruneEpochs keeps at most MaxOriginEpochs revocation epochs, retaining those
-// referenced by live tokens. Callers hold the registry lock.
-func PruneEpochs[H comparable](epochs map[string]uint64, tokenSets ...map[string]*Token[H]) {
-	if len(epochs) <= MaxOriginEpochs {
-		return
-	}
-	active := map[string]struct{}{}
-	for _, set := range tokenSets {
-		for _, rec := range set {
-			if rec != nil && rec.expectedSessionID != "" {
-				active[rec.expectedSessionID] = struct{}{}
-			}
-		}
-	}
-	for len(epochs) > MaxOriginEpochs {
-		var oldestID string
-		var oldestEpoch uint64
-		for sid, ep := range epochs {
-			if _, keep := active[sid]; keep {
-				continue
-			}
-			if oldestID == "" || ep < oldestEpoch {
-				oldestID, oldestEpoch = sid, ep
-			}
-		}
-		if oldestID == "" {
-			break
-		}
-		delete(epochs, oldestID)
-	}
-}
-
 // Begin inserts rec after pruning expiry and enforcing the cap by evicting the
 // oldest expiry. The caller supplies rec with its expiry already set via
 // NewToken; Begin only manages the map and cap.
-func Begin[H comparable](tokens map[string]*Token[H], rec *Token[H], now time.Time) {
+func Begin[H comparable](tokens map[string]*PendingToken[H], rec *PendingToken[H], now time.Time) {
 	if tokens == nil || rec == nil {
 		return
 	}
-	PruneExpired(tokens, now)
+	pruneExpired(tokens, now)
 	if _, exists := tokens[rec.token]; !exists {
-		for len(tokens) >= MaxPendingStarts {
+		for len(tokens) >= maxPendingStarts {
 			var oldestTok string
 			var oldestAt time.Time
 			for k, v := range tokens {
@@ -222,18 +175,18 @@ func Begin[H comparable](tokens map[string]*Token[H], rec *Token[H], now time.Ti
 }
 
 // End deletes a token, marking it aborted when it never attested.
-func End[H comparable](tokens map[string]*Token[H], token string) {
-	if token == "" {
+func End[H comparable](tokens map[string]*PendingToken[H], tok string) {
+	if tok == "" {
 		return
 	}
-	if rec := tokens[token]; rec != nil && rec.attestedSessionID == "" {
+	if rec := tokens[tok]; rec != nil && rec.attestedSessionID == "" {
 		rec.aborted = true
 	}
-	delete(tokens, token)
+	delete(tokens, tok)
 }
 
 // Abort removes a token and marks it aborted unless it attested.
-func Abort[H comparable](tokens map[string]*Token[H], rec *Token[H]) {
+func Abort[H comparable](tokens map[string]*PendingToken[H], rec *PendingToken[H]) {
 	if rec == nil {
 		return
 	}
@@ -245,7 +198,7 @@ func Abort[H comparable](tokens map[string]*Token[H], rec *Token[H]) {
 
 // AbortIfUnattested removes a token and returns its attested session when the
 // consumed record already attested; otherwise it aborts and returns false.
-func AbortIfUnattested[H comparable](tokens map[string]*Token[H], rec *Token[H]) (string, bool) {
+func AbortIfUnattested[H comparable](tokens map[string]*PendingToken[H], rec *PendingToken[H]) (string, bool) {
 	if rec == nil {
 		return "", false
 	}
@@ -261,7 +214,7 @@ func AbortIfUnattested[H comparable](tokens map[string]*Token[H], rec *Token[H])
 // non-transition token for a queued success or a deadline timeout keeps a
 // bounded TTL so the in-flight attestation can still settle; every other case
 // deletes it.
-func ReleaseForCall[H comparable](tokens map[string]*Token[H], rec *Token[H], queued bool, callErr error, now time.Time, queueTTL, ttl time.Duration) {
+func ReleaseForCall[H comparable](tokens map[string]*PendingToken[H], rec *PendingToken[H], queued bool, callErr error, now time.Time, queueTTL, ttl time.Duration) {
 	if rec == nil {
 		return
 	}
@@ -287,16 +240,16 @@ func ReleaseForCall[H comparable](tokens map[string]*Token[H], rec *Token[H], qu
 }
 
 // ConsumeOrigin validates and consumes an origin token.
-func ConsumeOrigin[H comparable](tokens map[string]*Token[H], host H, token, origin, sessionID string, now time.Time) (*Token[H], error) {
-	if token == "" {
+func ConsumeOrigin[H comparable](tokens map[string]*PendingToken[H], host H, tok, origin, sessionID string, now time.Time) (*PendingToken[H], error) {
+	if tok == "" {
 		return nil, fmt.Errorf("invalid origin_token")
 	}
-	rec := tokens[token]
+	rec := tokens[tok]
 	if rec == nil || rec.host != host || rec.consumed {
 		return nil, fmt.Errorf("invalid or expired origin_token")
 	}
 	if !rec.expiresAt.IsZero() && !now.Before(rec.expiresAt) {
-		delete(tokens, token)
+		delete(tokens, tok)
 		return nil, fmt.Errorf("invalid or expired origin_token")
 	}
 	if rec.origin != origin {
@@ -306,22 +259,22 @@ func ConsumeOrigin[H comparable](tokens map[string]*Token[H], host H, token, ori
 		return nil, fmt.Errorf("session_id mismatch")
 	}
 	rec.consumed = true
-	delete(tokens, token)
+	delete(tokens, tok)
 	return rec, nil
 }
 
 // ConsumeGuest validates and consumes a guest token, including normalized tool
 // equality.
-func ConsumeGuest[H comparable](tokens map[string]*Token[H], host H, token, kind string, tools []string, sessionID string, now time.Time) (*Token[H], error) {
-	if token == "" {
+func ConsumeGuest[H comparable](tokens map[string]*PendingToken[H], host H, tok, kind string, tools []string, sessionID string, now time.Time) (*PendingToken[H], error) {
+	if tok == "" {
 		return nil, fmt.Errorf("invalid guest_token")
 	}
-	rec := tokens[token]
+	rec := tokens[tok]
 	if rec == nil || rec.host != host || rec.consumed {
 		return nil, fmt.Errorf("invalid or expired guest_token")
 	}
 	if !rec.expiresAt.IsZero() && !now.Before(rec.expiresAt) {
-		delete(tokens, token)
+		delete(tokens, tok)
 		return nil, fmt.Errorf("invalid or expired guest_token")
 	}
 	if rec.kind != kind {
@@ -340,12 +293,12 @@ func ConsumeGuest[H comparable](tokens map[string]*Token[H], host H, token, kind
 		return nil, fmt.Errorf("session_id mismatch")
 	}
 	rec.consumed = true
-	delete(tokens, token)
+	delete(tokens, tok)
 	return rec, nil
 }
 
 // RecordAttested marks a live token attested; false when aborted.
-func RecordAttested[H comparable](rec *Token[H], sessionID string) bool {
+func RecordAttested[H comparable](rec *PendingToken[H], sessionID string) bool {
 	if rec == nil || rec.aborted {
 		return false
 	}
@@ -354,7 +307,7 @@ func RecordAttested[H comparable](rec *Token[H], sessionID string) bool {
 }
 
 // AttestedSession returns the attested session for a consumed token.
-func AttestedSession[H comparable](rec *Token[H]) (string, bool) {
+func AttestedSession[H comparable](rec *PendingToken[H]) (string, bool) {
 	if rec == nil {
 		return "", false
 	}
@@ -364,7 +317,7 @@ func AttestedSession[H comparable](rec *Token[H]) (string, bool) {
 // RevokeForSession deletes tokens bound to session whose host matches.
 // hostMatch receives the record and returns whether its connection is the
 // revoked one.
-func RevokeForSession[H comparable](tokens map[string]*Token[H], sessionID string, hostMatch func(*Token[H]) bool) {
+func RevokeForSession[H comparable](tokens map[string]*PendingToken[H], sessionID string, hostMatch func(*PendingToken[H]) bool) {
 	if sessionID == "" {
 		return
 	}

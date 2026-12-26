@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
+	"strings"
 	"sync"
 	"time"
 
@@ -48,6 +50,7 @@ type LogicalDeviceState struct {
 	subagentWatches, subagentFollows map[[2]string]subagentBinding
 	// recentStarts keeps newly started assistant conversations visible until the node's full sessions.list catches up.
 	recentStarts fleetinventory.RecentStarts
+	projCache    projectionCache
 }
 
 // SetSessionWatch records (watch) or clears (unwatch) one session.watch payload under the state lock.
@@ -125,12 +128,29 @@ func (c *Component) ReadLogicalIndex(useLastGood bool, coalesce ...bool) ([]db.L
 
 func (c *Component) LogicalChanged() {
 	c.logical.index.Invalidate()
+	c.logical.projCache.Invalidate()
 	c.w.ForgetSearchRefusals()
 }
 
 // ForgetRecentStart clears any temporary started-session fallback for sid.
 func (c *Component) ForgetRecentStart(machine, sid string) {
-	c.logical.recentStarts.Forget(machine, sid)
+	var sameMachine func(string, string) bool
+	if c.w != nil {
+		if ld, ok := c.w.DeviceLayer().(*LogicalDevices); ok {
+			if machine != "" {
+				machine = ld.Devices.Canonical(machine)
+			}
+			sameMachine = ld.sameMachine
+		}
+	}
+	c.logical.recentStarts.Forget(machine, sid, sameMachine)
+}
+
+// ConversationDeleted clears any retained recent-start entry for sid and
+// invalidates the logical conversation index.
+func (c *Component) ConversationDeleted(machine, sid string) {
+	c.ForgetRecentStart(machine, sid)
+	c.LogicalChanged()
 }
 
 // LogicalIndexCached returns the in-memory logical conversation projection without touching
@@ -727,6 +747,26 @@ func (d *logicalDevices) projectSessions(dst []proto.Session, machine string, ro
 }
 
 func (d *logicalDevices) projectSessionsState(dst []proto.Session, machine string, rows []db.LogicalConversation, index map[[2]string]*db.LogicalConversation, segments SegmentGenerations) ([]proto.Session, bool, bool, bool, bool) {
+	now := time.Now()
+	fleetVer := fleetinventory.FleetSessionsVersion(d.Devices)
+	var cacheKey projectionCacheKey
+	if fleetVer != 0 {
+		if indexVer := d.s.logical.index.CurrentVersion(rows); indexVer != 0 {
+			cacheKey = projectionCacheKey{
+				machine:   machine,
+				fleetVer:  fleetVer,
+				indexVer:  indexVer,
+				recentVer: d.s.logical.recentStarts.Version(),
+			}
+			if cached, ok := d.s.logical.projCache.get(cacheKey, segments != nil, now); ok {
+				out := append(dst, cached.list...)
+				if segments != nil && len(cached.segments) > 0 {
+					maps.Copy(segments, cached.segments)
+				}
+				return out, cached.known, cached.complete, cached.sourceListed, cached.sourceComplete
+			}
+		}
+	}
 	out, known, listed, complete := dst, false, true, true
 	// The canonical machine already lists the ordinary physical sessions of its aliases.
 	if d.Devices.Canonical(machine) == machine {
@@ -746,7 +786,7 @@ func (d *logicalDevices) projectSessionsState(dst []proto.Session, machine strin
 		clear(physical[len(out):])
 	} else if d.Devices.Has(machine) {
 		known = true
-		_, _, okListed, okComplete := fleetinventory.SnapshotDeviceSessionsState(d.Devices, nil, d.Devices.Canonical(machine))
+		_, okListed, okComplete := fleetinventory.DeviceSessionsState(d.Devices, d.Devices.Canonical(machine))
 		if !okListed {
 			listed = false
 		}
@@ -757,10 +797,12 @@ func (d *logicalDevices) projectSessionsState(dst []proto.Session, machine strin
 	sourceListed, sourceComplete := listed, complete
 	start := len(out)
 	checkedMachines := map[string]bool{machine: true}
+	var segMap map[string]*byte
+	needSegs := segments != nil || fleetVer != 0
 	for i := range rows {
 		c := &rows[i]
 		if c.MachineID == machine {
-			if a, ok := c.Active(); ok && (complete || segments != nil) {
+			if a, ok := c.Active(); ok && (complete || needSegs) {
 				am := d.Devices.Canonical(a.MachineID)
 				if am != "" && !checkedMachines[am] {
 					checkedMachines[am] = true
@@ -768,13 +810,21 @@ func (d *logicalDevices) projectSessionsState(dst []proto.Session, machine strin
 					// segment can restore the Hub's unknown rows. Keep only
 					// evidence read on the connection that produced the rows.
 					var generation *byte
-					if segments != nil {
+					if needSegs {
 						generation = PublicationGeneration(d.Devices, am)
 					}
-					if _, found, ready := fleetinventory.SnapshotDeviceSessions(d.Devices, nil, am); !ready {
+					if found, ready := fleetinventory.DeviceSessionsComplete(d.Devices, am); !ready {
 						complete = false
-					} else if segments != nil && found {
-						segments[am] = generation
+					} else if found && needSegs {
+						if segments != nil {
+							segments[am] = generation
+						}
+						if fleetVer != 0 {
+							if segMap == nil {
+								segMap = map[string]*byte{}
+							}
+							segMap[am] = generation
+						}
 					}
 				}
 			}
@@ -784,11 +834,41 @@ func (d *logicalDevices) projectSessionsState(dst []proto.Session, machine strin
 			}
 		}
 	}
+	hasPlaceholderSpace := false
+	for i := start; i < len(out); i++ {
+		if out[i].LogicalPlaceholder && out[i].Assistant && out[i].Space == "" {
+			hasPlaceholderSpace = true
+			break
+		}
+	}
 	d.s.FillPlaceholderSpaces(machine, out[start:], index)
 	beforeRecent := len(out)
-	out = d.s.logical.recentStarts.Merge(machine, out, time.Now(), d.sameMachine)
+	out = d.s.logical.recentStarts.Merge(machine, out, now, d.sameMachine)
 	if len(out) > beforeRecent {
 		known = true
+	}
+	if cacheKey.indexVer != 0 && !hasPlaceholderSpace &&
+		fleetinventory.FleetSessionsVersion(d.Devices) == cacheKey.fleetVer &&
+		d.s.logical.index.CurrentVersion(rows) == cacheKey.indexVer &&
+		d.s.logical.recentStarts.Version() == cacheKey.recentVer {
+		ttl := projectionCacheCompleteTTL
+		if !complete || !sourceListed || !sourceComplete {
+			ttl = projectionCacheIncompleteTTL
+		}
+		expiresAt := now.Add(ttl)
+		if nextExp := d.s.logical.recentStarts.NextExpiry(); !nextExp.IsZero() && nextExp.Before(expiresAt) {
+			expiresAt = nextExp
+		}
+		d.s.logical.projCache.put(cacheKey, projectionCacheEntry{
+			list:           out[len(dst):],
+			known:          known,
+			complete:       complete,
+			sourceListed:   sourceListed,
+			sourceComplete: sourceComplete,
+			segments:       segMap,
+			hasSegments:    true,
+			expiresAt:      expiresAt,
+		})
 	}
 	return out, known, complete, sourceListed, sourceComplete
 }
@@ -838,10 +918,54 @@ func (d *logicalDevices) CallNode(ctx context.Context, machine, method string, r
 	return out, err
 }
 
-// observeAssistantStart retains a newly created assistant conversation from assistant.send until
-// the node's full sessions.list reports it, so GET /api/v1/assistant and fleet.sessions see it immediately.
+// observeAssistantStart retains newly started assistant conversations (assistant.send)
+// and coding Agents (session.start / session.start.work) until the node's sessions.list
+// reports them, and clears entries when stop/close/retire RPCs succeed.
 func (d *logicalDevices) observeAssistantStart(machine, method string, reqRaw, resRaw json.RawMessage) {
-	if method != "assistant.send" || len(reqRaw) == 0 || len(resRaw) == 0 {
+	switch method {
+	case nodeproto.SessionClose, "session.stop", "session.retire", devicewire.MethodCloseTaskTerminal:
+		var req struct {
+			SessionID string `json:"session_id"`
+		}
+		if len(reqRaw) > 0 && json.Unmarshal(reqRaw, &req) == nil && req.SessionID != "" {
+			d.s.logical.recentStarts.Forget(d.Devices.Canonical(machine), req.SessionID, d.sameMachine)
+		}
+		return
+	case nodeproto.StopIfIdle, nodeproto.RetireGuarded:
+		var req struct {
+			SessionID string `json:"session_id"`
+		}
+		if len(reqRaw) == 0 || json.Unmarshal(reqRaw, &req) != nil || req.SessionID == "" {
+			return
+		}
+		if !guardedStopConfirmed(resRaw) {
+			return
+		}
+		d.s.logical.recentStarts.Forget(d.Devices.Canonical(machine), req.SessionID, d.sameMachine)
+		return
+	case "session.start", devicewire.MethodStartWorkSession:
+		if len(resRaw) == 0 {
+			return
+		}
+		var res struct {
+			Session proto.Session `json:"session"`
+		}
+		if json.Unmarshal(resRaw, &res) != nil || res.Session.SessionID == "" || res.Session.IsDeleted() {
+			return
+		}
+		now := time.Now().UTC()
+		row := res.Session
+		row.MachineID = d.Devices.Canonical(machine)
+		if row.UpdatedAt.IsZero() {
+			row.UpdatedAt = now
+		}
+		d.s.logical.recentStarts.RecordSession(row.MachineID, row, now)
+		return
+	case "assistant.send":
+		if len(reqRaw) == 0 || len(resRaw) == 0 {
+			return
+		}
+	default:
 		return
 	}
 	var req struct {
@@ -904,20 +1028,74 @@ func (d *logicalDevices) observeAssistantStart(machine, method string, reqRaw, r
 	d.s.logical.recentStarts.Record(row.MachineID, row, now)
 }
 
-func (d *logicalDevices) Request(ctx context.Context, method string, raw json.RawMessage) (any, bool, error) {
-	if (method == devicewire.MethodCall || method == devicewire.MethodRetireCall) && ctx.Value(histguard.LogicalSourceKey{}) == nil {
-		var p devicewire.NodeCall
-		if err := json.Unmarshal(raw, &p); err != nil {
-			return nil, true, err
+func guardedStopConfirmed(resRaw json.RawMessage) bool {
+	if len(resRaw) == 0 {
+		return true
+	}
+	var res struct {
+		Stopped *bool `json:"stopped"`
+		Closed  *bool `json:"closed"`
+		Retired *bool `json:"retired"`
+		Busy    bool  `json:"busy"`
+	}
+	if json.Unmarshal(resRaw, &res) != nil {
+		return true
+	}
+	if res.Busy {
+		return false
+	}
+	if res.Stopped != nil || res.Closed != nil || res.Retired != nil {
+		return (res.Stopped != nil && *res.Stopped) || (res.Closed != nil && *res.Closed) || (res.Retired != nil && *res.Retired)
+	}
+	return true
+}
+
+func rawReplyJSON(out any) json.RawMessage {
+	switch v := out.(type) {
+	case nil:
+		return nil
+	case json.RawMessage:
+		return v
+	case []byte:
+		return json.RawMessage(v)
+	default:
+		raw, err := json.Marshal(v)
+		if err != nil {
+			return nil
 		}
+		return raw
+	}
+}
+
+func (d *logicalDevices) Request(ctx context.Context, method string, raw json.RawMessage) (any, bool, error) {
+	isNodeCall := method == devicewire.MethodCall || method == devicewire.MethodRetireCall
+	var p devicewire.NodeCall
+	hasCall := false
+	if isNodeCall {
+		if err := json.Unmarshal(raw, &p); err != nil {
+			if ctx.Value(histguard.LogicalSourceKey{}) == nil {
+				return nil, true, err
+			}
+		} else {
+			hasCall = true
+		}
+	}
+	if isNodeCall && ctx.Value(histguard.LogicalSourceKey{}) == nil {
 		if method == devicewire.MethodRetireCall && !nodeproto.SupportsRetireCancel(p.Method) {
 			return nil, true, &rpc.Error{Code: bus.CodeInvalidParams, Message: "devices.retire_call requires a cancellable retirement method"}
 		}
 		if out, handled, err := d.s.logicalCall(WithLogicalTransport(ctx, method, p), p.MachineID, p.Method, p.Params); handled {
+			if err == nil {
+				d.observeAssistantStart(p.MachineID, p.Method, p.Params, rawReplyJSON(out))
+			}
 			return out, true, err
 		}
 	}
-	return d.Devices.Request(ctx, method, raw)
+	out, ok, err := d.Devices.Request(ctx, method, raw)
+	if ok && err == nil && hasCall {
+		d.observeAssistantStart(p.MachineID, p.Method, p.Params, rawReplyJSON(out))
+	}
+	return out, ok, err
 }
 
 func (d *logicalDevices) Follow(ctx context.Context, machine, session string, on bool) error {
@@ -1208,13 +1386,50 @@ func (s *Component) IsUnwrittenSegmentReadable(ctx context.Context, c *db.Logica
 }
 
 // PhysicalSessionUnlisted reports that a live machine's current-connection
-// inventory is known and contains neither session nor one of its aliases. Any
-// match, including ambiguous alias forks, makes the worker live and fail-closed.
-// It performs no I/O, so a transaction guard can use it to reject a session that
-// has reappeared or a machine whose replacement connection has not supplied a list yet.
+// inventory is known, complete, and contains neither session nor one of its aliases.
+// Any match, including ambiguous alias forks, or any incomplete snapshot makes the
+// worker live and fail-closed. It performs no I/O, so a transaction guard can use it
+// to reject a session that has reappeared or a machine whose replacement connection
+// has not supplied a complete list yet.
 func PhysicalSessionUnlisted(physical ports.Devices, machine, session string) bool {
-	if physical == nil {
+	if physical == nil || strings.TrimSpace(session) == "" {
 		return false
+	}
+	if _, isReal := physical.(*devices.Devices); isReal {
+		list, known, listed, complete := fleetinventory.SnapshotDeviceSessionsState(physical, nil, machine)
+		if !known || !listed || !complete {
+			return false
+		}
+		for _, row := range list {
+			if proto.SessionNamesID(row, session) {
+				return false
+			}
+		}
+		return true
+	}
+	if _, ok := physical.(fleetinventory.AtomicSessionStateSnapshotter); ok {
+		list, known, listed, complete := fleetinventory.SnapshotDeviceSessionsState(physical, nil, machine)
+		if !known || !listed || !complete {
+			return false
+		}
+		for _, row := range list {
+			if proto.SessionNamesID(row, session) {
+				return false
+			}
+		}
+		return true
+	}
+	if _, ok := physical.(fleetinventory.AtomicSessionSnapshotter); ok {
+		list, known, complete := fleetinventory.SnapshotDeviceSessions(physical, nil, machine)
+		if !known || !complete {
+			return false
+		}
+		for _, row := range list {
+			if proto.SessionNamesID(row, session) {
+				return false
+			}
+		}
+		return true
 	}
 	list, known := physical.Sessions(machine)
 	if !known {

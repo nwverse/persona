@@ -44,7 +44,7 @@ import (
 	"github.com/nwverse/persona/server/internal/extmgr/jobrunner"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/mcpwait"
+	"github.com/nwverse/persona/server/internal/lcuconfirm"
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/moduleswitch"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -153,8 +153,8 @@ type Options struct {
 	// BuiltinExecutable overrides the binary used for compiled standard extensions. Production leaves it empty and
 	// runs the current personad executable; an integration harness can point it at a separately built personad.
 	BuiltinExecutable string
-	// TranscriptionChanged invalidates the assistant's availability cache after an extension registry change.
-	// It must not block or call back into the registry; nil means no observer.
+	// TranscriptionChanged invalidates the assistant's availability cache after an extension registry change, and when the
+	// recording extension starts or stops. It must not block or call back into the registry; nil means no observer.
 	TranscriptionChanged func()
 	// TranscriptionBridgeTarget resolves the owner's chosen transcription contribution ref and the installation
 	// identity that choice is pinned to, for the runtime-instance-scoped transcription stream seam (Wave C2c,
@@ -708,12 +708,7 @@ func (h *Manager) waitInteraction(ctx context.Context, ix proto.Interaction) (pr
 		return proto.Resolution{}, errAssistantOffline
 	}
 	r, err := h.opts.Ask(ctx, ix)
-	autoIx := ix
-	if ix.Kind == proto.IxQuestion {
-		if kind, ok := mcpwait.InteractionKindFrom(ctx, ix.ID); ok && kind == proto.MCPWaitApproval {
-			autoIx.Kind = proto.IxPermission
-		}
-	}
+	autoIx, _ := lcuconfirm.ApprovalCard(ctx, ix)
 	if r.Allow != nil && *r.Allow && !r.UserAllowed() && !proto.MaintenanceAllowed(ix, r, time.Now()) && !devicecontrol.SupervisorAllowed(ix, r, time.Now()) && !proto.AutonomousAllowed(autoIx, r, time.Now()) {
 		r.Allow = nil
 	}

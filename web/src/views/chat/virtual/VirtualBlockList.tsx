@@ -237,7 +237,8 @@ export function VirtualBlockList({
       ref={attach}
       data-virtual-blocks=""
       className={className}
-      style={{ ...style, position: "relative", height: totalHeight }}
+      // no transition, as in VirtualTranscriptRows: a new height or place counts in the commit that sets it
+      style={{ ...style, position: "relative", height: totalHeight, transition: "none" }}
     >
       {items.map((item) => {
         const block = blocks[item.index];
@@ -251,7 +252,7 @@ export function VirtualBlockList({
             data-vblock-start={block.start}
             // placed by `top`, not a transform: a code block's sticky title bar works from where the row is laid out, and a
             // translated row is laid out at the list's top, so the bar would count as scrolled past and cover the code (#35341)
-            style={{ position: "absolute", top: item.start - scrollMargin, left: 0, right: 0 }}
+            style={{ position: "absolute", top: item.start - scrollMargin, left: 0, right: 0, transition: "none" }}
           >
             {renderBlock(item.index)}
           </div>

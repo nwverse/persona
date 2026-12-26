@@ -28,6 +28,8 @@ nonisolated enum FleetActions {
         case answerable
         /// Its task's supervisor holds it (`Interaction.supervisorHeld`).
         case held
+        /// Only another app or the computer takes the answer (`terminal_only` / `answer_in`, #41220).
+        case readOnly(AnswerBlock)
         /// Allow on a card with something to fill in or choose first (`Interaction.requiresInput`).
         case needsInput
         /// No such occurrence in that group: not loaded, or settled when the list is the hub's own answer.
@@ -40,13 +42,21 @@ nonisolated enum FleetActions {
                         among cards: some Sequence<Interaction>) -> Verdict {
         guard let card = cards.first(where: { $0.id == id && $0.group == group }),
               occurrence == nil || card.createdAtWire == occurrence else { return .absent }
+        if !card.answerableHere { return .held }
+        if let block = card.codexSourceBlock { return .readOnly(block) }
         if NotificationActions.answerable(id, occurrence: occurrence, action: button(action), among: [card]) { return .answerable }
-        return card.answerableHere ? .needsInput : .held
+        return .needsInput
     }
 
     /// A card its task's supervisor still holds; the words the card itself shows.
     struct SupervisorHolds: LocalizedError, Equatable {
         var errorDescription: String? { String(localized: "The Supervisor Is Handling This Request [Supervisor Held]") }
+    }
+
+    /// A card this app cannot answer (`terminal_only` / `answer_in`, #41220); the words under the card.
+    struct ReadOnlyError: LocalizedError, Equatable {
+        var block: AnswerBlock
+        var errorDescription: String? { block.message }
     }
 
     /// The hub a request came from, as one button press uses it.
@@ -63,11 +73,13 @@ nonisolated enum FleetActions {
                        reach: (@escaping @Sendable (Hub) async throws -> Void) async throws -> Void) async throws {
         let known = verdict(action, id, group: group, occurrence: occurrence, among: loaded)
         if known == .needsInput { throw OutboundSenderError.needsInAppConfirmation }
+        if case .readOnly(let block) = known { throw ReadOnlyError(block: block) }
         try await reach { hub in
             if known != .answerable {
                 switch verdict(action, id, group: group, occurrence: occurrence, among: try await hub.cards()) {
                 case .answerable: break
                 case .held: throw SupervisorHolds()
+                case .readOnly(let block): throw ReadOnlyError(block: block)
                 case .needsInput: throw OutboundSenderError.needsInAppConfirmation
                 case .absent: throw APIError(status: 410, message: "interaction no longer pending")
                 }

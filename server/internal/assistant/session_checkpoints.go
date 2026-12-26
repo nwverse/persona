@@ -16,9 +16,11 @@ func (h checkpointForkHost) CheckStopLossStart(ctx context.Context, todoID, mach
 	return checkStopLossStart(h.Service, ctx, todoID, machine, launcher, model)
 }
 
-func (s *Service) sessionCheckpointRoutes() { checkpointfork.Routes(s.handle, checkpointForkHost{s}) }
+func (s *Service) sessionCheckpointRoutes() {
+	checkpointfork.Routes(s.handle, checkpointForkHost{s}, checkpointfork.WithStopLoss(checkpointForkHost{s}))
+}
 func (s *Service) checkpointFork() *checkpointfork.Component {
-	return checkpointfork.Shared(checkpointForkHost{s})
+	return checkpointfork.Shared(checkpointForkHost{s}, checkpointfork.WithStopLoss(checkpointForkHost{s}))
 }
 func (s *Service) LabsOn(ctx context.Context) (rewind, roles bool) {
 	v, _ := s.settingsLastGood(ctx)

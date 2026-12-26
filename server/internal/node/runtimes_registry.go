@@ -59,10 +59,12 @@ type runtimeRegistry struct {
 	unclaimed map[string]unclaimedID
 	// unlisted: runtime id -> the Claude transcripts it names as sessions of its own that it does not list, kept a
 	// while after it left (runtimeunlisted.go).
-	unlisted map[string]unlistedOf
+	unlisted map[string]runtimereg.Unlisted
 	// away: runtime id -> the rows of its last list whose conversation is a Claude transcript here, listed as not
 	// running for a while after it left (runtimeaway.go).
-	away map[string]awayOf
+	away map[string]runtimereg.Away
+	// forkLines caches each Claude transcript's fork lineage by path (runtimealiases.go).
+	forkLines *runtimereg.ForkLineCache
 	// rejoins: when the runtime socket opened and when each built-in companion the node relaunches last left, to tell
 	// a runtime that is coming back from one that is away (runtimeextras.Rejoins). Set when made, then only read.
 	rejoins *runtimeextras.Rejoins
@@ -185,7 +187,20 @@ func newRuntimeRegistry() *runtimeRegistry {
 		lastHistory: map[string]string{}, watchParents: map[string]context.Context{}, known: map[string]knownSession{},
 		remoteSessions: map[string]struct{}{}, unclaimed: map[string]unclaimedID{}, warned: map[string]bool{},
 		lastInstance: map[string]string{}, lastDataDir: map[string]string{}, originStarts: map[string]*pendingOriginStart{},
-		guestStarts: map[string]*pendingGuestStart{}, rejoins: runtimeextras.NewRejoins(time.Now()), cards: resident.NewCardTimes("")}
+		guestStarts: map[string]*pendingGuestStart{}, rejoins: runtimeextras.NewRejoins(time.Now()), cards: resident.NewCardTimes(""),
+		forkLines: runtimereg.NewForkLineCache(4000)}
+}
+
+func (b *runtimeRegistry) forkLineCache() *runtimereg.ForkLineCache {
+	if b == nil {
+		return nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.forkLines == nil {
+		b.forkLines = runtimereg.NewForkLineCache(4000)
+	}
+	return b.forkLines
 }
 
 // setHostOff replaces how launcher ownership excludes engine runtimes the serving node does not enable.
@@ -1943,8 +1958,7 @@ func (b *runtimeRegistry) demoteAttestedWorker(h *runtimeConn, sessionID string)
 }
 
 func closedWorkerAlive(wpid int, entry closedAssistantWorker, parent func(int) (int, error)) bool {
-	return runtimereg.WorkerAlive(wpid, entry.runtimePID, entry.procID, entry.runtimeProcID, parent,
-		func(pid, ancestor int, p runtimereg.ParentOf) bool { return strictDescendant(pid, ancestor, p) })
+	return runtimereg.WorkerAlive(wpid, entry.runtimePID, entry.procID, entry.runtimeProcID, parent, strictDescendant)
 }
 
 func closedWorkerSameRuntime(entry closedAssistantWorker, runtimePID int, runtimeProcID osproc.ProcIdentity) bool {

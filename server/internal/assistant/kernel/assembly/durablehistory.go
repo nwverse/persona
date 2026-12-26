@@ -40,28 +40,20 @@ func NewDurableHistory(base platform.Base, routes platform.Routes, p DurableHist
 }
 
 func requireDurableHistoryPorts(base platform.Base, routes platform.Routes, p DurableHistoryPorts) {
-	checks := []struct {
-		name string
-		ok   bool
-	}{
-		{"Base", base != nil},
-		{"Routes", routes != nil},
-		{"ConversationAvailable", p.ConversationAvailable != nil},
-		{"Eligible", p.Eligible != nil},
-		{"ListedSession", p.ListedSession != nil},
-		{"ListedSessions", p.ListedSessions != nil},
-		{"LogicalConversation", p.LogicalConversation != nil},
-		{"ObserveLogical", p.ObserveLogical != nil},
-		{"PhysicalAliases", p.PhysicalAliases != nil},
-		{"SameMachine", p.SameMachine != nil},
-		{"Shadows", p.Shadows != nil},
-		{"AfterHistorySync", p.AfterHistorySync != nil},
-	}
-	for _, check := range checks {
-		if !check.ok {
-			panic("assembly.NewDurableHistory: missing required port " + check.name)
-		}
-	}
+	requirePorts("NewDurableHistory",
+		portCheck{"Base", base != nil},
+		portCheck{"Routes", routes != nil},
+		portCheck{"ConversationAvailable", p.ConversationAvailable != nil},
+		portCheck{"Eligible", p.Eligible != nil},
+		portCheck{"ListedSession", p.ListedSession != nil},
+		portCheck{"ListedSessions", p.ListedSessions != nil},
+		portCheck{"LogicalConversation", p.LogicalConversation != nil},
+		portCheck{"ObserveLogical", p.ObserveLogical != nil},
+		portCheck{"PhysicalAliases", p.PhysicalAliases != nil},
+		portCheck{"SameMachine", p.SameMachine != nil},
+		portCheck{"Shadows", p.Shadows != nil},
+		portCheck{"AfterHistorySync", p.AfterHistorySync != nil},
+	)
 }
 
 type durableHistoryHost struct {

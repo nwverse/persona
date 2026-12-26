@@ -21,10 +21,6 @@ import (
 
 const doctorDialTimeout = 3 * time.Second
 
-func checkNodeSocket(ctx context.Context, path string) Check {
-	return checkNodeSocketIn(ctx, path, i18n.Default)
-}
-
 func checkNodeSocketIn(ctx context.Context, path string, lang i18n.Lang) Check {
 	c := Check{Name: "node.sock"}
 	if _, err := os.Stat(path); err != nil {
@@ -48,10 +44,6 @@ func checkNodeSocketIn(ctx context.Context, path string, lang i18n.Lang) Check {
 	}
 	c.Status, c.Detail = DoctorOK, i18n.T(lang, "node-doctor.node_socket_ok")
 	return c
-}
-
-func checkRuntimeSocket(ctx context.Context, path string) Check {
-	return checkRuntimeSocketIn(ctx, path, i18n.Default)
 }
 
 // This probe checks the endpoint. Instance readiness comes from a runtime.hello
@@ -95,10 +87,6 @@ func (o Options) claudeProbe() func(context.Context) (string, bool) {
 		v := o.ClaudeVersion(ctx)
 		return v, v == ""
 	}
-}
-
-func checkClaudeVersion(ctx context.Context, ask func(context.Context) (string, bool)) Check {
-	return checkClaudeVersionIn(ctx, ask, i18n.Default)
 }
 
 // pluginMinVersion is the first Claude Code taken to know --plugin-dir; keep it
@@ -149,12 +137,8 @@ func checkClaudeVersionIn(ctx context.Context, ask func(context.Context) (string
 	return c
 }
 
-// checkHerdr dials herdr's API socket. The engine is chosen by the hub when it connects and is not kept on this
+// checkHerdrIn dials herdr's API socket. The engine is chosen by the hub when it connects and is not kept on this
 // machine, so a socket that is not there is a warning: it only matters when herdr is this machine's engine.
-func checkHerdr(ctx context.Context, path string) Check {
-	return checkHerdrIn(ctx, path, i18n.Default)
-}
-
 func checkHerdrIn(ctx context.Context, path string, lang i18n.Lang) Check {
 	c := Check{Name: "herdr"}
 	if path == "" {
@@ -200,17 +184,13 @@ func checkOrcaIn(ctx context.Context, orca func(context.Context) proto.Engine, l
 	return c, true
 }
 
-// checkGlobalPermissionHooks looks at the user's own settings.json for synchronous PermissionRequest hooks (other
+// checkGlobalPermissionHooksIn looks at the user's own settings.json for synchronous PermissionRequest hooks (other
 // tools put them there) and says how many; it never changes the file. One whose program is in a package of an
 // extension installed on this computer (dataDir's node-plugins, extensionHookOwner) is that extension's, named and
 // not warned about (#11973).
-func checkGlobalPermissionHooks(configDir, dataDir string, lang i18n.Lang, owner func(dataDir, program string) string) Check {
-	return checkGlobalPermissionHooksIn(configDir, dataDir, lang, owner)
-}
-
 func checkGlobalPermissionHooksIn(configDir, dataDir string, lang i18n.Lang, owner func(dataDir, program string) string) Check {
 	if owner == nil {
-		owner = extensionHookOwner
+		owner = func(dir, prog string) string { return ExtensionHookOwner(dir, prog, nil) }
 	}
 	c := Check{Name: "global-permission-hooks", Items: []string{}}
 	settingsPath := filepath.Join(configDir, "settings.json")

@@ -1259,6 +1259,7 @@ final class AppModel {
                     let boundary: StaticString = name == UIApplication.didEnterBackgroundNotification ? "Background flush" : "Termination flush"
                     let flush = ChatBaseline.begin(boundary)
                     #endif
+                    self.outboxWriter.flush() // a message deleted just now would come back at the next launch
                     self.flushSnapshot()
                     self.flushDraftCaches()
                     self.flushChatCaches()
@@ -5001,6 +5002,7 @@ final class AppModel {
                         }
                         if sourceObservedAt >= (interactionSourceObservedAt[ix.uid] ?? .distantPast) {
                             updated.terminalOnly = ix.terminalOnly
+                            updated.answerIn = ix.answerIn
                             updated.questionSourceUnavailable = ix.questionSourceUnavailable
                             interactionSourceObservedAt[ix.uid] = sourceObservedAt
                         }
@@ -5683,6 +5685,13 @@ final class AppModel {
             if SavedPromptStore.concerns(eventManager: manager, shownManager: api?.shownManager) {
                 SavedPromptStore.shared.reload()
             }
+        case .messageReactions(let key, let manager, let history, let revision):
+            #if os(iOS)
+            if let hub = link(group) {
+                hub.reactionSessions.changed(machine: key.machineID, session: key.sessionID, manager: manager,
+                                            defaultID: hub.managerRoster()?.defaultID, history: history, revision: revision)
+            }
+            #endif
         case .starredMessages(let manager):
             #if os(iOS)
             if isHub { StarredStore.shared.invalidate(manager: manager) }
@@ -5751,6 +5760,7 @@ final class AppModel {
             // This belongs to the connection's public owner, independently of the shown assistant.
             link(group)?.uiPlacements.invalidate(event)
             #if os(iOS)
+            if let hub = link(group), hub.hello.readOnly { hub.reactionSessions.refreshPlacement(hub) }
             if isHub, event.owner.managerId.rawValue == promptPlacementManager {
                 SavedPromptStore.shared.placements.invalidate(event)
             }
@@ -6025,6 +6035,7 @@ final class AppModel {
         case .inbox: "inbox"
         case .todos: "todos"
         case .savedPrompts: "assistant_saved_prompts"
+        case .messageReactions: MessageReactions.event
         case .starredMessages: "assistant_starred"
         case .assistantNotifications: "assistant_notifications"
         case .assistantWatches: "assistant_watches"
@@ -6113,6 +6124,45 @@ final class AppModel {
     /// session's source allows. Every place that answers or greys a card asks this.
     func canAnswer(_ ix: Interaction) -> Bool { ix.canAnswer(session: session(ix.sessionKey)) }
 
+    /// Whether the app may act on a pending card (`resolve`, web publish/decline, screen stepping, rule suggestions):
+    /// checks the latest copy in `interactions` so a card that became supervisor-held, delivery-locked, or unanswerable
+    /// is refused even when the caller holds an earlier value (#42000).
+    func canActOnCard(_ ix: Interaction) -> Bool {
+        let current = interactions[ix.uid] ?? ix
+        return current.answerableHere && !current.answerLocked && canAnswer(current)
+    }
+
+    /// Publishes a `web_publish` card's draft only when the app may answer that card (`canActOnCard`, #42000).
+    /// Returns nil without contacting the hub when the card is locked, supervisor-held, or disconnected.
+    func publishArtifactDraft(
+        for ix: Interaction,
+        id: WebPublishing.DraftID,
+        expectedRevision: Int64,
+        contentSHA256: String,
+        lifetime: WebPublishing.Lifetime? = nil,
+        autoUpdate: Bool
+    ) async throws -> WebPublishing.Artifact? {
+        guard canActOnCard(ix), let client = api(ix.group) else { return nil }
+        return try await client.publishArtifactDraft(
+            id: id,
+            expectedRevision: expectedRevision,
+            contentSHA256: contentSHA256,
+            lifetime: lifetime,
+            autoUpdate: autoUpdate
+        )
+    }
+
+    /// Declines a `web_publish` card's draft only when the app may answer that card (`canActOnCard`, #42000).
+    /// Returns nil without contacting the hub when the card is locked, supervisor-held, or disconnected.
+    func declineArtifactDraft(
+        for ix: Interaction,
+        id: WebPublishing.DraftID,
+        expectedRevision: Int64
+    ) async throws -> WebPublishing.Draft? {
+        guard canActOnCard(ix), let client = api(ix.group) else { return nil }
+        return try await client.declineArtifactDraft(id: id, expectedRevision: expectedRevision)
+    }
+
     /// Why the app can't answer the card, said under it (#6868); nil where it can.
     func answerBlock(_ ix: Interaction) -> AnswerBlock? { ix.answerBlock(session: session(ix.sessionKey)) }
 
@@ -6140,7 +6190,8 @@ final class AppModel {
         // To the hub of the interaction's own group (docs/protocol/multi-hub.md「Connections and routing」).
         // A stopped Agent's work card still takes the answers that send it nothing: put off, or dismissed (#6839).
         let current = interactions[ix.uid] ?? ix
-        guard !current.answerLocked, canAnswer(current) || current.isLocalResolution(r),
+        guard current.answerableHere, !current.answerLocked,
+              canAnswer(current) || (current.codexSourceBlock == nil && current.isLocalResolution(r)),
               let api = api(ix.group) else { return }
         if let phrase = r.ownerApprovalPhrase {
             guard ix.ownerApprovalPhrase == phrase else { return }
@@ -7452,6 +7503,39 @@ final class AppModel {
             toast = Toast(Rewind.failure(error), style: .error)
             Haptics.error()
             return false
+        }
+    }
+
+    /// Rewinds to any point (`RewindPointSheet`): what the confirmation showed, so what goes is what it said. The answer's
+    /// `prompt` is there only when the message was the owner's own. Throws the hub's refusal; nothing changed then.
+    func rewind(_ key: SessionKey, to point: APIClient.RewindPointBody) async throws -> Rewind.Result {
+        guard latest(key)?.unlisted != true else {
+            throw APIError(status: 403, message: String(localized: "This session is view-only"))
+        }
+        guard let api = api(key.group) else {
+            throw APIError(status: 503, message: String(localized: "Can't reach the hub"))
+        }
+        guard rewinding.insert(key).inserted else {
+            throw APIError(status: 409, message: String(localized: "Rewinding…"))
+        }
+        defer { rewinding.remove(key) }
+        let data = try await api.rewind(key, to: point)
+        let result = (try? JSON.decoder.decode(Rewind.Result.self, from: data)) ?? Rewind.Result()
+        toast = Toast(String(localized: "Chat rewound"), style: .success)
+        Haptics.success()
+        Task { await refreshBranchOverlay(key) }
+        return result
+    }
+
+    /// Puts a message back into `key`'s composer in place of its draft. One that led with comments puts them back over the
+    /// box as cards, the words in it (iOS; the web does the same).
+    func putIntoComposer(_ key: SessionKey, _ text: String) {
+        if let split = MessageComments.inBubble(text) {
+            composerComments[key] = split.comments
+            drafts[key] = [split.quote.map { $0.components(separatedBy: "\n").map { "> " + $0 }.joined(separator: "\n") }, split.rest]
+                .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n\n")
+        } else {
+            drafts[key] = text
         }
     }
 
