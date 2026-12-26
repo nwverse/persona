@@ -655,6 +655,9 @@ export function narrowSpec(catalog: ExecutionCatalog | null | undefined, machine
 
 const RUNTIME_NAMES: Record<string, string> = { claude: "Claude Code", codex: "Codex", agy: "Antigravity", omp: "Oh My Pi", pi: "Pi", grok: "Grok", cursor: "Cursor" };
 
+/** Whether a launcher's name is an engine's own, not one the owner gave or an account's. */
+export const plainEngine = (launcher: string | undefined) => Boolean(launcher && Object.hasOwn(RUNTIME_NAMES, launcher));
+
 /** A runtime's product name (not translated). */
 export const runtimeLabel = (runtime: string | undefined) => (runtime ? (RUNTIME_NAMES[runtime] ?? runtime) : "");
 

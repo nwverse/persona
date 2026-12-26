@@ -15,7 +15,7 @@ import { useScopedMachines } from "../../lib/current-assistant";
 import { CODEX_APP_SOURCE, projectsFolder, startsInDesktopApp } from "../../lib/desktop-start";
 import type { DraftImage } from "../../lib/drafts";
 import { currentHosts, engineName, startHosts } from "../../lib/engines";
-import { runtimeLabel } from "../../lib/execution";
+import { plainEngine, runtimeLabel } from "../../lib/execution";
 import { isWindowsDriveRoot, normalizeWindowsFolder, orderRecentFolders, pathBreadcrumbs } from "../../lib/folder-picker";
 import { baseName, shortPath } from "../../lib/format";
 import { MAX_PICTURE_SOURCE } from "../../lib/image-limits";
@@ -2096,7 +2096,7 @@ export function StagedNewAgentPage({
               selectedRec={selectedRec}
               selectedRecSummary={selectedRecSummary}
               workspaceLocked={workspaceLocked}
-              engine={askedLauncher.current ? runtimeLabel(askedLauncher.current.split("@")[0]) : ""}
+              engine={!explicitRoute && plainEngine(askedLauncher.current) ? runtimeLabel(askedLauncher.current) : ""}
               onSelectAuto={() => {
                 if (workspacePicked) clearWorkspace();
                 resetDriveChoices();

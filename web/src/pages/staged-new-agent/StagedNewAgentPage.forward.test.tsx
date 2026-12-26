@@ -59,6 +59,8 @@ let recommended: (string | undefined)[];
 let bestFor: Record<string, string>;
 /** Computers the hub rules out whatever they start: no memory left. */
 let full: string[];
+/** The hub knows engines and channels, and blocks Antigravity with Cursor as the way out. */
+let blocksAgy: boolean;
 /** Holds the hub's answers about Auto back until it is called. */
 let answer: Promise<void> | undefined;
 
@@ -132,6 +134,7 @@ beforeEach(() => {
   recommended = [];
   bestFor = {};
   full = [];
+  blocksAgy = false;
   answer = undefined;
   launched.length = 0;
   localStorage.clear();
@@ -146,8 +149,16 @@ beforeEach(() => {
       return json(recommend(JSON.parse(String(init?.body)).launcher));
     }
     if (url.includes("/model-config/purposes/")) return json({ purpose: { id: "agent.new", effective: { provider: `launcher.${follows}` } }, providers: [] });
-    if (url.includes("/execution/catalog")) return json(null);
-    if (url.includes("/execution/validate")) return json({ spec: JSON.parse(String(init?.body)).spec, level: "allowed", recommended: true });
+    if (url.includes("/execution/catalog")) return json(blocksAgy ? {
+      runtimes: [{ runtime: "agy" }, { runtime: "cursor" }], verdicts: [], machines: state.machines.map((m) => ({ machine: m.id, name: m.name, online: true, known: true })),
+      channels: ["agy", "cursor"].map((id) => ({ name: `native:${id}`, kind: "native", runtime: id })),
+    } : null);
+    if (url.includes("/execution/validate")) {
+      const spec = JSON.parse(String(init?.body)).spec;
+      return json(blocksAgy && spec.runtime !== "cursor"
+        ? { spec: { ...spec, runtime: "agy", channel: "native:agy" }, level: "blocked", recommended: false, reasons: [{ code: "runtime_not_ready", text: "Tower doesn't have agy." }], alternatives: [{ runtime: "cursor", channel: "native:cursor" }] }
+        : { spec, level: "allowed", recommended: true });
+    }
     const list = /\/machines\/([^/]+)\/launchers\/([^/?]+)\/models/.exec(url);
     if (list) {
       const name = decodeURIComponent(list[2]);
@@ -183,6 +194,29 @@ describe("the computer Auto picks", () => {
     await open();
     expect(computer()).toBe("Tower");
     expect(q('[data-testid="new-agent-machine-recommendation"]')?.textContent).toBe(t("newagent.machine_rec_none_has", { engine: "Antigravity" }));
+  });
+
+  it("no longer talks of an engine the start has left", async () => {
+    offers = { tower: ["claude"], mini: ["claude"], studio: ["claude"] };
+    blocksAgy = true;
+    await open();
+    await vi.waitFor(async () => { // the combination is asked about once it holds still
+      await flush();
+      expect(q('[data-verdict="blocked"]')?.textContent).toContain(t("execution.runtime_missing", { machine: "Tower", runtime: "Antigravity" }));
+    });
+    expect(document.body.textContent).toContain(t("newagent.machine_rec_none_has", { engine: "Antigravity" }));
+    await act(async () => q<HTMLButtonElement>('[data-testid="verdict-alternative-0"]')!.click());
+    await vi.waitFor(async () => {
+      await flush();
+      expect(q('[data-verdict="blocked"]')).toBeNull();
+    });
+    expect(document.body.textContent).not.toContain(t("newagent.machine_rec_none_has", { engine: "Antigravity" }));
+  });
+
+  it("says nothing of an engine for a launcher that is an account's or the owner's own", async () => {
+    follows = "agy@work"; // the computers may well have Antigravity, under another account
+    await open();
+    expect(q('[data-testid="new-agent-machine-recommendation"]')?.textContent).toBe(t("newagent.machine_rec_no_match"));
   });
 
   it("is none while the ones that have it are full, which is not that nobody has it", async () => {

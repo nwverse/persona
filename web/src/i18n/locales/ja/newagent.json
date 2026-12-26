@@ -100,7 +100,7 @@
   "machine_rec_auto_detail": "自動選択：{name} · {summary}",
   "machine_rec_auto_bare": "リアルタイムの余力から {name} を自動選択しました。",
   "machine_rec_no_match": "いま自動で選べるオンラインのコンピューターがありません。自分で選べます。",
-  "machine_rec_none_has": "{engine} が入っているオンラインのコンピューターがありません。別のモデルを選ぶか、先にコンピューターにインストールしてください。",
+  "machine_rec_none_has": "オンラインのコンピューターに {engine} が見つかりません。別のモデルを選ぶか、自分でコンピューターを選んでください。",
   "machine_rec_manual_hint": "自動おすすめ：{name}",
   "machine_rec_unavailable": "どのコンピューターが合うか、いまは分かりません。自分で選べます。",
   "machine_rec_switch": "{name} に切り替え",

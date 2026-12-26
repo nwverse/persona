@@ -100,7 +100,7 @@
   "machine_rec_auto_detail": "Auto picks {name} · {summary}",
   "machine_rec_auto_bare": "Auto picks {name} based on live availability.",
   "machine_rec_no_match": "No online computer can be picked automatically right now. You can choose one yourself.",
-  "machine_rec_none_has": "No online computer has {engine}. Choose another model, or install it on a computer first.",
+  "machine_rec_none_has": "{engine} wasn’t found on any online computer. Choose another model, or pick a computer yourself.",
   "machine_rec_manual_hint": "Auto recommends {name}",
   "machine_rec_unavailable": "Can’t tell which computer fits right now. You can choose one yourself.",
   "machine_rec_switch": "Switch to {name}",

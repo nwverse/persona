@@ -100,7 +100,7 @@
   "machine_rec_auto_detail": "自动选择 {name} · {summary}",
   "machine_rec_auto_bare": "已按实时余量自动推荐 {name}。",
   "machine_rec_no_match": "现在没有合适的在线电脑能自动选，可以自己选一台。",
-  "machine_rec_none_has": "在线的电脑都没装 {engine}。换个模型，或先在一台电脑上装好它。",
+  "machine_rec_none_has": "在线的电脑上都没找到 {engine}。换个模型，或自己选一台电脑。",
   "machine_rec_manual_hint": "自动推荐 {name}",
   "machine_rec_unavailable": "暂时看不出哪台电脑合适，可以自己选一台。",
   "machine_rec_switch": "切换到 {name}",
