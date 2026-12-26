@@ -325,8 +325,8 @@ func (b *Book) NoteInput(ref Ref) {
 	b.mu.Unlock()
 }
 
-// NoteTurnEnded records that a main-conversation turn finished so settled and delayed-export
-// idle checks know when the turn ended.
+// NoteTurnEnded records that a conversation's turn finished (any conversation: autocompact notes them all) so settled
+// and delayed-export idle checks know when the turn ended.
 func (b *Book) NoteTurnEnded(ref Ref) {
 	b.mu.Lock()
 	st := b.stateLocked(ref)

@@ -136,7 +136,7 @@ func TestBookEvictsLeastRecentlyTouchedTrackedEntry(t *testing.T) {
 	now = now.Add(time.Second)
 	b.mark(ref(maxTrackedSessions), true, false)
 	if !b.has(ref(0)) || !b.has(ref(1)) || b.has(ref(2)) {
-		t.Fatalf("kept in flight %v, retouched %v, evicted oldest idle %v: want true, true, false", b.has(ref(0)), b.has(ref(1)), !b.has(ref(2)))
+		t.Fatalf("kept in flight %v, kept retouched %v, evicted oldest idle %v: want true, true, true", b.has(ref(0)), b.has(ref(1)), !b.has(ref(2)))
 	}
 
 	all := bookAt(&now)
