@@ -131,7 +131,7 @@ func (s *okrStore) prepareRollover(ctx context.Context, in okrwire.RolloverReque
 		DirectionID: okrwire.DirectionID(direction), TenureID: okrwire.TenureID(tenure),
 		ExpectedRevision: old.Revision, Cycle: oldCycle, Metrics: old.Metrics, Series: old.Series,
 	}
-	oldPrepared, err := s.prepareCycleSave(ctx, oldRequest, now, okrCyclePrepareOptions{skipPointer: true})
+	oldPrepared, err := s.prepareCycleSave(ctx, oldRequest, now, okrCyclePrepareOptions{skipPointer: true, preserveLegacySeries: true})
 	if err != nil {
 		return okrRolloverPreparation{}, err
 	}

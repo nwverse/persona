@@ -219,4 +219,77 @@ import Testing
         #expect(!reader.timelineV2Supported)
         #expect(reader.activeTimelinePolicy(historySupportsFoldClasses: true) == nil)
     }
+
+    @Test func patchPreviewPreservesEffectiveTimelineUntilAuthoritativeRereadCompletes() async throws {
+        struct State: Encodable {
+            let layout: UIPlacementLayout
+            let recommendation: UIPlacementRecommendation
+            let effectiveTimeline: [UIPlacementTimelineBucket]
+            enum CodingKeys: String, CodingKey {
+                case layout, recommendation
+                case effectiveTimeline = "effective_timeline"
+            }
+        }
+        let region = UIPlacementRegion(id: regionID, entries: [tasks])
+        let reader = UIPlacementReader(scope: .iPhone, region: region)
+        let entry = UIPlacementEntry(id: tasks, binding: UIPlacementBinding(hosts: ["ios"]), visibility: .pinned)
+        let regionBucket = UIPlacementBucket(scope: UIPlacementScope("global"), regionId: regionID, entries: [entry])
+        let recommendation = UIPlacementRecommendation(digest: "digest-t1", baseline: [regionBucket])
+        let initialTimeline = [bucket(entries: [.init(classId: .supervision, position: .inside)])]
+        let updatedTimeline = [bucket(entries: [.init(classId: .patrolFollowup, position: .inside)])]
+
+        func layout(revision: String, visibility: UIPlacementVisibility) -> UIPlacementLayout {
+            let overrideEntry = UIPlacementEntry(id: tasks, visibility: visibility)
+            let overrideBucket = UIPlacementBucket(scope: UIPlacementScope("ios:compact"), regionId: regionID, entries: [overrideEntry])
+            return UIPlacementLayout(
+                owner: owner, revision: UIPlacementRevision(revision),
+                baseline: [regionBucket], overrides: visibility == .pinned ? [] : [overrideBucket],
+                timeline: UIPlacementTimelineSection(adopted: true)
+            )
+        }
+
+        let hello = UIPlacementHello(features: [UIPlacementHello.feature, UIPlacementHello.timelineV2Feature], owner: owner)
+        var readCount = 0
+        var resumeReread: CheckedContinuation<Data, Error>?
+
+        let write: UIPlacementReader.Write = { _ in
+            let receipt = UIPlacementReceipt(layout: layout(revision: "r2", visibility: .hidden))
+            return try JSON.encoder.encode(receipt)
+        }
+        let read: UIPlacementReader.Read = {
+            readCount += 1
+            if readCount == 1 {
+                return try JSON.encoder.encode(State(layout: layout(revision: "r1", visibility: .pinned),
+                                                     recommendation: recommendation,
+                                                     effectiveTimeline: initialTimeline))
+            }
+            return try await withCheckedThrowingContinuation { continuation in
+                resumeReread = continuation
+            }
+        }
+
+        await reader.hello(hello, write: write, read: read)?.value
+        #expect(reader.editor(for: tasks, in: regionID).status == .ready)
+        #expect(reader.activeTimelinePolicy(historySupportsFoldClasses: true)?.foldClassesQuery == "supervision")
+
+        let editTask = Task {
+            await reader.edit(.setVisibility(.hidden), entry: tasks, in: regionID)
+        }
+        for _ in 0..<200 where resumeReread == nil {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let continuation = try #require(resumeReread)
+        resumeReread = nil
+
+        // During the PATCH preview window (before the authoritative GET finishes), effective_timeline must not be cleared.
+        #expect(reader.activeTimelinePolicy(historySupportsFoldClasses: true)?.foldClassesQuery == "supervision")
+
+        let authoritative = try JSON.encoder.encode(State(layout: layout(revision: "r2", visibility: .hidden),
+                                                          recommendation: recommendation,
+                                                          effectiveTimeline: updatedTimeline))
+        continuation.resume(returning: authoritative)
+        await editTask.value
+
+        #expect(reader.activeTimelinePolicy(historySupportsFoldClasses: true)?.foldClassesQuery == "patrol_followup")
+    }
 }

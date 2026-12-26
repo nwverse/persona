@@ -191,7 +191,9 @@ public final class UIPlacementReader {
     @ObservationIgnored private var refresh: Task<Void, Never>?
     @ObservationIgnored private var save: Task<CommitOutcome, Never>?
     @ObservationIgnored private var generation = 0
-    @ObservationIgnored private var pendingRevision: UIPlacementRevision?
+    @ObservationIgnored private var readSequence = 0
+    @ObservationIgnored private var appliedReadSequence = 0
+    @ObservationIgnored private var pendingRevisions: Set<UIPlacementRevision> = []
     @ObservationIgnored private var readAfterSave = false
     private let scope: AppleUIPlacementScope
     private let defaultRegion: UIPlacementRegionID
@@ -263,7 +265,7 @@ public final class UIPlacementReader {
         }
         save?.cancel()
         generation += 1
-        pendingRevision = nil
+        pendingRevisions.removeAll()
         readAfterSave = false
         feedback = nil
         if canRead { return reread() }
@@ -276,7 +278,7 @@ public final class UIPlacementReader {
         // The opted-in event is also a capability signal when the fixed owner was offline at hello.
         guard event.owner == owner, !event.revision.rawValue.isEmpty else { return nil }
         if status == .saving {
-            pendingRevision = event.revision
+            pendingRevisions.insert(event.revision)
             return nil
         }
         guard event.revision != document?.layout.revision || status == .unavailable else { return nil }
@@ -290,6 +292,8 @@ public final class UIPlacementReader {
         refresh = nil
         save = nil
         generation += 1
+        readSequence = 0
+        appliedReadSequence = 0
         owner = nil
         read = nil
         write = nil
@@ -297,7 +301,7 @@ public final class UIPlacementReader {
         entryPresentation = false
         timelineNegotiated = false
         if timelineV2Supported { timelineV2Supported = false }
-        pendingRevision = nil
+        pendingRevisions.removeAll()
         readAfterSave = false
         feedback = nil
         install(nil)
@@ -491,6 +495,10 @@ public final class UIPlacementReader {
         let generation = self.generation
         let patch = UIPlacementPatch(owner: document.layout.owner, revision: document.layout.revision,
                                      operations: operations, presetId: presetId)
+        refresh?.cancel()
+        refresh = nil
+        pendingRevisions.removeAll()
+        readAfterSave = false
         feedback = nil
         status = .saving
         let task = Task { () -> CommitOutcome in
@@ -509,27 +517,77 @@ public final class UIPlacementReader {
         do {
             try Task.checkCancellation()
             let data = try await write(patch)
-            let answer = try await snapshot(data, for: patch.owner, using: recommendation)
+            let preview = try await snapshot(data, for: patch.owner, using: recommendation,
+                                             preservingEffectiveTimeline: effectiveTimeline)
             guard generation == self.generation, !Task.isCancelled else { return .unavailable }
-            install(answer)
-            status = .ready
+            readSequence += 1
+            appliedReadSequence = readSequence
+            // Install the receipt immediately as a local preview; keep it until the authoritative GET completes.
+            install(preview)
             outcome = .saved
+
+            readAfterSave = false
+            readSequence += 1
+            let rereadSequence = readSequence
+            do {
+                try Task.checkCancellation()
+                let rereadData: Data
+                if let latestRead = self.read {
+                    rereadData = try await latestRead()
+                } else {
+                    rereadData = try await read()
+                }
+                guard generation == self.generation, !Task.isCancelled else { return .saved }
+                let authoritative = try await snapshot(rereadData, for: patch.owner)
+                guard generation == self.generation, !Task.isCancelled else { return .saved }
+                let stalePreWrite = preview.document.layout.revision != patch.revision
+                    && authoritative.document.layout.revision == patch.revision
+                if rereadSequence >= appliedReadSequence {
+                    appliedReadSequence = rereadSequence
+                    if stalePreWrite {
+                        status = .unavailable
+                    } else {
+                        install(authoritative)
+                        status = .ready
+                    }
+                }
+            } catch {
+                guard generation == self.generation, !Task.isCancelled else { return .saved }
+                if rereadSequence >= appliedReadSequence {
+                    appliedReadSequence = rereadSequence
+                    status = Self.readFailure(error)
+                }
+            }
         } catch {
             guard generation == self.generation, !Task.isCancelled else { return .unavailable }
             if let failure = error as? HTTPFailure, failure.requiresReread {
                 // Write conflicts require a fresh GET, followed by another explicit choice from the user.
-                pendingRevision = nil
+                pendingRevisions.removeAll()
                 readAfterSave = false
+                readSequence += 1
+                let conflictSequence = readSequence
                 do {
-                    let data = try await read()
+                    let data: Data
+                    if let latestRead = self.read {
+                        data = try await latestRead()
+                    } else {
+                        data = try await read()
+                    }
+                    guard generation == self.generation, !Task.isCancelled else { return .unavailable }
                     let answer = try await snapshot(data, for: patch.owner)
                     guard generation == self.generation, !Task.isCancelled else { return .unavailable }
-                    install(answer)
-                    status = .ready
-                    feedback = .conflict
+                    if conflictSequence >= appliedReadSequence {
+                        appliedReadSequence = conflictSequence
+                        install(answer)
+                        status = .ready
+                        feedback = .conflict
+                    }
                 } catch {
                     guard generation == self.generation, !Task.isCancelled else { return .unavailable }
-                    status = Self.readFailure(error)
+                    if conflictSequence >= appliedReadSequence {
+                        appliedReadSequence = conflictSequence
+                        status = Self.readFailure(error)
+                    }
                 }
                 outcome = .conflict
             } else if let failure = error as? HTTPFailure, [403, 404, 405, 503].contains(failure.status) {
@@ -541,11 +599,20 @@ public final class UIPlacementReader {
                 outcome = .failed
             }
         }
-        let revision = pendingRevision
-        let needsRead = readAfterSave || (revision != nil && revision != self.document?.layout.revision)
-        pendingRevision = nil
+        let currentRevision = self.document?.layout.revision
+        let unseenRevision = pendingRevisions.contains { revision in
+            if status == .unavailable { return true }
+            if revision == currentRevision { return false }
+            if revision == patch.revision && currentRevision != patch.revision { return false }
+            return true
+        }
+        let needsRead = readAfterSave || unseenRevision
+        pendingRevisions.removeAll()
         readAfterSave = false
-        if needsRead { reread() }
+        if needsRead {
+            if unseenRevision { canRead = true }
+            reread()
+        }
         return outcome
     }
 
@@ -553,19 +620,24 @@ public final class UIPlacementReader {
     private func reread() -> Task<Void, Never>? {
         guard let owner, let read else { return nil }
         refresh?.cancel()
+        readSequence += 1
+        let sequence = readSequence
+        let generation = self.generation
         status = .loading
         let task = Task { [weak self] in
             do {
                 try Task.checkCancellation()
                 let data = try await read()
-                guard let self else { return }
+                guard let self, generation == self.generation, !Task.isCancelled else { return }
                 let answer = try await self.snapshot(data, for: owner)
-                try Task.checkCancellation()
+                guard generation == self.generation, sequence >= self.appliedReadSequence, !Task.isCancelled else { return }
+                self.appliedReadSequence = sequence
                 self.install(answer)
                 self.status = .ready
             } catch {
-                guard !Task.isCancelled else { return }
-                self?.status = Self.readFailure(error)
+                guard let self, generation == self.generation, sequence >= self.appliedReadSequence, !Task.isCancelled else { return }
+                self.appliedReadSequence = sequence
+                self.status = Self.readFailure(error)
             }
         }
         refresh = task
@@ -650,18 +722,23 @@ public final class UIPlacementReader {
     }
 
     private func snapshot(_ data: Data, for owner: UIPlacementOwnerRef,
-                          using recommendation: UIPlacementRecommendation? = nil) async throws -> Snapshot {
-        try await Self.decode(data, for: owner, using: recommendation, scope: scope, regions: regions,
-                              entryPresentation: entryPresentation)
+                          using recommendation: UIPlacementRecommendation? = nil,
+                          preservingEffectiveTimeline: [UIPlacementTimelineBucket]? = nil) async throws -> Snapshot {
+        try await Self.decode(data, for: owner, using: recommendation,
+                              preservingEffectiveTimeline: preservingEffectiveTimeline,
+                              scope: scope, regions: regions, entryPresentation: entryPresentation)
     }
 
     @concurrent private static func decode(_ data: Data, for owner: UIPlacementOwnerRef,
-                                           using recommendation: UIPlacementRecommendation?, scope: AppleUIPlacementScope,
+                                           using recommendation: UIPlacementRecommendation?,
+                                           preservingEffectiveTimeline: [UIPlacementTimelineBucket]?,
+                                           scope: AppleUIPlacementScope,
                                            regions: [UIPlacementRegion], entryPresentation: Bool) async throws -> Snapshot {
         let document: Document
         if let recommendation {
             let receipt = try JSON.decoder.decode(UIPlacementReceipt.self, from: data)
             document = Document(layout: receipt.layout, recommendation: recommendation,
+                                effectiveTimeline: preservingEffectiveTimeline,
                                 protectedUndo: receipt.protectedUndo)
         } else {
             document = try JSON.decoder.decode(Document.self, from: data)

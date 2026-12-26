@@ -1,3 +1,4 @@
+import type { Locator } from "@playwright/test";
 import { AGENT_ID, AGENT_SESSION, expect, MACHINE, MAIN_ID, MAIN_SESSION, test, type OpenAppFn } from "./fixtures/mock-hub";
 
 // A composer button with only its icon left is a circle, whatever words it carried in a wider composer, and the row of
@@ -19,14 +20,14 @@ function placements(placed: string[]) {
   return { layout: { owner: OWNER, revision: "m1", baseline: [], overrides: chosen }, recommendation: { digest: "mock", baseline: [bucket("global", placed)] }, effective: chosen };
 }
 
-const session = {
+const SESSION = {
   ...AGENT_SESSION, state: "working", status: "working", model: "claude-opus-5-6", effort: "high", permission_mode: "bypassPermissions", bypass_available: true,
   capabilities: { steer: true, interject: true, send: true, interrupt: true, approve: true, read: true, permission_modes: ["default", "acceptEdits", "plan", "auto", "bypassPermissions"] },
   context_tokens: 60_000, context_window: 200_000, cwd: "/demo/project", repo_root: "/demo/project",
 };
 
 /** The session's page with the buttons `placed`, a turn running and a draft written, its composer `width` px wide. */
-async function crowded(openApp: OpenAppFn, width: number, viewport = { width: 1280, height: 720 }, placed = PLACED) {
+async function crowded(openApp: OpenAppFn, width: number, viewport = { width: 1280, height: 720 }, placed = PLACED, session = SESSION) {
   const page = await openApp({
     path: "/settings?tab=appearance", viewport,
     features: ["voice_dictation", "ui_placements_v1", "ui_placements_entry_presentation_v1"], hello: { ui_placements_owner: OWNER },
@@ -69,6 +70,32 @@ for (const { width, bare } of [{ width: 560, bare: [PERMISSION] }, { width: 400,
   });
 }
 
+/** How much of the engine's mark lies outside what the model button shows, on any side. */
+const engineMarkCut = (toolbar: Locator) => toolbar.locator("[data-pill-engine] > *").first().evaluate((mark) => {
+  const box = mark.getBoundingClientRect(), shown = mark.closest("[data-pill-engine]")!.parentElement!.getBoundingClientRect();
+  return Math.max(0, shown.left - box.left, box.right - shown.right, shown.top - box.top, box.bottom - shown.bottom);
+});
+
+// The model button of the narrowest crowded card with more to show than its engine: a waiting change's clock, Fast's bolt.
+for (const [what, more, beside] of [["a change that waits", { pending_effort: "low" }, "svg:has(+ [data-pill-engine])"], ["Fast", { service_tier: "priority" }, "[data-pill-speed]"]] as const) {
+  test(`the engine's mark stays whole beside ${what}, and what is shown stays in line`, async ({ openApp }) => {
+    for (const width of [340, 362]) {
+      const toolbar = await crowded(openApp, width, undefined, PLACED, { ...SESSION, ...more } as typeof SESSION);
+      // the voice button comes later than the others, and only then is the row as crowded as it gets
+      await expect(toolbar.locator("[data-dictation-control]")).toBeVisible();
+      expect(await engineMarkCut(toolbar), `${width} px: how much of the mark is cut`).toBeLessThan(0.5);
+      const { icons, besideShown } = await toolbar.locator("[data-pill-engine]").evaluate((mark, beside) => {
+        const row = mark.parentElement!, shown = row.getBoundingClientRect(), middle = shown.top + shown.height / 2;
+        const inside = (e: Element) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.top < shown.bottom && r.bottom > shown.top; };
+        const off = (e: Element) => { const r = e.getBoundingClientRect(); return Math.abs(r.top + r.height / 2 - middle); };
+        return { icons: [...row.querySelectorAll("[data-agent-mark], svg")].filter(inside).map(off), besideShown: inside(row.querySelector(beside)!) };
+      }, beside);
+      expect(besideShown).toBe(width === 362); // at 340 only the mark fits
+      expect(Math.max(...icons), `${width} px: how far an icon is from the middle`).toBeLessThan(1);
+    }
+  });
+}
+
 // A 375 px phone's composer is 343 px wide. Fingers get wider gaps than a mouse, and no voice button. At 440 the meter's
 // number and the follow-up's word are back.
 for (const touch of [false, true]) {
@@ -89,6 +116,7 @@ for (const touch of [false, true]) {
           });
           expect(missed, `${id}: px of its width that something else takes`).toBe(0);
         }
+        expect(await engineMarkCut(toolbar)).toBeLessThan(0.5);
       });
     }
   });

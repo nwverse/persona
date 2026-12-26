@@ -119,5 +119,5 @@ func (n *Node) agentStartCommand(cmd string, q func(string) string, shells ...st
 		}
 		return cmd
 	}
-	return n.agentCommandWithOpGuard(cmd, q, !powerShellPane(shells...), startCommandShells(shells)...)
+	return n.agentCommandWithOpGuard(cmd, q, !powerShellPane(shells...), shells...)
 }

@@ -6,12 +6,14 @@ import {
   UIPLACEMENT_VISIBILITIES,
   uIPlacementPresetID,
   uIPlacementScope,
-  type UIPlacementAdoptRecommendation, type UIPlacementAdoptTimelineBaseline, type UIPlacementBucket,
+  type UIPlacementAdoptRecommendation, type UIPlacementAdoptTimelineBaseline, type UIPlacementApplyPlan,
+  type UIPlacementBucket,
   type UIPlacementClearTimelineOverride, type UIPlacementConfirmation,
   type UIPlacementEntry, type UIPlacementEntryChoices, type UIPlacementID, type UIPlacementIndent,
   type UIPlacementLeaf, type UIPlacementOp, type UIPlacementPresetID, type UIPlacementRegionID,
   type UIPlacementRevision, type UIPlacementScope, type UIPlacementSetTimelinePosition,
-  type UIPlacementSetTimelineScene, type UIPlacementTarget, type UIPlacementTimelineBucket,
+  type UIPlacementSetTimelineScene, type UIPlacementTakeOverTimeline, type UIPlacementTarget,
+  type UIPlacementTimelineBucket,
   type UIPlacementTimelineClassID, type UIPlacementTimelineLeaf, type UIPlacementUndoGroupedAdoption,
   type UIPlacementVisibility,
 } from "./ui-placements-wire";
@@ -20,7 +22,7 @@ type LocalTarget = Omit<UIPlacementTarget, "scope"> & { scope?: UIPlacementScope
 type ScopedEdit<Op extends UIPlacementOp> =
   Op extends UIPlacementAdoptRecommendation
     ? Omit<Op, "confirmed"> & { confirmed: readonly (Omit<UIPlacementConfirmation, "target"> & { target: LocalTarget })[] }
-    : Op extends UIPlacementUndoGroupedAdoption | UIPlacementAdoptTimelineBaseline
+    : Op extends UIPlacementUndoGroupedAdoption | UIPlacementAdoptTimelineBaseline | UIPlacementApplyPlan | UIPlacementTakeOverTimeline
       ? Op
       : Op extends { target: UIPlacementTarget }
         ? Omit<Op, "target"> & { target: LocalTarget }
@@ -238,7 +240,8 @@ export function placementOrderEdits(
 type LeafEdit = Exclude<UIPlacementOp,
   UIPlacementAdoptRecommendation | UIPlacementUndoGroupedAdoption |
   UIPlacementAdoptTimelineBaseline | UIPlacementSetTimelinePosition |
-  UIPlacementSetTimelineScene | UIPlacementClearTimelineOverride>;
+  UIPlacementSetTimelineScene | UIPlacementClearTimelineOverride |
+  UIPlacementApplyPlan | UIPlacementTakeOverTimeline>;
 const editedLeaf = {
   set_visibility: "visibility", move_before: "order", set_limit: "limit", set_variant: "variant",
   set_slot: "slot", set_entry_variant: "entry_variant", set_indent: "indent",
@@ -371,7 +374,13 @@ function observedTimelineLeaf(state: PublicPlacements, edit: TimelineLeafEdit): 
 
 export function canReplayPlacementEdits(previous: PublicPlacements, latest: PublicPlacements, operations: readonly UIPlacementOp[]) {
   return operations.every((edit) => {
-    if (edit.op === "adopt_recommendation" || edit.op === "undo_grouped_adoption" || edit.op === "adopt_timeline_baseline") {
+    if (
+      edit.op === "adopt_recommendation" ||
+      edit.op === "undo_grouped_adoption" ||
+      edit.op === "adopt_timeline_baseline" ||
+      edit.op === "apply_plan" ||
+      edit.op === "take_over_timeline"
+    ) {
       return false;
     }
     if (edit.op === "set_timeline_position" || edit.op === "set_timeline_scene" || edit.op === "clear_timeline_override") {

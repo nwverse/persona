@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost/orcawire"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -190,7 +191,7 @@ func (local orcaBridgeLocal) PublishChats(chats map[string]string)    { local.ru
 func (local orcaBridgeLocal) PublishBotHomes(h *orcahost.BotHomes)    { local.runtime.setOrcaBotHomes(h) }
 func (local orcaBridgeLocal) BotsChanged()                            { local.runtime.tellOrcaBots() }
 func (local orcaBridgeLocal) Watched(id string) bool                  { return local.runtime.reg.isWatched(id) }
-func (orcaBridgeLocal) Preview(text string) string                    { return bridgePreview(text) }
+func (orcaBridgeLocal) Preview(text string) string                    { return runtimeextras.BridgePreview(text) }
 func (orcaBridgeLocal) Images(images []proto.Image) ([]string, error) { return orca.Images(images) }
 func (orcaBridgeLocal) Pictures(paths []string) []proto.Image         { return orca.Pictures(paths) }
 func (orcaBridgeLocal) ToolSummary(name string, input json.RawMessage) string {

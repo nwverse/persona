@@ -557,7 +557,7 @@ func (e *pgOkrEnv) setupCycleAndArm() {
 			Baseline: okrFloat(100), Target: okrFloat(80), DefinitionVersion: "v1",
 		}},
 		Series: []okrwire.MetricSeries{{
-			ID: "primary", MetricID: "latency", EnvFingerprint: "linux-amd64", Role: okr.SeriesPrimary,
+			ID: "primary", MetricID: "latency", EnvFingerprint: "linux-amd64", Role: okr.SeriesPrimary, ExpectedCadence: 24 * time.Hour,
 		}},
 	}
 	if status, body := e.raw(http.MethodPost, "/cycles", cycle); status != http.StatusOK {

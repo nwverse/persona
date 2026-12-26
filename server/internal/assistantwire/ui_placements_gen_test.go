@@ -62,3 +62,125 @@ func TestUIPlacementWireRoundTrip(t *testing.T) {
 		}
 	}
 }
+
+func TestUIPlacementConvergenceFixturesRoundTrip(t *testing.T) {
+	roundTrip := func(t *testing.T, raw json.RawMessage, value any) {
+		t.Helper()
+		if err := json.Unmarshal(raw, value); err != nil {
+			t.Fatal(err)
+		}
+		encoded, err := json.Marshal(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var want, got any
+		if err := json.Unmarshal(raw, &want); err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(encoded, &got); err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(want, got) {
+			t.Fatalf("round trip changed the wire value\nwant %s\ngot %s", raw, encoded)
+		}
+	}
+
+	t.Run("resolve", func(t *testing.T) {
+		data, err := os.ReadFile("../../../spec/fixtures/ui-placements/resolve.json")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var fixture struct {
+			Cases []struct {
+				Name  string
+				Input struct {
+					Host UIPlacementHost `json:"host"`
+				}
+				Expected json.RawMessage
+			}
+		}
+		if err := json.Unmarshal(data, &fixture); err != nil {
+			t.Fatal(err)
+		}
+		for _, sample := range fixture.Cases {
+			t.Run(sample.Name, func(t *testing.T) {
+				if !sample.Input.Host.Valid() {
+					t.Fatalf("invalid host %q", sample.Input.Host)
+				}
+				var expected struct {
+					Resolved []UIPlacementResolvedBucket `json:"resolved"`
+				}
+				roundTrip(t, sample.Expected, &expected)
+			})
+		}
+	})
+
+	t.Run("plan", func(t *testing.T) {
+		data, err := os.ReadFile("../../../spec/fixtures/ui-placements/plan.json")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var fixture struct {
+			Cases []struct {
+				Name     string
+				Input    json.RawMessage
+				Expected json.RawMessage
+			}
+		}
+		if err := json.Unmarshal(data, &fixture); err != nil {
+			t.Fatal(err)
+		}
+		for _, sample := range fixture.Cases {
+			t.Run(sample.Name, func(t *testing.T) {
+				var input struct {
+					Patch UIPlacementPatch `json:"patch"`
+				}
+				roundTrip(t, sample.Input, &input)
+				if op := input.Patch.Operations[0]; op.Op != UIPlacementOpApplyPlan || op.Source == nil || !op.Source.Kind.Valid() {
+					t.Fatalf("unexpected apply_plan op: %+v", op)
+				}
+				var expected struct {
+					Plan      UIPlacementPlan      `json:"plan"`
+					Rejection UIPlacementRejection `json:"rejection"`
+				}
+				roundTrip(t, sample.Expected, &expected)
+				if expected.Rejection.Code != UIPlacementRejectCodePlanConflict || !expected.Rejection.Reread {
+					t.Fatalf("unexpected plan rejection: %+v", expected.Rejection)
+				}
+			})
+		}
+	})
+
+	t.Run("timeline-compat", func(t *testing.T) {
+		data, err := os.ReadFile("../../../spec/fixtures/ui-placements/timeline-compat.json")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var fixture struct {
+			Cases []struct {
+				Name     string
+				Input    json.RawMessage
+				Expected struct {
+					AlreadyAdoptedRejection json.RawMessage `json:"already_adopted_rejection"`
+				}
+			}
+		}
+		if err := json.Unmarshal(data, &fixture); err != nil {
+			t.Fatal(err)
+		}
+		for _, sample := range fixture.Cases {
+			t.Run(sample.Name, func(t *testing.T) {
+				var input struct {
+					Layout UIPlacementLayout `json:"layout"`
+					Patch  UIPlacementPatch  `json:"patch"`
+				}
+				roundTrip(t, sample.Input, &input)
+				if op := input.Patch.Operations[0]; op.Op != UIPlacementOpTakeOverTimeline {
+					t.Fatalf("expected take_over_timeline first: %+v", op)
+				}
+				var rejection UIPlacementRejection
+				roundTrip(t, sample.Expected.AlreadyAdoptedRejection, &rejection)
+			})
+		}
+	})
+}

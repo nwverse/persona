@@ -4420,7 +4420,8 @@ final class AppModel {
         do {
             let cached = chat(key)
             let afterSeq = cached.stableCovered
-            if !cached.items.isEmpty, afterSeq > 0, !cached.hasFallbackItems, !cached.partial {
+            let needsFreshTimelineMeta = timelineFoldPolicy(for: key) != nil && cached.timelineEntries.isEmpty
+            if !cached.items.isEmpty, afterSeq > 0, !cached.hasFallbackItems, !cached.partial, !needsFreshTimelineMeta {
                 // A restored continuous window opens at once; sync only what arrived after its stable covered cursor.
                 #if DEBUG && os(iOS)
                 ProductionContinuityShadow.shared.recordAfterCursor(afterSeq, for: cached)

@@ -32,15 +32,16 @@ func TestBypassAcrossPIDNamespaces(t *testing.T) {
 
 	withPIDNS := func(t *testing.T, pidNS map[int]string, nspids map[int][]int, running map[int]bool) {
 		t.Helper()
-		oldSelf, oldNS, oldNSpids, oldRunning := readSelfPIDNS, readProcPIDNS, readProcNSpids, runningPIDs
-		resetNSPIDCache()
-		readSelfPIDNS = func() string { return hostNS }
-		readProcPIDNS = func(pid int) string { return pidNS[pid] }
-		readProcNSpids = func(pid int) []int { return nspids[pid] }
+		restorePIDNS := hostproc.SetPIDNSReadersForTest(
+			func() string { return hostNS },
+			func(pid int) string { return pidNS[pid] },
+			func(pid int) []int { return nspids[pid] },
+		)
+		oldRunning := runningPIDs
 		runningPIDs = func() map[int]bool { return running }
 		t.Cleanup(func() {
-			readSelfPIDNS, readProcPIDNS, readProcNSpids, runningPIDs = oldSelf, oldNS, oldNSpids, oldRunning
-			resetNSPIDCache()
+			runningPIDs = oldRunning
+			restorePIDNS()
 		})
 	}
 
@@ -499,10 +500,10 @@ func TestBypassAcrossPIDNamespaces(t *testing.T) {
 		}
 	})
 
-	t.Run("claudeSessionFile resolves container sessions/<inner-pid>.json via NSpid and parseStatusNSpid parses /proc/status", func(t *testing.T) {
-		got := parseStatusNSpid([]byte("Name:\tclaude\nPid:\t3981990\nNSpid:\t3981990\t1802499\nUid:\t1000\n"))
+	t.Run("claudeSessionFile resolves container sessions/<inner-pid>.json via NSpid and ParseStatusNSpid parses /proc/status", func(t *testing.T) {
+		got := hostproc.ParseStatusNSpid([]byte("Name:\tclaude\nPid:\t3981990\nNSpid:\t3981990\t1802499\nUid:\t1000\n"))
 		if len(got) != 2 || got[0] != 3981990 || got[1] != 1802499 {
-			t.Fatalf("parseStatusNSpid = %v, want [3981990 1802499]", got)
+			t.Fatalf("ParseStatusNSpid = %v, want [3981990 1802499]", got)
 		}
 
 		n, _, home := herdrNode(t)

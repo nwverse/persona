@@ -762,6 +762,14 @@ struct ChatView: View {
         // the terminal): the cover goes, and the page showing again takes the bar away (`VoiceCalls.returnTo`).
         .onChange(of: model.voice?.isReturning(to: key) ?? false) { _, back in if back { closeCovers() } }
         .onChange(of: status) { _, st in if !st.isActive { Task { await loadGit() } } }
+        .onChange(of: activeTimelinePolicy?.fingerprint ?? "") { _, _ in
+            guard style == .assistant, !backgroundActivity, store.loadedOnce else { return }
+            let reloadKey = shownKey
+            Task { await model.reload(reloadKey) }
+            if activeTimelinePolicy != nil {
+                tasks.refreshTimelineMeta(reloadKey.sessionID, api: model.api(reloadKey.group))
+            }
+        }
         .stackSegment()
     }
 
@@ -1208,7 +1216,8 @@ struct ChatView: View {
                                        activeModelFallback: activeModelFallback,
                                        backgroundFolds: backgroundFoldStateStem, activePending: activePendingStem,
                                        timelinePolicyFingerprint: activeTimelinePolicy?.fingerprint ?? "",
-                                       timelineEntriesVersion: store.timelineEntriesVersion)
+                                       timelineEntriesVersion: store.timelineEntriesVersion,
+                                       feedTimelineEntriesVersion: tasks.timelineEntriesVersion(for: shownKey.sessionID))
         let scope = readingScope
         if scratch.linesKey == key, scratch.reading.scope == scope { return scratch.lines }
         var blocks = store.blocks
@@ -1301,7 +1310,8 @@ struct ChatView: View {
                     lines = ChatLines.groupBackgroundActivity(lines, enabled: foldsBackground || activeTimelinePolicy != nil,
                                                               open: openSupervision,
                                                               openAll: Self.debugOpenSupervision,
-                                                              timelinePolicy: activeTimelinePolicy)
+                                                              timelinePolicy: activeTimelinePolicy,
+                                                              timelineEntries: store.timelineEntries + tasks.timelineEntries(for: shownKey.sessionID))
                 }
             }
         }
@@ -10230,6 +10240,8 @@ struct ChatLine: Identifiable {
     var backgroundSummary: String?
     /// Full-fold category of a collapsed background round (`ChatLines.backgroundCategory`), used by the unified group.
     var backgroundCategory: BackgroundFoldCategory?
+    /// Authoritative timeline class resolved from `timeline_entries`, used for `same_class` grouping without lossy category mapping.
+    var timelineClass: TimelineEntryClass?
     /// The server background fold this child line was expanded from, so inner work folds stay in session memory.
     var backgroundFoldParentID: String?
     var supervisionActivity: SupervisionActivity?
@@ -11726,6 +11738,7 @@ final class ChatScratch {
         var activePending: String = ""
         var timelinePolicyFingerprint: String = ""
         var timelineEntriesVersion: Int = 0
+        var feedTimelineEntriesVersion: Int = 0
     }
     #if canImport(PersonaAgentSwitch)
     /// Next oldest `engine_history` window to load on scroll-up (`EngineTimeline.next`), kept unobserved in scratch.

@@ -705,12 +705,20 @@ struct Phase4ABackgroundFoldTests {
             entries: [
                 UIPlacementTimelineEntry(classId: .patrolFollowup, position: .inside),
                 UIPlacementTimelineEntry(classId: .conversationRelay, position: .outside),
+                UIPlacementTimelineEntry(classId: .todayBriefing, position: .inside),
+                UIPlacementTimelineEntry(classId: .modeChange, position: .inside),
+                UIPlacementTimelineEntry(classId: .inboxAutoForward, position: .inside),
             ],
             initialDisclosure: .collapsed, grouping: .sameClass, style: .compact
         )
         let policy = try #require(UIPlacementTimelinePolicy.resolve(bucket: bucket))
 
         let patrol = [scheduled(1), narration(2)]
+        let patrolMeta = TimelineEntryMeta(
+            id: TimelineEntryID("tx:1"), classId: .patrolFollowup, eligibility: .movable,
+            anchor: TimelineAnchor(sourceKind: .transcript, seq: 1, throughSeq: 2)
+        )
+        let uncertifiedPatrol = [scheduled(17), narration(18)] // no timeline_entries metadata -> must stay outside
         let relay = [relayed(3), narration(4)]
         let failedNotice = Item(id: "err#0", seq: 6, role: "assistant", kind: .text, text: "API error", isError: true)
         let failedPatrol = [scheduled(5), failedNotice]
@@ -727,16 +735,19 @@ struct Phase4ABackgroundFoldTests {
         let unknownPatrol = [scheduled(13), narration(14)]
         let liveTail = [scheduled(15), narration(16)]
 
-        let items = patrol + relay + failedPatrol + pendingRound + unconfirmedPatrol + unknownPatrol + liveTail
+        let items = patrol + relay + failedPatrol + pendingRound + unconfirmedPatrol + unknownPatrol + liveTail + uncertifiedPatrol
         let blocks = ChatStore.rebuild(items, settled: nil).blocks
-        let liveID = blocks.last.flatMap { if case .turn(let turn) = $0 { turn.id } else { nil } }
+        let liveID = blocks.first(where: {
+            if case .turn(let turn) = $0 { return turn.ordered.contains { $0.seq == 15 } }
+            return false
+        }).flatMap { if case .turn(let turn) = $0 { turn.id } else { nil } }
         let lines = ChatLines(
             openWork: [], foldSupervision: true, foldBackground: false, main: true,
             active: true, activePending: BackgroundFoldPending(interactionIDs: ["ix-live"]),
-            timelinePolicy: policy, timelineEntries: [lockedMeta, unknownMeta]
+            timelinePolicy: policy, timelineEntries: [patrolMeta, lockedMeta, unknownMeta]
         ).build(blocks, live: liveID)
 
-        // Only the completed, movable patrol round (seq 1..2) is folded.
+        // Only the completed, certified movable patrol round (seq 1..2) is folded.
         let groups = lines.compactMap { line -> BackgroundFoldSummary? in
             if case .backgroundGroup(_, _, _, let summary) = line.content { return summary }
             return nil
@@ -745,14 +756,76 @@ struct Phase4ABackgroundFoldTests {
         #expect(groups.first?.total == 1)
         #expect(groups.first?.parts.first?.category == .patrol)
 
-        // Relay (outside), failed patrol, pending ask_user, locked unconfirmed, unknown class, and live running tail
-        // all remain independently visible outside any background group.
+        // Relay (outside), failed patrol, pending ask_user, locked unconfirmed, unknown class, live running tail,
+        // and uncertified round without metadata all remain independently visible outside any background group.
         #expect(lines.contains { $0.holds("s3#0") })
         #expect(lines.contains { $0.holds("err#0") })
         #expect(lines.contains { $0.holds("s7#0") })
         #expect(lines.contains { $0.holds("s11#0") })
         #expect(lines.contains { $0.holds("s13#0") })
         #expect(lines.contains { $0.holds("s15#0") })
+        #expect(lines.contains { $0.holds("s17#0") })
+
+        // Same-class grouping compares actual TimelineEntryClass, not collapsed BackgroundFoldCategory (.notice).
+        let briefingRound = [scheduled(21), narration(22)]
+        let modeRound = [scheduled(23), narration(24)]
+        let briefingMeta = TimelineEntryMeta(
+            id: TimelineEntryID("tx:21"), classId: .todayBriefing, eligibility: .movable,
+            anchor: TimelineAnchor(sourceKind: .transcript, seq: 21, throughSeq: 22)
+        )
+        let modeMeta = TimelineEntryMeta(
+            id: TimelineEntryID("tx:23"), classId: .modeChange, eligibility: .movable,
+            anchor: TimelineAnchor(sourceKind: .transcript, seq: 23, throughSeq: 24)
+        )
+        let noticeBlocks = ChatStore.rebuild(briefingRound + modeRound, settled: nil).blocks
+        let noticeLines = ChatLines(
+            openWork: [], foldSupervision: true, foldBackground: false, main: true,
+            active: false, timelinePolicy: policy, timelineEntries: [briefingMeta, modeMeta]
+        ).build(noticeBlocks, live: nil)
+        let noticeGroups = noticeLines.compactMap { line -> BackgroundFoldSummary? in
+            if case .backgroundGroup(_, _, _, let summary) = line.content { return summary }
+            return nil
+        }
+        #expect(noticeGroups.count == 2)
+
+        // Feed receipts fold only when feed timeline_entries certify them as movable; fallback/locked or uncertified stay outside.
+        let movableFeed = try JSON.decoder.decode(FeedItem.self, from: Data(#"""
+        {"id":"feed-ok","conversation":"main","kind":"message","text":"Inbox auto-forward (ok)","at":"2026-12-26T00:00:01Z","sent_by_persona":true,"inbox_forward_status":"forwarded"}
+        """#.utf8))
+        let lockedFeed = try JSON.decoder.decode(FeedItem.self, from: Data(#"""
+        {"id":"feed-fallback","conversation":"main","kind":"message","text":"Inbox auto-forward (fallback)","at":"2026-12-26T00:00:02Z","sent_by_persona":true,"inbox_forward_status":"fallback"}
+        """#.utf8))
+        let missingMetaFeed = try JSON.decoder.decode(FeedItem.self, from: Data(#"""
+        {"id":"feed-uncertified","conversation":"main","kind":"message","text":"Inbox auto-forward (no meta)","at":"2026-12-26T00:00:03Z","sent_by_persona":true,"inbox_forward_status":"forwarded"}
+        """#.utf8))
+        let feedEntries = [
+            TimelineEntryMeta(id: TimelineEntryID("fd:1"), classId: .inboxAutoForward, eligibility: .movable,
+                              anchor: TimelineAnchor(sourceKind: .feed, itemId: TimelineItemID("feed-ok"))),
+            TimelineEntryMeta(id: TimelineEntryID("fd:2"), classId: .inboxAutoForward, eligibility: .lockedOutside,
+                              lockReason: .unconfirmed,
+                              anchor: TimelineAnchor(sourceKind: .feed, itemId: TimelineItemID("feed-fallback"))),
+        ]
+        let movableFeed2 = try JSON.decoder.decode(FeedItem.self, from: Data(#"""
+        {"id":"feed-ok-2","conversation":"main","kind":"message","text":"Inbox auto-forward (ok 2)","at":"2026-12-26T00:00:01.5Z","sent_by_persona":true,"inbox_forward_status":"forwarded"}
+        """#.utf8))
+        let feedEntriesAll = feedEntries + [
+            TimelineEntryMeta(id: TimelineEntryID("fd:3"), classId: .inboxAutoForward, eligibility: .movable,
+                              anchor: TimelineAnchor(sourceKind: .feed, itemId: TimelineItemID("feed-ok-2"))),
+        ]
+        let groupedFeed = ChatLines.groupBackgroundActivity(
+            [.feed(movableFeed), .feed(movableFeed2), .feed(lockedFeed), .feed(missingMetaFeed)],
+            enabled: true, timelinePolicy: policy, timelineEntries: feedEntriesAll
+        )
+        #expect(groupedFeed.count == 3) // [group(feed-ok, feed-ok-2), feed(locked), feed(uncertified)]
+        if case .backgroundGroup(_, let members, _, _) = groupedFeed[0] {
+            #expect(members.count == 2)
+        } else { Issue.record("expected movable certified feed receipts to group") }
+        if case .feed(let second) = groupedFeed[1] {
+            #expect(second.id == "feed-fallback")
+        } else { Issue.record("expected locked feed receipt to remain outside") }
+        if case .feed(let third) = groupedFeed[2] {
+            #expect(third.id == "feed-uncertified")
+        } else { Issue.record("expected uncertified feed receipt to remain outside") }
     }
 
     @Test func replySpeechBehaviorRemainsUnchangedRegardlessOfTimelineAdoption() throws {

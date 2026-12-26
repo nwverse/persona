@@ -183,7 +183,8 @@ struct ChatLines {
         guard main else {
             let grouped = Self.groupBackgroundActivity(placed, enabled: foldBackground || timelinePolicy != nil,
                                                        open: openSupervision, openAll: openAllSupervision,
-                                                       timelinePolicy: timelinePolicy)
+                                                       timelinePolicy: timelinePolicy,
+                                                       timelineEntries: timelineEntries)
             return Projection(timeline: showTimeline ? unfold(grouped, streaming: streaming) : [], activity: [], intervals: [])
         }
         let all = blocks.flatMap(Self.transcriptItems)
@@ -214,7 +215,8 @@ struct ChatLines {
         }
         let timelineGrouped = Self.groupBackgroundActivity(timeline, enabled: foldBackground || timelinePolicy != nil,
                                                            open: openSupervision, openAll: openAllSupervision,
-                                                           timelinePolicy: timelinePolicy)
+                                                           timelinePolicy: timelinePolicy,
+                                                           timelineEntries: timelineEntries)
         let activityGrouped = Self.groupBackgroundActivity(activity, enabled: foldBackground, open: openSupervision, openAll: openAllSupervision)
         return Projection(timeline: showTimeline ? unfold(timelineGrouped, streaming: streaming) : [],
                           activity: showActivity ? unfold(activityGrouped) : [], intervals: intervals)
@@ -371,6 +373,7 @@ struct ChatLines {
             let attentionHere = lastAnswerID != nil && evidence.contains { $0.id == lastAnswerID }
             let visible: Bool
             var resolvedCategory: BackgroundFoldCategory? = source?.kind == "reaction" ? .notice : policy.category
+            var resolvedTimelineClass: TimelineEntryClass?
             if source?.kind == "reaction" {
                 visible = running || attentionHere || !SilentReaction.completed(evidence, results: results, pending: activePending)
             } else if let timelinePolicy {
@@ -383,16 +386,14 @@ struct ChatLines {
                     switch timelinePolicy.assess(meta) {
                     case .inside(let classId):
                         visible = false
+                        resolvedTimelineClass = classId
                         resolvedCategory = BackgroundFoldCategory(timelineClass: classId) ?? policy.category ?? .supervision
                     case .outside:
                         visible = true
                     }
-                } else if let category = policy.category, let classId = category.timelineClass,
-                          timelinePolicy.allowsMovableClass(classId) {
-                    visible = false
-                    resolvedCategory = category
                 } else {
-                    // Unknown provenance or class not enabled in the timeline policy fails closed and stays visible.
+                    // Fail closed when no authoritative timeline_entries metadata certifies this round (e.g., partial
+                    // fragments or disk-cached pages without metadata): keep the round independently visible.
                     visible = true
                 }
             } else if foldBackground {
@@ -414,6 +415,7 @@ struct ChatLines {
                 let foldedTrace = timelinePolicy != nil ? trace.map(Self.hidingPrompt) : trace
                 var line = ChatLine.supervision(id: "sv-" + first.id, lines: foldedTrace, live: running, source: source)
                 line.backgroundCategory = resolvedCategory ?? .supervision
+                line.timelineClass = resolvedTimelineClass
                 if !running { line.backgroundSummary = Self.backgroundSummary(evidence, results: results, source: source) }
                 if collaborationRoles, source == nil, let input = trace.lazy.compactMap(\.supervisionActivity).first {
                     let stopped = evidence.last(where: { $0.role == "assistant" || isTurnInterrupt($0) }).map {
@@ -1096,7 +1098,7 @@ struct ChatLines {
     private static func matchingTimelineMeta(for evidence: [Item],
                                              in entries: [TimelineEntryMeta]) -> TimelineEntryMeta? {
         guard !entries.isEmpty, let minSeq = evidence.map(\.seq).min(),
-              let maxSeq = evidence.map(\.seq).max() else { return nil }
+              let maxSeq = evidence.map({ max($0.seq, $0.fold?.throughSeq ?? $0.seq) }).max() else { return nil }
         let low = Int64(minSeq)
         let high = Int64(maxSeq)
         // Prefer any locked_outside/protected/unknown record overlapping the span so fail-visible always wins.
@@ -1114,13 +1116,29 @@ struct ChatLines {
         return matchedMovable
     }
 
+    /// Finds the authoritative feed `TimelineEntryMeta` matching `item.id`. Fails closed on locked/protected/unknown.
+    private static func matchingFeedTimelineMeta(for item: FeedItem,
+                                                 in entries: [TimelineEntryMeta]) -> TimelineEntryMeta? {
+        guard !entries.isEmpty else { return nil }
+        var matchedMovable: TimelineEntryMeta?
+        for entry in entries where entry.anchor.sourceKind == .feed && entry.anchor.itemId?.rawValue == item.id {
+            if entry.eligibility != .movable || entry.lockReason != nil
+                || entry.classId == .protected || entry.classId == .unknownValue {
+                return entry
+            }
+            if matchedMovable == nil { matchedMovable = entry }
+        }
+        return matchedMovable
+    }
+
     /// Coalesces consecutive non-user background activity between real user exchanges (and at the end) into one compact
     /// summary row with total count and category breakdown. Server background folds always group; client background
     /// rounds and automated inbox/routed feed receipts group when default background folding is on. Expanded group
     /// children (`inFoldedRound`) are carried along untouched.
     static func groupBackgroundActivity(_ lines: [ChatLine], enabled: Bool, open: Set<String> = [],
                                         openAll: Bool = false,
-                                        timelinePolicy: UIPlacementTimelinePolicy? = nil) -> [ChatLine] {
+                                        timelinePolicy: UIPlacementTimelinePolicy? = nil,
+                                        timelineEntries: [TimelineEntryMeta] = []) -> [ChatLine] {
         let defaultOpen = openAll || timelinePolicy?.initialDisclosure == .expanded
         func isAutomatedFeed(_ item: FeedItem) -> Bool {
             item.sentByPersona && !item.relayedAnswer
@@ -1129,21 +1147,58 @@ struct ChatLines {
             item.inboxForwardStatus != nil || (item.text ?? "").hasPrefix("Inbox auto-forward (")
                 ? .autoForward : .autoRouted
         }
-        func lineCategory(_ line: ChatLine) -> BackgroundFoldCategory? {
+        func lineTimelineClass(_ line: ChatLine) -> TimelineEntryClass? {
             switch line.content {
             case .supervision:
-                return line.backgroundCategory
+                return line.timelineClass ?? line.backgroundCategory?.timelineClass
             case .backgroundFold(let item):
-                if let kind = item.fold?.categories?.first(where: { $0.count > 0 })?.kind {
-                    return BackgroundFoldCategory(kind: kind)
+                if let policy = timelinePolicy,
+                   let meta = matchingTimelineMeta(for: [item], in: timelineEntries) {
+                    return policy.assess(meta).classId
                 }
-                return .supervision
-            case .feed(let item):
-                return feedCategory(item)
-            case .backgroundGroup(_, let members, _, let summary):
-                if summary.parts.count == 1 { return summary.parts.first?.category }
-                if case .round(let r) = members.first { return r.backgroundCategory }
+                let categories = (item.fold?.categories ?? []).filter { $0.count > 0 }
+                if categories.count == 1, let only = categories.first {
+                    return BackgroundFoldCategory(kind: only.kind).timelineClass
+                }
                 return nil
+            case .feed(let item):
+                if let policy = timelinePolicy {
+                    return matchingFeedTimelineMeta(for: item, in: timelineEntries)
+                        .flatMap { policy.assess($0).classId }
+                }
+                return feedCategory(item).timelineClass
+            case .backgroundGroup(_, let members, _, _):
+                var shared: TimelineEntryClass?
+                for member in members {
+                    let memberClass: TimelineEntryClass?
+                    switch member {
+                    case .round(let r):
+                        memberClass = r.timelineClass ?? r.backgroundCategory?.timelineClass
+                    case .feed(let item):
+                        if let policy = timelinePolicy {
+                            memberClass = matchingFeedTimelineMeta(for: item, in: timelineEntries)
+                                .flatMap { policy.assess($0).classId }
+                        } else {
+                            memberClass = feedCategory(item).timelineClass
+                        }
+                    case .serverFold(let item):
+                        if let policy = timelinePolicy,
+                           let meta = matchingTimelineMeta(for: [item], in: timelineEntries) {
+                            memberClass = policy.assess(meta).classId
+                        } else {
+                            let categories = (item.fold?.categories ?? []).filter { $0.count > 0 }
+                            memberClass = categories.count == 1
+                                ? BackgroundFoldCategory(kind: categories[0].kind).timelineClass : nil
+                        }
+                    }
+                    guard let memberClass else { return nil }
+                    if let existing = shared {
+                        if existing != memberClass { return nil }
+                    } else {
+                        shared = memberClass
+                    }
+                }
+                return shared
             default:
                 return nil
             }
@@ -1157,8 +1212,9 @@ struct ChatLines {
             case .feed(let item):
                 guard enabled && isAutomatedFeed(item) else { return false }
                 if let timelinePolicy {
-                    guard let classId = feedCategory(item).timelineClass else { return false }
-                    return timelinePolicy.allowsMovableClass(classId)
+                    guard let meta = matchingFeedTimelineMeta(for: item, in: timelineEntries),
+                          case .inside = timelinePolicy.assess(meta) else { return false }
+                    return true
                 }
                 return true
             default: return false
@@ -1170,7 +1226,7 @@ struct ChatLines {
             switch grouping {
             case .adjacent: return true
             case .sameClass:
-                guard let a = lineCategory(first), let b = lineCategory(candidate) else { return false }
+                guard let a = lineTimelineClass(first), let b = lineTimelineClass(candidate) else { return false }
                 return a == b
             case .single, .unknown: return false
             }

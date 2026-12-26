@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -47,7 +48,7 @@ func TestShellSettlesOnWindowsGitBash(t *testing.T) {
 // shell still holds the wait to its end.
 func TestShellSettlesOnWindowsPowerShellAndCmd(t *testing.T) {
 	old := paneShellProgram
-	paneShellProgram = windowsShellProgram
+	paneShellProgram = termhost.IsWindowsShellProgram
 	t.Cleanup(func() { paneShellProgram = old })
 	for _, tc := range []struct {
 		name, argv0, screen string

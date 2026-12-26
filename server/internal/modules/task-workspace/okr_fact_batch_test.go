@@ -539,21 +539,22 @@ func TestTenureResolutionConvergesHTTPReadAndMCP(t *testing.T) {
 		t.Fatalf("foreign tenure err = %v, want forbidden", err)
 	}
 
-	// Once the scheduler binds/protects the manager tenure, resolution moves there for every path.
-	op, enabled, err := s.protectionEnableOp(ctx, factTestDirection, managerTenure, factTestCycle)
-	if err != nil || !enabled {
-		t.Fatalf("enable manager protection: enabled=%v err=%v", enabled, err)
+	// Once a newer active cycle exists under the manager tenure, default resolution deterministically selects it
+	// without dropping or merging the earlier "current" scope.
+	s.now = func() time.Time { return time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC) }
+	s.directions = nil
+	okrAuthorize(t, s, factTestDirection, managerTenure)
+	if _, err := s.saveCycle(ctx, okrCycleRequest(factTestDirection, managerTenure, "cycle-manager", okrwire.CycleStatusActive)); err != nil {
+		t.Fatalf("save manager cycle: %v", err)
 	}
-	if err := s.commit(ctx, []modapi.RecordOperation{op}); err != nil {
-		t.Fatal(err)
-	}
+	s.directions = reader
 	got, err := s.resolveTenure(ctx, factTestDirection, "")
 	if err != nil || got != managerTenure {
-		t.Fatalf("post-binding resolve = %q err=%v, want %q", got, err, managerTenure)
+		t.Fatalf("post-migration resolve = %q err=%v, want %q", got, err, managerTenure)
 	}
 	tenure, err = s.authorizeLeadCall(ctx, modapi.ToolCall{Session: factTestDirection}, factTestDirection, "")
 	if err != nil || string(tenure) != managerTenure {
-		t.Fatalf("post-binding MCP tenure = %q err=%v, want %q", tenure, err, managerTenure)
+		t.Fatalf("post-migration MCP tenure = %q err=%v, want %q", tenure, err, managerTenure)
 	}
 }
 
