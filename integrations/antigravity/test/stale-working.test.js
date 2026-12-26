@@ -422,7 +422,7 @@ test('dead crashed turn owner immediately unlocks stuck RUNNING on restart while
   await assertModesHeld(fx.node, fx.calls)
   await assert.rejects(
     fx.node.peer.call('session.send', { session_id: SESSION, text: 'Blocked', restart_worker: true }),
-    /Antigravity session is busy/,
+    { code: 'busy', message: 'Antigravity session is busy', data: { delivered: 'none', retryable: true } },
   )
 
   // Once both old companion and child agy are dead, restart immediately promotes the owner record to a step mark.
@@ -912,6 +912,39 @@ test('a second consecutive wake ends with its reply when its steps were written 
     2,
     'each wake command is shown once',
   )
+})
+
+test('a wake after one that never replied keeps the steps of that one and goes on working', async (t) => {
+  const idle = 700
+  const fx = await setupSession(t, {
+    triggerStale: 'none',
+    summaryStatus: 'CASCADE_RUN_STATUS_IDLE',
+    promptPlan: [{ ...wakePromptPlan[0], wakeNotice: FINISHED_NOTICE, wakes: [
+      { wakeReply: WAKE_REPLY, wakeExport: true, wakeStepsFirst: 4 },
+      { wakeStepsFirst: 3 }, // the notice, a command and its output, and then nothing: the idle limit ends it
+      { wakeStepsFirst: 0 },
+    ] }],
+    runtimeOpts: { exportPollMs: 40, autonomousIdleMs: idle },
+  })
+  const commands = async () =>
+    (await wakeItemPage(fx)).filter((item) => item.kind === 'tool_use' && item.tool_input?.command === 'echo wake').length
+  const wake = async () => {
+    writeFileSync(join(fx.home, 'trigger-wake'), '')
+    await until('the next wake works', () => !fx.runtime.idle() && fx.row()?.status === 'working', SLOW)
+  }
+  const ended = (what) => until(what, () => fx.runtime.idle() && fx.row()?.status !== 'working', SLOW)
+  await startAutonomousWake(fx)
+  fx.setSummary('CASCADE_RUN_STATUS_IDLE', 10)
+  await ended('the first wake ended')
+  await wake()
+  await ended('the second wake ran into its idle limit')
+  assert.equal(await commands(), 2, 'one command from each wake')
+  fx.setSummary('CASCADE_RUN_STATUS_IDLE', 14)
+  await wake()
+  assert.ok(await commands() >= 2, 'the second wake is still there')
+  await new Promise((done) => setTimeout(done, idle / 2))
+  assert.equal(fx.row()?.status, 'working', 'and its steps do not end the third')
+  assert.ok(await commands() >= 2)
 })
 
 test('the finish notice and a compaction checkpoint written before a wake stay in history while it runs', async (t) => {

@@ -395,6 +395,9 @@ type PlanTask struct {
 	// startedAgent is the kind this start's answer reported, or the explicitly resolved launcher kind when that answer omitted it.
 	// Kept only until the Agent is linked; never serialized.
 	startedAgent string
+	// verifiedReportChannel records whether startTaskAgent verified a scoped reporting entry (MCP or CLI executable).
+	// Never serialized.
+	verifiedReportChannel bool
 	// deferredStart is a Companion session whose real id exists but whose MCP and first prompt wait for the role link.
 	// The original first message is kept only for this start attempt; never serialized.
 	deferredStart *deferredTaskStart

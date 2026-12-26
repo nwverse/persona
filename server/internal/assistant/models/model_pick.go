@@ -763,7 +763,7 @@ func (c *Component) ApplyLogicalSegmentDefault(
 				machine: machine, sid: sid, exec: execMachine, purpose: purpose, engine: curEngine, checkEngine: checkEngine,
 				cur:     ModelPick{Launcher: curLauncher, Runtime: curRuntime, Channel: curChannel},
 				message: p, askedModel: askedModel, model: curModel, effort: curEffort, mode: curPermMode,
-				follows: follows && curModel == "",
+				byDefault: follows, follows: follows && curModel == "",
 			})
 			if err != nil {
 				return curLauncher, true, err
@@ -811,21 +811,13 @@ func (c *Component) ResetLogicalPick(ctx context.Context, purpose string, follow
 	if _, known := c.StoredLaunchersKnown(ctx); !known {
 		return fallback // no telling which launcher is gone, nor which private profile the conversation is in
 	}
-	t := segmentTurn{machine: machine, exec: execMachine, purpose: purpose, engine: curEngine, cur: fallback, checkEngine: checkEngine}
+	t := segmentTurn{machine: machine, exec: execMachine, purpose: purpose, engine: curEngine, cur: fallback, checkEngine: checkEngine, byDefault: followsDefault}
 	removed := RemovedLauncherPrune(ctx)
 	if !followsDefault && !c.segmentLauncherRemoved(ctx, t) {
 		return fallback
 	}
-	name, err := c.settingDefault(ctx, purpose, execMachine)
-	switch {
-	case err == nil && name == curLauncher && name != "" && !removed && !proto.IsExternalLauncher(name):
-	case err == nil && c.resetTakes(ctx, t, name, followsDefault):
-	case removed && followsDefault:
-		b, err := c.DefaultOf(purpose).resolve(WithPoolMachine(ctx, execMachine))
-		if name, _ = strings.CutPrefix(b.Provider, "launcher."); err != nil || !c.resetTakes(ctx, t, name, followsDefault) {
-			return fallback
-		}
-	default:
+	name, _ := c.defaultFor(ctx, t, removed)
+	if name == "" {
 		return fallback
 	}
 	out := ModelPick{MachineID: machine, Launcher: name}

@@ -6,7 +6,7 @@ import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { startFakeNode, until } from '../../runtime-sdk/testing/fake-node.js'
 import { toAgyId, workspacePathOf } from '../lib/map.js'
-import { AGY_RULE_MAX_BYTES, isPolicyDir, parsePolicyVersion, POLICY_DIR_NAME, POLICY_META_FILE, policyDigest, policyDirOf, policyTemplateKey, readPolicy, readPolicyMeta, removePolicy, splitPolicy, SUPERVISION_ERROR_CODE, sweepOrphanPolicies, syncPolicy } from '../lib/policy.js'
+import { AGY_RULE_MAX_BYTES, MAX_POLICY_PARTS, isPolicyDir, parsePolicyVersion, POLICY_DIR_NAME, POLICY_META_FILE, policyDigest, policyDirOf, policyDirsOf, policyTemplateKey, readPolicy, readPolicyMeta, removePolicy, splitPolicy, splitPolicyChunks, SUPERVISION_ERROR_CODE, sweepOrphanPolicies, syncPolicy } from '../lib/policy.js'
 import { createAgyRuntime } from '../lib/runtime.js'
 import { AgyAcpClient } from '../lib/acp.js'
 
@@ -230,9 +230,13 @@ test('busy role change is refused without altering disk policy; same policy whil
       supervision_instructions: 'BUSY_POLICY_V2',
       client_msg_id: 'busy-change',
     }),
-    (err) => err.code === 'busy',
+    { code: 'busy', data: { delivered: 'none', retryable: true } },
   )
   assert.equal(readPolicy(env.policyRoot, raw), policyV1, 'failed busy change must leave on-disk policy untouched')
+
+  await assert.rejects(n.peer.call('session.send', {
+    session_id: pid, text: 'Invalid policy', supervision_instructions: 42,
+  }), { code: SUPERVISION_ERROR_CODE, data: { delivered: 'none', retryable: false } })
 
   // Sending with the SAME policy while busy queues cleanly without error.
   await n.peer.call('session.send', {
@@ -249,6 +253,14 @@ test('busy role change is refused without altering disk policy; same policy whil
   assert.equal(received(env.record).filter((m) => m.ended === raw).length, 1)
   assert.equal(received(env.record).filter((m) => m.method === 'session/prompt').length, 1)
   assert.equal(readPolicy(env.policyRoot, raw), policyV1)
+
+  await n.peer.call('session.send', {
+    session_id: pid, text: 'change policy now', assistant: true,
+    supervision_instructions: 'BUSY_POLICY_V2', client_msg_id: 'busy-change',
+  })
+  await until('retried prompt finished', () => received(env.record).filter(m => m.ended === raw).length === 2, SLOW)
+  assert.equal(received(env.record).filter(m => m.method === 'session/prompt').length, 2)
+  assert.equal(readPolicy(env.policyRoot, raw), 'BUSY_POLICY_V2')
 })
 
 test('ordinary Assistant turns omit optional memory on ACP without directory support', async (t) => {
@@ -319,7 +331,7 @@ test('fail closed when agy acp does not advertise additionalDirectories; ordinar
       supervision_instructions: 'SUPERVISION_ONLY',
       client_msg_id: 'sup-fail',
     }),
-    (err) => err.code === SUPERVISION_ERROR_CODE,
+    { code: SUPERVISION_ERROR_CODE, data: { delivered: 'none', retryable: false } },
   )
   assert.equal(received(env.record).filter((m) => m.method === 'session/prompt').length, promptsBefore, 'prompt must never run when policy cannot be applied')
   assert.equal(existsSync(policyDirOf(env.policyRoot, raw)), false)
@@ -342,7 +354,8 @@ test('fail closed on unwritable policyRoot, oversized policy (>48KB), and roll b
   )
   assert.equal(received(badEnv.record).filter((m) => m.method === 'session/prompt').length, 0)
 
-  // 2. Oversized policy (> 48,000 bytes) fails closed and leaves prior policy intact.
+  // 2. Policy > 48,000 bytes splits across overflow part directories (<= 24KB per file), and
+  // an oversized policy (> MAX_POLICY_PARTS * 48,000 bytes) fails closed leaving prior policy intact.
   const sizeEnv = setupAgy(t)
   const { n: sizeNode } = await startRuntime(t, sizeEnv)
   const { session } = await sizeNode.peer.call('session.start', {
@@ -351,7 +364,26 @@ test('fail closed on unwritable policyRoot, oversized policy (>48KB), and roll b
     supervision_instructions: 'INITIAL_OK',
   })
   const raw = toAgyId(session.session_id)
-  const tooBig = 'x'.repeat(AGY_RULE_MAX_BYTES * 2 + 10)
+  const multiPart = 'Multi-part frozen opening line.\n'.repeat(2000)
+  assert.ok(Buffer.byteLength(multiPart, 'utf8') > AGY_RULE_MAX_BYTES * 2)
+  syncPolicy(sizeEnv.policyRoot, raw, multiPart)
+  const partDirs = policyDirsOf(sizeEnv.policyRoot, raw)
+  assert.ok(partDirs.length >= 2, 'policy > 48KB creates overflow part directories')
+  assert.equal(readPolicy(sizeEnv.policyRoot, raw), multiPart, 'multi-part policy round-trips byte-for-byte')
+  for (const dir of partDirs) {
+    for (const file of ['AGENTS.md', 'GEMINI.md']) {
+      const p = join(dir, file)
+      if (existsSync(p)) {
+        assert.ok(Buffer.byteLength(readFileSync(p, 'utf8'), 'utf8') <= AGY_RULE_MAX_BYTES, `${p} exceeds 24KB cap`)
+      }
+    }
+  }
+  // Shrinking back to <= 48KB removes stale overflow part directories.
+  syncPolicy(sizeEnv.policyRoot, raw, 'INITIAL_OK')
+  assert.deepEqual(policyDirsOf(sizeEnv.policyRoot, raw), [policyDirOf(sizeEnv.policyRoot, raw)])
+  assert.equal(readPolicy(sizeEnv.policyRoot, raw), 'INITIAL_OK')
+
+  const tooBig = 'x'.repeat(AGY_RULE_MAX_BYTES * 2 * MAX_POLICY_PARTS + 10)
   await assert.rejects(
     sizeNode.peer.call('session.send', {
       session_id: session.session_id,
@@ -360,7 +392,7 @@ test('fail closed on unwritable policyRoot, oversized policy (>48KB), and roll b
       supervision_instructions: tooBig,
       client_msg_id: 'too-big',
     }),
-    (err) => err.code === SUPERVISION_ERROR_CODE,
+    { code: SUPERVISION_ERROR_CODE, data: { delivered: 'none', retryable: false } },
   )
   assert.equal(readPolicy(sizeEnv.policyRoot, raw), 'INITIAL_OK', 'oversized policy leaves previous valid policy intact')
   assert.equal(received(sizeEnv.record).filter((m) => m.method === 'session/prompt').length, 0)

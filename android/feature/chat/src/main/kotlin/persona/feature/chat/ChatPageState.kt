@@ -324,7 +324,7 @@ internal class ChatPageContent(
 /** ChatPage's assistant trays and the background-fold setting, with their two effects (moved as is). */
 @Composable
 internal fun rememberChatPageTrays(key: SessionKey, chrome: ChatChromeBindings, renderStyle: ChatRenderStyle,
-    connection: ConnectionState?): ChatPageTrays {
+    connection: ConnectionState?, session: Session? = null): ChatPageTrays {
     val assistantTrays = remember(key) { AssistantTrayState() }
     val trayApprovingState = remember(key) { mutableStateOf(false) }
     val traySendingState = remember(key) { mutableStateOf(false) }
@@ -361,11 +361,50 @@ internal fun rememberChatPageTrays(key: SessionKey, chrome: ChatChromeBindings, 
     val placementStateFlow = persona.core.moduleapi.LocalUIPlacementState.current
     val placementEditorState = key(placementStateFlow) { placementStateFlow?.collectAsStateWithLifecycle()?.value }
     val placementForm = persona.core.moduleapi.secondaryPlacementForm()
+    val helloStateFlow = chrome.connection?.currentHello
+    val socketHello = key(helloStateFlow) { helloStateFlow?.collectAsStateWithLifecycle()?.value }
+    val assistantChoice by persona.core.contracts.api.AssistantManagerChoice.current.collectAsStateWithLifecycle()
     val backgroundActivityVisibility = remember(placementEditorState, placementForm) {
         placementEditorState?.snapshot?.backgroundActivityVisibility(placementForm)
     }
-    val foldsBackground = supervisingConversation &&
+    val legacyFoldsBackground = supervisingConversation &&
         persona.core.domain.tasks.BackgroundActivityFold.folds(backgroundActivityVisibility, foldSetting.on)
+    val timelineScopeChain = remember(placementForm) {
+        listOf(
+            placementForm.clientScope,
+            persona.core.contracts.generated.UIPlacementScope(placementForm.clientScope.raw.substringAfter(':')),
+            persona.core.contracts.generated.UIPlacementScope("global"),
+        )
+    }
+    val timelinePolicy = remember(
+        supervisingConversation, placementEditorState?.snapshot, timelineScopeChain, socketHello, session?.manager, assistantChoice,
+    ) {
+        if (!supervisingConversation) return@remember null
+        val hello = socketHello?.hello ?: return@remember null
+        val roster = persona.core.contracts.api.AssistantManagerChoice.roster(hello.hubId)
+        val targetManager = session?.manager?.takeIf(String::isNotBlank) ?: assistantChoice.shown
+        val historyCapable = persona.core.contracts.api.targetHistorySupportsTimeline(
+            helloFeatures = hello.features,
+            targetManagerId = targetManager,
+            defaultManagerId = assistantChoice.defaultId,
+            roster = roster,
+        )
+        persona.core.domain.tasks.resolveTimelineReadPolicy(
+            snapshot = placementEditorState?.snapshot,
+            scopeChain = timelineScopeChain,
+            historySupportsTimeline = historyCapable,
+        )
+    }
+    val foldsBackground = if (timelinePolicy != null) {
+        timelinePolicy.insideClasses.isNotEmpty()
+    } else {
+        legacyFoldsBackground
+    }
+    val backgroundFoldRequest = if (timelinePolicy != null) {
+        persona.core.contracts.api.BackgroundFoldRequest.Timeline(timelinePolicy.insideClasses)
+    } else {
+        persona.core.contracts.api.BackgroundFoldRequest.Legacy(legacyFoldsBackground)
+    }
     LaunchedEffect(chrome.inboxTrays, chrome.inboxScope, assistantTrays.expanded) {
         if (renderStyle == ChatRenderStyle.Assistant && assistantTrays.expanded == AssistantTray.NeedsYou) {
             try { chrome.inboxScope?.let { chrome.inboxTrays?.refresh(it) } }
@@ -374,7 +413,7 @@ internal fun rememberChatPageTrays(key: SessionKey, chrome: ChatChromeBindings, 
         }
     }
     return ChatPageTrays(assistantTrays, trayApprovingState, traySendingState, trayPlanState, traySendIds,
-        inboxDraftsState, foldsBackground, supervisingConversation)
+        inboxDraftsState, foldsBackground, supervisingConversation, backgroundFoldRequest, timelinePolicy)
 }
 
 /** What [rememberChatPageTrays] hands back to ChatPage: plain values, and the state objects ChatPage reads and writes. */
@@ -387,6 +426,9 @@ internal class ChatPageTrays(
     val inboxDrafts: State<List<AssistantInboxDraft>>,
     val foldsBackground: Boolean,
     val supervisingConversation: Boolean,
+    val backgroundFoldRequest: persona.core.contracts.api.BackgroundFoldRequest =
+        persona.core.contracts.api.BackgroundFoldRequest.Legacy(foldsBackground),
+    val timelinePolicy: persona.core.domain.tasks.TimelineReadPolicy? = null,
 )
 
 /** ChatPage's lines: the projection as presented, with task cards, subagents and model changes (moved as is). */
@@ -399,7 +441,8 @@ internal fun rememberChatPageLines(key: SessionKey, renderStyle: ChatRenderStyle
     taskPlans: Map<String, TaskPlan>, taskCardProjection: Map<String, List<AssistantTaskCard>>,
     children: List<Session> = emptyList(), modeChanges: List<persona.core.contracts.ModeChange> = emptyList(),
     modeChangesUntil: java.time.Instant? = null, collaborationRoles: Boolean = false,
-    pendingInteractions: List<persona.core.contracts.Interaction> = emptyList()): ChatPageLines {
+    pendingInteractions: List<persona.core.contracts.Interaction> = emptyList(),
+    timelinePolicy: persona.core.domain.tasks.TimelineReadPolicy? = null): ChatPageLines {
     val jumpItemState = remember { mutableStateOf<String?>(null) }
     var jumpItem by jumpItemState
     // Every style draws the hub's task records among the lines (#4339 C13) and folds supervision rounds inline.
@@ -421,6 +464,8 @@ internal fun rememberChatPageLines(key: SessionKey, renderStyle: ChatRenderStyle
             active = activeSignals,
             // The task coalesces every non-user background run; owner/active signals still promote via roundSignal.
             leaderFocused = false,
+            timelinePolicy = timelinePolicy,
+            timelineEntries = snapshot.timelineEntries,
         ) else null
     val assistantPresentation = remember(projection, snapshot.items, feed, renderStyle, backgroundFolding, inlineRecords, supervisingConversation, collaborationRoles) {
         if (renderStyle.compactToolSummary) {

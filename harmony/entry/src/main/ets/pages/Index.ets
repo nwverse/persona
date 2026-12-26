@@ -3826,7 +3826,7 @@ struct Index {
         session: this.inChatScreenSession,
         active: this.inChatScreenOpen && (this.shownName === 'session' || this.shownName === 'conversation'),
         isModal,
-        canPopOut: this.workstation.canPopOutWindowNow(),
+        canPopOut: this.workstation.canPopOutWindowNow() && this.detailModel.screenShareAllowedFor(this.inChatScreenRow),
         onPopOut: (): void => {
           const target = this.inChatScreenRow;
           this.closeInChatScreen();

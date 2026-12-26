@@ -37,7 +37,7 @@ Review your direct task_plan workers. accepted requires one met check with evide
     "covered_by_todo_id": {"type":"string","description":"Optional: another open task already actively carrying the remaining work. Works with accepted or parked; records the worker as covered by it, sends no postponement card, and wakes you for a look-back when the covering task closes or is cancelled."},{{end}}
     "verdict": {
       "type": "string",
-      "enum": ["accepted", "rework", "needs_user", "cancelled", "findings"]
+      "enum": ["accepted", "rework", "needs_user", "cancelled", "findings", "stage"]
     },
     "findings_review": {
       "type": "object",
@@ -63,6 +63,7 @@ Review your direct task_plan workers. accepted requires one met check with evide
         }
       }
     },
+    "stage": {"type": "object"},
     "rework_kind": {
       "type": "string",
       "enum": ["external_input", "substantive_new", "repeated_error", "low_roi_edge"],
@@ -83,7 +84,7 @@ Review your direct task_plan workers. accepted requires one met check with evide
       "properties": {
         "reason": {
           "type": "string",
-          "description": "accepted: explicit rationale overriding a current blocking/failed independent auto-review"
+          "description": "accepted: why override a blocking/failed auto-review"
         }
       }
     },

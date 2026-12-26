@@ -218,4 +218,27 @@ describe("resolveRegionPlacements", () => {
     );
     expect(unlimitedRes.pinned).toEqual(["core/test.a", "core/test.b"]);
   });
+
+  it("permutes disjoint co-orderable groups independently when orderGroups is specified", () => {
+    const groupA = ["core/test.a", "core/test.b"] as const;
+    const groupB = ["core/test.c", "core/test.d"] as const;
+    const bucket: UIPlacementBucket = {
+      scope: uIPlacementScope("web:regular"),
+      region_id: uIPlacementRegionID(REGION),
+      // Entry from groupB appears before a single entry from groupA while groupA's second item is unadopted.
+      entries: [
+        { id: uIPlacementID("core/test.d"), visibility: "pinned", binding: { hosts: ["web"] } },
+        { id: uIPlacementID("core/test.a"), visibility: "pinned", binding: { hosts: ["web"] } },
+        { id: uIPlacementID("core/test.c"), visibility: "pinned", binding: { hosts: ["web"] } },
+      ],
+    };
+    const snapshot = makeSnapshot({ effective: [bucket] });
+    const spec = {
+      ...releasedSpecFromDefaults(REGION, "none", IDS, DEFAULTS),
+      orderGroups: [groupA, groupB],
+    };
+    const applied = resolveRegionPlacements(snapshot, "regular", spec);
+    // Group A keeps [a, b] in slots 0..1; Group B permutes to [d, c] in slots 2..3.
+    expect(applied.order).toEqual(["core/test.a", "core/test.b", "core/test.d", "core/test.c"]);
+  });
 });

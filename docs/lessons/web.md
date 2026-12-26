@@ -55,6 +55,26 @@
 - "Did not have to move" and "could not be placed" are different answers. Only the second may fall back to the
   difference in height.
 
+## Two saved parts of a chat are joined only where they meet (#42166)
+
+- Opening the main chat starts three things: the last turns from `localStorage`, the older ones from IndexedDB, and the
+  hub's answer. When the hub was first and the chat had moved on by three turns, its newest page took the place of the last
+  turns, and the older ones were then put in front of it. The turns between were gone, and scrolling up asked for nothing.
+- Write down for each order in which such parts can come in what is on screen after it. The case that was right had been
+  tested; the other order had not.
+- The next message is not on the next line of a record. Ask the source where its answer starts (`from_seq`), as the iPhone
+  does, instead of working it out from the first message.
+- What was saved wrong stays wrong, and no part of it can be singled out as right: "its newest two turns" already reached
+  over the hole with background rounds between, which the hub counts and the page does not. Read such a copy, and build
+  nothing on it.
+- A mark that is only written when true is lost when it is false. Let a copy without the mark be the one not trusted.
+- "The first row" has two answers while a replacement is not drawn yet. A page asked for before the old one was put in
+  front of the new rows, with a hole between. The hook knows the new first row before React shows it; ask for that.
+- A request held back needs someone to make it again, and at the right time. Going to the top before the newest page was in
+  asked for nothing. Asking as soon as the first read had failed was wrong too: it failed as well, and its pause then
+  covered the moment the hub was back. The newest page is also read again as the connection comes, which fell on the same
+  moment one time in two on a busy computer: a link tried three times in a row at once, and gave up.
+
 ## With reduced motion, a new height counts only from the next frame (#42002)
 
 - `styles.css` shortens every transition to 1 ms with reduced motion, and it says so for every element. One that has no
@@ -1644,6 +1664,12 @@ model read it (`model_input: "read"`, `modelInput` in `web/src/lib/outbox-receip
 from sinking is its place. It stands before the messages sent after it, told by this tab's own times or by the receipts'
 `created_at`, one clock at the hub, and it no longer counts as on its way.
 
+The other way round, the same words in the chat are no answer to a send (#41269). Three places matched by words, each with
+its own book, and dropped a message whose send was refused or lost because somebody had typed "Continue" at the computer
+just before. Two fixes that each covered the case a review had named opened others. What worked was a table first: every
+answer × receipt × what the chat holds × when it was sent, run on the old code (1,488 cells, 40 seconds), then one rule read
+off the table, then the same cells again to see that none that was right went wrong.
+
 An item marked `queued` is that copy: the owner's message, absorbed by the running turn. What still waits is
 `Session.queued`. Skipping `queued` items left the bubble under its own message for good. And the two ends of a reload:
 
@@ -2652,3 +2678,16 @@ frame (no `more_after`, no `batch_more`, no hole) has joined on. An update of th
 about what follows it, so the time also stays while missing items are owed or a read is on its way. Clear the time when the
 newest page comes in instead of hiding it: a later rewrite would show it again. A page held back still gets the older
 history from IndexedDB, or a reader without the hub has nothing to scroll through.
+
+## Desktop Hub changes must replace the session and contain menu rejections (#42370)
+
+- A different Hub base path on the same origin still needs its own persistent Electron partition. Reuse the window
+  replacement lifecycle, and stop route recovery before switching so an old probe cannot restore a retired owner.
+- Keep the legacy Setup persistence statement intact when extending its state: source-level regression tests pin its
+  `hub`, `hubRoute` and pin-spread order. Add the per-Hub map after those fields rather than weakening the assertions.
+- A menu invokes `onSelect` without awaiting it. Catch switch failures at that boundary, while leaving `goToHub`
+  rejecting for the server lists that already show errors and release their busy state.
+- A collapsible settings group puts its disclosure button before the action row. Desktop smoke drivers must expand
+  the group and click its `data-row` action; selecting the first button only opens the group and never calls the bridge.
+- Give each synthetic desktop run an empty Persona home as well as a fresh Electron profile. An installed local
+  Link service must not control the absent-Link assertion or be probed by the smoke driver.

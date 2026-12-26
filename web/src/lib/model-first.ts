@@ -9,6 +9,7 @@ import type { ModelGroupRule } from "./model-group-rules";
 import {
   RECENT_MAX,
   matchesQuery,
+  matchingFavoriteUid,
   panelSections,
   type PanelConfig,
   type PanelFavorite,
@@ -37,7 +38,7 @@ export interface ModelFirstInput {
 }
 
 export interface ModelFirstResult {
-  /** Quick picks (up to three distinct favorites/recent setups) belonging to pickable providers. */
+  /** Quick picks (all saved favorites plus deduplicated recent setups) belonging to pickable providers. */
   quick: PanelRow[];
   /** Deduplicated model rows (or search matches + optional typed custom entry) in rendered order. */
   rows: PanelRow[];
@@ -141,6 +142,9 @@ export function modelFirstView({
       if (spec?.model && !isAgyAccount(p.id)) {
         row.setup = { ...row.setup, runtime: spec.runtime, channel: spec.channel, model: spec.model, effort: spec.effort || undefined };
       }
+      const starredUid = matchingFavoriteUid(favorites, row.model.variants ? { ...row.model, efforts: [] } : row.model, row.setup, true);
+      if (starredUid) row.starredUid = starredUid;
+      else delete row.starredUid;
       const sameEngine = Boolean(currentEngine && p.engine === currentEngine);
       candidates.push({
         row,

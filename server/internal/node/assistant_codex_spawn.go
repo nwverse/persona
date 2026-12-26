@@ -157,7 +157,6 @@ func (n *Node) spawnAssistantAppServer(agent, id, cwd, launcher string, resume, 
 	}
 	cmd.SysProcAttr = osproc.SessionGroupAttr()
 	msysCmdLine(cmd)
-	instructions := nodeassistant.InstructionsDigest(cwd)
 	var stdin io.WriteCloser
 	var stdout, stderr io.ReadCloser
 	wait := runner.wait
@@ -179,7 +178,7 @@ func (n *Node) spawnAssistantAppServer(agent, id, cwd, launcher string, resume, 
 		codexRoutine: processExecution.codexRoutineScope(firstNonEmpty(mode, n.codexPermissionMode(id))),
 		stderrDone:   make(chan struct{}),
 		born:         time.Now(), lastActive: time.Now(), model: processExecution, fingerprint: n.executionFingerprint(launcher, processExecution), procKey: n.processKey(launcher, processExecution),
-		catalogDigest: catalog, instructions: instructions, personaMCPOnly: personaMCPOnly, categories: categories, origin: procOrigin, visitor: visitor,
+		catalogDigest: catalog, personaMCPOnly: personaMCPOnly, categories: categories, origin: procOrigin, visitor: visitor,
 		pidStart: assistantPIDStart(cmd), writeLaunchPolicy: writePolicy}
 	proc.Store(p)
 	c := &codexConn{n: n, p: p, key: key, visitorID: visitorID, memDir: memDir, pending: map[int64]chan codexReply{}, asks: map[string]context.CancelFunc{}, files: map[string][]string{},

@@ -76,6 +76,7 @@ func TestAppExitQuarantineEndToEndLifecycleAndNoRebuild(t *testing.T) {
 	t.Cleanup(a.Close)
 	a.dataDir = dir
 	a.c = c
+	a.rebuildRecallIndexAfterPublish(c.Live.Snapshot().State)
 	a.exitQuarantineLoader().CheckInterval = 0
 
 	callEntries := func() []byte {
@@ -262,6 +263,7 @@ func TestAppExitQuarantineConcurrentSwapRace(t *testing.T) {
 	t.Cleanup(a.Close)
 	a.dataDir = dir
 	a.c = c
+	a.rebuildRecallIndexAfterPublish(c.Live.Snapshot().State)
 	a.exitQuarantineLoader().CheckInterval = 0
 
 	qPath := filepath.Join(dir, entry.ExitQuarantineFilename)

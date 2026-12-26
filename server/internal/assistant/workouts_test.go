@@ -58,6 +58,7 @@ func TestGoldenWorkoutReport(t *testing.T) {
 
 func TestWorkoutUploadRequiresFullRole(t *testing.T) {
 	s := newServiceOn(t, newFakeHub(), &memStore{})
+	newClaimedHealthExt(s)
 	for _, role := range []string{"answer", "read", "extension", "full"} {
 		t.Run(role, func(t *testing.T) {
 			// Invalid input reaches validation only after the role check; it never creates a task.

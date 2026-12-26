@@ -2536,14 +2536,29 @@ or hide the direction's active OKR when the direction lead changes or the hub re
 - **Live lead authorization**: every OKR write still verifies the current direction lead in real time and fails closed
   when lead lookup fails. The current lead can continue editing cycles, controls, and observations created under an
   earlier tenure in the same direction; former leads and leads of other directions are rejected.
-- **Collection schedules (`okr-collection`)**: collection tasks are bound only for directions that have an active
-  cycle (`status == active`). Directions without an active cycle do not create collection bindings; existing empty
-  bindings are retired during reconciliation and ignored by read resolution.
+- **Collection schedules (`okr-collection`)**: collection tasks are direction-owned (`owner.Tenure == ""`, key
+  `b/<hash(direction)>`) and bound only for directions that have an active cycle (`status == active`) in the direction's
+  resolved storage scope (`resolveTenure`). At most one enabled collection task exists per direction; directions without
+  an active cycle do not create collection bindings, and legacy tenure-scoped bindings are retired during reconciliation
+  without migrating approval. Because the owned task belongs to the direction, an approved measurement definition
+  survives lead rotation without re-approval when the definition is unchanged, while every draft, authorization and
+  manual-run action still checks the live active direction and current lead seat.
+- **Versioned measurement definition and single fact-contract source**: automated collection is defined by a single
+  versioned `MeasurementDefinition` on the cycle (`version`, `expected_cadence`, `declared_read_scope`, `script` using
+  `/bin/sh` with `json_v1` output, and `fact_spec` with columns and reductions). The direction lead drafts it through
+  `workspace_okr_cycle_save`; the owner approves it once via the `scheduled_script` approval card, which displays the
+  full script and the canonical human-readable `Manifest` (including the explicitly non-sandbox-enforced
+  `declared_read_scope` header) and pins script, manifest, cadence and triggers into one immutable approval digest.
+  Structured-report ingestion parses the fact contract directly from the scheduler's owner-approved `Manifest` rather
+  than a hardcoded collector binary or separate mutable contract store. Any edit to the script, declared read scope,
+  fact columns, reductions, or update cadence requires fresh owner approval before scheduled, manual, or merge-triggered
+  collection can run, and failed or missing runs write no measurements.
 - **Series update cadence and freshness**: every newly created or modified metric series requires a positive
   `expected_cadence` (validated by `MetricSeries.Validate()`). Legacy stored series saved with zero `expected_cadence`
-  and zero `stale_after` remain archivable during cycle rollover (`ValidateStored()`) and expire after the default
-  staleness threshold of **48 hours** (`okrwire.DefaultStaleAfter`, twice `DefaultExpectedCadence = 24h`) rather than
-  staying fresh indefinitely.
+  and zero `stale_after` remain readable and archivable during cycle rollover (`ValidateStored()`), normalize carried-over
+  zero-cadence series to `okrwire.DefaultExpectedCadence` (`24h`) on `archive_and_start_next` (while brand-new series
+  with zero cadence are still rejected), and expire after the default staleness threshold of **48 hours**
+  (`okrwire.DefaultStaleAfter`, twice `DefaultExpectedCadence = 24h`) rather than staying fresh indefinitely.
 - **Explicit missing measurements**: when a series has no usable comparable observation (including after a definition
   migration with no comparable observation yet, or when only suspect/invalid observations exist), reconciliation leaves
   `current` and `net_change` unset (`nil`, omitted in JSON), marks windows unavailable, and sets `freshness_state` to

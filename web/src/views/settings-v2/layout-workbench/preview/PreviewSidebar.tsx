@@ -15,8 +15,10 @@ import {
 } from "../../../../lib/sidebar-display";
 import {
   pageKey as canonicalPageKey,
+  projectLegacyHealthOmitted,
   readSidebarOmitted,
   useSidebarOmitted,
+  useSidebarPrefs,
 } from "../../../../lib/sidebar-pages";
 import { hasSidebarVisibility, patchSidebarVisibility } from "../../../../lib/start-page";
 import { useStore } from "../../../../lib/store";
@@ -144,6 +146,7 @@ export function PreviewSidebar({
   const [pendingRestoreKeys, setPendingRestoreKeys] = useState<ReadonlySet<string>>(() => new Set());
 
   const allSidebarPages = useAllSidebarPages();
+  const sidebarPrefs = useSidebarPrefs();
   const localHiddenPages = useHiddenNavPages();
   const localRowDisplay = useSidebarRowDisplay();
   const sharedOmittedPages = useSidebarOmitted();
@@ -151,26 +154,29 @@ export function PreviewSidebar({
   const orthogonalPins = useStore((s) => conversationPinsOrthogonal(s.assistant));
 
   const previewHiddenNavPages = useMemo<PreviewHiddenNavEntry[]>(() => {
-    const canonicalLocal = localHiddenPages.size ? readSidebarOmitted([...localHiddenPages]) : localHiddenPages;
-    if (!canonicalLocal.size && !sharedOmittedPages.size) return [];
+    const pageKeys = allSidebarPages.map((page) => page.k);
+    const rawLocal = localHiddenPages.size ? readSidebarOmitted([...localHiddenPages]) : localHiddenPages;
+    const canonicalLocal = projectLegacyHealthOmitted(pageKeys, sidebarPrefs, rawLocal) ?? rawLocal;
+    const projectedShared = projectLegacyHealthOmitted(pageKeys, sidebarPrefs, sharedOmittedPages) ?? sharedOmittedPages;
+    if (!canonicalLocal.size && !projectedShared.size) return [];
     const byKey = new Map(allSidebarPages.map((page) => [page.k, page]));
     const orderedKeys: string[] = [];
     const seen = new Set<string>();
     for (const page of allSidebarPages) {
       if (isProtectedNavPage(page.k)) continue;
-      if (sharedOmittedPages.has(page.k) || canonicalLocal.has(page.k)) {
+      if (projectedShared.has(page.k) || canonicalLocal.has(page.k)) {
         orderedKeys.push(page.k);
         seen.add(page.k);
       }
     }
-    for (const key of [...sharedOmittedPages, ...canonicalLocal]) {
+    for (const key of [...projectedShared, ...canonicalLocal]) {
       if (!seen.has(key) && !isProtectedNavPage(key)) {
         orderedKeys.push(key);
         seen.add(key);
       }
     }
     return orderedKeys.map((key) => {
-      const inShared = sharedOmittedPages.has(key);
+      const inShared = projectedShared.has(key);
       const inLocal = canonicalLocal.has(key);
       const source: SidebarMaskSource = inShared && inLocal ? "both" : inShared ? "shared" : "local";
       return {
@@ -178,7 +184,7 @@ export function PreviewSidebar({
         source,
       };
     });
-  }, [allSidebarPages, localHiddenPages, sharedOmittedPages]);
+  }, [allSidebarPages, sidebarPrefs, localHiddenPages, sharedOmittedPages]);
 
   const setRestorePending = (key: string, pending: boolean) => {
     setPendingRestoreKeys((prev) => {
@@ -193,6 +199,11 @@ export function PreviewSidebar({
   const clearLocalPageKey = (key: string) => {
     const canonical = canonicalPageKey(key);
     const matches = [...localHiddenPages].filter((raw) => raw === key || canonicalPageKey(raw) === canonical);
+    if (canonical === "p:health/home") {
+      for (const raw of localHiddenPages) {
+        if (canonicalPageKey(raw) === "health" && !matches.includes(raw)) matches.push(raw);
+      }
+    }
     const targets = matches.length ? matches : [key];
     for (const raw of targets) setNavPageHidden(raw, false);
     return targets;
