@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/nwverse/persona/server/internal/db/settingmap"
 	"github.com/nwverse/persona/server/internal/db/todohistory"
 )
 
@@ -27,7 +28,7 @@ const todoReach = ` UNION SELECT e.b FROM reachable r JOIN edges e ON e.a=r.id
 // Only positive evidence of a terminal state allows an old row to leave.
 // The leader rule is narrower than ordinary cold storage. It never changes
 // the persisted lifecycle, visibility, or the owner's right to reopen.
-const todoWindow = todoEdges + `
+var todoWindow = todoEdges + `
  SELECT t.id FROM todos t LEFT JOIN todo_supervision s ON s.todo_id=t.id
  WHERE t.done_at IS NULL OR t.done_at >= $1 OR t.reopened_at >= t.done_at
  OR coalesce(t.lifecycle,'') NOT IN ('','closed','cancelled')
@@ -38,6 +39,12 @@ const todoWindow = todoEdges + `
  OR coalesce(s.state,'') NOT IN ('','accepted','cancelled')
  OR (s.state='accepted' AND (t.done_by <> 'review' OR s.reviews->-1->>'cannot'='true'))
  OR (s.state='cancelled' AND t.done_by NOT IN ('review','cancelled'))
+ OR s.reviews->-1->>'user_check'='true'
+ OR t.id IN (
+ SELECT card.key FROM (SELECT ` + settingmap.Value("settings", "assistant.acceptance") + ` AS asks FROM settings WHERE key='assistant.acceptance') a
+ CROSS JOIN LATERAL jsonb_each(NULLIF(a.asks,'null'::jsonb)) card
+ WHERE coalesce(card.value->>'accepted_at','') IN ('','0001-01-01T00:00:00Z')
+ AND coalesce(card.value->>'withdrawn_at','') IN ('','0001-01-01T00:00:00Z'))
  OR (s.waits IS NOT NULL AND s.waits <> 'null'::jsonb)
  OR jsonb_path_exists(s.reviews,'$[*].handoff ? (!exists(@.result) || @.result == "")')
  OR (s.auto_review->>'id' <> '' AND s.auto_review->>'ended_at' IS NULL)
@@ -101,6 +108,7 @@ func (d *Store) VisitColdTodos(ctx context.Context, cutoff time.Time, ids []stri
 		rows, err := tx.Query(ctx, todoWindow+`
  SELECT t.id,t.state_revision,t.updated_at,s.updated_at,
  coalesce(b.brief->>'started_by'='leader' AND coalesce(b.brief->'request','null'::jsonb)='null'::jsonb
+ AND coalesce(s.reviews->-1->>'user_check','false') <> 'true'
  AND NOT t.owner_requested AND t.audience <> 'human'
  AND (t.done_by='cancelled' OR t.done_by='review' AND s.state IN ('accepted','cancelled')),false),
  s.history_cursor IS NOT NULL,b.id,b.history_cursor IS NOT NULL
@@ -155,4 +163,32 @@ func (d *Store) LatestClosedTodo(ctx context.Context, machine, session string) (
 		return "", err
 	}
 	return ids[0], nil
+}
+
+// TodoSessionHolders includes dismissed and released bindings. An old
+// association still contributes to the extension access decision.
+func (d *Store) TodoSessionHolders(ctx context.Context, machine, session string) ([]string, error) {
+	return d.todoIDs(ctx, `SELECT todo_id FROM todo_agents WHERE machine_id=$1 AND session_id=$2 ORDER BY todo_id`, machine, session)
+}
+
+// VisitTodoSessionDirs projects only provenance for the requested sessions.
+func (d *Store) VisitTodoSessionDirs(ctx context.Context, sessions []string, visit func(string, string, string, string)) error {
+	if len(sessions) == 0 {
+		return nil
+	}
+	return d.Transaction(ctx, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `SELECT session_id,todo_id,machine_id,cwd FROM todo_agents WHERE session_id=ANY($1)`, sessions)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var session, todo, machine, cwd string
+			if err := rows.Scan(&session, &todo, &machine, &cwd); err != nil {
+				return err
+			}
+			visit(session, todo, machine, cwd)
+		}
+		return rows.Err()
+	})
 }

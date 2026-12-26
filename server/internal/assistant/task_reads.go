@@ -26,7 +26,11 @@ type taskReadProjection struct {
 }
 
 func (s *Service) taskReadRoutes() {
-	routes.Register(s.handle, s.tasksKernelEnabled, s.readTaskList, s.readTaskRevision, s.readTaskDetail, s.readTaskTimeline, s.todoRoundsHandler, s.todoImageHandler(writeTaskNotFound))
+	routes.Register(s.handle, s.tasksKernelEnabled, s.readTaskList, s.readTaskRevision, s.readTaskDetail, s.readTaskTimeline, s.todoRoundsHandler, s.todoImageHandler(writeTaskNotFound), s.taskItemWindow)
+}
+
+func (s *Service) taskItemWindow(next http.HandlerFunc) http.HandlerFunc {
+	return routes.ItemWindow(s.todos.window.Pin, s.ensureTodosLoaded, s.todos.window.Ensure, errTodosUnavailable)(next)
 }
 
 func (s *Service) tasksKernelEnabled(context.Context) bool { return true }

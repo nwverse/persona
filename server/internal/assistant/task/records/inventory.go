@@ -94,9 +94,9 @@ func Inventory[T any](ctx context.Context, st inventoryReader, makeRow func(db.T
 
 // HistoryRows attaches transient brief and stage data without publishing a
 // second copy of the inventory. A promoted row always gets the full record.
-func HistoryRows[T, B, S any](ctx context.Context, st WindowStore, ids []string, rows map[string]*T, decode func(db.TaskBriefRow) *B, attach func(*T, *B, db.TaskBriefHeader, db.TaskBriefTodoRow, *S)) error {
+func HistoryRows[T, B, S any](ctx context.Context, st WindowStore, transient bool, ids []string, rows map[string]*T, decode func(db.TaskBriefRow) *B, attach func(*T, *B, db.TaskBriefHeader, db.TaskBriefTodoRow, *S)) error {
 	since := time.Time{}
-	if HeaderOnly(ctx) {
+	if transient && HeaderOnly(ctx) {
 		since = time.Now().Add(-ResidentAge)
 	}
 	full, headers, links, err := st.TaskBriefWindow(ctx, since)
@@ -216,3 +216,20 @@ func ForgetLink[L, B any](links map[string]L, briefs map[string]*B, id string, k
 }
 
 func SelectedIDs[T any](rows map[string]*T) []string { return slices.Collect(maps.Keys(rows)) }
+
+// DueRounds snapshots the keys and round timestamps while the caller holds
+// the book lock. Recheck the timestamps after loading the tasks.
+func DueRounds[A any](asks map[string]*A, due func(*A) bool, at func(*A) time.Time) ([]string, map[string]time.Time) {
+	seen := map[string]time.Time{}
+	for id, a := range asks {
+		if due(a) {
+			seen[id] = at(a)
+		}
+	}
+	return slices.Sorted(maps.Keys(seen)), seen
+}
+
+// SameStoredTime compares both snapshots at PostgreSQL timestamp precision.
+func SameStoredTime(a, b time.Time) bool {
+	return a.Truncate(time.Microsecond).Equal(b.Truncate(time.Microsecond))
+}

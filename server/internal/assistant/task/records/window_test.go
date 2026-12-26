@@ -123,3 +123,10 @@ func TestTodoWindowLiveSweepSkipsHistory(t *testing.T) {
 		t.Fatal("live work requested cold history", err)
 	}
 }
+
+func TestTodoWindowStoredTime(t *testing.T) {
+	at := time.Unix(100, 12_000)
+	if !SameStoredTime(at.Add(999*time.Nanosecond), at) || !SameStoredTime(at, at.Add(time.Nanosecond)) || SameStoredTime(at, at.Add(time.Microsecond)) {
+		t.Fatal("incorrect page version precision")
+	}
+}

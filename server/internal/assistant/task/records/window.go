@@ -19,6 +19,8 @@ const (
 )
 
 type WindowStore interface {
+	TodoSessionHolders(context.Context, string, string) ([]string, error)
+	VisitTodoSessionDirs(context.Context, []string, func(string, string, string, string)) error
 	LatestClosedTodo(context.Context, string, string) (string, error)
 	briefReader
 	TodoReader

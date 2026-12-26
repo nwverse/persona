@@ -156,6 +156,8 @@ func TestTodoWindowPostgres(t *testing.T) {
 
 func TestTodoWindowStageMerge(t *testing.T) {
 	st := open(t)
+	st.EnableProbationOverlay(db.TodoStagesKey)
+	defer st.DisableProbationOverlay()
 	ctx := t.Context()
 	for _, mode := range []string{"0", "1"} {
 		t.Setenv("PERSONA_SETTING_MAP_WRITES", mode)
@@ -164,6 +166,9 @@ func TestTodoWindowStageMerge(t *testing.T) {
 		}
 		if err := records.SaveStage(ctx, st, "hot", map[string]string{"hot": "review"}, map[string]any{"sample_claim": true}); err != nil {
 			t.Fatal(err)
+		}
+		if ops := st.SnapshotProbationOverlay(); len(ops) != 0 {
+			t.Fatal("stages entered probation overlay")
 		}
 		var selected map[string]string
 		if err := st.TodoStagesByID(ctx, []string{"hot"}, &selected); err != nil || !maps.Equal(selected, map[string]string{"hot": "review"}) {
@@ -180,5 +185,103 @@ func TestTodoWindowStageMerge(t *testing.T) {
 		if _, err := st.Setting(ctx, "sample_claim", &claim); err != nil || !claim {
 			t.Fatal(claim, err)
 		}
+	}
+}
+
+func TestTodoWindowProtectsPendingVerification(t *testing.T) {
+	for _, mode := range []string{"0", "1"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Setenv("PERSONA_SETTING_MAP_WRITES", mode)
+			st, ctx := open(t), t.Context()
+			must := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			cutoff := time.Now().UTC().Truncate(time.Microsecond).Add(-records.ResidentAge)
+			old := cutoff.Add(-time.Hour)
+			all := []string{"missing", "zero", "pending", "passed", "withdrawn", "review"}
+			for _, id := range all {
+				must(st.CreateTodo(ctx, db.TodoRow{ID: id, Title: "Check the result", Audience: "autonomous", CreatedAt: old, UpdatedAt: old, DoneAt: &old, DoneBy: db.DoneByReview}))
+				reviews := `[{"verdict":"accepted"}]`
+				if id == "review" {
+					reviews = `[{"verdict":"accepted","user_check":true}]`
+				}
+				must(st.PutTodoSupervision(ctx, db.TodoSupervisionRow{TodoID: id, Supervisor: "example", DoneWhen: []string{"Check results"}, State: "accepted", Reviews: []byte(reviews), UpdatedAt: old}))
+				_, err := st.SeeTodo(ctx, id, &old)
+				must(err)
+				_, err = st.CreateTaskBrief(ctx, db.TaskBriefRow{ID: id, Brief: []byte(`{"started_by":"leader","goal":"Check results"}`), CreatedAt: old, UpdatedAt: old})
+				must(err)
+				_, err = st.LinkTaskBriefTodo(ctx, db.TaskBriefTodoRow{BriefID: id, TodoID: id, LinkedAt: old})
+				must(err)
+			}
+			must(st.PutSetting(ctx, "assistant.acceptance", map[string]any{
+				"missing":   map[string]any{"asked_at": old},
+				"zero":      map[string]any{"asked_at": old, "accepted_at": time.Time{}, "withdrawn_at": time.Time{}},
+				"pending":   map[string]any{"asked_at": old, "accepted_at": nil, "withdrawn_at": nil},
+				"passed":    map[string]any{"asked_at": old, "accepted_at": old},
+				"withdrawn": map[string]any{"asked_at": old, "withdrawn_at": old},
+			}))
+			ids, err := st.ResidentTodoIDs(ctx, cutoff)
+			must(err)
+			slices.Sort(ids)
+			if !slices.Equal(ids, []string{"missing", "pending", "review", "zero"}) {
+				t.Fatalf("startup residents %v", ids)
+			}
+			cold := map[string]bool{}
+			must(st.VisitColdTodos(ctx, cutoff, all, func(id string, _ int64, _, _ time.Time, leader bool) { cold[id] = leader }))
+			if !maps.Equal(cold, map[string]bool{"passed": true, "withdrawn": true}) {
+				t.Fatalf("sweep candidates %v", cold)
+			}
+			for _, transient := range []bool{true, false} {
+				selection := []string{"passed"}
+				read := records.WithHeaderOnly(db.WithTodoSelection(ctx, selection, transient))
+				var attached bool
+				must(records.HistoryRows(read, st, transient, selection, map[string]*bool{"passed": &attached},
+					func(row db.TaskBriefRow) *db.TaskBriefRow { return &row },
+					func(found *bool, brief *db.TaskBriefRow, _ db.TaskBriefHeader, link db.TaskBriefTodoRow, _ *string) {
+						*found = link.BriefID == "passed" && (brief == nil) == transient && (brief == nil || brief.ID == "passed")
+					}))
+				if !attached {
+					t.Fatalf("incorrect promotion, transient %t", transient)
+				}
+			}
+		})
+	}
+}
+
+func TestTodoWindowSessionEvidence(t *testing.T) {
+	st, ctx := open(t), t.Context()
+	at := time.Now().UTC().Add(-2 * records.ResidentAge)
+	for _, id := range []string{"first", "second", "other"} {
+		if err := st.CreateTodo(ctx, db.TodoRow{ID: id, Title: "Archived work", Origin: "main", CreatedAt: at, UpdatedAt: at, DoneAt: &at}); err != nil {
+			t.Fatal(err)
+		}
+		machine := "box"
+		if id == "other" {
+			machine = "elsewhere"
+		}
+		var got string
+		if err := st.QueryRow(ctx, `INSERT INTO todo_agents(todo_id,machine_id,session_id,linked_at,released_at,dismissed_at,cwd) VALUES ($1,$2,'past',$3,$3,$3,$4) RETURNING todo_id`, id, machine, at, "/example/"+id).Scan(&got); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ids, err := st.TodoSessionHolders(ctx, "box", "past")
+	if err != nil || !slices.Equal(ids, []string{"first", "second"}) {
+		t.Fatal(ids, err)
+	}
+	var window records.Window[string]
+	var mu sync.RWMutex
+	var gen atomic.Uint64
+	value := "/example/live"
+	live := map[string]*string{"live": &value}
+	window.Bind(st, &mu, &gen, live, nil, nil)
+	runs, err := window.SessionRuns(ctx, map[string]bool{"past": true}, &mu, &live, func(dir *string, add func(string, string, string)) { add("past", "box", *dir) })
+	if err != nil || !slices.Equal(runs.Todos("past"), []string{"first", "live", "other", "second"}) {
+		t.Fatal(runs, err)
+	}
+	if _, kept := runs.LeaderDirs("elsewhere", "past"); !kept {
+		t.Fatal("lost archived directory")
 	}
 }

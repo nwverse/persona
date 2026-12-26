@@ -8,7 +8,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/feedwindow"
 	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	"github.com/nwverse/persona/server/internal/assistant/sceneuse"
@@ -309,8 +308,9 @@ func (h toldHost) Evidence(ids []string, e *fleetinventory.ToldEvidence) {
 	}
 }
 
-func (h toldHost) Dirs(sessions map[string]bool) map[string][]string {
-	return h.s.sessionRuns(sessions).Spaces()
+func (h toldHost) Dirs(sessions map[string]bool) (map[string][]string, error) {
+	runs, err := h.s.sessionRunsOf(h.Context(), sessions)
+	return runs.Spaces(), err
 }
 
 func (h toldHost) History(ctx context.Context, ids []string) (map[string][]string, error) {
@@ -511,16 +511,8 @@ func (s *Service) todoScoped(fn http.HandlerFunc) http.HandlerFunc {
 }
 
 func (s *Service) todoScopedWith(fn http.HandlerFunc, allowed func(http.ResponseWriter, *http.Request, string, bool) bool) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		ctx, id := r.Context(), r.PathValue("id")
-		defer s.todos.window.Pin()()
-		if !s.todosReadable(ctx, w) {
-			return
-		}
-		if err := s.todos.window.Ensure(ctx, id); err != nil {
-			apierr.Write(w, http.StatusServiceUnavailable, errTodosUnavailable)
-			return
-		}
+	return s.taskItemWindow(func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
 		if r.Header.Get(RoleHeader) == roleExtension {
 			s.todos.mu.RLock()
 			_, kept := s.todos.todos[id]
@@ -530,7 +522,7 @@ func (s *Service) todoScopedWith(fn http.HandlerFunc, allowed func(http.Response
 			}
 		}
 		fn(w, r)
-	}
+	})
 }
 
 // todoDecisionVerdict is todoVerdicts' of the event n (todo.decision or leader.report; todoShown for any other event):
@@ -637,21 +629,13 @@ func (s *Service) todoTakeRefused(ctx context.Context, mid string, c proto.Sessi
 	if s.trackPolicy(ctx, runSpace(c)).HidesFromExtensions() {
 		return true
 	}
-	var holders []string
-	s.todos.mu.RLock()
-	for id, t := range s.todos.todos {
-		if slices.ContainsFunc(t.Agents, func(a TodoAgent) bool {
-			return a.MachineID == mid && a.SessionID == c.SessionID
-		}) {
-			holders = append(holders, id)
-		}
-	}
-	s.todos.mu.RUnlock()
-	if len(holders) == 0 {
-		return false
-	}
-	hidden := s.todosHidden(ctx, holders, nil)
-	return slices.ContainsFunc(holders, func(id string) bool { return hidden[id] })
+	b := &s.todos
+	return b.window.RefuseTake(ctx, mid, c.SessionID, &b.mu, &b.todos, func(t *Todo) bool {
+		return slices.ContainsFunc(t.Agents, func(a TodoAgent) bool { return a.MachineID == mid && a.SessionID == c.SessionID })
+	}, func(ids []string) bool {
+		verdicts, err := s.todoVerdictsRead(ctx, ids, nil, nil)
+		return err != nil || slices.ContainsFunc(ids, func(id string) bool { v, ok := verdicts[id]; return !ok || v != todoShown })
+	})
 }
 
 // takeComputer is how computer mid stands when a take finds no run of it listed (PUT …/agents/{mid}/{sid}), getErr

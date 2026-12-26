@@ -582,7 +582,7 @@ func (s *Service) historyRows(ctx context.Context, ids []string, transient bool)
 	if err = s.attachObservations(ctx, rows); err != nil {
 		return nil, err
 	}
-	err = records.HistoryRows(ctx, store, ids, rows, decodeTaskBrief, func(t *Todo, b *taskBrief, h db.TaskBriefHeader, l db.TaskBriefTodoRow, stage *todoStage) {
+	err = records.HistoryRows(ctx, store, transient, ids, rows, decodeTaskBrief, func(t *Todo, b *taskBrief, h db.TaskBriefHeader, l db.TaskBriefTodoRow, stage *todoStage) {
 		t.historical = &historicalTodo{agents: slices.Clone(t.Agents), brief: b, head: h, link: l, stage: stage}
 		if stage != nil {
 			stage.restore(t)
@@ -620,8 +620,8 @@ func (s *Service) sweepTodoHistory(ctx context.Context, now time.Time) error {
 	b, briefs := &s.todos, &s.tbriefs
 	archived := 0
 	err := b.window.Sweep(ctx, now, func(t *Todo) *time.Time { return t.DoneAt }, func(t *Todo, rev int64, updated, supervised time.Time) bool {
-		return t.closedForGood() && t.StateRevision == rev && t.UpdatedAt.Truncate(time.Microsecond).Equal(updated) &&
-			(t.Supervision == nil && supervised.IsZero() || t.Supervision != nil && t.Supervision.UpdatedAt.Truncate(time.Microsecond).Equal(supervised))
+		return t.closedForGood() && t.StateRevision == rev && records.SameStoredTime(t.UpdatedAt, updated) &&
+			(t.Supervision == nil && supervised.IsZero() || t.Supervision != nil && records.SameStoredTime(t.Supervision.UpdatedAt, supervised))
 	}, func(id string, t *Todo, leader bool) {
 		if leader {
 			archived++
@@ -1139,6 +1139,7 @@ func formatTodoWithSupervision(t Todo, supervision *Supervision) Todo {
 
 // todo is todo id; an error when the todos can't be read.
 func (s *Service) todo(ctx context.Context, id string) (Todo, bool, error) {
+	defer s.todos.window.Pin()()
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return Todo{}, false, err
 	}
