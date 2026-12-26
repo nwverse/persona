@@ -256,19 +256,59 @@ func TestARewindBeforeAClearIsSettled(t *testing.T) {
 	}
 }
 
-// A preview says that what goes is told again only when there is something to tell, and by a manager that does it.
+// A preview says that what goes is told again only when it is: by a manager that does it, and of a supervision message with a record. One
+// told before the manager kept records, or longer ago than it keeps them, has none.
 func TestAPreviewSaysWhatIsToldAgain(t *testing.T) {
+	none, sup, rel := map[string]toldSignal{}, `{"target_item_id":"sup#0","turns":3,"supervision":1,"relayed":1}`, `{"target_item_id":"rel#0","turns":2,"relayed":1}`
+	record := func(message string, ago time.Duration) map[string]toldSignal {
+		return map[string]toldSignal{"one": {Message: message, At: time.Now().UTC().Add(-ago), Signal: json.RawMessage(`"one"`)}}
+	}
+	for name, c := range map[string]struct {
+		told map[string]toldSignal // nil for the record of "sup"
+		raw  string
+		want bool
+	}{
+		"a supervision message with its record":  {nil, sup, true},
+		"a message of another conversation":      {none, rel, true},
+		"neither":                                {nil, `{"target_item_id":"late#0","turns":1}`, false},
+		"told before there were records":         {none, sup, false},
+		"told before the oldest record":          {record("relay-other", time.Minute), sup, false},
+		"a newer message told everything since":  {record("relay-other", 2*time.Hour), sup, false},
+		"one from before the records beside one": {record("relay-newer", time.Minute), `{"target_item_id":"sup#0","turns":4,"supervision":2}`, false},
+		"one without signals beside one":         {record("relay-newer", 2*time.Hour), `{"target_item_id":"sup#0","turns":4,"supervision":2}`, true},
+		"an item that is not found":              {nil, `{"target_item_id":"gone#0","turns":1,"supervision":1}`, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newRewoundChat(t)
+			h.items["here/chat"] = append(h.items["here/chat"], proto.Item{ID: "newer#0", Seq: 5, Role: "user", Kind: proto.KindText, TS: time.Now().UTC(),
+				Text: prompts.RelayMessageText("a task asks again", &proto.MessageSource{Kind: proto.SourceSupervision}, "relay-newer")})
+			if c.told != nil {
+				if err := h.store.PutSetting(t.Context(), toldKey, c.told); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for manager, want := range map[*Component]bool{h.manager(): c.want, New(h, nil): false} {
+				var got assistantwire.RewindPreview
+				raw := manager.PublicRewindPreview(t.Context(), assistantwire.DeviceSessionRewindPreview, "here", "chat", h.store.conv.Segments[0], json.RawMessage(c.raw))
+				if err := json.Unmarshal(raw, &got); err != nil || got.ToldAgain != want {
+					t.Errorf("%s, want %t: %v", raw, want, err)
+				}
+			}
+		})
+	}
+}
+
+// After a switch the preview names an item as the conversation shows it, and the record is found under that name.
+func TestAPreviewAfterASwitchSaysWhatIsToldAgain(t *testing.T) {
 	h := newRewoundChat(t)
-	for _, c := range []struct {
-		manager *Component
-		raw     string
-		want    bool
-	}{{h.manager(), `{"turns":1,"supervision":1}`, true}, {h.manager(), `{"turns":1,"relayed":2}`, true}, {h.manager(), `{"turns":1}`, false}, {New(h, nil), `{"turns":1,"supervision":1}`, false}} {
-		var got assistantwire.RewindPreview
-		raw := c.manager.PublicRewindPreview(t.Context(), assistantwire.DeviceSessionRewindPreview, "here", "chat", h.store.conv.Segments[0], json.RawMessage(c.raw))
-		if err := json.Unmarshal(raw, &got); err != nil || got.ToldAgain != c.want {
-			t.Errorf("%s: %s, %v", c.raw, raw, err)
-		}
+	h.goOn("there", false)
+	sup := h.items["here/chat"][1]
+	sup.Seq = 2
+	h.items["there/next"] = append(h.items["there/next"], sup)
+	var got assistantwire.RewindPreview
+	raw := h.manager().PublicRewindPreview(t.Context(), assistantwire.DeviceSessionRewindPreview, "here", "chat", h.store.conv.Segments[1], json.RawMessage(`{"target_item_id":"sup#0","turns":1,"supervision":1}`))
+	if err := json.Unmarshal(raw, &got); err != nil || !got.ToldAgain || string(got.TargetItemID) != proto.SegmentItemID("seg-2", "sup#0") {
+		t.Fatalf("%s: %v", raw, err)
 	}
 }
 

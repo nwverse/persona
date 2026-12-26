@@ -613,11 +613,12 @@ func (s *Component) PublicRewindPreview(ctx context.Context, method, machine, se
 			doc["waiting"], _ = json.Marshal(preview.Waiting + queued)
 		}
 	}
-	if s.rewound.raise != nil && preview.Supervision+preview.Relayed > 0 {
-		doc["told_again"] = json.RawMessage("true")
-	}
 	if active.Ordinal > 1 && preview.TargetItemID != "" {
-		doc["target_item_id"], _ = json.Marshal(proto.SegmentItemID(active.ID, string(preview.TargetItemID)))
+		preview.TargetItemID = proto.ItemID(proto.SegmentItemID(active.ID, string(preview.TargetItemID)))
+		doc["target_item_id"], _ = json.Marshal(preview.TargetItemID)
+	}
+	if s.tellsAgain(ctx, machine, session, preview) {
+		doc["told_again"] = json.RawMessage("true")
 	}
 	out, err := json.Marshal(doc)
 	if err != nil {

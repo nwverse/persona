@@ -119,9 +119,8 @@ func relayedID(it proto.Item) string {
 	return prompts.RelayMessageID(it.Text)
 }
 
-// noteRewind writes down the relayed messages among items, which a rewind of conversation sid takes out.
-func (c *Component) noteRewind(ctx context.Context, machine, sid string, items []proto.Item) error {
-	var found []relayedMessage
+// relayedMessages are the messages other conversations and task supervision put among items.
+func relayedMessages(items []proto.Item) (found []relayedMessage) {
 	for _, it := range items {
 		id, src := relayedID(it), prompts.ItemSource(it)
 		if id == "" || src == nil || src.Kind != proto.SourceSupervision && (src.Kind != proto.SourceConversation || src.ConversationID == "") {
@@ -133,6 +132,56 @@ func (c *Component) noteRewind(ctx context.Context, machine, sid string, items [
 		}
 		found = append(found, m)
 	}
+	return found
+}
+
+// tellsAgain says whether what a rewind of conversation sid takes out, as preview has it, is told again. The sender of a relayed message
+// always sees it. A supervision message needs its record (toldKey), and one from before the oldest record has none: nobody kept it yet,
+// or not any more. With such a one among them the promise would not hold, nor when a newer message told everything since.
+func (c *Component) tellsAgain(ctx context.Context, machine, sid string, preview assistantwire.RewindPreview) bool {
+	st := c.host.Store()
+	if st == nil || c.rewound.raise == nil || preview.Supervision == 0 {
+		return st != nil && c.rewound.raise != nil && preview.Relayed > 0
+	}
+	var told map[string]toldSignal
+	if _, err := st.Setting(ctx, toldKey, &told); err != nil || len(told) == 0 {
+		return false
+	}
+	var conv *db.LogicalConversation
+	if st, ok := st.(ports.LogicalConversationStore); ok {
+		var err error
+		if conv, err = c.host.LogicalConversation(ctx, st, machine, sid); err != nil {
+			return false
+		}
+	}
+	at := -1
+	items, _, _ := c.readBack(ctx, machine, sid, conv, false, func(items []proto.Item, _ bool) bool {
+		at = locateRewindTargetIndex(items, rewindCallParams{TargetItemID: preview.TargetItemID})
+		return at >= 0
+	})
+	if at < 0 {
+		return false
+	}
+	recorded, oldest := map[string]bool{}, time.Now()
+	for _, t := range told {
+		recorded[t.Message] = true
+		if t.At.Before(oldest) {
+			oldest = t.At
+		}
+	}
+	some := false
+	for _, m := range relayedMessages(items[lineStart(items, at):]) {
+		if m.From == "" && !recorded[m.ID] && m.At.Before(oldest) {
+			return false
+		}
+		some = some || recorded[m.ID]
+	}
+	return some
+}
+
+// noteRewind writes down the relayed messages among items, which a rewind of conversation sid takes out.
+func (c *Component) noteRewind(ctx context.Context, machine, sid string, items []proto.Item) error {
+	found := relayedMessages(items)
 	if len(found) == 0 || c.rewound.raise == nil {
 		return nil
 	}
