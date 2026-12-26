@@ -78,18 +78,20 @@ function useFaceSource(url: string): { src: string | undefined; failed: boolean;
   const settle = (next: { blob?: string; blobFailed?: boolean; retry?: string; failed?: boolean }) => {
     if (live.current) setAt((s) => (s.key === key ? { key, blobFailed: s.blobFailed, ...next } : s));
   };
-  const showingBlob = Boolean(cached || cur.blob);
+  const displayedBlob = cached ?? cur.blob;
   const onError = () => {
     if (!url || cur.failed || cur.trying) return;
+    if (displayedBlob && owner !== credentialOwner()) return;
     if (cur.retry) {
-      if (showingBlob) evictFaceBlob(url);
+      if (displayedBlob) evictFaceBlob(url, cur.retry);
       setAt({ key, blobFailed: cur.blobFailed, retry: cur.retry, failed: true });
       return;
     }
     setAt({ key, blobFailed: cur.blobFailed, trying: true });
-    if (showingBlob) {
-      evictFaceBlob(url);
-      void loadFaceBlob(url, { fresh: true }).then(
+    if (displayedBlob) {
+      // The first reader starts a replacement. Later readers can join it or use the new blob.
+      evictFaceBlob(url, displayedBlob);
+      void loadFaceBlob(url).then(
         (blobURL) => settle(blobURL ? { blob: blobURL, retry: blobURL } : { failed: true }),
         () => settle({ failed: true }),
       );
@@ -102,7 +104,7 @@ function useFaceSource(url: string): { src: string | undefined; failed: boolean;
   };
   const src = !url
     ? undefined
-    : cur.retry ?? cached ?? cur.blob ?? (!wantBlob || cur.blobFailed ? url : undefined);
+    : cur.retry ?? displayedBlob ?? (!wantBlob || cur.blobFailed ? url : undefined);
   return { src, failed: Boolean(cur.failed), onError };
 }
 
