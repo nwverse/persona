@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant"
@@ -148,13 +149,13 @@ func TestEndedTerminalWithdrawsUnreadablePlaceholder(t *testing.T) {
 type slowNotifyHub struct {
 	*terminalHub
 	release  chan struct{}
-	entered  chan struct{}
+	entered  chan assistantwire.Notification
 	finished atomic.Bool
 }
 
 func (h *slowNotifyHub) NotifyRequest(ctx context.Context, req assistantwire.NotifyRequest) (assistantwire.NotifyResult, error) {
 	select {
-	case h.entered <- struct{}{}:
+	case h.entered <- req.Notification:
 	default:
 	}
 	<-h.release
@@ -168,7 +169,7 @@ func TestCloseDrainsCardDeliveryBeforeLogfEnds(t *testing.T) {
 	row := proto.Session{MachineID: "computer", SessionID: "session", Agent: "claude", PaneID: "pane", Status: proto.StatusBlocked}
 	d.row.Store(&row)
 	base := &terminalHub{Node: node, shown: make(chan proto.Interaction, 8), ended: make(chan assistantwire.FleetResolved, 8)}
-	h := &slowNotifyHub{terminalHub: base, release: make(chan struct{}), entered: make(chan struct{}, 1)}
+	h := &slowNotifyHub{terminalHub: base, release: make(chan struct{}), entered: make(chan assistantwire.Notification, 1)}
 	st := &platformtest.MemStore{}
 	svc := assistant.New(assistant.Options{ID: "assistant", Hub: h, Devices: d, Store: func() assistant.Store { return st }, Modules: []modapi.Module{}, Logf: t.Logf})
 	svc.NodeEvent("computer", "sessions.changed", json.RawMessage(`{}`))
@@ -197,4 +198,67 @@ func TestCloseDrainsCardDeliveryBeforeLogfEnds(t *testing.T) {
 	if !h.finished.Load() {
 		t.Fatal("Close returned before NotifyRequest completed")
 	}
+}
+
+type delayedLink struct {
+	*terminalInventory
+	waiting chan string
+	rang    chan struct{}
+}
+
+func (d *delayedLink) LinkRang(_ context.Context, card string, _ time.Duration) bool {
+	d.waiting <- card
+	<-d.rang
+	return true
+}
+
+func TestCloseFencesLateCardsWhileLinkIsPending(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		node := grouptest.Inventory("computer")
+		d := &delayedLink{terminalInventory: &terminalInventory{Devices: node.Fleet()}, waiting: make(chan string, 2), rang: make(chan struct{})}
+		d.row.Store(&proto.Session{MachineID: "computer", SessionID: "first", Agent: "claude", PaneID: "pane", Status: proto.StatusBlocked})
+		base := &terminalHub{Node: node, shown: make(chan proto.Interaction, 2), ended: make(chan assistantwire.FleetResolved, 2)}
+		h := &slowNotifyHub{terminalHub: base, release: make(chan struct{}), entered: make(chan assistantwire.Notification, 1)}
+		st := &platformtest.MemStore{}
+		svc := assistant.New(assistant.Options{ID: "assistant", Hub: h, Devices: d, Store: func() assistant.Store { return st }, Modules: []modapi.Module{}, Logf: t.Logf})
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		announce := func(session string) {
+			ix := proto.Interaction{ID: "ix_" + session, MachineID: "computer", SessionID: session, Kind: proto.IxScreen}
+			go func() { _, _ = svc.AskCard(ctx, ix) }()
+			if card := nextValue(t, h.shown); card.SessionID != session {
+				t.Fatalf("shown session = %q, want %q", card.SessionID, session)
+			}
+		}
+		announce("first")
+		nextValue(t, d.waiting)
+		closed := make(chan struct{})
+		go func() {
+			svc.Close()
+			close(closed)
+		}()
+		synctest.Wait()
+		announce("late")
+		synctest.Wait()
+		select {
+		case <-closed:
+			t.Error("Close returned while waiting for Link")
+		case <-h.entered:
+			t.Error("a late card reached NotifyRequest")
+		case <-d.waiting:
+			t.Error("a late card started another Link wait")
+		default:
+		}
+		close(d.rang)
+		if n := nextValue(t, h.entered); n.SessionID != "first" || !n.LinkCovered {
+			t.Errorf("expected the admitted Link-covered push, got session %q, covered %v", n.SessionID, n.LinkCovered)
+		}
+		select {
+		case <-closed:
+			t.Error("Close abandoned the admitted push at the shutdown deadline")
+		case <-time.After(3 * time.Second): // advance the bubble past the two-second drain budget
+		}
+		close(h.release)
+		nextValue(t, closed)
+	})
 }
