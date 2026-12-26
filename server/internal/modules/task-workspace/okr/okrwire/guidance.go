@@ -403,8 +403,8 @@ func (r RolloverRequest) NormalizeNext() *CycleInput {
 		return r.Next
 	case r.NestedCycle != nil:
 		return r.NestedCycle
-	case r.Cycle.ID != "" || r.Cycle.Title != "" || len(r.Metrics) > 0 || len(r.Series) > 0:
-		return &CycleInput{Cycle: r.Cycle, Metrics: r.Metrics, Series: r.Series}
+	case r.Cycle.ID != "" || r.Cycle.Title != "" || len(r.Metrics) > 0 || len(r.Series) > 0 || r.Measurement != nil:
+		return &CycleInput{Cycle: r.Cycle, Metrics: r.Metrics, Series: r.Series, Measurement: r.Measurement}
 	default:
 		return nil
 	}
