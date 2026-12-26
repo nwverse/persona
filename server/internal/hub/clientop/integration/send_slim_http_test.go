@@ -613,20 +613,10 @@ func TestSlimSendTenConsecutiveUnderSaturatedHubPoolPrimaryWithOwnerSubject(t *t
 	baseURL, hubDSN, mock := setupSlimHarness(t)
 	ownerSubj := enrollOwnerDeviceToken(t, hubDSN)
 
-	// Warm the paired owner device token in devTokens' in-memory cache once before locking device_tokens.
-	warmReq, _ := http.NewRequest(http.MethodGet, baseURL+"/api/v1/sessions", nil)
-	setSlimHeadersWithToken(warmReq, slimDeviceToken)
-	warmResp, err := http.DefaultClient.Do(warmReq)
-	if err != nil {
-		t.Fatalf("warm owner device token: %v", err)
-	}
-	_ = warmResp.Body.Close()
-	if warmResp.StatusCode != http.StatusOK {
-		t.Fatalf("warm owner device token status = %d, want 200", warmResp.StatusCode)
-	}
-
-	// Lock device_tokens from an external PG connection so Hub's own PoolPrimary (max=2) gets 100% occupied
-	// by 2 in-flight GET /api/v1/auth/tokens requests (authenticated with master token).
+	// Lock device_sessions from an external PG connection so Hub's own PoolPrimary (max=2) gets 100%
+	// occupied by 2 in-flight GET /api/v1/devices/{id}/sessions requests without locking device_tokens.
+	// Even with an uncached owner device token, DeviceTokenByHash runs on PoolControl and AdmitOwner
+	// inside captureHumanSubmission runs on PoolSend.
 	lockPool, err := pgxpool.New(t.Context(), hubDSN)
 	if err != nil {
 		t.Fatal(err)
@@ -637,8 +627,8 @@ func TestSlimSendTenConsecutiveUnderSaturatedHubPoolPrimaryWithOwnerSubject(t *t
 		t.Fatal(err)
 	}
 	defer func() { _ = lockTx.Rollback(context.Background()) }()
-	if _, err := lockTx.Exec(t.Context(), `LOCK TABLE device_tokens IN ACCESS EXCLUSIVE MODE`); err != nil {
-		t.Fatalf("lock device_tokens: %v", err)
+	if _, err := lockTx.Exec(t.Context(), `LOCK TABLE device_sessions IN ACCESS EXCLUSIVE MODE`); err != nil {
+		t.Fatalf("lock device_sessions: %v", err)
 	}
 
 	blockerCtx, cancelBlockers := context.WithCancel(t.Context())
@@ -648,7 +638,7 @@ func TestSlimSendTenConsecutiveUnderSaturatedHubPoolPrimaryWithOwnerSubject(t *t
 		blockerWG.Add(1)
 		go func() {
 			defer blockerWG.Done()
-			req, _ := http.NewRequestWithContext(blockerCtx, http.MethodGet, baseURL+"/api/v1/auth/tokens", nil)
+			req, _ := http.NewRequestWithContext(blockerCtx, http.MethodGet, baseURL+"/api/v1/devices/dev-lock/sessions", nil)
 			setSlimHeaders(req)
 			resp, err := http.DefaultClient.Do(req)
 			if err == nil {
@@ -656,7 +646,7 @@ func TestSlimSendTenConsecutiveUnderSaturatedHubPoolPrimaryWithOwnerSubject(t *t
 			}
 		}()
 	}
-	// Wait until Hub's 2 PoolPrimary connections are actively waiting on the device_tokens lock in PG.
+	// Wait until Hub's 2 PoolPrimary connections are actively waiting on the device_sessions lock in PG.
 	satDeadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(satDeadline) {
 		var waiting int
@@ -667,15 +657,15 @@ func TestSlimSendTenConsecutiveUnderSaturatedHubPoolPrimaryWithOwnerSubject(t *t
 		time.Sleep(25 * time.Millisecond)
 	}
 
-	// Prove Hub's PoolPrimary is genuinely 100% saturated right now via a 3rd GET /api/v1/auth/tokens probe.
+	// Prove Hub's PoolPrimary is genuinely 100% saturated right now via a 3rd GET /api/v1/devices/dev-lock/sessions probe.
 	probeCtx, cancelProbe := context.WithTimeout(t.Context(), 300*time.Millisecond)
-	probeReq, _ := http.NewRequestWithContext(probeCtx, http.MethodGet, baseURL+"/api/v1/auth/tokens", nil)
+	probeReq, _ := http.NewRequestWithContext(probeCtx, http.MethodGet, baseURL+"/api/v1/devices/dev-lock/sessions", nil)
 	setSlimHeaders(probeReq)
 	probeResp, probeErr := http.DefaultClient.Do(probeReq)
 	cancelProbe()
 	if probeErr == nil {
 		_ = probeResp.Body.Close()
-		t.Fatalf("expected Hub PoolPrimary to be 100%% saturated, but 3rd /api/v1/auth/tokens returned %d", probeResp.StatusCode)
+		t.Fatalf("expected Hub PoolPrimary to be 100%% saturated, but 3rd /api/v1/devices/dev-lock/sessions returned %d", probeResp.StatusCode)
 	}
 
 	// Send 10 consecutive owner-device messages (with OwnerSubject) while Hub's PoolPrimary is 100% blocked.
