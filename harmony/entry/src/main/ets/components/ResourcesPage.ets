@@ -202,14 +202,14 @@ export struct ResourcesPage {
     }
   }
 
-  @Builder miniProgressBar(percent: number, fillColor: ResourceColor) {
+  @Builder miniProgressBar(percent: () => number, fillColor: () => ResourceColor) {
     Stack({ alignContent: Alignment.Start }) {
       Row().width('100%').height(4).borderRadius(2).backgroundColor(Colors.control)
       Row()
-        .width(String(Math.round(Math.max(0, Math.min(100, percent)))) + '%')
+        .width(String(Math.round(Math.max(0, Math.min(100, percent())))) + '%')
         .height(4)
         .borderRadius(2)
-        .backgroundColor(fillColor)
+        .backgroundColor(fillColor())
     }
     .width('100%')
     .height(4)
@@ -217,7 +217,7 @@ export struct ResourcesPage {
   }
 
   @Builder summaryTileToday() {
-    Button({ type: ButtonType.Normal }) {
+    Button({ type: ButtonType.Normal, stateEffect: false }) {
       Column({ space: Tokens.spaceXs }) {
         Text(tr('resources_tile_today_usage'))
           .fontSize(Tokens.typeSize('label', this.isCompact))
@@ -258,8 +258,10 @@ export struct ResourcesPage {
             }, (frac: number, idx: number) => String(idx) + ':' + String(Math.round(frac * 100)))
           }
           .width('100%')
+          .height(22)
+          .alignItems(VerticalAlign.Bottom)
         } else {
-          Blank().height(16)
+          Blank().height(22)
         }
 
         Text(
@@ -285,7 +287,7 @@ export struct ResourcesPage {
     .backgroundColor(this.resources.section === 'usage' ? Colors.selection : Colors.surface)
     .borderRadius(PhoneStyle.cardRadius)
     .border({
-      width: this.resources.section === 'usage' ? 1 : PhoneStyle.surfaceEdgeWidth(0.5),
+      width: this.resources.section === 'usage' ? 0.75 : PhoneStyle.surfaceEdgeWidth(0.5),
       color: this.resources.section === 'usage' ? Colors.link : PhoneStyle.cardBorder(this.env.dark),
       radius: PhoneStyle.cardRadius
     })
@@ -299,7 +301,7 @@ export struct ResourcesPage {
   }
 
   @Builder summaryTileComputers() {
-    Button({ type: ButtonType.Normal }) {
+    Button({ type: ButtonType.Normal, stateEffect: false }) {
       Column({ space: Tokens.spaceXs }) {
         Text(tr('resources_tile_computers'))
           .fontSize(Tokens.typeSize('label', this.isCompact))
@@ -322,19 +324,48 @@ export struct ResourcesPage {
           .fontFeature(Tokens.tabularNumerals)
           .maxLines(1)
 
-        Column({ space: 4 }) {
-          this.miniProgressBar(
-            this.resources.fleetSummary.cpuPercent ?? 0,
-            this.cpuMeterColor(this.resources.fleetSummary.cpuPercent ?? 0)
-          )
-          this.miniProgressBar(
-            this.resources.fleetSummary.memoryPercent ?? 0,
-            this.memoryMeterColor(this.resources.fleetSummary.memoryPercent ?? 0)
-          )
+        if ((this.resources.fleetSummary.cpuPercent !== null && Math.round(this.resources.fleetSummary.cpuPercent ?? 0) > 0) ||
+          (this.resources.fleetSummary.memoryPercent !== null && Math.round(this.resources.fleetSummary.memoryPercent ?? 0) > 0)) {
+          Column({ space: 3 }) {
+            Row({ space: 4 }) {
+              Text('CPU').fontSize('10vp').minFontScale(1).maxFontScale(1.15).maxLines(1).fontWeight(FontWeight.Medium).fontColor(Colors.secondary).flexShrink(0)
+              Column() {
+                this.miniProgressBar(
+                  (): number => this.resources.fleetSummary.cpuPercent ?? 0,
+                  (): ResourceColor => this.cpuMeterColor(this.resources.fleetSummary.cpuPercent ?? 0)
+                )
+              }.layoutWeight(1)
+            }.width('100%').alignItems(VerticalAlign.Center)
+            Row({ space: 4 }) {
+              Text('MEM').fontSize('10vp').minFontScale(1).maxFontScale(1.15).maxLines(1).fontWeight(FontWeight.Medium).fontColor(Colors.secondary).flexShrink(0)
+              Column() {
+                this.miniProgressBar(
+                  (): number => this.resources.fleetSummary.memoryPercent ?? 0,
+                  (): ResourceColor => this.memoryMeterColor(this.resources.fleetSummary.memoryPercent ?? 0)
+                )
+              }.layoutWeight(1)
+            }.width('100%').alignItems(VerticalAlign.Center)
+          }
+          .width('100%')
+          .height(22)
+          .justifyContent(FlexAlign.Center)
+        } else {
+          Column() {
+            this.miniProgressBar(
+              (): number => this.resources.fleetSummary.totalCount > 0
+                ? (this.resources.fleetSummary.onlineCount * 100) / this.resources.fleetSummary.totalCount
+                : 0,
+              (): ResourceColor => this.resources.fleetSummary.anyCritical
+                ? Colors.danger
+                : this.resources.fleetSummary.onlineCount < this.resources.fleetSummary.totalCount
+                  ? Colors.working
+                  : Colors.positive
+            )
+          }
+          .width('100%')
+          .height(22)
+          .justifyContent(FlexAlign.Center)
         }
-        .width('100%')
-        .height(16)
-        .justifyContent(FlexAlign.Center)
 
         Text(this.fleetStatusText())
           .fontSize(Tokens.typeSize('label', this.isCompact))
@@ -354,7 +385,7 @@ export struct ResourcesPage {
     .backgroundColor(this.resources.section === 'computers' ? Colors.selection : Colors.surface)
     .borderRadius(PhoneStyle.cardRadius)
     .border({
-      width: this.resources.section === 'computers' ? 1 : PhoneStyle.surfaceEdgeWidth(0.5),
+      width: this.resources.section === 'computers' ? 0.75 : PhoneStyle.surfaceEdgeWidth(0.5),
       color: this.resources.section === 'computers' ? Colors.link : PhoneStyle.cardBorder(this.env.dark),
       radius: PhoneStyle.cardRadius
     })
@@ -386,7 +417,7 @@ export struct ResourcesPage {
   }
 
   @Builder summaryTileQuota() {
-    Button({ type: ButtonType.Normal }) {
+    Button({ type: ButtonType.Normal, stateEffect: false }) {
       Column({ space: Tokens.spaceXs }) {
         Text(tr('resources_tile_tightest_quota'))
           .fontSize(Tokens.typeSize('label', this.isCompact))
@@ -456,7 +487,7 @@ export struct ResourcesPage {
     .backgroundColor(this.resources.section === 'quotas' ? Colors.selection : Colors.surface)
     .borderRadius(PhoneStyle.cardRadius)
     .border({
-      width: this.resources.section === 'quotas' ? 1 : PhoneStyle.surfaceEdgeWidth(0.5),
+      width: this.resources.section === 'quotas' ? 0.75 : PhoneStyle.surfaceEdgeWidth(0.5),
       color: this.resources.section === 'quotas' ? Colors.link : PhoneStyle.cardBorder(this.env.dark),
       radius: PhoneStyle.cardRadius
     })
@@ -529,7 +560,7 @@ export struct ResourcesPage {
         this.sectionSegmentBar()
       }
       .width('100%')
-      .padding({ left: this.sidePadding(), right: this.sidePadding(), top: Tokens.spaceM, bottom: Tokens.spaceS })
+      .padding({ left: this.sidePadding(), right: this.sidePadding(), top: 28, bottom: Tokens.spaceS })
 
       if (this.resources.section === 'usage') {
         Scroll() {

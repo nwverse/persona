@@ -23,9 +23,6 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-// Method is the node method the hub calls for machines.exec.
-const Method = extwire.NodeMachinesExec
-
 // limitedWriter captures at most limit bytes and records whether any additional bytes were discarded.
 // It always returns len(p), nil so the child process never blocks writing stdout/stderr.
 type limitedWriter struct {

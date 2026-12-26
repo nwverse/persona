@@ -1099,7 +1099,7 @@ Prompts live in `server/internal/prompts/assistant/` (`docs/assistant/prompts.md
   A Persona-managed Codex launcher counts like the computer's own Codex since #12569.
   A runtime's launcher counts only when it says `assistant`. A Paseo provider is no shell command, so it would fail every message with "launcher missing".
   A message that picks such a launcher is refused with the reason. A chat left on one moves to the main chat's launcher, and the web chips drop a stale pick and say so.
-  When the main chat's configured launcher itself can't run there (gone from the computer, or not one for the assistant), it gives way only to a launcher of the same agent kind (`finishMainChatModel`, #4659): for Claude, plain `claude` first when the computer reported Claude Code and the user did not hide it, then the main chat's list in order; never Codex for Claude or the other way round. A launcher whose latest health check failed (signed out, out of quota) is skipped. The configured model stays when the substitute's model list has it. With no such launcher the message is refused (`assistant-start.launcher_no_substitute`), pointing to Model configuration › Main chat. A hidden launcher is not gone: the configuration that names it keeps running it.
+  When the main chat's configured launcher itself can't run there (gone from the computer, or not one for the assistant), it gives way only to a launcher of the same agent kind (`finishMainChatModel`, #4659): for Claude, plain `claude` first when the computer reported Claude Code and the user did not hide it, then the main chat's list in order; never Codex for Claude or the other way round. A launcher whose latest health check failed (signed out, out of quota) is skipped. The configured model stays when the substitute's model list has it. With no such launcher the message is refused (`assistant-start.launcher_no_substitute`), pointing to Model configuration › Main chat; a conversation on a launcher of its own is pointed to its model panel instead (`assistant-start.launcher_no_substitute_own`), as changing the default does not move it. A hidden launcher is not gone: the configuration that names it keeps running it.
 - **Don't switch while busy** (#1554): while a process answers or has background tasks, changed launcher / model messages still go to that running process (session state records the actual one);
   restart with the new selection on the first idle message. Previously it rejected with "Model configuration changed; wait until the current task ends", trapping users when the assistant kept creating background tasks.
   node's post-restart "Background tasks were lost" message also first asks hub (`assistant.model`, forwarded to assistant `assistant.send_params`, same as phone sends), not starting from the session's last model.
@@ -3409,17 +3409,22 @@ Assistant MCP tools (`assistant/conversations.go`, descriptions `prompts/mcp/ass
   strip works as in an Agent chat: take back to edit, delete and move withdraw them (`cancel_async_message`, the moved ones written again in
   the new order, never one that went in meanwhile), and Send now is Claude Code's own (`interrupt` with `send_now`). A Codex chat has no
   queue (`turn/steer`).
-  - **Loop prevention**: each chat tracks the current message's hops from the user's input (user 0, a request +1, expires after 1 hour); don't send beyond 3 hops.
+  - **Loop prevention**. Each chat tracks hops from the owner's input for one hour. The owner's message starts at 0.
+    The default limit is 3 hops, or 5 under autonomous orchestration. Owners can use `persona_settings` to read the effective
+    limit with `{"action":"get","key":"assistant.relay_max_hops"}` or request a change with
+    `{"action":"set","key":"assistant.relay_max_hops","value":4}`. The manager accepts integers from 1 through 10,
+    matching the upper bound for rework rounds. Set `value` to `"default"` to follow the current policy again.
+    Once approved, an explicit value overrides either policy, even if it equals today's default. The manager saves it in
+    the Assistant profile and uses it for subsequent conversation and A2A checks and relay prompts without clearing hop history.
     A hop is a request, not a message (#7391, `hopLocked`): a chat's first message back to the chat whose request it works on is the answer and keeps
     that hop; a second message back, a message to a third chat, the message after an answer and `conversation_new` cost one. An answer to a question
-    of its own leaves the answer it owes free. So a main chat that hands work to others goes back and forth with each of them three times
-    (main → worker at hop 1, its answer at 1, … the third request and its answer at 3); counting every message refused the worker's second answer
-    (hop 4). Two chats that keep writing to each other still stop after 2 × 3 messages however slowly they write, which the rate limit alone would not do.
+    of its own leaves the answer it owes free. Two peers exchanging requests and replies can send up to twice the hop limit
+    in messages (six at the usual default). The separate hourly round-trip guard can stop them earlier.
     Per chat, at most 20 sends to the same target and 30 total within 10 minutes, a cost cap only (memory only, reset on hub restart). User messages reset hops to 0.
   - **The main chat dispatches** (#10099, `relayAllowedOn`): the limits above guard against loops (per pair), spread (hops) and fan-out (per
     sender); none of them should leave the owner's dispatch center stuck. So a request from the main chat is never refused for its hop: past
-    3 it goes at hop 3, where the receiver may answer it but sends nothing further. Requests *to* the main chat cost hops as before, so a
-    leader can't keep the main chat going (leader ↔ main still stops after 2 × 3 messages). The main chat's sends to its leader chats count
+    the limit it goes at the last allowed hop, where the receiver may answer it but sends nothing further. Requests *to* the main chat
+    still cost hops, so a leader can't keep the main chat going. The main chat's sends to its leader chats count
     per pair (20 per leader in 10 minutes) but not against its 30-per-sender cap, which stays for every other target.
   - **Rates queue, loops are round trips, the owner's words are free** (#10400, `relayAdmit`). A fixed 3 per pair in 10 minutes refused
     one-way traffic (the main chat forwarding the owner's requests one after another) while a slow ping-pong never tripped it. Now:

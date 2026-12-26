@@ -255,6 +255,13 @@ type (
 	exitTraceBuildSF = sfGroup[exitTraceCacheKey, exitTraceResult]
 )
 
+const defaultInvalidationLogWindow = 30 * time.Second
+
+type invLogState struct {
+	lastLogged time.Time
+	suppressed int
+}
+
 type memorySourceCache struct {
 	gen              uint64
 	ppKey            personPortraitsCacheKey
@@ -280,6 +287,90 @@ type memorySourceCache struct {
 	aliasBuilds      uint64
 	aliasSF          sfGroup[carrierAliasCacheKey, carrierAliasResult]
 	exitTraceSF      exitTraceBuildSF
+	invLog           map[string]invLogState
+	invLogWindow     time.Duration
+	invLogf          func(string, ...any)
+	invLogNow        func() time.Time
+}
+
+func normalizeInvalidationReason(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "unspecified"
+	}
+	if len(s) > 32 {
+		return "other"
+	}
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == ':') {
+			return "other"
+		}
+	}
+	return strings.ToLower(s)
+}
+
+func ledgerStatusClass(raw string) string {
+	switch s := strings.ToLower(strings.TrimSpace(raw)); s {
+	case "":
+		return "empty"
+	case "wrong", "active", "retired", "superseded":
+		return s
+	default:
+		return "other"
+	}
+}
+
+func (a *app) logInvalidationCoalesced(key, format string, args ...any) {
+	if a == nil {
+		return
+	}
+	a.memCacheMu.Lock()
+	win := a.memCache.invLogWindow
+	if win <= 0 {
+		win = defaultInvalidationLogWindow
+	}
+	nowFn := a.memCache.invLogNow
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	now := nowFn()
+	if a.memCache.invLog == nil {
+		a.memCache.invLog = make(map[string]invLogState, 16)
+	}
+	cur, ok := a.memCache.invLog[key]
+	if ok && now.Sub(cur.lastLogged) < win {
+		cur.suppressed++
+		a.memCache.invLog[key] = cur
+		a.memCacheMu.Unlock()
+		return
+	}
+	suppressed := cur.suppressed
+	logf := a.memCache.invLogf
+	a.memCache.invLog[key] = invLogState{lastLogged: now}
+	a.memCacheMu.Unlock()
+
+	if logf == nil {
+		logf = log.Printf
+	}
+	logArgs := append(append([]any(nil), args...), suppressed)
+	logf(format, logArgs...)
+}
+
+func (a *app) logMemoryInvalidation(scope, rawReason string) {
+	reason := normalizeInvalidationReason(rawReason)
+	a.logInvalidationCoalesced(
+		"inv:"+scope+":"+reason,
+		"enkeep-memory: cache invalidation: scope=%s reason=%s suppressed=%d",
+		scope, reason,
+	)
+}
+
+func (a *app) logLedgerChangedEvent(statusClass string, rulebookEmpty bool) {
+	a.logInvalidationCoalesced(
+		fmt.Sprintf("ledger:%s:%t", statusClass, rulebookEmpty),
+		"enkeep-memory: ledger.changed: status_class=%s rulebook_empty=%t suppressed=%d",
+		statusClass, rulebookEmpty,
+	)
 }
 
 // invalidateLocalMemoryCaches drops every process-local projection of memory.entries without sending a hub
@@ -289,6 +380,11 @@ func (a *app) invalidateLocalMemoryCaches() {
 	if a == nil {
 		return
 	}
+	a.invalidateLocalMemoryCachesCore()
+	a.logMemoryInvalidation("local", "local")
+}
+
+func (a *app) invalidateLocalMemoryCachesCore() {
 	a.memCacheMu.Lock()
 	a.memCache.gen++
 	a.memCache.ppKey = personPortraitsCacheKey{}
@@ -308,8 +404,8 @@ func (a *app) invalidateLocalMemoryCaches() {
 	a.memCache.aliasValid = false
 	a.memCache.aliases = nil
 	a.memCache.aliasFP = ""
-	a.memCacheMu.Unlock()
 	a.recallDerived.Store(nil)
+	a.memCacheMu.Unlock()
 	if a.c != nil && a.c.St != nil {
 		a.c.St.LiveDelta().ClearOverlayCache()
 	}
@@ -331,11 +427,12 @@ func (a *app) invalidateMemoryCaches(reason ...string) {
 	if a == nil {
 		return
 	}
-	a.invalidateLocalMemoryCaches()
+	a.invalidateLocalMemoryCachesCore()
 	why := ""
 	if len(reason) > 0 {
 		why = reason[0]
 	}
+	a.logMemoryInvalidation("memory", why)
 	// All local caches are invalidated before the hub event is queued. The notifier never calls
 	// Hub.Notify synchronously and never propagates a delivery failure.
 	a.notifyMemoryChanged(why)
@@ -864,6 +961,24 @@ func (a *app) buildExtrasKeyWithSnapshots(st *store.State, includeAllLedger bool
 		liveDeltaGen:        a.liveDeltaGen(),
 	}
 	return key, ov, ovSt, led, pt
+}
+
+func (a *app) exitQuarantineLoader() *entry.ExitQuarantineLoader {
+	dir := strings.TrimSpace(a.stateDir())
+	if dir == "" {
+		return nil
+	}
+	a.exitQuarantineMu.Lock()
+	defer a.exitQuarantineMu.Unlock()
+	if a.exitQuarantine == nil || a.exitQuarantineDir != dir {
+		a.exitQuarantine = entry.NewExitQuarantineLoader(dir)
+		a.exitQuarantineDir = dir
+	}
+	return a.exitQuarantine
+}
+
+func (a *app) currentExitQuarantine() *entry.ExitQuarantine {
+	return a.exitQuarantineLoader().Current()
 }
 
 func (a *app) stateDir() string {
@@ -1490,11 +1605,19 @@ func (a *app) recallCatalogDataForState(st *store.State) *memsrc.RecallCatalogDa
 	if a == nil {
 		return nil
 	}
+	memGen := a.memCacheGeneration()
+	var snapSeq uint64
+	if a.c != nil && a.c.Live != nil {
+		if snap := a.c.Live.Snapshot(); snap != nil {
+			snapSeq = snap.Seq
+		}
+	}
+	deltaGen := a.liveDeltaGen()
 	idx := a.recallIndex.Load()
 	if idx == nil {
 		idx = BuildRecallIndexFromState(st, a.sharedRejectedLineages(), memsrc.DefaultRecallIndexOptions())
 		if idx != nil {
-			a.recallIndex.Store(idx)
+			a.storeRecallIndex(idx, snapSeq, deltaGen, memGen)
 		}
 	}
 	if idx == nil {
@@ -1612,6 +1735,9 @@ func (a *app) memoryPageCtx(ctx context.Context, p memsrc.Params) (memsrc.Result
 		} else {
 			p.SelfCardSurface = surface
 		}
+	}
+	if p.ExitQuarantine == nil {
+		p.ExitQuarantine = a.currentExitQuarantine()
 	}
 	res, counts, err := memsrc.HubPageWithContext(ctx, eff, snap.Profile, extras, p)
 	if err == nil && active && counts.WireAudit != nil {

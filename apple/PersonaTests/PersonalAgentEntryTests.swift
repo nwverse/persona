@@ -292,6 +292,127 @@ import Testing
         #expect(hub.sent("GET", "/api/v1/agents/sessions").last?.query["since"] == nil)
     }
 
+    private func botRow(
+        _ id: String,
+        source: String,
+        machineID: String = "studio",
+        sessionID: String? = "s-home",
+        rank: Int64 = 1_800_000_000_000
+    ) -> String {
+        let sessionField = sessionID.map { #","sessionId":"\#($0)""# } ?? ""
+        return #"{"id":"\#(id)","source":"\#(source)","sessionKey":"endpoint","provider":"bot","title":"Research bot","canSend":true,"unreadCount":0,"rankTimeMs":\#(rank),"bot":{"machineId":"\#(machineID)"\#(sessionField),"status":"idle","needsYou":0}}"#
+    }
+
+    @Test func botChatsStayEmptyUntilLoadedAndTrackDeltaAdditionsRemovalsAndHomeChanges() async throws {
+        let hub = FakeHub()
+        let sync = PersonalAgentSync()
+        let clock = TestClock()
+        let entry = PersonalAgentEntryModel(sync: sync, clock: { clock.now })
+        let api: APIClient = {
+            var client = hub.client
+            client.group = "work"
+            return client
+        }()
+
+        hub.on("GET", "/api/v1/agents", json: """
+        {"sources":[
+          {"source":"bot_orca-1","enabled":true,"providers":[{"provider":"bot"}],"accounts":[{"accountId":"orca-1","provider":"bot"}]},
+          {"source":"bot_orca-2","enabled":true,"providers":[{"provider":"bot"}],"accounts":[{"accountId":"orca-2","provider":"bot"}]},
+          {"source":"bot_disabled","enabled":false,"providers":[{"provider":"bot"}],"accounts":[{"accountId":"d","provider":"bot"}]}
+        ]}
+        """)
+
+        var deltaBody = ""
+        hub.on("GET", "/api/v1/agents/sessions") { req in
+            if req.query["since"] == nil {
+                // Before the sessions read returns, botChats must still be empty so nothing flickers.
+                #expect(entry.botChats(for: api).isEmpty)
+                let body = """
+                {"sessions":[
+                  \(self.botRow("bot_orca-1:endpoint", source: "bot_orca-1", machineID: "studio", sessionID: "home-1")),
+                  \(self.botRow("bot_orca-2:endpoint", source: "bot_orca-2", machineID: "studio", sessionID: nil)),
+                  \(self.botRow("bot_disabled:endpoint", source: "bot_disabled", machineID: "studio", sessionID: "home-disabled"))
+                ],"remove":[],"has_more":false,"revision":"r1","total":3}
+                """
+                return Data(body.utf8)
+            }
+            return Data(deltaBody.utf8)
+        }
+
+        let watch = Task { await entry.watch(api) }
+        defer { watch.cancel() }
+        let home1 = SessionKey(group: "work", machineID: "studio", sessionID: "home-1")
+        try await wait { entry.botChats(for: api) == [home1] }
+        #expect(entry.isAvailable(for: api))
+        #expect(entry.botChats(for: hub.client).isEmpty, "another hub group reads empty")
+        #expect(entry.botChats(for: nil).isEmpty)
+        // Single-page list makes no extra provider=bot fetch.
+        #expect(hub.sent("GET", "/api/v1/agents/sessions").allSatisfy { $0.query["provider"] == nil })
+
+        // Bot 1 rotates to a new Home Chat and Bot 2 opens its first Home Chat via incremental delta.
+        clock.advance(by: .seconds(5))
+        let home1Next = SessionKey(group: "work", machineID: "studio", sessionID: "home-1b")
+        let home2 = SessionKey(group: "work", machineID: "studio", sessionID: "home-2")
+        deltaBody = """
+        {"sessions":[
+          \(botRow("bot_orca-1:endpoint", source: "bot_orca-1", machineID: "studio", sessionID: "home-1b")),
+          \(botRow("bot_orca-2:endpoint", source: "bot_orca-2", machineID: "studio", sessionID: "home-2"))
+        ],"remove":[],"has_more":false,"revision":"r2","total":3}
+        """
+        sync.received(["bot_orca-1:endpoint", "bot_orca-2:endpoint"])
+        try await wait { entry.botChats(for: api) == [home1Next, home2] }
+
+        // User removes Bot 1 from Bots: its Home Chat immediately leaves botChats so it reappears in Agents.
+        clock.advance(by: .seconds(5))
+        deltaBody = #"{"sessions":[],"remove":["bot_orca-1:endpoint"],"has_more":false,"revision":"r3","total":2}"#
+        sync.received(["bot_orca-1:endpoint"])
+        try await wait { entry.botChats(for: api) == [home2] }
+
+        // Error clears botChats along with availability so nothing becomes unreachable.
+        hub.on("GET", "/api/v1/agents/sessions") { _ in throw APIError(status: 502, message: "Unavailable") }
+        await entry.refresh(api)
+        #expect(!entry.isAvailable(for: api))
+        #expect(entry.botChats(for: api).isEmpty)
+    }
+
+    @Test func multiPageListWithBotSourceFetchesProviderBotPagesWhileNonBotSkipsThem() async throws {
+        let hub = FakeHub()
+        let entry = PersonalAgentEntryModel()
+        hub.on("GET", "/api/v1/agents", json: """
+        {"sources":[
+          {"source":"bridge","enabled":true,"accounts":[{"accountId":"example","provider":"muse"}]},
+          {"source":"bot_orca-1","enabled":true,"providers":[{"provider":"bot"}],"accounts":[{"accountId":"orca-1","provider":"bot"}]}
+        ]}
+        """)
+        hub.on("GET", "/api/v1/agents/sessions") { req in
+            if req.query["provider"] == "bot" {
+                let body = """
+                {"sessions":[\(self.botRow("bot_orca-1:endpoint", source: "bot_orca-1", machineID: "studio", sessionID: "home-p2"))],
+                 "has_more":false,"revision":"r1","total":1}
+                """
+                return Data(body.utf8)
+            }
+            let body = #"{"sessions":[\#(self.row("bridge:1"))],"has_more":true,"next_cursor":"c1","revision":"r1","total":60}"#
+            return Data(body.utf8)
+        }
+
+        await entry.refresh(hub.client)
+        #expect(entry.isAvailable(for: hub.client))
+        #expect(entry.botChats(for: hub.client) == [SessionKey(machineID: "studio", sessionID: "home-p2")])
+        #expect(hub.sent("GET", "/api/v1/agents/sessions").filter { $0.query["provider"] == "bot" }.count == 1)
+
+        // Without any configured bot source, a multi-page list sends zero provider=bot requests.
+        let nonBotHub = FakeHub()
+        let nonBotEntry = PersonalAgentEntryModel()
+        sources(nonBotHub)
+        nonBotHub.on("GET", "/api/v1/agents/sessions",
+                     json: #"{"sessions":[\#(row("bridge:1"))],"has_more":true,"next_cursor":"c1","revision":"r1","total":60}"#)
+        await nonBotEntry.refresh(nonBotHub.client)
+        #expect(nonBotEntry.isAvailable(for: nonBotHub.client))
+        #expect(nonBotEntry.botChats(for: nonBotHub.client).isEmpty)
+        #expect(nonBotHub.sent("GET", "/api/v1/agents/sessions").filter { $0.query["provider"] == "bot" }.isEmpty)
+    }
+
     private func wait(_ condition: () -> Bool) async throws {
         let deadline = ContinuousClock.now.advanced(by: .seconds(3))
         while !condition(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }

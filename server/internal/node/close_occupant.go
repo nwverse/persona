@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -73,7 +74,7 @@ func (l keptPaneLook) same(id string) bool {
 // session in it that the engine does not show, a restore that failed, no tab or workspace, an unknown folder, a pane
 // marked as another session's) is the plain terminal_changed refusal.
 func (n *Node) lookKeptHerdrPane(ctx context.Context, hh *herdrHost, target herdrRoute, id, pane string, st sessionState) (keptPaneLook, error) {
-	busy := terminalChangedRefusal
+	busy := orca.TerminalChangedRefusal
 	// Host.Snapshot can reuse a disconnected named session's cached layout. Read the selected server directly,
 	// including when proving absence.
 	snap, err := target.Client().Snapshot(ctx)
@@ -281,7 +282,7 @@ func (n *Node) confirmOccupiedHerdrPane(ctx context.Context, hh *herdrHost, targ
 		return false, false, err
 	}
 	if !ok {
-		return false, false, terminalChangedRefusal()
+		return false, false, orca.TerminalChangedRefusal()
 	}
 	token := o.token(id)
 	if closeTerminalToken(ctx) != token {
@@ -296,14 +297,14 @@ func (n *Node) confirmOccupiedHerdrPane(ctx context.Context, hh *herdrHost, targ
 		return false, true, nil
 	}
 	if again.same(id) {
-		return false, false, terminalChangedRefusal() // this conversation came back: the ordinary close, on the next try
+		return false, false, orca.TerminalChangedRefusal() // this conversation came back: the ordinary close, on the next try
 	}
 	now, ok, err := n.describeOccupant(ctx, hh, target, id, again)
 	if err != nil {
 		return false, false, err
 	}
 	if !ok {
-		return false, false, terminalChangedRefusal()
+		return false, false, orca.TerminalChangedRefusal()
 	}
 	if !again.foreign && now.kind == occupantShell {
 		return false, false, nil // the program ended: the Agent's own idle shell, which its close closes anyway

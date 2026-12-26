@@ -113,8 +113,8 @@ func TestRefreshSettledReplyProjectionRepushesToSubscriber(t *testing.T) {
 	h.devices.assign = map[string]string{"box": assistantwire.AssistantID}
 	key := [2]string{"box", "s1"}
 	c := &client{out: make(chan []byte, 4), subs: map[[2]string]bool{key: true}}
-	h.clients[c] = struct{}{}
 	h.mu.Lock()
+	h.clients[c] = struct{}{}
 	h.audienceLocked().subscribe(c, key)
 	h.mu.Unlock()
 

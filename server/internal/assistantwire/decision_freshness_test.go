@@ -35,3 +35,30 @@ func TestDecisionFreshness(t *testing.T) {
 		})
 	}
 }
+
+func TestDecisionFreshnessNextChange(t *testing.T) {
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name    string
+		state   OverviewLifecycleState
+		expires time.Time
+		since   time.Time
+		waiting bool
+		want    time.Time
+	}{
+		{"needs recheck 48h boundary", OverviewLifecycleNeedsRecheck, time.Time{}, now.Add(-47 * time.Hour), true, now.Add(time.Hour)},
+		{"needs recheck already past 48h", OverviewLifecycleNeedsRecheck, time.Time{}, now.Add(-49 * time.Hour), true, now.Add(-49*time.Hour + 7*24*time.Hour)},
+		{"active seven day boundary", OverviewLifecycleActive, time.Time{}, now.Add(-6 * 24 * time.Hour), true, now.Add(24 * time.Hour)},
+		{"expires sooner", OverviewLifecycleActive, now.Add(30 * time.Minute), now.Add(-6 * 24 * time.Hour), true, now.Add(30 * time.Minute)},
+		{"terminal state never changes", OverviewLifecycleExpired, time.Time{}, now.Add(-time.Hour), true, time.Time{}},
+		{"not waiting", OverviewLifecycleNeedsRecheck, time.Time{}, now.Add(-47 * time.Hour), false, time.Time{}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := DecisionFreshnessNextChange(tc.state, tc.expires, tc.since, now, tc.waiting)
+			if !got.Equal(tc.want) {
+				t.Fatalf("DecisionFreshnessNextChange = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

@@ -521,10 +521,26 @@ struct InteractionPanel: View {
     private var answerLocked: Bool { delivery?.blocksAnswer == true }
     /// A request only another app takes the answer to (`terminal_only: true` with `answer_in: "orca"`, #41220):
     /// drawn with its read-only body (`CardToReadForm`) and zero answer buttons.
-    private var isCardToRead: Bool { interaction.readInApp != nil }
+    private var isCardToRead: Bool { interaction.codexSourceBlock?.isAnswerInApp == true }
     /// Locked against answering from here: either caller-locked (`!card.enabled`) or card-level blocked
     /// (`terminal_only`, `question_source_unavailable`).
     private var isLocked: Bool { locked || interaction.codexSourceBlock != nil }
+    /// Whether this card's active form separates reading controls (full plan, full command, diffs, Details, report
+    /// expansion, isolated preview, question paging, View Terminal) from its answer controls and enforces `cardLocked`
+    /// on every answer control itself. Every other form (`ElicitationForm`, `PermissionInputForm`, `SecretRunForm`,
+    /// `SecretHandoffForm`) is disabled whole when `isLocked` is true (fail-closed, #42000) while the panel header and
+    /// outer scroll area stay usable.
+    private var separatesReadingFromAnswering: Bool {
+        switch interaction.kind {
+        case .question, .plan, .screen:
+            return true
+        case .permission:
+            return interaction.agentName != nil
+                || (!interaction.isSecretRun && !interaction.isSecretHandoff && !interaction.requiresFieldInput)
+        case .elicitation:
+            return false
+        }
+    }
     /// What the hub declares beside the card's answer, else the app's own rules (`CardActions`).
     private var actions: CardActions.AgentCard { CardActions.agentCard(interaction, localOnly: localOnly) }
     /// Hand back where it is drawn under the body: every card but a question (whose header has it) and a form this app
@@ -630,6 +646,7 @@ struct InteractionPanel: View {
                 RuleSuggestionLine(suggestion: interaction.suggestion,
                                    card: .interaction(uid: interaction.uid, manager: interaction.manager),
                                    group: interaction.group, height: $suggestionHeight)
+                    .disabled(isLocked || !model.canActOnCard(interaction))
             }
             .padding(.top, headerAway || collapsed ? 0 : Theme.Space.m)
             .frame(height: collapsed ? 0 : nil, alignment: .top)
@@ -762,7 +779,7 @@ struct InteractionPanel: View {
 
     /// Hand back: the card is answered on the computer instead (`.dismissed`).
     private func handBack() {
-        guard !handingBack else { return }
+        guard !isLocked, !isCardToRead, !handingBack else { return }
         Haptics.tap()
         handingBack = true
         Task {
@@ -813,7 +830,9 @@ struct InteractionPanel: View {
             // Why a card that came up from its supervisors is the user's (`Delegate.reason`, #38697): approvals, plans and
             // terminal dialogs say it too, as a question's own form does (QuestionForm).
             if interaction.kind != .question, interaction.delegate != nil { DelegateNotes(interaction: interaction) }
-            answerForm.environment(\.cardLocked, isLocked).disabled(answerLocked)
+            answerForm
+                .environment(\.cardLocked, isLocked)
+                .disabled(answerLocked || (isLocked && !separatesReadingFromAnswering))
         }
     }
 
@@ -843,7 +862,7 @@ struct InteractionPanel: View {
                 return title
             }
             if isCardToRead {
-                return ReadQuestions.parse(interaction.questions).first?.question ?? interaction.questions?.first?.question ?? ""
+                return ReadQuestions.parse(interaction).first?.question ?? interaction.questions?.first?.question ?? ""
             }
             return interaction.questions?.first?.question ?? ""
         case .plan: return PlanText.title(interaction.plan ?? "")
@@ -857,7 +876,7 @@ struct InteractionPanel: View {
     /// card is (#5266).
     private var panelTitle: String {
         if interaction.heldMessage != nil { return HeldMessage.kicker } // a held message (#25971): the web's kicker
-        if isCardToRead, interaction.kind == .question, ReadQuestions.isMulti(interaction.questions) {
+        if isCardToRead, interaction.kind == .question, ReadQuestions.isMulti(interaction) {
             return String(localized: "The Agent Has Several Questions")
         }
         if interaction.kind == .screen, let d = interaction.screenDialog {
@@ -1015,12 +1034,14 @@ struct QuestionForm: View {
             .frame(height: contentCap)
             if let failure, !isSending {
                 AnswerFailureRow(message: failure) { retry() }
+                    .disabled(cardLocked)
                     .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { failureHeight = $0 }
             }
             if showsReviewFooter {
                 ScreenReviewFooter(rows: QuestionSteps.rows(questions, answers: shownAnswers), sending: isSending ? "submit" : nil,
                                    back: { withAnimation(Theme.Motion.standard) { reviewing = false } }, submit: { send() }, answer: nil,
                                    skip: canSkip && !skipInHeader ? { skip() } : nil)
+                    .disabled(cardLocked)
                     .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { footerHeight = $0 }
             } else if showsFooter {
                 footer.onGeometryChange(for: CGFloat.self) { $0.size.height } action: { footerHeight = $0 }
@@ -1200,7 +1221,7 @@ struct QuestionForm: View {
         .padding(.vertical, Theme.Space.m)
         .contentShape(.rect)
         .onTapGesture {
-            guard !writing, !answerLocked else { return }
+            guard !writing, !answerLocked, !cardLocked else { return }
             withAnimation(Theme.Motion.standard) { writing = true }
             otherFocused = true
         }
@@ -1340,7 +1361,7 @@ struct QuestionForm: View {
     }
 
     private func send() {
-        guard !isSending, !answerLocked else { return } // a second tap sends nothing
+        guard !cardLocked, !isSending, !answerLocked else { return } // a second tap sends nothing
         var answers: [String: String] = [:]
         for q in questions { answers[q.question] = answer(q) }
         let resolution = Resolution(answers: answers)
@@ -1372,7 +1393,7 @@ struct QuestionForm: View {
 
     /// The same answer again, with the op id it had (the picks and text are still here).
     private func retry() {
-        guard !isSending else { return }
+        guard !cardLocked, !isSending else { return }
         sending = true
         Task {
             await model.retryAnswer(interaction)
@@ -1436,7 +1457,6 @@ struct AnswerFailureRow: View {
 
 struct PlanForm: View {
     @Environment(AppModel.self) private var model
-    @Environment(\.cardLocked) private var cardLocked
     var interaction: Interaction
     @Binding var showFull: Bool
     @State private var feedback = ""
@@ -1456,7 +1476,7 @@ struct PlanForm: View {
         CardForm {
             CardPlan(plan: interaction.plan ?? "") { showFull = true }
         } answers: {
-            answers.disabled(cardLocked)
+            answers
         }
         .sheet(isPresented: $showFull) { PlanTextSheet(plan: interaction.plan ?? "") { showFull = false } }
     }
@@ -1742,7 +1762,6 @@ struct UnconfirmedReadNote: View {
 
 struct PermissionForm: View {
     @Environment(AppModel.self) private var model
-    @Environment(\.cardLocked) private var cardLocked
     var interaction: Interaction
 
     var body: some View {
@@ -1775,7 +1794,7 @@ struct PermissionForm: View {
                 CardCode(text: interaction.permissionSubject ?? "", title: tool, id: "permission-command")
             }
         } answers: {
-            answers.disabled(cardLocked)
+            answers
         }
     }
 
@@ -1824,7 +1843,6 @@ struct PermissionForm: View {
 /// stops the turn and goes to the agent as its next message.
 struct AgentPermissionForm: View {
     @Environment(AppModel.self) private var model
-    @Environment(\.cardLocked) private var cardLocked
     var interaction: Interaction
     @State private var explaining = false
     @State private var why = ""
@@ -1867,7 +1885,7 @@ struct AgentPermissionForm: View {
                 CardCode(text: interaction.permissionSubject ?? "", title: tool, id: "permission-command")
             }
         } answers: {
-            answers.disabled(cardLocked)
+            answers
         }
     }
 
@@ -2109,9 +2127,10 @@ struct ScreenForm: View {
             }
         } answers: {
             if !reviewing {
-                if pinned { choices(d, step: step).disabled(cardLocked) }
-                footer(d, stepping: stepping, step: step, moving: moving).disabled(cardLocked)
+                if pinned { choices(d, step: step) }
+                footer(d, stepping: stepping, step: step, moving: moving)
             }
+        } bar: {
             ScreenOtherWaysBar(dialog: d, stepping: stepping, showCancel: holding == nil, locked: cardLocked, showTerminal: terminalShown) { opt in
                 send(opt.key, answer(opt))
             }
@@ -2472,6 +2491,7 @@ struct ScreenForm: View {
     }
 
     private func send(_ key: String, _ r: Resolution) {
+        guard !cardLocked else { return }
         Haptics.tap()
         sending = key
         Task {
@@ -2482,6 +2502,7 @@ struct ScreenForm: View {
 
     /// An answer or a key in a dialog of several questions (`AppModel.answerScreen`).
     private func sendStep(_ key: String, _ r: Resolution, answer: String?, move: Int = 1, waits: Bool = true) {
+        guard !cardLocked else { return }
         Haptics.tap()
         sending = key
         Task {
@@ -2491,6 +2512,7 @@ struct ScreenForm: View {
     }
 
     private func walk(to step: Int) {
+        guard !cardLocked else { return }
         Haptics.tap()
         sending = "walk"
         Task {
@@ -2685,7 +2707,7 @@ extension Interaction {
 /// surface), the panel's width, no × (the panel has its menu) and no Start over (the panel goes once answered).
 extension ApprovalCardOptions {
     static func panel(sending: Bool = false, autoAdvance: Bool = true, maxHeight: CGFloat? = nil,
-                      rejectsDraggedPicks: Bool = false) -> ApprovalCardOptions {
+                      rejectsDraggedPicks: Bool = false, locksAnswers: Bool = false) -> ApprovalCardOptions {
         var o = ApprovalCardOptions()
         o.drawsSurface = false
         o.maxWidth = nil
@@ -2695,6 +2717,7 @@ extension ApprovalCardOptions {
         o.allowsStartOver = false
         o.autoAdvance = autoAdvance
         o.isSending = sending
+        o.locksAnswers = locksAnswers
         return o
     }
 }
@@ -2726,7 +2749,7 @@ struct BUIQuestionForm: View {
     private var answerLocked: Bool { interaction.answerDeliveryState?.blocksAnswer == true }
     private var failure: String? { answerLocked ? nil : model.answerFailure(interaction.uid) }
     private var cardOptions: ApprovalCardOptions {
-        var options = ApprovalCardOptions.panel(sending: isSending, maxHeight: cardCap, rejectsDraggedPicks: true)
+        var options = ApprovalCardOptions.panel(sending: isSending, maxHeight: cardCap, rejectsDraggedPicks: true, locksAnswers: cardLocked)
         options.keepsQuestions = interaction.canQueueAnswer == true || interaction.answerDeliveryState != nil
         return options
     }
@@ -2749,9 +2772,11 @@ struct BUIQuestionForm: View {
             card
             if let failure, !isSending {
                 AnswerFailureRow(message: failure) {
+                    guard !cardLocked else { return }
                     sending = true
                     Task { await model.retryAnswer(interaction); sending = false }
                 }
+                .disabled(cardLocked)
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { failureHeight = $0 }
             }
         }
@@ -2792,6 +2817,7 @@ struct BUIQuestionForm: View {
                                    back: { reopen(at: questions.count - 1) }, submit: { send(held) },
                                    answer: { (row: ScreenReviewRow) in reopen(at: row.index) },
                                    skip: canSkip ? { skip(kept) } : nil)
+                    .disabled(cardLocked)
                     .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { reviewFooterHeight = $0 }
             }
         } else {
@@ -2841,7 +2867,7 @@ struct BUIQuestionForm: View {
     }
 
     private func send(_ answers: ApprovalAnswers) {
-        guard !isSending, !answerLocked else { return } // a second tap sends nothing
+        guard !cardLocked, !isSending, !answerLocked else { return } // a second tap sends nothing
         let resolution = Resolution(answers: Self.answers(answers, questions))
         // Answers held for the review while the Agent could answer, sent after it stopped: only put-off answers go
         // (#6839); back to the questions, whose other choices are now off.
@@ -2943,7 +2969,7 @@ struct BUIPlanForm: View {
                                                   allowsCustom: !cardLocked,
                                                   customPlaceholder: String(localized: "Send back with what to change…"))],
                      skipLabel: nil, sendLabel: String(localized: "Send"), sentMessage: String(localized: "Sent"),
-                     options: .panel(maxHeight: formCap.isFinite && formCap > 0 ? formCap : nil)) { answers in
+                     options: .panel(maxHeight: formCap.isFinite && formCap > 0 ? formCap : nil, locksAnswers: cardLocked)) { answers in
             guard !cardLocked else { return }
             Haptics.tap()
             Task { await model.resolve(interaction, Self.resolution(answers, recordedMode: interaction.recordedPlanThen)) }
@@ -3024,7 +3050,7 @@ struct BUIPermissionForm: View {
                                                   customPlaceholder: String(localized: "Deny and explain why…"))],
                      skipLabel: nil, sendLabel: String(localized: "Send"), sentMessage: String(localized: "Sent"),
                      // Capped, the card scrolls what it asks over Send, which stays in view (#6605).
-                     options: .panel(maxHeight: formCap.isFinite && formCap > 0 ? formCap : nil)) { answers in
+                     options: .panel(maxHeight: formCap.isFinite && formCap > 0 ? formCap : nil, locksAnswers: cardLocked)) { answers in
             guard !cardLocked else { return }
             Haptics.tap()
             Task { await model.resolve(interaction, Self.resolution(answers, choices: choices, interaction: interaction)) }
@@ -3146,7 +3172,7 @@ struct BUIScreenForm: View {
         return VStack(alignment: .leading, spacing: Theme.Space.m) {
             if !d.steps.isEmpty { BUIScreenSteps(steps: d.steps, current: step) }
             if stepping, d.review || holding != nil {
-                review(d, moving: moving)
+                review(d, moving: moving).disabled(cardLocked)
             } else {
                 card(d, choices: choices, typing: typing, shown: shown, stepping: stepping, step: step)
                 if moving {
@@ -3186,7 +3212,7 @@ struct BUIScreenForm: View {
                 sendLabel: d.multi ? (d.submit == "Next" ? String(localized: "Next [Interaction Views f82c68]") : String(localized: "Submit"))
                     : stepping ? String(localized: "Next [Interaction Views f82c68]") : String(localized: "Send"),
                 sentMessage: String(localized: "Sent"),
-                options: .panel(sending: sending != nil)
+                options: .panel(sending: sending != nil, locksAnswers: cardLocked)
             ) { answers in
                 guard !cardLocked else { return }
                 let text = (answers.custom[0] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -3275,6 +3301,7 @@ struct BUIScreenForm: View {
     }
 
     private func send(_ key: String, _ r: Resolution) {
+        guard !cardLocked else { return }
         Haptics.tap()
         sending = key
         Task {
@@ -3285,6 +3312,7 @@ struct BUIScreenForm: View {
 
     /// An answer or a key in a dialog of several questions (`AppModel.answerScreen`).
     private func sendStep(_ key: String, _ r: Resolution, answer: String?, move: Int = 1, waits: Bool = true) {
+        guard !cardLocked else { return }
         Haptics.tap()
         sending = key
         Task {
@@ -3294,6 +3322,7 @@ struct BUIScreenForm: View {
     }
 
     private func walk(to step: Int) {
+        guard !cardLocked else { return }
         Haptics.tap()
         sending = "walk"
         Task {

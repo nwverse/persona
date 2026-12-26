@@ -63,9 +63,9 @@ func TestRapidParkedSessionsReconcileHeld(t *testing.T) {
 			if !ok {
 				t.Fatalf("missing parked session %s", sid)
 			}
-			if gotJob.SessionID() != wantJob.SessionID() || gotJob.Name() != wantJob.Name() {
+			if gotJob.sessionID != wantJob.sessionID || gotJob.name != wantJob.name {
 				t.Fatalf("job for %s = (%q,%q), want (%q,%q)",
-					sid, gotJob.SessionID(), gotJob.Name(), wantJob.SessionID(), wantJob.Name())
+					sid, gotJob.sessionID, gotJob.name, wantJob.sessionID, wantJob.name)
 			}
 		}
 
@@ -89,8 +89,8 @@ func TestRapidComputerWaitFlagHandoff(t *testing.T) {
 		if flag == nil {
 			t.Fatal("WithComputerWait returned a nil flag")
 		}
-		if v := ctx.Value(ComputerWaitKey{}); v == nil {
-			t.Fatal("derived context carries no ComputerWaitKey")
+		if v := ctx.Value(computerWaitKey{}); v == nil {
+			t.Fatal("derived context carries no computerWaitKey")
 		}
 		if *flag {
 			t.Fatal("flag starts true")

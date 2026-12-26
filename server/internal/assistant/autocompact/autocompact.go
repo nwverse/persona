@@ -62,21 +62,22 @@ func (h bookHost) Logf(format string, args ...any) {
 }
 
 // NoteInput records that new input was accepted for (machine, sid) so a settled idle check
-// racing an in-flight user or relayed send does not interrupt it.
+// racing an in-flight user or relayed send does not interrupt it. It reads nothing, neither the settings nor the
+// store, so a send never waits on them here: it notes every conversation, and whether automatic compaction tracks one
+// is decided when compaction is considered (tryMainAutoCompact, BeforeRelay). The book keeps the notes of untracked
+// conversations from pushing out tracked ones (maincompact.Book.evictIdleLocked).
 func (c *Component) NoteInput(machine, sid string) {
 	if machine == "" || sid == "" {
-		return
-	}
-	if c.host.Settings(context.Background()).role(machine, sid) == "" {
 		return
 	}
 	c.book.NoteInput(maincompact.NewRef(machine, sid))
 }
 
-// NoteTurnEnded records that a tracked conversation's turn finished so settled and delayed-export
-// idle checks know when the turn ended.
-func (c *Component) NoteTurnEnded(ctx context.Context, machine, sid string) {
-	if c.host.Settings(ctx).role(machine, sid) == "" {
+// NoteTurnEnded records that a conversation's turn finished so settled and delayed-export idle checks know when the
+// turn ended. Like NoteInput it reads nothing and notes every conversation, so one that automatic compaction starts
+// tracking later is not held back by an input whose turn end went unnoted.
+func (c *Component) NoteTurnEnded(_ context.Context, machine, sid string) {
+	if machine == "" || sid == "" {
 		return
 	}
 	c.book.NoteTurnEnded(maincompact.NewRef(machine, sid))

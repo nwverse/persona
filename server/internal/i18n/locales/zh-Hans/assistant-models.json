@@ -159,6 +159,7 @@
   "err_not_api": "不是 API 供应商",
   "err_api_protocol": "不支持这个 API 协议",
   "err_tier_alias_unresolved": "“{model}”是 Claude Code 的别名，{provider} 没有给这个别名指定模型。请改选一个具体模型，或在 {provider} 里填上这个别名的模型。",
+  "err_codex_default_model_unavailable": "「{launcher}」未配置默认模型，且目录中没有可用模型。请刷新模型目录、配置默认模型，或显式指定一个模型。",
   "err_family_alias_invalid": "“{model}”不是有效的模型族别名。请使用 family:<name>，并可加上 :min-context.<tokens> 和 :effort.<level> 条件。",
   "err_family_alias_unresolved": "{provider} 当前列出的模型中没有符合“{model}”的项。请同步供应商目录、放宽条件，或改选具体模型。",
   "err_provider_type": "供应商要是字符串或 null",

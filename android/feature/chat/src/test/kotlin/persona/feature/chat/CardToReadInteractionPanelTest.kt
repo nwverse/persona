@@ -23,6 +23,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 import persona.core.contracts.DialogOption
 import persona.core.contracts.Interaction
 import persona.core.contracts.Question
@@ -189,6 +190,28 @@ class CardToReadInteractionPanelTest {
         return sent
     }
 
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Test fun commandPreviewUsesItsActualWrappingOnANarrowPhone() {
+        // The narrow card needs more than four lines for this command even though it has fewer than 144 characters.
+        val command = "git diff --stat -- " + "project/src/".repeat(7) + "index.kt"
+        val request = orcaPermission.copy(toolInput = buildJsonObject { put("command", command) })
+        rule.setContent {
+            PersonaTheme(reduceMotion = true) {
+                Column(Modifier.width(208.dp)) { CardToReadPermissionBody(request, full = false) }
+            }
+        }
+        val code = rule.onNodeWithTag("card-to-read-command")
+        val toggle = rule.onNodeWithTag("card-to-read-command-toggle")
+        rule.waitForIdle()
+        val collapsed = code.fetchSemanticsNode().size.height
+        toggle.performClick()
+        rule.waitForIdle()
+        assertTrue(code.fetchSemanticsNode().size.height > collapsed)
+        toggle.performClick()
+        rule.waitForIdle()
+        assertEquals(collapsed, code.fetchSemanticsNode().size.height)
+    }
+
     @Test fun orcaPermissionCardIsReadOnlyWithExpandableCommandInputAndStop() {
         var stopped = 0
         val sent = show(
@@ -200,7 +223,7 @@ class CardToReadInteractionPanelTest {
         // Single clean where-to-answer line; no duplicate blockedReason; no answer controls or close button.
         rule.onNodeWithTag("interaction-card-to-read").assertExists()
         rule.onNodeWithText(
-            "This version of Orca takes the answer only in Orca itself, on the computer or in its phone app.",
+            "Only Orca can accept this answer. Open Orca on your computer or phone.",
             useUnmergedTree = true,
         ).assertExists()
         rule.onAllNodesWithText("This session can't be approved on the phone.").assertCountEquals(0)
@@ -302,7 +325,7 @@ class CardToReadInteractionPanelTest {
         show(flattenedThreeQuestions, onStop = {})
         rule.onNodeWithText("Agent 有几个问题").assertExists()
         rule.onNodeWithText(
-            "这个版本的 Orca 只接受在 Orca 里回答：请在电脑上的 Orca 或它的手机 App 里回答。",
+            "这条请求只能在 Orca 里回答。请打开电脑版或手机版 Orca。",
             useUnmergedTree = true,
         ).assertExists()
         rule.onNodeWithText("停止").assertExists()
@@ -313,7 +336,7 @@ class CardToReadInteractionPanelTest {
         show(flattenedThreeQuestions, onStop = {})
         rule.onNodeWithText("エージェントからいくつか質問があります").assertExists()
         rule.onNodeWithText(
-            "このバージョンの Orca では、回答できるのは Orca だけです。コンピューターの Orca か、そのスマートフォンアプリで回答してください。",
+            "このリクエストには Orca でのみ回答できます。パソコンかスマートフォンで Orca を開いてください。",
             useUnmergedTree = true,
         ).assertExists()
         rule.onNodeWithText("停止").assertExists()

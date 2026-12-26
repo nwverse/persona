@@ -17,6 +17,7 @@
   "reason_model_unlisted": "渠道「{channel}」的清单里没有 {model}，会原样透传，能否使用要到运行时才知道。",
   "reason_machine_offline": "{machine} 现在离线，等它上线后才能运行。",
   "reason_readiness_unknown": "还不知道 {machine} 上装了什么，等它下次同步后才能确认。",
+  "err_opt_in_unread": "没读到设置，这次没改，请再试。",
   "err_role": "更改渠道需要完整权限。",
   "err_alias_read_only": "「{launcher}」是渠道「{channel}」的别名，请在渠道里修改或删除它。",
   "err_channel_revision": "渠道配置刚被别处改过，请刷新后再试。",

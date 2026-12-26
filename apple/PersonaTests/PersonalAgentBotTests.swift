@@ -310,7 +310,7 @@ import PersonaWire
         let longBody = longLines.joined(separator: "\n")
         let encodedLong = "\"" + longLines.joined(separator: "\\n") + "\""
         let longCall = try onlyStep("{\"type\":\"tool-call\",\"name\":\"Prompt\",\"input\":{\"prompt\":\(encodedLong)}}")
-        #expect(longCall.preview.count <= PersonalAgentStep.previewLimit + 1 && longCall.preview.hasSuffix("…"))
+        #expect(longCall.preview.count <= PersonalAgentStep.previewLimit + 1 && longCall.preview.hasPrefix("line-0"))
         #expect(!longCall.preview.contains("\n"))
         #expect(longCall.fields == [.init(name: "prompt", value: longBody)])
 
@@ -489,7 +489,8 @@ import PersonaWire
                     }
                     let advance = rng.int(in: 1 ... min(5, total - 1 - tailEnd))
                     tailEnd += advance
-                    let pageSize = rng.int(in: 1 ... min(12, tailEnd - olderCursor + 1))
+                    // The newest page reaches back to what is loaded: a page that did not would leave a gap, here as in the app.
+                    let pageSize = rng.int(in: advance ... max(advance, min(12, tailEnd - olderCursor + 1)))
                     let pageStart = max(olderCursor, tailEnd - pageSize + 1)
                     let latestPage = Array(full[pageStart ... tailEnd])
                     let nextExpected = referenceApplyLatest(expected, latestPage)

@@ -1960,6 +1960,13 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
     var hiddenByDirectory: Bool? = nil
     /// Conversation-dispatched Agent hidden from the Agents list while remaining under its owning conversation (#40686).
     var hiddenInAgents: Bool? = nil
+    /// Orca bot ownership for a bot's chat (`bot`, #42034): id, name and whether this is the bot's open Home Chat.
+    /// Absent for every other session and from older hubs.
+    var bot: SessionBot? = nil
+    /// A session belonging to an Orca bot (`Session.bot`, #42034).
+    nonisolated var isBot: Bool { bot != nil }
+    /// A bot's open Home Chat (`Session.bot?.home == true`, #42034).
+    nonisolated var isBotHome: Bool { bot?.home == true }
     /// The assistant's space it belongs to (the hub's `space`, docs/assistant/health.md): `healthSpace` for a health conversation,
     /// nil for the assistant's own. Not a host's space (`spaceKind` / `spaceID` are herdr's and Orca's).
     var assistantSpace: String? = nil
@@ -2604,6 +2611,7 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
         case pendingEffort = "pending_effort", effortChangeFailed = "effort_change_failed"
         case hiddenByDirectory = "hidden_by_directory"
         case hiddenInAgents = "hidden_in_agents"
+        case bot
         case serviceTier = "service_tier", serviceTiers = "service_tiers"
         case modelPick = "model_pick"
         case pendingSwitch = "pending_switch", engineHistory = "engine_history"
@@ -2726,6 +2734,8 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
         pendingInput = try? c.decodeIfPresent(Bool.self, forKey: .pendingInput)
         hiddenByDirectory = try c.decodeIfPresent(Bool.self, forKey: .hiddenByDirectory)
         hiddenInAgents = try c.decodeIfPresent(Bool.self, forKey: .hiddenInAgents)
+        // A bot's identity (#42034): missing, null or unreadable values read as none and never drop the session.
+        bot = (try? c.decodeIfPresent(SessionBot.self, forKey: .bot)).flatMap { $0 }
         assistantSpace = try c.decodeIfPresent(String.self, forKey: .assistantSpace).flatMap { $0.isEmpty ? nil : $0 }
         spaceKind = try c.decodeIfPresent(String.self, forKey: .spaceKind)
         host = try c.decodeIfPresent(String.self, forKey: .host)
@@ -2811,6 +2821,51 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
     /// A text key a newer hub added: another type reads as none, and so does an empty one.
     private static func lenientText(_ c: KeyedDecodingContainer<CodingKeys>, _ key: CodingKeys) -> String? {
         (try? c.decodeIfPresent(String.self, forKey: key)).flatMap { $0 }.flatMap { $0.isEmpty ? nil : $0 }
+    }
+}
+
+/// What Orca bot an Agent session belongs to (`Session.bot`, #42034): Orca's bot id, its name, and whether this
+/// session is the bot's open Home Chat (`home`). Absent on every other session and from older hubs.
+/// A reference, so `Session` stays lean on Debug stacks (`MainPagesStackTests`).
+nonisolated final class SessionBot: Codable, Hashable, Sendable {
+    let id: String
+    let name: String
+    let home: Bool
+
+    enum CodingKeys: String, CodingKey { case id, name, home }
+
+    init(id: String = "", name: String = "", home: Bool = false) {
+        self.id = id
+        self.name = name
+        self.home = home
+    }
+
+    convenience init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let id = (try c.decodeIfPresent(String.self, forKey: .id))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let name = (try c.decodeIfPresent(String.self, forKey: .name))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let home = try c.decodeIfPresent(Bool.self, forKey: .home) ?? false
+        guard !id.isEmpty || !name.isEmpty || home else {
+            throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "empty session bot"))
+        }
+        self.init(id: id, name: name, home: home)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(name, forKey: .name)
+        try c.encode(home, forKey: .home)
+    }
+
+    static func == (lhs: SessionBot, rhs: SessionBot) -> Bool {
+        lhs === rhs || (lhs.id == rhs.id && lhs.name == rhs.name && lhs.home == rhs.home)
+    }
+
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(id)
+        hasher.combine(name)
+        hasher.combine(home)
     }
 }
 
@@ -4472,6 +4527,9 @@ nonisolated struct Item: Codable, Identifiable, Hashable, Sendable {
     var usage: [TokenUsage]? = nil
     /// Raw record identity for a text item with a positional ID, stable before clipping. Older nodes omit it.
     var sourceFingerprint: String? = nil
+    var stored: JSONValue? = nil
+    /// Computed from this page's raw pairings, never serialized.
+    var ambiguousReactionPair = false
     /// The model that wrote this assistant item, including tool work after the last words. Older hubs omit it.
     var model: String? = nil
     /// The language an assistant reply is written in, "zh", "ja" or "en" (`text_lang`, #21695): set by the hub, nil when
@@ -4498,7 +4556,7 @@ nonisolated struct Item: Codable, Identifiable, Hashable, Sendable {
         case visualization
         case withdrawn
         case modelRefusal = "model_refusal", modelSwitch = "model_switch", turnModel = "turn_model", narration, codexHeartbeatQuiet = "codex_heartbeat_quiet"
-        case sourceFingerprint = "source_fingerprint", textLang = "text_lang"
+        case stored, sourceFingerprint = "source_fingerprint", textLang = "text_lang"
         case toolUseID = "tool_use_id", toolName = "tool_name", toolInput = "tool_input", isError = "is_error", fullSize = "full_size",
              clientMsgID = "client_msg_id", supervisionUser = "supervision_user"
         case toolViews = "tool_views"

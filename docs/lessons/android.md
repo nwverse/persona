@@ -1,5 +1,32 @@
 # Lessons: Android
 
+## A local read must cover the Agent view for the same reply (#42093)
+
+Overview can return from a chat before its session list receives the read or the start of the next turn.
+Changing only the old state string leaves a typed unread reason intact. Match the phone's receipt by session
+and version, preserve side conversations and explicit unread reminders, and ask for changes since the current
+list revision on return. Test Back while the receipt is in flight, including refusal and a second reply.
+
+## A task read receipt can change without changing activity (#42022)
+
+Overview reads the narrow task list. A seen mark on the detail alone left completions in Unread after a refresh.
+Read `seen_at` even when `updated_at` is unchanged. If a previously known mark disappears from the summary, an
+older manager may have omitted it. Use the bounded detail read to distinguish that case from an explicit undo.
+Only the full task revision validates both windows. A 304 for the active page still requires the closed rows.
+Check both directions with the same completion time, then finish the task again after the mark.
+
+## Check the source again when switching workspace or restoring a recent folder (#42023)
+
+Two engines can report the same launcher name or working directory. Switching back to a folder can clear the workspace
+while leaving the previous engine's launcher list on screen. Cancel any outstanding workspace request, restore the
+computer's own launcher list before applying the saved choice, and guard submission as well as the Start button.
+A catalog refresh can also return cached rows alongside per-source failures. Keep those pins readable, gate changes
+on fresh identity and availability, and keep healthy sources usable. Test switching during a suspended read and after
+a failed one, including a pin with no sessions.
+A cancelled read may finish after the same machine and launcher have been picked again. Check cancellation
+before publishing either success or failure. Verify the permission sent in the start request after both a
+fallback and a return to the original launcher.
+
 ## A pane that fits has no priority on a smaller screen (#32644)
 
 The Tasks workspace saved both fold flags as false on first use and after reopening a conversation. Those flags

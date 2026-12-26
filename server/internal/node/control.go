@@ -980,7 +980,7 @@ func (n *Node) workspaceFor(ctx context.Context, launch host.Launcher, cwd strin
 // engines.changed), other than missing: what an engine_missing refusal offers to switch to. Nothing is probed here.
 func (n *Node) otherAvailableEngines(missing string) []string {
 	var others []string
-	for _, id := range proto.AvailableEngineHosts(n.engRep.found()) {
+	for _, id := range proto.AvailableEngineHosts(n.engRep.Found()) {
 		if id != missing {
 			others = append(others, id)
 		}

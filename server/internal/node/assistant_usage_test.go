@@ -13,8 +13,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/nwverse/persona/server/internal/prompts"
-	"github.com/nwverse/persona/server/internal/transcript"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 )
 
 // usageLine is an assistant reply of a Claude Code transcript with the given usage.
@@ -66,11 +65,10 @@ func TestCheckTurnUsageRetriesARefusedMessageOnce(t *testing.T) {
 	_ = os.WriteFile(path, []byte(gatewayTranscript(t)), 0o600)
 	n.paths[id] = path
 	var sent []string
-	usageResend = func(_ context.Context, _ *Node, sid, cwd, launcher, text string, _ modelExecution) error {
+	resend := func(_ context.Context, _ *Node, sid, cwd, launcher, text string, _ modelExecution) error {
 		sent = append(sent, sid+" "+cwd+" "+launcher+" "+text)
 		return nil
 	}
-	t.Cleanup(func() { usageResend = nil })
 	proc := func() *assistantProc {
 		exited := make(chan struct{})
 		close(exited)
@@ -83,7 +81,7 @@ func TestCheckTurnUsageRetriesARefusedMessageOnce(t *testing.T) {
 	}
 
 	p := proc()
-	n.checkTurnUsage(p, true)
+	n.checkTurnUsageWith(p, true, resend)
 	if len(sent) != 1 || !strings.HasPrefix(sent[0], id+" /home/u/.persona/assistant opus ") {
 		t.Fatalf("sent %q", sent)
 	}
@@ -99,9 +97,9 @@ func TestCheckTurnUsageRetriesARefusedMessageOnce(t *testing.T) {
 	f, _ := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
 	_, _ = f.WriteString(usageLine(t, "a9", 1_500_000, false, "again"))
 	f.Close()
-	n.checkTurnUsage(proc(), true)
+	n.checkTurnUsageWith(proc(), true, resend)
 	if len(sent) != 1 {
-		t.Errorf("sent again within %s: %q", usageRetryEvery, sent)
+		t.Errorf("sent again within %s: %q", nodeassistant.UsageRetryEvery, sent)
 	}
 	if b, _ := os.ReadFile(path); bytes.Contains(b, []byte("1500000")) {
 		t.Error("the second number was not repaired")
@@ -110,7 +108,7 @@ func TestCheckTurnUsageRetriesARefusedMessageOnce(t *testing.T) {
 	// Nothing impossible in it: a conversation that is really too long keeps its error.
 	n.usageRetried = nil
 	p = proc()
-	n.checkTurnUsage(p, true)
+	n.checkTurnUsageWith(p, true, resend)
 	if len(sent) != 1 {
 		t.Errorf("sent without a repair: %q", sent)
 	}
@@ -129,18 +127,17 @@ func TestCheckTurnUsageAfterAFinishedTurn(t *testing.T) {
 	const id = "11111111-2222-3333-4444-000000000003"
 	path := filepath.Join(t.TempDir(), id+".jsonl")
 	n.paths[id] = path
-	usageResend = func(context.Context, *Node, string, string, string, string, modelExecution) error {
+	resend := func(context.Context, *Node, string, string, string, string, modelExecution) error {
 		t.Error("a finished turn is not sent again")
 		return nil
 	}
-	t.Cleanup(func() { usageResend = nil })
 	for _, tasks := range [][]string{nil, {"tail -f deploy.log"}} {
 		_ = os.WriteFile(path, []byte(usageLine(t, "a1", 1_176_124, false, "done")), 0o600)
 		exited := make(chan struct{})
 		close(exited)
 		p := &assistantProc{id: id, agent: "claude", exited: exited, stdin: nopCloser{io.Discard}, cmd: &exec.Cmd{}, tasks: tasks}
 		n.processes.Register(id, "", p)
-		n.checkTurnUsage(p, false)
+		n.checkTurnUsageWith(p, false, resend)
 		if b, _ := os.ReadFile(path); bytes.Contains(b, []byte("1176124")) {
 			t.Errorf("tasks %v: not repaired", tasks)
 		}
@@ -157,29 +154,18 @@ func TestCheckTurnUsageLeavesABusyProcess(t *testing.T) {
 	path := filepath.Join(t.TempDir(), id+".jsonl")
 	_ = os.WriteFile(path, []byte(gatewayTranscript(t)), 0o600)
 	n.paths[id] = path
-	usageResend = func(context.Context, *Node, string, string, string, string, modelExecution) error {
+	resend := func(context.Context, *Node, string, string, string, string, modelExecution) error {
 		t.Error("sent again over a turn being answered")
 		return nil
 	}
-	t.Cleanup(func() { usageResend = nil })
 	p := &assistantProc{id: id, agent: "claude", exited: make(chan struct{}), stdin: nopCloser{io.Discard}, cmd: &exec.Cmd{}, busy: true}
 	n.processes.Register(id, "", p)
-	n.checkTurnUsage(p, true)
+	n.checkTurnUsageWith(p, true, resend)
 	if running := n.processes.Has(id); !running {
 		t.Error("the busy process was let go")
 	}
 	if b, _ := os.ReadFile(path); bytes.Count(b, []byte("1706464")) != 2 { // the subagent's line keeps its own
 		t.Error("not repaired")
-	}
-}
-
-// The message sent again shows no bubble in the apps: it is only a <persona-context> block.
-func TestUsageRetryShowsNoBubble(t *testing.T) {
-	line, _ := json.Marshal(map[string]any{"type": "user", "uuid": "u1",
-		"message": map[string]any{"role": "user", "content": []map[string]any{{"type": "text", "text": prompts.RenderUsageRetry()}}}})
-	var meta transcript.Meta
-	if items := transcript.ParseLine(1, line, &meta); len(items) != 0 {
-		t.Errorf("items %+v", items)
 	}
 }
 
