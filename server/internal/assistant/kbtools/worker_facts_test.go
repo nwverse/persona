@@ -496,6 +496,25 @@ func TestSharedRevisionAndGlobalWorker(t *testing.T) {
 	if rows, status, _ := search(t.Context(), "delivery"); status != "ok" || len(rows) != 1 || rows[0].Text != "delivery rule" {
 		t.Error(rows, status)
 	}
+	rows, checkGrant := NewWithSync(h, reader).PrepareHandoff(t.Context(), "delivery", "", "en", func(context.Context) bool { return true })
+	dispatch := memoryapp.NewDispatch(rows, nil, "en", checkGrant)
+	ctx := dispatch.Bind(t.Context())
+	prompt := map[string]any{"prompt": dispatch.Slot()}
+	for _, attempt := range []struct {
+		name, key string
+		params    map[string]any
+	}{
+		{"first", "prompt", prompt},
+		{"retry", "prompt", prompt},
+		{"deferred", "text", map[string]any{"text": dispatch.Slot()}},
+	} {
+		t.Run(attempt.name, func(t *testing.T) {
+			text := memoryapp.ResolveDispatch(ctx, attempt.params).(map[string]any)[attempt.key].(string)
+			if !strings.Contains(text, "delivery rule") || strings.Contains(text, "restricted rule") || strings.Contains(text, "private rule") {
+				t.Errorf("unexpected global handoff: %q", text)
+			}
+		})
+	}
 	update := func(tags []string, sensitive bool, projects ...string) {
 		t.Helper()
 		if _, err := h.e.PutUserDoc(kb.DocWrite{ID: kbwire.DocID(doc.ID), Title: "Example", Body: doc.Content, Tags: tags, Sensitive: sensitive, Projects: projects}, time.Now()); err != nil {

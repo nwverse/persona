@@ -104,7 +104,9 @@ func workerSource(e *kb.Engine, ref string) bool {
 	return true
 }
 
-func (c *Component) sharedFacts(ctx context.Context, e *kb.Engine, query, project string) ([]memoryapp.Entry, bool) {
+// Search omits the project from the request even for bound tasks. Apply the
+// global-only filter based on the task grant, independently of that request.
+func (c *Component) sharedFacts(ctx context.Context, e *kb.Engine, query, project string, global bool) ([]memoryapp.Entry, bool) {
 	reader, ok := c.memorySource.(memorySearchReader)
 	if !ok || !reader.PrimaryMemoryConfigured() {
 		return nil, false
@@ -119,6 +121,9 @@ func (c *Component) sharedFacts(ctx context.Context, e *kb.Engine, query, projec
 	}
 	var allowed []memoryapp.Entry
 	for _, entry := range merged.Entries() {
+		if global && !(memoryapp.Scene{}).ForTask().Includes(entry) {
+			continue
+		}
 		text := entry.Assistant("").Text
 		if entry.AutoFact() && !privateFactText(text) && !kb.AutomatedStatus(text) && entry.AllSources(func(ref string) bool { return workerSource(e, ref) }) {
 			allowed = append(allowed, entry)
@@ -128,7 +133,7 @@ func (c *Component) sharedFacts(ctx context.Context, e *kb.Engine, query, projec
 }
 
 func (c *Component) workerFacts(ctx context.Context, e *kb.Engine, query string, global bool) ([]assistantwire.KBAgentMatch, string, bool) {
-	entries, ok := c.sharedFacts(ctx, e, query, "")
+	entries, ok := c.sharedFacts(ctx, e, query, "", global)
 	if !ok {
 		return nil, "unavailable", false
 	}
@@ -138,9 +143,6 @@ func (c *Component) workerFacts(ctx context.Context, e *kb.Engine, query string,
 	limited := false
 	remaining := memoryapp.WorkerBytes - 1
 	for _, entry := range entries {
-		if global && !(memoryapp.Scene{}).ForTask().Includes(entry) {
-			continue
-		}
 		if ctx.Err() != nil {
 			return nil, "unavailable", false
 		}
@@ -190,7 +192,7 @@ func (c *Component) PrepareHandoff(ctx context.Context, query, project, lang str
 	if versioned {
 		generation = source.MemorySourcesGeneration()
 	}
-	facts, ok := c.sharedFacts(ctx, e, query, project)
+	facts, ok := c.sharedFacts(ctx, e, query, project, project == "")
 	if !ok || !authorize(ctx) || project != "" && !workerProject(e, project) || ctx.Err() != nil {
 		return nil, nil
 	}

@@ -19,6 +19,11 @@ func MergeProviderReads(reads []extmgr.MemorySourceRead) memoryapp.Merged {
 	return memoryapp.MergeSources(sources)
 }
 
+// SceneQueryAllowed screens outbound queries before either scene or unified recall.
+func SceneQueryAllowed(query, space string) bool {
+	return !strings.HasPrefix(space, "guest-") && (query == "" || memoryQueryAllowed(query))
+}
+
 func ReadScene(ctx context.Context, provider interface{ MemorySourcesGeneration() uint64 }, scene memoryapp.Scene, auto bool, pool memoryapp.Merged) memoryapp.Merged {
 	reader, ok := provider.(interface {
 		MemorySceneReads(context.Context, extmgr.MemoryReadBounds, wire.MemoryEntriesParams) []extmgr.MemorySourceRead
@@ -34,7 +39,7 @@ func ReadScene(ctx context.Context, provider interface{ MemorySourcesGeneration(
 		pool = memoryapp.Merged{}
 	}
 	params := scene.Request(auto)
-	if params.Query != "" && !memoryQueryAllowed(params.Query) || strings.HasPrefix(params.Space, "guest-") {
+	if !SceneQueryAllowed(params.Query, params.Space) {
 		return pool
 	}
 	configured := memoryapp.SceneConfigured(provider)

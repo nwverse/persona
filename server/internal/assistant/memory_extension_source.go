@@ -185,6 +185,9 @@ func (s *Service) recallOwnership(ctx context.Context, machine, session string, 
 
 func (s *Service) unifiedRecallForTurn(ctx context.Context, machine, session, query string, f assembleFor, dedup *memrecall.TurnDedup) memrecall.UnifiedRecallOutcome {
 	own, turnQuery := memoryapp.ApplyTurnProvenance(s.recallOwnership(ctx, machine, session, f), query)
+	if !kbtools.SceneQueryAllowed(turnQuery, f.Space) {
+		return memrecall.UnifiedRecallOutcome{}
+	}
 	in := memrecall.NewUnifiedRecallInput(memrecall.MemoryRecallEnabled(os.Getenv), wire.MemoryBriefSessionID(session), turnQuery, own).
 		WithProjects(f.Scene.Projects())
 	return memrecall.ExecuteUnifiedRecall(ctx, s.memoryRecallCaller(), &s.live.turnRecall, dedup, in, func(err error) bool {
