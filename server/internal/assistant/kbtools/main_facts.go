@@ -30,7 +30,9 @@ const mainFactTimeout = memoryapp.MainReadTimeout
 var factFiller = lazyre.New(`^(嗯+|哦+|啊+|在吗|嗨|哈+|好的呢|可以|没问题|明白了?|知道了|对[的啊]?|进展呢?|有进展吗|有结果吗|说说|接着说|再说说|还有吗|好[的啊吧呀]?|行|是的|收到|谢谢|你好|继续[吧呢]?|然后呢?|[这那](个|事)?呢|[咋怎]么?样了?|如何了?|还有呢?|ok(ay)?|hi|hello|thanks|continue|goon|whatnext|howisitgoing)+$`)
 
 // i18n-ignore: matches credential requests in the original user query.
-var credentialTopic = lazyre.New(`密[码鑰钥碼]|秘钥|口令|私钥|助记词|验证码|pass(word|code|phrase)|(api|private|secret|access)key|(access|refresh|bearer|api|auth)token|clientsecret|recoverycode|one(timepassword|timecode)|seedphrase`)
+var credentialTopic = lazyre.New(`密[码鑰钥碼]|秘[钥鑰]|令牌|凭[证据]|口令|私钥|助记词|验证码|pass(word|code|phrase)|(api|private|secret|access)key|(access|refresh|bearer|api|auth)token|clientsecret|recoverycode|one(timepassword|timecode)|seedphrase`)
+
+var credentialWord = lazyre.New(`(?i)\btokens?\b`)
 
 func compactQuery(query string) string {
 	compact := strings.Map(func(r rune) rune {
@@ -51,7 +53,7 @@ func skipFactTurn(query string) bool {
 }
 
 func memoryQueryAllowed(query string) bool {
-	return strings.TrimSpace(query) != "" && utf8.ValidString(query) && !strings.ContainsAny(query, "<\x00") && !credentialTopic.MatchString(compactQuery(query)) && !privateFactText(query)
+	return strings.TrimSpace(query) != "" && utf8.ValidString(query) && !strings.ContainsAny(query, "<\x00") && !credentialTopic.MatchString(compactQuery(query)) && !credentialWord.MatchString(query) && !privateFactText(query)
 }
 
 func privateFactText(text string) bool {
@@ -80,7 +82,7 @@ func (c *Component) mainFacts(ctx context.Context, query string, screen func(con
 	ctx, cancel := context.WithTimeout(ctx, mainFactTimeout)
 	defer cancel()
 	lookup := query
-	if (factReference.MatchString(query) || followupIntent.MatchString(query) && !namedSubject.MatchString(query)) && !explicitFactTopic.MatchString(query) {
+	if needsRecentSubject(query) {
 		if !recentTurnAvailable(recent) {
 			return nil
 		}
@@ -207,6 +209,21 @@ var factReference = lazyre.New(`(?i)(?:[那这](?:个|件|块|条|串|组|段|�
 // i18n-ignore: demonstrative noun phrases in the original input.
 var explicitFactTopic = lazyre.New(`^[那这](?:个|套|件|块|条|份)[ ]*(?:[[:alpha:]][[:alnum:]_-]{2,}|[\p{Han}]{2,}[ ]+[[:alpha:]][[:alnum:]_-]{2,}|[\p{Han}]{4,}(?:上次|怎么|如何|为什么|能否|是否))`)
 
+// A request to repeat or paraphrase an implicit object needs the same local
+// safety check as a demonstrative, even without a leading pronoun.
+// i18n-ignore: dependent clauses in user input.
+var dependentRequest = lazyre.New(`^(?:那(?:还|就|到底|是|能|可|要|得|又|算|该|需)|这(?:是|就|能|算)|(?:能否|能不能|可以|请|帮我|麻烦|你|再|把|给我|能|否|不|一下|刚刚|刚才|上面|之前|的|内容|原文|说法|换种|换个说法|换一种说法|用别的话|[，、 ])*(?:转述|复述|重述|重复|告诉我|发一遍|说一遍|发给我|再发|再说))`)
+
+func needsRecentSubject(query string) bool {
+	if explicitFactTopic.MatchString(query) || topicSwitch.MatchString(query) && namedSubject.MatchString(query) {
+		return false
+	}
+	if factReference.MatchString(query) || dependentRequest.MatchString(query) {
+		return true
+	}
+	return followupIntent.MatchString(query) && !namedSubject.MatchString(query) && !topicSwitch.MatchString(query)
+}
+
 // RecentMainTurns binds the history read to this authenticated foreground turn.
 func RecentMainTurns(read func(context.Context, string, string) ([]string, string), machine, session string) func(context.Context) []string {
 	return func(ctx context.Context) []string {
@@ -222,7 +239,7 @@ func RecentMainTurns(read func(context.Context, string, string) ([]string, strin
 var followupIntent = lazyre.New(`^(?:.{1,14}(?:的时候|之后|以前|以后|了.{1,6}还|的能|的会|的要|的可不可以)|(?:之前|刚才|上次).{1,10}(?:如何|在哪|怎么|怎么办))`)
 
 // i18n-ignore: dependent-detail phrases in the user's input.
-var dependentDetail = lazyre.New(`^(?:重点|其中|需要|目前要|只要|接着|接下来|要区分|再确认|尤其|补充)`)
+var dependentDetail = lazyre.New(`^(?:.{0,12}(?:只有|仅有|只看到|手里有|已经有|已有)|重点|其中|需要|目前要|只要|接着|接下来|要区分|再确认|尤其|补充)`)
 
 // i18n-ignore: topic-switch phrases in the user's input.
 var topicSwitch = lazyre.New(`^(?:换个|换到|切换到|另外|另一个|转到|再看|改看|再说|接着看)`)
@@ -254,7 +271,9 @@ func recentFactSubject(asks []string, query string) string {
 		}
 		detail := dependentDetail.MatchString(ask)
 		ask = strings.TrimSpace(topicLead.ReplaceAllString(ask, ""))
-		if factReference.MatchString(ask) || !memoryapp.HasFactSubject(ask) {
+		// A dependent observation can corroborate a short subject whose
+		// surrounding generic nouns would otherwise be stripped.
+		if factReference.MatchString(ask) || !memoryapp.HasFactSubject(ask) && !(dependent && memoryapp.HasFactAnchor(ask)) {
 			return ""
 		}
 		if latest == "" {
@@ -266,7 +285,7 @@ func recentFactSubject(asks []string, query string) string {
 		if first != "" && last != "" && !strings.EqualFold(first, last) {
 			return ""
 		}
-		if last != "" {
+		if last != "" && !dependent {
 			return latest
 		}
 		if !dependent || detail {

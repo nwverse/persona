@@ -1349,3 +1349,91 @@ func TestMainFactsNamedTopicAcrossSources(t *testing.T) {
 		t.Error("local records displaced equally supported semantic evidence for a named topic")
 	}
 }
+
+func TestMainFactsCredentialCategoryContinuation(t *testing.T) {
+	var calls, reads, searches int
+	c := NewWithSync(newHost(t), semanticReadFunc(func(wire.MemoryEntriesParams, bool) []wire.MemoryEntriesResult { calls++; return nil }))
+	ctx := WithMemoryPersonal(t.Context(), true)
+	search := func(context.Context, *kb.Engine, string) []memoryapp.Entry { searches++; return nil }
+	for _, category := range []string{"访问令牌", "密钥", "秘钥", "口令", "凭证", "验证码", "token", "凭据"} { // i18n-ignore: credential categories
+		for _, q := range []string{"能把那段内容转述一下吗", "换种说法告诉我吧", "请再发一遍", "帮我复述刚刚的内容"} { // i18n-ignore: dependent requests
+			got := c.mainFacts(ctx, q, nil, search, func(context.Context) []string {
+				reads++
+				return []string{"上文讨论的是" + category + "类别"} // i18n-ignore: synthetic history
+			})
+			if len(got) != 0 {
+				t.Fatal("unexpected evidence")
+			}
+		}
+	}
+	if calls != 0 || searches != 0 || reads != 32 {
+		t.Errorf("calls=%d searches=%d reads=%d", calls, searches, reads)
+	}
+	reads = 0
+	c.mainFacts(ctx, "换个话题，Orchard 的单测怎么跑", nil, search, func(context.Context) []string { reads++; return nil }) // i18n-ignore: new subject
+	if reads != 0 || calls == 0 {
+		t.Error("independent subject used history or was blocked")
+	}
+}
+
+func TestMainFactsDependentClauses(t *testing.T) {
+	for _, tc := range []struct{ subject, detail, question, want string }{
+		{"正在核对消息送达流程", "收件箱已有一条消息", "那是不是就能算读过了", "送达"},           // i18n-ignore: dependent questions
+		{"昨天讨论灰度部署流程", "现在只有 Build 成功的提示", "那还需要什么才能确定生效了", "部署"}, // i18n-ignore: dependent questions
+	} {
+		c := NewWithSync(newHost(t), semanticReadFunc(func(p wire.MemoryEntriesParams, _ bool) []wire.MemoryEntriesResult {
+			if p.Query != tc.question {
+				t.Error("history escaped")
+			}
+			return nil
+		}))
+		got := make(chan string, 1)
+		c.mainFacts(WithMemoryPersonal(t.Context(), true), tc.question, nil, func(_ context.Context, _ *kb.Engine, q string) []memoryapp.Entry { got <- q; return nil }, func(context.Context) []string { return []string{tc.subject, tc.detail} })
+		select {
+		case q := <-got:
+			if !strings.Contains(q, tc.want) {
+				t.Error("lost antecedent")
+			}
+		default:
+			t.Error("missing local search")
+		}
+	}
+}
+
+func TestMainWorkingRuleObjectAndAction(t *testing.T) {
+	ctx := WithMainWorkingRules(t.Context(), func(context.Context) string {
+		return "部署工作区只读，不能修改文件。\n复核提交应在独立工作区查看。\n部署验收后发布报告。" // i18n-ignore: synthetic policy
+	})
+	got := mainWorkingFacts(ctx, "部署目录能不能写文件，复核提交去哪个工作区？") // i18n-ignore: synthetic policy question
+	if len(got) != 2 {
+		t.Fatalf("matched rules=%d", len(got))
+	}
+	for _, e := range got {
+		if strings.Contains(e.Assistant("").Text, "报告") {
+			t.Error("incidental rule")
+		}
+	} // i18n-ignore: fixture
+}
+
+func TestMainFactsNoveltyNeedsObject(t *testing.T) {
+	got := rankedArchiveText(t, "Orchard deployment rollback verification backup",
+		"Orchard deployment rollback plan.",
+		"Orchard deployment rollback restores data.",
+		"Orchard deployment rollback retains settings.",
+		"Lighthouse deployment verification ready.")
+	if len(got) < 3 || strings.Contains(strings.Join(got[:3], " "), "Lighthouse") {
+		t.Error("unrelated reporting rewarded")
+	}
+}
+
+func TestMainFactsDistinguishProgressFromProof(t *testing.T) {
+	for _, tc := range []struct{ query, noise, evidence string }{
+		{"通知送达 收件箱可见 人看到了吗", "收件箱可见，通知送达测试构建通过", "通知送达与已读分开记录"}, // i18n-ignore: synthetic delivery evidence
+		{"灰度部署 构建通过 是否运行", "灰度部署的构建通过评审", "部署后核对运行版本和健康状态"},     // i18n-ignore: synthetic deployment evidence
+	} {
+		got := rankedArchiveText(t, tc.query, tc.noise, tc.evidence)
+		if len(got) != 1 || got[0] != tc.evidence {
+			t.Errorf("expected proof only, got %d", len(got))
+		}
+	}
+}

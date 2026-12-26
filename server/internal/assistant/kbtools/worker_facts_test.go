@@ -740,3 +740,18 @@ func TestWorkerGlobalRuleNeedsTaskEvidence(t *testing.T) {
 		}
 	}
 }
+
+func TestWorkerGlobalRuleNeedsSpecificObject(t *testing.T) {
+	h := newHost(t)
+	c := NewWithSync(h, semanticReadFunc(func(wire.MemoryEntriesParams, bool) []wire.MemoryEntriesResult {
+		return []wire.MemoryEntriesResult{{Tagged: true, Entries: []wire.MemoryEntry{
+			{ID: "incidental", Status: "active", Layer: "fact", SourceRef: "external:guide.md", Subjects: []string{"卡片"}, Text: "工程验收卡片需要记录构建结论。"}, // i18n-ignore: synthetic rule
+			{ID: "specific", Status: "active", Layer: "fact", SourceRef: "external:guide.md", Text: "窄屏排版要求保留边距。"},                                 // i18n-ignore: synthetic rule
+		}}}
+	}))
+	search := c.WorkerSearch(&platformtest.MemStore{}, func(context.Context) (string, string) { return "task", "" }, t.Logf)
+	got, _, _ := search(t.Context(), "检查窄屏排版与卡片评审") // i18n-ignore: task fixture
+	if len(got) != 1 || !strings.Contains(got[0].Text, "边距") {
+		t.Errorf("specific results=%d", len(got))
+	} // i18n-ignore: fixture
+}

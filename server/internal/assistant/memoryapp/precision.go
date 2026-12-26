@@ -121,7 +121,7 @@ func (e Entry) matchesRecallSubject(lower string) bool {
 
 // Operational verbs and scope labels describe many unrelated assignments.
 // i18n-ignore: query vocabulary, not UI copy.
-var taskFiller = lazyre.New(`(?i)工作|项目|验收|核对|检查|共享|决定|其他|上次|任务|确认|发布|\b(?:review|verify|project|acceptance|release|task|check)\b`)
+var taskFiller = lazyre.New(`(?i)工作|项目|卡片|页面|评审|验收|核对|检查|共享|决定|其他|上次|任务|确认|发布|\b(?:cards?|pages?|review|verify|project|acceptance|release|task|check)\b`)
 
 // ProjectWorkerCandidates keeps scoped evidence and short semantic searches.
 // Match global rules against the object of a descriptive task after authorization.
@@ -139,6 +139,9 @@ func ProjectWorkerCandidates(query string, entries []Entry) []Entry {
 		return !scanTerms(sceneFiller.Replace(e.evidenceText()), true, match.hit)
 	})
 }
+
+// HasFactAnchor checks for a non-filler term in an already corroborated turn.
+func HasFactAnchor(query string) bool { return len(sceneTerms(query)) > 0 }
 
 // HasFactSubject rules out filler and one incidental keyword.
 func HasFactSubject(query string) bool { return len(sceneTerms(query)) >= relevantTerms }
@@ -192,7 +195,8 @@ func FuseMainFacts(query string, local, semantic []Entry) []Entry {
 			// An accepted choice can name defaults and constraints that are
 			// common filler in ordinary prose. Require a specific anchor as well.
 			corroborated := decision && len(seen) > 0 && len(matched) >= max(4, (len(allTerms)+4)/5)
-			supported := overlap.has(theme|screenshot) || overlap.has(role|shared) || overlap.has(role|private) || overlap.has(unbound|role) || overlap.has(waiting|polling) || overlap.has(language|reporting)
+			supported := overlap.has(delivery|readReceipt) || overlap.has(deployment|runtimeState) ||
+				overlap.has(theme|screenshot) || overlap.has(role|shared) || overlap.has(role|private) || overlap.has(unbound|role) || overlap.has(waiting|polling) || overlap.has(language|reporting)
 			if rule && !requested.allowsRule(overlap) {
 				continue
 			}
