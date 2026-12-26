@@ -46,11 +46,11 @@ type ScheduledScriptApproval struct {
 // record for a Mode="script" scheduled task. Clients cannot supply or widen
 // Approval; only the manager's owner-card resolution path sets it.
 type ScheduledScriptSpec struct {
-	Program     ScheduledScript          `json:"program"`
-	Owner       string                   `json:"owner,omitempty"`
-	Consumer    string                   `json:"consumer,omitempty"`
-	AllowManual bool                     `json:"allow_manual,omitempty"`
-	EventSource string                   `json:"event_source,omitempty"`
+	Program     ScheduledScript `json:"program"`
+	Owner       string          `json:"owner,omitempty"`
+	Consumer    string          `json:"consumer,omitempty"`
+	AllowManual bool            `json:"allow_manual,omitempty"`
+	EventSource string          `json:"event_source,omitempty"`
 	// Manifest carries optional owner-reviewable specification text pinned into
 	// the approval digest alongside Program. The scheduler never interprets it.
 	Manifest   string                   `json:"manifest,omitempty"`

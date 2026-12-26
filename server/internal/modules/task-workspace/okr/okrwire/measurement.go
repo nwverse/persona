@@ -26,11 +26,11 @@ type MachineID string
 // direction lead and pinned on owner approval.
 type MeasurementScript struct {
 	MachineID      MachineID `json:"machine_id,omitempty"`
-	Interpreter    string   `json:"interpreter"`
-	Source         string   `json:"source"`
-	Args           []string `json:"args,omitempty"`
-	Directory      string   `json:"directory"`
-	TimeoutSeconds int      `json:"timeout_seconds"`
+	Interpreter    string    `json:"interpreter"`
+	Source         string    `json:"source"`
+	Args           []string  `json:"args,omitempty"`
+	Directory      string    `json:"directory"`
+	TimeoutSeconds int       `json:"timeout_seconds"`
 }
 
 // MeasurementDefinition is the single versioned measurement definition for a
