@@ -587,13 +587,10 @@ final class InboxHandOffModel {
         }
     }
 
-    /// What the notice says once a send ended well: where it went, or that it goes there by itself later and what that
-    /// leaves open.
+    /// What the notice says once a send ended well: where it went, or that it goes there by itself later and that the item
+    /// is still open.
     func sentNotice(to name: String) -> (words: String, style: Toast.Style) {
-        if goesLater {
-            return (markDone ? String(localized: "Will be handed to \(name) automatically · not marked done yet")
-                        : String(localized: "Will be handed to \(name) automatically"), .later)
-        }
+        if goesLater { return (String(localized: "Will be handed to \(name) automatically · not marked done yet"), .later) }
         return (markDone ? String(localized: "Handed to \(name) · marked done") : String(localized: "Handed to \(name)"), .success)
     }
 
