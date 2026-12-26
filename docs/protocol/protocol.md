@@ -5929,10 +5929,11 @@ Claude Code Assistant conversations with `capabilities.rewind_any_point: true`. 
   that reply. `prompt` and `occurrence` are not needed. `reason: "edit"` still takes only the owner's own messages, and so does a
   request without `target_item_id`, whose counting did not change.
 - `restore: "preview"` changes nothing and answers what the rewind would do: `{target_item_id, moved?, mid_turn?, turns,
-  first_message?, supervision?, relayed?, working?, waiting?, boundary?}`. `target_item_id` is the first item that goes; `moved` says it is earlier
+  first_message?, supervision?, relayed?, working?, waiting?, told_again?, boundary?}`. `target_item_id` is the first item that goes; `moved` says it is earlier
   than the one asked for; `mid_turn` that the turn it is in keeps its beginning; `turns` how many turns start in what goes, `supervision`
   and `relayed` how many of them a task supervision message or a message from another conversation started; `waiting` how many
-  messages wait, in Claude Code's queue and in the conversation's own (`queued` inputs of a logical one); `boundary` is the last line that
+  messages wait, in Claude Code's queue and in the conversation's own (`queued` inputs of a logical one); `told_again` is the manager's word that what
+  those messages told is settled as below, so a client says that only with it, and an older manager leaves it out; `boundary` is the last line that
   goes. It is a value of `restore` so that a hub from before it answers 400 instead of rewinding, and a node method of its
   own (`session.rewind_preview`), so that an older node answers `node_outdated`.
 - `expected_boundary` (optional) is the preview's `boundary`, sent back: a rewind that would take away more than was confirmed answers

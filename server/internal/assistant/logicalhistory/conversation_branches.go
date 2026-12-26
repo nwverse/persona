@@ -586,7 +586,7 @@ func editObject(raw json.RawMessage, edit func(doc map[string]json.RawMessage)) 
 
 // PublicRewindPreview is a preview as the conversation shows it: the computer names the item by the id of its own transcript, the
 // conversation by that id under the active segment, and to what waits on the computer comes what waits in the conversation's own
-// queue. An answer to any other method is left as it is.
+// queue. It also says whether what goes is told again (SettleRewinds). An answer to any other method is left as it is.
 func (s *Component) PublicRewindPreview(ctx context.Context, method, machine, session string, active logwire.Segment, raw json.RawMessage) json.RawMessage {
 	var doc map[string]json.RawMessage
 	if method != assistantwire.DeviceSessionRewindPreview || json.Unmarshal(raw, &doc) != nil {
@@ -602,6 +602,9 @@ func (s *Component) PublicRewindPreview(ctx context.Context, method, machine, se
 		} else if queued > 0 {
 			doc["waiting"], _ = json.Marshal(preview.Waiting + queued)
 		}
+	}
+	if s.rewound.raise != nil && preview.Supervision+preview.Relayed > 0 {
+		doc["told_again"] = json.RawMessage("true")
 	}
 	if active.Ordinal > 1 && preview.TargetItemID != "" {
 		doc["target_item_id"], _ = json.Marshal(proto.SegmentItemID(active.ID, string(preview.TargetItemID)))

@@ -245,6 +245,22 @@ func TestARewindBeforeAClearIsSettled(t *testing.T) {
 	}
 }
 
+// A preview says that what goes is told again only when there is something to tell, and by a manager that does it.
+func TestAPreviewSaysWhatIsToldAgain(t *testing.T) {
+	h := newRewoundChat(t)
+	for _, c := range []struct {
+		manager *Component
+		raw     string
+		want    bool
+	}{{h.manager(), `{"turns":1,"supervision":1}`, true}, {h.manager(), `{"turns":1,"relayed":2}`, true}, {h.manager(), `{"turns":1}`, false}, {New(h, nil), `{"turns":1,"supervision":1}`, false}} {
+		var got assistantwire.RewindPreview
+		raw := c.manager.PublicRewindPreview(t.Context(), assistantwire.DeviceSessionRewindPreview, "here", "chat", h.store.conv.Segments[0], json.RawMessage(c.raw))
+		if err := json.Unmarshal(raw, &got); err != nil || got.ToldAgain != c.want {
+			t.Errorf("%s: %s, %v", c.raw, raw, err)
+		}
+	}
+}
+
 // Each signal of a message is settled for itself: one that was raised is not raised again while one beside it cannot be yet.
 func TestASignalIsNotRaisedAgainBesideOneThatWaits(t *testing.T) {
 	h := newRewoundChat(t)

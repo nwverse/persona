@@ -61,7 +61,7 @@ function hubFor({ capabilities = {}, session = {}, refused = false, preview = {}
     const going = all.slice(all.findIndex((it) => it.id === target));
     const started = going.filter((it) => it.role === "user");
     const by = (kind: string) => started.filter((it) => (it.source as { kind?: string } | undefined)?.kind === kind).length || undefined;
-    return { target_item_id: target, mid_turn: going[0].role === "assistant" || undefined, turns: started.length, supervision: by("supervision"), relayed: by("conversation"), boundary: all.at(-1)!.id.split("#")[0] };
+    return { target_item_id: target, mid_turn: going[0].role === "assistant" || undefined, turns: started.length, supervision: by("supervision"), relayed: by("conversation"), told_again: true, boundary: all.at(-1)!.id.split("#")[0] };
   };
   const items = `/sessions/${MACHINE.id}/${MAIN_ID}`;
   const api = ({ path, method, body, search }: { path: string; method: string; body: unknown; search: string }) => {

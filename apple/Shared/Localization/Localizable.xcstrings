@@ -135420,6 +135420,28 @@
       },
       "extractionState": "manual"
     },
+    "Messages already delivered are not sent again.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Messages already delivered are not sent again."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "配信済みのメッセージは再送されません。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已送达的消息不会再发一次。"
+          }
+        }
+      }
+    },
     "Messages Go To": {
       "localizations": {
         "en": {
