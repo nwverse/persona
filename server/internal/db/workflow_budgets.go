@@ -418,25 +418,28 @@ func (d *DB) SpendCapWriter() (int64, time.Time, <-chan struct{}) {
 }
 
 func (d *DB) UpsertSpendCapWindow(ctx context.Context, u assistantwire.SpendingCapWindowUsage) error {
-	return d.upsertSpendCapWindow(ctx, u, d.writerLease.Load())
+	return d.upsertSpendCapWindow(ctx, u, 0)
 }
 
 // UpsertSpendCapWindowAtEpoch pins both windows to the original writer even if the
 // store changes its binding while waiting for a connection.
 func (d *DB) UpsertSpendCapWindowAtEpoch(ctx context.Context, u assistantwire.SpendingCapWindowUsage, epoch int64) error {
-	l := d.writerLease.Load()
-	if l == nil || l.Epoch != epoch {
+	if epoch <= 0 {
 		return ErrWriterLeaseLost
 	}
-	return d.upsertSpendCapWindow(ctx, u, l)
+	return d.upsertSpendCapWindow(ctx, u, epoch)
 }
 
-func (d *DB) upsertSpendCapWindow(ctx context.Context, u assistantwire.SpendingCapWindowUsage, lease *ManagerWriterLease) error {
+func (d *DB) upsertSpendCapWindow(ctx context.Context, u assistantwire.SpendingCapWindowUsage, epoch int64) error {
 	var notifiedAt time.Time
 	if u.OwnerNotifiedAt != nil {
 		notifiedAt = u.OwnerNotifiedAt.UTC()
 	}
 	return d.Transaction(ctx, func(tx pgx.Tx) error {
+		lease := d.writerLease.Load()
+		if epoch != 0 && (lease == nil || lease.Epoch != epoch) {
+			return ErrWriterLeaseLost
+		}
 		if err := d.checkWriterLeaseTx(ctx, tx, lease); err != nil {
 			return err
 		}

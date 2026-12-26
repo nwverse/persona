@@ -108,9 +108,10 @@ func TestUsageCard(t *testing.T) {
 // usageMemStore is a usageStore in memory: what was written, in order.
 type usageMemStore struct {
 	*memStore
-	mu     sync.Mutex
-	writes []usageWrite
-	done   chan struct{}
+	mu      sync.Mutex
+	writes  []usageWrite
+	done    chan struct{}
+	rolling chan struct{}
 }
 
 func (s *usageMemStore) PutUsage(_ context.Context, machine string, buckets []proto.UsageBucket, replaceFrom time.Time) error {
@@ -127,8 +128,14 @@ func (s *usageMemStore) AddUsage(_ context.Context, machine string, buckets []pr
 	s.done <- struct{}{}
 	return nil
 }
-func (s *usageMemStore) RollupUsage(context.Context, time.Time) (int64, error) { return 0, nil }
-func (s *usageMemStore) PruneUsage(context.Context, time.Time) (int64, error)  { return 0, nil }
+func (s *usageMemStore) RollupUsage(ctx context.Context, _ time.Time) (int64, error) {
+	if s.rolling != nil {
+		close(s.rolling)
+		<-ctx.Done()
+	}
+	return 0, nil
+}
+func (s *usageMemStore) PruneUsage(context.Context, time.Time) (int64, error) { return 0, nil }
 func (s *usageMemStore) UsageSeries(_ context.Context, machine string, from, to time.Time, step int) ([]db.UsageRow, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -216,6 +223,20 @@ func TestUsageIsStoredInOrder(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestUsageWritesDuringRollup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st := &usageMemStore{memStore: newMemStore(), done: make(chan struct{}, 1), rolling: make(chan struct{})}
+		d := New(Options{Hub: &fakeHost{}, Store: st})
+		go d.usageLoop(t.Context())
+		<-st.rolling
+		d.usageWrites <- usageWrite{machine: "sample"}
+		synctest.Wait()
+		if len(st.done) != 1 {
+			t.Fatal("usage write blocked by rollup")
+		}
+	})
 }
 
 // gatherUsage takes what is queued, and waits for more only while another machine wrote in the last usageActive: one

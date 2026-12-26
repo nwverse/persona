@@ -91,9 +91,14 @@ func WithWindowStore(st WindowStore) Option {
 		}
 		l.windowStore = st
 		l.storeGen++
-		l.leaseRetry = windowRetry{}
 		l.lastPersistAt = time.Time{}
 		l.stopPersistTimerLocked()
+		if l.leaseRetry.epoch != 0 {
+			// An adapter swap cannot turn the failed writer's totals into fresh
+			// increments on top of a successor's baseline.
+			l.leaseRetry.superseded = true
+			return
+		}
 		l.daily.hydratedGen, l.daily.hydratedStart = 0, time.Time{}
 		l.monthly.hydratedGen, l.monthly.hydratedStart = 0, time.Time{}
 		if st != nil {
@@ -186,7 +191,7 @@ func (l *Limiter) HydrateWindows(ctx context.Context) error {
 func (l *Limiter) hydrateLocked(ctx context.Context) error {
 	l.mu.Lock()
 	st, storeGen := l.windowStore, l.storeGen
-	if st == nil {
+	if st == nil || l.leaseRetry.superseded {
 		// Return before rolloverLocked so nil-store hydration stays a no-op
 		// and does not invoke the location callback during startup wiring.
 		l.publishBreakerLocked()
@@ -348,6 +353,10 @@ func (l *Limiter) flushLocked(ctx context.Context, automatic bool) error {
 	var renewed <-chan struct{}
 	if writer != nil && l.leaseLost != nil {
 		epoch, expires, renewed = writer.SpendCapWriter()
+	}
+	if l.windowStore == nil {
+		l.mu.Unlock()
+		return nil
 	}
 	if retry := l.leaseRetry; retry.epoch != 0 {
 		if retry.superseded || epoch != retry.epoch {

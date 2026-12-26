@@ -185,25 +185,23 @@ func (d *Devices) onUsage(machine string, params json.RawMessage, now time.Time)
 // what is older than the history keeps (a week without it).
 func (d *Devices) usageLoop(ctx context.Context) {
 	st := d.usageStore()
-	if st != nil {
-		steps := []maintenance.Step{maintenance.OlderThan("usage rollup", usageMinutesFor, st.RollupUsage)}
-		keep := usageKeep
-		if hs, ok := st.(usageHistoryStore); ok {
-			steps = append(steps, maintenance.OlderThan("usage rollup by the hour", usageKeep, hs.RollupUsageHours))
-			keep = usageHistoryKeep
-		}
-		steps = append(steps, maintenance.OlderThan("usage prune", keep, st.PruneUsage))
-		go d.tidy.Run(ctx, st, metricsTidyEach, metricsTidyEach, d.logf, steps...)
+	if st == nil {
+		return
 	}
+	steps := []maintenance.Step{maintenance.OlderThan("usage rollup", usageMinutesFor, st.RollupUsage)}
+	keep := usageKeep
+	if hs, ok := st.(usageHistoryStore); ok {
+		steps = append(steps, maintenance.OlderThan("usage rollup by the hour", usageKeep, hs.RollupUsageHours))
+		keep = usageHistoryKeep
+	}
+	steps = append(steps, maintenance.OlderThan("usage prune", keep, st.PruneUsage))
+	go d.tidy.Run(ctx, st, metricsTidyEach, metricsTidyEach, d.logf, steps...)
 	active := map[string]time.Time{} // when each machine's last write came
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case w := <-d.usageWrites:
-			if st == nil {
-				continue
-			}
 			writes := []usageWrite{w}
 			if _, ok := st.(usageBatchStore); ok {
 				writes = d.gatherUsage(ctx, w, active)
