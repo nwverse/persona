@@ -255,7 +255,7 @@ func TestHubModeChosenWhileReadinessIsProbed(t *testing.T) {
 	})
 	h.s.transcriptionReadinessChanged() // a registry change: probed again, in flight below
 	probed := make(chan struct{})
-	go func() { defer close(probed); h.s.refreshTranscriptionReady(context.Background()) }()
+	go func() { defer close(probed); h.s.transcriptionReadyNow() }()
 	<-started
 	if out := h.hubUpload(meetingRec, 1, nil); out["transcription"] != "hub" {
 		t.Fatalf("during the probe: %v", out)
@@ -266,10 +266,8 @@ func TestHubModeChosenWhileReadinessIsProbed(t *testing.T) {
 	// Another contribution chosen: no answer stands; the upload waits for the probe and takes its answer.
 	gate := make(chan struct{})
 	h.tr.set(func(f *fakeTranscriber) { f.infoHook = func() { <-gate } })
-	h.s.transcriptionReady.mu.Lock()
-	h.s.transcriptionReady.resetLocked("another")
-	h.s.transcriptionReady.mu.Unlock()
-	go func() { h.s.refreshTranscriptionReady(context.Background()) }()
+	h.s.transcriptionReady.Choose("another")
+	go h.s.transcriptionReadyNow()
 	uploaded := make(chan map[string]any, 1)
 	go func() { uploaded <- h.hubUpload(meetingOther, 1, nil) }()
 	close(gate)

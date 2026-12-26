@@ -2301,7 +2301,9 @@ freezes and the rolling-upgrade gates — is recorded in
   contribution's replay mode, and gets the sentences back (#8485, `docs/extensions/extensions.md` "Transcription for
   extensions"); with it, the job dial that a meeting's passes (through the recording module's host) and dictation use
   too. `extension_transcribe.go`, `meeting_transcribe_ext.go` and `meeting_transcribe_job.go` moved with the codemod
-  (`server/scripts/assistant_extract/exttranscribe.map` has the replay command and the hand edits). It holds no state:
+  (`server/scripts/assistant_extract/exttranscribe.map` has the replay command and the hand edits). `readiness.go` caches
+  whether a chosen contribution can transcribe; the `Service` keeps one `Readiness` for the meetings' choice and one for
+  dictation's own, and adds itself that a meeting needs recording to run. The component holds no state:
   the jobs running now stay the `Service`'s `extTr`, which its `Host` hands over, and the `Service`'s `extTr` and
   `trans` keep their names with the component's `Jobs` and `Transcribers` types, so the `Service` gains no field. The
   root makes it at each use through `s.extTranscribe()` (`extensions.go`), and `kernel/assembly` supplies its `Host`

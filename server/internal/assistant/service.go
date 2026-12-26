@@ -320,9 +320,9 @@ type Service struct {
 	// trans reaches the transcription contributions: the extensions' when they offer it (SetExtensions); nil: none
 	// (tests).
 	trans              exttranscribe.Transcribers
-	transcriptionReady transcriptionReadiness
-	dictationReady     dictationReadiness
-	dictationComp      dictationSocketRef // the dictation socket, made on first use (sockets.go)
+	transcriptionReady exttranscribe.Readiness // the meetings' contribution can transcribe
+	dictationReady     exttranscribe.Readiness // dictation's own one can (dictation_settings.go)
+	dictationComp      dictationSocketRef      // the dictation socket, made on first use (sockets.go)
 	// heard is told when the owner speaks in a conversation (extensions.go ownerHeard): the extensions' when they
 	// listen; nil: none.
 	heard ownerHeard

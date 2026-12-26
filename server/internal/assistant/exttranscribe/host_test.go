@@ -50,6 +50,7 @@ type fakeTranscribers struct {
 	info    extwire.TranscriptionInfo
 	infoErr error
 	dialErr error
+	answer  func(ref string) (extwire.TranscriptionInfo, error) // when set, answers info instead; it may block
 
 	mu         sync.Mutex
 	asked      []string      // the refs info was asked for
@@ -59,12 +60,16 @@ type fakeTranscribers struct {
 
 func (f *fakeTranscribers) TranscriptionInfo(ctx context.Context, ref string) (extwire.TranscriptionInfo, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.asked = append(f.asked, ref)
 	if deadline, ok := ctx.Deadline(); ok {
 		f.infoWithin = time.Until(deadline)
 	}
-	return f.info, f.infoErr
+	info, err, answer := f.info, f.infoErr, f.answer
+	f.mu.Unlock()
+	if answer != nil {
+		return answer(ref)
+	}
+	return info, err
 }
 
 func (f *fakeTranscribers) TranscriptionDial(_ context.Context, ref string) (*websocket.Conn, func(), error) {
