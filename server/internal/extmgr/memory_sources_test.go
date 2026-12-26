@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -20,7 +21,7 @@ import (
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/extension"
 	pserve "github.com/nwverse/persona/server/internal/extension/serve"
-	"github.com/nwverse/persona/server/internal/extmgr/memoryengine"
+	"github.com/nwverse/persona/server/internal/extmgr/memoryhost"
 	"github.com/nwverse/persona/server/internal/extmgr/memoryrpc"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -245,8 +246,8 @@ func memoryTestBounds() MemoryReadBounds {
 	return MemoryReadBounds{PageLimit: 200, ReadTimeout: 2 * time.Minute, TotalMost: 128 << 20, CallTimeout: 50 * time.Millisecond, AnswerMost: 1 << 20}
 }
 
-// The connectors of an extension that declares memory_sources are the ones whose read tools are withheld from the
-// assistant's conversations; another extension's are not.
+// Existing plugins still receive only contribution, limit and after. Short pages are followed too, through pools
+// larger than the old five-page limit, without treating a full prefix as the complete source.
 func TestMemoryConnector(t *testing.T) {
 	mk := func(id, contributes string) *extension.Extension {
 		m := &extension.Manifest{ID: id, Name: id}
@@ -448,8 +449,26 @@ func assertUnboundAssistantOutlets(t *testing.T, h *Manager) {
 	}
 }
 
+// A page's standing_bytes, the budget the program wants for its standing entries (#15312), goes through as stated:
+// the assistant caps it. Left out, it is 0.
 func TestMemoryChangedTargetedSingleSourceInvalidation(t *testing.T) {
 	h, _ := extensionTestHub(t)
+	var firstGeneration atomic.Uint64
+	firstGeneration.Store(1)
+	h.extensions.memory.BindGeneration(func(runtime memoryhost.Runtime) uint64 {
+		hp, _ := runtime.(*hubExtension)
+		if hp == nil {
+			return 0
+		}
+		if hp.id == "qa-mem-a" {
+			return firstGeneration.Load()
+		}
+		if hp.id == "qa-mem-b" {
+			return 1
+		}
+		return 0
+	})
+
 	ctx := context.Background()
 
 	installMem := func(id, contrib, name string) *extension.Extension {
@@ -474,14 +493,7 @@ func TestMemoryChangedTargetedSingleSourceInvalidation(t *testing.T) {
 	pPlain := h.extensions.reg.SnapshotExact("qa-plain-ext")
 
 	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
-	h.extensions.memory.Now = func() time.Time { return now }
-	procGens := map[string]uint64{"qa-mem-a": 1, "qa-mem-b": 1}
-	h.extensions.memory.ProcGen = func(hp memoryengine.Runtime) uint64 {
-		if hp == nil {
-			return 0
-		}
-		return procGens[hp.(*hubExtension).id]
-	}
+	h.extensions.memory.BindClock(func() time.Time { return now })
 
 	callerA := &fakeMemoryCaller{contrib: "memory-a", pages: map[string]json.RawMessage{
 		"": json.RawMessage(`{"entries": [{"id": "a-1", "text": "alpha v1", "status": "active"}], "tagged": true, "has_more": false}`),
@@ -489,7 +501,7 @@ func TestMemoryChangedTargetedSingleSourceInvalidation(t *testing.T) {
 	callerB := &fakeMemoryCaller{contrib: "memory-b", pages: map[string]json.RawMessage{
 		"": json.RawMessage(`{"entries": [{"id": "b-1", "text": "beta v1", "status": "active"}], "tagged": true, "has_more": false}`),
 	}}
-	h.extensions.memory.Caller = func(ext string) memoryengine.Caller {
+	h.extensions.memory.BindCaller(func(ext string) memoryhost.Caller {
 		switch ext {
 		case "qa-mem-a":
 			return callerA
@@ -498,7 +510,7 @@ func TestMemoryChangedTargetedSingleSourceInvalidation(t *testing.T) {
 		default:
 			return nil
 		}
-	}
+	})
 
 	hpA := h.extensions.get("qa-mem-a")
 	hpB := h.extensions.get("qa-mem-b")
@@ -514,17 +526,17 @@ func TestMemoryChangedTargetedSingleSourceInvalidation(t *testing.T) {
 
 	// 2. Non-memory extension, malformed JSON, unknown contribution, and cross-extension spoof of another active
 	// extension's contribution ("memory-b" from qa-mem-a) are all safely ignored.
-	h.extensions.memoryChanged(hpPlain, pPlain, json.RawMessage(`{"data_generation": 1}`))
-	h.extensions.memoryChanged(hpA, pA, json.RawMessage(`{invalid`))
-	h.extensions.memoryChanged(hpA, pA, json.RawMessage(`{"contribution": "other", "data_generation": 1}`))
-	h.extensions.memoryChanged(hpA, pA, json.RawMessage(`{"contribution": "memory-b", "data_generation": 1}`))
+	h.extensions.memoryHost().Changed(hpPlain, pPlain, json.RawMessage(`{"data_generation": 1}`))
+	h.extensions.memoryHost().Changed(hpA, pA, json.RawMessage(`{invalid`))
+	h.extensions.memoryHost().Changed(hpA, pA, json.RawMessage(`{"contribution": "other", "data_generation": 1}`))
+	h.extensions.memoryHost().Changed(hpA, pA, json.RawMessage(`{"contribution": "memory-b", "data_generation": 1}`))
 	if notified != 0 {
 		t.Fatalf("ignored events notified=%d, want 0", notified)
 	}
 
 	// 3. Targeted memory.changed for qa-mem-a fires callback and re-reads ONLY qa-mem-a, reusing fresh qa-mem-b.
 	callerA.pages[""] = json.RawMessage(`{"entries": [{"id": "a-1", "text": "alpha v2 after mark_wrong", "status": "active"}], "tagged": true, "has_more": false}`)
-	h.extensions.memoryChanged(hpA, pA, json.RawMessage(`{"contribution": "memory-a", "data_generation": 1, "reason": "mark_wrong"}`))
+	h.extensions.memoryHost().Changed(hpA, pA, json.RawMessage(`{"contribution": "memory-a", "data_generation": 1, "reason": "mark_wrong"}`))
 	if notified != 1 {
 		t.Fatalf("after gen=1 notified=%d, want 1", notified)
 	}
@@ -537,13 +549,13 @@ func TestMemoryChangedTargetedSingleSourceInvalidation(t *testing.T) {
 	}
 
 	// 4. Duplicate or out-of-order data_generation is deduplicated.
-	h.extensions.memoryChanged(hpA, pA, json.RawMessage(`{"contribution": "memory-a", "data_generation": 1}`))
+	h.extensions.memoryHost().Changed(hpA, pA, json.RawMessage(`{"contribution": "memory-a", "data_generation": 1}`))
 	if notified != 1 {
 		t.Fatalf("duplicate gen=1 notified=%d, want 1", notified)
 	}
 
 	// 5. Higher data_generation invalidates again; omitted contribution/generation also invalidates unconditionally.
-	h.extensions.memoryChanged(hpA, pA, json.RawMessage(`{"contribution": "memory-a", "data_generation": 2}`))
+	h.extensions.memoryHost().Changed(hpA, pA, json.RawMessage(`{"contribution": "memory-a", "data_generation": 2}`))
 	if notified != 2 {
 		t.Fatalf("gen=2 notified=%d, want 2", notified)
 	}
@@ -551,7 +563,7 @@ func TestMemoryChangedTargetedSingleSourceInvalidation(t *testing.T) {
 	if len(callerA.asked) != 3 || len(callerB.asked) != 1 {
 		t.Fatalf("after gen=2: askedA=%d askedB=%d, want A=3 B=1", len(callerA.asked), len(callerB.asked))
 	}
-	h.extensions.memoryChanged(hpA, pA, json.RawMessage(`{}`))
+	h.extensions.memoryHost().Changed(hpA, pA, json.RawMessage(`{}`))
 	if notified != 3 {
 		t.Fatalf("empty params notified=%d, want 3", notified)
 	}
@@ -562,8 +574,8 @@ func TestMemoryChangedTargetedSingleSourceInvalidation(t *testing.T) {
 
 	// 6. In-place host.Proc crash-restart / reconnect (same *hubExtension pointer, proc.Generation() incremented):
 	// (a) markChanged resets lastGen=2 so data_generation=1 from the restarted child is accepted (not dropped).
-	procGens["qa-mem-a"] = 2
-	h.extensions.memoryChanged(hpA, pA, json.RawMessage(`{"contribution": "memory-a", "data_generation": 1}`))
+	firstGeneration.Store(2)
+	h.extensions.memoryHost().Changed(hpA, pA, json.RawMessage(`{"contribution": "memory-a", "data_generation": 1}`))
 	if notified != 4 {
 		t.Fatalf("in-place restart gen=1 notified=%d, want 4", notified)
 	}
@@ -573,9 +585,9 @@ func TestMemoryChangedTargetedSingleSourceInvalidation(t *testing.T) {
 	}
 	// (b) If qa-mem-a crashes/restarts again (procGen 2 -> 3) and sibling qa-mem-b triggers a targeted refresh
 	// before qa-mem-a emits any event, beginRead must NOT reuse qa-mem-a's pre-restart cached read.
-	procGens["qa-mem-a"] = 3
+	firstGeneration.Store(3)
 	callerA.pages[""] = json.RawMessage(`{"entries": [{"id": "a-1", "text": "alpha v3 after in-place restart", "status": "active"}], "tagged": true, "has_more": false}`)
-	h.extensions.memoryChanged(hpB, pB, json.RawMessage(`{"contribution": "memory-b", "data_generation": 1}`))
+	h.extensions.memoryHost().Changed(hpB, pB, json.RawMessage(`{"contribution": "memory-b", "data_generation": 1}`))
 	if notified != 5 {
 		t.Fatalf("sibling targeted event notified=%d, want 5", notified)
 	}
@@ -589,7 +601,7 @@ func TestMemoryChangedTargetedSingleSourceInvalidation(t *testing.T) {
 	h.extensions.mu.Lock()
 	h.extensions.byID["qa-mem-a"] = hpARestart
 	h.extensions.mu.Unlock()
-	h.extensions.memoryChanged(hpARestart, pA, json.RawMessage(`{"contribution": "memory-a", "data_generation": 1}`))
+	h.extensions.memoryHost().Changed(hpARestart, pA, json.RawMessage(`{"contribution": "memory-a", "data_generation": 1}`))
 	if notified != 6 {
 		t.Fatalf("restarted runtime gen=1 notified=%d, want 6", notified)
 	}
@@ -607,7 +619,7 @@ func TestMemoryChangedTargetedSingleSourceInvalidation(t *testing.T) {
 
 	// 8. When sibling cache exceeds memoryrpc.SourceCacheFresh (15m), targeted refresh re-reads sibling too.
 	now = now.Add(memoryrpc.SourceCacheFresh + time.Second)
-	h.extensions.memoryChanged(hpARestart, pA, json.RawMessage(`{"contribution": "memory-a", "data_generation": 2}`))
+	h.extensions.memoryHost().Changed(hpARestart, pA, json.RawMessage(`{"contribution": "memory-a", "data_generation": 2}`))
 	_ = h.MemorySourceReads(ctx, memoryTestBounds())
 	if len(callerA.asked) != 9 || len(callerB.asked) != 4 {
 		t.Fatalf("stale sibling during targeted read: askedA=%d askedB=%d, want A=9 B=4", len(callerA.asked), len(callerB.asked))
@@ -618,7 +630,7 @@ func TestMemoryChangedTargetedSingleSourceInvalidation(t *testing.T) {
 		t.Fatalf("disable qa-mem-a: %v", err)
 	}
 	beforeNotified := notified
-	h.extensions.memoryChanged(hpARestart, pA, json.RawMessage(`{"contribution": "memory-a", "data_generation": 99}`))
+	h.extensions.memoryHost().Changed(hpARestart, pA, json.RawMessage(`{"contribution": "memory-a", "data_generation": 99}`))
 	if notified != beforeNotified {
 		t.Fatalf("disabled extension memory.changed notified=%d, want %d", notified, beforeNotified)
 	}
@@ -670,6 +682,21 @@ func (c *clockedMemoryCaller) Call(_ context.Context, method string, params, out
 func TestMemorySourcesEventDrivenRefreshAndStructuredLogs(t *testing.T) {
 	ctx := context.Background()
 	h, _ := extensionTestHub(t)
+	var firstGeneration atomic.Uint64
+	firstGeneration.Store(1)
+	h.extensions.memory.BindGeneration(func(runtime memoryhost.Runtime) uint64 {
+		hp, _ := runtime.(*hubExtension)
+		if hp == nil {
+			return 0
+		}
+		if hp.id == "qa-mem-a" {
+			return firstGeneration.Load()
+		}
+		if hp.id == "qa-mem-b" {
+			return 1
+		}
+		return 0
+	})
 
 	installMem := func(id, contrib, name string) *extension.Extension {
 		t.Helper()
@@ -722,18 +749,11 @@ func TestMemorySourcesEventDrivenRefreshAndStructuredLogs(t *testing.T) {
 		now = ts
 		clockMu.Unlock()
 	}
-	h.extensions.memory.Now = func() time.Time {
+	h.extensions.memory.BindClock(func() time.Time {
 		clockMu.Lock()
 		defer clockMu.Unlock()
 		return now
-	}
-	procGens := map[string]uint64{"qa-mem-a": 1, "qa-mem-b": 1}
-	h.extensions.memory.ProcGen = func(hp memoryengine.Runtime) uint64 {
-		if hp == nil {
-			return 0
-		}
-		return procGens[hp.(*hubExtension).id]
-	}
+	})
 
 	const sensitiveFixture = "synthetic-private-memory-body-must-never-appear-in-logs"
 	callerA := &clockedMemoryCaller{
@@ -753,7 +773,7 @@ func TestMemorySourcesEventDrivenRefreshAndStructuredLogs(t *testing.T) {
 			"": json.RawMessage(`{"entries": [{"id": "mem-b-1", "text": "beta v1", "status": "active"}], "tagged": true, "has_more": false}`),
 		},
 	}
-	h.extensions.memory.Caller = func(ext string) memoryengine.Caller {
+	h.extensions.memory.BindCaller(func(ext string) memoryhost.Caller {
 		if ext == "qa-mem-a" {
 			return callerA
 		}
@@ -761,7 +781,7 @@ func TestMemorySourcesEventDrivenRefreshAndStructuredLogs(t *testing.T) {
 			return callerB
 		}
 		return nil
-	}
+	})
 
 	hpA := h.extensions.get("qa-mem-a")
 	notified := 0
@@ -792,7 +812,7 @@ func TestMemorySourcesEventDrivenRefreshAndStructuredLogs(t *testing.T) {
 	// while reusing B without issuing an RPC or full-pull log for B.
 	advance(5 * time.Minute)
 	callerA.pages[""] = json.RawMessage(`{"entries": [{"id": "mem-a-1", "text": "alpha v2", "status": "active"}], "tagged": true, "has_more": true, "after": "p2"}`)
-	h.extensions.memoryChanged(hpA, pA, json.RawMessage(`{"contribution": "memory-a", "data_generation": 1, "reason": "mark_wrong"}`))
+	h.extensions.memoryHost().Changed(hpA, pA, json.RawMessage(`{"contribution": "memory-a", "data_generation": 1, "reason": "mark_wrong"}`))
 	if notified != 1 {
 		t.Fatalf("notified=%d, want 1", notified)
 	}
@@ -806,13 +826,13 @@ func TestMemorySourcesEventDrivenRefreshAndStructuredLogs(t *testing.T) {
 	}
 
 	// Duplicate data_generation=1 does not notify.
-	h.extensions.memoryChanged(hpA, pA, json.RawMessage(`{"contribution": "memory-a", "data_generation": 1}`))
+	h.extensions.memoryHost().Changed(hpA, pA, json.RawMessage(`{"contribution": "memory-a", "data_generation": 1}`))
 	if notified != 1 {
 		t.Fatalf("duplicate data_generation notified=%d, want 1", notified)
 	}
 
 	// 3. Empty memory.changed({}) logs reason=event for A and still reuses B (total age ~5m < 15m).
-	h.extensions.memoryChanged(hpA, pA, json.RawMessage(`{}`))
+	h.extensions.memoryHost().Changed(hpA, pA, json.RawMessage(`{}`))
 	if notified != 2 {
 		t.Fatalf("empty event notified=%d, want 2", notified)
 	}
@@ -828,7 +848,7 @@ func TestMemorySourcesEventDrivenRefreshAndStructuredLogs(t *testing.T) {
 	_ = h.MemorySourceReads(ctx, memoryTestBounds()) // untargeted refresh populates cachedAt=23:55 for A and B
 	_ = takeLogs()
 	setClock(time.Date(2026, 12, 27, 0, 2, 0, 0, loc))
-	h.extensions.memoryChanged(hpA, pA, json.RawMessage(`{"contribution": "memory-a", "data_generation": 2}`))
+	h.extensions.memoryHost().Changed(hpA, pA, json.RawMessage(`{"contribution": "memory-a", "data_generation": 2}`))
 	_ = h.MemorySourceReads(ctx, memoryTestBounds())
 	rolloverLogs := takeLogs()
 	if len(rolloverLogs) != 2 || !strings.Contains(rolloverLogs[1], "contribution=memory-b reason=day_rollover duration=40ms pages=1 ok=true") {
@@ -845,8 +865,8 @@ func TestMemorySourcesEventDrivenRefreshAndStructuredLogs(t *testing.T) {
 
 	// 6. In-place plugin restart via memorySourceUp fires notification without memory.changed and logs reason=plugin_restart.
 	beforeNotify := notified
-	procGens["qa-mem-a"] = 2
-	h.extensions.memorySourceUp(hpA, pA)
+	firstGeneration.Store(2)
+	h.extensions.memoryHost().SourceUp(hpA, pA)
 	if notified != beforeNotify+1 {
 		t.Fatalf("memorySourceUp on restart notified=%d, want %d", notified, beforeNotify+1)
 	}
@@ -860,7 +880,7 @@ func TestMemorySourcesEventDrivenRefreshAndStructuredLogs(t *testing.T) {
 	// and subsequent retry logs reason=retry for A and reason=untargeted for fresh healthy sibling B.
 	callerA.failAt = "p2"
 	callerA.err = errors.New("boom")
-	h.extensions.memoryChanged(hpA, pA, json.RawMessage(`{"contribution": "memory-a", "data_generation": 1}`))
+	h.extensions.memoryHost().Changed(hpA, pA, json.RawMessage(`{"contribution": "memory-a", "data_generation": 1}`))
 	reads = h.MemorySourceReads(ctx, memoryTestBounds())
 	if reads[0].Err == nil {
 		t.Fatal("expected page-2 failure")

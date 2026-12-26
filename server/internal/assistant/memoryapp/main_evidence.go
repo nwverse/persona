@@ -37,6 +37,12 @@ const (
 	verification
 	pairedThemes
 	testBreadth
+	workspace
+	modification
+	inspection
+	delivery
+	readReceipt
+	runtimeState
 )
 
 var unboundPattern = lazyre.New(`(?i)无项目|(?:没[有]?|未|不|无|尚未)绑定|项目(?:名)?为空|未指定项目|unbound|without (?:a )?(?:bound )?project|no project`) // i18n-ignore: query vocabulary
@@ -45,6 +51,12 @@ var facetPatterns = []struct {
 	facet uint32
 	re    *lazyre.Regexp
 }{
+	{workspace, lazyre.New(`(?i)工作区|工作树|目录|worktree|workspace|directory`)},          // i18n-ignore: query vocabulary
+	{modification, lazyre.New(`(?i)只读|读写|写入|写文件|改文件|修改|改动|read.only|modify|write`)}, // i18n-ignore: query vocabulary
+	{inspection, lazyre.New(`(?i)复核|审查|审阅|评审|review|inspect`)},                      // i18n-ignore: query vocabulary
+	{delivery, lazyre.New(`(?i)通知|送达|投递|收件箱|notification|inbox|delivered`)},         // i18n-ignore: query vocabulary
+	{readReceipt, lazyre.New(`(?i)已读|未读|读过|看到|看过|阅读|查收|read receipt|seen by`)},      // i18n-ignore: query vocabulary
+	{runtimeState, lazyre.New(`(?i)运行|跑起来|在服|健康|生效|进程|槽位|health|running|runtime`)},  // i18n-ignore: query vocabulary
 	{unbound, unboundPattern},
 	{bound, lazyre.New(`(?i)绑定项目|已绑定|项目绑定|bound project|project binding`)},  // i18n-ignore: query vocabulary
 	{global, lazyre.New(`(?i)全局|通用|global`)},                                // i18n-ignore: query vocabulary
@@ -94,6 +106,12 @@ func (f evidenceFacets) overlap(other evidenceFacets) evidenceFacets {
 func (f evidenceFacets) count() int { return bits.OnesCount32(f.mask) }
 
 func (q evidenceFacets) applicable(f evidenceFacets) bool {
+	if q.has(delivery|readReceipt) && !f.has(delivery|readReceipt) {
+		return false
+	}
+	if q.has(deployment|runtimeState) && !f.has(runtimeState) {
+		return false
+	}
 	if q.has(unbound) && !q.has(bound) && f.has(bound) && !f.has(unbound) {
 		return false
 	}
@@ -117,7 +135,20 @@ type factCoverage struct {
 	facets evidenceFacets
 }
 
+func (c factCoverage) sharesObject(other factCoverage) bool {
+	for term := range c.terms {
+		if other.terms[term] && !taskFiller.MatchString(term) && evidenceFor(term).mask == 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func (c factCoverage) novelty(other factCoverage) int {
+	// A new action on a different object is not additional coverage.
+	if !c.sharesObject(other) {
+		return 0
+	}
 	n := bits.OnesCount32(c.facets.mask &^ other.facets.mask)
 	for term := range c.terms {
 		if !other.terms[term] {
@@ -155,7 +186,8 @@ func preferCoverage(rows []Entry, coverage map[string]factCoverage) {
 var clausePunctuation = strings.NewReplacer(",", " ", ".", " ", "!", " ", "?", " ")
 
 func (q evidenceFacets) allowsRule(overlap evidenceFacets) bool {
-	return overlap.has(reporting|language) || overlap.has(testScope|testBreadth) ||
+	return overlap.has(workspace|modification) || overlap.has(workspace|inspection) ||
+		overlap.has(reporting|language) || overlap.has(testScope|testBreadth) ||
 		q.has(waiting) && q.mask&(approval|polling) != 0 && overlap.has(waiting)
 }
 

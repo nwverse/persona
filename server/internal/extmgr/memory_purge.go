@@ -9,6 +9,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/extmgr/memoryhost"
 )
 
 func (h *Manager) purgeSignal() chan struct{} {
@@ -136,12 +137,6 @@ func (h *Manager) resumeConnectorPurge(ctx context.Context, st memorypurge.Store
 	return out, errors.Join(err, loadErr)
 }
 
-// resolvePurgeEngine only admits the granted archive writer for its exact live
-// installation and dataset. Legacy memory_sources has no receipt or readback.
-func (h *Manager) resolvePurgeEngine(target assistantwire.PurgeTarget) memorypurge.Engine {
-	return h.activeMemoryService().ResolvePurgeEngine(target)
-}
-
 // Only unfinished connector work needs a retry timer. Startup also covers
 // restored ledgers and a crash between acceptance and notification.
 func (h *Manager) memoryPurgeLoop(ctx context.Context) {
@@ -187,12 +182,12 @@ func (h *Manager) retryMemoryPurges(ctx context.Context, st memorypurge.Store) {
 		t := intent.Tombstone
 		if intent.LocalSettled() && h.extensions != nil {
 			if cfg := h.extensions.memory.EngineConfig(); cfg != nil {
-				for _, b := range cfg.Bindings() {
+				for _, b := range memoryhost.Bindings(cfg) {
 					if b.ConfirmCleanPurge != string(t.ID) {
 						continue
 					}
 					p := h.extensions.reg.Snapshot(b.Extension)
-					if !b.Matches(p) {
+					if !memoryhost.Matches(b, p) {
 						continue
 					}
 					target := assistantwire.PurgeTarget{Installation: db.ExtensionInstallationScope(p.Record.StorageKey(), p.Record.InstalledAt), Dataset: b.Dataset}

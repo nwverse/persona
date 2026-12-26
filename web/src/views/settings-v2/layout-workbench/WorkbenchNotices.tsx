@@ -78,23 +78,24 @@ function workbenchNotices({ layout, status, protectedUndo, overallAdoption }: Wo
       },
     });
   }
-  if (overallAdoption.canShowBanner) {
-    const { plan } = overallAdoption;
+  if (overallAdoption.canShowBanner && overallAdoption.serverSummary) {
+    const { serverSummary } = overallAdoption;
+    const customCount = serverSummary.overrideCount + serverSummary.dormantCount;
     notices.push({
       id: "recommendation",
       tone: "accent",
       icon: "spark",
-      text: t("settings-ui-layout.overall_adopt_banner_title", { count: plan.totalChanges }),
+      text: t("settings-ui-layout.overall_adopt_banner_title", { count: serverSummary.totalChanges }),
       detail: [
-        t("settings-ui-layout.overall_adopt_banner_regions", { count: plan.regions.length }),
-        ...(plan.safeCount > 0 ? [t("settings-ui-layout.adopt_banner_safe", { count: plan.safeCount })] : []),
-        ...(plan.overrideCount > 0 ? [t("settings-ui-layout.adopt_banner_custom_kept", { count: plan.overrideCount })] : []),
+        t("settings-ui-layout.overall_adopt_banner_regions", { count: serverSummary.regionCount }),
+        ...(serverSummary.safeCount > 0 ? [t("settings-ui-layout.adopt_banner_safe", { count: serverSummary.safeCount })] : []),
+        ...(customCount > 0 ? [t("settings-ui-layout.adopt_banner_custom_kept", { count: customCount })] : []),
       ].join(" · "),
       data: {
         "data-testid": "uil-overall-adopt-banner",
-        "data-overall-adopt-digest": plan.recommendationDigest,
-        "data-overall-adopt-scope": plan.scope,
-        "data-overall-adopt-total": plan.totalChanges,
+        "data-overall-adopt-digest": serverSummary.digest,
+        "data-overall-adopt-scope": serverSummary.scope,
+        "data-overall-adopt-total": serverSummary.totalChanges,
       },
       action: {
         label: t("settings-ui-layout.overall_adopt_review_btn"),

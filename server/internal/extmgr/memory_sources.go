@@ -2,17 +2,64 @@ package extmgr
 
 import (
 	"context"
-	"encoding/json"
 	"slices"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	memorypurge "github.com/nwverse/persona/server/internal/assistant/memorycontrols/purge"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extension/host"
-	"github.com/nwverse/persona/server/internal/extmgr/memoryengine"
+	"github.com/nwverse/persona/server/internal/extmgr/memoryhost"
 	"github.com/nwverse/persona/server/internal/kbwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
+
+type MemorySourceRead = memoryhost.MemorySourceRead
+type MemoryReadBounds = memoryhost.MemoryReadBounds
+
+func DefaultMemoryReadBounds() MemoryReadBounds { return memoryhost.DefaultMemoryReadBounds() }
+
+func (hp *hubExtension) MemoryProcess() *host.Proc          { return hp.proc }
+func (hp *hubExtension) MemoryEpoch() *uint64               { return hp.settingsEpoch }
+func (hp *hubExtension) MemorySignals() *memoryhost.Signals { return &hp.memorySignals }
+
+func (ps *extensions) memoryHost() *memoryhost.Sources {
+	if ps == nil {
+		return nil
+	}
+	lookup := func(id string) memoryhost.Runtime {
+		if hp := ps.runtimeAt(id); hp != nil {
+			return hp
+		}
+		return nil
+	}
+	notify := func() {
+		if ps.h != nil {
+			ps.h.notifyMemorySourcesChanged(ps.runtimeContext(nil))
+		}
+	}
+	return memoryhost.NewSources(ps.reg, &ps.memory, lookup, sameExtensionRevision, notify, ps.logf)
+}
+
+func (h *Manager) memoryService() *memoryhost.Service {
+	if h == nil {
+		return nil
+	}
+	var cfg *memoryhost.Config
+	if h.cfg != nil {
+		cfg = h.cfg.ExtensionMemoryEngines
+	}
+	var sources *memoryhost.Sources
+	if h.startedNow() {
+		sources = h.extensions.memoryHost()
+	}
+	return memoryhost.New(sources, h.store, h.isMember, h.startedNow, cfg)
+}
+
+func (h *Manager) resolvePurgeEngine(target assistantwire.PurgeTarget) memorypurge.Engine {
+	return h.memoryService().ResolvePurgeEngine(target)
+}
 
 // OnMemorySourcesChanged registers a non-blocking callback invoked whenever a running memory extension reports a
 // live data mutation via the "memory.changed" event so downstream caches can refresh immediately without waiting
@@ -88,20 +135,66 @@ func memoryWithheldResult(name string) proto.ToolResult {
 }
 
 func (h *Manager) MemorySourcesGeneration() uint64 {
-	return h.activeMemoryService().MemorySourcesGeneration()
+	return h.memoryService().MemorySourcesGeneration()
 }
 
 func (h *Manager) MemorySourceReads(ctx context.Context, b MemoryReadBounds) []MemorySourceRead {
-	return h.activeMemoryService().MemorySourceReads(ctx, b)
+	return h.memoryService().MemorySourceReads(ctx, b)
 }
 
 func (h *Manager) MemorySceneReads(ctx context.Context, b MemoryReadBounds, scene wire.MemoryEntriesParams) []MemorySourceRead {
-	return h.activeMemoryService().MemorySceneReads(ctx, b, scene)
+	return h.memoryService().MemorySceneReads(ctx, b, scene)
 }
 
 func (h *Manager) PrimaryMemorySceneReads(ctx context.Context, b MemoryReadBounds, scene wire.MemoryEntriesParams, includeAssistantOnly bool) []MemorySourceRead {
-	return h.activeMemoryService().PrimaryMemorySceneReads(ctx, b, scene, includeAssistantOnly)
+	return h.memoryService().PrimaryMemorySceneReads(ctx, b, scene, includeAssistantOnly)
 }
+
+func (h *Manager) MemorySceneConfigured() bool {
+	return h.memoryService().MemorySceneConfigured()
+}
+
+func (h *Manager) LocalPrimaryMemory() bool {
+	return h.memoryService().LocalPrimaryMemory()
+}
+
+func (h *Manager) PrimaryMemoryConfigured() bool {
+	return h.memoryService().PrimaryMemoryConfigured()
+}
+
+func (h *Manager) MemoryRetainConfigured() bool {
+	return h.memoryService().MemoryRetainConfigured()
+}
+
+func (h *Manager) WorkerMemoryWritable() bool {
+	return h.memoryService().WorkerMemoryWritable()
+}
+
+func (h *Manager) MemoryRetainConsumer() kbwire.EventConsumer {
+	return h.memoryService().MemoryRetainConsumer()
+}
+
+func (h *Manager) MemoryRetainAllowed(ctx context.Context, consumer kbwire.EventConsumer, categories []string) (bool, error) {
+	return h.memoryService().MemoryRetainAllowed(ctx, consumer, categories)
+}
+
+func (h *Manager) RetainMemorySource(ctx context.Context, consumer kbwire.EventConsumer, event kbwire.DurableEvent, material kbwire.RetainMaterial, reserve func() (func(), error)) error {
+	return h.memoryService().RetainMemorySource(ctx, consumer, event, material, reserve)
+}
+
+func (h *Manager) PollMemoryRetain(ctx context.Context, consumer kbwire.EventConsumer, r kbwire.RetainSubmitted) (string, error) {
+	return h.memoryService().PollMemoryRetain(ctx, consumer, r)
+}
+
+var (
+	ErrMemoryProviderAmbiguous = memoryhost.ErrMemoryProviderAmbiguous
+	ErrMemoryProviderMissing   = memoryhost.ErrMemoryProviderMissing
+	ErrMemoryMethodUndeclared  = memoryhost.ErrMemoryMethodUndeclared
+	ErrMemoryMethodUnknown     = memoryhost.ErrMemoryMethodUnknown
+	ErrMemoryResponseTooLarge  = memoryhost.ErrMemoryResponseTooLarge
+	ErrMemoryResponseInvalid   = memoryhost.ErrMemoryResponseInvalid
+	ErrMemoryRequestInvalid    = memoryhost.ErrMemoryRequestInvalid
+)
 
 func (h *Manager) MemoryRecall(ctx context.Context, provider string, params wire.MemoryRecallParams) (wire.MemoryRecallResult, error) {
 	return h.memoryService().MemoryRecall(ctx, provider, params)
@@ -118,126 +211,3 @@ func (h *Manager) MemoryTensionBrief(ctx context.Context, provider string, param
 func (h *Manager) MemoryLedgerFeedback(ctx context.Context, provider string, params wire.MemoryLedgerFeedbackParams) (wire.MemoryLedgerFeedbackResult, error) {
 	return h.memoryService().MemoryLedgerFeedback(ctx, provider, params)
 }
-
-func (h *Manager) MemorySceneConfigured() bool {
-	return h.activeMemoryService().MemorySceneConfigured()
-}
-
-func (h *Manager) LocalPrimaryMemory() bool {
-	return h.activeMemoryService().LocalPrimaryMemory()
-}
-
-func (h *Manager) PrimaryMemoryConfigured() bool {
-	return h.activeMemoryService().PrimaryMemoryConfigured()
-}
-
-// MemoryRetainConfigured is checked when the archive's lanes are built.
-// Configuration is loaded before either manager starts its worker loops.
-func (h *Manager) MemoryRetainConfigured() bool {
-	if h == nil {
-		return false
-	}
-	if h.startedNow() && h.extensions != nil {
-		return h.MemoryRetainConsumer() != ""
-	}
-	return h.cfg != nil && h.cfg.ExtensionMemoryEngines.ArchiveWriter() != nil
-}
-
-func (h *Manager) WorkerMemoryWritable() bool {
-	return h.activeMemoryService().WorkerMemoryWritable()
-}
-
-func (h *Manager) MemoryRetainConsumer() kbwire.EventConsumer {
-	return h.activeMemoryService().MemoryRetainConsumer()
-}
-
-func (h *Manager) MemoryRetainAllowed(ctx context.Context, consumer kbwire.EventConsumer, categories []string) (bool, error) {
-	return h.activeMemoryService().MemoryRetainAllowed(ctx, consumer, categories)
-}
-
-func (h *Manager) PollMemoryRetain(ctx context.Context, consumer kbwire.EventConsumer, r kbwire.RetainSubmitted) (string, error) {
-	return h.activeMemoryService().PollMemoryRetain(ctx, consumer, r)
-}
-
-func (h *Manager) RetainMemorySource(ctx context.Context, consumer kbwire.EventConsumer, event kbwire.DurableEvent, material kbwire.RetainMaterial, reserve func() (func(), error)) error {
-	return h.activeMemoryService().RetainMemorySource(ctx, consumer, event, material, reserve)
-}
-
-type MemoryReadBounds = memoryengine.MemoryReadBounds
-type MemorySourceRead = memoryengine.MemorySourceRead
-type memoryEngineConfig = memoryengine.Config
-type memoryInstallation = memoryengine.Installation
-
-func DefaultMemoryReadBounds() MemoryReadBounds { return memoryengine.DefaultMemoryReadBounds() }
-
-func (hp *hubExtension) MemoryProcess() *host.Proc { return hp.proc }
-
-func (hp *hubExtension) MemoryEpoch() *uint64 { return hp.settingsEpoch }
-
-func (hp *hubExtension) MemoryState() *memoryengine.RuntimeState { return &hp.memoryState }
-
-func (ps *extensions) memoryService() *memoryengine.Service {
-	if ps == nil {
-		return nil
-	}
-	s := &memoryengine.Service{Tracker: &ps.memory, Registry: ps.reg, Logf: ps.logf, RuntimeAt: func(id string) memoryengine.Runtime {
-		if hp := ps.runtimeAt(id); hp != nil {
-			return hp
-		}
-		return nil
-	}}
-	if ps.h != nil {
-		s.Notify = func() { ps.h.notifyMemorySourcesChanged(ps.runtimeContext(nil)) }
-	}
-	return s
-}
-
-// Wait for the manager startup signal before observing the installed extensions.
-// An active manager without extension support has a complete, empty set of reads.
-func (h *Manager) activeMemoryService() *memoryengine.Service {
-	if h == nil || !h.startedNow() {
-		return nil
-	}
-	if h.extensions == nil {
-		return &memoryengine.Service{}
-	}
-	return h.memoryService()
-}
-
-func (h *Manager) memoryService() *memoryengine.Service {
-	if h == nil {
-		return nil
-	}
-	s := h.extensions.memoryService()
-	if s != nil {
-		s.Store = h.store
-		s.IsMember = h.isMember
-	}
-	return s
-}
-
-func (ps *extensions) memorySourcesConfigChanged(c extension.Change) {
-	ps.memoryService().ConfigChanged(c)
-}
-
-func (ps *extensions) memoryChanged(hp *hubExtension, p *extension.Extension, params json.RawMessage) {
-	if hp != nil {
-		ps.memoryService().Changed(hp, p, params)
-	}
-}
-
-func (ps *extensions) memorySourceUp(hp *hubExtension, p *extension.Extension) {
-	if ps != nil && hp != nil && p != nil && sameExtensionRevision(ps.reg.SnapshotExact(p.Record.ID), p) {
-		ps.memoryService().SourceUp(hp, p)
-	}
-}
-
-var (
-	ErrMemoryProviderAmbiguous = memoryengine.ErrMemoryProviderAmbiguous
-	ErrMemoryProviderMissing   = memoryengine.ErrMemoryProviderMissing
-	ErrMemoryMethodUndeclared  = memoryengine.ErrMemoryMethodUndeclared
-	ErrMemoryMethodUnknown     = memoryengine.ErrMemoryMethodUnknown
-	ErrMemoryResponseTooLarge  = memoryengine.ErrMemoryResponseTooLarge
-	ErrMemoryResponseInvalid   = memoryengine.ErrMemoryResponseInvalid
-	ErrMemoryRequestInvalid    = memoryengine.ErrMemoryRequestInvalid
-)

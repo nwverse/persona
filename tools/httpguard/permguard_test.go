@@ -954,6 +954,636 @@ func f() {
 	})
 }
 
+func TestPermGuardLexicalScopeIsolation(t *testing.T) {
+	// A nested function literal must create a derived scope. Its parameters,
+	// results and locals never write back to the outer function scope, so an
+	// outer use of a same-named package constant is still evaluated.
+	t.Run("closure parameter does not mask outer package const", func(t *testing.T) {
+		src := `package p
+import "os"
+const mode = 0o666
+func f() {
+	_ = func(mode os.FileMode) {}
+	_ = os.WriteFile("notes.txt", nil, mode)
+}
+`
+		findings := permGuardScanSource(t, src)
+		counts := permGuardCountKinds(findings)
+		if counts[PermGuardKindWorldWritable] != 1 {
+			t.Fatalf("outer package const 0666 must still be reported, got %v", findings)
+		}
+	})
+
+	t.Run("sibling closures do not pollute each other", func(t *testing.T) {
+		src := `package p
+import "os"
+const mode = 0o666
+func f() {
+	g := func(mode os.FileMode) { _ = os.WriteFile("a.txt", nil, mode) }
+	h := func(mode os.FileMode) { _ = os.Chmod("b.txt", mode) }
+	_ = g
+	_ = h
+	_ = os.WriteFile("notes.txt", nil, mode)
+}
+`
+		findings := permGuardScanSource(t, src)
+		counts := permGuardCountKinds(findings)
+		if counts[PermGuardKindWorldWritable] != 1 {
+			t.Fatalf("only the outer package-const call should be reported, got %v", findings)
+		}
+	})
+
+	t.Run("closure body still shadows package const", func(t *testing.T) {
+		src := `package p
+import "os"
+const mode = 0o666
+func f() {
+	_ = func(mode os.FileMode) { _ = os.WriteFile("notes.txt", nil, mode) }
+}
+`
+		if findings := permGuardScanSource(t, src); len(findings) != 0 {
+			t.Fatalf("closure parameter must stay unknown inside the closure: %v", findings)
+		}
+	})
+
+	t.Run("closure assignment does not change outer local", func(t *testing.T) {
+		src := `package p
+import "os"
+func f() {
+	mode := os.FileMode(0o600)
+	g := func() { mode = 0o666 }
+	_ = g
+	_ = os.WriteFile("notes.txt", nil, mode)
+}
+`
+		if findings := permGuardScanSource(t, src); len(findings) != 0 {
+			t.Fatalf("closure scan must not mutate the outer binding: %v", findings)
+		}
+	})
+}
+
+func TestPermGuardAssignmentOrder(t *testing.T) {
+	// A sink call before a later assignment must not be folded to the value
+	// assigned afterwards.
+	t.Run("call before later risky assignment is unknown", func(t *testing.T) {
+		src := `package p
+import "os"
+const mode = 0o666
+func f() {
+	var mode os.FileMode
+	_ = os.WriteFile("notes.txt", nil, mode)
+	mode = 0o666
+}
+`
+		if findings := permGuardScanSource(t, src); len(findings) != 0 {
+			t.Fatalf("call before assignment must not be folded to 0666: %v", findings)
+		}
+	})
+
+	t.Run("call after risky assignment is reported", func(t *testing.T) {
+		src := `package p
+import "os"
+func f() {
+	var mode os.FileMode
+	mode = 0o666
+	_ = os.WriteFile("notes.txt", nil, mode)
+}
+`
+		findings := permGuardScanSource(t, src)
+		counts := permGuardCountKinds(findings)
+		if counts[PermGuardKindWorldWritable] != 1 {
+			t.Fatalf("call after assignment should resolve 0666, got %v", findings)
+		}
+	})
+
+	t.Run("branch assignment cannot erase earlier call", func(t *testing.T) {
+		src := `package p
+import "os"
+func f() {
+	mode := 0o666
+	_ = os.WriteFile("notes.txt", nil, mode)
+	if true {
+		mode = 0o600
+	}
+}
+`
+		findings := permGuardScanSource(t, src)
+		counts := permGuardCountKinds(findings)
+		if counts[PermGuardKindWorldWritable] != 1 {
+			t.Fatalf("call before the branch must still be reported, got %v", findings)
+		}
+	})
+
+	t.Run("branch assignment invalidates binding after branch", func(t *testing.T) {
+		src := `package p
+import "os"
+func f(cond bool) {
+	mode := 0o600
+	if cond {
+		mode = 0o666
+	}
+	_ = os.WriteFile("notes.txt", nil, mode)
+}
+`
+		if findings := permGuardScanSource(t, src); len(findings) != 0 {
+			t.Fatalf("mode after a branch merge must be unknown: %v", findings)
+		}
+	})
+
+	t.Run("loop assignment invalidates binding after loop", func(t *testing.T) {
+		src := `package p
+import "os"
+func f() {
+	mode := 0o600
+	for i := 0; i < 1; i++ {
+		mode = 0o666
+	}
+	_ = os.WriteFile("notes.txt", nil, mode)
+}
+`
+		if findings := permGuardScanSource(t, src); len(findings) != 0 {
+			t.Fatalf("mode after a loop merge must be unknown: %v", findings)
+		}
+	})
+}
+
+func TestPermGuardFlagsAndPermShareCurrentBinding(t *testing.T) {
+	t.Run("locally assigned create flags are recognized together with mode", func(t *testing.T) {
+		src := `package p
+import "os"
+func f() {
+	var flags int
+	flags = os.O_CREATE | os.O_WRONLY
+	_, _ = os.OpenFile("notes.txt", flags, 0o666)
+}
+`
+		findings := permGuardScanSource(t, src)
+		counts := permGuardCountKinds(findings)
+		if counts[PermGuardKindWorldWritable] != 1 {
+			t.Fatalf("create flags and 0666 mode must report world-writable, got %v", findings)
+		}
+	})
+
+	t.Run("locally assigned create flags also enable sensitive rule", func(t *testing.T) {
+		src := `package p
+import "os"
+func f() {
+	var flags int
+	flags = os.O_CREATE | os.O_RDWR
+	_, _ = os.OpenFile("token.json", flags, 0o644)
+}
+`
+		findings := permGuardScanSource(t, src)
+		counts := permGuardCountKinds(findings)
+		if counts[PermGuardKindSensitiveFile] != 1 || counts[PermGuardKindWorldWritable] != 0 {
+			t.Fatalf("create flags with 0644 on token.json should be sensitive only, got %v", findings)
+		}
+	})
+
+	t.Run("call before later create-flag assignment sees no create", func(t *testing.T) {
+		src := `package p
+import "os"
+func f() {
+	flags := os.O_RDONLY
+	_, _ = os.OpenFile("notes.txt", flags, 0o666)
+	flags = os.O_CREATE | os.O_WRONLY
+}
+`
+		if findings := permGuardScanSource(t, src); len(findings) != 0 {
+			t.Fatalf("call at the earlier O_RDONLY point must not see O_CREATE, got %v", findings)
+		}
+	})
+
+	t.Run("latest known flags replace create flags", func(t *testing.T) {
+		src := `package p
+import "os"
+func f() {
+	flags := os.O_CREATE | os.O_WRONLY
+	flags = os.O_RDONLY
+	_, _ = os.OpenFile("notes.txt", flags, 0o666)
+}
+`
+		if findings := permGuardScanSource(t, src); len(findings) != 0 {
+			t.Fatalf("O_RDONLY reassignment excludes creation, got %v", findings)
+		}
+	})
+}
+
+func TestPermGuardBindingSnapshot(t *testing.T) {
+	// A name copied from another must keep the value seen at copy time even
+	// if the source is rebound afterwards.
+	t.Run("alias keeps snapshot across later source reassignment", func(t *testing.T) {
+		src := `package p
+import "os"
+func f() {
+	a := os.FileMode(0o600)
+	b := a
+	a = 0o666
+	_ = os.WriteFile("notes.txt", nil, b)
+}
+`
+		if findings := permGuardScanSource(t, src); len(findings) != 0 {
+			t.Fatalf("b must keep its 0600 snapshot, got %v", findings)
+		}
+	})
+
+	t.Run("self-referential assignment reads previous value", func(t *testing.T) {
+		src := `package p
+import "os"
+func f() {
+	mode := 0o600
+	mode = mode | 0o066
+	_ = os.WriteFile("notes.txt", nil, mode)
+}
+`
+		findings := permGuardScanSource(t, src)
+		counts := permGuardCountKinds(findings)
+		if counts[PermGuardKindWorldWritable] != 1 {
+			t.Fatalf("mode becomes 0666 after self-referential OR, got %v", findings)
+		}
+	})
+
+	t.Run("path atoms are frozen at assignment", func(t *testing.T) {
+		src := `package p
+import (
+	"os"
+	"path/filepath"
+)
+func f(dir string) {
+	p := filepath.Join(dir, "token.json")
+	q := p
+	p = "notes.txt"
+	_ = os.WriteFile(q, nil, 0o644)
+}
+`
+		findings := permGuardScanSource(t, src)
+		counts := permGuardCountKinds(findings)
+		if counts[PermGuardKindSensitiveFile] != 1 {
+			t.Fatalf("q keeps the token.json snapshot, got %v", findings)
+		}
+	})
+}
+
+func TestPermGuardBranchIsolation(t *testing.T) {
+	t.Run("switch case assignment does not leak to sibling case", func(t *testing.T) {
+		src := `package p
+import "os"
+func f(mode os.FileMode) {
+	switch mode {
+	case 1:
+		mode = 0o666
+		_ = os.WriteFile("a.txt", nil, mode)
+	case 2:
+		_ = os.WriteFile("b.txt", nil, mode)
+	}
+}
+`
+		findings := permGuardScanSource(t, src)
+		counts := permGuardCountKinds(findings)
+		if counts[PermGuardKindWorldWritable] != 1 {
+			t.Fatalf("only case 1 should report; case 2 sees the unknown parameter, got %v", findings)
+		}
+	})
+
+	t.Run("type switch case locals do not leak across cases", func(t *testing.T) {
+		src := `package p
+import "os"
+func f(x any) {
+	switch x := x.(type) {
+	case int:
+		mode := os.FileMode(0o666)
+		_ = mode
+	case string:
+		_ = os.WriteFile("notes.txt", nil, mode)
+	}
+}
+`
+		if findings := permGuardScanSource(t, src); len(findings) != 0 {
+			t.Fatalf("case-local mode must not be visible in the sibling case, got %v", findings)
+		}
+	})
+
+	t.Run("select case assignment does not leak to sibling case", func(t *testing.T) {
+		src := `package p
+import "os"
+func f(ch chan int) {
+	mode := os.FileMode(0o600)
+	select {
+	case <-ch:
+		mode = 0o666
+		_ = os.WriteFile("a.txt", nil, mode)
+	case <-ch:
+		_ = os.WriteFile("b.txt", nil, mode)
+	}
+}
+`
+		findings := permGuardScanSource(t, src)
+		counts := permGuardCountKinds(findings)
+		if counts[PermGuardKindWorldWritable] != 1 {
+			t.Fatalf("only the assigning select case should report, got %v", findings)
+		}
+	})
+
+	t.Run("if init binding is visible in else", func(t *testing.T) {
+		src := `package p
+import "os"
+func f(c bool) {
+	if m := 0o666; c {
+		_ = 0
+	} else {
+		_ = os.WriteFile("notes.txt", nil, m)
+	}
+}
+`
+		findings := permGuardScanSource(t, src)
+		counts := permGuardCountKinds(findings)
+		if counts[PermGuardKindWorldWritable] != 1 {
+			t.Fatalf("else must see the init binding m, got %v", findings)
+		}
+	})
+
+	t.Run("then assignment does not leak into else", func(t *testing.T) {
+		src := `package p
+import "os"
+func f(c bool) {
+	if m := 0o600; c {
+		m = 0o666
+		_ = os.WriteFile("then.txt", nil, m)
+	} else {
+		_ = os.WriteFile("else.txt", nil, m)
+	}
+}
+`
+		findings := permGuardScanSource(t, src)
+		counts := permGuardCountKinds(findings)
+		if counts[PermGuardKindWorldWritable] != 1 {
+			t.Fatalf("else must keep the init value 0600, only then reports, got %v", findings)
+		}
+	})
+
+	t.Run("nested control flow invalidates at every layer", func(t *testing.T) {
+		src := `package p
+import "os"
+func f(c1, c2 bool) {
+	mode := 0o666
+	if c1 {
+		if c2 {
+			mode = 0o600
+		}
+		_ = os.WriteFile("inner.txt", nil, mode)
+	}
+	_ = os.WriteFile("outer.txt", nil, mode)
+}
+`
+		if findings := permGuardScanSource(t, src); len(findings) != 0 {
+			t.Fatalf("mode must be unknown after both nested merges, got %v", findings)
+		}
+	})
+
+	t.Run("nested branch assignment still reports inside the branch", func(t *testing.T) {
+		src := `package p
+import "os"
+func f(c1, c2 bool) {
+	mode := 0o600
+	if c1 {
+		if c2 {
+			mode = 0o666
+			_ = os.WriteFile("notes.txt", nil, mode)
+		}
+	}
+}
+`
+		findings := permGuardScanSource(t, src)
+		counts := permGuardCountKinds(findings)
+		if counts[PermGuardKindWorldWritable] != 1 {
+			t.Fatalf("call inside the assigning nested branch should report, got %v", findings)
+		}
+	})
+}
+
+func TestPermGuardClosureCaptureByReference(t *testing.T) {
+	t.Run("closure write invalidates outer binding and keeps inner flow", func(t *testing.T) {
+		src := `package p
+import "os"
+func f() {
+	mode := os.FileMode(0o600)
+	g := func() {
+		mode = 0o666
+		_ = os.WriteFile("inside.txt", nil, mode)
+	}
+	_ = g
+	_ = os.WriteFile("outside.txt", nil, mode)
+}
+`
+		findings := permGuardScanSource(t, src)
+		counts := permGuardCountKinds(findings)
+		if counts[PermGuardKindWorldWritable] != 1 {
+			t.Fatalf("only the in-closure call after its assignment should report, got %v", findings)
+		}
+	})
+
+	t.Run("closure write makes risky outer binding unknown afterwards", func(t *testing.T) {
+		src := `package p
+import "os"
+func f() {
+	mode := 0o666
+	g := func() { mode = 0o600 }
+	_ = g
+	_ = os.WriteFile("outside.txt", nil, mode)
+}
+`
+		if findings := permGuardScanSource(t, src); len(findings) != 0 {
+			t.Fatalf("outer binding captured and written by a closure must be unknown, got %v", findings)
+		}
+	})
+
+	t.Run("read-only capture keeps outer value", func(t *testing.T) {
+		src := `package p
+import "os"
+func f() {
+	mode := 0o666
+	g := func() { _ = mode }
+	_ = g
+	_ = os.WriteFile("notes.txt", nil, mode)
+}
+`
+		findings := permGuardScanSource(t, src)
+		counts := permGuardCountKinds(findings)
+		if counts[PermGuardKindWorldWritable] != 1 {
+			t.Fatalf("a never-reassigned captured variable keeps its value, got %v", findings)
+		}
+	})
+
+	t.Run("closure parameter shadows without touching outer binding", func(t *testing.T) {
+		src := `package p
+import "os"
+func f() {
+	mode := 0o666
+	g := func(mode os.FileMode) { _ = os.WriteFile("a.txt", nil, mode) }
+	_ = g
+	_ = os.WriteFile("notes.txt", nil, mode)
+}
+`
+		findings := permGuardScanSource(t, src)
+		counts := permGuardCountKinds(findings)
+		if counts[PermGuardKindWorldWritable] != 1 {
+			t.Fatalf("outer mode must still report while closure param stays unknown, got %v", findings)
+		}
+	})
+}
+
+func TestPermGuardShadowedIfInitDoesNotInvalidateOuter(t *testing.T) {
+	src := `package p
+import "os"
+func f(c bool) {
+	mode := 0o666
+	if mode := 0o600; c {
+		mode = 0o644
+	}
+	_ = os.WriteFile("notes.txt", nil, mode)
+}
+`
+	findings := permGuardScanSource(t, src)
+	counts := permGuardCountKinds(findings)
+	if counts[PermGuardKindWorldWritable] != 1 {
+		t.Fatalf("outer mode must remain 0666 after the shadowing if-init, got %v", findings)
+	}
+}
+
+func TestPermGuardRangeAssignmentTarget(t *testing.T) {
+	t.Run("equals form assigns outer variable and invalidates after loop", func(t *testing.T) {
+		src := `package p
+import "os"
+func f(modes []os.FileMode) {
+	mode := os.FileMode(0o666)
+	_ = os.WriteFile("before.txt", nil, mode)
+	for mode = range modes {
+		_ = os.WriteFile("inside.txt", nil, mode)
+	}
+	_ = os.WriteFile("after.txt", nil, mode)
+}
+`
+		findings := permGuardScanSource(t, src)
+		counts := permGuardCountKinds(findings)
+		if counts[PermGuardKindWorldWritable] != 1 {
+			t.Fatalf("only the pre-loop call should report; range value and post-loop merge are unknown, got %v", findings)
+		}
+	})
+
+	t.Run("define form still introduces opaque iteration value", func(t *testing.T) {
+		src := `package p
+import "os"
+func f(modes []os.FileMode) {
+	for _, mode := range modes {
+		_ = os.WriteFile("notes.txt", nil, mode)
+	}
+}
+`
+		if findings := permGuardScanSource(t, src); len(findings) != 0 {
+			t.Fatalf("range variable must stay unknown, got %v", findings)
+		}
+	})
+}
+
+func TestPermGuardScansCallsInAssignmentTargets(t *testing.T) {
+	t.Run("call nested in index LHS", func(t *testing.T) {
+		src := `package p
+import "os"
+func f(m map[string]int) {
+	m[os.WriteFile("token.json", nil, 0o644)] = 1
+}
+`
+		findings := permGuardScanSource(t, src)
+		counts := permGuardCountKinds(findings)
+		if counts[PermGuardKindSensitiveFile] != 1 {
+			t.Fatalf("sink inside an LHS index expression must be scanned, got %v", findings)
+		}
+	})
+
+	t.Run("closure nested in index LHS", func(t *testing.T) {
+		src := `package p
+import "os"
+func f(m map[string]int) {
+	m[func() int {
+		_ = os.WriteFile("a.txt", nil, 0o666)
+		return 1
+	}()] = 1
+}
+`
+		findings := permGuardScanSource(t, src)
+		counts := permGuardCountKinds(findings)
+		if counts[PermGuardKindWorldWritable] != 1 {
+			t.Fatalf("sink inside an LHS closure must be scanned, got %v", findings)
+		}
+	})
+
+	t.Run("call nested in increment target", func(t *testing.T) {
+		src := `package p
+import "os"
+func f(xs []int) {
+	xs[os.WriteFile("a.txt", nil, 0o666)]++
+}
+`
+		findings := permGuardScanSource(t, src)
+		counts := permGuardCountKinds(findings)
+		if counts[PermGuardKindWorldWritable] != 1 {
+			t.Fatalf("sink inside an increment target must be scanned, got %v", findings)
+		}
+	})
+}
+
+func TestPermGuardDelayedClosureAndBranchCapture(t *testing.T) {
+	t.Run("delayed closure does not freeze a value reassigned later", func(t *testing.T) {
+		src := `package p
+import "os"
+func f() {
+	mode := 0o666
+	defer func() {
+		_ = os.WriteFile("a.txt", nil, mode)
+	}()
+	mode = 0o600
+}
+`
+		if findings := permGuardScanSource(t, src); len(findings) != 0 {
+			t.Fatalf("delayed closure must not report the stale pre-assignment value, got %v", findings)
+		}
+	})
+
+	t.Run("read-only capture of a never-reassigned value keeps reporting", func(t *testing.T) {
+		src := `package p
+import "os"
+func f() {
+	mode := 0o666
+	defer func() {
+		_ = os.WriteFile("a.txt", nil, mode)
+	}()
+}
+`
+		findings := permGuardScanSource(t, src)
+		counts := permGuardCountKinds(findings)
+		if counts[PermGuardKindWorldWritable] != 1 {
+			t.Fatalf("a never-reassigned captured value must keep its value, got %v", findings)
+		}
+	})
+
+	t.Run("closure write inside a branch invalidates the branch copy", func(t *testing.T) {
+		src := `package p
+import "os"
+func f(c bool) {
+	mode := 0o666
+	if c {
+		g := func() { mode = 0o600 }
+		_ = g
+		_ = os.WriteFile("a.txt", nil, mode)
+	}
+}
+`
+		if findings := permGuardScanSource(t, src); len(findings) != 0 {
+			t.Fatalf("later branch statement must see the invalidated branch copy, got %v", findings)
+		}
+	})
+}
+
 func TestPermGuardBaselineRatchet(t *testing.T) {
 	baseline := map[string]int{
 		"extensions/a/client.go": 1,
