@@ -233,8 +233,9 @@ func (b *Bridge) clock() time.Time {
 // Run says hello and keeps the list current until the connection or ctx ends.
 func (b *Bridge) Run(ctx context.Context, version, instance string, poll, tabsPoll, botsPoll time.Duration) error {
 	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	defer b.bots.wg.Wait()
 	defer b.conn.Close()
+	defer cancel()
 	b.tabsPoll, b.botsPoll = tabsPoll, botsPoll
 	defer b.local.Flush()
 	b.peer = rpc.New("o", b.conn)
@@ -637,13 +638,13 @@ func (b *Bridge) orcaRow(c orcaChat, h *orcaHead, e orcawire.BookEntry) *orcawir
 	}
 	row := &orcawire.SessionRow{SessionID: orcawire.SessionID(e.Persona), Title: ChatTitle(e), Cwd: c.tree.Path,
 		Status: status, UpdatedAt: updated, Rev: rev, SpaceID: orcawire.SpaceID(c.tree.WorktreeID),
-		SpaceName: SpaceName(c.tree)}
+		SpaceName: spaceName(c.tree)}
 	if e.BotID != "" || e.Bot != "" {
 		row.Bot = &orcawire.BotRef{ID: e.BotID, Name: e.Bot, Home: e.Home}
 	}
 	AgentFields(row, c.agent, h.provider)
-	if parent := Parent(c.tree.WorktreeID, c.tree.ParentWorktreeID); parent != "" {
-		row.ParentSpaceID = orcawire.SpaceID(parent) // folds under its parent worktree like the terminals' sessions (#2073)
+	if p := parent(c.tree.WorktreeID, c.tree.ParentWorktreeID); p != "" {
+		row.ParentSpaceID = orcawire.SpaceID(p) // folds under its parent worktree like the terminals' sessions (#2073)
 	}
 	if c.row != nil {
 		words, pages := transcript.OrcaVisuals(c.row.LastAssistantMessage)

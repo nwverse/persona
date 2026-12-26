@@ -212,7 +212,7 @@ runtime protocol (`docs/integrations/runtimes.md`), like the Paseo bridge but in
   - Any other chat (Codex, another provider, a Claude chat seen before its first message): Orca's own session id. A Claude chat listed so keeps that id once its Claude
     session appears; its row names the transcript from then on, and the node lists the transcript under no second id but names it in the row's `aliases`
     (`docs/integrations/runtimes.md`, "Runtimes that run Claude Code").
-  - The bridge keeps the id it gave each chat in its **book** (`orcabridge_book.go`): `<user cache>/persona/orca/chats.json` (0600, in the node's private cache folder, the 300
+  - The bridge keeps the id it gave each chat in its **book** (`server/internal/node/agentexec/termhost/orca/book.go`): `<user cache>/persona/orca/chats.json` (0600, in the node's private cache folder, the 300
     chats seen last), so a node that restarts gives each chat the same id. A book that is lost loses only the third rule's memory: such a Claude chat comes back under its
     Claude session id. Space is worktree (`worktreeId`), named as for terminal sessions; child worktrees carry `parent_space_id` and collapse under their parent on
     the web, like terminal sessions (#2073).

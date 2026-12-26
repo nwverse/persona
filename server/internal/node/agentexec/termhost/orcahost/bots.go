@@ -214,6 +214,7 @@ func (m *botChatMeta) same(o *botChatMeta) bool {
 // orcaBotsState is the bridge's part for the bots.
 type orcaBotsState struct {
 	mu        sync.Mutex
+	wg        sync.WaitGroup
 	at        time.Time // when the bots were last read
 	running   bool      // a read is under way
 	asks      map[string]*orcaItemAsk
@@ -274,8 +275,10 @@ func (b *Bridge) botsTick(ctx context.Context, chats []orcaChat, orcaOf map[stri
 		return
 	}
 	st.running, st.at = true, time.Now()
+	st.wg.Add(1)
 	st.mu.Unlock()
 	go func() {
+		defer st.wg.Done()
 		defer func() {
 			st.mu.Lock()
 			st.running = false
@@ -415,6 +418,9 @@ func (b *Bridge) readBots(ctx context.Context, chats []orcaChat, orcaOf map[stri
 	}
 	b.bots.mu.Unlock()
 	slices.SortFunc(homes.homes, func(a, b orcaBotHome) int { return strings.Compare(a.folder, b.folder) })
+	if ctx.Err() != nil {
+		return
+	}
 	if b.bots.setMeta(meta) && b.wake != nil {
 		select {
 		case b.wake <- struct{}{}:

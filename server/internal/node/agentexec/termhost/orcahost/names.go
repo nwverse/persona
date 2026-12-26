@@ -9,15 +9,15 @@ import (
 )
 
 // What Orca's workspaces and chats are called in Persona (docs/integrations/orca.md "Names", #41187). Every row, pane and
-// closed chat of a workspace has its name from SpaceName, and every chat its title from ChatTitle.
+// closed chat of a workspace has its name from spaceName, and every chat its title from ChatTitle.
 
 // homeTitle is what Orca calls each bot's Home Chat until somebody names it, in whatever language it runs (Orca 1.4.277
 // to 1.4.322).
 const homeTitle = "Home"
 
-// SpaceName is what a workspace is called. A folder workspace has the name it has in Orca, which its folder's need not
+// spaceName is what a workspace is called. A folder workspace has the name it has in Orca, which its folder's need not
 // resemble (a bot's folder is "bot-2" when the bot's name has no Latin letters); a Git worktree is called by its branch.
-func SpaceName(w Worktree) string {
+func spaceName(w Worktree) string {
 	if name := strings.TrimSpace(w.DisplayName); name != "" && FolderWorkspace(w) {
 		return name
 	}
@@ -27,7 +27,7 @@ func SpaceName(w Worktree) string {
 // StandsForFolder: s is the workspace of a folder called base, which a start in that folder joins: one of that name or,
 // whatever it is called, a folder workspace on such a folder.
 func StandsForFolder(s host.Space, base string) bool {
-	if FolderKind(s.WorkspaceKind) {
+	if folderKind(s.WorkspaceKind) {
 		return filepath.Base(s.Cwd) == base
 	}
 	return s.Label == base
@@ -53,7 +53,7 @@ func ChatTitle(e orcawire.BookEntry) string {
 // bookEntry is what the book keeps of a chat Orca has in tree, but for its name.
 func bookEntry(orca, agent, provider string, tree Worktree, updated int64) orcawire.BookEntry {
 	return orcawire.BookEntry{Orca: orca, Agent: agent, Provider: provider, Cwd: tree.Path, Space: tree.WorktreeID,
-		SpaceName: SpaceName(tree), Branch: tree.Branch, Parent: Parent(tree.WorktreeID, tree.ParentWorktreeID), Updated: updated}
+		SpaceName: spaceName(tree), Branch: tree.Branch, Parent: parent(tree.WorktreeID, tree.ParentWorktreeID), Updated: updated}
 }
 
 // nameSpaces gives the closed chats' rows the names their workspaces (and bots) have now, where Orca still has the
@@ -64,7 +64,7 @@ func nameSpaces(rows []*orcawire.SessionRow, trees []Worktree, meta *botChatMeta
 	for _, w := range trees {
 		if localWorkspace(w) {
 			id := orcawire.SpaceID(w.WorktreeID)
-			now[id] = SpaceName(w)
+			now[id] = spaceName(w)
 			if name := strings.TrimSpace(w.Bot); w.BotHome && name != "" {
 				botNow[id] = name
 			}

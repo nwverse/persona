@@ -312,12 +312,12 @@ func TestBriefTaskWaitUsesLatestAgentActivity(t *testing.T) {
 		{SessionID: "current", State: proto.StateIdle, UpdatedAt: now.Add(-30 * time.Minute), Activity: "recent answer"},
 	}
 	if w, stopped := s.briefTaskWait(context.Background(), Todo{ID: "todo-live", Title: "Still active"}, agents, nil, nil,
-		now, waits, nil, nil, nil); stopped {
+		now, waits, nil, nil); stopped {
 		t.Fatalf("an old agent hid the newer agent's activity: %+v", w)
 	}
 	agents[1].UpdatedAt = now.Add(-2 * time.Hour)
 	w, stopped := s.briefTaskWait(context.Background(), Todo{ID: "todo-stopped", Title: "Both stopped"}, agents, nil, nil,
-		now, waits, nil, nil, nil)
+		now, waits, nil, nil)
 	if !stopped || w.Kind != "stalled" || !w.Since.Equal(agents[1].UpdatedAt) || w.Reason != "recent answer" {
 		t.Fatalf("the latest stopped session did not supply the wait row: %+v, stopped %v", w, stopped)
 	}
@@ -337,7 +337,7 @@ func TestBriefTaskCardWaitIdentityAndPrivacy(t *testing.T) {
 			if kind == "permission" {
 				ix.Kind = proto.IxPermission
 			}
-			w, stopped := s.briefTaskWait(context.Background(), todo, nil, &ix, nil, now, waits, nil, nil, nil)
+			w, stopped := s.briefTaskWait(context.Background(), todo, nil, &ix, nil, now, waits, nil, nil)
 			if !stopped || w.Kind != kind || w.InteractionID != ix.ID {
 				t.Fatalf("wait = %+v, stopped %v", w, stopped)
 			}

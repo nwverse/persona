@@ -352,9 +352,9 @@ func orcaStartRow(persona, agent string, p orcaStartParams, tree *orcart.Worktre
 	}
 	row := &orcawire.SessionRow{SessionID: orcawire.SessionID(persona), Title: firstOf(firstLine(p.Prompt), filepath.Base(tree.Path)),
 		Cwd: tree.Path, Status: status, UpdatedAt: now.UTC(), Rev: now.UnixMilli(), SpaceID: orcawire.SpaceID(tree.WorktreeID),
-		SpaceName: SpaceName(*tree), Launcher: p.Launcher, StartedByPersona: true}
-	if parent := Parent(tree.WorktreeID, tree.ParentWorktreeID); parent != "" {
-		row.ParentSpaceID = orcawire.SpaceID(parent)
+		SpaceName: spaceName(*tree), Launcher: p.Launcher, StartedByPersona: true}
+	if p := parent(tree.WorktreeID, tree.ParentWorktreeID); p != "" {
+		row.ParentSpaceID = orcawire.SpaceID(p)
 	}
 	AgentFields(row, agent, "")
 	if p.Model != "" {
