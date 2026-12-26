@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { PublicPlacements } from "../../lib/ui-placements-client";
+import { WEB_UI_PLACEMENTS_RELEASED } from "../../lib/ui-placements-released.gen";
 import { releasedSpecFromDefaults, resolveRegionPlacements } from "../../lib/ui-placements-resolve";
 import {
   uIPlacementID, uIPlacementManagerID, uIPlacementRegionID, uIPlacementRevision, uIPlacementScope,
@@ -30,12 +31,26 @@ function resolve(regionId: string, live: string[]) {
   const bucket = (ids: string[]): UIPlacementBucket => ({
     region_id, scope, entries: ids.map((id) => ({ id: uIPlacementID(id), visibility: "pinned", binding: { hosts: ["web"] } })),
   });
+  const releasedVis = new Map(
+    (WEB_UI_PLACEMENTS_RELEASED[regionId]?.["web:regular"]?.entries ?? []).map((entry) => [entry.id, entry.visibility]),
+  );
+  const recBucket: UIPlacementBucket = {
+    region_id,
+    scope,
+    entries: region.items
+      .filter((item) => !item.hostProtected)
+      .map((item) => ({
+        id: uIPlacementID(item.id),
+        visibility: releasedVis.get(item.id) ?? "pinned",
+        binding: { hosts: ["web"] },
+      })),
+  };
   const snapshot: PublicPlacements = {
     layout: {
       owner: { kind: "hub_public", hub_scope: "test", manager_id: uIPlacementManagerID("owner") },
       revision: uIPlacementRevision("first"), baseline: [bucket(live)], overrides: [],
     },
-    recommendation: { digest: "catalog", baseline: [bucket(region.items.filter((item) => !item.hostProtected).map(({ id }) => id))] },
+    recommendation: { digest: "catalog", baseline: [recBucket] },
     effective: [bucket(live)],
   };
   const resolved = resolveWorkbenchRegion(region, snapshot, scope, "regular");
@@ -43,32 +58,28 @@ function resolve(regionId: string, live: string[]) {
 }
 
 describe("limit writes", () => {
-  it("bootstraps an untouched new region once, but keeps existing regions and clear-to-unlimited single-leaf", () => {
+  it("always emits a single limit leaf write without pre-adopting untouched regions", () => {
     const regionId = "core/message.footer";
     const { snapshot, resolved } = resolve(regionId, []);
-    const ops = buildLimitOps(snapshot, resolved, 2, uIPlacementScope("web:regular"));
-    expect(ops[0]).toMatchObject({ op: "adopt_recommendation" });
-    // The test recommendation already matches the displayed visibility, so no redundant writes.
-    expect(ops.filter((op) => op.op === "set_visibility")).toHaveLength(0);
-    expect(ops.at(-1)).toEqual({
-      op: "set_limit", target: { region_id: uIPlacementRegionID(regionId) }, limit: 2,
-    });
+    const ops = buildLimitOps(resolved, 2);
+    expect(ops).toEqual([
+      { op: "set_limit", target: { region_id: uIPlacementRegionID(regionId) }, limit: 2 },
+    ]);
 
-    // A second write on the now-live region never re-adopts.
     const live = resolveWorkbenchRegion(
       WORKBENCH_REGIONS.find(({ id }) => id === regionId)!,
       snapshot, uIPlacementScope("web:regular"), "regular",
     );
     const afterFirst = { ...live, limit: 2, items: live.items.map((row) => ({ ...row, source: "live" as const })) };
-    expect(buildLimitOps(snapshot, afterFirst, 3, uIPlacementScope("web:regular"))).toEqual([
+    expect(buildLimitOps(afterFirst, 3)).toEqual([
       { op: "set_limit", target: { region_id: uIPlacementRegionID(regionId) }, limit: 3 },
     ]);
-    expect(buildLimitOps(snapshot, afterFirst, "unlimited", uIPlacementScope("web:regular"))).toEqual([
+    expect(buildLimitOps(afterFirst, "unlimited")).toEqual([
       { op: "clear_override", target: { region_id: uIPlacementRegionID(regionId) }, leaf: "limit" },
     ]);
 
     const existing = resolve(SIDEBAR_CONVERSATIONS_REGION, []);
-    expect(buildLimitOps(existing.snapshot, existing.resolved, 3, uIPlacementScope("web:regular"))).toEqual([
+    expect(buildLimitOps(existing.resolved, 3)).toEqual([
       { op: "set_limit", target: { region_id: uIPlacementRegionID(SIDEBAR_CONVERSATIONS_REGION) }, limit: 3 },
     ]);
   });
@@ -126,23 +137,30 @@ describe("released action bindings in Interface layout", () => {
         ])),
       );
       const scope = uIPlacementScope("web:regular");
-      const released = items.filter(item => item.releasedVisibility);
+      const releasedEntries = WEB_UI_PLACEMENTS_RELEASED[region]?.["web:regular"]?.entries ?? [];
+      const releasedById = new Map(releasedEntries.map((entry) => [entry.id, entry]));
+      const released = items.flatMap((item) => {
+        const gen = releasedById.get(item.id);
+        const expected = gen && !gen.mounts ? gen.visibility : item.releasedVisibility;
+        return expected && expected !== item.defaultVisibility ? [{ item, expected }] : [];
+      });
+      expect(released.length).toBeGreaterThan(0);
       const bucket: UIPlacementBucket = {
         region_id: uIPlacementRegionID(region), scope,
-        entries: released.map(item => ({ id: uIPlacementID(item.id), visibility: "hidden", binding: { hosts: ["web"] } })),
+        entries: released.map(({ item }) => ({ id: uIPlacementID(item.id), visibility: "hidden", binding: { hosts: ["web"] } })),
       };
       snapshot.recommendation.baseline = [bucket];
       for (const state of [undefined, snapshot]) {
         const rows = resolveWorkbenchRegion(resolved.region, state, scope, "regular").items;
-        for (const item of released) {
+        for (const { item, expected } of released) {
           expect(rows.find(row => row.item.id === item.id)).toMatchObject({
-            source: state ? "adoptable" : "bundled", visibility: item.releasedVisibility,
+            source: state ? "adoptable" : "bundled", visibility: expected,
           });
         }
       }
       snapshot.effective = [bucket];
       const rows = resolveWorkbenchRegion(resolved.region, snapshot, scope, "regular").items;
-      for (const item of released) {
+      for (const { item } of released) {
         expect(rows.find(row => row.item.id === item.id)).toMatchObject({ source: "live", visibility: "hidden" });
       }
     },
@@ -257,5 +275,116 @@ describe("released action bindings in Interface layout", () => {
       fromServerResolved: true,
       visibility: { [tasksId]: "hidden", [filesId]: "more" },
     });
+  });
+});
+
+describe("unadopted Web workbench visibility matches WEB_UI_PLACEMENTS_RELEASED", () => {
+  // Explicit allowlists — every newly added Web region/control is checked against
+  // WEB_UI_PLACEMENTS_RELEASED by default unless explicitly justified here.
+  const NON_UI_PLACEMENTS_WEB_REGIONS = new Set<string>([
+    "core/navigation.sidebar-pages",
+    "core/overview.cards-and-sections",
+  ]);
+  // core/message.more declares top-level visibility "hidden" with per-mount defaults in
+  // WEB_UI_PLACEMENTS_RELEASED (`mounts.desktop` / `mounts.context` / `mounts.side`);
+  // the workbench shows the in-mount shipped defaults.
+  const MOUNT_SCOPED_EXCEPTIONS: Readonly<Record<string, Readonly<Record<"regular" | "compact", "pinned" | "more" | "hidden">>>> = {
+    "core/message.read-side-threads": { regular: "more", compact: "more" },
+    "core/message.send-to-parent": { regular: "pinned", compact: "more" },
+    "core/message.promote-side-question": { regular: "pinned", compact: "hidden" },
+    "core/message.publish-review": { regular: "more", compact: "more" },
+    "core/message.pick-for-forward": { regular: "more", compact: "more" },
+  };
+
+  it("matches WEB_UI_PLACEMENTS_RELEASED across every Web region and form factor (empty layout, with and without recommendation)", () => {
+    const webRegions = WORKBENCH_REGIONS.filter((region) => region.clients.includes("web"));
+    const nonPlacementIds = webRegions.filter((region) => region.owner !== "ui_placements").map((r) => r.id).sort();
+    expect(nonPlacementIds).toEqual([...NON_UI_PLACEMENTS_WEB_REGIONS].sort());
+
+    const placementRegions = webRegions.filter((region) => region.owner === "ui_placements");
+    const observedMountExceptions = new Set<string>();
+
+    for (const formFactor of ["regular", "compact"] as const) {
+      const scopeKey = formFactor === "compact" ? "web:compact" : "web:regular";
+      const scope = uIPlacementScope(scopeKey);
+      const recBuckets = new Map<string, UIPlacementBucket>();
+      for (const region of placementRegions) {
+        for (const item of region.items) {
+          if (item.hostProtected) continue;
+          if (item.formFactors && !item.formFactors.includes(formFactor)) continue;
+          const targetRid = item.targetRegionId ?? region.id;
+          let bucket = recBuckets.get(targetRid);
+          if (!bucket) {
+            bucket = { region_id: uIPlacementRegionID(targetRid), scope, entries: [] };
+            recBuckets.set(targetRid, bucket);
+          }
+          // Mirror real server recommendations (where compact header session-overview/new-chat and
+          // file preview publish-review/reload/history recommend "more" while shipped released differs).
+          const recVis = (formFactor === "compact" && item.compactVisibility)
+            ? item.compactVisibility
+            : item.defaultVisibility;
+          bucket.entries!.push({
+            id: uIPlacementID(item.id),
+            visibility: recVis,
+            binding: { hosts: ["web"] },
+          });
+        }
+      }
+      const emptyLayoutWithRec: PublicPlacements = {
+        layout: {
+          owner: { kind: "hub_public", hub_scope: "test", manager_id: uIPlacementManagerID("owner") },
+          revision: uIPlacementRevision("empty"),
+          baseline: [],
+          overrides: [],
+        },
+        recommendation: { digest: "real-rec", baseline: [...recBuckets.values()] },
+        effective: [],
+      };
+
+      for (const snapshot of [undefined, emptyLayoutWithRec]) {
+        const mode = snapshot ? "adoptable-with-rec" : "bundled-no-snapshot";
+        for (const region of placementRegions) {
+          const resolved = resolveWorkbenchRegion(region, snapshot, scope, formFactor);
+          for (const row of resolved.items) {
+            if (row.item.hostProtected) continue;
+            const targetRid = row.item.targetRegionId ?? region.id;
+            const genEntry =
+              WEB_UI_PLACEMENTS_RELEASED[targetRid]?.[scopeKey]?.entries.find(
+                (entry) => entry.id === row.item.id,
+              ) ??
+              (targetRid === "core/composer.actions"
+                ? WEB_UI_PLACEMENTS_RELEASED["core/composer.status-bar"]?.[scopeKey]?.entries.find(
+                    (entry) => entry.id === row.item.id,
+                  )
+                : undefined);
+            expect(genEntry, `missing WEB_UI_PLACEMENTS_RELEASED entry for ${targetRid}/${row.item.id}@${scopeKey}`).toBeDefined();
+            if (genEntry!.mounts) {
+              expect(
+                row.item.id in MOUNT_SCOPED_EXCEPTIONS,
+                `unlisted mount-scoped entry ${targetRid}/${row.item.id}`,
+              ).toBe(true);
+              observedMountExceptions.add(row.item.id);
+              expect(row.visibility, `${mode} ${region.id}/${row.item.id}@${scopeKey}`).toBe(
+                MOUNT_SCOPED_EXCEPTIONS[row.item.id]![formFactor],
+              );
+              continue;
+            }
+            expect(row.visibility, `${mode} ${region.id}/${row.item.id}@${scopeKey}`).toBe(genEntry!.visibility);
+          }
+        }
+      }
+    }
+
+    expect([...observedMountExceptions].sort()).toEqual(Object.keys(MOUNT_SCOPED_EXCEPTIONS).sort());
+  });
+
+  it("keeps native scope display defaults unchanged for multi-client regions", () => {
+    const header = WORKBENCH_REGIONS.find((r) => r.id === "core/conversation.header")!;
+    const iosCompact = resolveWorkbenchRegion(header, undefined, uIPlacementScope("ios:compact"), "compact");
+    expect(iosCompact.items.find((r) => r.item.id === "core/conversation.session-overview")?.visibility).toBe("more");
+    expect(iosCompact.items.find((r) => r.item.id === "core/conversation.new-chat")?.visibility).toBe("more");
+    const webCompact = resolveWorkbenchRegion(header, undefined, uIPlacementScope("web:compact"), "compact");
+    expect(webCompact.items.find((r) => r.item.id === "core/conversation.session-overview")?.visibility).toBe("pinned");
+    expect(webCompact.items.find((r) => r.item.id === "core/conversation.new-chat")?.visibility).toBe("pinned");
   });
 });
