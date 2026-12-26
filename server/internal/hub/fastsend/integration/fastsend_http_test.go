@@ -27,13 +27,14 @@ import (
 	"github.com/nwverse/persona/server/internal/hub/clientop"
 	"github.com/nwverse/persona/server/internal/hub/upgradetest"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/update"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 const (
 	testOwnerToken = "fastsend-owner-token-0001"
-	testMgrToken   = "fastsend-mgr-token-0001"
+	testMgrToken   = "jb_fastsend_mgr_token_0001"
 	testMachineID  = "box-1"
 	testSessionID  = "asst-main"
 )
@@ -90,6 +91,9 @@ func (m *mockAssistantNode) connect(t *testing.T, baseURL string) func() {
 		Token:       testMgrToken,
 		HelloMethod: assistantwire.MethodHello,
 		Backoff:     20 * time.Millisecond,
+		OnHelloError: func(err *rpc.Error) {
+			t.Errorf("mock manager hello error: %v", err)
+		},
 		HelloParams: func() any {
 			return map[string]any{"id": assistantwire.AssistantID, "host": "test-mgr"}
 		},
@@ -168,9 +172,11 @@ func (m *mockAssistantNode) connect(t *testing.T, baseURL string) func() {
 	}
 	done := make(chan error, 1)
 	go func() { done <- cli.Run(ctx) }()
-	if err := cli.Wait(t.Context()); err != nil {
+	waitCtx, waitCancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer waitCancel()
+	if err := cli.Wait(waitCtx); err != nil {
 		cancel()
-		t.Fatalf("mock manager Wait: %v", err)
+		t.Fatalf("mock manager Wait (10s timeout): %v", err)
 	}
 	// Report online machine and assistant session so Hub routes sends to our mock manager.
 	if err := cli.Notify(devicewire.EventState, devicewire.States{
@@ -196,7 +202,8 @@ func (m *mockAssistantNode) connect(t *testing.T, baseURL string) func() {
 		t.Fatalf("notify fleet.sessions: %v", err)
 	}
 	// Wait until Hub exposes both the online machine and the assistant session.
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(10 * time.Second)
+	sessionReady := false
 	for time.Now().Before(deadline) {
 		req, _ := http.NewRequest(http.MethodGet, baseURL+"/api/v1/sessions", nil)
 		req.Header.Set("Authorization", "Bearer "+testOwnerToken)
@@ -205,10 +212,15 @@ func (m *mockAssistantNode) connect(t *testing.T, baseURL string) func() {
 			b, _ := io.ReadAll(resp.Body)
 			_ = resp.Body.Close()
 			if resp.StatusCode == http.StatusOK && bytes.Contains(b, []byte(testSessionID)) {
+				sessionReady = true
 				break
 			}
 		}
 		time.Sleep(25 * time.Millisecond)
+	}
+	if !sessionReady {
+		cancel()
+		t.Fatalf("hub did not expose assistant session %s within 10s", testSessionID)
 	}
 	stopped := false
 	stop := func() {
