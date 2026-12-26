@@ -5433,7 +5433,13 @@ legacyModel&&(remembered=applied,family=applied?.replace(EFFORT_SUFFIX,""))}else
 const openingRevisions = new Map();
 const openingSkillsDir = (rawId) => join(policyDirOf(policyRoot, rawId), "skills");
 function applyOpening(acp, rawId, { opening }, dirs) {
-  if (!dirs.length) return;
+  if (opening) {
+    // A new revision takes the current tools: loading the session again starts its MCP servers again.
+    const previous = openingRevisions.get(rawId);
+    if (previous !== undefined && previous !== opening.revision) acp.evictSession(rawId);
+    openingRevisions.set(rawId, opening.revision);
+  }
+  if (!dirs.length) return; // no policy, so no frozen list in it: agy keeps listing the skills itself
   const dir = openingSkillsDir(rawId);
   if (opening) {
     const text = opening.hide_skills?.length ? JSON.stringify({ exclude: opening.hide_skills }) : "";
@@ -5441,10 +5447,6 @@ function applyOpening(acp, rawId, { opening }, dirs) {
       mkdirSync(join(dir, ".agents"), { recursive: true, mode: 0o700 });
       writeFileSync(join(dir, ".agents", "skills.json"), text);
     } else rmSync(dir, { recursive: true, force: true });
-    // A new revision takes the current tools: loading the session again starts its MCP servers again.
-    const previous = openingRevisions.get(rawId);
-    if (previous !== undefined && previous !== opening.revision) acp.evictSession(rawId);
-    openingRevisions.set(rawId, opening.revision);
   }
   if (existsSync(dir)) dirs.push(dir);
 }

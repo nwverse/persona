@@ -795,6 +795,27 @@ test('a frozen skill list hides the shared skills per conversation, and a new re
   assert.equal(existsSync(join(policyDirOf(env.policyRoot, toAgyId(plain)), 'skills')), false, 'an older node changes nothing')
 })
 
+test('without a policy a new revision still loads the session again, and agy keeps listing the skills', async (t) => {
+  const env = setupAgy(t)
+  const { n } = await startRuntime(t, env)
+  const { session } = await n.peer.call('session.start', { assistant: true, cwd: env.assistantDir, permission_mode: 'default', opening: { revision: 1 } })
+  const raw = toAgyId(session.session_id)
+  const loads = () => received(env.record).filter(m => m.method === 'session/resume' && m.params.sessionId === raw).length
+  let turns = 0
+  const send = async (text, opening) => {
+    await n.peer.call('session.send', { assistant: true, session_id: session.session_id, text, client_msg_id: text, opening })
+    turns++
+    await until('prompt ended', () => received(env.record).filter(m => m.ended === raw).length === turns, SLOW)
+  }
+  await send('one', { revision: 1 })
+  const before = loads()
+  await send('two', { revision: 1 })
+  assert.equal(loads(), before, 'the same revision never loads the session again')
+  await send('three', { revision: 2, hide_skills: ['/shared/.agents/skills/alpha'] })
+  assert.ok(loads() > before, 'a new revision takes the current tools')
+  assert.equal(existsSync(policyDirOf(env.policyRoot, raw)), false, 'no list reached the model, so nothing is hidden')
+})
+
 test('Assistant memory stays in a private rule through /compact and grants only direct notes', async (t) => {
   const env = setupAgy(t)
   const { n, rt } = await startRuntime(t, env)
