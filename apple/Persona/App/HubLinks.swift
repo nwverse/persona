@@ -132,10 +132,11 @@ final class HubLink: Identifiable {
         }
         // Bind edits to the authenticated route that supplied the owner and revision.
         let client = placementAPI
+        let host = Self.placementScope.wireHost
         let placements = UIPlacementHello(features: hello.features, owner: hello.readOnly ? nil : hello.uiPlacementsOwner)
         uiPlacements.hello(placements, write: { try await client.requestUIPlacements($0, hello: placements) },
                            readPlan: { try await client.requestUIPlacementPlan(scope: $0, source: $1, hello: placements) }) {
-            try await client.requestUIPlacements(hello: placements)
+            try await client.requestUIPlacements(hello: placements, resolvedHost: host)
         }
     }
 
@@ -421,11 +422,18 @@ private nonisolated final class HealthRelaySocketBox: @unchecked Sendable {
 
 extension APIClient {
     func requestUIPlacements(_ patch: UIPlacementPatch? = nil, hello: UIPlacementHello? = nil,
-                             privateManager: UIPlacementManagerID? = nil) async throws -> Data {
+                             privateManager: UIPlacementManagerID? = nil,
+                             resolvedHost: UIPlacementHost? = nil) async throws -> Data {
         do {
             let path = try privateManager.map(UIPlacementHello.privatePath) ?? UIPlacementHello.path
-            let view = privateManager == nil ? hello?.publicView : nil
-            return try await request(patch == nil ? "GET" : "PATCH", path, query: view.map { ["view": $0] } ?? [:],
+            var query: [String: String] = [:]
+            if privateManager == nil {
+                if let view = hello?.publicView { query["view"] = view }
+                if patch == nil, hello?.advertisesResolved == true, let resolvedHost {
+                    query["resolved"] = resolvedHost.rawValue
+                }
+            }
+            return try await request(patch == nil ? "GET" : "PATCH", path, query: query,
                                      body: patch, followRedirects: false)
         } catch let error as APIError {
             throw UIPlacementReader.HTTPFailure(status: error.status, code: error.code)

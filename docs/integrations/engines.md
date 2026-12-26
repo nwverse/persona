@@ -716,7 +716,21 @@ all talk to that server. With T3 Code enabled, the node runs an in-process runti
   `t3 thread send` and report `queued` from its answer. Ambiguous failures (transport errors, HTTP 5xx, `orchestration_error`, or a
   missing receipt) return `delivered: "unknown"` without falling back so the message is never delivered twice. A new thread goes to the
   T3 project whose folder is the deepest one holding the chosen directory, in the permission mode picked (below), else that project's
-  default mode; a directory outside every T3 project is refused.
+  default mode; a directory outside every T3 project is refused unless it sits inside an existing Git linked worktree whose main checkout
+  is held by a T3 project (below).
+- **External Git linked worktrees** (`node/agentexec/t3code/t3codebridge_worktree.go`, #42276): Persona's concurrent tasks often create
+  an external Git linked worktree beside, not under, a registered T3 project's workspace root. When the chosen directory misses direct
+  path-prefix matching against T3 projects (including with symlinks resolved), the bridge checks whether it sits inside a Git linked
+  worktree (`git rev-parse --show-toplevel --git-dir --git-common-dir`), matches the main checkout root against T3 projects, and binds
+  that linked worktree's top-level path on launch via `t3_thread_launch`'s `workspaceStrategy: {type: "existing_worktree", worktreePath}`
+  across prompt starts, permission-mode starts, picture starts, and waiting sessions' first messages (using the bridge's own session for
+  `approval-required` and a temporary full-access session otherwise). On an older T3 Code server whose `tools/list` omits
+  `workspaceStrategy` on `t3_thread_launch`, the start is explicitly refused (`unsupported`) rather than silently falling back to the
+  main project root. Non-Git directories and worktrees of repos outside every T3 project are still refused. Because `t3_thread_list`
+  does not return `worktreePath`, the bridge reads active threads' `worktreePath` read-only from `statev2.sqlite`
+  (`orchestration_v2_projection_threads`, falling back safely to the project root when absent or unreadable) and keeps newly launched
+  worktree paths in memory until listed, so `session.cwd` reflects the real worktree directory while `space_id` keeps grouping under the
+  parent T3 project.
 - **Calls from a thread** (`node/clicall.go`, `claudeCallerSession`; `node/runtimetranscript.go`, `t3codeThreadOf`): a thread on
   Claude has no Persona MCP tools, so its Agent runs `personad tool <name>`, as Codex does. Its claude is in no pane and no Codex thread,
   and its Claude session is not one Persona lists: Persona lists the thread, whose row names that session as its transcript (above). The
@@ -871,7 +885,8 @@ all talk to that server. With T3 Code enabled, the node runs an in-process runti
   `t3 auth session list`. None is written to disk or sent to the hub. A full-access session a node that died left behind is listed in
   T3 Code's Settings › Sharing & access under its name.
 - **Not supported**: answering approvals (T3 Code's MCP tools cannot; they show as Needs you and are answered in T3 Code), changing a
-  thread's mode, effort or model after it started, worktrees, rewinding. The tests run a synthetic MCP server and command line; starts and
+  thread's mode, effort or model after it started, creating or managing worktrees from the bridge (existing external Git linked worktrees
+  are bound at launch via `existing_worktree`, above), rewinding. The tests run a synthetic MCP server and command line; starts and
   pictures were also checked against a throwaway T3 Code 0.1.11 server, and answers and stops in full-access threads against a T3 Code
   0.1.11 server with a throwaway project (#17893).
 

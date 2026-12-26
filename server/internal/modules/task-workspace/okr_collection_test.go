@@ -217,7 +217,7 @@ func TestCycleEditCannotOverwriteConcurrentCollection(t *testing.T) {
 		t.Fatal("missing rollup", err)
 	}
 	state, err := okrDecode[okrwire.SeriesState](row)
-	if err != nil || state.Current != 90 {
+	if err != nil || state.Current == nil || *state.Current != 90 {
 		t.Fatalf("lost committed measurement: current=%v, err=%v", state.Current, err)
 	}
 	if _, err := s.saveCycle(ctx, edit); err != nil {
@@ -282,7 +282,7 @@ func collectionStoreSeries(t *testing.T, status okrwire.CycleStatus, seriesIDs .
 			ID: metricID, Title: id, Unit: "ms", Direction: okr.LowerIsBetter, DefinitionVersion: "v1",
 		})
 		req.Series = append(req.Series, okrwire.MetricSeries{
-			ID: okrwire.SeriesID(id), MetricID: metricID, EnvFingerprint: "linux-amd64", Role: okr.SeriesPrimary,
+			ID: okrwire.SeriesID(id), MetricID: metricID, EnvFingerprint: "linux-amd64", Role: okr.SeriesPrimary, ExpectedCadence: 24 * time.Hour,
 		})
 	}
 	if _, err := s.saveCycle(t.Context(), req); err != nil {
@@ -520,7 +520,7 @@ func TestSourceEvidenceTracksInputChanges(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if state.Current != 95 {
+	if state.Current == nil || *state.Current != 95 {
 		t.Fatalf("rollup current = %v, want 95 from changed input", state.Current)
 	}
 }
@@ -616,8 +616,8 @@ func TestCoverageExcludesEvidenceFromPreviousProof(t *testing.T) {
 			{ID: "secondary-metric", Title: "secondary", Unit: "ms", Direction: okr.LowerIsBetter, DefinitionVersion: "v1"},
 		},
 		Series: []okrwire.MetricSeries{
-			{ID: "primary", MetricID: "primary-metric", EnvFingerprint: "linux-amd64", Role: okr.SeriesPrimary},
-			{ID: "secondary", MetricID: "secondary-metric", EnvFingerprint: "linux-amd64", Role: okr.SeriesPrimary},
+			{ID: "primary", MetricID: "primary-metric", EnvFingerprint: "linux-amd64", Role: okr.SeriesPrimary, ExpectedCadence: 24 * time.Hour},
+			{ID: "secondary", MetricID: "secondary-metric", EnvFingerprint: "linux-amd64", Role: okr.SeriesPrimary, ExpectedCadence: 24 * time.Hour},
 		},
 	}
 	if _, err := s.saveCycle(ctx, edit); err != nil {

@@ -95,15 +95,18 @@ enum LayoutRecommendationText {
             default: return String(localized: "Custom")
             }
         }
-        if let variant = value.variant {
+        if let entryVariant = value.entryVariant {
             if entryId == ComposerActionPlacement.model.id {
-                switch variant {
+                switch entryVariant.rawValue {
                 case "full": return String(localized: "Name and Effort")
                 case "compact": return String(localized: "Icon Only")
                 default: break
                 }
             }
-            return leaf == .variant ? variant : String(localized: "Custom")
+            return String(localized: "Custom")
+        }
+        if let variant = value.variant {
+            return leaf == .variant ? variant.rawValue : String(localized: "Custom")
         }
         if let order = value.order {
             return String(localized: "\(order.count) items")
@@ -114,13 +117,6 @@ enum LayoutRecommendationText {
         if let indent = value.indent {
             let anchor = indent.anchor.map(anchorText) ?? String(localized: "Default")
             return "\(indent.headingUnits ?? 0) / \(indent.rowUnits ?? 0) · \(anchor)"
-        }
-        if let position = value.position {
-            switch position {
-            case .inside: return String(localized: "Collapsed")
-            case .outside: return String(localized: "Expanded")
-            case .unknown: return String(localized: "Default")
-            }
         }
         return String(localized: "Default")
     }

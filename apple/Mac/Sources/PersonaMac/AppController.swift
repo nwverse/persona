@@ -751,15 +751,18 @@ final class AppController {
             default: return l10n("Layout.Recommendation.CustomValue")
             }
         }
-        if let variant = value.variant {
+        if let entryVariant = value.entryVariant {
             if entryId == ComposerActionPlacement.model.id {
-                switch variant {
+                switch entryVariant.rawValue {
                 case "full": return l10n("Layout.Recommendation.NameAndEffort")
                 case "compact": return l10n("Layout.Recommendation.IconOnly")
                 default: break
                 }
             }
-            return leaf == .variant ? variant : l10n("Layout.Recommendation.CustomValue")
+            return l10n("Layout.Recommendation.CustomValue")
+        }
+        if let variant = value.variant {
+            return leaf == .variant ? variant.rawValue : l10n("Layout.Recommendation.CustomValue")
         }
         if let order = value.order {
             return l10n("Layout.Recommendation.Items", String(order.count))
@@ -776,13 +779,6 @@ final class AppController {
             }
             return l10n("Layout.Recommendation.IndentSummary",
                         String(indent.headingUnits ?? 0), String(indent.rowUnits ?? 0), anchor)
-        }
-        if let position = value.position {
-            switch position {
-            case .inside: return l10n("Layout.hidden")
-            case .outside: return l10n("Layout.Shown")
-            case .unknown: return l10n("Layout.Default")
-            }
         }
         return l10n("Layout.Default")
     }

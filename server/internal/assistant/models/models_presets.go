@@ -301,8 +301,8 @@ func savedProviderModels(l StoredLauncher) map[string]proto.ProviderModel {
 	return saved
 }
 
-// withProviderModels appends the managed provider's extra models and fills missing effort metadata on Claude rows.
-// Claude's Default row sends no model, so its resolved ID does not count as an explicit choice.
+// withProviderModels appends the managed provider's extra models and fills missing effort and display metadata on
+// Claude rows. Claude's Default row sends no model, so its resolved ID does not count as an explicit choice.
 func withProviderModels(res proto.LauncherModels, l StoredLauncher) proto.LauncherModels {
 	if len(l.Models) == 0 {
 		return res
@@ -320,7 +320,9 @@ func withProviderModels(res proto.LauncherModels, l StoredLauncher) proto.Launch
 			seen[m.Resolved] = true
 		}
 		if claude && !m.Default && !m.Custom {
-			fillProviderModelEffort(&res.Models[i], savedModelForEffort(saved, m))
+			matched := savedModelForEffort(saved, m)
+			fillProviderModelEffort(&res.Models[i], matched)
+			fillProviderModelName(&res.Models[i], matched)
 		}
 	}
 	for _, m := range l.Models {
@@ -335,6 +337,23 @@ func withProviderModels(res proto.LauncherModels, l StoredLauncher) proto.Launch
 		res.Models = append(res.Models, row)
 	}
 	return res
+}
+
+// fillProviderModelName adopts the provider's configured display name when Claude Code reported only a raw model ID
+// (or an empty name) for a row backed by a saved provider model. A descriptive name already reported by the CLI (such
+// as "Opus 5.5" or "Opus (1M context)") is preserved.
+func fillProviderModelName(row *proto.AgentModel, saved proto.ProviderModel) {
+	name := strings.TrimSpace(saved.Name)
+	if name == "" {
+		return
+	}
+	cur := strings.TrimSpace(row.Name)
+	if cur != "" && !strings.EqualFold(cur, row.ID) && !strings.EqualFold(cur, row.Resolved) &&
+		!strings.EqualFold(cur, strings.TrimSuffix(row.ID, "[1m]")) &&
+		!strings.EqualFold(cur, strings.TrimSuffix(row.Resolved, "[1m]")) {
+		return
+	}
+	row.Name = name
 }
 
 // Match exact declarations before looking up the base model's efforts. The suffix affects the context window, so

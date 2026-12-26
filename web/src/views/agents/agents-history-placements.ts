@@ -4,8 +4,7 @@
 // History pages have no "More" menu (`countRule: "none"`), so a region limit never removes controls.
 import type { PublicPlacements } from "../../lib/ui-placements-client";
 import type { UIPlacementFormFactor } from "../../lib/ui-placements-projection";
-import { releasedAgentsHistorySpec } from "../../lib/ui-placements-released";
-import { resolveRegionPlacements } from "../../lib/ui-placements-resolve";
+import { releasedSpecFromDefaults, resolveRegionPlacements, type ReleasedRegionSpec } from "../../lib/ui-placements-resolve";
 import type { WebUIPlacementEntryID, WebUIPlacementRegionID } from "../../lib/ui-placements-registry";
 import { uIPlacementRegionID, type UIPlacementVisibility } from "../../lib/ui-placements-wire";
 
@@ -39,6 +38,16 @@ export const agentsHistoryPlacementBinding = {
   region: "core/agents.history-actions" satisfies WebUIPlacementRegionID,
   entries: AGENTS_HISTORY_DEFAULTS,
 } as const;
+
+// Kept here, not in lib/ui-placements-released.ts, which would bring this file onto the first screen.
+export function releasedAgentsHistorySpec(): ReleasedRegionSpec<AgentsHistoryEntryID> {
+  return releasedSpecFromDefaults(
+    AGENTS_HISTORY_REGION,
+    "none",
+    AGENTS_HISTORY_ENTRY_IDS,
+    AGENTS_HISTORY_DEFAULTS,
+  );
+}
 
 export interface ProjectedAgentsHistory {
   live: boolean;
