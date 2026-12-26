@@ -473,6 +473,14 @@ private fun NewAgentState.withLaunchers(host: String, listed: AssistantLaunchers
     hostUnread = false, error = error.takeUnless { hostUnread },
 )
 
+/** A folder's empty host key follows the computer's live default. A workspace names its own engine. */
+private fun NewAgentState.withCurrentComputer(machines: List<Machine>): NewAgentState {
+    val computer = machines.firstOrNull { it.id == machineId }
+    if (computer === startMachine) return this
+    val changedDefault = workspace == null && startMachine?.let(Engines::setDefault) != computer?.let(Engines::setDefault)
+    return copy(startMachine = computer, providerMode = if (changedDefault) "" else providerMode).afterTargetChange(this)
+}
+
 private val nativeLauncherSources = setOf(null, "", "path", "zshrc", "builtin")
 
 /** A worktree draft and the requested number of runs belong to the selected checkout. */
@@ -597,9 +605,7 @@ internal class NewAgentViewModel(
                     val last = store.lastMachine(service.scope)
                     mutable.update { it.copy(initialized = true, prompt = prefill?.prompt.orEmpty(), context = prefill?.context, recentSetups = recents) }
                     machines.collect { list ->
-                        if (state.value.machineId.isNotEmpty()) mutable.update { state ->
-                            state.copy(startMachine = list.firstOrNull { it.id == state.machineId }).afterTargetChange(state)
-                        }
+                        if (state.value.machineId.isNotEmpty()) mutable.update { it.withCurrentComputer(list) }
                         if (state.value.machineId.isEmpty() && !state.value.locked) {
                             val space = state.value.space
                             val project = state.value.project
@@ -1128,8 +1134,8 @@ internal class NewAgentViewModel(
         }
     }
     fun submit() {
-        val form = state.value
-        val current = form.copy(startMachine = machines.value.firstOrNull { it.id == form.machineId })
+        // The tap can precede the machines collector's update.
+        val current = state.value.withCurrentComputer(machines.value)
         if (!current.initialized || current.starting || current.loading || current.hostLoading || current.created != null || current.presetNeedsModels) return
         val previous = current.pending
         val agentType = current.agentType
@@ -1155,7 +1161,8 @@ internal class NewAgentViewModel(
                     mutable.update { it.copy(error = AgentText(R.string.agents_worktree_add_failed, words ?: persona.core.designsystem.operationFeedback(e).text)) }
                     return@launch
                 } else null
-                val operation = previous ?: newOperation(current, agentType, worktree)
+                // Creating the worktree can suspend across a change of the computer's default engine.
+                val operation = previous ?: newOperation(current.withCurrentComputer(machines.value), agentType, worktree)
                 execute(operation, fresh = previous == null)
             } catch (e: CancellationException) { throw e }
             catch (_: Exception) { mutable.update { it.copy(error = if (it.pending == null) AgentText(R.string.agents_new_error_save) else AgentText(R.string.agents_new_error_no_result)) } }

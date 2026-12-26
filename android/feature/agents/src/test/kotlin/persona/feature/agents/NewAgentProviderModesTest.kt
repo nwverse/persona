@@ -1,6 +1,7 @@
 package persona.feature.agents
 
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -166,6 +167,82 @@ class NewAgentProviderModesTest {
             start(model, claude.name)
             assertEquals("plan", service.requests.last().permissionMode)
             assertEquals("high", service.requests.last().effort)
+        } finally {
+            model.viewModelScope.cancel()
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test fun changingTheDefaultEngineDoesNotTransferTheFolderProvidersPermission() = runTest {
+        verifyDefaultChange()
+    }
+
+    @Test fun submittingBeforeTheMachinesCollectorRunsStillUsesTheNewDefault() = runTest {
+        verifyDefaultChange(submitImmediately = true)
+    }
+
+    @Test fun anExplicitWorkspaceKeepsItsOwnPermissionWhenTheComputerDefaultChanges() = runTest {
+        verifyDefaultChange(workspace = AgentWorkspace(machineId = "computer", source = "paseo", sourceId = "notes", cwd = "/code/notes"))
+    }
+
+    private fun TestScope.verifyDefaultChange(submitImmediately: Boolean = false, workspace: AgentWorkspace? = null) {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        val computer = Machine("computer", online = true, engine = "orca", engineHosts = listOf("orca", "paseo", "herdr"), engineDefault = "orca")
+        val machines = MutableStateFlow(listOf(computer))
+        val service = Service()
+        val store = MemoryStore(AgentDefaults("/code/project", codex.name, "plan", "high"))
+        val model = NewAgentViewModel(service, store, machines)
+        try {
+            advanceUntilIdle()
+            workspace?.let { model.pickWorkspace(it) }
+            advanceUntilIdle()
+            model.prompt("Keep the draft")
+            model.providerMode("bypassPermissions")
+            machines.value = listOf(computer.copy(engineDefault = "herdr"))
+            if (!submitImmediately) advanceUntilIdle()
+            model.submit()
+            advanceUntilIdle()
+            val request = service.requests.single()
+            assertEquals(workspace?.source, request.host)
+            assertEquals(workspace?.sourceId, request.workspaceId)
+            assertEquals(workspace?.cwd ?: "/code/project", request.cwd)
+            assertEquals("Keep the draft", request.prompt)
+            assertEquals(if (workspace == null) null else "bypassPermissions", request.permissionMode)
+            assertEquals("plan", store.saved.mode)
+            assertEquals("high", store.saved.effort)
+        } finally {
+            model.viewModelScope.cancel()
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test fun aFolderStartRechecksTheDefaultAfterWaitingForItsWorktree() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        val computer = Machine("computer", online = true, engine = "orca", engineHosts = listOf("orca", "herdr"), engineDefault = "orca")
+        val machines = MutableStateFlow(listOf(computer))
+        val service = Service()
+        val created = CompletableDeferred<WorktreeAdded>()
+        val delayed = object : AgentCreationService by service {
+            override suspend fun worktreeStatus(machineId: String, cwd: String, kind: String?) = WorktreeStatus(path = cwd)
+            override suspend fun addWorktree(machineId: String, cwd: String, nameHint: String, branch: String, kind: String?) =
+                created.await()
+        }
+        val model = NewAgentViewModel(delayed, MemoryStore(AgentDefaults("/code/project", codex.name)), machines)
+        try {
+            advanceUntilIdle()
+            model.inWorktree(true)
+            model.prompt("Review the branch")
+            model.providerMode("bypassPermissions")
+            model.submit()
+            runCurrent()
+            assertTrue(service.requests.isEmpty())
+            machines.value = listOf(computer.copy(engineDefault = "herdr"))
+            created.complete(WorktreeAdded("/code/new"))
+            advanceUntilIdle()
+            val request = service.requests.single()
+            assertEquals("/code/new", request.cwd)
+            assertEquals("Review the branch", request.prompt)
+            assertNull(request.permissionMode)
         } finally {
             model.viewModelScope.cancel()
             Dispatchers.resetMain()
