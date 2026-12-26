@@ -1178,7 +1178,7 @@ describe("QueuePanel quotes and comments (#27291)", () => {
 
   it("pulls a quoted message back to edit as it was composed: its comments above the box, its words in it (#29430)", async () => {
     const raw = withQuoteBlock(two, "周五前提醒我");
-    vi.mocked(api).mockResolvedValue({ queue: [raw] });
+    vi.mocked(api).mockResolvedValue({ queue: [raw, "第二条"] });
     const events: DraftEvent[] = [];
     const unsub = onDraftEvent("qp-quotes-edit", (e) => events.push(e));
     try {
@@ -1287,6 +1287,18 @@ describe("receipt withdrawal", () => {
     });
   }
 
+  it.each(["delete", "edit"])("%s of a listed row claims nothing when the node answers another queue", async (action) => {
+    vi.mocked(api).mockResolvedValueOnce({ queue: ["B"] });
+    const removed = vi.fn(), notify = vi.fn(), restore = vi.fn();
+    render(<QueuePanel session={{ ...session, queued: ["A"] }} draftKey="old" canEdit onQueueRemoved={removed} onNotify={notify} onRestoreQueued={restore} />);
+    click(within(0, `[data-queue-${action}]`));
+    await advance(5);
+    expect(notify).toHaveBeenCalledExactlyOnceWith(t("chat-queuepanel.withdraw_retry"), "error");
+    expect(removed).not.toHaveBeenCalled();
+    expect(restore).not.toHaveBeenCalled();
+    expect(texts()).toEqual(["A"]);
+  });
+
   describe("where the node checks expected_queue", () => {
     const checked = { capabilities: { queue_expected: true } };
     const first = { id: "q1", raw: "Q1", before: [] as string[], queued: true, posting: false };
@@ -1328,40 +1340,52 @@ describe("receipt withdrawal", () => {
       expect(removed).toHaveBeenCalledExactlyOnceWith(["q1"]);
     });
 
-    it("reads again after a refusal and keeps the message that arrived", async () => {
-      vi.mocked(api).mockResolvedValueOnce(read(["Q1"])).mockRejectedValueOnce(changed())
-        .mockResolvedValueOnce(read(["Q1", "Q2"])).mockResolvedValueOnce({ queue: ["Q1", "Q2"] });
-      const { removed, notify } = open([]);
-      click(within(0, "[data-queue-delete]"));
-      await advance(5);
-      expect(edits()).toEqual([{ keep: [], expected_queue: ["Q1"] }, { keep: [1], expected_queue: ["Q1", "Q2"] }]);
-      expect(removed).toHaveBeenCalledExactlyOnceWith(["q1"]);
-      expect(notify).toHaveBeenCalledExactlyOnceWith(t("chat-queuepanel.deleted"), "ok");
-    });
-
-    it("retries a listed row too, and asks the user after three refusals", async () => {
-      vi.mocked(api).mockImplementation(async (path) => {
-        if (String(path).endsWith("/queue")) throw changed();
-        return read(["Q1", "Q3"]);
+    it("never sends a refused edit again: the same words can be another message by then", async () => {
+      const ids = ["first"];
+      const dropped: string[] = [];
+      const queue = () => ids.map((id) => id === "other" ? "Q2" : "Q1");
+      vi.mocked(api).mockImplementation(async (path, init) => {
+        if (path !== "/sessions/m/s/queue") return read(queue());
+        if (ids[0] === "first") {
+          ids.splice(0, 1, "second", "other");
+          throw changed();
+        }
+        const { keep } = (init as { json: { keep: number[] } }).json;
+        dropped.push(...ids.filter((_, i) => !keep.includes(i)));
+        return { queue: queue() };
       });
       const { removed, notify } = open(["Q1"], []);
       click(within(0, "[data-queue-delete]"));
-      await advance(50);
-      expect(edits()).toEqual([
-        { keep: [], expected_queue: ["Q1"] }, { keep: [1], expected_queue: ["Q1", "Q3"] }, { keep: [1], expected_queue: ["Q1", "Q3"] },
-      ]);
+      await advance();
+      expect({ dropped, edits: edits().length }).toEqual({ dropped: [], edits: 1 });
       expect(removed).not.toHaveBeenCalled();
-      expect(notify).toHaveBeenCalledExactlyOnceWith(t("chat-queuepanel.withdraw_retry"), "error");
       expect(texts()).toEqual(["Q1"]);
+      expect(notify).toHaveBeenCalledExactlyOnceWith(t("chat-queuepanel.withdraw_retry"), "error");
     });
 
-    it("starts no retry past the deadline of the click", async () => {
-      vi.mocked(api).mockResolvedValueOnce(read(["Q1"]))
-        .mockImplementationOnce(() => new Promise((_, reject) => { setTimeout(() => reject(changed()), 4100); }));
+    it.each(["delete", "edit"])("sends no %s of a listed row after the deadline of its click", async (action) => {
+      const { inSendOrder, outboxKey } = await import("../../lib/outbox");
+      let release!: () => void;
+      const turn = inSendOrder(outboxKey("m", "s"), () => new Promise<void>((resolve) => { release = resolve; }));
+      vi.mocked(api).mockResolvedValue({ queue: ["Q1"] });
+      const { removed, notify, restore } = open(["Q1"], []);
+      click(within(0, `[data-queue-${action}]`));
+      await advance(5000);
+      release();
+      await turn;
+      await advance(5);
+      expect(edits()).toEqual([]);
+      expect(removed).not.toHaveBeenCalled();
+      expect(restore).not.toHaveBeenCalled();
+      expect(notify).toHaveBeenCalledExactlyOnceWith(t("chat-queuepanel.withdraw_retry"), "error");
+    });
+
+    it("waits for every message when the fresh read no longer has the check", async () => {
+      vi.mocked(api).mockResolvedValueOnce(read(["Q1"], {})).mockResolvedValue({ queue: ["Q1", "Q2"] });
       const { removed, notify } = open([]);
       click(within(0, "[data-queue-delete]"));
-      await advance(4200);
-      expect(edits()).toHaveLength(1);
+      await advance();
+      expect(edits()).toEqual([]);
       expect(removed).not.toHaveBeenCalled();
       expect(notify).toHaveBeenCalledExactlyOnceWith(t("chat-queuepanel.withdraw_retry"), "error");
     });
