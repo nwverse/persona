@@ -8,7 +8,6 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
 
@@ -100,7 +99,7 @@ func (b *t3codeBridge) rename(ctx context.Context, threadID, title string) error
 		if b.logf != nil {
 			b.logf("t3code bridge: renaming thread %s: %v", threadID, err)
 		}
-		return &rpc.Error{Code: "unsupported", Message: "unsupported: 这个线程的权限比 Persona 拿到的高，请在 T3 Code 里改名"}
+		return refusal("unsupported", "unsupported: 这个线程的权限比 Persona 拿到的高，请在 T3 Code 里改名", nil)
 	}
 	if err != nil {
 		return err

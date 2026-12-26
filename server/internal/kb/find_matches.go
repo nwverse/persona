@@ -42,6 +42,12 @@ func (e *Engine) Matches(kind, id, query string, limit int) []Match {
 		var err error
 		if base := filepath.Base(p); kind == KindRecording && base != "summary.md" && base != "minutes.md" && base != recapMarkdown && base != photosText {
 			raw = e.Store.recordingSearchText(recording, base) // the uploaded files, as committed (summary, minutes, recap and photos are the hub's)
+		} else if kind == KindProject && (filepath.Base(p) == "log.md" || isProjectLogShardPath(p)) {
+			var ok bool
+			raw, ok, err = readRegularFileStrict(p)
+			if !ok {
+				return
+			}
 		} else {
 			raw, err = os.ReadFile(p)
 		}
@@ -88,6 +94,17 @@ func (e *Engine) Matches(kind, id, query string, limit int) []Match {
 	}
 	switch kind {
 	case KindChat, KindPerson, KindProject:
+		if kind == KindProject {
+			look(e.Store.path(kind, id, "summary.md"), false)
+			look(e.Store.path(kind, id, "log.md"), false)
+			if shards, err := e.Store.projectLogShardPaths(id); err == nil {
+				for i := len(shards) - 1; i >= 0 && len(out) < limit; i-- {
+					look(shards[i], false)
+				}
+			}
+			look(e.Store.path(kind, id, "meta.json"), false)
+			break
+		}
 		for _, f := range []string{"summary.md", "log.md", "meta.json"} {
 			look(e.Store.path(kind, id, f), false)
 		}

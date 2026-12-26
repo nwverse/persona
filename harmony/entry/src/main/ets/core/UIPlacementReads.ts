@@ -13,6 +13,20 @@ type PlacementWriteOutcome = 'ready' | 'conflict' | 'failed';
 // legacy/offline Hubs and 503/404/405/501 replies. Both stay fail-closed without replaying the batch.
 type PlacementSubmitOutcome = PlacementWriteOutcome | 'blocked' | 'unavailable';
 export type UIPlacementEditorStatus = PlacementWriteOutcome | 'legacy' | 'offline' | 'loading' | 'unavailable' | 'saving';
+
+/** Localized notice key for a placement editor status (empty when ready). */
+export function placementEditorNoticeKey(status: UIPlacementEditorStatus): string {
+  switch (status) {
+    case 'loading': return 'conversation_layout_checking';
+    case 'saving': return 'saving';
+    case 'legacy': return 'conversation_layout_legacy';
+    case 'offline':
+    case 'unavailable': return 'conversation_layout_offline';
+    case 'conflict': return 'conversation_layout_conflict';
+    case 'failed': return 'conversation_layout_unconfirmed';
+    case 'ready': return '';
+  }
+}
 export type UIPlacementPresetOutcome = 'applied' | 'noop' | 'conflict' | 'unavailable' | 'failed';
 export type UIPlacementOverallOutcome = 'applied' | 'noop' | 'invalid' | 'conflict' | 'unavailable' | 'failed';
 export type UIPlacementUndoOutcome = 'undone' | 'noop' | 'conflict' | 'unavailable' | 'failed';

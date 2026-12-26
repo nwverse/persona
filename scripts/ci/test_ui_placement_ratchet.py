@@ -1996,6 +1996,71 @@ class DualFormatCatalogGuardTests(unittest.TestCase):
             failures,
         )
 
+    def test_compact_defaults_spread_must_reference_binding_entries_table(self):
+        # P2 (#42365 follow-up): spreading another table (or anything other than the exact identifier
+        # referenced by the binding's entries table, or spreading after an explicit override) in
+        # *_COMPACT_DEFAULTS must fail closed instead of silently falling back to base defaults.
+        sources = {p: (ROOT / p).read_text(encoding="utf-8") for p in ratchet.parity_paths(ROOT)}
+        dir_path = "web/src/views/agents/agents-directory-placements.ts"
+        orig_spread = "...AGENTS_DIRECTORY_DEFAULTS,"
+        self.assertIn(orig_spread, sources[dir_path])
+
+        # 1. Existing syntax (spreading the binding's entries table first) passes.
+        self.assertEqual(parity.snapshot(sources).problems, [])
+
+        # 2. Spreading a different table, a call expression, or spreading after an override fails closed.
+        orig_compact_block = (
+            "export const AGENTS_DIRECTORY_COMPACT_DEFAULTS: Readonly<Record<AgentsDirectoryEntryID, UIPlacementVisibility>> = {\n"
+            "  ...AGENTS_DIRECTORY_DEFAULTS,\n"
+            '  [AGENTS_DIR_NEW_AGENT]: "more",\n'
+            "};"
+        )
+        self.assertIn(orig_compact_block, sources[dir_path])
+        other_table_block = (
+            "const OTHER_DEFAULTS: Readonly<Record<AgentsDirectoryEntryID, UIPlacementVisibility>> = {\n"
+            "  ...AGENTS_DIRECTORY_DEFAULTS,\n"
+            '  [AGENTS_DIR_SEARCH]: "hidden",\n'
+            "};\n\n"
+            + orig_compact_block.replace(orig_spread, "...OTHER_DEFAULTS,", 1)
+        )
+        reordered_spread_block = (
+            "export const AGENTS_DIRECTORY_COMPACT_DEFAULTS: Readonly<Record<AgentsDirectoryEntryID, UIPlacementVisibility>> = {\n"
+            '  [AGENTS_DIR_NEW_AGENT]: "more",\n'
+            "  ...AGENTS_DIRECTORY_DEFAULTS,\n"
+            "};"
+        )
+        for label, mutated_text in (
+            ("different_table", sources[dir_path].replace(orig_compact_block, other_table_block, 1)),
+            ("call_expression", sources[dir_path].replace(orig_spread, "...getCompactDefaults(),", 1)),
+            ("spread_after_override", sources[dir_path].replace(orig_compact_block, reordered_spread_block, 1)),
+            ("inline_entries_binding", sources[dir_path].replace(
+                "entries: AGENTS_DIRECTORY_DEFAULTS,",
+                'entries: { [AGENTS_DIR_SEARCH]: "pinned" },',
+                1,
+            )),
+        ):
+            with self.subTest(case=label), self.assertRaisesRegex(
+                parity.PlacementError, "unsupported compact defaults spread"
+            ):
+                parity.snapshot({**sources, dir_path: mutated_text})
+
+        # 3. End-to-end full ratchet and incremental merge gate both fail closed on a different spread table,
+        #    while the unmodified binding stays clean.
+        self.write(budgets.PATH, (ROOT / budgets.PATH).read_text(encoding="utf-8"))
+        self.write("web/package-lock.json", (ROOT / "web/package-lock.json").read_text(encoding="utf-8"))
+        self.git("init", "-qb", "main")
+        base = self.commit("Baseline with matching compact defaults spread")
+        self.assertEqual(self.run_guard()[0], 0)
+        self.assertEqual(changed_ratchets.check(self.root, base, base)[0], [])
+
+        self.write(dir_path, sources[dir_path].replace(orig_compact_block, other_table_block, 1))
+        head_bad = self.commit("Spread a different table in compact defaults")
+        code, out = self.run_guard()
+        self.assertNotEqual(code, 0, out)
+        self.assertIn("unsupported compact defaults spread", out)
+        with self.assertRaisesRegex(changed_ratchets.CheckError, "unsupported compact defaults spread"):
+            changed_ratchets.check(self.root, base, head_bad)
+
 
 if __name__ == "__main__":
     unittest.main()

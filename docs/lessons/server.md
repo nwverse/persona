@@ -4025,6 +4025,13 @@ message. A damaged journal blocks the restore too. Keep the independent recovery
 material. The ordinary case is an absent journal. It takes a local existence check and follows the existing
 rollback path.
 
+A marker that several processes retire by moving it must never be rewritten with a plain save (#42316). The start
+count read `pending.json`, the watchdog renamed it to its claim, and the save made a second marker, so the build being
+undone could still confirm. Exchange the new content with the existing file in one step (`update.SaveExisting`): it
+fails when the marker is gone, and older supervisors that only rename still work. Reading and then restoring without
+the rename has the same gap, which the Edge had. Whoever polls for the marker must also look for the claim
+(`update.HasPendingRecovery`), or going back looks like a confirmation.
+
 ## Deployment wake receipts and notification cooldowns (#22488)
 
 A phone notification cooldown can hide a task wake before the manager sees it. Report structured deployment failures

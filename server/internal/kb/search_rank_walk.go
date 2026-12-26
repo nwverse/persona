@@ -109,7 +109,8 @@ func searchSubdir(d *dirEnt, depth int, kind string, messages bool) bool {
 			return d.name == "posts"
 		}
 	case 2:
-		return messages && root == KindChat && d.name == "messages"
+		return (messages && root == KindChat && d.name == "messages") ||
+			(root == KindProject && d.name == projectLogArchiveDir)
 	}
 	return false
 }

@@ -360,9 +360,16 @@ def web_runtime(sources, size, *, allow_generated_defaults=False):
             excluded = set(re.findall(r"if\s*\(\s*compact\s*&&\s*item\.id\s*===\s*(\w+)\s*\)\s*continue", text))
             if size == "compact":
                 for _, overlay in blocks(r"const\s+\w+_COMPACT_DEFAULTS\b[^=]*=\s*\{", text):
+                    seen_override = False
                     for item in parts(overlay):
                         if item.startswith("..."):
+                            source = item[3:].strip()
+                            if not named or source != named[1] or seen_override:
+                                raise PlacementError(
+                                    f"{path}: unsupported compact defaults spread {item!r} for {region}"
+                                )
                             continue
+                        seen_override = True
                         overlay_key = required(r"^\[?(" + VALUE + r")\]?\s*:", item)
                         overlay_match = re.search(r"^\s*" + LITERAL_VIS, item.partition(":")[2])
                         defaults[overlay_key] = overlay_match[1] if overlay_match is not None else None
