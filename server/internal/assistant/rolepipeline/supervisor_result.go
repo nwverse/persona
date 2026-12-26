@@ -170,7 +170,8 @@ func supervisorMaySettle(p *assistantwire.RolePipeline, in *assistantwire.RolePi
 }
 
 // stageNotStarted reports that the current stage is blocked because it could not be started: no Agent ever had it in this
-// round. A parallel stage counts when none of its seats got an Agent.
+// round. A parallel stage counts when none of its seats got an Agent. One that started and was not taken may still work,
+// whatever became of later starts.
 func stageNotStarted(p *assistantwire.RolePipeline) bool {
 	if p.State != assistantwire.RolePipelineNeedsUser || p.Current < 0 || p.Current >= len(p.Stages) {
 		return false
@@ -185,6 +186,11 @@ func stageNotStarted(p *assistantwire.RolePipeline) bool {
 	}
 	last := p.Attempts[len(p.Attempts)-1]
 	if last.StageIndex != p.Current || last.Kind != assistantwire.RoleReceiptBlocked || !last.At.Equal(p.BlockedAt) {
+		return false
+	}
+	if slices.ContainsFunc(p.Attempts, func(a assistantwire.RolePipelineAttempt) bool {
+		return a.NotStarted == assistantwire.RolePipelineAgentNotTaken && a.StageIndex == p.Current && a.Round == p.ReworkRounds+1
+	}) {
 		return false
 	}
 	switch last.NotStarted {
