@@ -30,7 +30,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projecttodo"
 	"github.com/nwverse/persona/server/internal/assistant/uiplacements/uiplacementshttp"
-	placementusage "github.com/nwverse/persona/server/internal/assistant/uiplacements/usage"
 	"github.com/nwverse/persona/server/internal/assistant/urgentcall"
 	"github.com/nwverse/persona/server/internal/assistant/views"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -319,18 +318,7 @@ func NewBusHub(o BusOptions) *BusHub {
 			caps = append(caps, assistantwire.CapabilitySessionHandoff, assistantwire.CapabilityAgentStartResults)
 		}
 		caps = navprefshttp.WithSidebarVisibility(caps, svc.store())
-		if svc.uiPlacementsStore() != nil {
-			caps = append(caps, assistantwire.CapabilityUIPlacementsV1, assistantwire.CapabilityUIPlacementsEntryPresentationV1, assistantwire.CapabilityUIPlacementsTimelineV1, assistantwire.CapabilityUIPlacementsComposerSlotsV1)
-			if svc.uiPlacementsReleased != nil {
-				caps = append(caps, assistantwire.CapabilityUIPlacementsResolvedV1)
-				if _, ok := svc.uiPlacementsReleased.(uiplacementshttp.PlanCatalogSource); ok {
-					caps = append(caps, assistantwire.CapabilityUIPlacementsPlanV1)
-				}
-			}
-			if _, ok := svc.uiPlacementsStore().(placementusage.Database); ok {
-				caps = append(caps, assistantwire.CapabilityUIPlacementsUsageV1)
-			}
-		}
+		caps = uiplacementshttp.AppendCapabilities(caps, svc.uiPlacementsStore(), svc.uiPlacementsReleased)
 		return views.WithPages(caps, id, svc.viewsComp()), svc.moduleFeatures()
 	})
 	return b

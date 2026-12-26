@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/assistant/uiplacements/uiplacementsadapt"
+	placementusage "github.com/nwverse/persona/server/internal/assistant/uiplacements/usage"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -25,6 +26,30 @@ type PlanCatalogSource = uiplacementsadapt.UIPlacementPlanCatalog
 // once via WithReleasedCatalog, which satisfies both ReleasedSource and PlanCatalogSource.
 func WithPlanCatalogSource(source PlanCatalogSource) RouteOption {
 	return func(h *handler) { h.planCatalog = source }
+}
+
+// AppendCapabilities appends the live UI placement Manager capabilities backed by store and released.
+// ui_placements_resolved_v1 and ui_placements_plan_v1 are announced only when the corresponding real catalog is wired.
+func AppendCapabilities(caps []string, store Store, released uiplacementsadapt.ReleasedSource) []string {
+	if store == nil {
+		return caps
+	}
+	caps = append(caps,
+		assistantwire.CapabilityUIPlacementsV1,
+		assistantwire.CapabilityUIPlacementsEntryPresentationV1,
+		assistantwire.CapabilityUIPlacementsTimelineV1,
+		assistantwire.CapabilityUIPlacementsComposerSlotsV1,
+	)
+	if released != nil {
+		caps = append(caps, assistantwire.CapabilityUIPlacementsResolvedV1)
+		if _, ok := released.(PlanCatalogSource); ok {
+			caps = append(caps, assistantwire.CapabilityUIPlacementsPlanV1)
+		}
+	}
+	if _, ok := store.(placementusage.Database); ok {
+		caps = append(caps, assistantwire.CapabilityUIPlacementsUsageV1)
+	}
+	return caps
 }
 
 func (h handler) resolvedPlanCatalog() PlanCatalogSource {
