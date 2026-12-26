@@ -355,42 +355,59 @@ test("a table wider than the chat fades at its right edge until it is scrolled t
   expect((await edge(1, 0)).mask, "a table that fits").toBe(false);
 });
 
-/** Which sides of the first table have their line: a pixel on the edge, beside a row, that is not the page's color. */
+/** Which sides of the first table have their line, beside its header and beside a row in view: whether the pixel on the
+ *  edge differs from the one 4px inside, above or below the words, where both have only their padding. */
 async function lines(page: Page) {
-  const box = await page.locator(TABLE).first().evaluate((table) => {
-    const { x, y, width, height } = table.getBoundingClientRect();
-    return { x: x - 4, y: y - 4, width: width + 8, height: height + 8 };
-  });
-  const picture = (await page.screenshot({ clip: box })).toString("base64");
-  return page.evaluate(async ({ data, width }) => {
+  const picture = (await page.screenshot()).toString("base64");
+  return page.evaluate(async ([data, selector]) => {
     const image = new Image();
     image.src = `data:image/png;base64,${data}`;
     await image.decode();
     const canvas = document.createElement("canvas");
     canvas.width = image.width;
     canvas.height = image.height;
-    const draw = canvas.getContext("2d")!, scale = image.width / width, middle = Math.round(image.height * 0.6);
+    const draw = canvas.getContext("2d")!, scale = image.width / innerWidth;
     draw.drawImage(image, 0, 0);
-    const at = (x: number, y: number) => [...draw.getImageData(x, y, 1, 1).data].slice(0, 3);
-    const page = at(1, middle);
-    const line = (point: (i: number) => [number, number]) => Array.from({ length: Math.round(4 * scale) }, (_, i) => at(...point(Math.round(2.5 * scale) + i)))
-      .some((px) => px.some((c, k) => Math.abs(c - page[k]!) > 5));
-    return { left: line((i) => [i, middle]), right: line((i) => [image.width - 1 - i, middle]) };
-  }, { data: picture, width: box.width });
+    const at = (x: number, y: number) => draw.getImageData(Math.floor(x * scale), Math.floor(y * scale), 1, 1).data;
+    const differ = (a: [number, number], b: [number, number]) => {
+      const [p, q] = [at(...a), at(...b)];
+      return [0, 1, 2].some((c) => Math.abs(p[c]! - q[c]!) > 5);
+    };
+    const table = document.querySelector<HTMLTableElement>(selector!)!, box = table.getBoundingClientRect(), head = table.tHead!.getBoundingClientRect();
+    const area = table.closest("[data-chat-scroll]")!.getBoundingClientRect();
+    const row = [...table.tBodies[0]!.rows].map((r) => r.getBoundingClientRect()).find((r) => r.top > head.bottom + 4 && r.bottom < area.bottom)!;
+    const sides = (y: number) => ({ left: differ([box.left + 0.5, y], [box.left + 4, y]), right: differ([box.right - 0.5, y], [box.right - 4, y]) });
+    return {
+      ...(box.top > area.top && { top: differ([box.left + box.width / 2, box.top + 0.5], [box.left + box.width / 2, box.top + 4]) }),
+      head: sides(head.top + 3),
+      row: sides(row.bottom - 3),
+    };
+  }, [picture, TABLE]);
 }
 
 for (const theme of ["light", "dark"] as const) {
-  test(`a wide table keeps its outline beside the fade: ${theme}`, async ({ openApp }) => {
-    const page = await openApp({ theme, path: `/persona/${MAIN_ID}`, viewport: { width: 1280, height: 800 }, apiOverride: chat(table(6)) });
+  test(`a wide table keeps its outline beside the fade, its header too: ${theme}`, async ({ openApp }) => {
+    const page = await openApp({ theme, path: `/persona/${MAIN_ID}`, viewport: { width: 1280, height: 800 }, apiOverride: chat(table(60)) });
     const first = page.locator(TABLE).first();
     await first.waitFor();
-    const scroll = (left: number) => first.evaluate(async (el, to) => {
-      el.scrollLeft = to;
-      await new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)));
-    }, left);
-    await scroll(0);
-    expect(await lines(page), "it goes on to the right").toEqual({ left: true, right: false });
-    await scroll(99_999);
-    expect(await lines(page), "at its end").toEqual({ left: true, right: true });
+    const place = (past: number, left: number) => first.evaluate(async (el, [past, left]) => {
+      const chat = el.closest("[data-chat-scroll]")!, frame = () => new Promise(requestAnimationFrame);
+      for (let i = 0; i < 4; i++) {
+        chat.scrollTop += el.getBoundingClientRect().top - chat.getBoundingClientRect().top + past!;
+        await frame();
+      }
+      el.scrollLeft = left!;
+      await frame();
+      await frame();
+    }, [past, left]);
+    const both = { left: true, right: true }, open = { left: true, right: false };
+    await place(-60, 0);
+    expect(await lines(page), "at rest, more to the right").toEqual({ top: true, head: open, row: open });
+    await place(-60, 99_999);
+    expect(await lines(page), "at rest, at its end").toEqual({ top: true, head: both, row: both });
+    await place(400, 0);
+    expect(await lines(page), "its header down the table, more to the right").toEqual({ head: open, row: open });
+    await place(400, 99_999);
+    expect(await lines(page), "its header down the table, at its end").toEqual({ head: both, row: both });
   });
 }

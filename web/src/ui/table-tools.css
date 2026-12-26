@@ -25,22 +25,31 @@
 }
 
 /* A table wider than its column fades out at the right edge while there is more to scroll to, and is whole at the end.
-   The table itself fades, so this fits whatever it lies on. The mask cuts what is drawn outside the table's box: the
-   light theme's outline, a shadow there, is drawn inside it, and a table the keyboard scrolls has its focus ring and no
-   fade. A link the keyboard reaches is scrolled to clear of the fade. */
+   The table itself fades, so this fits whatever it lies on. The mask cuts what is drawn outside the table's box, as the
+   light theme's outline is, so there a frame over the table, its header included, draws it and fades alike. A table the keyboard scrolls has its
+   focus ring and no fade. A link the keyboard reaches is scrolled to clear of the fade. */
 @property --md-table-edge {
   syntax: "<length>";
   inherits: false;
   initial-value: 0px;
 }
-@supports (animation-timeline: scroll(self inline)) and (animation-range: calc(100% - 4rem) 100%) {
-  .md-table[data-wide-table]:not([data-export-sheet] *) > table { scroll-padding-right: 4rem; }
-  .md-table[data-wide-table]:not([data-export-sheet] *):not(.dark *) > table:not(:focus-visible) { outline: 1px solid #0000000d; outline-offset: -1px; }
-  .md-table[data-wide-table]:not([data-export-sheet] *) > table:not(:focus-visible) {
+@supports (timeline-scope: --md-table) and (animation-timeline: --md-table) and (animation-range: calc(100% - 4rem) 100%) {
+  .md-table[data-wide-table]:not([data-export-sheet] *) { timeline-scope: --md-table, --md-table-sideways; }
+  .md-table[data-wide-table]:not([data-export-sheet] *) > table { scroll-timeline: --md-table-sideways inline; scroll-padding-right: 4rem; }
+  .md-table[data-wide-table]:not([data-export-sheet] *) > table:not(:focus-visible),
+  .md-table[data-wide-table]:not([data-export-sheet] *):not(.dark *)::after {
     mask-image: linear-gradient(to left, transparent, #000 var(--md-table-edge));
     animation: md-table-edge 1ms linear both;
-    animation-timeline: scroll(self inline);
+    animation-timeline: --md-table-sideways;
     animation-range: calc(100% - 4rem) 100%;
+  }
+  .md-table[data-wide-table]:not([data-export-sheet] *):not(.dark *)::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border: 1px solid #0000000d;
+    border-radius: 10px;
+    pointer-events: none;
   }
 }
 @keyframes md-table-edge {
