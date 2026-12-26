@@ -385,7 +385,7 @@ func postSlimSend(t *testing.T, baseURL, sid, opID string, payload map[string]an
 		t.Fatal(err)
 	}
 	client := &http.Client{Timeout: timeout}
-	req, err := http.NewRequest(http.MethodPost, fmt.Sprintf("%s/api/v1/sessions/%s/%s/send", baseURL, slimMachineID, sid), bytes.NewReader(raw))
+	req, err := http.NewRequest(http.MethodPost, fmt.Sprintf("%s/api/v1/sessions/%s/%s/messages", baseURL, slimMachineID, sid), bytes.NewReader(raw))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -433,7 +433,7 @@ func TestSlimSendOrphanTakeoverAnd15sActivePeerGuard(t *testing.T) {
 
 	insertPendingOp := func(opID, text string, ageSeconds int) {
 		t.Helper()
-		path := fmt.Sprintf("/api/v1/sessions/%s/%s/send", slimMachineID, slimSessionID)
+		path := fmt.Sprintf("/api/v1/sessions/%s/%s/messages", slimMachineID, slimSessionID)
 		target := devicewire.ClientOpTarget(path, "")
 		rawBody, _ := json.Marshal(map[string]any{"text": text})
 		_, params := clientop.Prepare("message", opID, rawBody)
@@ -452,7 +452,7 @@ func TestSlimSendOrphanTakeoverAnd15sActivePeerGuard(t *testing.T) {
 	insertPendingOp(freshID, "active peer in flight", 2)
 	// Use a short 1.2s client timeout to confirm it waits instead of stealing and delivering.
 	raw, _ := json.Marshal(map[string]any{"text": "active peer in flight"})
-	req, _ := http.NewRequest(http.MethodPost, fmt.Sprintf("%s/api/v1/sessions/%s/%s/send", baseURL, slimMachineID, slimSessionID), bytes.NewReader(raw))
+	req, _ := http.NewRequest(http.MethodPost, fmt.Sprintf("%s/api/v1/sessions/%s/%s/messages", baseURL, slimMachineID, slimSessionID), bytes.NewReader(raw))
 	setSlimHeaders(req)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Persona-Op-Id", freshID)
