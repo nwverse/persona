@@ -40,6 +40,13 @@ func TestPrivacyDecideSpaceTimeoutAndCustodyBoundary(t *testing.T) {
 			_, confirm, _ := s.applyPlanPrivacy(ctx, m, caller, []PlanTask{{Title: title, Machine: tm, Cwd: cwd, Prompt: prompt}})
 			return confirm
 		},
+		Follow: func(ctx context.Context, m, caller, tm, ts string) string {
+			target, agent := Device{ID: tm}, proto.Session{SessionID: ts}
+			if s.ownedAgentFollowUp(ctx, m, caller, target, agent) {
+				return "o"
+			}
+			return map[bool]string{true: "i", false: "-"}[s.sameOwnerInternalAgentSend(ctx, m, caller, target, agent)]
+		},
 		Pending: s.pendingQuestions, TagCalls: f.infoTagCalls, Await: func() (proto.Interaction, bool) { return awaitCard(s) },
 		Kept: func(to, from, text string) bool { return hasRelayFrom(s, to, from, text) }, Main: func(t *testing.T, id string) { setSettings(t, s, func(v *Settings) { v.Main = id }) },
 	}
@@ -60,7 +67,7 @@ func TestPrivacyDecideSpaceTimeoutAndCustodyBoundary(t *testing.T) {
 	checks.CheckHandoffsAndRelays(t, ctx, withOutwardReader(ctx))
 	stale := callerSpaceSnapshot{machine: "qa-machine", session: "qa-health-1", known: true, row: proto.Session{Space: "qa-plain"}}
 	checks.CheckStaleSource(t, context.WithValue(ctx, callerSpaceSnapshotKey{}, stale))
-	checks.CheckPrivate(t, ctx, needsRecordingModule, s.meetingHooks().JustMeSent, s.meetingHooks().JustMeStarted, s.meetingHooks().JustMeNow)
+	checks.CheckPrivate(t, ctx, func(testing.TB) { startRecording(s) }, s.meetingHooks().JustMeSent, s.meetingHooks().JustMeStarted, s.meetingHooks().JustMeNow)
 	checks.CheckInternalTaskWrites(t, ctx, withOutwardReader(ctx), func(id, origin, sup, sp, agM, agS string) {
 		putTodo(s, Todo{ID: id, Title: "Protected task", Origin: origin, Supervision: map[bool]*Supervision{true: {Supervisor: sup}}[sup != ""], Spaces: map[bool][]TodoSpace{true: {{MachineID: "qa-machine", Space: sp}}}[sp != ""], Agents: map[bool][]TodoAgent{true: {{MachineID: agM, SessionID: agS}}}[agS != ""]})
 	})
@@ -70,6 +77,7 @@ func TestPrivacyDecideSpaceTimeoutAndCustodyBoundary(t *testing.T) {
 		task, open := s.openTodoOfAgent(machine, sid)
 		return open && task.ID == sid && len(task.Spaces) == 1 && task.Spaces[0] == link
 	})
+	checks.CheckGrid(t, ctx, withOutwardReader(ctx), "every fact readable")
 	logical := struct {
 		*infoCategoryMemStore
 		ports.LogicalConversationStore
@@ -85,6 +93,7 @@ func TestPrivacyDecideSpaceTimeoutAndCustodyBoundary(t *testing.T) {
 	s.todos.loaded = false
 	s.todos.mu.Unlock()
 	checks.CheckUnavailableTodos(t, ctx, s.ensureTodosLoaded)
+	checks.CheckGrid(t, ctx, withOutwardReader(ctx), "to-dos unreadable")
 }
 
 // G5: A space's task_plan does not revert to waiting for Start on tagging timeout, and supervisor auto-start checks
