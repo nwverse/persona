@@ -159,6 +159,37 @@ internal class OrchestrationNoticeSeen(context: Context) {
 }
 
 /**
+ * Read-only summary card for task orchestration policy on managers that support the unified
+ * global `permission_tier` (#41305 / #41534), preserving orthogonal prompt slimming switches
+ * while guiding the user to Settings → Permissions for permission-tier edits.
+ */
+@Composable
+internal fun AssistantOrchestrationPolicyManagedCard(
+    unifiedTier: String,
+    autonomous: Boolean,
+    enabled: Boolean,
+    onOpenPermissions: (() -> Unit)? = null,
+    slims: List<Pair<PromptSlimSwitch, Boolean>> = emptyList(),
+    onSlim: (PromptSlimSwitch, Boolean) -> Unit = { _, _ -> },
+) {
+    JCard(Modifier.testTag("assistant-orchestration-policy-managed")) {
+        JRow(
+            title = stringResource(R.string.assistant_settings_orchestration_policy),
+            value = assistantPermissionTierLabel(unifiedTier),
+            subtitle = stringResource(R.string.assistant_settings_permission_unified_managed_hint),
+            subtitleLines = 3,
+            titleLines = 2,
+            chevron = onOpenPermissions != null,
+            onClick = onOpenPermissions,
+        )
+        slims.forEach { (switch, value) ->
+            JDivider(Modifier.padding(vertical = Tokens.Space.s))
+            AssistantPromptSlimRow(switch, value, autonomous, enabled) { on -> onSlim(switch, on) }
+        }
+    }
+}
+
+/**
  * Two-choice task orchestration policy segmented control (Conservative / Autonomous),
  * rendered natively across Glass, Brief, and Board via [JSegmented] inside a [JCard].
  * Shown only when the hub reports `orchestration_policy`. A value this app does not offer (an older hub's `model_led`,
