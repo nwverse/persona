@@ -6,6 +6,16 @@ import { Row } from "./SettingsParts";
 
 export const controlClass = "h-8 rounded-control bg-field px-2.5 text-[12.5px] text-ink shadow-inset-field outline-none focus:shadow-[inset_0_0_0_1px_var(--accent)]";
 
+// Let the system choose a local font for names written in non-Latin scripts.
+const nonLatin = /[^\p{Script=Latin}\p{Script=Common}\p{Script=Inherited}]/u;
+export function LanguageOptions() {
+  return LANGS.map((l) => (
+    <option key={l} value={l} lang={l} className={nonLatin.test(LANG_NAMES[l]) ? "font-system" : undefined}>
+      {LANG_NAMES[l]}
+    </option>
+  ));
+}
+
 export function LanguageRow() {
   const [pref, setPref] = useState<LangPreference>(languagePreference);
   const choose = (p: LangPreference) => {
@@ -17,11 +27,7 @@ export function LanguageRow() {
       {/* on a phone under its sentence, the width of the row */}
       <select value={pref} onChange={(e) => choose(e.target.value as LangPreference)} className={cx(controlClass, "min-w-[140px] max-sm:w-full")} aria-label={t("language.label")}>
         <option value="system">{t("language.system_detail", { language: LANG_NAMES[systemLanguage()] })}</option>
-        {LANGS.map((l) => (
-          <option key={l} value={l} lang={l}>
-            {LANG_NAMES[l]}
-          </option>
-        ))}
+        <LanguageOptions />
       </select>
     </Row>
   );

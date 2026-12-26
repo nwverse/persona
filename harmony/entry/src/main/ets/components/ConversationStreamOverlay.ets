@@ -20,7 +20,7 @@ export struct ConversationStreamOverlay {
 
   @Builder readingContent() {
     Column() {
-      if (this.messages.sessionDiagnostics !== null || this.messages.userTurnCount >= 2 || this.showHandoff) {
+      if (this.messages.sessionDiagnostics !== null || this.showHandoff || this.messages.userTurnCount >= 2) {
         Row({ space: Tokens.spaceS }) {
           if (this.messages.sessionDiagnostics !== null) {
             Text(this.messages.sessionDiagnosticText())
@@ -33,7 +33,7 @@ export struct ConversationStreamOverlay {
           }
           Blank().layoutWeight(1)
           this.navigation()
-        }.width('100%').padding({ left: Tokens.page, right: Tokens.page, top: Tokens.spaceXs, bottom: Tokens.spaceXs }).alignItems(VerticalAlign.Center)
+        }.width('100%').padding({ left: Tokens.page, right: Tokens.page, top: 2, bottom: 2 }).alignItems(VerticalAlign.Center)
       }
       if (!this.messages.viewingHistory && this.messages.isBotmuxSession && this.messages.botmuxExternalTrigger) {
         Column() {

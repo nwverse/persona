@@ -32,6 +32,20 @@ type larkAgentModelPorts struct {
 
 // NewLarkAgentModel constructs the Lark /agent model follower on the root's narrow ports.
 func NewLarkAgentModel(base platform.Base, p LarkAgentModelPorts) *larkagentmodel.Component {
+	requirePorts("NewLarkAgentModel",
+		portCheck{"Base", base != nil},
+		portCheck{"ConversationSwitchResolver", p.ConversationSwitchResolver != nil},
+		portCheck{"Convswitch", p.Convswitch != nil},
+		portCheck{"HistoryWake", p.HistoryWake != nil},
+		portCheck{"LarkAgentConversation", p.LarkAgentConversation != nil},
+		portCheck{"LarkxChannelOrigin", p.LarkxChannelOrigin != nil},
+		portCheck{"LogicalChanged", p.LogicalChanged != nil},
+		portCheck{"LogicalEngine", p.LogicalEngine != nil},
+		portCheck{"LogicalSendModel", p.LogicalSendModel != nil},
+		portCheck{"Models", p.Models != nil},
+		portCheck{"SegmentsEnabled", p.SegmentsEnabled != nil},
+		portCheck{"SessionEngineAgent", p.SessionEngineAgent != nil},
+	)
 	return larkagentmodel.New(larkAgentModelHost{Base: base, larkAgentModelPorts: p})
 }
 

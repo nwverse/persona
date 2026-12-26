@@ -1259,6 +1259,7 @@ final class AppModel {
                     let boundary: StaticString = name == UIApplication.didEnterBackgroundNotification ? "Background flush" : "Termination flush"
                     let flush = ChatBaseline.begin(boundary)
                     #endif
+                    self.outboxWriter.flush() // a message deleted just now would come back at the next launch
                     self.flushSnapshot()
                     self.flushDraftCaches()
                     self.flushChatCaches()

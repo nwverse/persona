@@ -208,8 +208,13 @@ func (v ExecVerdict) Rank() int {
 }
 
 func (r ExecReason) messageKey() string {
-	if r.Code == proto.ReasonNotAssistantCapable && r.args["machine"] == "" {
-		return "assistant-execution.reason_not_assistant_capable_general"
+	if r.Code == proto.ReasonNotAssistantCapable {
+		switch {
+		case r.args["machine"] == "":
+			return "assistant-execution.reason_not_assistant_capable_general"
+		case r.args["runtime"] == "cursor":
+			return "assistant-execution.reason_not_assistant_capable_cursor" // it can, once the computer advertises it
+		}
 	}
 	return "assistant-execution.reason_" + string(r.Code)
 }
@@ -635,9 +640,26 @@ func (d ExecDecl) judgeAssistant(v *ExecVerdict, machine string) {
 		}
 		return
 	}
+	if machine == "" && d.assistantOnSomeMachine(v.Launcher, v.Spec.Runtime) {
+		return
+	}
 	if !slices.Contains([]string{"claude", "codex", "agy"}, v.Spec.Runtime) {
 		v.add(proto.ReasonNotAssistantCapable, "runtime", i18n.Args{"runtime": v.Spec.Runtime, "machine": ""})
 	}
+}
+
+// assistantOnSomeMachine: some computer advertises launcher (or, with none named, runtime) for Persona assistant chats.
+func (d ExecDecl) assistantOnSomeMachine(launcher, runtime string) bool {
+	able, name := d.assistantAllowed, launcher
+	if launcher == "" {
+		able, name = d.assistantRuntimes, runtime
+	}
+	for _, names := range able {
+		if names[name] {
+			return true
+		}
+	}
+	return false
 }
 
 // suffixWire is how a channel takes m's effort when it is a model id suffix: the model's own declaration, else the

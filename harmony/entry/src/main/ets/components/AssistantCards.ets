@@ -1835,14 +1835,6 @@ export struct AssistantCards {
       this.actionBarContentWidth - (Tokens.spaceXl + Tokens.gap) - this.actionBarScrollX > this.actionBarViewportWidth + 1;
   }
 
-  private trayDotColor(bucket: string): ResourceColor {
-    if (bucket === 'needs') return Colors.needsMark;
-    if (bucket === 'verify') return Colors.link;
-    if (bucket === 'review') return Colors.ai;
-    if (bucket === 'parked') return Colors.secondary;
-    if (bucket === 'done') return Colors.positive;
-    return Colors.workingMark;
-  }
   private trayCountBadgeShown(bucket: string): boolean {
     if (bucket === 'progress') return this.trayProjection.running.fromServer || !this.model.supportsAssistantTray();
     return true;
@@ -1993,41 +1985,29 @@ export struct AssistantCards {
             if (this.decisionPager && this.decisionIds.length) this.decisionEntryButton()
             ForEach(['needs','progress','verify','parked','review','done'],(bucket:string) => {
               if (bucket==='needs' || bucket==='progress' || this.trayBucket===bucket && this.trayOpen || this.trayRows.some((r:TaskTrayRow) => r.bucket===bucket)) Button({type:ButtonType.Capsule}) {
-                Row({space:4}) {
-                  Circle()
-                    .width(7.5)
-                    .height(7.5)
-                    .fill(this.trayOpen && this.trayBucket===bucket ? Colors.onAction : this.trayDotColor(bucket))
-                    .opacity(this.trayOpen && this.trayBucket===bucket || this.trayCount(bucket) > 0 ? 1 : 0.45)
-                    .accessibilityLevel('no')
+                Row({space:5}) {
                   Text(this.trayLabel(bucket))
                     .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
                     .minFontScale(Tokens.typeMinScale('caption'))
                     .maxFontScale(Tokens.typeMaxScale('caption'))
-                    .fontWeight(FontWeight.Medium)
+                    .fontWeight(this.trayOpen && this.trayBucket===bucket ? 600 : FontWeight.Medium)
                     .fontColor(this.trayOpen && this.trayBucket===bucket ? Colors.onAction : this.trayCount(bucket) > 0 ? Colors.ink : Colors.secondary)
-                  if (this.trayCountBadgeShown(bucket)) Text(String(this.trayCount(bucket)))
-                    .fontSize(Tokens.typeSize('badge', this.environment.isCompactSlab))
-                    .minFontScale(Tokens.typeMinScale('badge'))
-                    .maxFontScale(Tokens.typeMaxScale('badge'))
+                  if (this.trayCountBadgeShown(bucket) && this.trayCount(bucket) > 0) Text(String(this.trayCount(bucket)))
+                    .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+                    .minFontScale(Tokens.typeMinScale('caption'))
+                    .maxFontScale(Tokens.typeMaxScale('caption'))
                     .fontFeature(Tokens.tabularNumerals)
-                    .fontWeight(FontWeight.Bold)
-                    .fontColor(this.trayOpen && this.trayBucket===bucket ? Colors.onAction : this.trayCount(bucket) > 0 ? trayColor(bucket) : Colors.secondary)
-                    .padding({left:5,right:5,top:1,bottom:1}).borderRadius(Tokens.radiusCapsule)
-                    .backgroundColor(this.trayOpen && this.trayBucket===bucket
-                      ? Colors.onActionWash
-                      : this.trayCount(bucket) > 0 && bucket === 'needs'
-                        ? Colors.accentWell
-                        : Colors.pressOverlay)
+                    .fontWeight(600)
+                    .fontColor(this.trayOpen && this.trayBucket===bucket ? Colors.onAction : bucket === 'needs' ? Colors.needsMark : Colors.secondary)
                 }
-              }.constraintSize({minHeight:32}).flexShrink(0).padding({left:9,right:7,top:5,bottom:5})
-                .backgroundColor(this.trayOpen && this.trayBucket===bucket ? Colors.action : (Colors.styleCard || Colors.sheetBackground))
+              }.constraintSize({minHeight:32}).flexShrink(0).padding({left:12,right:12,top:5,bottom:5})
+                .backgroundColor(this.trayOpen && this.trayBucket===bucket ? Colors.action : Colors.control)
                 .border({
-                  width: PhoneStyle.surfaceEdgeWidth(0.5),
-                  color: PhoneStyle.cardBorder(this.environment.dark),
+                  width: this.trayOpen && this.trayBucket===bucket ? 0 : PhoneStyle.surfaceEdgeWidth(0.5),
+                  color: this.trayOpen && this.trayBucket===bucket ? Color.Transparent : PhoneStyle.cardBorder(this.environment.dark),
                   radius: Tokens.radiusCapsule
                 })
-                .shadow(PhoneStyle.cardElevation(this.environment.dark))
+                .shadow(this.trayOpen && this.trayBucket===bucket ? PhoneStyle.cardElevation(this.environment.dark) : { radius: 0, color: Color.Transparent })
                 .scale({
                   x: this.pressedTrayChip === bucket ? MotionTokens.pressScale : 1,
                   y: this.pressedTrayChip === bucket ? MotionTokens.pressScale : 1

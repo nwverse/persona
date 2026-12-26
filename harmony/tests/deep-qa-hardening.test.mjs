@@ -172,3 +172,64 @@ test('ExtensionPage aligns short extension views to TopStart and IndexRouteHelpe
   assert.match(transportSrc, /pooledSessionActive: Map<rcp\.Session, number>/);
   assert.match(transportSrc, /releasePooledHttpSession\(session, overLimit \|\| sessionFailed\)/);
 });
+
+test('iOS UI parity: truncated markdown links stripped, knowledge chips unclipped, settings scope banner unique, feed cards rounded', async () => {
+  const { plainPreview } = await import('../entry/src/main/ets/core/AgentRowPreview.ts');
+  assert.equal(
+    plainPreview('已在指定目录完成交付。 - watch.py - README.md - [DONE.json](</workspace/example/foo'),
+    '已在指定目录完成交付。 - watch.py - README.md - DONE.json'
+  );
+  assert.equal(plainPreview('[spec.md](https://example.com/spec) and [bar.ts](/tmp/bar'), 'spec.md and bar.ts');
+
+  const kbSrc = fs.readFileSync(path.join(etsRoot, 'components/KnowledgeWorkspacePage.ets'), 'utf8');
+  assert.doesNotMatch(kbSrc, /\.width\(this\.kindLabelWidths\.get\(kind\)\)/);
+
+  const healthTodaySrc = fs.readFileSync(path.join(etsRoot, 'components/HealthToday.ets'), 'utf8');
+  assert.doesNotMatch(healthTodaySrc, /\.width\(this\.goalWidth\(this\.goal\(kind\)\)\)/);
+
+  const settingsV2Src = fs.readFileSync(path.join(etsRoot, 'components/SettingsV2View.ets'), 'utf8');
+  assert.match(settingsV2Src, /section\.group\.assistantScoped && section\.group\.id === this\.firstScopedGroupId\(\)/);
+  assert.match(settingsV2Src, /case 'general': return Colors\.needsWash;/);
+  assert.match(settingsV2Src, /case 'appearance': return Colors\.aiWash;/);
+
+  const approvalCardSrc = fs.readFileSync(path.join(etsRoot, 'components/AssistantApprovalCard.ets'), 'utf8');
+  assert.doesNotMatch(approvalCardSrc, /\$r\('sys\.color\.comp_background_tertiary'\)/);
+
+  const topStripSrc = fs.readFileSync(path.join(etsRoot, 'components/ComposerTopStrip.ets'), 'utf8');
+  assert.match(topStripSrc, /if \(this\.relayKey\) \{\s+this\.relayAction\(\)/);
+
+  const phoneStyleSrc = fs.readFileSync(path.join(etsRoot, 'design/PhoneStyle.ets'), 'utf8');
+  assert.match(phoneStyleSrc, /static cardBorder\(dark: boolean\): ResourceColor \{[\s\S]*return Colors\.styleEdge \|\| \(dark \? Colors\.divider : Colors\.hairlineGlass\);\s*\}/);
+
+  const overviewSrc = fs.readFileSync(path.join(etsRoot, 'components/OverviewPage.ets'), 'utf8');
+  assert.match(overviewSrc, /\.scrollBar\(BarState\.Off\)\s*\.backgroundColor\(Colors\.grouped\)/);
+  assert.doesNotMatch(overviewSrc, /Colors\.sheetCard/);
+  assert.doesNotMatch(overviewSrc, /books_vertical_fill/);
+
+  const resourcesSrc = fs.readFileSync(path.join(etsRoot, 'components/ResourcesPage.ets'), 'utf8');
+  assert.match(resourcesSrc, /\.backgroundColor\(Colors\.grouped\)/);
+  assert.match(resourcesSrc, /this\.resources\.section === 'usage' \? Colors\.selection : Colors\.surface/);
+  assert.match(resourcesSrc, /this\.env\.dark \? Colors\.sheetCard : Colors\.surface/);
+
+  const darkPalette = JSON.parse(fs.readFileSync(path.join(etsRoot, '../resources/dark/element/color.json'), 'utf8'));
+  assert.equal(darkPalette.color.find((c) => c.name === 'persona_canvas')?.value, '#000000');
+
+  const transcriptSrc = fs.readFileSync(path.join(etsRoot, 'components/ConversationTranscriptList.ets'), 'utf8');
+  assert.doesNotMatch(transcriptSrc, /dockOnly:\s*true/);
+
+  const adapterSrc = fs.readFileSync(path.join(etsRoot, 'core/AgentListAdapter.ts'), 'utf8');
+  assert.match(adapterSrc, /const rowDigests: string\[\] = new Array<string>\(rowRawJson\.length\)/);
+
+  const indexSrc = fs.readFileSync(path.join(etsRoot, 'pages/Index.ets'), 'utf8');
+  const compactPlacesBody = indexSrc.slice(indexSrc.indexOf('@Builder compactPlaces()'), indexSrc.indexOf('private compactHeaderUsesCanvas()'));
+  assert.match(compactPlacesBody, /Stack\(\{\s*alignContent:\s*Alignment\.Center\s*\}\)/);
+  assert.doesNotMatch(compactPlacesBody, /this\.quickPaletteButton\(/);
+  assert.match(indexSrc, /id\('shell\.quick\.palette'\)/);
+
+  const sheetHostsSrc = fs.readFileSync(path.join(etsRoot, 'pages/IndexSheetHosts.ets'), 'utf8');
+  assert.match(sheetHostsSrc, /if \(kind === 'overview'\) return \$r\('sys\.symbol\.sun_max'\);/);
+  assert.match(sheetHostsSrc, /if \(kind === 'knowledge'\) return \$r\('sys\.symbol\.book'\);/);
+
+  const subagentCardsSrc = fs.readFileSync(path.join(etsRoot, 'components/WorkflowSubagentCards.ets'), 'utf8');
+  assert.match(subagentCardsSrc, /plainPreview\(this\.card\.lastText\)/);
+});

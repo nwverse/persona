@@ -279,12 +279,13 @@ export struct ResourcesPage {
       .alignItems(HorizontalAlign.Start)
     }
     .layoutWeight(1)
-    .constraintSize({ minHeight: 102 })
+    .constraintSize({ minHeight: 114 })
+    .align(Alignment.TopStart)
     .padding(Tokens.spaceM)
-    .backgroundColor(this.resources.section === 'usage' ? Colors.selection : Colors.sheetCard)
+    .backgroundColor(this.resources.section === 'usage' ? Colors.selection : Colors.surface)
     .borderRadius(PhoneStyle.cardRadius)
     .border({
-      width: this.resources.section === 'usage' ? 1.2 : PhoneStyle.surfaceEdgeWidth(0.5),
+      width: this.resources.section === 'usage' ? 1 : PhoneStyle.surfaceEdgeWidth(0.5),
       color: this.resources.section === 'usage' ? Colors.link : PhoneStyle.cardBorder(this.env.dark),
       radius: PhoneStyle.cardRadius
     })
@@ -347,12 +348,13 @@ export struct ResourcesPage {
       .alignItems(HorizontalAlign.Start)
     }
     .layoutWeight(1)
-    .constraintSize({ minHeight: 102 })
+    .constraintSize({ minHeight: 114 })
+    .align(Alignment.TopStart)
     .padding(Tokens.spaceM)
-    .backgroundColor(this.resources.section === 'computers' ? Colors.selection : Colors.sheetCard)
+    .backgroundColor(this.resources.section === 'computers' ? Colors.selection : Colors.surface)
     .borderRadius(PhoneStyle.cardRadius)
     .border({
-      width: this.resources.section === 'computers' ? 1.2 : PhoneStyle.surfaceEdgeWidth(0.5),
+      width: this.resources.section === 'computers' ? 1 : PhoneStyle.surfaceEdgeWidth(0.5),
       color: this.resources.section === 'computers' ? Colors.link : PhoneStyle.cardBorder(this.env.dark),
       radius: PhoneStyle.cardRadius
     })
@@ -448,12 +450,13 @@ export struct ResourcesPage {
       .alignItems(HorizontalAlign.Start)
     }
     .layoutWeight(1)
-    .constraintSize({ minHeight: 102 })
+    .constraintSize({ minHeight: 114 })
+    .align(Alignment.TopStart)
     .padding(Tokens.spaceM)
-    .backgroundColor(this.resources.section === 'quotas' ? Colors.selection : Colors.sheetCard)
+    .backgroundColor(this.resources.section === 'quotas' ? Colors.selection : Colors.surface)
     .borderRadius(PhoneStyle.cardRadius)
     .border({
-      width: this.resources.section === 'quotas' ? 1.2 : PhoneStyle.surfaceEdgeWidth(0.5),
+      width: this.resources.section === 'quotas' ? 1 : PhoneStyle.surfaceEdgeWidth(0.5),
       color: this.resources.section === 'quotas' ? Colors.link : PhoneStyle.cardBorder(this.env.dark),
       radius: PhoneStyle.cardRadius
     })
@@ -479,7 +482,7 @@ export struct ResourcesPage {
         .constraintSize({ minHeight: 34 })
         .responseRegion({ x: 0, y: -5, width: '100%', height: Tokens.controlBar })
         .padding({ left: Tokens.spaceS, right: Tokens.spaceS })
-        .backgroundColor(this.resources.section === sec ? Colors.sheetCard : Color.Transparent)
+        .backgroundColor(this.resources.section === sec ? (this.env.dark ? Colors.sheetCard : Colors.surface) : Color.Transparent)
         .borderRadius(Tokens.radiusControl - 1)
         .shadow(this.resources.section === sec ? PhoneStyle.cardElevation(this.env.dark) : { radius: 0, color: Color.Transparent })
         .accessibilitySelected(this.resources.section === sec)
@@ -490,7 +493,7 @@ export struct ResourcesPage {
     }
     .width('100%')
     .padding(3)
-    .backgroundColor(Colors.control)
+    .backgroundColor(this.env.dark ? Colors.surface : Colors.control)
     .borderRadius(Tokens.radiusControl)
   }
 
@@ -538,6 +541,7 @@ export struct ResourcesPage {
         }
         .width('100%')
         .layoutWeight(1)
+        .scrollBar(BarState.Off)
         .align(Alignment.TopStart)
         .id('resources.section.usage')
       } else if (this.resources.section === 'computers') {
@@ -582,7 +586,7 @@ export struct ResourcesPage {
               }
               .width('100%')
               .padding(Tokens.spaceXl)
-              .backgroundColor(Colors.sheetCard)
+              .backgroundColor(Colors.surface)
               .borderRadius(PhoneStyle.cardRadius)
               .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: PhoneStyle.cardRadius })
             }
@@ -593,13 +597,14 @@ export struct ResourcesPage {
         }
         .width('100%')
         .layoutWeight(1)
+        .scrollBar(BarState.Off)
         .align(Alignment.TopStart)
         .id('resources.section.quotas')
       }
     }
     .width('100%')
     .height('100%')
-    .backgroundColor(Colors.canvas)
+    .backgroundColor(Colors.grouped)
     .onAreaChange((_old: Area, area: Area) => {
       const w = Number(area.width);
       if (Number.isFinite(w) && w > 0 && Math.abs(w - this.paneWidth) > 0.5) {

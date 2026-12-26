@@ -164,14 +164,14 @@ The [deployment script](../../scripts/deploy/deploy.sh) writes the local deploym
 
 ### Runner nodes and Hub self-update
 
-During a blue-green Hub switch, sessions on a remote resident node (`node_update: true`)
-that explicitly announces the optional `node_runner_v1` capability do not block Hub self-update,
-including when automatic node updates are enabled. A deploying computer still blocks. Local
-nodes, ephemeral nodes, missing capabilities and non-slot restarts keep their existing policy.
-This does not authorize a node hot update: that separately requires `node_hot_update_v1`.
-There is no protocol-floor change; older hubs ignore the optional capability and newer hubs
-keep the conservative behavior for older nodes.
+The [Hub restart check](../../server/internal/hub/updateprogram/switch_idle.go) skips sessions on remote nodes
+that advertise `session_host_v1` with a positive protocol version. The sessions survive a Hub restart even if
+the node cannot update itself. Older nodes advertising `node_runner_v1` get that exemption only for a remote
+resident node (`node_update: true`) during a blue-green switch. A Hub-only slot switch has additional exemptions
+for remote resident nodes and terminals hosted by herdr, Herdr App or Orca.
 
+A planned Edge switch checks native activity separately. Updating the node binary itself follows the
+[node handover rules](node-update.md#hot-update).
 
 ## Automatic private Hub releases
 
@@ -1806,5 +1806,5 @@ The private publication and Hub-only session policies are described in "Automati
 
 ### Runner handover during node updates
 
-The optional hot-update node contract is described in [node-update.md](node-update.md)
-("Capability-gated Runner handover"). It does not enable fleet-wide idle bypass for legacy nodes.
+See [session host handover](node-update.md#session-host-handover) for current nodes and
+[capability-gated Runner handover](node-update.md#capability-gated-runner-handover) for older nodes.

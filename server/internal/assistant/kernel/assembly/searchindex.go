@@ -44,28 +44,20 @@ func NewSearchIndex(base platform.Base, routes platform.Routes, p SearchIndexPor
 }
 
 func requireSearchIndexPorts(base platform.Base, routes platform.Routes, p SearchIndexPorts) {
-	checks := []struct {
-		name string
-		ok   bool
-	}{
-		{"Base", base != nil},
-		{"Routes", routes != nil},
-		{"ConversationAvailable", p.ConversationAvailable != nil},
-		{"ConversationDeleted", p.ConversationDeleted != nil},
-		{"Conversations", p.Conversations != nil},
-		{"DeletionFence", p.DeletionFence != nil},
-		{"DeletionLedger", p.DeletionLedger != nil},
-		{"LogicalIndexCached", p.LogicalIndexCached != nil},
-		{"MachineID", p.MachineID != nil},
-		{"OwnerLines", p.OwnerLines != nil},
-		{"PhysicalAliases", p.PhysicalAliases != nil},
-		{"StoreDurable", p.StoreDurable != nil},
-	}
-	for _, check := range checks {
-		if !check.ok {
-			panic("assembly.NewSearchIndex: missing required port " + check.name)
-		}
-	}
+	requirePorts("NewSearchIndex",
+		portCheck{"Base", base != nil},
+		portCheck{"Routes", routes != nil},
+		portCheck{"ConversationAvailable", p.ConversationAvailable != nil},
+		portCheck{"ConversationDeleted", p.ConversationDeleted != nil},
+		portCheck{"Conversations", p.Conversations != nil},
+		portCheck{"DeletionFence", p.DeletionFence != nil},
+		portCheck{"DeletionLedger", p.DeletionLedger != nil},
+		portCheck{"LogicalIndexCached", p.LogicalIndexCached != nil},
+		portCheck{"MachineID", p.MachineID != nil},
+		portCheck{"OwnerLines", p.OwnerLines != nil},
+		portCheck{"PhysicalAliases", p.PhysicalAliases != nil},
+		portCheck{"StoreDurable", p.StoreDurable != nil},
+	)
 }
 
 type searchIndexHost struct {

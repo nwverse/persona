@@ -172,10 +172,10 @@ func TestAdminDevicesListIncludesSharingOwnerAndPreservesAuth(t *testing.T) {
 	}
 
 	// Member hub must still refuse with 409 member_hub.
-	setTestMeshView(h, map[string]*viewHub{
+	setTestMeshView(h, map[string]*topologyViewHub{
 		"center-1": {
-			reachable: true,
-			rec:       &hubRecord{HubID: "center-1", Name: "Primary", Center: "center-1"},
+			Reachable: true,
+			Rec:       &hubRecord{HubID: "center-1", Name: "Primary", Center: "center-1"},
 		},
 	})
 	h.peerComponent().SetRunningGroup(true, meshGroup{Center: "center-1", Term: 1})

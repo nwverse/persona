@@ -1249,6 +1249,7 @@ func (m *Machine) setSessionsStateDelta(list []proto.Session, markInitial, compl
 	m.sessionsUnforwarded = false
 	m.lastSeen = time.Now().UTC()
 	m.mu.Unlock()
+	m.d.bumpSessionsSeq()
 	m.lanes.observeSessions(list)
 	m.sendRouteFences(fences)
 	return annotated
@@ -1515,6 +1516,9 @@ func (m *Machine) onEvent(event string, params json.RawMessage) {
 				m.recordDeltaLocked(SessionDelta{changed: changed})
 			}
 			m.mu.Unlock()
+			if len(changed) > 0 {
+				m.d.bumpSessionsSeq()
+			}
 		}
 	case "session.items":
 		var p struct {

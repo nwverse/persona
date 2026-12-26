@@ -176,8 +176,9 @@ const keptLists = 4
 // shared by every filter, search and cursor of it. A read waits for the one before it; history never waits behind a
 // live board read.
 type Projection[T any] struct {
-	mu   sync.Mutex
-	kept []keptList[T] // the one read last is at the end
+	mu      sync.Mutex
+	kept    []keptList[T] // the one read last is at the end
+	cursors *cursorSnapshotStore[T]
 }
 
 type keptList[T any] struct {
@@ -188,6 +189,12 @@ type keptList[T any] struct {
 }
 
 func (cache *Projection[T]) Read(ctx context.Context, s Source, query string, build func(context.Context) (T, error)) (T, error) {
+	return cache.ReadMatching(ctx, s, query, nil, build)
+}
+
+// ReadMatching is Read with an optional predicate that a cached entry must satisfy to be reused
+// (for example, requiring prebuilt waiting cards only when the caller asked for them).
+func (cache *Projection[T]) ReadMatching(ctx context.Context, s Source, query string, match func(T) bool, build func(context.Context) (T, error)) (T, error) {
 	if s.scoped || s.store == nil {
 		return build(ctx)
 	}
@@ -205,7 +212,7 @@ func (cache *Projection[T]) Read(ctx context.Context, s Source, query string, bu
 	if i := slices.IndexFunc(cache.kept, func(k keptList[T]) bool { return k.query == query && k.language == lang }); i >= 0 {
 		list := cache.kept[i]
 		cache.kept = slices.Delete(cache.kept, i, i+1)
-		if s.current(ctx, &list.guard) == LookupHit {
+		if (match == nil || match(list.value)) && s.current(ctx, &list.guard) == LookupHit {
 			cache.kept = append(cache.kept, list)
 			return list.value, nil
 		}
@@ -226,6 +233,60 @@ func (cache *Projection[T]) Read(ctx context.Context, s Source, query string, bu
 		}
 	}
 	return value, err
+}
+
+func (cache *Projection[T]) cursorStore() *cursorSnapshotStore[T] {
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	if cache.cursors == nil {
+		cache.cursors = newCursorSnapshotStore[T](CursorSnapshotMaxEntries, CursorSnapshotMaxBytes, CursorSnapshotTTL)
+	}
+	return cache.cursors
+}
+
+// ReadCursor returns the pinned pagination snapshot bound to token when it is unexpired,
+// matches the caller's query scope and language, and satisfies match. Scoped readers never hit.
+func (cache *Projection[T]) ReadCursor(ctx context.Context, s Source, token, query string, match func(T) bool) (T, bool) {
+	var zero T
+	if s.scoped || token == "" {
+		return zero, false
+	}
+	return cache.cursorStore().lookup(token, query, i18n.From(ctx), s.now(), match)
+}
+
+// PinCursor stores an immutable pagination snapshot under a bounded 30s, 4-entry, <6 MiB cache
+// and returns its opaque token (or "" when scoped or over the byte budget).
+func (cache *Projection[T]) PinCursor(ctx context.Context, s Source, query, dedup string, value T, sizeBytes int) string {
+	if s.scoped {
+		return ""
+	}
+	return cache.cursorStore().pin(query, i18n.From(ctx), dedup, value, sizeBytes, s.now())
+}
+
+// CursorStats returns the active entry count and retained byte total of the cursor snapshot store.
+func (cache *Projection[T]) CursorStats(now time.Time) (int, int) {
+	return cache.cursorStore().stats(now)
+}
+
+// ReadOrCursor serves continuation pages from a matching pinned cursor snapshot when available,
+// otherwise reads via ReadMatching with a shared run deadline and returns a pin callback for NextCursor emission.
+func (cache *Projection[T]) ReadOrCursor(
+	ctx context.Context, s Source, token, query string,
+	match func(T) bool, dedup func(T) string, size func(T) int,
+	build func(context.Context) (T, error),
+) (T, string, func(T) string, error) {
+	if pinned, ok := cache.ReadCursor(ctx, s, token, query, match); ok {
+		return pinned, token, nil, nil
+	}
+	if !s.scoped {
+		ctx = WithRunDeadline(ctx)
+	}
+	val, err := cache.ReadMatching(ctx, s, query, match, build)
+	if err != nil {
+		return val, "", nil, err
+	}
+	pin := func(v T) string { return cache.PinCursor(ctx, s, query, dedup(v), v, size(v)) }
+	return val, "", pin, nil
 }
 
 // tracedBuild is build as the list's build span (telemetry.ListPhase): the phases it reads its rows in go under it.

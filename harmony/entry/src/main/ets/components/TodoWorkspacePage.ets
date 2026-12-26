@@ -4174,6 +4174,7 @@ export struct TodoWorkspacePage {
             initialTaskId: this.row?.id || '',
             initialTaskManager: this.row?.manager || '',
             directDetailOnly: !this.list,
+            externalAddAvailable: this.phoneList,
             onTitle: (title: string) => {
               if (!this.list && title) {
                 this.onTitle(title);
