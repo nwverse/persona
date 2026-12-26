@@ -295,7 +295,7 @@ func (c verifyRace) check(t *testing.T, fatalf func(string, ...any)) {
 	}
 	var cards, failed, came atomic.Int32
 	during := func() { // others read the chat's state too: moment 1 is while the book holds the question's claim
-		if a := askOf(s, todo.ID); a != nil && a.deciding && came.Add(1) == 1 {
+		if a := askOf(s, todo.ID); a != nil && !a.deciding.IsZero() && came.Add(1) == 1 {
 			at(1)
 		}
 	}
@@ -344,6 +344,68 @@ func TestAQuestionStandsWheneverAPleaseVerifyEnds(t *testing.T) {
 		c.ends = rapid.IntRange(c.starts, 2).Draw(rt, "ends")
 		c.check(t, rt.Fatalf)
 	})
+}
+
+// However the asking of a question ends, it takes its own claim: one left in the book holds back every later "Please
+// verify". It never takes the place of another question that claims meanwhile (#41890). The space is bounded, so it is run whole, not drawn from.
+func TestAQuestionTakesItsOwnClaimAlone(t *testing.T) {
+	needsLarkLayer(t)
+	for i := range 4 * 3 * 2 * 2 {
+		trouble, ends, fails := []string{"none", "closed", "given up", "not saved"}[i%4], i/12%2 == 0, i/24 == 0
+		claims := i / 4 % 3 // the other one: before the first one's first save, while its card is sent, never
+		name := fmt.Sprintf("trouble %s, claims %d, ends first %v, cards fail %v", trouble, claims, ends, fails)
+		st := &conclusionFailStore{Store: planUpdateStore{&planMemStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}}}}
+		s, f, todo, _, _ := conclusionServiceOn(t, st, true)
+		first := acceptAsk{Conclusion: true, Outcome: outcomeDecide, AskedAt: time.Now().UTC(), Headline: "Proceed?", Recommend: "Approve"}
+		other, stands, read := first, first.AskedAt, todoNow(s, todo.ID)
+		other.AskedAt = first.AskedAt.Add(time.Minute)
+		caller, giveUp := context.WithCancel(t.Context())
+		defer giveUp()
+		if trouble == "given up" {
+			giveUp()
+		}
+		if trouble == "closed" {
+			read.DoneAt = &other.AskedAt
+		}
+		st.unavailable.Store(trouble == "not saved")
+		claim := func(a acceptAsk) {
+			s.accept.mu.Lock()
+			defer s.accept.mu.Unlock()
+			s.loadAcceptLocked(t.Context())
+			old := cmp.Or(s.accept.asks[todo.ID], &acceptAsk{})
+			s.accept.asks[todo.ID], stands = &acceptAsk{deciding: a.AskedAt, Earlier: old.Earlier}, a.AskedAt
+		}
+		at := func(now int) {
+			if now == claims {
+				claims = 2
+				if claim(other); ends {
+					s.postAsk(t.Context(), todoNow(s, todo.ID), other)
+				}
+			}
+		}
+		var cards []string
+		f.answerAppBlocking(AppFeishu, FeishuPost, func(json.RawMessage) (any, error) {
+			if at(1); fails {
+				return nil, errors.New("the chat is down")
+			}
+			cards = append(cards, fmt.Sprint("om_", len(cards)))
+			return map[string]any{"message_id": cards[len(cards)-1]}, nil
+		})
+		claim(first)
+		at(0)
+		s.postAsk(caller, read, first)
+		if trouble == "none" && claims == 1 {
+			t.Errorf("%s: the first one's card was not sent, so the other never claimed", name)
+		}
+		a := askOf(s, todo.ID)
+		if a.deciding.Equal(other.AskedAt) && a.prepared == nil { // untouched by the first: its own asking ends now
+			s.postAsk(t.Context(), todoNow(s, todo.ID), other)
+			a = askOf(s, todo.ID)
+		}
+		if !a.AskedAt.Equal(stands) || slices.ContainsFunc(cards, func(id string) bool { return !slices.Contains(slices.Concat(a.Messages, a.Earlier), id) }) {
+			t.Errorf("%s: cards %v went out, in the book is %+v, want the question of %v", name, cards, a, stands)
+		}
+	}
 }
 
 // A session list that keeps failing leaves the task's Agents unknown: the owner's choice is still made (#17431), recorded

@@ -129,16 +129,17 @@ func (s *Service) postAsk(ctx context.Context, t Todo, a acceptAsk) bool {
 		// Keep the complete ask and its key before a provider call so a restart can retry the same card (#10393).
 		now := s.withReviewsNow(t)
 		b.mu.Lock()
-		if c := b.asks[t.ID]; !a.Conclusion && questionStands(c, now) {
+		c := b.asks[t.ID]
+		if !a.Conclusion && questionStands(c, now) {
 			b.mu.Unlock()
 			return false
-		} else if c != nil && c.AskedAt.IsZero() {
+		} else if claimOf(c, &a) {
 			a.Earlier = c.Earlier
 			prepared := copyAcceptAsk(&a)
 			c.prepared = &prepared
 		}
 		err := s.saveAcceptErrLocked(ctx)
-		if err != nil {
+		if err != nil && (c == nil || claimOf(c, &a)) {
 			b.asks[t.ID] = &a // release the claim for a later sweep; it must save before sending too
 		}
 		b.mu.Unlock()
@@ -199,10 +200,9 @@ func (s *Service) postAsk(ctx context.Context, t Todo, a acceptAsk) bool {
 	}
 	if decideAsk(&a) && s.currentStore() != nil {
 		c := b.asks[t.ID]
-		unclaimed := c == nil || c.AskedAt.IsZero() && c.prepared == nil
-		prepared := c != nil && c.AskedAt.IsZero() && sameDecisionState(c.prepared, &a) && decisionOpen(c.prepared, t)
+		own := c == nil || claimOf(c, &a) // never left behind, though t is closed or reopened: it holds back every "Please verify"
 		current := sameDecisionState(c, &a) && decisionOpen(c, t)
-		if !unclaimed && !prepared && !current {
+		if !own && !current {
 			if a.MessageID != "" { // the card landed, but a newer state owns the task now
 				c.Earlier = lastOf(append(slices.Clone(c.Earlier), a.MessageID), acceptEarlierMost)
 				s.saveAcceptLocked(sctx)

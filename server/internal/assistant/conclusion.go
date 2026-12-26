@@ -547,17 +547,21 @@ func (s *Service) askConclusion(ctx context.Context, t Todo, in conclusionInput)
 		}
 		earlier = lastOf(slices.Concat(old.Earlier, old.Messages), acceptEarlierMost)
 	}
-	b.asks[t.ID] = &acceptAsk{Earlier: earlier, deciding: in.Outcome == outcomeDecide} // claimed, as askAcceptance does
+	askedAt := in.AskedAt
+	if askedAt.IsZero() {
+		askedAt = time.Now().UTC()
+	}
+	claim := &acceptAsk{Earlier: earlier} // as askAcceptance does
+	if in.Outcome == outcomeDecide {
+		claim.deciding = askedAt
+	}
+	b.asks[t.ID] = claim
 	b.mu.Unlock()
 	if in.Outcome == outcomeDecide {
 		s.revokeCompositeOneShotsForTodo(t.ID)
 	}
 	l := s.botLang(ctx)
 	note, _, _ := strings.Cut(strings.TrimSpace(in.Note), "\n")
-	askedAt := in.AskedAt
-	if askedAt.IsZero() {
-		askedAt = time.Now().UTC()
-	}
 	rawReason := cmp.Or(strings.TrimSpace(in.Reason), note)
 	cleanedReason := clip(oneLine(rawReason), 120)
 	var headline, evidenceDetail string

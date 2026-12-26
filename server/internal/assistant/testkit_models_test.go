@@ -516,10 +516,6 @@ func (u *usageStore) ModelUsageByPurpose(context.Context, time.Time, int) (map[s
 	return out, nil
 }
 
-type probeRoundTrip func(*http.Request) (*http.Response, error)
-
-func (f probeRoundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
-
 func externalTestLauncher() proto.Launcher {
 	e := &proto.ExternalLauncher{AdapterID: "sample-adapter", ExternalTarget: proto.ExternalTarget{
 		ID: "sample-target", Name: "Sample connection", Engine: "claude-code", Revision: "recipe-one",
