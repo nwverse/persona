@@ -423,6 +423,110 @@ it("two new histories in a row that go on with the same rows keep the ones above
   expect(ids()).toBe(names(11, 12, 13, 14, 15));
 });
 
+it("older messages that were saved are there while the hub is away, by the lines the copy holds", async () => {
+  const whole: FeedCache = { machineID: "m", sessionID: "main", manager: "", items: turns(8, 9), hasMore: true, history: "h", coveredSeq: 91, updatedAt: Date.now(), timelineKey: "r", whole: true };
+  const run = feedCacheRunner.run!;
+  let land = (_: FeedCache) => {};
+  vi.spyOn(feedCacheRunner as Required<typeof feedCacheRunner>, "run").mockImplementation((op: number, ...args: unknown[]) => op === 5 ? new Promise<FeedCache>((done) => { land = done; }) : run(op, ...args));
+  for (const [coveredSeq, rows] of [[79, names(5, 6, 8, 9)], [61, names(8, 9)]] as const) { // lines 62 to 79 are no messages, or nobody knows
+    writeFeedCache(scope, whole);
+    clearMemoryPages();
+    await open();
+    await until(() => calls.length === 1);
+    await fail();
+    await act(async () => land({ ...whole, items: turns(5, 6), coveredSeq }));
+    expect(ids()).toBe(rows);
+    await act(async () => root.unmount());
+    calls.length = 0;
+    root = createRoot(document.createElement("div"));
+  }
+});
+
+it("there is more above when the first answer is of another history and a page has come over the socket", async () => {
+  await leave(turns(1, 2, 3, 4), "agent");
+  await open("agent");
+  await until(() => calls.length === 1 && ids() === names(1, 2, 3, 4));
+  await act(async () => listener!.items!({ ...newest(14, 15), history: "h2" } as never));
+  await answer({ history: "h2", items: turns(5), from_seq: 41, to_seq: 51 });
+  await until(() => calls.length === 1);
+  await answer({ ...newest(14, 15), history: "h2" });
+  expect([ids(), shown.hasMore]).toEqual([names(14, 15), true]);
+});
+
+it("older messages that came as a new history goes on stay", async () => {
+  await import("../../lib/transcript-reconcile");
+  await open();
+  await until(() => calls.length === 1);
+  await answer(newest(5, 6, 7, 8));
+  await older();
+  await act(async () => {
+    calls.pop()!.resolve({ history: "h", items: turns(1, 2, 3, 4), to_seq: 41, has_more: false });
+    for (let i = 0; i < 20; i++) await Promise.resolve();
+    listener!.items!({ ...newest(8, 9), history: "h2" } as never);
+  });
+  expect([ids(), shown.hasMore]).toEqual([names(1, 2, 3, 4, 5, 6, 7, 8, 9), false]);
+});
+
+it("older messages that go above a row that is gone do not come in", async () => {
+  await import("../../lib/transcript-reconcile");
+  await open();
+  await until(() => calls.length === 1);
+  await answer(newest(7, 8));
+  await older();
+  await act(async () => {
+    calls.pop()!.resolve({ history: "h", items: turns(5, 6), to_seq: 61, has_more: true });
+    for (let i = 0; i < 20; i++) await Promise.resolve();
+    listener!.items!({ ...newest(20, 21), history: "h2" } as never); // the rows it goes above are replaced before it is drawn
+    listener!.items!({ ...newest(20, 21), history: "h3" } as never);
+  });
+  expect(ids()).toBe(names(20, 21));
+  expect(await older()).toContain("before_seq=200");
+});
+
+it("a caller that waits goes on with a page from the socket while the read hangs", async () => {
+  await open();
+  await until(() => calls.length === 1);
+  await answer(newest(8, 9));
+  act(() => { void shown.refresh!(); });
+  act(() => { void shown.loadEarlier({ afterNewest: true }); });
+  await act(async () => listener!.items!({ ...newest(20, 21), history: "h2" } as never));
+  await until(() => calls.length === 2);
+  expect(calls[1].path).toContain("before_seq=200");
+});
+
+it("older messages that were asked for before the rows were replaced do not come in", async () => {
+  await open();
+  await until(() => calls.length === 1);
+  await answer(newest(8, 9));
+  act(() => { void shown.refresh!(); });
+  act(() => { void shown.loadEarlier({ afterNewest: true }); });
+  await answer(newest(8, 9));
+  await until(() => calls.length === 1);
+  const asked = calls.pop()!;
+  await act(async () => listener!.items!({ ...newest(20, 21), history: "h2" } as never));
+  await act(async () => asked.resolve({ history: "h2", items: turns(6, 7), to_seq: 71, has_more: true }));
+  expect(ids()).toBe(names(20, 21));
+});
+
+it("turns that nobody sent are asked for when a new history could not be read and the old one goes on", async () => {
+  await open();
+  await until(() => calls.length === 1);
+  await answer(newest(13, 14));
+  await act(async () => listener!.items!({ history: "h2", items: [], from_seq: 1, to_seq: 1 } as never));
+  await until(() => calls.length > 0);
+  await fail();
+  await push(17); // 15 and 16 went by meanwhile
+  act(() => { void shown.refresh!(); });
+  while (calls.length) await fail();
+  await act(async () => listener!.items!(newest(17, 18) as never));
+  for (let asked = 0; asked < 4 && !ids().includes("q15"); asked++) { // a hub answers with its newest two turns, or with what is new
+    await until(() => calls.length > 0);
+    await answer(calls.at(-1)!.path.includes("after_seq") ? { history: "h", items: turns(15, 16, 17, 18), from_seq: 141, to_seq: 181 } : newest(17, 18));
+  }
+  expect(ids()).toBe(names(13, 14, 15, 16, 17, 18));
+  expect((await savesOnly(ids())).hasMore).toBe(true);
+});
+
 it("a step the reader opened goes with the rows it belonged to, and its fold comes back", async () => {
   const fold = item("f14", 143, "assistant", { kind: "fold", text: "", fold: { items: 2, tools: 2, thoughts: 0, through_seq: 145 } as Item["fold"] });
   const page = [...turns(13), item("q14", 140, "user"), fold, item("a14", 146)];

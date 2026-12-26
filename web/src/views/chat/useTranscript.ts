@@ -502,8 +502,8 @@ export function useTranscript(mid: string, sid: string, opts: {
   // The latest page's read is unanswered or said its computer can't find this history (#11450): no older page is read,
   // which would answer an empty one, end paging and take the error away.
   const historyMissing = useRef(false);
-  /** The read of the newest page under way, and whether that page is in. */
-  const newestRead = useRef<{ over?: Promise<void>; anchored: boolean }>({ anchored: false }).current;
+  /** The read of the newest page under way, and whether that page is in. `came`: it came, by whatever way. */
+  const newestRead = useRef<{ over?: Promise<void>; anchored: boolean; came?: () => void }>({ anchored: false }).current;
   const [hasMore, setHasMore] = useState(initial?.hasMore ?? false);
   const hasMoreRef = useRef(hasMore);
   const updateHasMore = useCallback((next: boolean) => {
@@ -578,6 +578,8 @@ export function useTranscript(mid: string, sid: string, opts: {
   const coming = useRef(drawn);
   const drawnRef = useRef(drawn);
   drawnRef.current = drawn;
+  // The page of older rows that came last, and the first row they go above: they may not be drawn yet.
+  const landed = useRef<{ before: number; rows: Item[] }>(undefined);
   const following = useRef(opts.isFollowing);
   following.current = opts.isFollowing;
   const viewsDown = useRef(opts.viewsDown);
@@ -634,19 +636,21 @@ export function useTranscript(mid: string, sid: string, opts: {
   const liveShown = useRef("");
   const coalescer = useRef<ItemCoalescer | null>(null);
 
-  const apply = useCallback((batch: Item[], after?: () => void) => {
+  /** `before`: the batch goes above that row. Rows that start further on by the time it is drawn have a hole there. */
+  const apply = useCallback((batch: Item[], after?: () => void, before = Infinity) => {
     if (!batch.length) {
       after?.();
       return;
     }
+    const add = (have: Item[]) => have[0]?.seq > before ? have : mergeItems(have, batch);
     if (isLargeItemsBatch(batch)) {
       startTransition(() => {
-        setItems((have) => mergeItems(have, batch));
+        setItems(add);
         after?.();
       });
       return;
     }
-    setItems((have) => mergeItems(have, batch));
+    setItems(add);
     after?.();
   }, []);
 
@@ -932,6 +936,7 @@ export function useTranscript(mid: string, sid: string, opts: {
     const setAuthoritative = (next: boolean) => {
       authoritative = next;
       if (!dead) setAnchored(newestRead.anchored = next);
+      if (next) newestRead.came?.();
     };
     const needsTailRecovery = () => !dead && (itemsRef.current.length === 0 || !authoritative);
     const isPageHidden = () =>
@@ -1795,6 +1800,7 @@ export function useTranscript(mid: string, sid: string, opts: {
       if (!ready && e.history) pendingHistory = e.history;
       if (refused) endRefused(); // the watch brings the chat its first read could not
       const replay = e.has_more !== undefined && authoritative;
+      const follows = e.has_more !== undefined && everAuthoritative; // a rewrite that could not be read leaves rows as well
       let visible = replay ? keepExpanded(batch) : batch;
       if (!e.fallback) noteLiveItems(visible);
       let replacedCache = false;
@@ -1835,7 +1841,7 @@ export function useTranscript(mid: string, sid: string, opts: {
           updateHasMore(latestMore);
         }
       }
-      const gap = !replacedCache && covered.current > 0 && ((e.from_seq ?? covered.current) > covered.current || (replay && batch.length > 0 && batch[0].seq > covered.current + 1));
+      const gap = !replacedCache && covered.current > 0 && ((e.from_seq ?? covered.current) > covered.current || (follows && batch.length > 0 && batch[0].seq > covered.current + 1));
       const clearedPartial = partialPage && !e.fallback && !gap && !e.more_after && e.has_more !== undefined;
       if (e.fallback) {
         partialPage = true;
@@ -2051,7 +2057,7 @@ export function useTranscript(mid: string, sid: string, opts: {
       ) {
         if (!cachedReconcile) void preloadReconcile();
         const reconciled = cachedReconcile?.({
-          prevItems: itemsRef.current,
+          prevItems: landed.current?.before === itemsRef.current[0].seq ? mergeItems(itemsRef.current, landed.current.rows) : itemsRef.current,
           prevHistory: history.current,
           prevCommittedToSeq: committedWatermark.current,
           prevHasMore: hasMoreRef.current,
@@ -2372,6 +2378,7 @@ export function useTranscript(mid: string, sid: string, opts: {
               seedItems = []; latest = []; latestMore = false;
               history.current = ""; clearFloor.current = undefined; covered.current = 0;
               setItems([]); updateHasMore(false);
+              setAuthoritative(false); // a page that came over the socket meanwhile is gone with it
             } else {
               // Untrusted range, same-generation shrink, impossible cursor or a failed lazy module: keep the rendered
               // frame visible and replace it once the authoritative newest page commits.
@@ -2552,7 +2559,8 @@ export function useTranscript(mid: string, sid: string, opts: {
         if (currentFirst === undefined || livePage.items[0].seq >= currentFirst) return;
         // The newest page can have taken the place of the saved turns meanwhile. What lies between would be missing with
         // nothing to say so: paging brings it from the hub, and what comes before it.
-        if (livePage.items.at(-1)!.seq < currentFirst - 1) return;
+        // The lines just before the first one shown can be no messages: the copy says whether it holds them.
+        if (livePage.items.at(-1)!.seq < currentFirst - 1 && !(sound(livePage) && livePage.coveredSeq === currentFirst - 1)) return;
         const earlier = livePage.items.filter((row) => row.seq < currentFirst);
         if (!earlier.length) return;
         if (outdated) {
@@ -2732,8 +2740,12 @@ export function useTranscript(mid: string, sid: string, opts: {
       try {
         if (delay > 0) await waitForEarlierRetry(delay, signal);
         if (waits) { // the newest page is being read and can change what is there: ask for what comes before it
-          const gone = new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
-          while (newestRead.over && !signal.aborted) await Promise.race([newestRead.over, gone]);
+          let free = false;
+          const freed = new Promise<void>((resolve) => {
+            newestRead.came = () => { free = true; resolve(); };
+            signal.addEventListener("abort", newestRead.came, { once: true });
+          });
+          while (newestRead.over && !free) await Promise.race([newestRead.over, freed]);
           read.waits = false;
           if (signal.aborted || !newestRead.anchored || !canAsk()) return;
           setLoadingEarlier(true); // what took the place of the rows has put it out
@@ -2773,7 +2785,8 @@ export function useTranscript(mid: string, sid: string, opts: {
         if (older.length) {
           coalescer.current?.flush();
           trimAfterPush.current = false;
-          apply(older, commitEarlierPage);
+          landed.current = { before, rows: older };
+          apply(older, commitEarlierPage, include ? undefined : before); // past the clear there is a break anyway
         } else {
           commitEarlierPage();
         }
