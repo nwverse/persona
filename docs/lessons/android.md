@@ -16,6 +16,9 @@ computer's own launcher list before applying the saved choice, and guard submiss
 A catalog refresh can also return cached rows alongside per-source failures. Keep those pins readable, gate changes
 on fresh identity and availability, and keep healthy sources usable. Test switching during a suspended read and after
 a failed one, including a pin with no sessions.
+A cancelled read may finish after the same machine and launcher have been picked again. Check cancellation
+before publishing either success or failure. Verify the permission sent in the start request after both a
+fallback and a return to the original launcher.
 
 ## A pane that fits has no priority on a smaller screen (#32644)
 

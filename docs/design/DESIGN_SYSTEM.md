@@ -3099,9 +3099,10 @@ A computer's dev server opened from a chat (a forwarded port, `docs/web/preview.
 
 ### 4.7 Tool execution collapsed (super rule 2)
 
-On Android phones (#42023), a long work label truncates in the middle to keep its action and elapsed time or
-outcome visible. The whole line toggles the trace, apart from the terminal button when present. Each target has
-at least 48 dp. TalkBack receives the full summary and expansion state. Only the time changes on a clock tick.
+On Android phones (#42023), a long action label gives up space first to the elapsed time or outcome.
+Keep the time together so truncation cannot turn minutes into seconds. The whole line toggles the trace,
+apart from the terminal button when present. Each target has at least 48 dp. TalkBack receives the full
+summary and expansion state. Only the time changes on a clock tick.
 
 Tool execution is one summary line, never opens by itself, shows the latest text segment while running and the result when done, and expands by hand. Opened by hand, a step (and the summary itself) changes in place: the tapped row stays under the finger, what opens fades in, what closes goes at once, and the list holds still while the turn goes on (new steps, the answer, the next turn, the footer under the list changing) until the user scrolls, taps ↓ or sends (`toggleInPlace`, `ChatFollow.toggledRow`, #3005). iOS complies: `isOpen` ignores `live` (`apple/Persona/Views/Chat/ChatLines.swift:293`) and tool rows use `autoExpand: false`. The "latest segment only" half was not confirmed from code reading and needs a screenshot test.
 
