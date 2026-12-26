@@ -370,11 +370,6 @@ func UnlistedGatewayModel(l StoredLauncher, model string) (string, bool) {
 	if _, ok := gatewayCatalogMatchedModel(l, model); ok {
 		return model, false
 	}
-	if manualSavedModel(l, model) {
-		// The row was typed by hand and saved with the launcher; a complete discovery that no longer lists the id
-		// cannot withdraw a model the user explicitly declared (ProviderModel.Manual provenance).
-		return model, false
-	}
 	// Use the launcher's existing tier aliases; this check adds no alias vocabulary of its own.
 	if alias, err := resolveAPITierAlias(l, model); err == nil && alias != model {
 		if _, ok := gatewayCatalogMatchedModel(l, alias); ok {
@@ -382,22 +377,6 @@ func UnlistedGatewayModel(l StoredLauncher, model string) (string, bool) {
 		}
 	}
 	return model, true
-}
-
-// manualSavedModel reports whether model is a hand-typed row in the launcher's saved model list. The marker is
-// persistence metadata for a row the user added through the add-by-id form (proto.ProviderModel.Manual), so the
-// upstream discovery list omitting the id does not make that model unavailable.
-func manualSavedModel(l StoredLauncher, model string) bool {
-	model = strings.TrimSpace(model)
-	if model == "" {
-		return false
-	}
-	for _, m := range l.Models {
-		if m.Manual && strings.TrimSpace(m.ID) == model {
-			return true
-		}
-	}
-	return false
 }
 
 // gatewayCatalogMatchedModel reports whether model matches an entry in l's synced gateway catalog, returning
@@ -538,6 +517,18 @@ func gatewayCatalogAllowsCandidate(l StoredLauncher, candidate string, aliases m
 	return false
 }
 
+// manualTierCandidate is the narrow tier-selection exception for a model typed by hand: the requested spelling must
+// equal a manual saved row verbatim and resolve to itself, the launcher must be registered for this machine, and the
+// id must be a chat model that is not a built-in, family or node alias. Shared catalog predicates do not use it.
+func (c *Component) manualTierCandidate(l StoredLauncher, machine, asked, resolved string, aliases map[string]string) bool {
+	id := strings.TrimSpace(asked)
+	return id != "" && id == strings.TrimSpace(resolved) && c.RegisteredOn(l, machine) &&
+		proto.GatewayChatModelID(id) && !claudeCodeAlias(id) && !isFamilyAlias(id) &&
+		aliasTarget(aliases, id) == "" && slices.ContainsFunc(l.Models, func(m proto.ProviderModel) bool {
+		return m.Manual && strings.TrimSpace(m.ID) == id
+	})
+}
+
 // UnlistedGatewayCandidate checks the saved gateway catalog directly first, then resolves an accepted family or
 // catalog alias when needed so a stale node row cannot override a model that the catalog already lists.
 // Unknown catalogs and launchers stay unknown; an empty candidate model still checks the launcher's default.
@@ -559,7 +550,8 @@ func (c *Component) UnlistedGatewayCandidate(ctx context.Context, machine, launc
 		if cand, offered := c.ResolveCandidateModel(ctx, machine, launcher, model); offered && strings.TrimSpace(cand) != "" {
 			resolved = cand
 			aliases, _ = c.LauncherModelResolution(ctx, machine, launcher)
-			if gatewayCatalogAllowsCandidate(l, resolved, aliases) {
+			if gatewayCatalogAllowsCandidate(l, resolved, aliases) ||
+				c.manualTierCandidate(l, machine, model, resolved, aliases) {
 				return resolved, false
 			}
 		}
@@ -603,7 +595,8 @@ func (c *Component) resolveTierCandidateModel(ctx context.Context, machine, laun
 	}
 	l = c.cachedGatewayLauncher(l)
 	aliases, _ := c.LauncherModelResolution(ctx, machine, launcher)
-	if gatewayCatalogAllowsCandidate(l, resolved, aliases) {
+	if gatewayCatalogAllowsCandidate(l, resolved, aliases) ||
+		c.manualTierCandidate(l, machine, model, resolved, aliases) {
 		return resolved, true
 	}
 	if refreshed := c.refreshExpiredGatewayCatalog(ctx, l); refreshed.GatewayCatalog != l.GatewayCatalog {
