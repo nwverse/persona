@@ -3,6 +3,7 @@ package supervisequeue_test
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -556,35 +557,46 @@ func checkSupervisionSetup(t rapid.TB, events []string) {
 	}
 }
 
-// The conversation that sent a held message is told once until one goes in, for each reason; Persona's own notices, and
-// a conversation writing to itself, have nobody to tell.
-func TestMarkSenderNotice(t *testing.T) {
-	const code = proto.CodeLauncherMissing
-	notified, _ := supervisequeue.MarkSetupNotice(nil, "chat", code)
-	for _, one := range []struct {
-		from, tool, code string
-		want             bool
-	}{
-		{"lead", "conversation_send", code, true},
-		{"lead", "conversation_send", code, false},
-		{"lead", "conversation_new", code, false},
-		{"lead", "conversation_send", proto.CodeNodeOutdated, true},
-		{"other", "conversation_new", code, true},
-		{"", "conversation_send", code, false},
-		{"chat", "conversation_send", code, false},
-		{"supervise", "supervise", code, false},
-	} {
-		next, newly := supervisequeue.MarkSenderNotice(notified, "chat", one.from, one.tool, one.code)
-		if newly != one.want {
-			t.Errorf("%+v: told %v", one, newly)
+// Whatever is queued and however often it is tried, each conversation that sent a message is told once for each reason until
+// one goes in, with a message of its own; Persona's notices, and a conversation that writes to itself, have nobody to tell.
+// The owner's own notice is not touched.
+func TestHeldSenders(t *testing.T) {
+	type message struct{ from, tool, text string }
+	rapid.Check(t, func(rt *rapid.T) {
+		codes := []string{proto.CodeLauncherMissing, proto.CodeNodeOutdated}
+		var notified map[string][]string
+		var queue []message
+		told := map[[2]string]bool{}
+		for step := range rapid.IntRange(1, 25).Draw(rt, "steps") {
+			switch rapid.SampledFrom([]string{"send", "try", "try", "deliver"}).Draw(rt, "step") {
+			case "send":
+				queue = append(queue, message{rapid.SampledFrom([]string{"", "chat", "lead", "other"}).Draw(rt, "from"),
+					rapid.SampledFrom([]string{"conversation_send", "conversation_new", "supervise", "notice"}).Draw(rt, "tool"), fmt.Sprint(step)})
+			case "deliver":
+				if notified, _ = supervisequeue.ClearSetupNotice(notified, "chat"); len(queue) > 0 {
+					queue = queue[1:]
+				}
+				clear(told)
+			case "try":
+				code := rapid.SampledFrom(codes).Draw(rt, "code")
+				want := map[string]bool{}
+				for _, m := range queue {
+					if m.from != "" && m.from != "chat" && strings.HasPrefix(m.tool, "conversation_") && !told[[2]string{m.from, code}] {
+						want[m.from], told[[2]string{m.from, code}] = true, true
+					}
+				}
+				next, tell := supervisequeue.HeldSenders(notified, "chat", code, queue, func(m message) (string, string) { return m.from, m.tool })
+				for _, m := range tell {
+					if !want[m.from] || !slices.Contains(queue, m) {
+						rt.Fatalf("told %+v of %s, want one message each of %v in %+v", m, code, want, queue)
+					}
+					delete(want, m.from)
+				}
+				if len(want) > 0 || supervisequeue.SetupNoticeRecorded(next, "chat", code) {
+					rt.Fatalf("not told: %v; the owner's notice counts as sent: %v", want, supervisequeue.SetupNoticeRecorded(next, "chat", code))
+				}
+				notified = next
+			}
 		}
-		notified = next
-	}
-	if _, again := supervisequeue.MarkSetupNotice(notified, "chat", code); again {
-		t.Error("the owner would be told again")
-	}
-	notified, _ = supervisequeue.ClearSetupNotice(notified, "chat") // a message went in
-	if _, newly := supervisequeue.MarkSenderNotice(notified, "chat", "lead", "conversation_send", code); !newly {
-		t.Error("the sender is not told of the next time")
-	}
+	})
 }

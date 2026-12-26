@@ -1,7 +1,6 @@
 package supervisequeue
 
 import (
-	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -422,25 +421,21 @@ func MarkSetupNotice(notified map[string][]string, conv, code string) (map[strin
 	return next, true
 }
 
-// MarkSenderNotice records that conversation from, which sent conv a message with tool, has been told that messages to
-// conv are held for code: once until one goes in, however many it sent. Only a conversation's own message has a sender.
-func MarkSenderNotice(notified map[string][]string, conv, from, tool, code string) (map[string][]string, bool) {
-	if from == "" || from == conv || code == "" || tool != "conversation_send" && tool != "conversation_new" {
-		return notified, false
+// HeldSenders picks from queue, what waits for conversation conv while it is held for code, one message of each conversation
+// that has not been told so, and records that it is: once for each code until one goes in there. sentBy is a message's
+// sender and tool; only a conversation's own message has somebody to tell.
+func HeldSenders[M any](notified map[string][]string, conv, code string, queue []M, sentBy func(M) (from, tool string)) (map[string][]string, []M) {
+	var tell []M
+	for _, msg := range queue {
+		from, tool := sentBy(msg)
+		if from == "" || from == conv || tool != "conversation_send" && tool != "conversation_new" {
+			continue
+		}
+		if next, newly := MarkSetupNotice(notified, conv, "told:"+from+":"+code); newly {
+			notified, tell = next, append(tell, msg)
+		}
 	}
-	return MarkSetupNotice(notified, conv, "told:"+from+":"+code)
-}
-
-// HeldNotices tells whoever has not been told that a conversation's messages are held; nil when both have been.
-func HeldNotices(owner bool, tellOwner func(context.Context), sender bool, tellSender func(context.Context)) func(context.Context) {
-	var tell func(context.Context)
-	if owner {
-		tell = tellOwner
-	}
-	if sender {
-		tell = ChainCtxFunc(tell, tellSender)
-	}
-	return tell
+	return notified, tell
 }
 
 // ClearSetupNotice removes all recorded setup notices for conv (e.g. after a successful delivery or launcher pick change).

@@ -943,7 +943,7 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 				writerlease.SetMapEntry(&b.failedAt, id, now)
 				b.recordMsgFailedLocked(id, msg, now)
 				if supervisequeue.UsesSetupBackoff(failure, err) {
-					setupWait, notify := s.recordSetupFailureLocked(machine, id, msg, err, now)
+					setupWait, notify := s.recordSetupFailureLocked(machine, id, err, now)
 					retry = max(retry, setupWait)
 					then = supervisequeue.ChainCtxFunc(then, notify)
 				} else if failure == relayFailedNotNow {
@@ -1070,7 +1070,7 @@ func (s *Service) drainIfIdle(ctx context.Context, machine, id string) {
 		s.drainRelays(machine, []proto.Session{c})
 	}
 }
-func (s *Service) recordSetupFailureLocked(machine, id string, msg relayMsg, err error, now time.Time) (time.Duration, func(context.Context)) {
+func (s *Service) recordSetupFailureLocked(machine, id string, err error, now time.Time) (time.Duration, func(context.Context)) {
 	code := supervisequeue.SetupErrorCode(err)
 	b := &s.relays
 	wait := b.setup.Record(id, machine, code, relayRetryGap, supervisequeue.SetupBackoffMaxFor(code, relaySetupBackoffMax), now)
@@ -1078,13 +1078,20 @@ func (s *Service) recordSetupFailureLocked(machine, id string, msg relayMsg, err
 		return wait, nil
 	}
 	next, owner := supervisequeue.MarkSetupNotice(b.st.SetupNotified, id, code)
-	next, sender := supervisequeue.MarkSenderNotice(next, id, msg.From, msg.Tool, code)
-	if owner || sender {
-		b.st.SetupNotified = next
-		s.saveRelayBestEffortLocked()
+	next, senders := supervisequeue.HeldSenders(next, id, code, b.st.Queue[id], relayMsg.sentBy)
+	if !owner && len(senders) == 0 {
+		return wait, nil
 	}
-	return wait, supervisequeue.HeldNotices(owner, func(ctx context.Context) { s.reportRelaySetupHeld(ctx, machine, id, code, err) },
-		sender, func(ctx context.Context) { s.tellRelayRefused(ctx, machine, id, msg, code, true) })
+	b.st.SetupNotified = next
+	s.saveRelayBestEffortLocked()
+	return wait, func(ctx context.Context) {
+		if owner {
+			s.reportRelaySetupHeld(ctx, machine, id, code, err)
+		}
+		for _, msg := range senders {
+			s.tellRelayRefused(ctx, machine, id, msg, code, true)
+		}
+	}
 }
 func (s *Service) scheduleQueuedRetry(machine, id string, err error) {
 	if machine == "" || id == "" || err == nil || errors.Is(err, safetyrefusal.ErrWaits) {
@@ -1094,7 +1101,7 @@ func (s *Service) scheduleQueuedRetry(machine, id string, err error) {
 		b := &s.relays
 		b.mu.Lock()
 		now := b.clock()
-		wait, notify := s.recordSetupFailureLocked(machine, id, relayMsg{}, err, now) // the sender has the answer to its call
+		wait, notify := s.recordSetupFailureLocked(machine, id, err, now)
 		if b.failedAt != nil {
 			b.failedAt[id] = now
 		}

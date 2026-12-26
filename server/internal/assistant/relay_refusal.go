@@ -29,8 +29,6 @@ const (
 	relayFailedRefused = supervisequeue.FailureRefused
 )
 
-var relayBusyCodes, relaySetupCodes = supervisequeue.RelayBusyCodes, supervisequeue.RelaySetupCodes
-
 func relayFailureOf(err error) relayFailure {
 	code, coded := relayErrCode(err)
 	return relayFailure(supervisequeue.ClassifyRelayFailure(err, code, coded, logicalSwitchingReason, CodeMachineOffline, CodeNodeClosed))
@@ -44,7 +42,7 @@ func sendNotTaken(err error) bool {
 	return supervisequeue.SendNotTaken(err, int(relayFailureOf(err)), code, CodeMachineOffline)
 }
 
-var relayErrCode = supervisequeue.ErrorCode
+var relayErrCode, relayBusyCodes, relaySetupCodes = supervisequeue.ErrorCode, supervisequeue.RelayBusyCodes, supervisequeue.RelaySetupCodes
 
 func viewActionRetryable(lang i18n.Lang, err error) (bool, string) {
 	return undeliveredbg.ViewActionRetryable(lang, err, ErrNoDevice, relayErrCode, logicalSwitchingReason, CodeMachineOffline, time.Now().UTC())
@@ -199,7 +197,7 @@ func (s *Service) reportRelayRefused(ctx context.Context, machine, to, tool, cod
 	if supervisionRefusalCode(code) {
 		args = s.supervisionLauncherArgs(ctx, machine, lang)
 	}
-	s.push(withCard(ctx, cardRelayRefusal), Notification{DeviceID: machine, SessionID: to, Title: i18n.T(lang, "assistant-conversations.relay_delivery_failed"), Body: i18n.T(lang, relayRefusedBody(tool, code), args)})
+	s.push(withCard(ctx, cardRelayRefusal), Notification{DeviceID: machine, SessionID: to, Title: i18n.T(lang, "assistant-conversations.relay_delivery_failed"), Body: i18n.T(lang, supervisequeue.RefusedBodyKey(tool, superviseTool, code, supervisionRefusalCode(code)), args)})
 }
 
 // reportRelaySetupHeld notifies the owner once per (conversation, code) that queued messages are held until the
@@ -295,9 +293,8 @@ func (s *Service) tellRefusal(machine, id string) {
 func (msg relayMsg) fromPerson() bool {
 	return msg.Quote != nil || msg.Tool == askAnswerTool && safetyrefusal.FromPerson(msg.ApprovalResultMarker, msg.Text)
 }
-func relayRefusedBody(tool, code string) string {
-	return supervisequeue.RefusedBodyKey(tool, superviseTool, code, supervisionRefusalCode(code))
-}
+
+func (msg relayMsg) sentBy() (from, tool string) { return msg.From, msg.Tool }
 
 // relayRefusedTool marks the line that tells a conversation its message was refused for good (relayMsg.Tool);
 const relayRefusedTool = "relay_refused"
