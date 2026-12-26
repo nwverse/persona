@@ -77,18 +77,21 @@ const engineMarkCut = (toolbar: Locator) => toolbar.locator("[data-pill-engine] 
 });
 
 // The model button of the narrowest crowded card with more to show than its engine: a waiting change's clock, Fast's bolt.
-for (const [what, more] of [["a change that waits", { pending_effort: "low" }], ["Fast", { service_tier: "priority" }]] as const) {
+for (const [what, more, beside] of [["a change that waits", { pending_effort: "low" }, "svg:has(+ [data-pill-engine])"], ["Fast", { service_tier: "priority" }, "[data-pill-speed]"]] as const) {
   test(`the engine's mark stays whole beside ${what}, and what is shown stays in line`, async ({ openApp }) => {
     for (const width of [340, 362]) {
       const toolbar = await crowded(openApp, width, undefined, PLACED, { ...SESSION, ...more } as typeof SESSION);
       // the voice button comes later than the others, and only then is the row as crowded as it gets
       await expect(toolbar.locator("[data-dictation-control]")).toBeVisible();
       expect(await engineMarkCut(toolbar), `${width} px: how much of the mark is cut`).toBeLessThan(0.5);
-      expect(await toolbar.locator("[data-pill-engine]").evaluate((mark) => {
-        const shown = mark.parentElement!.getBoundingClientRect(), middle = shown.top + shown.height / 2;
-        const icons = [...mark.parentElement!.querySelectorAll("[data-agent-mark], svg")].map((s) => s.getBoundingClientRect());
-        return Math.max(...icons.filter((r) => r.width > 0 && r.top < shown.bottom && r.bottom > shown.top).map((r) => Math.abs(r.top + r.height / 2 - middle)));
-      }), `${width} px: how far an icon is from the middle`).toBeLessThan(1);
+      const { icons, besideShown } = await toolbar.locator("[data-pill-engine]").evaluate((mark, beside) => {
+        const row = mark.parentElement!, shown = row.getBoundingClientRect(), middle = shown.top + shown.height / 2;
+        const inside = (e: Element) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.top < shown.bottom && r.bottom > shown.top; };
+        const off = (e: Element) => { const r = e.getBoundingClientRect(); return Math.abs(r.top + r.height / 2 - middle); };
+        return { icons: [...row.querySelectorAll("[data-agent-mark], svg")].filter(inside).map(off), besideShown: inside(row.querySelector(beside)!) };
+      }, beside);
+      expect(besideShown).toBe(width === 362); // at 340 only the mark fits
+      expect(Math.max(...icons), `${width} px: how far an icon is from the middle`).toBeLessThan(1);
     }
   });
 }
