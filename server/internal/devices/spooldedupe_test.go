@@ -484,36 +484,83 @@ func TestSpoolDedupeRealPostgresRestartAndExpiry(t *testing.T) {
 	}
 }
 
-// A notification sent for its command does without the database: it may say that the database is down. It is written
-// there when its connection ended before the answer, for the node sends that one again, maybe to the next manager.
-func TestLiveNotifyDoesNotNeedTheDatabase(t *testing.T) {
-	st := &fakeSpoolDedupeStore{rows: map[string]time.Time{}, listErr: errors.New("db down"), hasErr: errors.New("db down")}
-	d := newTestDevices(t)
-	d.opts.Store = st
-	connection, end := context.WithCancel(t.Context())
-	defer end()
-	forwarded, last := 0, false
-	d.opts.Hub.(*fakeHost).request = func(context.Context, devicewire.NodeCall) (json.RawMessage, error) {
-		forwarded++
-		if last {
-			end()
+// hungStore is a database that answers nothing until it is released.
+type hungStore struct {
+	fakeSpoolDedupeStore
+	release chan struct{}
+}
+
+func (h *hungStore) ListActiveNodeSpoolDedupe(ctx context.Context, machine string, limit int) ([]db.NodeSpoolDedupeEntry, error) {
+	<-h.release
+	return h.fakeSpoolDedupeStore.ListActiveNodeSpoolDedupe(ctx, machine, limit)
+}
+
+func (h *hungStore) HasActiveNodeSpoolDedupe(ctx context.Context, machine, key, category string) (bool, error) {
+	<-h.release
+	return h.fakeSpoolDedupeStore.HasActiveNodeSpoolDedupe(ctx, machine, key, category)
+}
+
+func (h *hungStore) RecordNodeSpoolDedupe(ctx context.Context, machine, key, category string, ttl time.Duration) (bool, error) {
+	<-h.release
+	return h.fakeSpoolDedupeStore.RecordNodeSpoolDedupe(ctx, machine, key, category, ttl)
+}
+
+// A notification sent for its command does not wait for the database: it may say that the database is down. Its id gets
+// there all the same, so that the next manager drops the replay of one whose answer was lost.
+func TestLiveNotifyDoesNotWaitForTheDatabase(t *testing.T) {
+	st := &hungStore{release: make(chan struct{})}
+	forwarded := 0
+	manager := func() *Machine {
+		d := newTestDevices(t)
+		d.opts.Store = st
+		d.opts.Hub.(*fakeHost).request = func(context.Context, devicewire.NodeCall) (json.RawMessage, error) {
+			forwarded++
+			return json.RawMessage(`{"sent":true}`), nil
 		}
-		return json.RawMessage(`{"sent":true}`), nil
+		return newMachine(d, MachineConfig{ID: "box", Name: "Box", Kind: "ssh", SSHHost: "box.invalid"})
 	}
-	m := newMachine(d, MachineConfig{ID: "box", Name: "Box", Kind: "ssh", SSHHost: "box.invalid"})
-	live := func(id string) (any, error) {
-		return m.onRequest(connection, "notify", json.RawMessage(`{"title":"t","spool_live":true,"spool_id":"`+id+`"}`))
+	m := manager()
+	answered := make(chan error, 1)
+	go func() {
+		_, err := m.onRequest(t.Context(), "notify", json.RawMessage(`{"title":"t","spool_live":true,"spool_id":"n1"}`))
+		answered <- err
+	}()
+	select {
+	case err := <-answered:
+		if err != nil || forwarded != 1 {
+			t.Fatalf("live: %v, forwarded %d", err, forwarded)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("a live notification waits for the database")
 	}
-	if _, err := live("n1"); err != nil || forwarded != 1 || st.hasCalls+st.recordCalls != 0 {
-		t.Fatalf("live: %v, forwarded %d, the database asked %d times, written %d", err, forwarded, st.hasCalls, st.recordCalls)
+	replay := json.RawMessage(`{"title":"t","spool_id":"n1"}`)
+	close(st.release)
+	written := func() bool {
+		seen, err := st.HasActiveNodeSpoolDedupe(t.Context(), "box", "n1", db.SpoolDedupeKindNotify)
+		return err == nil && seen
 	}
-	out, err := m.onRequest(connection, "notify", json.RawMessage(`{"title":"t","spool_id":"n1"}`))
-	if r, _ := out.(map[string]any); err != nil || r["duplicate"] != true || forwarded != 1 {
-		t.Fatalf("its replay on the same manager: %v %v, forwarded %d", out, err, forwarded)
+	for deadline := time.Now().Add(10 * time.Second); !written(); time.Sleep(time.Millisecond) { // sleep-ok: polls the write
+		if time.Now().After(deadline) {
+			t.Fatal("its id did not get to the database")
+		}
 	}
-	last = true
-	_, _ = live("n2")
-	if forwarded != 2 || st.recordCalls != 1 {
-		t.Fatalf("its connection ended: forwarded %d, written %d times, want 2 and 1", forwarded, st.recordCalls)
+	for name, m := range map[string]*Machine{"the same manager": m, "the next manager": manager()} {
+		out, err := m.onRequest(t.Context(), "notify", replay)
+		if r, _ := out.(map[string]any); err != nil || r["duplicate"] != true || forwarded != 1 {
+			t.Fatalf("its replay to %s: %v %v, forwarded %d", name, out, err, forwarded)
+		}
+	}
+}
+
+// Only an id that still counts and had to go makes the manager ask the database again.
+func TestExpiredSpoolIDsLeaveQuietly(t *testing.T) {
+	var s spoolSeen
+	past, now := time.Now().Add(-time.Hour), time.Now()
+	for i := range spoolSeenMost {
+		s.rememberLocked(fmt.Sprintf("old-%d", i), past.Add(time.Minute), past)
+	}
+	s.rememberLocked("new", now.Add(time.Hour), now)
+	if s.truncated.Load() || len(s.order) != spoolSeenMost {
+		t.Fatalf("truncated %t, %d ids", s.truncated.Load(), len(s.order))
 	}
 }

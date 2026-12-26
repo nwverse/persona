@@ -419,12 +419,12 @@ func TestAttachHookEventsDoNotWaitForAResume(t *testing.T) {
 	was := resumeWindow
 	resumeWindow = 3 * time.Second
 	t.Cleanup(func() { resumeWindow = was })
-	notes := make(chan string, 8) // "<title> <spool id>" of what a manager was given
+	notes := make(chan string, 8) // "<title> <whether a first try> <spool id>" of what a manager was given
 	take := func(_ context.Context, method string, raw json.RawMessage) (any, error) {
 		if method == "notify" {
-			var note struct{ Title, Spool_ID string }
+			var note map[string]any
 			_ = json.Unmarshal(raw, &note)
-			notes <- note.Title + " " + note.Spool_ID
+			notes <- fmt.Sprint(note["title"], " ", note["spool_live"], " ", note["spool_id"])
 		}
 		return map[string]any{"sent": true}, nil
 	}
@@ -468,7 +468,7 @@ func TestAttachHookEventsDoNotWaitForAResume(t *testing.T) {
 	if got, want := sessionsOf(r.hooks.all()), []string{hookSessionID(0), hookSessionID(1), hookSessionID(2), hookSessionID(3)}; !slices.Equal(got, want) {
 		t.Fatalf("events %v, want %v", got, want)
 	}
-	arrived("taken-back")
+	arrived("taken-back true")
 
 	// Lost again, and not resumed: what the hooks sent meanwhile goes to the next connection.
 	m2.Close()
@@ -501,7 +501,7 @@ func TestAttachHookEventsDoNotWaitForAResume(t *testing.T) {
 	if !slices.Equal(sessionsOf(got), []string{hookSessionID(4), hookSessionID(5)}) || got[0]["spool_id"] == nil {
 		t.Fatalf("replayed %v", got)
 	}
-	arrived("next-connection")
+	arrived("next-connection false")
 	if r.made.Load() != 2 {
 		t.Fatalf("%d Nodes made", r.made.Load())
 	}

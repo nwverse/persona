@@ -193,9 +193,9 @@ func (m *Machine) observeSpoolStoreErr(err error) {
 
 // handleSpooledNotify hands the hub a notification its node may send again under id, once.
 //
-// A live one (spool_live: sent for its command, not a replay) is no repeat of an earlier connection's, so it does not
-// wait for the database, which may be what it reports on. It is written there only when its connection ended
-// meanwhile: the node then has no answer and sends it again, maybe to the next manager.
+// A live one (spool_live: sent for its command, not a replay) is no repeat of an earlier connection's, so neither it
+// nor its answer waits for the database, which may be what it reports on. Its id is written there all the same: when
+// only the answer was lost the node sends it again, maybe to the next manager.
 func (m *Machine) handleSpooledNotify(ctx context.Context, id, method string, params json.RawMessage) (any, error) {
 	live := spoolLive(params)
 	if !live {
@@ -224,11 +224,18 @@ func (m *Machine) handleSpooledNotify(ctx context.Context, id, method string, pa
 	out, err := m.passOn(ctx, method, params)
 	dropped := errors.Is(err, rpc.ErrDropped)
 	delivered := err == nil || dropped
-	if delivered && st != nil && (!live || ctx.Err() != nil) {
-		sctx, cancel := m.storeCtx()
-		_, rerr := st.RecordNodeSpoolDedupe(sctx, m.cfg.ID, id, db.SpoolDedupeKindNotify, m.spooled.window())
-		cancel()
-		m.observeSpoolStoreErr(rerr)
+	if delivered && st != nil {
+		record := func() {
+			sctx, cancel := m.storeCtx()
+			defer cancel()
+			_, rerr := st.RecordNodeSpoolDedupe(sctx, m.cfg.ID, id, db.SpoolDedupeKindNotify, m.spooled.window())
+			m.observeSpoolStoreErr(rerr)
+		}
+		if live {
+			go record()
+		} else {
+			record()
+		}
 	}
 	m.spooled.end(id, delivered)
 	if err != nil && !dropped && ctx.Err() == nil && (!m.d.busUp() || errors.Is(err, rpc.ErrClosed)) {
