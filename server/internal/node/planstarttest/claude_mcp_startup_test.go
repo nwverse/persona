@@ -202,7 +202,7 @@ func TestClaudeMCPStartupFailClosedAndRecoveryEndToEnd(t *testing.T) {
 		if err := h.peer.Call(ctx, "assistant.send", map[string]any{
 			"cwd":      h.cwd,
 			"launcher": "claude",
-			"guest":    map[string]any{"tools": []string{}},
+			"guest":    map[string]any{"tools": []string{"lark_agent_reply"}},
 			"text":     "guest session must not require persona mcp",
 		}, &out); err != nil {
 			t.Fatalf("guest session should not be blocked by Persona MCP startup gate: %v", err)
