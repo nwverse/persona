@@ -232,16 +232,16 @@ export function useWorkbenchNavigation({ onNavigate }: InterfaceLayoutPageProps)
   const setAdvancedOptions = useCallback((on: boolean) => {
     if (!on) {
       locateCancelRef.current?.();
-      if (isAdvancedTarget(activeRegionId, focusedItemId)) {
-        setOverlayAnchor(null);
-        setRawSelection((cur) =>
-          selectWorkbenchRegion(cur, isAdvancedTarget(cur.regionId) ? DEFAULT_REGION_ID : cur.regionId),
-        );
-      }
+      setOverlayAnchor(null);
+      setRawSelection((cur) =>
+        isAdvancedTarget(cur.regionId, cur.itemId)
+          ? selectWorkbenchRegion(cur, isAdvancedTarget(cur.regionId) ? DEFAULT_REGION_ID : cur.regionId)
+          : cur,
+      );
     }
     setAdvancedOptionsState(on);
     rememberAdvancedOptions(on);
-  }, [activeRegionId, focusedItemId]);
+  }, []);
 
   // Whatever leads to an advanced control (search, a link, a list) also shows it, before the next paint.
   const selectionNeedsAdvanced = !advancedOptions && isAdvancedTarget(activeRegionId, focusedItemId);
