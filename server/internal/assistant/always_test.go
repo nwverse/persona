@@ -277,9 +277,7 @@ func TestASharedCodexCardIsNotAnsweredByWhatIsRemembered(t *testing.T) {
 	ft, no := newFleetTest(t), false
 	ix := alwaysIx("codex-shared", "agent", "example:write")
 	ix.Agent, ix.ToolName = "codex", "mcp__example__write"
-	if err := ft.st.AllowAlways(t.Context(), ix.SessionID, ix.ToolName, ix.AlwaysKeys); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, ft.st.AllowAlways(t.Context(), ix.SessionID, ix.ToolName, ix.AlwaysKeys))
 	go func() { _, _ = ft.s.nodeInteraction(context.Background(), ix) }()
 	ft.waitPending(1)
 	_ = ft.s.resolve(ix.ID, proto.Resolution{Allow: &no})

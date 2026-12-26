@@ -370,10 +370,7 @@ func TestNativeCodexChildCardFollowsDirectionTask(t *testing.T) {
 	early := ix
 	early.ID, early.SessionID = "codex-early-child", "0190abcd-0002-7000-8000-000000000002"
 	raiseNative := func(ix proto.Interaction, direct ...bool) <-chan []byte {
-		parentID := parent.SessionID
-		if len(direct) > 0 && direct[0] {
-			parentID = ""
-		}
+		parentID := map[bool]string{false: parent.SessionID}[len(direct) > 0 && direct[0]]
 		payload := mustJSON(map[string]any{"interaction": ix, "codex_parent_session_id": parentID, "codex_supervisor_answers": parentID == ""})
 		reply := make(chan []byte, 1)
 		e.raiseWG.Go(func() {
@@ -445,6 +442,10 @@ func TestNativeCodexChildCardFollowsDirectionTask(t *testing.T) {
 	}
 	t.Run("request_user_input", func(t *testing.T) { assertOwner(t, choice) })
 	t.Run("confirmPlan", func(t *testing.T) { assertOwner(t, plan) })
+	direct, directPlan := choice, plan
+	direct.ID, direct.SessionID, directPlan.ID, directPlan.SessionID = "codex-direct-choice", parent.SessionID, "ix_0a1b2c3d4e5f6071", parent.SessionID
+	t.Run("direct_task/request_user_input", func(t *testing.T) { assertOwner(t, direct) })
+	t.Run("direct_task/confirmPlan", func(t *testing.T) { assertOwner(t, directPlan) })
 	mustDo(t, e.s.patchPlanTask(t.Context(), task.PlanID, 0, func(pt *PlanTask) { pt.Readonly = true }))
 	if res, decided, err := e.s.capabilityDecide(t.Context(), plan, new(bool)); err != nil || !decided || res.Approve == nil || *res.Approve {
 		t.Fatalf("read-only child plan must be denied by policy: %+v, decided=%v, err=%v", res, decided, err)
