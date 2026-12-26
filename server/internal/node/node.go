@@ -406,8 +406,8 @@ type Node struct {
 	kept            map[string]bool   // sessions always listed (node.configure keep_sessions)
 	forked          map[string]bool   // sessions "Branch to new chat" made (fork.go): listed however short they are
 	// forked background supervision round session id -> base supervisor id (assistant_round.go)
-	// codexKept: answers of owners that Codex could not be given yet (codex_remote_asks_shim.go).
-	codexKept codexask.KeptAnswers
+	// codexKept: answers of owners that Codex has not confirmed yet (codex_remote_asks_shim.go); a resident's outlast this Node.
+	codexKept *codexask.KeptAnswers
 	// ccPlugins: Persona's Claude Code plugin in the sessions outside Persona's terminals that loaded it (ccplugin.go).
 	ccPlugins ccPluginRegistry
 	// uncertainResumes: resumes whose outcome was uncertain, which the assistant's next resume waits out
@@ -751,6 +751,7 @@ func New(version string, args ...any) (*Node, error) {
 		// Only the opt-in out-of-process resident-upgrade E2E enables this: its
 		// isolated Codex fixture lives under the short /tmp root for socket length.
 		// Production keeps the temporary-home protection (#34815).
+		codexKept:           &codexask.KeptAnswers{},
 		allowTempCodexHomes: os.Getenv("PERSONA_NODE_E2E_ALLOW_TEMP_CODEX_HOMES") == "1",
 		cdirs:               newClaudeDirs(),
 		hooks:               newHookTurns(),

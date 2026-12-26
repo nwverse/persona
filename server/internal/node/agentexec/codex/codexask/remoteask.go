@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // RemoteAsk planning and claim rules for the Codex app-server observer
@@ -49,6 +50,24 @@ type RemoteAskInput struct {
 // NewRemoteAskInput builds one planner input.
 func NewRemoteAskInput(method string, req RemoteRequest, base proto.Interaction, basePaths []string, home string, ports RemoteAskPorts) RemoteAskInput {
 	return RemoteAskInput{method: method, req: req, base: base, basePaths: basePaths, home: home, ports: ports}
+}
+
+// ParseRemote reads one request of the app-server; false when it cannot be read.
+func ParseRemote(method string, params json.RawMessage) (r RemoteRequest, ok bool) {
+	ok = json.Unmarshal(params, &r) == nil
+	r.ThreadID, r.ItemID = firstNonEmpty(r.ThreadID, r.ConversationID), firstNonEmpty(r.ItemID, r.CallID)
+	r.NormalizeAdvertisedDecisions(method)
+	return r, ok
+}
+
+// WaitReady waits until a thread that is being resumed is there, or ctx ends; ready is nil when it is there already.
+func WaitReady(ctx context.Context, ready <-chan struct{}) {
+	if ready != nil {
+		select {
+		case <-ready:
+		case <-ctx.Done():
+		}
+	}
 }
 
 // RemoteAskPlan is the projected card and its response builder.
@@ -203,14 +222,23 @@ type Hub interface {
 	Notify(method string, params any) error
 }
 
-// AskHub shows ix to its owner and waits for what the hub answers until ctx ends. why and helps are RemoteUnanswered's.
-// A card that ends without an answer is withdrawn.
-func AskHub(ctx context.Context, hub Hub, ix proto.Interaction, origin, parent string, answers, decline bool) (res proto.Resolution, why string, helps bool) {
+// AskHub shows ix to its owner and waits for what the hub answers until ctx ends. why and again are RemoteUnanswered's.
+// A hub that is there and does not take the card, its database being away for a moment, is asked again for a few minutes:
+// it is the same card. One that ends without an answer is withdrawn.
+func AskHub(ctx context.Context, hub Hub, ix proto.Interaction, origin, parent string, answers, decline bool) (res proto.Resolution, why string, again bool) {
 	var reply struct {
 		proto.Resolution
 		SupervisorDecision bool `json:"supervisor_decision"`
 	}
-	err := hub.Call(ctx, "interaction.create", NewRemoteAskArgs(ix, origin, parent, answers, decline), &reply)
+	args := NewRemoteAskArgs(ix, origin, parent, answers, decline)
+	err := hub.Call(ctx, "interaction.create", args, &reply)
+	for wait := time.Second; err != nil && ctx.Err() == nil && !errors.Is(err, rpc.ErrClosed) && wait < 5*time.Minute; wait *= 2 {
+		select {
+		case <-ctx.Done():
+		case <-time.After(wait):
+			err = hub.Call(ctx, "interaction.create", args, &reply)
+		}
+	}
 	if err != nil {
 		method := "interaction.cancel"
 		if ix.Kind == proto.IxPlan && errors.Is(ctx.Err(), context.Canceled) {
@@ -220,8 +248,8 @@ func AskHub(ctx context.Context, hub Hub, ix proto.Interaction, origin, parent s
 	}
 	res = reply.Resolution
 	fromSupervisor := reply.SupervisorDecision && (parent != "" || answers) && ix.Kind == proto.IxPermission
-	why, helps = RemoteUnanswered(err, ctx.Err(), res, fromSupervisor, ix, decline)
-	return res, why, helps
+	why, again = RemoteUnanswered(err, ctx.Err(), res, fromSupervisor, ix, decline)
+	return res, why, again
 }
 
 // SupervisorDecisionPolicy reports whether this command/file request can carry
@@ -294,72 +322,89 @@ func ValidRemoteResolution(reqErr, ctxErr error, res proto.Resolution, fromSuper
 	if len(declineSupported) > 0 {
 		decline = declineSupported[0]
 	}
+	// A plain refusal grants nothing: it counts whoever gave it.
+	refused := ix.Kind == proto.IxPermission && res.Allow != nil && !*res.Allow && !res.Always && (res.Action == "" || res.Action == "decline")
 	validSupervisor := !fromSupervisor || ix.Kind == proto.IxPermission && res.ValidSupervisorPermissionDecision(decline)
-	return validSupervisor && reqErr == nil && ctxErr == nil && !res.Dismiss && !res.Remembered &&
-		(res.AnsweredBy == "" || fromSupervisor) &&
+	return (validSupervisor || refused) && reqErr == nil && ctxErr == nil && !res.Dismiss && !res.Remembered &&
+		(res.AnsweredBy == "" || fromSupervisor || refused) &&
 		!res.Late && (!res.Cancel || validCancel)
 }
 
-// CardAgain is ix as it is shown again after an answer that did not reach Codex (unsent), which it says.
-func CardAgain(ix proto.Interaction, unsent bool, lang i18n.Lang) proto.Interaction {
-	if unsent {
-		ix.Reason = strings.TrimSpace(i18n.T(lang, "node-codex-approval.answer_unsent") + "\n" + ix.Reason)
-	}
+// CardAgain is ix as it is shown for the second time: it says that the last answer did not reach Codex.
+func CardAgain(ix proto.Interaction, lang i18n.Lang) proto.Interaction {
+	ix.Reason = strings.TrimSpace(i18n.T(lang, "node-codex-approval.answer_unsent") + "\n" + ix.Reason)
 	return ix
 }
 
-// KeptAnswers has the answers of owners whose connection to Codex was gone when they came. Codex asks the same question
-// again, in the same words, once a connection is back, and is given the answer then; the owner is not asked twice. The
-// zero value is ready.
+// keptFor is how long an answer waits for Codex to ask again. It asks at once when a connection is back; an answer from
+// longer ago is not given for the owner, who is asked again.
+const keptFor = time.Hour
+
+// KeptAnswers has the answers to commands and file changes until Codex says that it has them. When the connection went
+// before that, it asks the next one the same question in the same words, start time included, and is told then. The
+// owner is not asked twice. The zero value is ready.
 type KeptAnswers struct {
 	mu   sync.Mutex
-	kept map[string]keptAnswer
+	kept map[string]keptAnswer // by the question's thread and id: Codex names it so when it has the answer
 }
 
 type keptAnswer struct {
-	res proto.Resolution
-	at  time.Time
+	question string
+	res      proto.Resolution
+	at       time.Time
 }
 
-// Keep keeps res for the question with these parameters, for as long as its card would have waited.
-func (k *KeptAnswers) Keep(question json.RawMessage, res proto.Resolution) {
+// Keep keeps res for the question r, asked as id with these parameters.
+func (k *KeptAnswers) Keep(r RemoteRequest, id string, question json.RawMessage, res proto.Resolution) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	if k.kept == nil {
 		k.kept = map[string]keptAnswer{}
 	}
-	maps.DeleteFunc(k.kept, func(_ string, a keptAnswer) bool { return time.Since(a.at) > RemoteAskWait })
-	k.kept[CompactJSON(question)] = keptAnswer{res, time.Now()}
+	maps.DeleteFunc(k.kept, func(_ string, a keptAnswer) bool { return time.Since(a.at) > keptFor })
+	k.kept[r.ThreadID+" "+id] = keptAnswer{CompactJSON(question), res, time.Now()}
 }
 
-// Take is the answer kept for that question, once.
-func (k *KeptAnswers) Take(question json.RawMessage) (proto.Resolution, bool) {
+// Answer is what the owner has already said to this very question.
+func (k *KeptAnswers) Answer(r RemoteRequest, id string, question json.RawMessage) (proto.Resolution, bool) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	key := CompactJSON(question)
-	a, ok := k.kept[key]
-	delete(k.kept, key)
-	return a.res, ok && time.Since(a.at) <= RemoteAskWait
+	a, ok := k.kept[r.ThreadID+" "+id]
+	return a.res, ok && a.question == CompactJSON(question) && time.Since(a.at) <= keptFor
+}
+
+// Settled drops the answer to the question id of a thread: Codex has it, or needs none any more.
+func (k *KeptAnswers) Settled(thread, id string) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	delete(k.kept, thread+" "+id)
 }
 
 // RemoteUnanswered is why an answer of the hub does not go to Codex, for the node's log ("" when it does), and whether
-// a second card can help: not once the owner handed the question back to its terminal.
-func RemoteUnanswered(reqErr, ctxErr error, res proto.Resolution, fromSupervisor bool, ix proto.Interaction, declineSupported ...bool) (why string, helps bool) {
+// its owner is asked again: not once they left the question to its terminal, or there was no answer at all.
+func RemoteUnanswered(reqErr, ctxErr error, res proto.Resolution, fromSupervisor bool, ix proto.Interaction, declineSupported ...bool) (why string, again bool) {
 	switch {
 	case ValidRemoteResolution(reqErr, ctxErr, res, fromSupervisor, ix, declineSupported...):
 		return "", false
 	case ctxErr != nil:
 		return "nobody answered in time", false
 	case reqErr != nil:
-		return "the hub did not take the card", true
+		return "the hub did not take the card", false
 	case res.Dismiss || res.AnsweredBy == proto.AnsweredByTerminal:
-		return "it is left to its terminal", false
+		return "its card was closed (" + firstNonEmpty(res.Reason, "left to its terminal") + ")", false
 	case res.Late:
 		return "the answer came after the card had ended", true
 	case res.Remembered || res.AnsweredBy != "":
 		return "it was answered by another than its owner", true
 	}
 	return "the answer does not fit the question", true
+}
+
+// TellTurn says text within the turn that r belongs to. A rule of the session refuses on its own, as often as Codex asks:
+// said as a message, each refusal would be one more turn, with nobody watching. A turn that has ended needs no reason.
+func TellTurn(ctx context.Context, call func(ctx context.Context, method string, params, result any) error, r RemoteRequest, text string) error {
+	return call(ctx, "turn/steer", map[string]any{"threadId": r.ThreadID, "expectedTurnId": r.TurnID,
+		"input": []any{map[string]any{"type": "text", "text": text, "text_elements": []any{}}}}, nil)
 }
 
 // RefusedFollowUp reports whether a non-legacy permission denial with feedback

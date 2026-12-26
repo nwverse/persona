@@ -1633,7 +1633,7 @@ func (n *Node) interruptCodexActiveTurn(ctx context.Context, id string) bool {
 
 func (c *codexRemote) message(m codexMessage) {
 	if len(m.ID) > 0 {
-		c.request(m, true, false)
+		c.request(m, false)
 		return
 	}
 	c.delivery.Lock()
@@ -1671,6 +1671,7 @@ func (c *codexRemote) message(m codexMessage) {
 			delete(c.asks, key)
 		}
 		c.mu.Unlock()
+		c.n.codexKept.Settled(ev.ThreadID, key)
 		c.n.cx.settleChildApproval(c, codexApprovalRequest{thread: ev.ThreadID, id: key})
 		if a != nil && a.thread == ev.ThreadID {
 			if c.n.peer != nil {

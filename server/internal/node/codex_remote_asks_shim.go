@@ -22,22 +22,15 @@ import (
 // agentexec/codex/codexask; (*codexRemote).request stays in this file.
 
 // Shared-server observers answer only when the manager returns an explicit decision. Codex waits for as long as it has
-// none, so whatever keeps one from it is noted, and the card comes back once (again) if that can help; unsent: the
-// answer to the last card did not reach Codex.
-func (c *codexRemote) request(m codexMessage, again, unsent bool) {
-	var r codexask.RemoteRequest
+// none, so whatever keeps one from it is noted. An answer that cannot go to it brings the card back, once: second.
+func (c *codexRemote) request(m codexMessage, second bool) {
+	r, readable := codexask.ParseRemote(m.Method, m.Params)
 	unanswered := func(why string) {
 		c.n.logf("codex %s: %s %s left unanswered: %s", r.ThreadID, m.Method, m.ID, why)
 	}
-	if json.Unmarshal(m.Params, &r) != nil {
-		unanswered("it cannot be read")
-		return
-	}
-	r.ThreadID, r.ItemID = firstNonEmpty(r.ThreadID, r.ConversationID), firstNonEmpty(r.ItemID, r.CallID)
-	r.NormalizeAdvertisedDecisions(m.Method)
 	key := codexRequestKey(m.ID)
-	if key == "" {
-		unanswered("it has no usable id")
+	if key == "" || !readable {
+		unanswered("it cannot be read")
 		return
 	}
 	c.mu.Lock()
@@ -73,7 +66,9 @@ func (c *codexRemote) request(m codexMessage, again, unsent bool) {
 		unanswered("there is no card for it")
 		return
 	}
-	ix = codexask.CardAgain(plan.Interaction(), unsent, i18n.From(c.ctx))
+	if ix = plan.Interaction(); second {
+		ix = codexask.CardAgain(ix, i18n.From(c.ctx))
+	}
 	response := plan.Respond()
 	commandOrFileApproval := plan.CommandOrFileApproval()
 	ctx, cancel := context.WithCancel(c.ctx)
@@ -91,7 +86,7 @@ func (c *codexRemote) request(m codexMessage, again, unsent bool) {
 	}
 	go func() {
 		var why string // why Codex is left without an answer
-		var helps bool // the card may come back for it
+		var again bool // its owner can give another
 		defer func() {
 			c.mu.Lock()
 			if c.asks[key] == ask {
@@ -100,8 +95,8 @@ func (c *codexRemote) request(m codexMessage, again, unsent bool) {
 			c.mu.Unlock()
 			if why != "" && ctx.Err() == nil { // else Codex took the question back, or the connection ended
 				unanswered(why)
-				if again && helps {
-					defer c.request(m, false, unsent)
+				if again && !second {
+					defer c.request(m, true)
 				}
 			}
 			cancel()
@@ -112,34 +107,30 @@ func (c *codexRemote) request(m codexMessage, again, unsent bool) {
 		}
 		supervisorAnswers, supervisorDecline := r.SupervisorDecisionPolicy(m.Method)
 		supervisorAnswers = commandOrFileApproval && supervisorAnswers
-		res, given := c.n.codexKept.Take(m.Params) // an answer that the last connection could not pass on
+		res, given := c.n.codexKept.Answer(r, key, m.Params) // the last connection went before Codex had it
 		if !given {
-			if res, why, helps = c.askRemote(ctx, ix, parentSession, supervisorAnswers, supervisorDecline); why != "" {
-				unsent = res.Allow != nil
+			if res, why, again = c.askRemote(ctx, ix, parentSession, supervisorAnswers, supervisorDecline); why != "" {
 				return
 			}
 		}
 		c.mu.Lock()
 		waitReady := c.threads[r.ThreadID].ready
 		c.mu.Unlock()
-		if waitReady != nil {
-			select {
-			case <-waitReady:
-			case <-ctx.Done():
-			}
-		}
+		codexask.WaitReady(ctx, waitReady)
 		result, valid := response(res)
 		if !valid {
-			why, helps, unsent = "Codex does not offer that answer", true, true
+			why, again = "Codex does not offer that answer", true
 			return
+		}
+		if commandOrFileApproval {
+			c.n.codexKept.Keep(r, key, m.Params, res)
 		}
 		// Whichever other connection lists the thread too, this one was asked and has the question open.
 		c.mu.Lock()
 		cur := c.threads[r.ThreadID]
 		if !codexask.CanDeliver(c.asks[key] == ask, c.finished[key], c.ready, cur.joined, cur.provisional, ctx.Err() != nil) {
-			if !c.finished[key] { // Codex asks the next connection the same, and is told then
-				c.n.codexKept.Keep(m.Params, res)
-				unanswered("the connection is gone; the answer is kept")
+			if !c.finished[key] {
+				unanswered("the connection is gone; Codex is told when it asks again")
 			}
 			c.mu.Unlock()
 			return
@@ -147,12 +138,20 @@ func (c *codexRemote) request(m codexMessage, again, unsent bool) {
 		c.finished[key] = true
 		delete(c.asks, key)
 		c.mu.Unlock()
-		c.wire.reply(m.ID, result)
+		if err := c.wire.reply(m.ID, result); err != nil {
+			unanswered("the connection broke; Codex is told when it asks again")
+			return
+		}
 		// Legacy denials carry their own feedback.
 		if codexask.RefusedFollowUp(m.Method, ix, res) {
 			sctx, stop := context.WithTimeout(c.ctx, 20*time.Second)
 			defer stop()
-			c.sendDecision(sctx, t.publicID, prompts.RenderRefused(strings.TrimSpace(res.Message)))
+			said := prompts.RenderRefused(strings.TrimSpace(res.Message))
+			if res.Reason == "" {
+				c.sendDecision(sctx, t.publicID, said)
+			} else if err := codexask.TellTurn(sctx, c.wire.call, r, said); err != nil {
+				c.n.logf("codex %s: the refusal went without its reason: %v", t.publicID, err)
+			}
 		}
 	}()
 }

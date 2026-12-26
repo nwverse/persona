@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -171,8 +173,10 @@ func TestRapidValidRemoteResolution(t *testing.T) {
 			}
 			validSupervisor = validAction
 		}
+		// A refusal grants nothing, so it counts whoever gave it.
+		refused := !ixQuestion && hasAllow && !allow && (action == "" || action == "decline")
 		want := reqErrV == nil && ctxErrV == nil && !dismiss && !remembered &&
-			(res.AnsweredBy == "" || fromSupervisor) && !late && (!cancel || validCancel) && validSupervisor
+			(res.AnsweredBy == "" || fromSupervisor || refused) && !late && (!cancel || validCancel) && (validSupervisor || refused)
 
 		if got := ValidRemoteResolution(reqErrV, ctxErrV, res, fromSupervisor, ix, declineSupported); got != want {
 			t.Fatalf("ValidRemoteResolution = %v want %v (res=%+v ix=%+v)", got, want, res, ix)
@@ -216,7 +220,7 @@ func TestRapidRefusalIsAlwaysDelivered(t *testing.T) {
 }
 
 // TestRapidUnansweredSaysWhy: an answer goes to Codex or there is a reason why not, never both, and a question that its
-// owner left to the terminal, or that nobody answered in time, is not shown again.
+// owner left to the terminal, or that nobody answered, is not shown again.
 func TestRapidUnansweredSaysWhy(t *testing.T) {
 	rapid.Check(t, func(t *rapid.T) {
 		yes := rapid.Bool().Draw(t, "allow")
@@ -234,28 +238,35 @@ func TestRapidUnansweredSaysWhy(t *testing.T) {
 		if goes := ValidRemoteResolution(reqErr, ctxErr, res, supervisor, ix); goes != (why == "") || goes && again {
 			t.Fatalf("goes to Codex %v, but why = %q, again = %v", goes, why, again)
 		}
-		if again && (ctxErr != nil || reqErr == nil && (res.Dismiss || res.AnsweredBy == proto.AnsweredByTerminal)) {
+		if again && (ctxErr != nil || reqErr != nil || res.Dismiss || res.AnsweredBy == proto.AnsweredByTerminal) {
 			t.Fatalf("shown again after %q", why)
 		}
 	})
 }
 
-// TestRapidKeptAnswers: a kept answer is given once, to the same question only, whatever order things come in.
+// TestRapidKeptAnswers: a kept answer is given to the same question of the same thread only, as often as Codex asks and until
+// it says that it has it, whatever order things come in.
 func TestRapidKeptAnswers(t *testing.T) {
+	type question struct{ thread, id, params string }
 	rapid.Check(t, func(t *rapid.T) {
 		var kept KeptAnswers
-		model := map[string]bool{}
-		for range rapid.IntRange(1, 20).Draw(t, "steps") {
-			q := rapid.SampledFrom([]string{`{"itemId":"a"}`, `{"itemId":"b"}`, `{"itemId":"a","approvalId":"2"}`}).Draw(t, "question")
-			if yes := rapid.Bool().Draw(t, "allow"); rapid.Bool().Draw(t, "keep") {
-				kept.Keep(json.RawMessage(q), proto.Resolution{Allow: &yes})
-				model[q] = yes
-				continue
-			}
-			want, has := model[q]
-			delete(model, q)
-			if res, ok := kept.Take(json.RawMessage(q)); ok != has || ok && *res.Allow != want {
-				t.Fatalf("%s: kept %v (%+v), want %v (%v)", q, ok, res, has, want)
+		model := map[[2]string]string{} // by thread and id: the question's words and the answer
+		for range rapid.IntRange(1, 30).Draw(t, "steps") {
+			q := question{rapid.SampledFrom([]string{"t1", "t2"}).Draw(t, "thread"), rapid.SampledFrom([]string{"0", "1"}).Draw(t, "id"),
+				rapid.SampledFrom([]string{`{"itemId":"a"}`, `{"itemId":"b"}`}).Draw(t, "question")}
+			r, at := RemoteRequest{Request: Request{ThreadID: q.thread}}, [2]string{q.thread, q.id}
+			switch yes := rapid.Bool().Draw(t, "allow"); rapid.SampledFrom([]string{"keep", "ask", "settled"}).Draw(t, "step") {
+			case "keep":
+				kept.Keep(r, q.id, json.RawMessage(q.params), proto.Resolution{Allow: &yes})
+				model[at] = fmt.Sprint(q.params, yes)
+			case "settled":
+				kept.Settled(q.thread, q.id)
+				delete(model, at)
+			case "ask":
+				res, ok := kept.Answer(r, q.id, json.RawMessage(q.params))
+				if ok != strings.HasPrefix(model[at], q.params) || ok && fmt.Sprint(q.params, *res.Allow) != model[at] {
+					t.Fatalf("%+v: kept %v %+v, want %q", q, ok, res, model[at])
+				}
 			}
 		}
 	})
