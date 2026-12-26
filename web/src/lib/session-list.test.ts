@@ -3,6 +3,7 @@ import { api, ApiError } from "./api";
 import { t } from "../i18n";
 import { filterQuery, listPair, ListCounts, ListPage, ListFilters, PAGE_SIZE, SESSIONS_LIST_FEATURE, SessionList, type SessionListOptions } from "./session-list";
 import { SectionList } from "./section-list";
+import { runtimeRemoval } from "./runtime-list";
 
 vi.mock("./api", async (original) => ({ ...await original<typeof import("./api")>(), api: vi.fn() }));
 
@@ -1530,6 +1531,70 @@ describe("SectionList: a section that holds all its rows passes over hints about
     vi.useFakeTimers();
   });
   afterEach(() => vi.useRealTimers());
+
+  it("checks the entire committed overlay without building a candidate map for each hint", async () => {
+    class MeasuredSection extends SectionList<Row> {
+      copies = 0;
+      protected override candidates() {
+        this.copies++;
+        return super.candidates();
+      }
+    }
+    const list = new MeasuredSection("/sessions", (r) => r.id, compare, undefined, tupleId, { counts: false });
+    pages.mockResolvedValueOnce(page(rows(PAGE_SIZE), { revision: "r1", total: PAGE_SIZE }))
+      .mockResolvedValueOnce(page([row("0", 20_000), row("new", 1), row("last", 0)], {
+        revision: "r2", total: PAGE_SIZE + 1, remove: ["0", "1"],
+      }));
+    await list.load();
+    await list.load();
+    expect(ids(list)).not.toContain("last");
+    const before = list.copies;
+    list.invalidate(hint("r2", "r3", "1", "outside"));
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(calls()).toBe(2);
+    pages.mockResolvedValueOnce(page([], { revision: "r4", total: PAGE_SIZE + 1 }));
+    list.invalidate(hint("r3", "r4", "1", "last"));
+    expect(list.copies).toBe(before);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(requestParams().map((p) => p.since)).toEqual([undefined, "r1", "r2"]);
+  });
+
+  it("matches only the owning machine and reconciles malformed runtime identities", async () => {
+    const sid = "id/<&>/" + String.fromCharCode(8232, 8233);
+    const open = async (machine: string) => {
+      const list = new SectionList<Row>("/sessions", (r) => r.id, compare, undefined, runtimeRemoval, { counts: false });
+      const id = runtimeRemoval(JSON.stringify([machine, sid]));
+      pages.mockResolvedValueOnce(page([row(id)], { revision: "r1", total: 1 }));
+      await list.setFilters({ machine_id: machine });
+      return list;
+    };
+    const a = await open("a"), b = await open("b");
+    pages.mockResolvedValue(page([], { revision: "r3", total: 1 }));
+    for (const list of [a, b]) list.invalidate({ since: "r1", revision: "r2", changed: [["a", sid]] });
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(requestParams().slice(2).map((p) => p.machine_id)).toEqual(["a"]);
+    b.invalidate({ since: "r2", revision: "r3", changed: [["b"]] });
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(requestParams().slice(2).map((p) => [p.machine_id, p.since])).toEqual([["a", "r1"], ["b", "r1"]]);
+  });
+
+  it("keeps the previous membership while a multi-page delta is pending and after a failure", async () => {
+    const list = section();
+    await list.load();
+    const pending = deferred<ListPage<Row>>();
+    pages.mockResolvedValueOnce(page([row("new")], { revision: "r2", remove: ["a"], has_more: true, next_cursor: "next" }))
+      .mockReturnValueOnce(pending.promise);
+    const read = list.load();
+    await tick();
+    expect(requestParams().at(-1)?.cursor).toBe("next");
+    expect(ids(list)).toEqual(["a", "b"]);
+    pending.reject(new Error("offline"));
+    await expect(read).rejects.toThrow("offline");
+    expect(ids(list)).toEqual(["a", "b"]);
+    list.invalidate(hint("r1", "r3", "outside"));
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(requestParams().map((p) => p.since)).toEqual([undefined, "r1", "r1", "r1"]);
+  });
 
   it("passes over hints that name none of its rows, reads for one that names one, from where its last read left it", async () => {
     const list = section();

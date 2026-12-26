@@ -683,6 +683,11 @@ export class SessionList<T> {
     this.publish({ rows: this.visible(), total: first.total, hasMore: !!cursor || frozen.size > depth });
   }
 
+  // A hint needs membership only. An explicit removal masks even a frozen page read later.
+  protected hasCandidate(id: string): boolean {
+    return this.overlay.has(id) ? this.overlay.get(id) !== null : this.frozen.has(id);
+  }
+
   protected candidates(): Map<string, T> {
     const rows = new Map(this.frozen);
     for (const [id, row] of this.overlay) {

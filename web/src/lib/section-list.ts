@@ -42,9 +42,8 @@ export class SectionList<T> extends SessionList<T> {
     if (!at || this.cursor || this.invalidationQueued || this.work.promise || !this.snapshot.loaded || this.snapshot.error) return false;
     const head = this.followed?.from === at ? this.followed.to : at;
     if (typeof revision !== "string" || !revision || since !== head || !Array.isArray(changed)) return false;
-    const held = this.candidates();
     try {
-      if (changed.some((id) => held.has(this.removeIdentity(JSON.stringify(id))))) return false;
+      if (changed.some((id) => this.hasCandidate(this.removeIdentity(JSON.stringify(id))))) return false;
     } catch {
       return false; // not a row id this list can read: read
     }
