@@ -880,13 +880,22 @@ describe("TaskOutcomesSection primary-model comparison", () => {
     await change("project", "name:Web");
     expect(host.querySelectorAll("[data-model-compare-row]")).toHaveLength(1);
     expect(host.querySelectorAll("[data-task-row]")).toHaveLength(2);
+    await act(async () => host.querySelector<HTMLButtonElement>("[data-model-compare-row=model-alpha]")!.click());
+    expect(host.textContent).toContain("1 个任务共返工 3 次");
     const input = host.querySelector<HTMLInputElement>('input[type="search"]')!;
     await act(async () => {
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "no match");
       input.dispatchEvent(new Event("input", { bubbles: true }));
     });
     expect(host.querySelector("[data-task-row]")).toBeNull();
+    expect(host.textContent).not.toContain("1 个任务共返工 3 次");
     await act(async () => host.querySelector<HTMLButtonElement>('[data-ui-placement$=".reset"]')!.click());
+    await change("order", "time");
+    await act(async () => root.render(<TaskOutcomesSection range={0} />));
+    await vi.waitFor(() => expect(host.querySelectorAll("[data-task-row]")).toHaveLength(3));
+    for (const suffix of ["sort", "order"]) {
+      expect(host.querySelector<HTMLSelectElement>(`select[data-ui-placement$=".${suffix}"]`)?.value).toBe("net");
+    }
     await act(async () => host.querySelector<HTMLButtonElement>("[data-task-row=t_a2]")!.click());
     expect(document.querySelector<HTMLAnchorElement>('[role="dialog"] a')?.href).toMatch(/\/todos\/t_a2$/);
   });
@@ -950,6 +959,7 @@ describe("TaskOutcomesSection primary-model comparison", () => {
       // total/cache hint is its own right-aligned line (the 390px "Firs..." truncation fix).
       const statusLine = host.querySelector("[data-task-row=t_a1] .flex.items-baseline.justify-between");
       expect(statusLine).not.toBeNull();
+      expect(host.querySelector("[data-task-row=t_a1] .wrap-anywhere")?.textContent).toBe("t_a1");
       expect(statusLine?.textContent).toContain("首次通过");
       expect(statusLine?.textContent).toContain("100");
       const hintLine = host.querySelector("[data-task-row=t_a1] .truncate.text-right");
