@@ -1162,4 +1162,32 @@ describe("model families", () => {
     expect(glide.style.width).toBe("304px");
     expect(glide.style.height).toBe("36px");
   });
+
+  it("does not repeat the gateway display name in narrow model-first second lines", async () => {
+    const gateway: PanelProvider = {
+      id: "relaygate",
+      name: "RelayGate",
+      engine: "claude",
+      models: [
+        { id: "opus", name: "Opus 5.5", description: "RelayGate", efforts: EFFORTS },
+        { id: "haiku", name: "DeepSeek V4.1 Flash", description: "RelayGate · 1M 上下文", efforts: [] }, // i18n-ignore
+      ],
+    };
+    act(() => {
+      root.render(
+        <ModelPanel
+          anchor={anchor}
+          onClose={vi.fn()}
+          providers={[gateway]}
+          state={{ current: null, recommended: [] }}
+          scope="assistant"
+          initialView="models"
+          onPick={vi.fn(async () => true)}
+        />,
+      );
+    });
+    await flush();
+    expect(row("Opus 5.5").querySelector("[data-row-description]")?.textContent).toBe("RelayGate");
+    expect(row("DeepSeek V4.1 Flash").querySelector("[data-row-description]")?.textContent).toBe("RelayGate · 1M 上下文"); // i18n-ignore
+  });
 });

@@ -308,6 +308,19 @@ public final class UIPlacementReader {
         }
     }
 
+    /// Active read-only timeline policy for this client's scope under contract §2.3: requires `ui_placements_timeline_v2`,
+    /// `layout.timeline.adopted == true`, and history-side `fold_classes` support (`assistant_timeline_v1`).
+    public func activeTimelinePolicy(historySupportsFoldClasses: Bool) -> UIPlacementTimelinePolicy? {
+        guard hasCurrentProjection else { return nil }
+        return UIPlacementTimelinePolicy.active(
+            hasTimelineV2: timelineV2Supported,
+            timelineAdopted: timelineAdopted,
+            historySupportsFoldClasses: historySupportsFoldClasses,
+            effective: effectiveTimeline,
+            scope: scope
+        )
+    }
+
     @discardableResult
     public func hello(_ hello: UIPlacementHello, privateManager: UIPlacementManagerID? = nil,
                       write: Write? = nil, read: @escaping Read) -> Task<Void, Never>? {

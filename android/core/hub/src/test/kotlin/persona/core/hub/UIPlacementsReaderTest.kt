@@ -1098,6 +1098,34 @@ class UIPlacementsReaderTest {
         assertNoRequests()
     }
 
+    @Test fun resolvedQueryIsNegotiatedOnlyOnPublicGetWithEntryPresentation() = withHub(
+        presentation = true,
+        extraFeatures = listOf("ui_placements_resolved_v1"),
+    ) {
+        val getQuery = "?view=ui_placements_entry_presentation_v1&resolved=android"
+        val patchQuery = "?view=ui_placements_entry_presentation_v1"
+        request("GET", getQuery)
+        val initial = ready()
+        assertTrue(initial.resolvedSupported)
+
+        patchReply.set(receipt("saved"))
+        getReply.set(MockResponse().setBody(body(owner, "saved")))
+        assertEquals(UIPlacementEditResult.Saved, reader.edit(initial, visibilityEdit()))
+        request("PATCH", patchQuery)
+        request("GET", getQuery)
+        assertTrue(ready().resolvedSupported)
+        assertNoRequests()
+    }
+
+    @Test fun resolvedFeatureWithoutEntryPresentationDoesNotSendResolvedParam() = withHub(
+        presentation = false,
+        extraFeatures = listOf("ui_placements_resolved_v1"),
+    ) {
+        request("GET")
+        assertEquals(false, ready().resolvedSupported)
+        assertNoRequests()
+    }
+
     @Test fun publicTimelineV2NegotiatesTimelineQueryAndMarksSnapshot() = withHub(
         presentation = true,
         extraFeatures = listOf("ui_placements_timeline_v2"),

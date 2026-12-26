@@ -362,24 +362,6 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 		policy = ""
 	}
 	role, roleKnown := runtimeSupervisionRole(ctx)
-	// Only the policy's wording changed for the role the runtime already runs (a hub upgrade revised the prose): as a
-	// Claude process's sameRoleRevision (assistant.go), the message goes in on the policy the runtime runs, and the new
-	// wording goes with the first message once it is idle. A changed role still waits for the current work (#29571).
-	revision := supportsPolicy && id != "" && known && roleKnown && prompts.SameRolePolicyRevision(st.SupervisionInstructions, policy, st.SupervisionRole, role)
-	revisionDeferred := false
-	if supportsPolicy && id != "" && known && st.SupervisionInstructions != policy && n.runtimeStatus(h, id) == proto.StatusWorking {
-		if !revision && !(roleKnown && policy != "" && nodeassistant.FirstRegistrationBaseline(st.SupervisionRole, st.SupervisionInstructions)) {
-			n.logf("assistant %s: refused a message: its task follow-up role changed (%q to %q) while the runtime works", short(id), st.SupervisionRole, role)
-			return "", refusal(assistantwire.CodeConversationBusy, i18n.T(i18n.From(ctx), "rpc-errors.assistant_supervision_busy"), nil)
-		}
-		policy, revisionDeferred = st.SupervisionInstructions, true
-		n.logf("assistant %s: %s", short(id), nodeassistant.DeferredPolicyNotice(revision, role))
-	}
-	if !supportsPolicy {
-		style = "" // a runtime without a policy channel has nowhere to keep a card: dropped, never refused
-	} else if id != "" && known && st.StyleInstructions != style && n.runtimeStatus(h, id) == proto.StatusWorking {
-		style = st.StyleInstructions // a new card never refuses a send: it goes with the first message once idle
-	}
 	startedNew := id == ""
 	execMeta, _ := ctx.Value(runtimeCacheExecutionKey{}).(modelExecution)
 	newRO := startedNew && execMeta.EnforceReadonly
@@ -411,13 +393,39 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 	if promptUnsupported {
 		return "", refusal(assistantwire.CodeSystemPromptRuntime, "this runtime does not support custom router system_prompt", nil)
 	}
-	// Fold the effective policy/style/prompt (deferred revisions included) into the execution the warm circuit binds.
+	isAgy := h.agent() == agyAgent
+	main, mainKnown := ctx.Value(runtimeMainConversationKey{}).(bool)
+	if !mainKnown {
+		main = st.IsMain
+	}
+	main = main && !noOwnerData && origin != originInbox
+	if !supportsPolicy {
+		style = ""
+	}
+	resolvedPolicy := runtimeextras.RuntimeMainPolicy(main && isAgy && supportsPolicy, n.preparedPrompt(cwd).guidedReference, role, policy)
+	effFixed, policy, role, roleKnown, style, customPrompt, prevFixed, prevPolicy, nextOpening := nodeassistant.ResolveRuntimeOpening(
+		startedNew, st.Opening, noOwnerData, cwd, h.agent() != "claude", resolvedPolicy, role, roleKnown, style, customPrompt, st.SupervisionInstructions)
+	// Only the policy's wording changed for the role the runtime already runs (legacy sessions or post-compaction):
+	// deliver on the running policy while working and apply the new text once idle.
+	revision := supportsPolicy && id != "" && known && roleKnown && prompts.SameRolePolicyRevision(prevPolicy, policy, st.SupervisionRole, role)
+	revisionDeferred := false
+	if supportsPolicy && id != "" && known && (prevFixed != effFixed || prevPolicy != policy || st.StyleInstructions != style || st.SystemPrompt != customPrompt) && n.runtimeStatus(h, id) == proto.StatusWorking {
+		if prevPolicy != policy && !revision && !(roleKnown && policy != "" && nodeassistant.FirstRegistrationBaseline(st.SupervisionRole, prevPolicy)) {
+			n.logf("assistant %s: refused a message: its task follow-up role changed (%q to %q) while the runtime works", short(id), st.SupervisionRole, role)
+			return "", refusal(assistantwire.CodeConversationBusy, i18n.T(i18n.From(ctx), "rpc-errors.assistant_supervision_busy"), nil)
+		}
+		if prevPolicy != policy {
+			revisionDeferred = true
+			n.logf("assistant %s: %s", short(id), nodeassistant.DeferredPolicyNotice(revision, role))
+		}
+		effFixed, policy, style, customPrompt, nextOpening = prevFixed, prevPolicy, st.StyleInstructions, st.SystemPrompt, nil
+	}
+	// Fold the effective opening (deferred revisions included) into the execution the warm circuit binds.
 	execMeta.Execution = nodeassistant.EffectiveCacheWarmExecution(execMeta.Execution, policy, style, customPrompt)
-	system := nodeassistant.JoinInstructionRemainderAndPolicy(nodeassistant.JoinInstructionRemainderAndPolicy(policy, style), customPrompt)
-	// A runtime that rotates (caps.supervision_policy_rotates) starts a new native session for this input when the
-	// text it is sent differs from the text the conversation runs on: the runtime compares the same two strings.
+	execMeta.Execution.FixedInstructions = effFixed
+	system := nodeassistant.JoinOpeningSystemLayer(effFixed, policy, style, customPrompt)
 	rotates := runtimePolicyRotates(h.supervisionPolicyRotates(), supportsPolicy && !noOwnerData && id != "" && known, system,
-		nodeassistant.JoinInstructionRemainderAndPolicy(nodeassistant.JoinInstructionRemainderAndPolicy(st.SupervisionInstructions, st.StyleInstructions), st.SystemPrompt))
+		nodeassistant.JoinOpeningSystemLayer(prevFixed, prevPolicy, st.StyleInstructions, st.SystemPrompt))
 	originChanged := !noOwnerData && !startedNew && ((known && assistantOriginToolPolicy(st.Origin) != assistantOriginToolPolicy(origin)) || (!known && origin == originInbox))
 	if originChanged {
 		if status := n.runtimeStatus(h, id); status == proto.StatusWorking || status == proto.StatusBlocked {
@@ -438,7 +446,6 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 	if execMeta.Source.Role == "" && known && st.ModelSource.Role != "" {
 		rtSource = st.ModelSource.Safe()
 	}
-	isAgy := h.agent() == agyAgent
 	localAgy := isAgy && localAgyCompactionRuntime(h)
 	if isAgy {
 		agyCtx, _ := sourceproxy.WithSessionSource(ctx, rtSource, id, newUUID)
@@ -476,12 +483,6 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 	if isAgy && pickedModel != "" && pickedEffort != "" {
 		pickedModel, pickedEffort = n.agyRuntimeModelEffort(launcher, pickedModel, pickedEffort)
 	}
-	main, mainKnown := ctx.Value(runtimeMainConversationKey{}).(bool)
-	if !mainKnown {
-		main = st.IsMain
-	}
-	main = main && !noOwnerData && origin != originInbox
-	system = nodeassistant.JoinInstructionRemainderAndPolicy(nodeassistant.JoinInstructionRemainderAndPolicy(runtimeextras.RuntimeMainPolicy(main && isAgy && supportsPolicy, n.preparedPrompt(cwd).guidedReference, role, policy), style), customPrompt)
 	writeProfile, boundaryErr := n.runtimeWriteBoundary(ctx, h, cwd, main)
 	if boundaryErr != nil {
 		return "", boundaryErr
@@ -728,6 +729,9 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 				st.SupervisionRole = role
 			}
 		}
+		if !noOwnerData && nextOpening != nil {
+			st.Opening = nodeassistant.MergeOpening(st.Opening, nextOpening)
+		}
 	}
 	if remote {
 		st.RemoteAgent = true
@@ -885,13 +889,11 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 		if !public {
 			live, commit = n.turnContext(id, n.assistantContextForCwd(id, cwd, text))
 		}
-		// Antigravity loads .agents/rules on every turn. Other generic runtimes have no verified native
-		// rule-directory contract, so carry the exact split remainder alongside their bounded AGENTS.md.
-		if h.agent() != "agy" {
-			remainder, err := nodeassistant.AssistantInstructionRemainder(cwd, h.agent() != "claude")
-			if err != nil {
-				return "", err
-			}
+		// Runtimes with caps.supervision_policy receive fixed instructions out of band; other runtimes
+		// receive their frozen fixed instructions (or legacy remainder) via turn context.
+		if remainder, err := nodeassistant.RuntimeContextFixed(supportsPolicy, noOwnerData, effFixed, cwd, h.agent() != "claude"); err != nil {
+			return "", err
+		} else if remainder != "" {
 			live = nodeassistant.JoinInstructionRemainderAndPolicy(prompts.RenderRuntimeInstructionRemainder(remainder), live)
 		}
 		if !noOwnerData && st.AwaitingFirstMessage {
@@ -1036,10 +1038,9 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 	finishAgy := n.runtimes.agyWorkBegin(h, "session.send", id)
 	err := telemetry.NodeSendOf(ctx).Runtime(&said, func() error { return h.peer.Call(cctx, "session.send", params, &said) })
 	if err != nil && revision && !revisionDeferred && supportsPolicy && !noOwnerData && rpcCode(err) == assistantwire.CodeConversationBusy {
-		// The runtime still works although its row did not say so (it refuses a policy change until its turn ends, and
-		// nothing was typed): the message goes in on the policy and card it runs, as above.
-		policy, style, customPrompt, revisionDeferred = st.SupervisionInstructions, st.StyleInstructions, st.SystemPrompt, true
-		params["supervision_instructions"] = nodeassistant.JoinInstructionRemainderAndPolicy(nodeassistant.JoinInstructionRemainderAndPolicy(runtimeextras.RuntimeMainPolicy(main && isAgy, n.preparedPrompt(cwd).guidedReference, role, policy), style), customPrompt)
+		// The runtime still works although its row did not say so: send on the running policy without advancing opening.
+		policy, style, customPrompt, revisionDeferred, nextOpening = prevPolicy, st.StyleInstructions, st.SystemPrompt, true, nil
+		params["supervision_instructions"] = nodeassistant.JoinOpeningSystemLayer(prevFixed, policy, style, customPrompt)
 		n.logf("assistant %s: the runtime refused a revised supervision policy text for the same role (%s) while it works: sent again on the current text", short(id), role)
 		if cerr := checkAssistantSendRO(requestedSendMode); cerr != nil {
 			finishAgy(cerr, false)
@@ -1187,9 +1188,13 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 	if !compactCommand && !queued && (st.AwaitingFirstMessage || beforeSend != nil) {
 		n.noteRuntimeWorking(h, id, beforeSend)
 	}
-	if supportsPolicy && (st.SupervisionInstructions != policy || st.StyleInstructions != style || st.SystemPrompt != customPrompt || roleKnown && st.SupervisionRole != role) || router && st.SessionProfile != string(assistantwire.SessionProfileRouter) {
+	openingChanged := !noOwnerData && nextOpening != nil && !st.Opening.Equal(nextOpening)
+	if supportsPolicy && (st.SupervisionInstructions != policy || st.StyleInstructions != style || st.SystemPrompt != customPrompt || roleKnown && st.SupervisionRole != role) || router && st.SessionProfile != string(assistantwire.SessionProfileRouter) || openingChanged {
 		n.state.update(id, func(cur *sessionState) bool {
 			nodekit.ApplyRuntimePostSendState(supportsPolicy, router, roleKnown, policy, style, customPrompt, role, &cur.SupervisionInstructions, &cur.StyleInstructions, &cur.SystemPrompt, &cur.SupervisionRole, &cur.SessionProfile)
+			if openingChanged && cur.Guest == nil && !cur.Visitor {
+				cur.Opening = nodeassistant.MergeOpening(cur.Opening, nextOpening)
+			}
 			return true
 		})
 	}

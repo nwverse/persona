@@ -29,21 +29,23 @@ type row struct {
 // Tally is the rows that need the owner on one surface, in the order the surface lists them, and the surface's number.
 // The zero Tally is empty, and on no surface.
 type Tally struct {
-	tally []row
-	total RowCount
-	on    Surface
+	tally    []row
+	total    RowCount
+	botHomes RowCount
+	on       Surface
 }
 
-// TallyVisitor is told every row of a tally, then the total.
+// TallyVisitor is told every row of a tally, then the total and how many of the counted rows are bots' open Home Chats.
 type TallyVisitor interface {
 	VisitAgent(agent slot.Slot, why Why, since instant.Instant) // an agent waiting with no card standing for it
 	VisitCard(card slot.Slot, why Why)                          // a card counted by itself, without an agent row
 	VisitAgentByCard(agent, card slot.Slot, why Why)            // an agent its first card that may stand for it stands for
 	VisitCardUnder(card slot.Slot)                              // a further card of the row told just before
 	VisitTotal(total RowCount)
+	VisitBotHomes(botHomes RowCount)
 }
 
-// Accept tells v every row, then the total.
+// Accept tells v every row, then the total and bot Home Chat count.
 func (t Tally) Accept(v TallyVisitor) {
 	for i := range t.tally {
 		r := &t.tally[i]
@@ -59,6 +61,7 @@ func (t Tally) Accept(v TallyVisitor) {
 		}
 	}
 	v.VisitTotal(t.total)
+	v.VisitBotHomes(t.botHomes)
 }
 
 // On says whether the tally is a surface's rows: what renders one surface's rows refuses another's.
@@ -179,6 +182,7 @@ func fleetRows(on Surface, agents []Agent, cards []Card) Tally {
 		}
 	}
 	rows := make([]row, 0, fleetBound(agents, cards))
+	botHomes := 0
 	for i := range cards {
 		c := &cards[i]
 		if c.standing == CardStandingDisplayCopy() {
@@ -190,6 +194,9 @@ func fleetRows(on Surface, agents []Agent, cards []Card) Tally {
 				return
 			}
 			markAll(on, agents, marks, ref, markAsked)
+			if agents[j].role == RoleBotHome() {
+				botHomes++
+			}
 			rows = append(rows, row{kind: agentByCardRow(), agent: agents[j].at, card: c.at, why: fleetWhy(on, agents[j], marks[j])})
 		}, func() {})
 	}
@@ -200,10 +207,13 @@ func fleetRows(on Surface, agents []Agent, cards []Card) Tally {
 			m = marks[i]
 		}
 		if a.Counts(on) && a.waitsInItsTerminal() && !m.has(markAsked) && !m.supervisedOnly() {
+			if a.role == RoleBotHome() {
+				botHomes++
+			}
 			rows = append(rows, row{kind: agentRow(), agent: a.at, why: fleetWhy(on, *a, m), since: a.waitingSince()})
 		}
 	}
-	return Tally{tally: rows, total: RowCount{rowCount: len(rows)}}
+	return Tally{tally: rows, total: RowCount{rowCount: len(rows)}, botHomes: RowCount{rowCount: botHomes}}
 }
 
 // fleetBound is the most rows fleetRows can make: one per card with an asker and one per agent the hub says waits.
@@ -350,11 +360,14 @@ func badgeRows(agents []Agent, cards []Card) Tally {
 	}
 	slices.SortStableFunc(rows, func(x, y int) int { return compareInstants(since[x], since[y]) })
 	out := make([]row, 0, len(cards)+len(rows))
-	counted := 0
+	counted, botHomes := 0, 0
 	for _, g := range rows {
 		why := badgeWhy(agents, agentOf[g], own[g])
 		if why.Counted() {
 			counted++
+			if agentOf[g] >= 0 && agents[agentOf[g]].role == RoleBotHome() {
+				botHomes++
+			}
 		}
 		switch {
 		case agentOf[g] < 0:
@@ -368,7 +381,7 @@ func badgeRows(agents []Agent, cards []Card) Tally {
 			}
 		}
 	}
-	return Tally{tally: out, total: RowCount{rowCount: counted}}
+	return Tally{tally: out, total: RowCount{rowCount: counted}, botHomes: RowCount{rowCount: botHomes}}
 }
 
 // compareInstants orders two instants, an unknown one first.

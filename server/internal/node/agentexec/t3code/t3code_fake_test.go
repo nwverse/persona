@@ -296,6 +296,11 @@ type fakeT3Code struct {
 	updates  []string          // "<mcp|full> <thread> <action> [<title>]" of each t3_thread_update
 	started  map[string]string // thread -> the runtime mode it was launched in, for threads not listed yet
 
+	// Linked worktrees (t3codebridge_worktree.go).
+	projects            []map[string]any // what t3_project_list answers (default demo projects when nil)
+	noWorkspaceStrategy bool             // t3_thread_launch omits workspaceStrategy (an older T3 Code server)
+	workspaceStrategies []string         // "<how> <project> <type> <worktreePath>" of each t3_thread_launch with workspaceStrategy
+
 	// Queued messages (t3codebridge_queue.go): each thread's queue in T3 Code's send order, and the cancels, sends and
 	// interrupts in the order T3 Code got them ("cancel <how> <thread> <run>", "send <thread> <text>",
 	// "interrupt <thread> stop|turn").
@@ -562,9 +567,20 @@ func (f *fakeT3Code) serve(w http.ResponseWriter, r *http.Request) {
 	switch msg.Params.Name {
 	case "t3_project_list":
 		f.mu.Lock()
-		projects := []map[string]any{
-			{"id": "proj-1", "title": "Demo App", "workspaceRoot": "/code/demo", "defaultModelSelection": f.defaultOf("proj-1")},
-			{"id": "proj-2", "title": "Demo App Docs", "workspaceRoot": "/code/demo/docs", "defaultModelSelection": f.defaultOf("proj-2")},
+		var projects []map[string]any
+		if f.projects != nil {
+			projects = make([]map[string]any, len(f.projects))
+			for i, p := range f.projects {
+				projects[i] = maps.Clone(p)
+				if _, has := projects[i]["defaultModelSelection"]; !has {
+					projects[i]["defaultModelSelection"] = f.defaultOf(fmt.Sprint(p["id"]))
+				}
+			}
+		} else {
+			projects = []map[string]any{
+				{"id": "proj-1", "title": "Demo App", "workspaceRoot": "/code/demo", "defaultModelSelection": f.defaultOf("proj-1")},
+				{"id": "proj-2", "title": "Demo App Docs", "workspaceRoot": "/code/demo/docs", "defaultModelSelection": f.defaultOf("proj-2")},
+			}
 		}
 		f.mu.Unlock()
 		writeT3Tool(w, msg.ID, map[string]any{"projects": projects, "nextCursor": nil})
@@ -810,6 +826,16 @@ func (f *fakeT3Code) pictureTool(w http.ResponseWriter, id json.RawMessage, tool
 			writeT3Failure(w, id, "invalid_request", "Unknown argument generateTitle.")
 			return
 		}
+		if wsRaw, hasWS := args["workspaceStrategy"]; hasWS {
+			if f.noWorkspaceStrategy {
+				writeT3Failure(w, id, "invalid_request", "Unknown argument workspaceStrategy.")
+				return
+			}
+			ws, _ := wsRaw.(map[string]any)
+			f.workspaceStrategies = append(f.workspaceStrategies, strings.Join([]string{
+				how, fmt.Sprint(args["projectId"]), fmt.Sprint(ws["type"]), fmt.Sprint(ws["worktreePath"]),
+			}, " "))
+		}
 		f.titles = append(f.titles, strings.Join(slices.DeleteFunc([]string{how, fmt.Sprint(args["title"]),
 			map[bool]string{true: "generate"}[args["generateTitle"] == true]}, func(s string) bool { return s == "" }), " "))
 		f.launchedIn(t3codeFakeLaunched, mode)
@@ -987,15 +1013,19 @@ func writeT3Failure(w http.ResponseWriter, id json.RawMessage, code, message str
 }
 
 // toolList answers tools/list: the tools the bridge reads the arguments of, t3_thread_launch's with generateTitle unless
-// the server is older (namesNot).
+// the server is older (namesNot), and workspaceStrategy unless noWorkspaceStrategy is set.
 func (f *fakeT3Code) toolList(w http.ResponseWriter, id json.RawMessage) {
 	f.mu.Lock()
 	names := !f.namesNot
+	workspace := !f.noWorkspaceStrategy
 	f.mu.Unlock()
 	launch := map[string]any{"projectId": map[string]any{"type": "string"}, "title": map[string]any{"type": "string"},
 		"message": map[string]any{"type": "string"}}
 	if names {
 		launch["generateTitle"] = map[string]any{"type": "boolean"}
+	}
+	if workspace {
+		launch["workspaceStrategy"] = map[string]any{"type": "object"}
 	}
 	writeT3Result(w, id, map[string]any{"tools": []map[string]any{
 		{"name": "t3_thread_list", "inputSchema": map[string]any{"type": "object", "properties": map[string]any{}}},

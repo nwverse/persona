@@ -85,6 +85,12 @@ final class HubLink: Identifiable {
         uiPlacements.recommendationChanged()
     }
 
+    /// Active read-only timeline policy for this hub's public layout owner under contract §2.3.
+    func activeTimelinePolicy(historySupportsFoldClasses: Bool) -> UIPlacementTimelinePolicy? {
+        guard placementsCredential == config.token else { return nil }
+        return uiPlacements.activeTimelinePolicy(historySupportsFoldClasses: historySupportsFoldClasses)
+    }
+
     func uiPlacementProjection(in region: UIPlacementRegionID) -> UIPlacementProjection? {
         guard placementsCredential == config.token else { return nil }
         return uiPlacements.currentProjection(in: region)

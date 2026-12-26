@@ -86,12 +86,14 @@ export interface NewAgentModelProps {
   onHelp: (launcher: string) => void;
   /** "Configure models": the dialog closes, Settings › Model providers opens. */
   onConfigure: () => void;
+  /** The form says why the start is blocked: the pill doesn't warn of the list that can't be read for the same reason. */
+  quiet?: boolean;
   /** Called when the anchored ModelPanel opens or closes so the host modal can avoid mid-interaction layout shifts. */
   onOpenChange?: (open: boolean) => void;
 }
 
 export function NewAgentModel(props: NewAgentModelProps) {
-  const { mid, host, startHost, launchers, ready, onRetry, choice, runs, expected, configured, fallback, ultracodeOn, onOpenChange } = props;
+  const { mid, host, startHost, launchers, ready, onRetry, choice, runs, expected, configured, fallback, ultracodeOn, quiet, onOpenChange } = props;
   const [anchor, setAnchor] = useState<HTMLElement | null>(null);
   const button = useRef<HTMLButtonElement>(null);
   const close = useCallback(() => setAnchor(null), []);
@@ -121,7 +123,7 @@ export function NewAgentModel(props: NewAgentModelProps) {
         buttonRef={button}
         current={onRetry ? { ...pill, model: undefined } : pill}
         loading={!onRetry && (pill.loading || !ready)}
-        failed={Boolean(onRetry) || pill.failed}
+        failed={Boolean(onRetry) || pill.failed && !quiet}
         open={Boolean(anchor)}
         disabled={!ready && !onRetry}
         onOpen={onRetry ? () => onRetry() : (el) => setAnchor((a) => (a ? null : el))}

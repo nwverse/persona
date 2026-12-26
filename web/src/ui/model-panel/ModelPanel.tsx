@@ -868,7 +868,11 @@ export function ModelPanel({ effortFocus, anchor, onClose, providers, state, sco
     if (modelFirst && !columns && row.kind === "model") {
       const q = isAgyAccount(row.provider.id) ? undefined : weeklyQuota(quotas?.[row.provider.id]);
       const via = q ? `${name} · ${q.remaining}%` : name;
-      return { text: row.model.description ? `${via} · ${row.model.description}` : via };
+      const detail = row.model.description
+        ?.split(/\s*·\s*/)
+        .filter((part) => part.trim().toLowerCase() !== name.trim().toLowerCase())
+        .join(" · ");
+      return { text: detail ? `${via} · ${detail}` : via };
     }
     if (row.kind === "model" && row.model.providerDefault && row.model.description) {
       return { text: searching ? `${name} · ${row.model.description}` : row.model.description };
