@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // slowRepoHub has a computer that takes a while for each answer.
@@ -30,6 +31,7 @@ type slowRepoHub struct {
 type folders struct {
 	repos bool   // every folder is a repository
 	link  string // where /work/link leads; "": there is no such folder
+	mute  bool   // it does not say where a folder is, nor in which repository
 }
 
 func (h *slowRepoHub) DeviceCall(ctx context.Context, call assistant.DeviceCall) (json.RawMessage, error) {
@@ -40,8 +42,12 @@ func (h *slowRepoHub) DeviceCall(ctx context.Context, call assistant.DeviceCall)
 	h.asked = append(h.asked, call.Method)
 	now := h.folders
 	h.lock.Unlock()
+	after := time.After(h.after)
+	if now.mute && (call.Method == "worktree.status" || call.Method == "workspace.resolve") {
+		after = nil
+	}
 	select {
-	case <-time.After(h.after):
+	case <-after:
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
@@ -55,7 +61,10 @@ func (h *slowRepoHub) DeviceCall(ctx context.Context, call assistant.DeviceCall)
 		}
 		return json.Marshal(proto.WorktreeStatus{Path: real(in.Cwd), Branch: "main"})
 	case "workspace.resolve":
-		return json.Marshal(proto.Workspace{Cwd: real(in.Path), Available: real(in.Path) != ""})
+		if real(in.Path) == "" {
+			return nil, &rpc.Error{Message: "resolve workspace directory: lstat /work/link: no such file or directory"} // as a node says it
+		}
+		return json.Marshal(proto.Workspace{Cwd: real(in.Path), Available: true})
 	case assistant.DeviceWorktreePrepare:
 		return json.Marshal(proto.WorktreePrepare{Path: "/work/trees"})
 	case assistant.DeviceSessionStart:
@@ -214,5 +223,14 @@ func TestStartSeesAChangedFolder(t *testing.T) {
 		c.hub.become(repo)
 		c.look() // at the first look: that it was gone is not kept
 		c.start(http.StatusOK)
+	})
+	t.Run("a computer that does not say", func(t *testing.T) {
+		t.Parallel()
+		c := newSlowCard(t, "", repo, 0, chosen())
+		c.look()
+		silent := repo
+		silent.mute = true
+		c.hub.become(silent)
+		c.start(http.StatusOK) // it goes by what it said a moment ago
 	})
 }

@@ -36,7 +36,7 @@ func (a *Again) In(ctx context.Context) context.Context {
 
 // AskAgain has ask find out, once for each what, whether a kept answer from since that the check with ctx goes by has
 // changed. It does not wait for that. Nothing is asked when the answer came after the start began, in any other check, or
-// outside one. Without an answer the kept one stands.
+// outside one. ask says what an error means: a computer that did not answer in time has changed nothing.
 func AskAgain(ctx context.Context, what string, since time.Time, ask func(start context.Context) (changed bool, err error)) {
 	a, _ := ctx.Value(againKey{}).(*Again)
 	if a == nil || !since.Before(a.began) {

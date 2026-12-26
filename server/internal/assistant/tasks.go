@@ -1258,14 +1258,14 @@ func taskFolder[T any](ctx context.Context, s *Service, cache *platform.AnswerCa
 			start, cancel := context.WithTimeout(start, repoLookup)
 			defer cancel()
 			now, err := ask(start)
-			if err != nil || same(used, now) {
-				return false, err
+			if err != nil && (start.Err() != nil || errors.Is(err, context.DeadlineExceeded)) || err == nil && same(used, now) {
+				return false, err // it did not say in time, or says the same
 			}
 			cache.Drop(key)
-			if platform.Forget(ctx, machine, method, params); good(now) {
+			if platform.Forget(ctx, machine, method, params); err == nil && good(now) {
 				platform.Renew(ctx, machine, method, params, now)
 			}
-			return true, nil
+			return true, err // a folder that is gone is an error
 		})
 	}
 	return used, err
