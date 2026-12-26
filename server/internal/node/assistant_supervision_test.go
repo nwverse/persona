@@ -180,7 +180,13 @@ func TestAssistantSupervisionStartupResumeIsolation(t *testing.T) {
 	if f.proc(id) != first {
 		t.Fatal("new event data needlessly restarted the process")
 	}
-	// A role change must not kill active work or send on the old policy; the idle retry applies it before delivery.
+	// Before compaction, a frozen conversation keeps its opening policy without restarting or refusing.
+	send(id, "Frozen before compaction", "")
+	if f.proc(id) != first || f.proc(id).model.SupervisionInstructions != policy {
+		t.Fatal("frozen conversation altered or restarted supervision policy before compaction")
+	}
+	// After compaction, a role change must not kill active work or send on the old policy; the idle retry applies it before delivery.
+	f.n.contextCompacted(id)
 	first.mu.Lock()
 	first.busy = true
 	first.mu.Unlock()
@@ -211,6 +217,7 @@ func TestAssistantSupervisionStartupResumeIsolation(t *testing.T) {
 	}
 	checkStartup(id, "", true)
 	clearStartup()
+	f.n.contextCompacted(id)
 	send(id, "Role granted again", policy)
 	if f.proc(id) == ordinary {
 		t.Fatal("granting the role did not restart")
@@ -251,6 +258,8 @@ func TestAssistantSupervisionFirstIdentityRegistrationWhileActive(t *testing.T) 
 	}
 	f.idle(t, id)
 	first := f.proc(id)
+	// Simulate a legacy pre-freeze conversation (no OpeningRecord yet) registering its first identity while active.
+	f.n.state.update(id, func(v *sessionState) bool { v.Opening = nil; return true })
 	first.mu.Lock()
 	first.busy = true
 	first.mu.Unlock()
@@ -402,11 +411,20 @@ func TestAssistantSupervisionStoppedCompactionRefreshesRole(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.idle(t, id)
+	// During cold /compact itself, the frozen policy is preserved; after compaction completes, the next send adopts the refreshed role.
+	if f.proc(id).model.SupervisionInstructions != ex.SupervisionInstructions {
+		t.Fatal("cold compaction altered frozen policy before compaction finished")
+	}
+	f.n.contextCompacted(id)
+	if _, err := f.n.assistantSend(ctx, id, cwd, "claude", "After compaction", nil, "", "", modelExecution{SupervisionResolved: true}); err != nil {
+		t.Fatal(err)
+	}
+	f.idle(t, id)
 	if f.proc(id).model.SupervisionInstructions != "" {
-		t.Fatal("stopped compaction resumed with a revoked supervisor role")
+		t.Fatal("post-compaction send kept a revoked supervisor role")
 	}
 	if st, _ := f.n.state.get(id); st.SupervisionInstructions != "" {
-		t.Fatal("compaction did not persist the refreshed role")
+		t.Fatal("post-compaction send did not persist the refreshed role")
 	}
 }
 
@@ -551,7 +569,8 @@ func TestSupervisionCapableRuntimePolicyLifecycleAndFailClosed(t *testing.T) {
 	if st, ok := n.state.get(sid); !ok || st.SupervisionInstructions != policy {
 		t.Fatalf("persisted supervision policy = %q (ok=%v)", st.SupervisionInstructions, ok)
 	}
-	// While busy, a role change (revoking policy) is refused as busy without calling session.send or mutating state.
+	// After compaction, while busy, a role change (revoking policy) is refused as busy without calling session.send or mutating state.
+	n.contextCompacted(sid)
 	_ = host.peer.Notify("runtime.sessions", map[string]any{"sessions": []map[string]any{
 		{"session_id": sid, "cwd": dir, "status": "working"},
 	}})
@@ -604,7 +623,8 @@ func TestSupervisionCapableRuntimePolicyLifecycleAndFailClosed(t *testing.T) {
 		{"session_id": sid, "cwd": dir, "status": "idle"},
 	}})
 	waitFor(t, "session idle after the ordinary turn", func() bool { return listed(t, n)[sid].Status == "idle" })
-	// If the runtime fails closed applying policy, the node propagates assistant_supervision_runtime and keeps prior state.
+	// If the runtime fails closed applying policy after compaction, the node propagates assistant_supervision_runtime and keeps prior state.
+	n.contextCompacted(sid)
 	failSend = &rpc.Error{Code: "assistant_supervision_runtime", Message: "policy write failed"}
 	if _, err := nodeCall(t, n, "assistant.send", map[string]any{
 		"session_id":               sid,
@@ -756,11 +776,13 @@ func TestAssistantSupervisionNativeCodexStartupResume(t *testing.T) {
 		t.Fatal("ordinary native Codex chat inherited its neighbor's role")
 	}
 	writeOfflineAssistantHeader(t, n.home, id, cwd, nil)
+	n.contextCompacted(id)
 	send(id, "")
 	demoted := proc(id)
 	if demoted == first || demoted.model.SupervisionInstructions != "" {
 		t.Fatal("native Codex did not resume without the revoked policy")
 	}
+	n.contextCompacted(id)
 	send(id, policy)
 	if proc(id) == demoted || proc(id).model.SupervisionInstructions != policy {
 		t.Fatal("native Codex did not resume with its granted policy")
@@ -881,6 +903,7 @@ func TestAssistantSupervisionNativeCodexRoleChangeWithBackgroundTerminals(t *tes
 		})
 		first := procOf(node, id)
 		writeOfflineAssistantHeader(t, node.home, id, cwd, nil)
+		node.contextCompacted(id)
 		if _, err := nodeCall(t, node, "session.send", map[string]any{
 			"session_id": id, "launcher": "codex", "cwd": cwd,
 			"text": "promoted to direction leader", "supervision_instructions": policy,
@@ -967,6 +990,7 @@ func TestAssistantSupervisionNativeCodexRoleChangeWithBackgroundTerminals(t *tes
 		first.cx.mu.Lock()
 		first.cx.asks["pending-phone-question"] = func() {}
 		first.cx.mu.Unlock()
+		node.contextCompacted(id)
 		assertSupervisionBusy(roleSend())
 		if procOf(node, id) != first || first.stopped.Load() {
 			t.Fatal("pending question allowed a role change to stop the process")
@@ -1022,6 +1046,7 @@ func TestAssistantSupervisionNativeCodexRoleChangeWithBackgroundTerminals(t *tes
 		first.mu.Lock()
 		first.tasks = []string{"stale task"}
 		first.mu.Unlock()
+		node.contextCompacted(id)
 		if _, err := nodeCall(t, node, "assistant.send", map[string]any{
 			"session_id": id, "launcher": "codex", "cwd": cwd,
 			"text": "promoted after stale task", "supervision_instructions": policy,
@@ -1068,6 +1093,7 @@ func TestAssistantSupervisionNativeCodexRoleChangeWithBackgroundTerminals(t *tes
 		})
 		first := procOf(node, id)
 		writeOfflineAssistantHeader(t, node.home, id, cwd, nil)
+		node.contextCompacted(id)
 		// Active turn must still return busy and keep the running process intact.
 		first.mu.Lock()
 		first.busy = true
@@ -1157,6 +1183,7 @@ func TestAssistantSupervisionNativeCodexRoleChangeWithBackgroundTerminals(t *tes
 		if !node.categoriesStale(first, cwd) {
 			t.Fatal("expected stricter stale categories before role change")
 		}
+		node.contextCompacted(id)
 		if _, err := nodeCall(t, node, "session.send", map[string]any{
 			"session_id": id, "launcher": "codex", "cwd": cwd,
 			"text": "promoted with updated categories", "supervision_instructions": policy,
@@ -1282,6 +1309,7 @@ func TestAssistantSupervisionNativeCodexRoleChangeWithBackgroundTerminals(t *tes
 		}
 		fh.mu.Unlock()
 		defer close(answerBlock)
+		node.contextCompacted(id)
 		_, err = nodeCall(t, node, "session.send", map[string]any{
 			"session_id": id, "launcher": "codex", "cwd": cwd,
 			"text": "promoted while a phone question is pending", "supervision_instructions": policy,
@@ -1355,6 +1383,7 @@ func TestAssistantSupervisionNativeCodexRoleChangeWithBackgroundTerminals(t *tes
 					defer node.mu.Unlock()
 					return node.modes[id].Mode
 				}
+				node.contextCompacted(id)
 				params = map[string]any{"session_id": id, "launcher": "codex", "cwd": cwd, "text": "promoted", "supervision_instructions": policy}
 				maps.Copy(params, c.send)
 				_, err = nodeCall(t, node, "assistant.send", params)

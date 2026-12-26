@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/compaction/discussion"
 	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -111,6 +112,7 @@ type sessionState struct {
 	StyleInstructions       string                        `json:"style_instructions,omitempty"`    // the tone card it runs with; never a guest's
 	SessionProfile          string                        `json:"session_profile,omitempty"`       // manager-attested session profile ("router")
 	SystemPrompt            string                        `json:"system_prompt,omitempty"`         // manager-attested router custom prompt; never a guest's
+	Opening                 *nodeassistant.OpeningRecord  `json:"opening_freeze,omitempty"`        // frozen per-conversation opening record; never a guest's or visitor's
 	RouterPreassignedID     string                        `json:"router_preassigned_id,omitempty"` // preassigned router session id when runtime chose a different final id
 	StartedAt               time.Time                     `json:"started_at"`
 	ExternalResume          bool                          `json:"external_resume,omitempty"`
@@ -420,6 +422,11 @@ func (v *sessionState) keepLaunchMetadata(previous sessionState) {
 		v.ContentTaint = proto.MergeContentTaint(v.ContentTaint, previous.ContentTaint)
 	}
 	v.BoundaryConstraints = proto.MergeBoundaryConstraints(v.BoundaryConstraints, previous.BoundaryConstraints)
+	if v.Guest == nil && !v.Visitor {
+		v.Opening = nodeassistant.MergeOpening(previous.Opening, v.Opening)
+	} else {
+		v.Opening = nil
+	}
 	nodekit.PreserveRouterState(&v.SessionProfile, &v.SystemPrompt, &v.RouterPreassignedID, &v.StartOpID, previous.SessionProfile, previous.SystemPrompt, previous.RouterPreassignedID, previous.StartOpID)
 }
 

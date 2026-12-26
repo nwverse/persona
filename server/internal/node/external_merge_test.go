@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -380,7 +381,7 @@ func TestExternalMergePinComparesEveryEffectivePolicyField(t *testing.T) {
 }
 
 func TestExternalMergeRequiredRestartUsesCurrentRevision(t *testing.T) {
-	for _, reason := range []string{"instructions", "permissions", "tools"} {
+	for _, reason := range []string{"compaction_refresh", "permissions", "tools"} {
 		t.Run(reason, func(t *testing.T) {
 			f, launcher, execution, update := externalAssistantFixture(t)
 			execution.ConfigDir = t.TempDir()
@@ -394,10 +395,11 @@ func TestExternalMergeRequiredRestartUsesCurrentRevision(t *testing.T) {
 			f.n.external.launchers(t.Context(), true)
 			params := externalMergeParams(launcher, execution, "continue with current connection settings")
 			switch reason {
-			case "instructions":
-				if err := os.WriteFile(filepath.Join(cwd, "CLAUDE.md"), []byte("Use the updated conversation instructions.\n"), 0o600); err != nil {
+			case "compaction_refresh":
+				if err := nodeassistant.WriteAssistantInstructionFiles(cwd, "Use the updated conversation instructions.\n", ""); err != nil {
 					t.Fatal(err)
 				}
+				f.n.contextCompacted(id)
 			case "permissions":
 				params["permission_mode"] = proto.ModeBypass
 			case "tools":

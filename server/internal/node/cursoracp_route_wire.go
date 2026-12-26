@@ -362,6 +362,9 @@ func (n *Node) assistantSendCursorACP(ctx context.Context, h *runtimeConn, id, c
 		}
 	}
 	startedNew := false
+	fixed, _ := nodeassistant.ReadPreparedInstructions(cwd, true)
+	effOpening, nextOpening, _ := nodeassistant.ResolveExecutionOpening(id != "", st.Opening, false, nodeassistant.NewOpeningInputs(fixed, "", "", "", ""))
+	effFixed, _, _, _, _ := effOpening.Parts()
 	if id == "" {
 		startParams := map[string]any{"cwd": cwd, "assistant_bind_self": true}
 		if mode != "" {
@@ -382,7 +385,7 @@ func (n *Node) assistantSendCursorACP(ctx context.Context, h *runtimeConn, id, c
 		}
 		startedNew = true
 		defer n.execution().Writes().Take(id)()
-		st = sessionState{Launcher: cmp.Or(launcher, cursorAgent), Cwd: cwd, Model: model, ModelEffort: eff, ModelSource: execution.Source, AppMode: mode, AppModeExplicit: callerModeExplicit, IsMain: isMain, RuntimeAssistant: true, Origin: origin, OriginKnown: originKnown, AwaitingFirstMessage: true, FollowsSetting: execution.FollowsSetting}
+		st = sessionState{Launcher: cmp.Or(launcher, cursorAgent), Cwd: cwd, Model: model, ModelEffort: eff, ModelSource: execution.Source, AppMode: mode, AppModeExplicit: callerModeExplicit, IsMain: isMain, RuntimeAssistant: true, Origin: origin, OriginKnown: originKnown, AwaitingFirstMessage: true, FollowsSetting: execution.FollowsSetting, Opening: nextOpening}
 		if n.state != nil {
 			n.state.put(id, st)
 		}
@@ -397,7 +400,7 @@ func (n *Node) assistantSendCursorACP(ctx context.Context, h *runtimeConn, id, c
 	if !execution.Public {
 		live, commit = n.turnContext(id, n.assistantContextForCwd(id, cwd, text))
 	}
-	remainder, err := nodeassistant.AssistantInstructionRemainder(cwd, true)
+	remainder, err := nodeassistant.RuntimeContextFixed(false, false, effFixed, cwd, true)
 	if err != nil {
 		return "", err
 	}
@@ -424,6 +427,9 @@ func (n *Node) assistantSendCursorACP(ctx context.Context, h *runtimeConn, id, c
 	if n.state != nil {
 		n.state.update(id, func(v *sessionState) bool {
 			v.RuntimeAssistant, v.Launcher, v.Cwd, v.AwaitingFirstMessage = true, cmp.Or(v.Launcher, launcher, cursorAgent), cmp.Or(v.Cwd, cwd), false
+			if nextOpening != nil {
+				v.Opening = nodeassistant.MergeOpening(v.Opening, nextOpening)
+			}
 			if isMain {
 				v.IsMain = true
 			}

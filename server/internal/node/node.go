@@ -4495,11 +4495,9 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			if err != nil {
 				return nil, err
 			}
-			md := []byte(nodeassistant.SpaceInstructions(a.ClaudeMD, spaceMD))
-			for _, name := range []string{"CLAUDE.md", "AGENTS.md"} {
-				if err := nodeassistant.WriteIfChanged(filepath.Join(dir, name), md); err != nil {
-					return nil, err
-				}
+			md := nodeassistant.SpaceInstructions(a.ClaudeMD, spaceMD)
+			if err := nodeassistant.WriteAssistantInstructionFiles(dir, md, md); err != nil {
+				return nil, err
 			}
 			return map[string]any{"cwd": dir, "plugin_skills_need": need, "space_md_digest": spacedocadapt.Read(spaceMD).Digest}, nil
 		}

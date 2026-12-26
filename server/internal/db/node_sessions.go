@@ -176,6 +176,10 @@ type NodeSession struct {
 	PendingRewindCut     json.RawMessage `json:"pending_rewind_cut,omitempty"`
 	RewindCuts           json.RawMessage `json:"rewind_cuts,omitempty"`
 	RewindHeld           json.RawMessage `json:"rewind_held,omitempty"`
+	// OpeningFreeze holds the conversation's versioned frozen opening record (fixed instructions,
+	// supervision policy, tone card, router prompt). Opaque to storage except for monotonic
+	// (revision, needs_refresh) conflict merging.
+	OpeningFreeze json.RawMessage `json:"opening_freeze,omitempty"`
 }
 
 // startedAtUnknown is the effective unknown-start projection for a state, including the private override set by
@@ -230,7 +234,7 @@ const putNodeSessionSQL = `WITH saved AS (
 				'session_profile', $73::text, 'system_prompt', $74::text, 'router_preassigned_id', $75::text)
 			|| jsonb_build_object('visitor', $76::boolean, 'visitor_process', $77::text, 'boundary_constraints', $78::jsonb)
 			|| jsonb_build_object('pending_rewind_anchor', $79::text, 'pending_rewind_cut_uuid', $80::text, 'pending_rewind_reset', $81::boolean,
-				'pending_rewind_cut', $82::jsonb, 'rewind_cuts', $83::jsonb, 'rewind_held', $84::jsonb), now() FROM saved
+				'pending_rewind_cut', $82::jsonb, 'rewind_cuts', $83::jsonb, 'rewind_held', $84::jsonb, 'opening_freeze', $85::jsonb), now() FROM saved
 		ON CONFLICT (key) DO UPDATE SET value = (CASE
 			WHEN COALESCE((settings.value->>'stop_cause_at')::bigint, 0) > $26
 				OR (COALESCE((settings.value->>'stop_cause_at')::bigint, 0) = $26
@@ -328,6 +332,19 @@ const putNodeSessionSQL = `WITH saved AS (
 					) kept
 				))
 				ELSE '{}'::jsonb END,
+			-- opening_freeze merges monotonically by (revision, needs_refresh): higher revision wins,
+			-- at equal revision needs_refresh=true wins, and an older node omitting it (NULL) keeps existing.
+			|| jsonb_build_object('opening_freeze', CASE
+				WHEN $85::jsonb IS NULL THEN settings.value->'opening_freeze'
+				WHEN settings.value->'opening_freeze' IS NULL THEN $85::jsonb
+				WHEN COALESCE(($85::jsonb->>'revision')::bigint, 0) > COALESCE((settings.value->'opening_freeze'->>'revision')::bigint, 0)
+					THEN $85::jsonb
+				WHEN COALESCE(($85::jsonb->>'revision')::bigint, 0) < COALESCE((settings.value->'opening_freeze'->>'revision')::bigint, 0)
+					THEN settings.value->'opening_freeze'
+				WHEN COALESCE((settings.value->'opening_freeze'->>'needs_refresh')::boolean, false)
+					AND NOT COALESCE(($85::jsonb->>'needs_refresh')::boolean, false)
+					THEN settings.value->'opening_freeze'
+				ELSE $85::jsonb END),
 			updated_at = now()`
 
 func (d *DB) PutNodeSession(ctx context.Context, machine, id string, s NodeSession) error {
@@ -369,6 +386,10 @@ func (d *DB) PutNodeSession(ctx context.Context, machine, id string, s NodeSessi
 	if err != nil {
 		return err
 	}
+	openingFreeze, err := sanitizeSettingJSONB("node_model", jsonOrNil(s.OpeningFreeze))
+	if err != nil {
+		return err
+	}
 	var boundaryConstraints json.RawMessage
 	if s.BoundaryConstraints.Active() {
 		normBC, nerr := s.BoundaryConstraints.Normalize()
@@ -392,7 +413,7 @@ func (d *DB) PutNodeSession(ctx context.Context, machine, id string, s NodeSessi
 		s.FreshFork, s.InheritedTitle, s.TodoCreationID, s.RevokedGuestRoomID, jsonOrNil(s.CodexGoalPause), s.RecoveryPending,
 		s.RecoveryHookPending, s.SegmentRetired, s.SideOf, s.SidePromoted, jsonOrNil(s.MCPPolicy), s.CompactProfile, s.CompactInstructions, s.DiscussionLedger, discussionRevision(s.DiscussionLedger), jsonOrNil(s.PendingModel), s.DesktopSeedRetry, jsonOrNil(contentTaint), s.ReclaimedHerdr && s.Pane == "",
 		s.SessionProfile, s.SystemPrompt, s.RouterPreassignedID, s.Visitor, s.VisitorProcess, jsonOrNil(boundaryConstraints),
-		s.PendingRewindAnchor, s.PendingRewindCutUUID, s.PendingRewindReset, jsonOrNil(s.PendingRewindCut), jsonOrNil(s.RewindCuts), jsonOrNil(rewindHeld))
+		s.PendingRewindAnchor, s.PendingRewindCutUUID, s.PendingRewindReset, jsonOrNil(s.PendingRewindCut), jsonOrNil(s.RewindCuts), jsonOrNil(rewindHeld), jsonOrNil(openingFreeze))
 	return err
 }
 
@@ -507,6 +528,7 @@ type nodeModel struct {
 	PendingRewindCut     json.RawMessage `json:"pending_rewind_cut"`
 	RewindCuts           json.RawMessage `json:"rewind_cuts"`
 	RewindHeld           json.RawMessage `json:"rewind_held"`
+	OpeningFreeze        json.RawMessage `json:"opening_freeze"`
 }
 
 // jsonOrNil is raw, or nil when it holds nothing (empty, or a JSON null).
@@ -581,6 +603,7 @@ func (d *DB) NodeSessions(ctx context.Context, machine string) (map[string]NodeS
 		s.SessionProfile, s.SystemPrompt, s.RouterPreassignedID = m.SessionProfile, m.SystemPrompt, m.RouterPreassignedID
 		s.PendingRewindAnchor, s.PendingRewindCutUUID, s.PendingRewindReset = m.PendingRewindAnchor, m.PendingRewindCutUUID, m.PendingRewindReset
 		s.PendingRewindCut, s.RewindCuts, s.RewindHeld = jsonOrNil(m.PendingRewindCut), jsonOrNil(m.RewindCuts), jsonOrNil(m.RewindHeld)
+		s.OpeningFreeze = jsonOrNil(m.OpeningFreeze)
 		s.StopCause, s.StopCauseAt = m.StopCause, m.StopCauseAt
 		s.RanAt = m.RanAt
 		s.ReclaimedHerdr = m.ReclaimedHerdr && s.Pane == ""
