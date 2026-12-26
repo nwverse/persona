@@ -1280,8 +1280,8 @@ Antigravity does not correct a status when the process that worked on the conver
   run (`cutCommandText`; the list says it in the reader's language, `fleetview.LocalizeSession`). On Linux it is found by
   the conversation ID in its environment and its start time; a process that started with it and whose environment cannot
   be read leaves that open. A service (`IsDaemon`) does not count, and an error of the turn's own stays. A command whose
-  record does not say whether it was one may be what the turn waited for: while it runs the row says so, as open. A task's
-  supervisor gets these words, so that it does not start the command twice. `.persona-cut-turn` tells the next companion
+  record does not say whether it was one may be what the last turn waited for: the row says so, as open, until it is gone.
+  A task's supervisor gets these words, so that it does not start the command twice. `.persona-cut-turn` tells the next companion
   that the turn was cut there.
 
 A settled Persona-owned ACP reply writes `.persona-turn-completion` beside the conversation's history-epoch file (mode
