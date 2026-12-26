@@ -1498,9 +1498,9 @@ freezes and the rolling-upgrade gates — is recorded in
   their health, fit and repair, the execution channels and declarations, key rotation and the launch catalog, moved
   with the same codemod (`server/scripts/assistant_extract/models.map` has the replay command). Its state (the model
   configuration, the launcher and purpose health books, the model picks, the execution channels) is the component's;
-  the root reaches it through `s.models()` (constructed in `agents_start.go`; `kernel/assembly/models.go` supplies its
-  `Host` over narrow function ports), which makes it for a `Service` a test builds as a literal too. It still registers
-  its routes itself through `Host.Handle`, as they were before the move.
+  the root reaches it through `s.models()` in `platform_host.go`, which calls `assembly.NewModels` on first use,
+  even for a `Service` built as a literal in tests. `kernel/assembly/models.go` supplies the `Host` over narrow
+  function ports. The component registers its routes through `Host.Handle`.
   The start routes joined it later (#7891): the Agent presets a computer can start
   (`GET /api/v1/assistant/worker-presets`, `server/internal/assistant/models/start_preset_routes.go`), and a
   launcher's start options (`server/internal/assistant/models/session_start_options.go`); the root's `New` registers
@@ -1522,9 +1522,9 @@ freezes and the rolling-upgrade gates — is recorded in
   timeline's highlights and importance judge, moved with the same codemod
   (`server/scripts/assistant_extract/views.map` has the replay command). Its state (the pages' events, taps and
   refreshes, the card notifications and memo, the card actions waiting for their conversation, the inline views'
-  books, the importance judge's workers) is the component's; the root reaches it through `s.viewsComp()`
-  (`bus.go` constructs it from `kernel/assembly/views.go`, whose Host adapter is the only one; `Service.views` is the
-  managed rulebooks' copies). The pages' routines, which are the schedule's, are `assistant/pageroutine` (below). The
+  books, the importance judge's workers) is the component's. In `platform_host.go`, `s.viewsComp()` calls
+  `assembly.NewViews`, which supplies the `Host` adapter in `kernel/assembly/views.go`. `rulebooks.Component.views`
+  holds the managed copies. The pages' routines, which are the schedule's, are `assistant/pageroutine` (below). The
   root answers what the views ask of its settings, fleet, task plans and conversation history through typed function
   ports in `kernel/assembly/views.go`, so the views name none of the root's types; the surviving root helpers live
   beside their settings, fleet, plan and history work in `settings_tool.go`, `fleet_snapshot.go`, `plan_owner_step.go`
@@ -1559,10 +1559,10 @@ freezes and the rolling-upgrade gates — is recorded in
   `schedule_cas.go`, which the preparation split from `state_cas.go`. Its state (the schedule, the delayed waits'
   recovery, the routine checks' cards, the wake-ons, the quiet runs, and the two clocks and the turn poll tests set) is
   the component's; the root reaches it through `s.schedule()` (`schedule_wire.go`, with its `Host`), which makes it on
-  first use like `s.models()`. Its `Host` hands it two sibling components whole, `Models()` and `Knowledge()`, so it is
-  the one component that imports others (`assistant/models`, `assistant/knowledge`): it calls 30 of the models' methods
-  (a task's model record, launchers and tiers) and holds the models' lock (`LockModels`) around a task's model edit, as
-  it did before the move, and asks the knowledge base for its `Dir` and `Get`. What the scheduler reads of the rest of
+  first use like `s.models()`. The scheduler gets task model records, launchers and tiers through `Host.Models()`.
+  When saving a task model, it releases the lock (`UnlockModels`) before provider discovery and reacquires it
+  (`LockModels`) to recheck and save. `Host.TaskKnowledge(ctx)` returns the knowledge directory and `true` when
+  `kbReady(ctx)` is true. Otherwise it returns an empty string and `false`. What the scheduler reads of the rest of
   the root stays there behind the `Host`: the linked to-do's own reads (`schedule_todo_evidence.go`), the direction
   to-dos, the readiness and the round overlap, and a run's facts (`routine_contributions.go`, the briefing's). The
   root's one device-call path (`callDevice`) stays there too; the component only waits out a task execution's
