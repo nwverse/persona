@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+
+	"github.com/nwverse/persona/sdk/go/ext"
 )
 
 // The RSSHub instance and the sources a user subscribes to: a route of the instance (/github/issue/owner/repo) or the
@@ -30,21 +32,9 @@ var (
 
 var errAddress = errors.New("RSSHub 实例要是 https 网址；同一台机器上的实例（127.0.0.1、localhost、[::1]）可以用 http")
 
-// canonicalHost normalizes a host for comparison: lower case, without IPv6 brackets
-// and without the root-label trailing dot(s). "localhost." and "host.example." name
-// the same host as their dotless forms.
-func canonicalHost(h string) string {
-	h = strings.ToLower(strings.TrimSpace(h))
-	h = strings.Trim(h, "[]")
-	for strings.HasSuffix(h, ".") {
-		h = strings.TrimSuffix(h, ".")
-	}
-	return h
-}
-
 // isLoopbackHost reports whether h names this machine's loopback: 127.0.0.1 (any 127/8), localhost or ::1.
 func isLoopbackHost(h string) bool {
-	h = canonicalHost(h)
+	h = ext.CanonicalHost(h)
 	if h == "localhost" || strings.HasSuffix(h, ".localhost") {
 		return true
 	}
@@ -55,7 +45,7 @@ func isLoopbackHost(h string) bool {
 // isSandboxHost reports whether h is the hub's sandbox egress host, ignoring a
 // trailing root dot.
 func isSandboxHost(h string) bool {
-	return canonicalHost(h) == sandboxHost
+	return ext.CanonicalHost(h) == sandboxHost
 }
 
 // instance is the RSSHub instance the settings name.

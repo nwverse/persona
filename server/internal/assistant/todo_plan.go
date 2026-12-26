@@ -665,7 +665,7 @@ func (s *Service) remind(ctx context.Context, id string, at, now time.Time) {
 // categories and its origin track's), whether its origin could be told, and its track.
 func (s *Service) todoReminderPrivate(ctx context.Context, t Todo, text string) (private, known bool, space string) {
 	space, known = s.todoSourceSpace(ctx, t)
-	return s.todoPolicy(ctx, t).Redact || s.exitPolicy(ctx, text, t.Origin, space).Redact, known, space
+	return s.todoPolicy(ctx, t).Redacts() || s.exitPolicy(ctx, text, t.Origin, space).Redacts(), known, space
 }
 
 // reminderChannelText applies the outbound rule to the phone and channel copies of t's reminder saying title and

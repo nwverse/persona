@@ -9,6 +9,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/healthtell"
 	"github.com/nwverse/persona/server/internal/assistant/kernel/assembly"
 	"github.com/nwverse/persona/server/internal/assistant/outboundonce"
+	"github.com/nwverse/persona/server/internal/assistant/sceneuse"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/trackdispatch"
 	"github.com/nwverse/persona/server/internal/assistant/views"
@@ -161,16 +162,16 @@ func runSpace(c proto.Session) string { return spacework.RunSpace(c) }
 
 // selfPolicy is the policy of the space conversation self runs in (the assistant's own, all off, for one that cannot
 // be told: as before, the tools that reach other conversations then reach the assistant's only).
-func (s *Service) selfPolicy(ctx context.Context, self string) TrackPolicy {
+func (s *Service) selfPolicy(ctx context.Context, self string) sceneuse.TrackPolicy {
 	space, _ := s.selfSpace(ctx, self)
 	return s.trackPolicy(ctx, space)
 }
 
 // todoPolicy applies source privacy; isolated tasks follow their durable execution.
-func (s *Service) todoPolicy(ctx context.Context, t Todo) TrackPolicy {
+func (s *Service) todoPolicy(ctx context.Context, t Todo) sceneuse.TrackPolicy {
 	space, known := s.todoSourceSpace(ctx, t)
 	if _, isolated := taskConversationBinding(t); isolated && !known {
-		return strictPolicy
+		return sceneuse.StrictPolicy()
 	}
 	return s.trackPolicy(ctx, space)
 }
@@ -201,7 +202,7 @@ func (s *Service) ixSpace(ctx context.Context, ix proto.Interaction) string {
 }
 
 // ixPolicy is the policy of the space interaction ix belongs to (ixSpace).
-func (s *Service) ixPolicy(ctx context.Context, ix proto.Interaction) TrackPolicy {
+func (s *Service) ixPolicy(ctx context.Context, ix proto.Interaction) sceneuse.TrackPolicy {
 	return s.trackPolicy(ctx, s.ixSpace(ctx, ix))
 }
 
@@ -221,18 +222,13 @@ func (s *Service) redactedNotice(ctx context.Context, l i18n.Lang, space string)
 	return i18n.T(l, "assistant-health.sensitive_notice_title"), i18n.T(l, "assistant-health.sensitive_notice_body")
 }
 
-// A relay to main must also respect tracks that forbid reading from main.
-func (p TrackPolicy) blocksTaskTransfer(toMain ...bool) bool {
-	return p.ConfirmOutbound || p.Redact || p.DenyMainRead && slices.Contains(toMain, true)
-}
-
 // sessionSpacePolicyBlocked reports whether session sid lives in an isolated/redacting track on
 // settings.MachineID, MainMachineID, hintMachine, or any known device.
 func (s *Service) sessionSpacePolicyBlocked(ctx context.Context, hintMachine, sid string, toMain ...bool) bool {
 	if sid == "" {
 		return false
 	}
-	if s.selfPolicy(ctx, sid).blocksTaskTransfer(toMain...) {
+	if s.selfPolicy(ctx, sid).BlocksTaskTransfer(toMain...) {
 		return true
 	}
 	seen := map[string]bool{}
@@ -243,7 +239,7 @@ func (s *Service) sessionSpacePolicyBlocked(ctx context.Context, hintMachine, si
 		}
 		seen[mid] = true
 		c, ok := s.session(ctx, mid, sid)
-		return ok && s.trackPolicy(ctx, runSpace(c)).blocksTaskTransfer(toMain...)
+		return ok && s.trackPolicy(ctx, runSpace(c)).BlocksTaskTransfer(toMain...)
 	}
 	cfg := s.settings(ctx)
 	if checkMachine(hintMachine) || checkMachine(cfg.MachineID) || checkMachine(cfg.mainRouteMachine()) || checkMachine(s.conversationMachine(ctx, sid, "")) {
@@ -256,12 +252,12 @@ func (s *Service) sessionSpacePolicyBlocked(ctx context.Context, hintMachine, si
 // isolated/redacting track (by live session space across machines, linked spaces, or noted
 // conversation space; store errors fail closed).
 func (s *Service) todoPolicyBlocked(ctx context.Context, hintMachine string, t Todo, toMain ...bool) bool {
-	if s.todoPolicy(ctx, t).blocksTaskTransfer(toMain...) {
+	if s.todoPolicy(ctx, t).BlocksTaskTransfer(toMain...) {
 		return true
 	}
 	for _, sp := range t.Spaces {
 		for _, slug := range []string{sp.Space, identity.SpaceAt(sp.Space)} {
-			if s.trackPolicy(ctx, slug).blocksTaskTransfer(toMain...) {
+			if s.trackPolicy(ctx, slug).BlocksTaskTransfer(toMain...) {
 				return true
 			}
 		}
@@ -281,7 +277,7 @@ func (s *Service) todoPolicyBlocked(ctx context.Context, hintMachine string, t T
 	}
 	noted, err := s.readNotedSpaces(ctx, ids)
 	return err != nil || slices.ContainsFunc(ids, func(id string) bool {
-		return s.trackPolicy(ctx, noted[id]).blocksTaskTransfer(toMain...)
+		return s.trackPolicy(ctx, noted[id]).BlocksTaskTransfer(toMain...)
 	})
 }
 func liveAssistant(row proto.Session, manager string) bool {
@@ -314,8 +310,8 @@ func (s *Service) internalAgentSendSafe(ctx context.Context, machine, self strin
 	return outboundonce.CheckInternalAgentSend(outboundonce.NewAgentSendPorts(
 		s.callerPorts(ctx, machine, self), s.supervises(ctx, self), target.ID, agent.SessionID,
 		func(id string) bool { d, ok := s.device(ctx, id); return ok && d.Kind != "hub" },
-		func(sp string) bool { p := s.trackPolicy(ctx, sp); return p.ConfirmOutbound || p.Redact },
-		func() bool { p := s.selfPolicy(ctx, self); return p.ConfirmOutbound || p.Redact },
+		func(sp string) bool { p := s.trackPolicy(ctx, sp); return p.ConfirmsOutbound() || p.Redacts() },
+		func() bool { p := s.selfPolicy(ctx, self); return p.ConfirmsOutbound() || p.Redacts() },
 		func(ids []string) (map[string]string, error) { return s.readNotedSpaces(ctx, ids) },
 		func(home, m, sid string) bool {
 			if s.ensureTodosLoaded(ctx) != nil {
@@ -405,7 +401,7 @@ func (s *Service) custodyBoundaryInside(ctx context.Context, callerMachine, self
 		}
 		selfSpace, known := s.selfSpace(ctx, self)
 		pol := s.trackPolicy(ctx, selfSpace)
-		if !known || selfSpace == "" || pol.ConfirmOutbound || pol.Redact || pol.DenyMainRead {
+		if !known || selfSpace == "" || pol.ConfirmsOutbound() || pol.Redacts() || pol.DeniesMainRead() {
 			return false
 		}
 		src, found := s.session(ctx, home, self)
@@ -419,7 +415,7 @@ func (s *Service) custodyBoundaryInside(ctx context.Context, callerMachine, self
 	} else {
 		if ok {
 			pol := s.trackPolicy(ctx, runSpace(liveTarget))
-			if liveTarget.Manager != "" && liveTarget.Manager != s.id || pol.ConfirmOutbound || pol.Redact {
+			if liveTarget.Manager != "" && liveTarget.Manager != s.id || pol.ConfirmsOutbound() || pol.Redacts() {
 				return false
 			}
 		}
@@ -427,7 +423,7 @@ func (s *Service) custodyBoundaryInside(ctx context.Context, callerMachine, self
 		if err != nil {
 			return false
 		}
-		if pol := s.trackPolicy(ctx, noted[targetSession]); pol.ConfirmOutbound || pol.Redact {
+		if pol := s.trackPolicy(ctx, noted[targetSession]); pol.ConfirmsOutbound() || pol.Redacts() {
 			return false
 		}
 	}
@@ -462,7 +458,7 @@ func (s *Service) confirmOutboundTo(ctx context.Context, machine, self, targetMa
 // targetSpaceAllowed reports whether a verified caller in callerSpace may target targetSpace internally.
 func (s *Service) targetSpaceAllowed(ctx context.Context, callerSpace, targetSpace string) bool {
 	tp := s.trackPolicy(ctx, targetSpace)
-	return outboundonce.TargetSpaceAllowed(callerSpace, s.trackPolicy(ctx, callerSpace).DenyMainRead, targetSpace, tp.ConfirmOutbound, tp.Redact, tp.DenyMainRead)
+	return outboundonce.TargetSpaceAllowed(callerSpace, s.trackPolicy(ctx, callerSpace).DeniesMainRead(), targetSpace, tp.ConfirmsOutbound(), tp.Redacts(), tp.DeniesMainRead())
 }
 
 // planTargetsInternal verifies every planned task targets an owned non-hub machine and allowed non-isolated space.
@@ -500,9 +496,9 @@ func (s *Service) internalTodoCallerSafe(ctx context.Context, machine, self, spa
 	return outboundonce.VerifyTodoCaller(outboundonce.NewTodoCallerPorts(
 		s.callerPorts(ctx, machine, self), space, known,
 		func(home string) bool { return s.sessionSpacePolicyBlocked(ctx, home, self, true) },
-		func(sp string) bool { return s.trackPolicy(ctx, sp).blocksTaskTransfer(true) },
+		func(sp string) bool { return s.trackPolicy(ctx, sp).BlocksTaskTransfer(true) },
 		func(ids []string) (map[string]string, error) { return s.readNotedSpaces(ctx, ids) },
-		func(sp string) bool { return s.trackPolicy(ctx, sp).blocksTaskTransfer(true) },
+		func(sp string) bool { return s.trackPolicy(ctx, sp).BlocksTaskTransfer(true) },
 	))
 }
 
@@ -523,7 +519,7 @@ func (s *Service) internalTodoOwned(ctx context.Context, home, self, taskID stri
 		func(m, sid string) (proto.Session, bool) { return s.session(ctx, m, sid) },
 		func(h, sid string, tm bool) bool { return s.sessionSpacePolicyBlocked(ctx, h, sid, tm) },
 		func(ids []string) (map[string]string, error) { return s.readNotedSpaces(ctx, ids) },
-		func(sp string, tm bool) bool { return s.trackPolicy(ctx, sp).blocksTaskTransfer(tm) },
+		func(sp string, tm bool) bool { return s.trackPolicy(ctx, sp).BlocksTaskTransfer(tm) },
 	))
 }
 
@@ -556,7 +552,7 @@ func (s *Service) confirmOutboundHandoff(ctx context.Context, machine, self, tar
 	req := outboundonce.NewHandoffRequest(machine, self, targetMachine, targetSession, newDescendant, desktop, tool, text, summary, input, ownerOK, cardSecretForm)
 	return s.outbound.ConfirmHandoff(ctx, req, outboundonce.NewHandoffPorts(
 		func() (string, bool) { return s.selfSpace(ctx, self) },
-		func(sp string) bool { return s.trackPolicy(ctx, sp).ConfirmOutbound },
+		func(sp string) bool { return s.trackPolicy(ctx, sp).ConfirmsOutbound() },
 		func(sp string) ([]string, bool) { return s.trackFloor(ctx, sp) },
 		func() string { return s.directionMachine(ctx, s.settings(ctx), self) },
 		func(m, sid string) (proto.Session, bool) { return s.session(ctx, m, sid) },
