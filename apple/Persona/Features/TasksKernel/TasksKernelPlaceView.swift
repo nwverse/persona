@@ -87,6 +87,7 @@ struct TasksKernelPlacePage: View {
             #endif
         }
         .onChange(of: effectiveSurface) { _, side in Task { await session.shows(side) } }
+        .onChange(of: requested.surface) { _, side in Task { await session.shows(side) } } // also while neither can be drawn
         .onTabVisibility(
             appear: {
                 session.kept.warm()
@@ -181,7 +182,9 @@ struct TasksKernelPlacePage: View {
         }
         .navigationDestination(item: $pushedPersonalTodo) { route in
             if let personalStore = personal {
-                PersonalTodoDetailView(itemID: route.itemID, store: personalStore, session: session, writable: writable)
+                PersonalTodoDetailView(itemID: route.itemID, store: personalStore, session: session, mayWrite: { [scope = snapshot?.scopeKey] in
+                    scope.map { session.canWritePersonal(in: $0) } ?? false
+                })
             }
         }
         // Push any requested to-do detail once discovery settles and its owning surface is ready.

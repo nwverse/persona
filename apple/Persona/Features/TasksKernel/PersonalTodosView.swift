@@ -574,8 +574,10 @@ struct PersonalTodoDetailView: View {
     let itemID: PersonalTodoID
     let store: PersonalTodosStore
     let session: TasksKernelSession
-    /// Changing it is possible now; from the phone's own copy it is only to look at.
-    let writable: Bool
+    /// Whether changing it is possible now; from the phone's own copy it is only to look at. Asked in this page's own body:
+    /// the page under it, which would hand down the answer, is not drawn again while it is covered.
+    let mayWrite: () -> Bool
+    private var writable: Bool { mayWrite() }
 
     @Environment(\.dismiss) private var dismiss
     @State private var showEdit = false

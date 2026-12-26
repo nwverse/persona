@@ -754,7 +754,7 @@ private struct InboxLinkedWorkDetailSheet: View {
                         itemID: PersonalTodoID(id),
                         store: personalStore,
                         session: session,
-                        writable: true // confirmed just above
+                        mayWrite: { true } // confirmed just above
                     )
                     .sheetDone { dismiss() }
                 } else {
