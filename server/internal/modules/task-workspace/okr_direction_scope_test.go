@@ -104,12 +104,12 @@ func TestDirectionOKRPreservedAcrossLeadChangeEmptyBindingAndRestart(t *testing.
 		t.Fatalf("seed observation: %v", err)
 	}
 
-	// 2. Lead changes to tenure-2 ("lead-2"), and a pre-existing empty collection binding
-	// exists under tenure-2 (as created by the old background reconciler).
+	// 2. Lead changes to tenure-2 ("lead-2"), and a pre-existing legacy tenure-scoped
+	// collection binding exists under tenure-2 (as created before direction-owned tasks).
 	directory.dirs[dirID] = modapi.WorkspaceDirection{ID: dirID, TenureID: "tenure-2", SessionID: "lead-2"}
 	port := newFakeSchedulePort()
-	emptyKey := collectionKey(string(dirID), "tenure-2")
-	task, err := port.EnsureTask(ctx, okrOwnedTaskSpec(string(dirID), "tenure-2", emptyKey))
+	emptyKey := legacyTenureCollectionKey(string(dirID), "tenure-2")
+	task, err := port.EnsureTask(ctx, okrOwnedTaskSpec(string(dirID), emptyKey, 60))
 	if err != nil {
 		t.Fatalf("seed empty task: %v", err)
 	}
@@ -143,15 +143,20 @@ func TestDirectionOKRPreservedAcrossLeadChangeEmptyBindingAndRestart(t *testing.
 		t.Fatalf("reconcile after restart: %v", err)
 	}
 
-	// The pre-existing empty binding under tenure-2 must be retired, and dir-beta (no active cycle)
-	// must never have a collection task created.
+	// The pre-existing legacy tenure binding under tenure-2 must be retired,
+	// one direction-owned task must be armed for dir-alpha (following its active
+	// cycle in "current"), and dir-beta (no active cycle) must never get a task.
 	if port.enabled[emptyKey] {
-		t.Fatalf("empty binding task %q remained enabled after reconcile", emptyKey)
+		t.Fatalf("legacy binding task %q remained enabled after reconcile", emptyKey)
 	}
 	if len(port.retired) == 0 || port.retired[0].key != emptyKey {
-		t.Fatalf("empty binding was not retired: retired=%+v", port.retired)
+		t.Fatalf("legacy binding was not retired: retired=%+v", port.retired)
 	}
-	betaKey := collectionKey(string(otherDirID), "tenure-beta")
+	alphaKey := directionCollectionKey(string(dirID))
+	if !port.enabled[alphaKey] {
+		t.Fatalf("direction-owned task %q was not armed for active cycle under historical tenure", alphaKey)
+	}
+	betaKey := directionCollectionKey(string(otherDirID))
 	if _, ok := port.tasks[betaKey]; ok {
 		t.Fatalf("direction without active cycle got a collection task: %+v", port.tasks[betaKey])
 	}

@@ -62,6 +62,8 @@ export interface PlanTaskDispatch {
   of?: number;
   launcher?: string;
   model?: string;
+  actual_model?: string;
+  effort?: string;
   reason: PlanTaskDispatchReason;
   quota_note?: string;
   args?: Record<string, string | number | boolean>;
@@ -99,10 +101,21 @@ export interface PlanTask {
   resolved?: {
     agent?: string;
     runtime?: string;
+    model?: string;
+    actual_model?: string;
+    wire_model?: string;
+    effort?: string;
+    wire_effort?: string;
     legacy_launcher?: string;
     preset?: string;
     requested_preset?: string;
     preset_display_name?: string;
+    sources?: {
+      runtime?: string;
+      channel?: string;
+      model?: string;
+      effort?: string;
+    };
   };
   /** An Agent preset (#2225): a tier of the model profile in use, resolved when the task starts. */
   tier?: string;
@@ -167,6 +180,16 @@ export type PlanPermissionPreview = PlanPermissionReview;
 
 export function hasDeferredPlanTasks(plan: TaskPlan): boolean {
   return plan.state === "started" && plan.tasks.some((task) => task.permission_deferred);
+}
+
+/** Finds the planned task row linked to a to-do, preferring its recorded plan_id before scanning cached plans. */
+export function plannedTaskForTodo(
+  plans: Readonly<Record<string, TaskPlan>>,
+  todoId: string,
+  planId?: string,
+): PlanTask | undefined {
+  const fromPlan = planId ? plans[planId]?.tasks.find((task) => task.todo_id === todoId) : undefined;
+  return fromPlan ?? Object.values(plans).flatMap((plan) => plan.tasks).find((task) => task.todo_id === todoId);
 }
 
 export interface TaskPlan {
