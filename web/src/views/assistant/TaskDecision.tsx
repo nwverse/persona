@@ -36,10 +36,13 @@ type Review = NonNullable<Todo["decision_review"]>;
 
 const SecondOpinionPanel = lazy(() => import("./SecondOpinionPanel"));
 
-export function TaskDecision({ todo, rowKey, hideTitle = false, onOpenChat, onCollapse, dock = false, aside = false }: { todo: Todo; rowKey?: string; hideTitle?: boolean; onOpenChat?: () => void; onCollapse?: () => void; /** Over the composer (#23243). */ dock?: boolean; /** Offer the Needs you actions, including Later and Don't handle (#24222, as on iOS). */ aside?: boolean }) {
-  const ask = openAsk(todo);
-  const detail = useTodoDetail(ask ? undefined : todo.id, todo.manager, todo.card_version);
-  const review = latestReview(todoWithDetail(todo, detail).supervision);
+export function TaskDecision({ todo: listed, rowKey, hideTitle = false, onOpenChat, onCollapse, dock = false, aside = false }: { todo: Todo; rowKey?: string; hideTitle?: boolean; onOpenChat?: () => void; onCollapse?: () => void; /** Over the composer (#23243). */ dock?: boolean; /** Offer the Needs you actions, including Later and Don't handle (#24222, as on iOS). */ aside?: boolean }) {
+  const listedAsk = openAsk(listed);
+  const detail = useTodoDetail(listedAsk ? undefined : listed.id, listed.manager, listed.card_version);
+  // A narrow waiting row can arrive without its ask; the detail read brings it, so render from the merged row (#42750).
+  const todo = listedAsk ? listed : todoWithDetail(listed, detail);
+  const ask = listedAsk ?? openAsk(todo);
+  const review = latestReview(todo.supervision);
   const round = decisionRound(todo);
   const [refused, setRefused] = useState<{ round: string; choice: string }>();
   const [blockedDeclinedRound, setBlockedDeclinedRound] = useState<string | null>(null);

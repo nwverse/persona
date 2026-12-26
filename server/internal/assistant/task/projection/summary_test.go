@@ -834,3 +834,32 @@ func TestNextChangeBoundaryUsesFreshness(t *testing.T) {
 		t.Fatalf("NextChangeBoundary = %v, want freshness boundary %v", got, want)
 	}
 }
+
+func TestSummaryUpdatedAtIncludesSupervisionAndAsk(t *testing.T) {
+	base := time.Date(2026, 12, 26, 9, 0, 0, 0, time.UTC)
+	reviewed := base.Add(35*time.Minute + 22*time.Second)
+	view := assistantwire.TodoSummary{}
+	sup := &todoview.Supervision{UpdatedAt: reviewed}
+	askedLater := reviewed.Add(time.Millisecond)
+	askedSameMS := reviewed.Add(200 * time.Microsecond)
+	for _, tc := range []struct {
+		name  string
+		facts todoview.Facts
+		want  time.Time
+	}{
+		{"no supervision or ask", todoview.Facts{UpdatedAt: base}, base},
+		{"supervision write", todoview.Facts{UpdatedAt: base, Supervision: sup}, reviewed},
+		{"ask after review", todoview.Facts{UpdatedAt: base, Supervision: sup, Ask: &todoview.Ask{AskedAt: askedLater}}, askedLater},
+		// An ask saved in the same millisecond as the review still moves the millisecond stamp macOS/iOS compare.
+		{"ask in the review's millisecond", todoview.Facts{UpdatedAt: base, Supervision: sup, Ask: &todoview.Ask{AskedAt: askedSameMS}}, reviewed.Add(time.Millisecond)},
+		// Closing that ask drops the millisecond stamp, so a reader comparing milliseconds reads the detail again.
+		{"ask closed", todoview.Facts{UpdatedAt: base, Supervision: sup}, reviewed},
+		{"own time later than ask", todoview.Facts{UpdatedAt: base.Add(time.Hour), Supervision: sup, Ask: &todoview.Ask{AskedAt: askedLater}}, base.Add(time.Hour + time.Millisecond)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := Summary("assistant", &tc.facts, view, nil, false).UpdatedAt; !got.Equal(tc.want) {
+				t.Fatalf("updated_at = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

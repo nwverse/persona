@@ -33,7 +33,7 @@ func summary(manager assistantwire.TaskManagerID, facts *todoview.Facts, view as
 	phase := phaseOf(facts, view)
 	task := assistantwire.TaskSummary{
 		ID: assistantwire.TaskID(facts.ID), Manager: manager, Title: assistantwire.TaskTitle(facts.Title),
-		UpdatedAt: facts.UpdatedAt.UTC(), Phase: phase,
+		UpdatedAt: taskUpdatedAt(facts).UTC(), Phase: phase,
 		CreatedAt: utcTime(facts.CreatedAt), DoneAt: utcPtr(doneAtOf(facts, phase)), CancelledAt: utcPtr(cancelledAtOf(facts, phase)),
 		DueAt: utcPtr(facts.DueAt), Project: facts.Project,
 		SeenAt: utcPtr(facts.SeenAt), PartOf: assistantwire.TaskID(facts.PartOf),
@@ -68,6 +68,27 @@ func summary(manager assistantwire.TaskManagerID, facts *todoview.Facts, view as
 		}
 	}
 	return task
+}
+
+// taskUpdatedAt is the task's own update time, or the later time its supervision or open decision ask changed, so
+// readers that key their detail caches on TaskSummary.updated_at read the task again (#42750). An open ask saved in
+// the same millisecond as the supervision write still gets its own millisecond, since some readers compare timestamps
+// at millisecond precision.
+func taskUpdatedAt(facts *todoview.Facts) time.Time {
+	last := facts.UpdatedAt
+	if facts.Supervision != nil && facts.Supervision.UpdatedAt.After(last) {
+		last = facts.Supervision.UpdatedAt
+	}
+	if facts.Ask != nil && !facts.Ask.AskedAt.IsZero() {
+		without := last
+		if facts.Ask.AskedAt.After(last) {
+			last = facts.Ask.AskedAt
+		}
+		if !last.After(without) || last.Truncate(time.Millisecond).Equal(without.Truncate(time.Millisecond)) {
+			last = without.Truncate(time.Millisecond).Add(time.Millisecond)
+		}
+	}
+	return last
 }
 
 // supervisorOf reports the conversation supervising the task, or the empty id when none does.
