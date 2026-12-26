@@ -534,8 +534,16 @@ func (h *Manager) memoryReads(ctx context.Context, b MemoryReadBounds, scene *me
 		}
 		out = append(out, r)
 	}
-	if st != nil && (memorypurge.Revision() != purgeRevision || memorypurge.Check(ctx, st, ledger.Epoch) != nil) {
-		return []MemorySourceRead{{Err: memorypurge.ErrRevoked}}
+	if st != nil {
+		err := memorypurge.Check(ctx, st, ledger.Epoch)
+		if memorypurge.Revision() != purgeRevision || err != nil {
+			// Never return pages after a failed fence. Preserve a scene deadline
+			// separately so the caller can retain its independently fenced local pool.
+			if scene != nil && !primaryOnly && ctx.Err() == context.DeadlineExceeded && errors.Is(err, context.DeadlineExceeded) && memorypurge.Revision() == purgeRevision && !slices.ContainsFunc(out, MemorySourceRead.Revoked) {
+				return []MemorySourceRead{{Err: context.DeadlineExceeded}}
+			}
+			return []MemorySourceRead{{Err: memorypurge.ErrRevoked}}
+		}
 	}
 	return out
 }
@@ -937,4 +945,9 @@ func (h *Manager) withoutMemoryReads(tools []proto.Tool) []proto.Tool {
 func memoryWithheldResult(name string) proto.ToolResult {
 	return proto.TextResult(name+" is not offered in the assistant's conversations: Persona reads this extension's memory itself "+
 		"and puts what each conversation may use in its context; decisions_query recalls more.", true)
+}
+
+// Revoked separates a lost grant from an unavailable optional scene read.
+func (r MemorySourceRead) Revoked() bool {
+	return errors.Is(r.Err, memorypurge.ErrRevoked) || errors.Is(r.Err, errMemoryReadNotGranted) || errors.Is(r.Err, errMemorySourceChanged)
 }

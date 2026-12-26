@@ -26,26 +26,34 @@ func ReadScene(ctx context.Context, provider interface{ MemorySourcesGeneration(
 	if !ok {
 		return pool
 	}
-	configured := memoryapp.SceneConfigured(provider)
-	timeout := 350 * time.Millisecond
-	if configured {
-		timeout = semanticSearchTimeout
+	if ctx.Err() != nil {
+		return memoryapp.Merged{}
 	}
-	ctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
 	gen := provider.MemorySourcesGeneration()
 	if pool.Generation() != nil && *pool.Generation() != gen {
 		pool = memoryapp.Merged{}
 	}
 	params := scene.Request(auto)
-	if configured && (!memoryQueryAllowed(params.Query) || strings.HasPrefix(params.Space, "guest-")) {
+	if params.Query != "" && !memoryQueryAllowed(params.Query) || strings.HasPrefix(params.Space, "guest-") {
 		return pool
 	}
-	reads := reader.MemorySceneReads(ctx, extmgr.DefaultMemoryReadBounds(), params)
-	if gen != provider.MemorySourcesGeneration() || configured && ctx.Err() != nil {
+	configured := memoryapp.SceneConfigured(provider)
+	timeout := 350 * time.Millisecond
+	if configured {
+		if params.Query == "" {
+			return pool
+		}
+		timeout = semanticSearchTimeout
+	}
+	readCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	reads := reader.MemorySceneReads(readCtx, extmgr.DefaultMemoryReadBounds(), params)
+	if gen != provider.MemorySourcesGeneration() || ctx.Err() != nil || slices.ContainsFunc(reads, extmgr.MemorySourceRead.Revoked) {
 		return memoryapp.Merged{}
 	}
-
+	if readCtx.Err() == context.DeadlineExceeded {
+		return pool
+	}
 	if !slices.ContainsFunc(reads, func(r extmgr.MemorySourceRead) bool { return r.Err == nil && len(r.Pages) > 0 }) {
 		return pool
 	}
