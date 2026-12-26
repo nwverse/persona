@@ -179,10 +179,26 @@ def _listing_package(command):
 
 # Every live process started through spawn_group, so a top-level SIGTERM/SIGINT (for example the outer lane
 # timeout signaling this shard's own group) can reap all child groups before the shard dies.
-ACTIVE_GROUPS = set()
-ACTIVE_GROUPS_LOCK = threading.Lock()
-# Re-entry guard for the process signal handler (a second signal must not run the reap sequence twice).
-_SIGNAL_REAP_IN_PROGRESS = False
+ACTIVE_GROUPS = {}  # process -> already notified during launch
+# A signal can interrupt the main thread inside a registry operation. Never hold the lock across Popen or a wait.
+ACTIVE_GROUPS_LOCK = threading.RLock()
+_UPDATING = set()
+_STOP_SIGNAL = None
+
+
+@contextlib.contextmanager
+def _registry_update():
+    # Mark the main thread before taking the lock. If interrupted while unregistering a failed worker,
+    # it must release the lock before waiting for any launches still registering on other threads.
+    owner = threading.get_ident()
+    defer = _STOP_SIGNAL is None and owner == threading.main_thread().ident
+    _UPDATING.add(owner)
+    try:
+        yield
+    finally:
+        _UPDATING.discard(owner)
+        if defer and _STOP_SIGNAL is not None:
+            _finish_termination(_STOP_SIGNAL)
 
 
 def spawn_group(command, *, cwd=None, stdout=None, stderr=None, stdin=None, env=None, **popen_kwargs):
@@ -196,25 +212,24 @@ def spawn_group(command, *, cwd=None, stdout=None, stderr=None, stdin=None, env=
     kwargs.update(popen_kwargs)
     if os.name == "posix":
         kwargs["start_new_session"] = True
-    process = subprocess.Popen(command, **kwargs)
-    with ACTIVE_GROUPS_LOCK:
-        ACTIVE_GROUPS.add(process)
-    return process
+    with _registry_update():
+        if _STOP_SIGNAL is not None:
+            raise concurrent.futures.CancelledError()
+        process = subprocess.Popen(command, **kwargs)
+        with ACTIVE_GROUPS_LOCK:
+            # A worker returning near the outer deadline cannot wait for the coordinator's next poll.
+            if _STOP_SIGNAL is None:
+                ACTIVE_GROUPS[process] = False
+            elif _notify_group(process):
+                ACTIVE_GROUPS[process] = True
+        return process
 
 
 def _unregister_process(process):
-    """Remove a process from ACTIVE_GROUPS without blocking on the lock.
-
-    A signal handler can interrupt the main thread while it already owns ACTIVE_GROUPS_LOCK (a plain Lock is not
-    reentrant), so the discard must never block; a single set.discard under the GIL is atomic enough.
-    """
-    if ACTIVE_GROUPS_LOCK.acquire(blocking=False):
-        try:
-            ACTIVE_GROUPS.discard(process)
-        finally:
-            ACTIVE_GROUPS_LOCK.release()
-    else:
-        ACTIVE_GROUPS.discard(process)
+    with _registry_update(), ACTIVE_GROUPS_LOCK:
+        # The coordinator still needs a notified group even if its leader has already exited.
+        if not ACTIVE_GROUPS.get(process):
+            ACTIVE_GROUPS.pop(process, None)
 
 
 def group_has_members(pgid):
@@ -229,25 +244,17 @@ def group_has_members(pgid):
     return True
 
 
-def _wait_group_empty(process, pgid, deadline):
-    """Reap the direct child and poll the whole group until it is empty or deadline passes.
-
-    The direct child can exit before its descendants (a `go` driver dying while a compile worker ignores SIGTERM),
-    so process.wait() alone is insufficient: the killpg(0) probe tracks every member of the group.
-    """
-    while time.monotonic() < deadline:
-        try:
-            process.wait(timeout=GROUP_POLL_INTERVAL)
-        except subprocess.TimeoutExpired:
-            pass
-        if not group_has_members(pgid):
-            try:
-                process.wait(timeout=0)
-            except subprocess.TimeoutExpired:
-                pass
-            return True
+def _drain_groups(groups, deadline):
+    # The leader can exit while a worker still ignores TERM. Keep polling the group until every member is gone.
+    # A signal can interrupt process.wait() while it owns the waitpid lock, so never wait on that lock here.
+    while groups:
+        for process in list(groups):
+            process.poll()
+            if not group_has_members(process.pid):
+                groups.remove(process)
+        if not groups or time.monotonic() >= deadline:
+            return
         time.sleep(GROUP_POLL_INTERVAL)
-    return not group_has_members(pgid)
 
 
 def reap_group(process, grace=GROUP_TERM_GRACE_SECONDS):
@@ -267,12 +274,14 @@ def reap_group(process, grace=GROUP_TERM_GRACE_SECONDS):
                 os.killpg(pgid, signal.SIGTERM)
             except ProcessLookupError:
                 pass
-            if not _wait_group_empty(process, pgid, time.monotonic() + grace):
+            pending = {process}
+            _drain_groups(pending, time.monotonic() + grace)
+            if pending:
                 try:
                     os.killpg(pgid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
-                _wait_group_empty(process, pgid, time.monotonic() + GROUP_KILL_CONFIRM_SECONDS)
+                _drain_groups(pending, time.monotonic() + GROUP_KILL_CONFIRM_SECONDS)
             try:
                 process.wait()
             except subprocess.TimeoutExpired:
@@ -288,42 +297,53 @@ def reap_group(process, grace=GROUP_TERM_GRACE_SECONDS):
         _unregister_process(process)
 
 
-def _snapshot_active_groups(signal_context=False):
-    """Snapshot tracked processes. In a signal handler never block on ACTIVE_GROUPS_LOCK: the interrupted main
-    thread may already hold the non-reentrant lock, and a blocking acquire would deadlock the handler."""
-    if not signal_context:
-        with ACTIVE_GROUPS_LOCK:
-            return list(ACTIVE_GROUPS)
-    if ACTIVE_GROUPS_LOCK.acquire(blocking=False):
-        try:
-            return list(ACTIVE_GROUPS)
-        finally:
-            ACTIVE_GROUPS_LOCK.release()
-    for _ in range(8):
-        try:
-            return list(ACTIVE_GROUPS)
-        except RuntimeError:
-            # A worker thread mutated the set during the unlocked copy; retry.
-            time.sleep(GROUP_POLL_INTERVAL)
-    return []
+def _notify_group(process):
+    """Return whether this group needs draining. One unavailable group must not block the others."""
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        if os.name != "posix":
+            reap_group(process)
+        elif process.poll() is None:
+            os.killpg(process.pid, signal.SIGTERM)
+            return True
+    return False
 
 
 def reap_all_active_groups(signal_context=False):
-    """Reap every tracked group (used by the top-level termination signal handler and tests)."""
-    for process in _snapshot_active_groups(signal_context=signal_context):
-        try:
-            reap_group(process)
-        except (OSError, subprocess.SubprocessError):
-            pass
+    """Broadcast before waiting: run.py can kill the shard while a single wrapper drains its own group."""
+    pending = set()
+    deadline = time.monotonic() + GROUP_TERM_GRACE_SECONDS
+    while True:
+        with ACTIVE_GROUPS_LOCK:
+            starting = signal_context and bool(_UPDATING)
+            new = ACTIVE_GROUPS.copy()
+            ACTIVE_GROUPS.clear()
+        for process, notified in new.items():
+            if notified or _notify_group(process):
+                pending.add(process)
+        if not starting or time.monotonic() >= deadline:
+            break
+        _drain_groups(pending, time.monotonic())  # drop empty groups while other launches are in flight
+        time.sleep(GROUP_POLL_INTERVAL)
+
+    # Keep checking a notified group even after its leader exits. All groups share both deadlines.
+    _drain_groups(pending, deadline)
+    for process in pending:
+        with contextlib.suppress(OSError):
+            os.killpg(process.pid, signal.SIGKILL)
+    _drain_groups(pending, time.monotonic() + GROUP_KILL_CONFIRM_SECONDS)
 
 
 def handle_termination_signal(signum, frame):
-    """SIGTERM/SIGINT handler for the shard process itself: reap all live child groups, then die by the default
-    disposition so the caller (the lane wrapper or a terminal) sees the conventional signal exit."""
-    global _SIGNAL_REAP_IN_PROGRESS
-    if _SIGNAL_REAP_IN_PROGRESS:
+    global _STOP_SIGNAL
+    if _STOP_SIGNAL is not None:
         return
-    _SIGNAL_REAP_IN_PROGRESS = True
+    _STOP_SIGNAL = signum
+    # A synchronous warm/list launch interrupted inside Popen must register its child before we can reap it.
+    if threading.get_ident() not in _UPDATING:
+        _finish_termination(signum)
+
+
+def _finish_termination(signum):
     try:
         reap_all_active_groups(signal_context=True)
     finally:

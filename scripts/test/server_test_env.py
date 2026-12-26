@@ -171,18 +171,20 @@ def run_managed_command(command, environment):
     group is fully reaped before this function returns, so the caller's TemporaryDirectory is removed with no live
     descendant referencing it. Non-POSIX hosts keep the plain foreground wait.
     """
-    process = subprocess.Popen(command, env=environment, **({"start_new_session": True} if os.name == "posix" else {}))
     if os.name != "posix":
-        return process.wait()
-    group_id = process.pid  # start_new_session makes the child a session leader with PGID == PID
-    state = {"terminating": False}
+        return subprocess.Popen(command, env=environment).wait()
+    process = None
+    terminating = False
 
     def forward_termination(signum, frame):
-        if state["terminating"]:
+        nonlocal terminating
+        if terminating:
             return
-        state["terminating"] = True
+        terminating = True
+        if process is None:
+            return
         try:
-            os.killpg(group_id, signal.SIGTERM)
+            os.killpg(process.pid, signal.SIGTERM)
         except ProcessLookupError:
             pass
 
@@ -190,22 +192,24 @@ def run_managed_command(command, environment):
     signal.signal(signal.SIGTERM, forward_termination)
     signal.signal(signal.SIGINT, forward_termination)
     try:
-        while True:
+        # The child has its own session as soon as it starts. Remember cancellation even before Popen returns.
+        if terminating:
+            return -signal.SIGTERM
+        process = subprocess.Popen(command, env=environment, start_new_session=True)
+        while not terminating:
             try:
                 code = process.wait(timeout=0.2)
             except subprocess.TimeoutExpired:
-                code = None
-            if state["terminating"]:
-                # The handler forwarded a signal: reap the whole group and wait for every descendant.
-                return reap_child_group(process, group_id)
-            if code is not None:
+                continue
+            if not terminating:
                 return code
+        return reap_child_group(process, process.pid)
     finally:
         for sig, handler in previous_handlers.items():
             signal.signal(sig, handler)
-        if process.poll() is None:
+        if process is not None and process.poll() is None:
             # Defensive backstop for an unexpected path where the direct child is still alive.
-            reap_child_group(process, group_id)
+            reap_child_group(process, process.pid)
 
 
 def run_tests(config_file, command, environment=None):

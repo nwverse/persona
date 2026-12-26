@@ -688,6 +688,26 @@ def wait_pid_gone(pid, timeout=10.0):
 
 
 class ServerTestEnvProcessGroupTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "posix", "POSIX signal forwarding")
+    def test_termination_during_popen_reaps_the_new_group_and_restores_handlers(self):
+        saved = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGINT)}
+        process = FakeManagedProcess(-signal.SIGTERM)
+
+        def launch(*args, **kwargs):
+            self.assertTrue(kwargs["start_new_session"])
+            for sig, previous in saved.items():
+                handler = signal.getsignal(sig)
+                self.assertIsNot(handler, previous)
+                handler(sig, None)
+            return process
+
+        with mock.patch.object(ISOLATION.subprocess, "Popen", side_effect=launch), \
+                mock.patch.object(ISOLATION.os, "killpg", side_effect=ProcessLookupError) as send:
+            self.assertEqual(ISOLATION.run_managed_command(["fixture"], {}), -signal.SIGTERM)
+            send.assert_any_call(process.pid, signal.SIGTERM)
+        for sig, previous in saved.items():
+            self.assertIs(signal.getsignal(sig), previous)
+
     def test_managed_command_returns_the_child_code_and_restores_signal_handlers(self):
         previous_term = signal.getsignal(signal.SIGTERM)
         previous_int = signal.getsignal(signal.SIGINT)
