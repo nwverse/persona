@@ -232,7 +232,10 @@ final class TasksKernelSession {
         // Personal To-dos store lifecycle (isolated from Core Tasks).
         if nextPersonalAccess == .available, let manager = effectiveManager {
             kept.isOn(scopeKey)
-            if personalStore?.manager != manager { personalStore = nil }
+            if personalStore?.manager != manager {
+                personalStore?.onRead = nil // another assistant's by now: its answer is not kept as this one's
+                personalStore = nil
+            }
             if personalClient == nil || personalStore == nil {
                 let client = PersonalTodosClient(transport: transport, manager: manager)
                 personalClient = client

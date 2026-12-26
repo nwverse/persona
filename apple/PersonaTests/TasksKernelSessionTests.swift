@@ -249,14 +249,14 @@ struct TasksKernelSessionTests {
         TasksKernelScopeKey(group: group, hubURL: hub, tokenFingerprint: token, scope: .manager(TaskManagerID(manager)))
     }
 
-    private func hub(held path: String? = nil, by gate: Gate = Gate(), kept: PersonalTodosKept, waitsForDisk: Duration = .milliseconds(500)) async -> (MockHTTP, TasksKernelSession) {
+    private func hub(held path: String? = nil, of manager: String? = nil, by gate: Gate = Gate(), kept: PersonalTodosKept, waitsForDisk: Duration = .milliseconds(500)) async -> (MockHTTP, TasksKernelSession) {
         let mock = MockHTTP()
         await mock.on("GET", "/api/v1/managers", json: Self.fullRosterJSON)
         await mock.on("GET", "/api/v1/tasks", headers: ["X-Persona-Tasks-Revision": "rev-a"], json: Self.coreListJSON)
         await mock.on("GET", "/api/v1/modules/personal-todos/items", json: Self.personalListJSON)
         let session = TasksKernelSession(kept: kept, waitsForDisk: waitsForDisk)
         session.configure(.init(makeTransport: { _ in TaskTransport(baseURL: URL(string: "https://hub.example")!) { req in
-            if req.url?.path == path { await gate.pass() }
+            if req.url?.path == path, manager == nil || req.value(forHTTPHeaderField: "X-Persona-Manager") == manager { await gate.pass() }
             return try await mock.handle(req)
         }}, toast: { _ in }))
         return (mock, session)
@@ -543,6 +543,26 @@ struct TasksKernelSessionTests {
         kept.keep(answer, manager: TaskManagerID("work"), for: theirs)
         try await until { kept.page(for: theirs) != nil }
         #expect(kept.page(for: theirs) != nil)
+    }
+
+    /// The default assistant changed while the old one's list was on its way: what comes late is not kept as the new one's.
+    @Test func aLateAnswerOfTheLastDefaultAssistantIsNotKept() async throws {
+        let folder = folder(), gate = Gate(), kept = PersonalTodosKept(folder: folder)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let all = TasksKernelScopeKey(group: "", hubURL: "https://hub.example", tokenFingerprint: "tok", scope: .all), old = TaskManagerID("assistant"), new = TaskManagerID("work")
+        let (mock, session) = await hub(held: "/api/v1/modules/personal-todos/items", of: old.rawValue, by: gate, kept: kept)
+        let opening = Task { await session.activate(scopeKey: all, helloFeatures: Self.features, first: .personal) }
+        try await until { session.personalStore?.manager == old && session.personalStore?.list.isLoading == true }
+        let late = try #require(session.personalStore)
+        await mock.on("GET", "/api/v1/managers", json: Self.fullRosterJSON.replacingOccurrences(of: #""default": "assistant""#, with: #""default": "work""#))
+        await session.activate(scopeKey: all, helloFeatures: Self.features, first: .personal)
+        try await until { kept.page(for: all)?.manager == new }
+        gate.open = true
+        await opening.value
+        try await until { late.list.value != nil }
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(late.list.value != nil, "the old one's answer did come")
+        #expect(kept.page(for: all)?.manager == new && session.personalStore?.manager == new)
     }
 
     /// Signed out while an answer was on its way: it is not kept, not even when the copy held is another group's.
