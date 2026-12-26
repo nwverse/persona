@@ -193,7 +193,7 @@ older deployment paths such as `releases/`, `deps/`, and `hub.json.bak-*` on exi
 | `codex-app-history/` | [Node Codex integration](../../server/internal/node/codex_apphistory_shim.go) | No | No | Node-local projection of Codex App transcripts. |
 | `codex-start-*/` | [Node Codex launcher](../../server/internal/node/codex_start.go) | No | No | Node-local launch handoff for a pending Codex start. |
 | `ccd-session-presets.json` | [Node Claude Desktop integration](../../server/internal/node/agentexec/claude/desktop/claude_desktop_envs.go) | No | No | Optional Node-local Claude Desktop launch presets. |
-| `desktop-seen.json` | [Node Claude Desktop integration](../../server/internal/node/claudedesktop_unread.go) | No | No | Node-local read state for desktop Agent sessions. |
+| `desktop-seen.json` | [Node Claude Desktop integration](../../server/internal/node/agentexec/claude/desktop/seen.go) | No | No | Node-local read state for desktop Agent sessions. |
 | `sessions.json` | [Node session ledger](../../server/internal/node/node.go) | No | No | Old Node session ledger migrated by the Node. |
 | `sessions.json.migrated` | [Node session ledger](../../server/internal/node/node.go) | No | No | Retained preimage of the old Node session ledger. |
 | `task-instructions/` | [Node task execution](../../server/internal/node/task_instructions.go) | No | No | Node-local instructions materialized for an Agent task. |

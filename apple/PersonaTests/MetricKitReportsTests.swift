@@ -261,19 +261,36 @@ struct MetricKitReportsTests {
     @Test func anExceptionTheHandlerWroteIsNotWrittenAgain() {
         let dir = URL.temporaryDirectory.appending(path: "error-reports-" + UUID().uuidString)
         let queue = ErrorReportQueue(directory: dir, now: { Date() })
-        let reporter = MetricKitReporter(queue: queue)
+        let reporter = MetricKitReportWriter(queue: queue)
         var d = crash()
         d.time = Date() // within the queue's seven days
         d.objcExceptionName = "NSInvalidArgumentException"
         d.objcExceptionFormat = "unrecognized selector"
         queue.noteException(pid: 812, name: "NSInvalidArgumentException")
-        reporter.keep(d)
+        reporter.writeUnlessReported(d)
         #expect(queue.pending().isEmpty)
-        reporter.keep(d) // the note went with the first: the system's next one is reported
+        reporter.writeUnlessReported(d) // the note went with the first: the system's next one is reported
         #expect(queue.pending().count == 1)
         queue.noteException(pid: 812, name: "NSGenericException")
         #expect(queue.takeExceptionNote(pid: 812, name: "NSInvalidArgumentException") == false)
         #expect(queue.takeExceptionNote(pid: 812, name: "NSGenericException") == false) // gone with the first ask
+    }
+
+    /// MetricKit may drop a payload once the subscriber returns: every report is on disk by then, a stack overflow's too.
+    @Test func aPayloadsReportsAreOnDiskWhenTheWriteReturns() {
+        let dir = URL.temporaryDirectory.appending(path: "error-reports-" + UUID().uuidString)
+        let deep = stack((0..<5000).map { ("Persona", $0) })
+        let all = [tree([(true, deep)]), nil].map { tree -> MetricKitReports.Diagnostic in
+            var d = crash(tree)
+            d.time = Date()
+            return d
+        }
+        let writer = MetricKitReportWriter(queue: ErrorReportQueue(directory: dir, now: { Date() }))
+        writer.write(all)
+        writer.write([])
+        let kept = ErrorReportQueue(directory: dir, now: { Date() }).pending().map(\.report)
+        #expect(Set(kept.map(\.id)) == Set(all.map { "mk-" + MetricKitReports.digest($0) }))
+        #expect(kept.count == 2 && kept.allSatisfy { $0.exceptions?.first?.frames?.isEmpty == false })
     }
 
     @Test func aShortHangIsNotWritten() {
@@ -281,7 +298,7 @@ struct MetricKitReportsTests {
         let queue = ErrorReportQueue(directory: dir, now: { Date() })
         var d = MetricKitReports.Diagnostic(kind: .hang, callStackTree: Data(), time: Date())
         d.duration = 0.3
-        MetricKitReporter(queue: queue).keep(d)
+        MetricKitReportWriter(queue: queue).writeUnlessReported(d)
         #expect(queue.pending().isEmpty)
     }
 }

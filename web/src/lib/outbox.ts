@@ -61,6 +61,13 @@ export interface OutboxEntry {
   /** The latest automatic check could not establish delivery, or that the model read it. The manual Check can try the
    *  same read again. */
   checkFailed?: true;
+  /** Automatic background receipt polling stopped for this uncertain send (server reported a terminal unknown/timeout
+   *  or the local backoff/age cap elapsed). Manual Check/Resend and transcript echoes still work. */
+  autoCheckStopped?: true;
+  /** Consecutive inconclusive automatic receipt checks for exponential backoff and max-attempt stopping. */
+  autoCheckCount?: number;
+  /** Earliest timestamp (ms) when automatic receipt polling may check this entry again. */
+  nextAutoCheckAt?: number;
   /** Degraded after an accepted send went past SENT_GRACE_MS without a transcript echo: stays visible with
    *  Check, Copy, and explicit Resend until the transcript echoes it, the user clears it, or FAILED_RETENTION_MS expires. */
   unconfirmedEcho?: true;
@@ -397,6 +404,7 @@ export function degradePendingToUnconfirmed(
 }
 
 export const clearFailure = { error: undefined, code: undefined, dialog: undefined, dialogMachine: undefined, dialogSession: undefined };
+export const clearAutoCheck = { autoCheckStopped: undefined, autoCheckCount: undefined, nextAutoCheckAt: undefined };
 type FailureDetails = Pick<OutboxEntry, keyof typeof clearFailure>;
 
 export function failureDetails(err: unknown): FailureDetails {
@@ -539,7 +547,8 @@ export function keepOutgoing(key: string, e: Outgoing) {
   try {
     storeValue(storageKey, JSON.stringify({
       id: e.id, text: e.text, at: e.at, launcher: e.launcher, model: e.model, newId: e.newId, inDoubt: e.inDoubt,
-      checkFailed: e.checkFailed, unconfirmedEcho: e.unconfirmedEcho, lostImages: e.lostImages,
+      checkFailed: e.checkFailed, autoCheckStopped: e.autoCheckStopped, autoCheckCount: e.autoCheckCount, nextAutoCheckAt: e.nextAutoCheckAt,
+      unconfirmedEcho: e.unconfirmedEcho, lostImages: e.lostImages,
       error: e.error, code: e.code, dialog: e.dialog, dialogMachine: e.dialogMachine, dialogSession: e.dialogSession,
       relay: e.relay, state: e.state, acceptedAt: e.acceptedAt, rowAt: rowAt(e), wordsOnly: e.wordsOnly, clearable: e.clearable, images: imageCount,
       editGroupId: e.editGroupId, reuseImagesFromItemId: e.reuseImagesFromItemId, afterRewind: e.afterRewind, inboxItemId: e.inboxItemId,
@@ -571,20 +580,20 @@ export function acceptOutgoing(key: string, id: string, acceptedAt = Date.now())
   // too; the original component's setPending no longer reaches it. An already settled entry stays absent.
   const entries = list(key);
   if (entries.some((e) => e.id === id && e.state !== "sent")) {
-    setOutbox(key, entries.map((e) => e.id === id ? { ...e, ...clearFailure, state: "sent", acceptedAt, clearable: undefined, newId: undefined, inDoubt: undefined } : e));
+    setOutbox(key, entries.map((e) => e.id === id ? { ...e, ...clearFailure, ...clearAutoCheck, state: "sent", acceptedAt, clearable: undefined, newId: undefined, inDoubt: undefined } : e));
   }
   const storageKey = keptKey(key, id);
   const mem = keptImageOnly.get(storageKey);
   if (mem) {
     if (mem.state !== "sent") noteRow(key, id);
-    keptImageOnly.set(storageKey, { ...mem, ...clearFailure, state: "sent", acceptedAt, clearable: undefined, newId: undefined, inDoubt: undefined });
+    keptImageOnly.set(storageKey, { ...mem, ...clearFailure, ...clearAutoCheck, state: "sent", acceptedAt, clearable: undefined, newId: undefined, inDoubt: undefined });
   }
   try {
     const saved = storedValue(storageKey);
     if (saved === null) return;
     const kept = JSON.parse(saved) as OutboxEntry;
     if (kept.state !== "sent") noteRow(key, id); // the answer is in: the row may have moved while it was on its way
-    storeValue(storageKey, JSON.stringify({ ...kept, ...clearFailure, state: "sent", acceptedAt, rowAt: rowAt(kept), newId: undefined, inDoubt: undefined }));
+    storeValue(storageKey, JSON.stringify({ ...kept, ...clearFailure, ...clearAutoCheck, state: "sent", acceptedAt, rowAt: rowAt(kept), newId: undefined, inDoubt: undefined }));
   } catch {
     // storage unavailable: keep only the current page's bubble
   }
@@ -739,7 +748,7 @@ function restoredEntries(back: (Outgoing & { lostImages: boolean })[], now: numb
     const cutOff = k.unconfirmedEcho || (!k.error && !k.code && !k.newId && !k.inDoubt && !k.inboxItemId && !k.wordsOnly);
     return {
       ...k, images, restored: true, state: "failed", lostImages,
-      ...(cutOff ? { inDoubt: true, checkFailed: undefined, unconfirmedEcho: true, newId: false } : {}),
+      ...(cutOff ? { inDoubt: true, checkFailed: k.autoCheckStopped ? true : undefined, unconfirmedEcho: true, newId: false } : {}),
       error: lostImages ? t("lib-outbox.not_confirmed_images")
         : k.error ?? t(k.inDoubt || cutOff ? "lib-outbox.delivery_unknown" : "lib-outbox.not_confirmed"),
     };
@@ -915,6 +924,7 @@ export interface ClientOperation {
   kind?: string;
   target?: { path?: string };
   state?: string;
+  terminal?: boolean;
   result?: { status?: number; body?: string };
   created_at?: string;
   model_input?: string;
@@ -960,20 +970,20 @@ const awaitsReceipt = (e: OutboxEntry): boolean =>
 /** The messages a reload brought back whose receipt this page asked for by itself. */
 const asked = new Set<string>();
 
-function readDelivery(mid: string, sid: string, id: string, refreshTranscript: boolean, since = 0): Promise<OutboxCheck> {
+function readDelivery(mid: string, sid: string, id: string, refreshTranscript: boolean, since = 0, auto = false): Promise<OutboxCheck> {
   const key = outboxKey(mid, sid);
   const entry = list(key).find((x) => x.id === id);
   if (!entry || !awaitsReceipt(entry)) return Promise.resolve("stale");
   if (since && entry.asked && entry.asked.at >= since) return Promise.resolve("stale");
   const existing = checks.get(entry);
   // a read that began earlier can answer with what was true then: ask again after it
-  if (existing) return existing.at >= since ? existing.run : existing.run.then(() => readDelivery(mid, sid, id, refreshTranscript, since));
+  if (existing) return existing.at >= since ? existing.run : existing.run.then(() => readDelivery(mid, sid, id, refreshTranscript, since, auto));
   const at = Date.now();
   const token = getToken(), tokenOwner = credentialOwner();
   const current = () => credentialOwner() === tokenOwner && getToken() === token && list(key).find((x) => x.id === id) === entry;
   const run = (async (): Promise<OutboxCheck> => {
     const receipts = await import("./outbox-receipts").catch(() => undefined);
-    const verdict = current() && await receipts?.readReceipt(mid, sid, entry, { token, tokenOwner, isAuthContextCurrent: current });
+    const verdict = current() && await receipts?.readReceipt(mid, sid, entry, { token, tokenOwner, isAuthContextCurrent: current }, auto || since > 0);
     if (!current()) return "stale";
     if (refreshTranscript) refreshOutboxTranscript(key);
     if (!current()) return "stale";
@@ -1010,7 +1020,7 @@ export function startOutboxRechecks(): () => void {
     void import("./outbox-receipts").then(({ watchReceipts }) => {
       if (!active) return;
       unsubscribe();
-      stopWatching = watchReceipts(readDelivery, refreshOutboxTranscript, awaitsReceipt, (entry) => checks.has(entry), asked);
+      stopWatching = watchReceipts((mid, sid, id, refresh) => readDelivery(mid, sid, id, refresh, 0, true), refreshOutboxTranscript, awaitsReceipt, (entry) => checks.has(entry), asked);
     }, () => { loading = false; });
   };
   const unsubscribe = subscribe(start);
@@ -1086,13 +1096,13 @@ export function retryOutboxEntry(mid: string, sid: string, id: string, clearDraf
   const e = list(key).find((x) => x.id === id);
   if (!e || e.state !== "failed" || e.lostImages) return { id, sent: Promise.resolve(false) };
   // Every entry point is held to the same rule: an uncertain send is checked, never posted again under a new id.
-  const resend = resendDelivered && e.delivered;
+  const resend = resendDelivered && Boolean(e.delivered || e.autoCheckStopped);
   if (e.inDoubt && !resend) return { id, sent: checkOutbox(mid, sid, id).then((result) => result === "applied" || result === "unread") };
   // A gap the hub never answered is retried with the same id (the hub does it at most once). A definite answer stays
   // on the old receipt, so this ordinary Retry is a new operation.
   const retryId = resend || e.newId ? uuid() : e.id;
   const selection = retryId !== e.id ? retrySelection(mid, sid, e) : { launcher: e.launcher, model: e.model };
-  const next: OutboxEntry = { ...e, ...clearFailure, ...selection, id: retryId, newId: false, inDoubt: undefined, delivered: undefined, cancelled: undefined, takenAt: undefined, rowAt: undefined, before: undefined, unconfirmedEcho: undefined, state: "sending", acceptedAt: undefined, at: Date.now() };
+  const next: OutboxEntry = { ...e, ...clearFailure, ...clearAutoCheck, ...selection, id: retryId, newId: false, inDoubt: undefined, delivered: undefined, cancelled: undefined, takenAt: undefined, rowAt: undefined, before: undefined, unconfirmedEcho: undefined, state: "sending", acceptedAt: undefined, at: Date.now() };
   const flight = beginMessageSend(mid, sid, next.id, next.text, { hasImages: next.images.length > 0 });
   noteWritten(next.id, next.at);
   write(key, list(key).map((x) => (x.id === id ? next : x)));

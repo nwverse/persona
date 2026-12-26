@@ -6,10 +6,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/nwverse/persona/sdk/go/kbdoc"
 	"github.com/nwverse/persona-extensions/extensions/recording/internal/recording/docwriter"
 	"github.com/nwverse/persona-extensions/extensions/recording/internal/recording/meetingroom"
 	"github.com/nwverse/persona-extensions/extensions/recording/internal/recording/sessionport"
+	"github.com/nwverse/persona/sdk/go/kbdoc"
 )
 
 const (

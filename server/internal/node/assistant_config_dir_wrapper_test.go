@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 )
 
 // A wrapper launcher that sets its own CLAUDE_CONFIG_DIR only ever opens its own profile. A conversation whose recorded
@@ -65,7 +67,7 @@ func TestAssistantResumeWithoutARecordedCopyStaysInTheWrapperProfile(t *testing.
 func TestAssistantResumeIntoTheDefaultProfileReadsItsModelSetting(t *testing.T) {
 	f, real := resumeTest(t)
 	n := f.n
-	for _, k := range claudeModelVars {
+	for _, k := range nodeassistant.ClaudeModelVars() {
 		t.Setenv(k, "")
 	}
 	managed, managedDirs := claudeManagedSettings, claudeManagedSettingsDirs

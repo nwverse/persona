@@ -53,11 +53,13 @@ func (m *Machine) residentRestartBarrier(ctx context.Context, peer *rpc.Peer, pr
 		peer.ResumeCalls()
 		m.reloadUntil = time.Time{}
 		m.mu.Unlock()
+		m.d.bumpSessionsSeq()
 		return map[string]bool{"restart_ready": false}, nil
 	}
 	m.reloadUntil = time.Now().Add(m.reconnectGrace)
 	peer.SuspendCalls()
 	m.mu.Unlock()
+	m.d.bumpSessionsSeq()
 	if err := peer.WaitPending(ctx); err != nil {
 		m.mu.Lock()
 		if m.peer == peer {
@@ -65,6 +67,7 @@ func (m *Machine) residentRestartBarrier(ctx context.Context, peer *rpc.Peer, pr
 			peer.ResumeCalls()
 		}
 		m.mu.Unlock()
+		m.d.bumpSessionsSeq()
 		// Name what kept the barrier from draining: the calls whose replies never arrived before
 		// the announcement gave up and closed the connection.
 		if m.d != nil && m.d.logf != nil {

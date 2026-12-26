@@ -50,13 +50,8 @@ A settings-revision mismatch returns `409 stale_settings`; a wrong password or a
 
 ### Runner nodes and Hub self-update
 
-During a blue-green Hub switch, sessions on a remote resident node (`node_update: true`)
-that explicitly announces the optional `node_runner_v1` capability do not block Hub self-update,
-including when automatic node updates are enabled. A deploying computer still blocks. Local
-nodes, ephemeral nodes, missing capabilities and non-slot restarts keep their existing policy.
-This does not authorize a node hot update: that separately requires `node_hot_update_v1`.
-There is no protocol-floor change; older hubs ignore the optional capability and newer hubs
-keep the conservative behavior for older nodes.
+The [Hub restart rules](../operations/hub-update.md#runner-nodes-and-hub-self-update) distinguish `session_host_v1`
+from the older `node_runner_v1`. See [node handover](#capability-gated-runner-handover) for changes to the node binary.
 
 
 ### Typed to-do conditions
@@ -850,7 +845,7 @@ The UUID is case-insensitive. The hub builds a digest from the operation kind, p
 
 For `/annotation-messages`, a paired full device and the UUID header are required. The body accepts `text`, optional `images`, and `client_msg_id` (set from the header). The hub admits only the exact machine and session in its current visible, writable view before entering the ordinary send path. This is a snapshot check, not a lock against changes on another process. A confirmed send returns `200 {"delivered":"yes","machine_id":"…","session_id":"…"}`; a queued or uncertain result is not confirmation. An older hub's 404 does not authorize retrying through `/messages` or selecting another destination.
 
-`GET /api/v1/ops/{id}` returns the record `{id,device_id,kind,target,digest,state,result,created_at,updated_at}`. `target` contains `path` / `query`. Once recorded, `result` is `{status,body,content_type?}`, where `body` is the base64 of the original HTTP response bytes. It returns 404 when the record doesn't exist or doesn't belong to the current device credential. The master token has no device ID, so its queries are not filtered by device ownership.
+`GET /api/v1/ops/{id}` returns the record `{id,device_id,kind,target,digest,state,result,created_at,updated_at,terminal?}`. `target` contains `path` / `query`. Once recorded, `result` is `{status,body,content_type?}`, where `body` is the base64 of the original HTTP response bytes. A `pending` operation (or an abandoned restart-recovered `unknown` with no result) past the hub's 15-minute execution bound (`updated_at`, falling back to `created_at`) is durably converged via `FinishClientOp` to `state: "unknown"` with a `504` `{"code":"op_timed_out","delivered":"unknown"}` result without overwriting any concurrently completed outcome or enabling blind duplicate retries. `terminal: true` is included when the receipt state will not transition further on its own (omitted while actively `pending`, within the 30-second slot-switch recovery grace, or awaiting an active to-do delivery settlement). It returns 404 when the record doesn't exist or doesn't belong to the current device credential. The master token has no device ID, so its queries are not filtered by device ownership.
 
 | `state` | Meaning and retry behavior |
 | --- | --- |
@@ -10915,8 +10910,13 @@ commands remain compatible; the additive manager table can remain in place.
 
 ### Capability-gated Runner handover
 
-All additions are optional and leave the node protocol floor unchanged. Old nodes keep
-`waiting_idle` and, when supported, `draining`; missing capabilities never authorize a hot switch.
+The [current node](../../server/internal/node/assistant_runner.go) advertises `session_host_v1` when it can
+hand over hosted sessions. The [manager](../../server/internal/devices/deploy_rpc.go) verifies `node.info.handover`
+and the new process instance before confirming a [session host update](../operations/node-update.md#session-host-handover).
+
+The [older deployment path](../../server/internal/devices/deploy_legacy.go) below applies when the predecessor
+lacks `session_host_v1`. These optional fields leave the node protocol floor unchanged. Older nodes without
+the hot-update capability keep `waiting_idle` and, when supported, `draining`.
 A node may announce `node_hot_update_v1` only when its commit path bounds starting work to
 30 seconds and admitted RPCs to 10 seconds, returning `node_update_busy` before switching
 if either cannot safely finish. The hub skips its idle polling only for that capability.
@@ -10944,7 +10944,7 @@ reported Runners whose nonempty version differs from the current node version. O
 is hidden. Machines explains that these conversations continue on the previous version and
 switch after finishing; it does not imply that the node update is still waiting for them.
 Old clients ignore added fields and unknown phases; new clients keep their generic deployment
-fallback for unknown phases. Capability production and Runner retirement are separate node work.
+fallback for unknown phases. See [node update operations](../operations/node-update.md#capability-gated-runner-handover) when troubleshooting this path.
 
 ### Queued question delivery feedback (#19397)
 

@@ -4,18 +4,27 @@
 
 ## Client protocol 2 (#30273)
 
-`client_protocol = 2` means the client no longer depends on the legacy `todos_v2`, `integrations_v2` or
-`settings_v2` wire fields. It handles runtime admission refusals and asks for confirmation before a Hub upgrade
-that would disconnect clients. Web, Android, HarmonyOS, iOS and native macOS all advertise protocol 2.
-The Apple declarations are in [RequestClientMetadata.swift](../../apple/Shared/RequestClientMetadata.swift)
-and [HubCompatibility.swift](../../apple/Mac/Sources/PersonaMacKit/HubCompatibility.swift).
+The [Hub policy](../../server/internal/proto/features_protocol.go) advertises `Protocol = 1` and requires
+`MinClientProtocol = 2`. [App admission](../../server/internal/upgrade/hub_checks.go) rejects a client
+that declares protocol 1 or omits either `client_protocol` or `min_hub_protocol`. For these clients,
+[the Hub](../../server/internal/hub/http.go) returns `409 app_too_old` on ordinary HTTP requests subject to admission.
+On the app WebSocket it sends a rejection hello and error, then closes with a policy violation.
+Recovery routes and Link connections have separate admission rules.
 
-`min_hub_protocol = 1` keeps these clients compatible with an N-1 Hub. The Hub still advertises `Protocol = 1`.
-The verified stable bridge `v0.20.0` carries protocol 2 on all five clients; the release that retires the legacy
-server shells therefore sets `MinClientProtocol = 2` and pins `recommended_bridge` to `v0.20.0`. A client that
-declares protocol 1 or omits the declaration is refused with `409 app_too_old`; protocol 2 is admitted. The
-database read/write generation floors and cutover declarations are unchanged and must not be raised in the same
-release.
+Protocol 2 meets the floor. It removed the dependency on the legacy `todos_v2`, `integrations_v2` and
+`settings_v2` fields and introduced admission handling and confirmation before a disconnecting Hub upgrade.
+
+The current clients declare `client_protocol = 3` and `min_hub_protocol = 1`. Check the declarations in
+[Web](../../web/src/lib/early-contract.ts),
+[Android](../../android/core/contracts/src/main/kotlin/persona/core/contracts/api/HubNotice.kt),
+[HarmonyOS](../../harmony/entry/src/main/ets/core/HubCompat.ts),
+[iOS](../../apple/Shared/RequestClientMetadata.swift) and
+[native macOS](../../apple/Mac/Sources/PersonaMacKit/HubCompatibility.swift).
+
+The [recommended bridge](../../server/internal/upgrade/candidate.go) remains `v0.20.0`. That stable release
+carries protocol 2 on all five clients. The [release policy](../../server/internal/upgrade/release_policy.go)
+forbids raising a client minimum in the same release as a higher database read or write minimum or a stricter
+cutover requirement.
 
 ## Retirement checks
 
@@ -29,8 +38,8 @@ UPGRADE_AUDIT_MIN_CLIENT=2 go test -count=1 -v ./internal/upgrade -run '^TestRet
 go test -count=1 ./internal/upgrade -run '^TestRetirementGuards$'
 ```
 
-The second command forecasts a higher minimum. Both checks enforce the compiled policy. A protocol 2
-forecast still requires a verified stable bridge, five-client coverage and evidence for historical versions
+The second command explicitly sets the [read-only forecast](../../server/internal/upgrade/retirement_test.go)
+to 2, which matches the current minimum. A protocol 2 forecast requires a verified stable bridge, five-client coverage and evidence for historical versions
 and external consumers. The two `expected_*` write checks also depend on their respective flag retirements.
 Keep the six `todos_v2_*` preferences, channel revision checks, saved Labs values and rollback decoding
 under `keep`. A provider can specify a Go type, field and exact count to distinguish a response from storage.

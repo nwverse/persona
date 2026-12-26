@@ -2283,6 +2283,44 @@ test('companion surfaces OpenCode 2.x background shells on live ACP sessions and
   assert.equal(offRow.background_ended[0].status, 'completed')
 })
 
+test('a database that OpenCode makes with its first conversation is read at once, one that cannot be opened after a minute', async (t) => {
+  const n = await startFakeNode(t), db = new DatabaseSync(':memory:'), logs = []
+  let clock = Date.now(), failure = 'opencode database not found: /synthetic/opencode.db', tried = 0
+  const companion = createTestCompanion({
+    socketPath: n.path, retryMs: 20, pushDelayMs: 5, home: '/home/u', now: () => clock, log: (line) => logs.push(line), acp: new FakeAcpClient(), discoverModels: async () => [],
+    openDb: async () => { tried++; if (failure) throw new Error(failure); return { all: (sql, ...p) => db.prepare(sql).all(...p), close() {} } },
+    probePtyPipes: async () => ({ available: false, complete: false, liveDaemons: 0, pipes: new Map() }),
+  })
+  t.after(() => companion.stop())
+  await companion.start()
+  await n.ready
+  const { session: { session_id: id } } = await n.peer.call('session.start', { cwd: '/w/live' })
+  const running = async () => {
+    const before = n.all('runtime.sessions').length
+    await companion.runtime.pushNow()
+    await until('the list', () => n.all('runtime.sessions').length > before)
+    return n.last('runtime.sessions').sessions.find((r) => r.session_id === id).background?.map((b) => b.id)
+  }
+  for (let i = 0; i < 3; i++) assert.equal(await running(), undefined)
+  assert.equal(logs.filter((line) => /not found/.test(line)).length, 1, 'said once')
+
+  db.exec(`create table session_v2 (id text primary key, parent_id text, directory text not null, title text, model text, revert text, time_created integer not null, time_updated integer not null, time_archived integer);
+    create table session_message (id text primary key, session_id text not null, seq integer not null, type text not null, data text not null, time_updated integer not null);
+    create table job (notification_id text primary key, id text not null, session_id text not null, child_session_id text, kind text not null, title text, status text not null, output text, error text, recovery text not null,
+      time_created integer not null, time_updated integer not null)`)
+  db.prepare('insert into job (notification_id, id, session_id, kind, status, recovery, time_created, time_updated) values (?,?,?,?,?,?,?,?)').run('n1', 'sh_1', id, 'shell', 'running', '{}', clock, clock)
+  failure = 'unable to open database file'
+  await running()
+  const before = tried
+  assert.equal(await running(), undefined)
+  assert.equal(tried, before, 'one that cannot be opened is left alone for a while')
+  clock += 60_000
+  failure = 'opencode database not found: /synthetic/opencode.db'
+  assert.equal(await running(), undefined)
+  failure = ''
+  assert.deepEqual(await running(), ['sh_1'])
+})
+
 test('companion reconciles stale background shells on ACP exit, restart, and dead PIDs while preserving live long-running shells', async (t) => {
   const n = await startFakeNode(t)
   const h = 60 * 60 * 1000
