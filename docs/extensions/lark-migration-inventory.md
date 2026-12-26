@@ -292,6 +292,7 @@ the node's confirmation path for suspected outbound writes.
 | Step | Site | Entries | Responsibility |
 | --- | --- | --- | --- |
 | B-L12a | layer.go | New, Layer.Status, Layer.Features | Create the shared layer and read chat features. |
+| B-L12a | layer.go | host.Lang, host.AnswerLanguage, host.WebBase, host.TodoLink, host.SessionLink, host.OpenLinkButton, host.FeishuCardChartsEnabled, host.Offline, host.Unreachable, host.Answered | Work out languages, links, the chart switch and error kinds in the module, without asking the core. |
 | B-L12c | layer.go | Layer.Post, Layer.Note, Layer.Reply, Layer.UpdateCard | Use the existing host transport for posts, notes, replies and edits. |
 | B-L07 | layer.go | Layer.AnswerCards | Render answer cards for the current interaction. |
 | B-L10 | layer.go | Layer.ThreadPost | Deliver the bound task line once. |
