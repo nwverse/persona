@@ -461,13 +461,15 @@ describe("Settings v2 GeneralPage", () => {
   it("resolves legacy saved 'health' start page to standalone p:health/home in Settings v2 Start & Main Chat", async () => {
     setRosterDefault("assistant");
     Object.assign(getState(), { conn: "online", features: ["extension_ui_slots"] });
+    const healthPlace = { extension: "health", extension_name: "Health", id: "home", title: "Health", placement: "nav_page", icon: "heart" };
+    const prevFetch = vi.mocked(fetch).getMockImplementation();
+    vi.mocked(fetch).mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.includes("/extensions/-/ui")) return Promise.resolve(json({ ui: [healthPlace] }));
+      return prevFetch ? prevFetch(input, init) : Promise.resolve(json({}));
+    });
     const cacheKey = scopedKey(feedCacheScope(), "ext-places:assistant")!;
-    localStorage.setItem(
-      cacheKey,
-      JSON.stringify([
-        { extension: "health", extension_name: "Health", id: "home", title: "Health", placement: "nav_page", icon: "heart" },
-      ]),
-    );
+    localStorage.setItem(cacheKey, JSON.stringify([healthPlace]));
     keepStartPage("health");
     try {
       history.replaceState(null, "", "/settings?tab=general");
