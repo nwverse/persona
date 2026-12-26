@@ -3344,7 +3344,7 @@ A catalog mirror provides no repository-relative package files. For a git market
 
 ## Auto-upgrade
 
-For extensions installed from an extension marketplace (source `market:<marketplace id>/<extension id>`), the hub upgrades them itself when the marketplace has a new version (#1699). Built-in ones, ones in manager.json, and ones installed from elsewhere
+For extensions installed from an extension marketplace (source `market:<marketplace id>/<extension id>`), the hub upgrades them itself when the marketplace has a new version (#1699). A built-in that opted in moves to its official marketplace package the same way ("Built-ins moving to the marketplace" below). Other built-in ones, ones in manager.json, and ones installed from elsewhere
 (`dir:`, `file:`, `https://…`, `remote:`) never take part, and neither does an attached extension whatever its origin ("Attached extensions"). Code is in `server/internal/extmgr/extension_autoupgrade.go`.
 
 - **Reading marketplaces**: once a minute the hub checks which marketplaces are due: last read 6 hours ago (plus a random 0–30 minutes per marketplace to spread them out); failed reads back off 15 minutes, 30 minutes… doubling, up to 6 hours.
@@ -3377,6 +3377,28 @@ For extensions installed from an extension marketplace (source `market:<marketpl
 - **Telling the user**: success, rollback, waiting for confirmation and install failure are all recorded on the extension (`ExtensionView.upgrade_note`); online apps receive `{"type": "extension_upgrade", "extension", "note"}`;
   the first three also send a quiet push (`thread-id` `plugin_upgrade`, `interruption-level` `passive`, with both `plugin_upgrade: {plugin, kind, version}` and `extension_upgrade: {extension, kind, version}`).
 - **Where it is stored**: the hub setting `plugin_upgrades` (master switch, extensions switched off, skipped versions, versions already announced, each extension's last result); no new table.
+
+### Built-ins moving to the marketplace
+
+A built-in that opted in (`StandardExtension.AutoHandoff`) is replaced by its official marketplace package without asking when it has a saved installation, is on, and the package asks for no more than the owner approved.
+Nothing is installed silently and no permission is added: anything else leaves the built-in as it is. `ExtensionView.market_handoff` says where each built-in stands (#38391). It is omitted for an extension that is not built in, so also once the package took over.
+
+With a marketplace version on offer it is that version's `upgrade.state`. Without one it is one of:
+
+| `market_handoff` | Why it stays built in |
+| --- | --- |
+| `needs_permission` | A newer build of the built-in itself asks for more than the owner approved, even under the same version. It keeps running on the older approval; `pending_permissions` lists what it asks for. `personad extension upgrade <id> --approve-builtin` or the app approves it, and the move follows by itself |
+| `disabled` | It is switched off. It moves after it is switched on |
+| `not_saved` | It runs as compiled in, or was uninstalled: there is no saved installation to continue. The owner's first change saves one |
+| `module_off` | The module it belongs to is switched off. No list shows the extension, so only `GET …/-/upgrades` reports it |
+| `hub_json` | The voice extension taken over from an entry written in `hub.json`: its settings are changed there only |
+| `manual` | It moves only when the owner installs the official package |
+| `builtin_only` | No marketplace package may take its place |
+| `not_offered` | The official marketplace is not registered, has not been read, or does not list it |
+| `incompatible` | The marketplace lists a package that cannot take this built-in's place |
+| `blocked` | Its saved installation cannot be verified: an identity conflict, a failed migration, or a row that changed |
+
+A client shows an unknown value as "built in". Code: `server/internal/extmgr/extension_autohandoff_rules.go` (`autoHandoffHold`, the same rule that decides the move).
 
 ### Backup before an upgrade
 
@@ -3439,7 +3461,7 @@ selection, identity-revision and lease checks, and their callbacks are accepted 
 `market` (the id of the marketplace it upgrades from, also after that marketplace is removed; older hubs omit it),
 `upgrade` (when there is a new version: `{id, name, market, from, to, state, added_permissions?, detail?, rename_from?, rename_to?, moved_from?}`; `id` is the installed extension, and for a version that changes the ID `rename_to` is the ID its market lists it under, which the apps open and `personad extension upgrades` prints in its `install market:<market>/<id>` hint (#2511); for one offered from the official marketplace after the source dropped it, `moved_from` is the source marketplace and `market` the official one (#36381),
 where `state` is `available` installs at the next check / `waiting_idle` waiting for idle / `needs_permission` waiting for you to confirm / `off` switch is off, or the extension is disabled / `skipped` was rolled back / `failed` did not install / `incompatible` cannot be installed),
-and `upgrade_note` (`{kind: upgraded | rolled_back | needs_permission | failed, from, to, detail?, at}`).
+and `upgrade_note` (`{kind: upgraded | rolled_back | needs_permission | failed, from, to, detail?, at}`). A built-in also has `market_handoff` ("Built-ins moving to the marketplace" above).
 
 Automatic upgrades consider the selected release first. When it is already installed or older than the installed version, a newer release that needs an updated hub can appear as `incompatible` with a localized reason.
 
@@ -3447,7 +3469,7 @@ Automatic upgrades consider the selected release first. When it is already insta
 
 | Endpoint | What it does |
 | --- | --- |
-| `GET /api/v1/extensions/-/upgrades` | `{auto (master switch), upgrades: [the upgrade above], off (extensions switched off individually), last (extension → upgrade_note)}` |
+| `GET /api/v1/extensions/-/upgrades` | `{auto (master switch), upgrades: [the upgrade above], off (extensions switched off individually), last (extension → upgrade_note), market_handoffs (built-in → `market_handoff`, including those whose module is off)}` |
 | `PUT /api/v1/extensions/-/upgrades` `{auto}` | Master switch; returns the same as above |
 | `PUT /api/v1/extensions/{id}/-/auto-upgrade` `{auto}` | This extension's switch; one not installed from a marketplace returns 400 `not_from_market`; returns the details |
 

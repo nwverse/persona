@@ -81,7 +81,7 @@ func (h *Manager) addStandardBuiltin(reg *extension.Registry, desc builtinext.St
 	off := builtinext.ProgramOff(h.modules(), desc.Subcommand)
 	liveSwitch := manifest.ID == githubwire.ID || manifest.ID == mailID
 	if off && !liveSwitch {
-		reg.HoldModule(manifest.ID, true)
+		reg.HoldBuiltin(manifest.ID)
 		return nil
 	}
 	if manifest.Runtime == nil || manifest.Runtime.IsDeno() || len(manifest.Runtime.Args) != 0 {

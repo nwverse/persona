@@ -221,8 +221,8 @@ const CLOSED: ReadonlySet<GlanceState["kind"]> = new Set(["done", "cancelled", "
 
 const folderOf = (cwd?: string) => baseName(cwd) || undefined;
 
-const UNSPECIFIED = new Set(["default", "auto"]);
 const LAUNCHER_DEFAULT = "launcher_default";
+const UNSPECIFIED = new Set(["default", "auto", LAUNCHER_DEFAULT]);
 
 const firstOf = (values: (string | undefined)[], map?: (raw: string) => string | undefined): string | undefined => {
   for (const raw of values) {
@@ -234,8 +234,8 @@ const firstOf = (values: (string | undefined)[], map?: (raw: string) => string |
   return undefined;
 };
 
-function plannedRole(planned?: PlanTask): string | undefined {
-  const raw = firstOf(planned?.resolved ? [planned.resolved.preset] : [planned?.dispatch?.tier, planned?.tier]);
+function plannedRole(run?: TaskPlannedRun, planned?: PlanTask): string | undefined {
+  const raw = firstOf([run?.preset, ...(planned?.resolved ? [planned.resolved.preset] : [planned?.dispatch?.tier, planned?.tier])]);
   if (!raw) return undefined;
   const handle = normalizeRoleHandle(raw);
   return handle ? roleMention(handle) : raw;
@@ -251,17 +251,21 @@ function plannedModel(run?: TaskPlannedRun, planned?: PlanTask): string | undefi
   );
 }
 
-function plannedEffort(planned?: PlanTask): string | undefined {
+const formatEffort = (raw: string): string | undefined => {
+  const n = raw.toLowerCase();
+  if (UNSPECIFIED.has(n)) return undefined;
+  const titled = effortTitle(n);
+  return titled === n ? raw : titled;
+};
+
+function plannedEffort(run?: TaskPlannedRun, planned?: PlanTask): string | undefined {
+  const runEffort = run?.effort?.trim();
+  if (runEffort) return formatEffort(runEffort);
   const resolved = planned?.resolved;
   if (resolved?.sources?.effort === LAUNCHER_DEFAULT) return undefined;
   return firstOf(
     resolved ? [resolved.effort, resolved.wire_effort] : [planned?.dispatch?.effort, planned?.effort],
-    (s) => {
-      const n = s.toLowerCase();
-      if (UNSPECIFIED.has(n)) return undefined;
-      const titled = effortTitle(n);
-      return titled === n ? s : titled;
-    },
+    formatEffort,
   );
 }
 
@@ -312,9 +316,9 @@ export function glanceWho(agents: readonly TodoAgent[], lead: Session | undefine
     resolved ? [run?.runtime, resolved.runtime, resolved.agent] : [run?.runtime],
     (s) => (s.toLowerCase() === "unknown" ? undefined : s),
   ) || (resolved ? resolved.legacy_launcher?.trim() : firstOf([planned?.dispatch?.launcher, planned?.launcher]));
-  const role = plannedRole(planned);
+  const role = plannedRole(run, planned);
   const model = plannedModel(run, planned);
-  const effort = plannedEffort(planned);
+  const effort = plannedEffort(run, planned);
   if (!rawRuntime && !role && !model) return undefined;
   return {
     ...(role ? { role } : {}),
