@@ -11,10 +11,12 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
@@ -714,13 +716,34 @@ func (c *Component) RecheckLauncherIf(ctx context.Context, machine, launcher str
 	if rc == nil {
 		return HealthResult{}, false, false
 	}
-	if run {
-		c.runHealthRecheck(ctx, machine, launcher, rc, false, observed)
+	return c.awaitRecheck(ctx, machine, rc, run, func(ctx context.Context) { c.runHealthRecheck(ctx, machine, launcher, rc, false, observed) })
+}
+
+// awaitRecheck is rc's result; run: this caller makes the probe. A check of a Start card waits for it no longer than its
+// time. The probe goes on then: a real start may have joined it, and its result serves the card's next check.
+func (c *Component) awaitRecheck(ctx context.Context, machine string, rc *HealthRecheck, run bool, probe func(context.Context)) (res HealthResult, got, checked bool) {
+	switch {
+	case run && platform.InCheck(ctx):
+		go func() {
+			var err error
+			defer func() {
+				if err != nil {
+					c.host.Logf("launcher recheck: %v", err)
+				}
+			}()
+			defer rpc.CatchHandlerPanic("a launcher recheck", &err)
+			probe(context.WithoutCancel(platform.Unhurried(ctx)))
+		}()
+	case run:
+		probe(ctx)
 	}
+	wait, stop := platform.InTime(ctx, machine)
+	defer stop()
 	select {
 	case <-rc.done:
 		return rc.res, rc.got, true
-	case <-ctx.Done():
+	case <-wait.Done():
+		platform.Waited(wait, machine, wait.Err())
 		return HealthResult{}, false, false
 	}
 }
@@ -758,15 +781,9 @@ func (c *Component) recheckAgyModelQuotaNow(ctx context.Context, machine, launch
 	if rc == nil {
 		return HealthResult{}, false, false
 	}
-	if run {
+	return c.awaitRecheck(ctx, machine, rc, run, func(ctx context.Context) {
 		c.runHealthRecheckKey(ctx, machine, launcher, key, rc, false, observed, probeModel)
-	}
-	select {
-	case <-rc.done:
-		return rc.res, rc.got, true
-	case <-ctx.Done():
-		return HealthResult{}, false, false
-	}
+	})
 }
 
 // claimHealthRecheck reserves one probe for a failed start, detour, or conditional switch recheck.

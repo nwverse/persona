@@ -15,6 +15,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -535,7 +536,7 @@ func TestResolveTaskWorkspaceAndRepoDeduplication(t *testing.T) {
 		}
 
 		// Just before TTL: all three hit cache.
-		advance(taskDirCacheTTL - time.Second)
+		advance(platform.AnswerTTL - time.Second)
 		resolveOnce()
 		if countDeviceCalls(f, "box", "fs.stat") != 1 || countDeviceCalls(f, "box", "worktree.status") != 1 || countDeviceCalls(f, "box", "workspace.resolve") != 1 {
 			t.Fatalf("pre-expiry counts grew: fs.stat:%d worktree.status:%d workspace.resolve:%d",
@@ -802,18 +803,11 @@ func TestTaskDirectoryAndWorkspaceRPCSingleflightAndCancelSafety(t *testing.T) {
 	})
 }
 
-func waitForWaiters[T any](t *testing.T, cache *taskMetaCache[T], key string, want int) {
+func waitForWaiters[T any](t *testing.T, cache *platform.AnswerCache[T], key string, want int) {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		cache.mu.Lock()
-		f := cache.inFlight[key]
-		n := 0
-		if f != nil {
-			n = f.waiters
-		}
-		cache.mu.Unlock()
-		if n >= want {
+		if cache.Waiting(key) >= want {
 			return
 		}
 		runtime.Gosched()

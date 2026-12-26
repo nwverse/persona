@@ -190,7 +190,7 @@ func (c *Component) agyModelQuotaMatch(ctx context.Context, machine, launcher, m
 	}
 	rows := c.cachedLauncherModelRows(ctx, machine, launcher)
 	if allowFetch && len(rows) == 0 {
-		if res, err := c.AskLauncherModels(ctx, machine, launcher, false); err == nil {
+		if res, err := c.quotaModels(ctx, machine, launcher); err == nil {
 			rows = res.Models
 		}
 	}
@@ -206,6 +206,13 @@ func (c *Component) agyModelQuotaMatch(ctx context.Context, machine, launcher, m
 		}
 	}
 	return "", "", false
+}
+
+// quotaModels are launcher's models, which name what its quota record is about. A check can do without them.
+func (c *Component) quotaModels(ctx context.Context, machine, launcher string) (proto.LauncherModels, error) {
+	ctx, cancel := inExtraTime(ctx)
+	defer cancel()
+	return c.AskLauncherModels(ctx, machine, launcher, false)
 }
 
 // agyModelCatalogAliases returns the cached catalog spellings (ID, Resolved, Aliases) for model on
@@ -251,7 +258,7 @@ func (c *Component) AgyDefaultModelExhausted(ctx context.Context, machine, launc
 	}
 	rows := c.cachedLauncherModelRows(ctx, machine, launcher)
 	if len(rows) == 0 {
-		if res, err := c.AskLauncherModels(ctx, machine, launcher, false); err == nil {
+		if res, err := c.quotaModels(ctx, machine, launcher); err == nil {
 			rows = res.Models
 		}
 	}

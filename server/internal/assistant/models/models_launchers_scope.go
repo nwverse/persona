@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/launcherkey"
+	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -295,7 +296,9 @@ func (c *Component) OwnService(ctx context.Context, machine, agent string) proto
 	cctx, cancel := context.WithTimeout(ctx, wait)
 	defer cancel()
 	if err := c.host.Call(cctx, machine, DeviceLaunchersOwnService, map[string]any{"agent": agent}, &st); err != nil {
-		if ctx.Err() != nil || (wait < ownServiceWait && cctx.Err() != nil) {
+		// By a check, before this wait was over: its context goes on.
+		cut := platform.InCheck(ctx) && cctx.Err() == nil && errors.Is(err, context.DeadlineExceeded)
+		if ctx.Err() != nil || (wait < ownServiceWait && cctx.Err() != nil) || cut {
 			return previous // the caller gave up: a cancelled probe must not replace or renew the cached answer
 		}
 		st = proto.OwnServiceState{Agent: agent}

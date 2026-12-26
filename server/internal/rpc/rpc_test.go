@@ -583,14 +583,18 @@ func TestCancelReachesTheHandler(t *testing.T) {
 		}
 		return nil, nil
 	}
-	for _, method := range []string{"wait", "other"} {
-		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	marked := EndsWithCaller(context.Background())
+	for _, tc := range []struct {
+		ctx          context.Context
+		method, want string
+	}{{context.Background(), "wait", "wait cancelled"}, {context.Background(), "other", "other ran on"}, {marked, "other", "other cancelled"}, {marked, "wait", "wait cancelled"}} {
+		method := tc.method
+		ctx, cancel := context.WithTimeout(tc.ctx, 50*time.Millisecond)
 		requireErrorIs(t, node.Call(ctx, method, nil, nil), context.DeadlineExceeded)
 		cancel()
 		select {
 		case got := <-ended:
-			want := map[string]string{"wait": "wait cancelled", "other": "other ran on"}[method]
-			require(t, got == want, "got %q, want %q", got, want)
+			require(t, got == tc.want, "got %q, want %q", got, tc.want)
 		case <-time.After(2 * time.Second):
 			t.Fatalf("%s: the handler never ended", method)
 		}

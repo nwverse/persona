@@ -108,6 +108,31 @@
           "blocked_count": 0
         }
       }
+    },
+    {
+      "name": "ready as it is known, with a computer that did not answer and models still to come",
+      "expected": {
+        "review": {
+          "permissions": [
+            {
+              "requested": "default",
+              "effective": "default",
+              "source": "once",
+              "revision": "rev-slow-1",
+              "allowed_modes": ["default", "auto"],
+              "machine": "m-linux",
+              "workspace": "/code/service",
+              "launcher": "claude",
+              "host": "herdr",
+              "agent": "claude"
+            }
+          ],
+          "ready_count": 1,
+          "blocked_count": 0,
+          "unanswered": ["Linux box"],
+          "unsettled": true
+        }
+      }
     }
   ]
 }

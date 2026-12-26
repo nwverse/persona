@@ -13,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/launcherlist"
+	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -806,7 +807,7 @@ func (s *Component) launcherModels(ctx context.Context, machine, launcher string
 		partial = !asked.IsZero()
 		if partial && time.Since(asked) >= partialModelsRetry {
 			c.partial[key] = time.Now()
-			go s.askLauncherModelSet(context.WithoutCancel(s.host.WithoutRequestDeviceMemo(ctx)), machine, launcher)
+			go s.askLauncherModelSet(context.WithoutCancel(s.host.WithoutRequestDeviceMemo(platform.Unhurried(ctx))), machine, launcher)
 		}
 		c.CacheMu.Unlock()
 		return set, partial
@@ -821,10 +822,10 @@ func (s *Component) askLauncherModelSet(ctx context.Context, machine, launcher s
 	key := launcherModelCacheKey(ctx, machine, launcher)
 	c := &s.models
 	started := time.Now()
-	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	cctx, cancel := platform.Extra(ctx, 10*time.Second)
 	defer cancel()
 	res, partial, err := s.askLauncherModels(cctx, machine, launcher, false)
-	if err != nil {
+	if err != nil || cutShort(ctx, cctx) { // an extension that adds models may have been left out
 		return nil, false
 	}
 	set := map[string]bool{}
@@ -1007,7 +1008,8 @@ func (s *Component) askLauncherModels(ctx context.Context, machine, name string,
 			}
 		}
 	}
-	if !partial || len(s.cachedLauncherModelRows(ctx, machine, name)) == 0 { // what is known to lack something replaces no rows
+	// Not when a check went on before every extension had answered, and what is known to lack something replaces no rows.
+	if (!platform.InCheck(ctx) || ctx.Err() == nil) && (!partial || len(s.cachedLauncherModelRows(ctx, machine, name)) == 0) {
 		s.cacheLauncherModelRows(ctx, machine, name, res.Models, started)
 	}
 	s.cacheLauncherLocalDefault(ctx, machine, name, res.Agent, res.LocalDefault)
@@ -1138,7 +1140,7 @@ func (c *Component) LauncherModelRows(ctx context.Context, machine, name string,
 	if host, _ := ctx.Value(LauncherModelHostKey{}).(string); host != "" {
 		params["host"] = host
 	}
-	if err := c.host.Call(ctx, machine, assistantwire.DeviceLaunchersModels, c.launcherParams(ctx, machine, name, params), &res); err != nil {
+	if err := c.host.Call(c.asOfNow(ctx, machine), machine, assistantwire.DeviceLaunchersModels, c.launcherParams(ctx, machine, name, params), &res); err != nil {
 		return res, err
 	}
 	if res.Models == nil {
@@ -1309,7 +1311,7 @@ func (c *Component) fetchLauncherListRaw(ctx context.Context, machine, host stri
 		params["host"] = host
 	}
 	var raw json.RawMessage
-	if err := c.host.Call(ctx, machine, assistantwire.DeviceLaunchersList, params, &raw); err != nil {
+	if err := c.host.Call(c.asOfNow(ctx, machine), machine, assistantwire.DeviceLaunchersList, params, &raw); err != nil {
 		return nil, err
 	}
 	if len(raw) == 0 {

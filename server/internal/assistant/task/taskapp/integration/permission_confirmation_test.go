@@ -822,6 +822,7 @@ func TestAgentStartConfirmedPlanRetry(t *testing.T) {
 type enginePermHub struct {
 	*permTestHub
 	legacy, reuse           bool
+	replaced                bool // another repository is in the task's folder now
 	creates, checkoutProbes int
 }
 
@@ -854,6 +855,11 @@ func (h *enginePermHub) DeviceCall(ctx context.Context, p assistant.DeviceCall) 
 		if !h.legacy {
 			id.CommonDirFingerprintSupported, id.CommonDirFingerprint = true, "physical-id"
 		}
+		h.mu.Lock()
+		if h.replaced {
+			id.CommonDirFingerprint = "another-id"
+		}
+		h.mu.Unlock()
 		// The same ../upstream.git resolves against each checkout's root.
 		if in.Cwd == engineCheckout {
 			h.mu.Lock()
@@ -864,6 +870,35 @@ func (h *enginePermHub) DeviceCall(ctx context.Context, p assistant.DeviceCall) 
 		return json.Marshal(id)
 	}
 	return h.permTestHub.DeviceCall(ctx, p)
+}
+
+// The card keeps some answers for its next check, but not which repository it was confirmed for: when that one was replaced
+// after the card was looked at, Start is refused at once, and the next look shows the new one.
+func TestStartSeesAReplacedRepository(t *testing.T) {
+	hub := &enginePermHub{permTestHub: newPermTestHub()}
+	svc, _ := setupPermService(t, hub)
+	id := createPlanID(t, svc, []map[string]any{{
+		"title": "Repair login", "prompt": "Repair login and test", "machine": "box", "launcher": "claude",
+		"cwd": "/code/app", "permission": proto.ModeBypass, "workspace": map[string]any{"new": map[string]string{"branch": "fix/login"}},
+	}})
+	endpoint := "/api/v1/task-plans/" + id + "/permission-"
+	look := func() (review w.PlanPermissionReview) {
+		t.Helper()
+		if err := json.Unmarshal(permHTTP(t, svc, http.MethodPost, endpoint+"preview", map[string]any{}, "", http.StatusOK), &review); err != nil || review.ReadyCount != 1 {
+			t.Fatalf("preview: %+v, %v", review, err)
+		}
+		return review
+	}
+	before := look()
+	hub.mu.Lock()
+	hub.replaced = true
+	hub.mu.Unlock()
+	permHTTP(t, svc, http.MethodPost, endpoint+"start", map[string]any{"permissions": before.Permissions}, "", http.StatusConflict)
+	after := look()
+	if after.Permissions[0].Revision == before.Permissions[0].Revision {
+		t.Error("the card still names the old repository")
+	}
+	permHTTP(t, svc, http.MethodPost, endpoint+"start", map[string]any{"permissions": after.Permissions}, "", http.StatusOK)
 }
 
 func TestConfirmedEngineWorktreeRetry(t *testing.T) {

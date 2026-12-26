@@ -41,6 +41,8 @@ type intTestHub struct {
 	statDuration time.Duration
 	repoOrigin   string
 	dispatchOn   bool
+	after        map[string]time.Duration // how long a computer takes for each question; negative: it never answers
+	asked        map[string]int           // questions to those computers
 }
 
 func newIntTestHub() *intTestHub {
@@ -79,6 +81,22 @@ func (h *intTestHub) Hello(context.Context) (assistant.Hello, error) {
 }
 
 func (h *intTestHub) DeviceCall(ctx context.Context, call assistant.DeviceCall) (json.RawMessage, error) {
+	h.mu.Lock()
+	after, slow := h.after[call.Device]
+	if slow {
+		h.asked[call.Device]++
+	}
+	h.mu.Unlock()
+	if answered := time.After(after); slow {
+		if after < 0 {
+			answered = nil
+		}
+		select {
+		case <-answered:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	switch call.Method {

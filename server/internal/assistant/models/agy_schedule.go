@@ -9,22 +9,36 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/models/fallback"
+	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
+// AgyProfiles are machine's Antigravity accounts, none when it does not say in time. A check can do without them: the
+// account that was named starts then.
 func (c *Component) AgyProfiles(ctx context.Context, machine string) assistantwire.AgyProfiles {
-	if devices := c.host.DeviceLayer(); devices != nil {
-		ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-		defer cancel()
-		if raw, err := devices.CallNode(ctx, machine, assistantwire.AgyProfilesListRPC, nil); err == nil {
-			var profiles assistantwire.AgyProfiles
-			if json.Unmarshal(raw, &profiles) == nil && (profiles.PoolMode == assistantwire.AgyPoolExplicit || profiles.PoolMode.CrossAccount()) {
-				return profiles
-			}
-		}
+	layer := c.host.DeviceLayer()
+	if layer == nil {
+		return assistantwire.AgyProfiles{}
 	}
-	return assistantwire.AgyProfiles{}
+	ctx, cancel := platform.Extra(ctx, 3*time.Second)
+	defer cancel()
+	ask := func(ctx context.Context, machine, method string, _, out any) error {
+		raw, err := layer.CallNode(ctx, machine, method, nil)
+		if err != nil {
+			return err
+		}
+		return json.Unmarshal(raw, out)
+	}
+	var profiles assistantwire.AgyProfiles
+	asked, err := platform.Ask(ctx, machine, assistantwire.AgyProfilesListRPC, nil, &profiles, ask)
+	if !asked {
+		err = ask(ctx, machine, assistantwire.AgyProfilesListRPC, nil, &profiles)
+	}
+	if err != nil || profiles.PoolMode != assistantwire.AgyPoolExplicit && !profiles.PoolMode.CrossAccount() {
+		return assistantwire.AgyProfiles{}
+	}
+	return profiles
 }
 
 // LimitFallbackOrder expands only named backups. A configured cross-account pool
@@ -201,7 +215,7 @@ func (c *Component) RankAgyAccounts(ctx context.Context, machine, model string, 
 	for _, session := range sessions {
 		active[session.Launcher]++
 	}
-	accounts := devices.UsageAccounts(ctx)
+	accounts := c.UsageAccounts(ctx)
 	now := time.Now()
 	var ranked []agyAccountRank
 	for _, profile := range profiles.Profiles {
@@ -274,7 +288,9 @@ func (c *Component) pooledAgyLauncher(ctx context.Context, machine, launcher, mo
 		return "", ""
 	}
 	if model == "" {
-		rows, err := c.LauncherModelRows(ctx, machine, launcher, false)
+		extra, cancel := inExtraTime(ctx)
+		rows, err := c.LauncherModelRows(extra, machine, launcher, false)
+		cancel()
 		if err != nil {
 			return "", ""
 		}

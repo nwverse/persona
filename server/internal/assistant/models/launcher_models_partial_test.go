@@ -8,6 +8,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -21,7 +22,9 @@ type hangingHost struct {
 	fails string // the first one answers, and says why it does not know its models
 	// unreachable: with hangs, nothing comes from the extensions at all, not even what they declare
 	unreachable bool
-	asked       map[string]int // method → how often
+	// late: with hangs, how long the first one takes after all
+	late  time.Duration
+	asked map[string]int // method → how often
 }
 
 // DeviceList has no computers once the time of whoever asks has ended.
@@ -53,7 +56,14 @@ func (h *hangingHost) answer() {
 
 func (h *hangingHost) AppCall(ctx context.Context, _, method string, _, out any) error {
 	hangs, fails := h.ask(method)
-	if hangs {
+	if hangs && h.late > 0 && method == assistantwire.PluginsPresets {
+		select {
+		case <-ctx.Done():
+			fails = ctx.Err().Error()
+		case <-time.After(h.late):
+			hangs = false
+		}
+	} else if hangs {
 		<-ctx.Done()
 		fails = ctx.Err().Error()
 	}
@@ -172,6 +182,29 @@ func TestAnExtensionThatAnswersCompletesTheList(t *testing.T) {
 	if set, partial := c.launcherModels(t.Context(), "box", "relay"); !set["claude-listed"] || partial {
 		t.Errorf("%v, partial %t", set, partial)
 	}
+}
+
+// The check of a Start card has two seconds for the models. The question that it leaves behind it has its own ten, so an
+// extension that needs five answers it, and the next reader has the whole list.
+func TestTheQuestionBehindACheckHasItsOwnTime(t *testing.T) {
+	c, h := newHangingHost(t)
+	h.hangs = true
+	synctest.Test(t, func(t *testing.T) {
+		if _, partial := c.launcherModels(t.Context(), "box", "relay"); !partial {
+			t.Fatal("the list lacks nothing")
+		}
+		<-time.After(partialModelsRetry)
+		h.late = 5 * time.Second
+		var q platform.Questions
+		start := time.Now()
+		if _, partial := c.launcherModels(platform.WithQuestions(t.Context(), &q, 10*time.Second, 2*time.Second), "box", "relay"); !partial || time.Since(start) > 0 {
+			t.Errorf("the check: partial %t after %s", partial, time.Since(start))
+		}
+		<-time.After(6 * time.Second)
+		if set, partial := c.launcherModels(t.Context(), "box", "relay"); partial || !set["claude-added"] {
+			t.Errorf("the next reader: %v, partial %t", set, partial)
+		}
+	})
 }
 
 // What a reader got who left, or had less than ten seconds, is nothing for the others: the next one asks.

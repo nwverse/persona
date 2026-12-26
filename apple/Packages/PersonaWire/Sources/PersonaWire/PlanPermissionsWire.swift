@@ -155,17 +155,27 @@ public nonisolated struct PlanPermissionReview: Codable, Hashable, Sendable {
     public var readyCount: Int
     /// Count of tasks blocked pending owner action.
     public var blockedCount: Int
+    /// The names of the computers that did not answer in the time of the check. What only they could say is judged as
+    /// if they had said nothing. Absent when every computer answered.
+    public var unanswered: [String]?
+    /// A computer has still to say something that this review can do without but that may change it: a launcher's
+    /// models, or the usage. The same request with settle set to true waits for it. Absent when nothing is to come.
+    public var unsettled: Bool?
 
-    public init(permissions: [TaskPermissionPreview] = [], readyCount: Int = 0, blockedCount: Int = 0) {
+    public init(permissions: [TaskPermissionPreview] = [], readyCount: Int = 0, blockedCount: Int = 0, unanswered: [String]? = nil, unsettled: Bool? = nil) {
         self.permissions = permissions
         self.readyCount = readyCount
         self.blockedCount = blockedCount
+        self.unanswered = unanswered
+        self.unsettled = unsettled
     }
 
     enum CodingKeys: String, CodingKey {
         case permissions
         case readyCount = "ready_count"
         case blockedCount = "blocked_count"
+        case unanswered
+        case unsettled
     }
 
     public init(from decoder: Decoder) throws {
@@ -173,5 +183,7 @@ public nonisolated struct PlanPermissionReview: Codable, Hashable, Sendable {
         self.permissions = (try? c.decodeIfPresent([TaskPermissionPreview].self, forKey: .permissions)) ?? []
         self.readyCount = (try? c.decodeIfPresent(Int.self, forKey: .readyCount)) ?? 0
         self.blockedCount = (try? c.decodeIfPresent(Int.self, forKey: .blockedCount)) ?? 0
+        self.unanswered = try? c.decodeIfPresent([String].self, forKey: .unanswered)
+        self.unsettled = try? c.decodeIfPresent(Bool.self, forKey: .unsettled)
     }
 }

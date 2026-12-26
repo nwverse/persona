@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"reflect"
 	"slices"
@@ -1305,7 +1306,7 @@ func (s *Service) refuseUnstartableCard(ctx context.Context, p *TaskPlan, outcom
 	return permconfirm.RefuseUnstartablePlan(rev.Review(), err, outcome, func(i int) (string, bool) { return p.Tasks[i].Capability, p.Tasks[i].Machine == "" })
 }
 func (s *Service) previewPlanPermissions(w http.ResponseWriter, r *http.Request) {
-	permconfirm.HandlePreview[PlanTask](w, r, fullRole, ownerStart, func(ctx context.Context, id string, edits []PlanTask, skip, allow []int) (assistantwire.PlanPermissionReview, error) {
+	permconfirm.HandlePreview[PlanTask](w, r, fullRole, ownerStart, func(ctx context.Context, id string, edits []PlanTask, skip, allow []int, settle bool) (assistantwire.PlanPermissionReview, error) {
 		p, err := s.loadPlan(ctx, id)
 		if err != nil {
 			return assistantwire.PlanPermissionReview{}, err
@@ -1313,9 +1314,42 @@ func (s *Service) previewPlanPermissions(w http.ResponseWriter, r *http.Request)
 		if err := permconfirm.PreviewPlanContext(p.State == planOpen, hasDeferredPermissions(p), p.directWorkerPlan(), errPlanNotOpen); err != nil {
 			return assistantwire.PlanPermissionReview{}, err
 		}
-		rev, err := s.reviewPlanPermissions(ctx, p, edits, planStartOptions{skipIndices: skip, allowOverlapIndices: allow})
-		return rev.Review(), err
+		opts := planStartOptions{skipIndices: skip, allowOverlapIndices: allow}
+		return s.tasks.checks.Preview(ctx, s.cardChoices(ctx, p, edits, opts), settle, s.deviceName, func(ctx context.Context) (assistantwire.PlanPermissionReview, error) {
+			rev, err := s.reviewPlanPermissions(ctx, p, edits, opts)
+			return rev.Review(), err
+		})
 	}, s.writePlanStartErr)
+}
+
+// askAheadOfPlacing asks the computers that cand may be placed on at the same time, as pl then asks them one by one.
+func (s *Service) askAheadOfPlacing(ctx context.Context, cand PlanTask, requested string, pl *placement) {
+	devices := map[string]Device{}
+	for _, d := range s.devices(ctx) {
+		if d.Reachable {
+			devices[d.ID] = d
+		}
+	}
+	permconfirm.AskComputersAhead(ctx, s.logf, slices.Sorted(maps.Keys(devices)), func(ctx context.Context, id string) {
+		ahead := newPlacement("auto", "enforce")
+		ahead.ID = pl.ID // finds the folder's answer kept (taskDirectoryStatus)
+		if ok, _ := s.devicePassesPlacementHardConstraints(ctx, cand, devices[id], true, ahead); ok {
+			s.previewTaskPermission(ctx, cand.on(id), requested, true, false)
+		}
+	})
+}
+
+// cardChoices names what a check of p's Start card is about: its tasks, what was changed on it, and the settings it is checked by.
+func (s *Service) cardChoices(ctx context.Context, p *TaskPlan, edits []PlanTask, opts planStartOptions) string {
+	cfg := s.settings(ctx)
+	var machines []string
+	for i, t := range p.Tasks {
+		if i < len(edits) && edits[i].Machine != "" {
+			t = edits[i]
+		}
+		machines = append(machines, t.Machine)
+	}
+	return permconfirm.Revision([]any{p.ID, p.Tasks, edits, opts.skipIndices, opts.allowOverlapIndices, cfg.DefaultPermissionMode, cfg.TaskWorkspacePreference, s.models().CardRevision(ctx, machines)})
 }
 func (s *Service) handlePlanStart(w http.ResponseWriter, r *http.Request, reviewed bool) {
 	permconfirm.HandleStart[PlanTask](w, r, reviewed, fullRole, ownerStart, s.requestLang, func(ctx context.Context, id string, edits []PlanTask, remember bool, skip, allow []int, perms []assistantwire.TaskPermissionPreview, readyOnly bool) (any, error) {
@@ -1370,6 +1404,7 @@ func (s *Service) reviewPlanPermissions(ctx context.Context, p *TaskPlan, edits 
 				reason := func(id string) string {
 					return s.previewTaskPermission(ctx, cand.on(id), requested, true, false).Reason
 				}
+				s.askAheadOfPlacing(ctx, cand, requested, starts)
 				starts.startable = func(id string) bool { return reason(id) != "unsupported" }
 				for _, pl := range []*placement{starts, plain} {
 					if m, ok := s.recommendPlanMachine(ctx, cand, pl); ok {
@@ -1414,6 +1449,19 @@ func (s *Service) reviewPlanPermissions(ctx context.Context, p *TaskPlan, edits 
 		func(t PlanTask) []string { return t.After }, func(t PlanTask) string { return t.PartOf },
 		func(t PlanTask) string { return t.ReservedTodoID }, func(t PlanTask) string { return t.ReuseTodo },
 		planproposal.StartIndices, func(err error) error { return planInvalid{err} })
+}
+
+// planChanged refuses a start whose card was confirmed for something that has changed since, with what it is now.
+func (s *Service) planChanged(ctx context.Context, id string, edits []PlanTask, opts planStartOptions) error {
+	p, err := s.loadPlan(ctx, id)
+	if err != nil {
+		return err
+	}
+	rev, err := s.reviewPlanPermissions(ctx, p, edits, opts)
+	if err != nil {
+		return err
+	}
+	return permconfirm.Changed(rev)
 }
 func (s *Service) confirmPlanPermissions(ctx context.Context, p *TaskPlan, edits []PlanTask, opts *planStartOptions) error {
 	rev, err := s.reviewPlanPermissions(ctx, p, edits, *opts)

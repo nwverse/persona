@@ -23,9 +23,9 @@ function planTaskSelection(edits?: Partial<PlanTask>[], options?: PlanStartOptio
   };
 }
 
-export async function previewPlanPermissions(plan: Pick<TaskPlan, "id" | "conversation" | "manager">, edits: Partial<PlanTask>[] | undefined, options: PlanStartOptions | undefined, signal: AbortSignal): Promise<PlanPermissionPreview> {
+export async function previewPlanPermissions(plan: Pick<TaskPlan, "id" | "conversation" | "manager">, edits: Partial<PlanTask>[] | undefined, options: PlanStartOptions | undefined, signal: AbortSignal, settle = false): Promise<PlanPermissionPreview> {
   return api<PlanPermissionPreview>(`/task-plans/${enc(plan.id)}/permission-preview`, {
-    method: "POST", headers: plan.manager ? stampedHeaders(plan.manager) : conversationHeaders(plan.conversation), json: planTaskSelection(edits, options), signal,
+    method: "POST", headers: plan.manager ? stampedHeaders(plan.manager) : conversationHeaders(plan.conversation), json: { ...planTaskSelection(edits, options), ...(settle ? { settle } : {}) }, signal,
   });
 }
 
