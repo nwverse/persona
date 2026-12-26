@@ -212,15 +212,17 @@ test("going to the top while the newest page is read again as the connection com
   await back();
   await read;
   await expect(page.locator("[data-chat-scroll]")).toContainText("Answer 8.");
-  await page.waitForTimeout(1000); // whatever came with the first connection is over
+  await page.waitForTimeout(1000); // whatever came with the first connection is over, a first page of older turns too
+  const top = Number(/Question (\d+)/.exec(await page.locator("[data-user-bubble]").first().innerText())![1]);
+  expect(top).toBeGreaterThan(1);
   let answer = () => {}, asked = false;
   const held = new Promise<void>((resolve) => { answer = resolve; });
   await page.route(/\/items\?(?!.*(before_seq|after_seq|user_inputs))/, async (route) => { asked = true; await held; await route.fallback(); });
   await page.evaluate(() => dispatchEvent(new Event("test-drop")));
   await expect.poll(() => asked, { timeout: 15_000 }).toBe(true);
-  expect(await shown(page)).toEqual([7, 8]);
+  expect((await shown(page))[0]).toBe(top);
   answer();
-  await expect(question(page, 6)).toBeAttached();
+  await expect(question(page, top - 1)).toBeAttached();
 });
 
 test("at the top while the hub is away for a moment", async ({ page, openApp }) => {
