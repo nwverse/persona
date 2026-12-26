@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -38,6 +39,14 @@ const (
 	testMachineID  = "box-1"
 	testSessionID  = "asst-main"
 )
+
+func setClientHeaders(req *http.Request) {
+	req.Header.Set("Authorization", "Bearer "+testOwnerToken)
+	req.Header.Set("X-Persona-Client", "cli/dev")
+	req.Header.Set("X-Persona-Client-Protocol", strconv.Itoa(max(1, proto.MinClientProtocol)))
+	req.Header.Set("X-Persona-Min-Hub-Protocol", strconv.Itoa(proto.Protocol))
+	req.Header.Set("X-Persona-App-Build", strconv.Itoa(max(1, proto.MinAppBuild)))
+}
 
 func sha256Hex(s string) string {
 	sum := sha256.Sum256([]byte(s))
@@ -206,7 +215,7 @@ func (m *mockAssistantNode) connect(t *testing.T, baseURL string) func() {
 	sessionReady := false
 	for time.Now().Before(deadline) {
 		req, _ := http.NewRequest(http.MethodGet, baseURL+"/api/v1/sessions", nil)
-		req.Header.Set("Authorization", "Bearer "+testOwnerToken)
+		setClientHeaders(req)
 		resp, err := http.DefaultClient.Do(req)
 		if err == nil {
 			b, _ := io.ReadAll(resp.Body)
@@ -261,6 +270,7 @@ func startHubProcess(t *testing.T, home, addr, hubDSN string) (baseURL string, s
 		"database_url": hubDSN,
 		"token":        testOwnerToken,
 		"assistant":    map[string]any{"external": true},
+		"machines":     []map[string]any{{"id": testMachineID, "name": "Box 1", "type": "ssh"}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -326,7 +336,7 @@ func postMessage(t *testing.T, baseURL, opID, text string) (int, []byte, time.Du
 	if err != nil {
 		t.Fatal(err)
 	}
-	req.Header.Set("Authorization", "Bearer "+testOwnerToken)
+	setClientHeaders(req)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Persona-Op-Id", opID)
 	started := time.Now()
