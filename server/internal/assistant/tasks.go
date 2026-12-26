@@ -395,6 +395,9 @@ type PlanTask struct {
 	// startedAgent is the kind this start's answer reported, or the explicitly resolved launcher kind when that answer omitted it.
 	// Kept only until the Agent is linked; never serialized.
 	startedAgent string
+	// verifiedReportChannel records whether startTaskAgent verified a scoped reporting entry (MCP or CLI executable).
+	// Never serialized.
+	verifiedReportChannel bool
 	// deferredStart is a Companion session whose real id exists but whose MCP and first prompt wait for the role link.
 	// The original first message is kept only for this start attempt; never serialized.
 	deferredStart *deferredTaskStart
@@ -622,7 +625,7 @@ func newTasksState() tasksState {
 		reachMax:             agentReachMax,
 		overlapCache:         map[string]planOverlapCache{},
 		overlapRefresh:       map[string]uint64{},
-		turns: turnsState{again: map[string]bool{}, looked: map[turnRecoveryKey]turnLook{}, recovering: map[string]bool{}, tries: map[string]int{},
+		turns: turnsState{again: map[string]bool{}, unnoted: map[string]bool{}, looked: map[turnRecoveryKey]turnLook{}, recovering: map[string]bool{}, tries: map[string]int{},
 			retry: map[turnRecoveryKey]turnRetry{}}}
 }
 

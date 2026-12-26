@@ -162,12 +162,19 @@ func applyAdoptedLegacyFoldInBatch(
 	ops []assistantwire.UIPlacementOp,
 	profileFold bool,
 ) error {
-	if !backgroundActivityVisibilityTouched(ops) || update == nil || update.Rejection != nil || len(update.Stored) == 0 {
+	applyPlanBG := applyPlanTargetsBackgroundActivity(ops)
+	if (!backgroundActivityVisibilityTouched(ops) && !applyPlanBG) || update == nil || update.Rejection != nil || len(update.Stored) == 0 {
 		return nil
 	}
 	var targetVis assistantwire.UIPlacementVisibility
 	if requested, ok := backgroundActivityVisibility(ops); ok {
 		targetVis = requested
+	} else if applyPlanBG {
+		synced, ok := applyPlanBackgroundSync(workingRaw, update.Stored, view, ops)
+		if !ok {
+			return nil
+		}
+		targetVis = synced
 	} else if synced, ok := backgroundCommittedSync(workingRaw, update.Stored, view, ops); ok {
 		targetVis = synced
 	} else {

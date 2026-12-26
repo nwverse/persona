@@ -2,7 +2,7 @@
 import { useEffect } from "react";
 import { ALL_EFFORTS, defaultModel, effortVariantBase, LAUNCHER_DEFAULT_MODEL_ID, listedModel, modelName, type AgentModel, type LauncherModels } from "./launcher-models";
 import type { ModelBinding } from "./model-config";
-import { defaultVariant, groupVariants, variantName } from "./model-variant-groups";
+import { defaultVariant, groupVariants, variantName } from "./model-variant-list";
 import { CODEX_EFFORT_IDS } from "./session-actions";
 
 const levelOf = (model: AgentModel) => model.default_effort;

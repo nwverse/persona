@@ -14,16 +14,16 @@ nonisolated enum DirectionOKRFormat {
     private static let shortDateStyle = Date.FormatStyle(date: .abbreviated, time: .omitted)
 
     /// Formats the series' current value, returning `"—"` whenever measurement data is absent
-    /// (`measurement_trust == "missing"` or `target_status == "no_measurement"`) so baseline/zero
-    /// fallbacks from the server are never shown as real observations.
+    /// (server omitted `current`, `measurement_trust == "missing"`, `target_status == "no_measurement"`,
+    /// or a definition-migration / untrusted fallback with no backing observation).
     static func currentValue(for series: DirectionOKRSeriesState?, unit: String?) -> String {
-        guard let series, series.hasCurrentMeasurement else { return "—" }
-        return value(series.current, unit: unit)
+        guard let series, series.hasCurrentMeasurement, let current = series.current else { return "—" }
+        return value(current, unit: unit)
     }
 
     static func signedDelta(for series: DirectionOKRSeriesState?, unit: String?) -> String {
-        guard let series, series.hasCurrentMeasurement else { return "—" }
-        return signedDelta(series.netChange, unit: unit)
+        guard let series, series.hasCurrentMeasurement, let netChange = series.netChange else { return "—" }
+        return signedDelta(netChange, unit: unit)
     }
 
     static func percent(for series: DirectionOKRSeriesState?) -> String? {
@@ -225,9 +225,7 @@ extension DirectionOKRFormat {
 /// Silently degrades when the module is disabled or the Hub returns 404/501/503, never blocking
 /// `In Progress` or `Added Here`. Strictly resets state on direction, account, manager, or tenure switch.
 struct DirectionOKRPageSection: View {
-    let directionID: String
-    @State private var store = DirectionOKRStore()
-    @State private var hostScope: DirectionOKRHostSnapshot? = nil
+    let store: DirectionOKRStore
 
     var body: some View {
         Group {
@@ -235,6 +233,9 @@ struct DirectionOKRPageSection: View {
                 if let board = store.board.value, board.hasDisplayableContent {
                     Section {
                         DirectionOKRBoardBody(store: store, board: board)
+                            // A container of its own: on the Section the identifier replaced every child's.
+                            .accessibilityElement(children: .contain)
+                            .accessibilityIdentifier("direction-okr-section")
                             .themedRow()
                     } header: {
                         DirectionOKRSectionHeader(
@@ -243,7 +244,6 @@ struct DirectionOKRPageSection: View {
                             onRefresh: { Task { await store.refresh() } }
                         )
                     }
-                    .accessibilityIdentifier("direction-okr-section")
                 } else if case .failed(let error, previous: nil) = store.board {
                     Section {
                         NoticeBanner(
@@ -263,23 +263,35 @@ struct DirectionOKRPageSection: View {
                 }
             }
         }
-        .background {
-            DirectionOKRHostScopeWatcher(directionID: directionID) { next in
-                if hostScope != next {
-                    hostScope = next
-                    if next?.scope != store.scope {
-                        store.setScope(next?.scope, client: nil)
-                    }
-                }
-            }
-        }
-        .task(id: hostScope?.scope) {
-            await bindAndLoad(hostScope)
-        }
     }
 
     private func retry() {
         Task { await store.refresh() }
+    }
+}
+
+/// Finds the direction's scope and loads its board for `DirectionOKRPageSection`. It goes on the page's `List`, which is
+/// always there: the section has no view until a board is loaded, and SwiftUI runs no modifier of an empty view.
+struct DirectionOKRPageHost: ViewModifier {
+    let directionID: String
+    let store: DirectionOKRStore
+    @State private var hostScope: DirectionOKRHostSnapshot? = nil
+
+    func body(content: Content) -> some View {
+        content
+            .background {
+                DirectionOKRHostScopeWatcher(directionID: directionID) { next in
+                    if hostScope != next {
+                        hostScope = next
+                        if next?.scope != store.scope {
+                            store.setScope(next?.scope, client: nil)
+                        }
+                    }
+                }
+            }
+            .task(id: hostScope?.scope) {
+                await bindAndLoad(hostScope)
+            }
     }
 
     private func bindAndLoad(_ snapshot: DirectionOKRHostSnapshot?) async {
@@ -299,23 +311,7 @@ struct DirectionOKRPageSection: View {
 /// Read-only Direction OKR card mounted above board columns when `TaskWorkspaceBoardView`
 /// is filtered to a specific direction (#41219).
 struct DirectionOKRWorkspaceCard: View {
-    let directionID: ConversationID
-    let manager: TaskManagerID
-    let session: TasksKernelSession
-
-    @State private var store = DirectionOKRStore()
-
-    private var desiredScope: DirectionOKRScope? {
-        guard !directionID.rawValue.isEmpty,
-              let accountID = session.accountScopeFingerprint else {
-            return nil
-        }
-        return DirectionOKRScope(
-            accountID: accountID,
-            manager: manager,
-            directionID: directionID
-        )
-    }
+    let store: DirectionOKRStore
 
     var body: some View {
         Group {
@@ -330,23 +326,49 @@ struct DirectionOKRWorkspaceCard: View {
                 }
                 .padding(Theme.Space.m)
                 .background(Theme.Fill.well, in: .rect(cornerRadius: Theme.Radius.card, style: .continuous))
+                .accessibilityElement(children: .contain)
                 .accessibilityIdentifier("tasksKernel.workspace.board.okr")
             }
         }
-        .onChange(of: desiredScope) { _, next in
-            if next != store.scope {
-                store.setScope(next, client: nil)
-            }
+    }
+}
+
+/// Loads the board for `DirectionOKRWorkspaceCard`. It goes on the task board's `ScrollView`, for the reason
+/// `DirectionOKRPageHost` gives. With no direction picked the store is cleared.
+struct DirectionOKRWorkspaceHost: ViewModifier {
+    let directionID: ConversationID?
+    let manager: TaskManagerID
+    let session: TasksKernelSession
+    let store: DirectionOKRStore
+
+    private var desiredScope: DirectionOKRScope? {
+        guard let directionID, !directionID.rawValue.isEmpty,
+              let accountID = session.accountScopeFingerprint else {
+            return nil
         }
-        .task(id: desiredScope) {
-            guard let scope = desiredScope,
-                  let client = session.makeTaskWorkspaceClient(for: manager) else {
-                store.setScope(nil, client: nil)
-                return
+        return DirectionOKRScope(
+            accountID: accountID,
+            manager: manager,
+            directionID: directionID
+        )
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .onChange(of: desiredScope) { _, next in
+                if next != store.scope {
+                    store.setScope(next, client: nil)
+                }
             }
-            store.setScope(scope, client: client)
-            await store.loadBoard()
-        }
+            .task(id: desiredScope) {
+                guard let scope = desiredScope,
+                      let client = session.makeTaskWorkspaceClient(for: manager) else {
+                    store.setScope(nil, client: nil)
+                    return
+                }
+                store.setScope(scope, client: client)
+                await store.loadBoard()
+            }
     }
 }
 
@@ -528,8 +550,11 @@ private struct DirectionOKRMetricRow: View, Equatable {
         let primary = metricBoard.primarySeries
         let hasMeasurement = primary?.hasCurrentMeasurement == true
         let targetLabel = primary.flatMap { DirectionOKRFormat.targetStatusLabel($0.targetStatus) }
-        let freshnessLabel = primary.flatMap {
-            DirectionOKRFormat.freshnessLabel(freshness: $0.freshnessState, trust: $0.measurementTrust)
+        let freshnessLabel = primary.flatMap { series -> String? in
+            if let label = DirectionOKRFormat.freshnessLabel(freshness: series.freshnessState, trust: series.measurementTrust) {
+                return label
+            }
+            return series.hasCurrentMeasurement ? nil : String(localized: "No Data [Direction OKR]")
         }
 
         VStack(alignment: .leading, spacing: Theme.Space.xs) {
@@ -584,6 +609,15 @@ private struct DirectionOKRMetricRow: View, Equatable {
                                 freshness: primary.freshnessState,
                                 trust: primary.measurementTrust
                             ),
+                            compact: true
+                        )
+                    }
+
+                    if let baseline = spec.baseline {
+                        Chip(
+                            text: String(localized: "Baseline \(DirectionOKRFormat.value(baseline, unit: spec.unit)) [Direction OKR]"),
+                            look: .neutral,
+                            shrinks: true,
                             compact: true
                         )
                     }

@@ -303,3 +303,82 @@ func TestStartedSessionIDsAndNodeOwnedSnapshot(t *testing.T) {
 		t.Fatal("NodeOwned should clear sessions no longer listed as StartedByPersona=true")
 	}
 }
+
+func TestPendingQuestionSummaryKinds(t *testing.T) {
+	questionSummary := func(ix proto.Interaction) string {
+		if len(ix.Questions) == 0 {
+			return ""
+		}
+		return ix.Questions[0].Question
+	}
+	planTitle := func(plan string) string { return "plan:" + plan }
+	toolName := func(ix proto.Interaction) string { return ix.ToolName }
+	oneLine := func(s string) string {
+		return " " + s + " "
+	}
+
+	cases := []struct {
+		name string
+		ix   proto.Interaction
+		want string
+	}{
+		{
+			name: "question uses question summary",
+			ix: proto.Interaction{
+				Kind:      proto.IxQuestion,
+				Questions: []proto.Question{{Question: "  Ship release now?  "}},
+			},
+			want: "Ship release now?",
+		},
+		{
+			name: "plan uses plan title",
+			ix: proto.Interaction{
+				Kind: proto.IxPlan,
+				Plan: "deploy-v2",
+			},
+			want: "plan:deploy-v2",
+		},
+		{
+			name: "permission combines tool name and summary",
+			ix: proto.Interaction{
+				Kind:     proto.IxPermission,
+				ToolName: "bash",
+				Summary:  "run tests",
+			},
+			want: "bash  run tests",
+		},
+		{
+			name: "elicitation falls back to trimmed summary",
+			ix: proto.Interaction{
+				Kind:    proto.IxElicitation,
+				Summary: "  Authorize external MCP tool  ",
+			},
+			want: "Authorize external MCP tool",
+		},
+		{
+			name: "elicitation with empty summary stays empty",
+			ix: proto.Interaction{
+				Kind:    proto.IxElicitation,
+				Summary: "   ",
+			},
+			want: "",
+		},
+		{
+			name: "other interaction kind falls back to summary",
+			ix: proto.Interaction{
+				Kind:    "custom",
+				Summary: "Confirm external action",
+			},
+			want: "Confirm external action",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := channelpace.PendingQuestion(tc.ix, questionSummary, planTitle, toolName, oneLine)
+			if got != tc.want {
+				t.Fatalf("PendingQuestion(%q) = %q, want %q", tc.ix.Kind, got, tc.want)
+			}
+		})
+	}
+}

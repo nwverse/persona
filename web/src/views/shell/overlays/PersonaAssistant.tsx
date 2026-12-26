@@ -195,6 +195,7 @@ export function PersonaAssistant({ sid, fresh, routed, at, onToggleSidebar }: { 
   // only there), and before the first list arrives a cold start waits instead of mounting the writer chat.
   const healthArchive = useStore((s) => {
     if (!sid || fresh || !healthModuleOff()) return "";
+    if (s.assistant?.main === sid) return "";
     let row: Session | undefined;
     for (const list of Object.values(s.sessions)) {
       row = list.find((x) => x.session_id === sid);
@@ -202,7 +203,7 @@ export function PersonaAssistant({ sid, fresh, routed, at, onToggleSidebar }: { 
     }
     row ??= s.sessionSummaries.find((x) => x.session_id === sid) ?? s.assistant?.conversations.find((x) => x.session_id === sid);
     if (row?.assistant && row.space && healthReadOnly(row.space)) return row.space;
-    return !row && !s.loaded && healthModuleOff(true) ? "wait" : "";
+    return !row && !s.loaded && !adoptedConversation(sid) ? "wait" : "";
   });
   useEffect(() => {
     if (healthArchive && healthArchive !== "wait" && sid) navigate(spacePage(healthArchive, sid, at), true);

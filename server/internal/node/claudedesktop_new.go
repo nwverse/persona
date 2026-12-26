@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -201,7 +202,7 @@ func (d *desktopStartDeps) PeerCommandRefusal() error {
 	return refusal(peerCommand, peerCommandMsg, nil)
 }
 func (d *desktopStartDeps) CreatedError(s *proto.Session, cause error, first bool) error {
-	return desktopCreatedError(s, cause, first)
+	return sessionexec.DesktopCreatedError(s, cause, first)
 }
 func (d *desktopStartDeps) SeedSession(ctx context.Context, claude, dir, id, title string) error {
 	return seedDesktopSession(ctx, claude, dir, id, title)

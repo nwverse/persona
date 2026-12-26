@@ -22,6 +22,7 @@ type Setting struct {
 	// assistant.main_background_folded bool for persona_settings get/set/reset/restore. Nil keeps
 	// the generic layout tool usable in tests and compositions without the profile seam.
 	backgroundActivity *BackgroundActivityBridge
+	bots               BotsListed // the default of Android's Bots section (bots_default.go)
 }
 
 // NewSetting binds the same store and publisher as Routes. Discovery never reads the layout row.
@@ -220,7 +221,13 @@ func (s Setting) Prepare(ctx context.Context, action string, value json.RawMessa
 	if p.targetFold != nil {
 		ReconcileBackgroundActivityState(&after, *p.targetFold)
 	}
-	p.changes = diffLayouts(state.Effective, after.Effective, p.scopes)
+	if s.bots.now() { // on both sides, so that hiding a section shown by default is a change
+		showBots(&state)
+		showBots(&after)
+		p.changes = diffWithBots(state.Effective, after.Effective, p.scopes)
+	} else {
+		p.changes = diffLayouts(state.Effective, after.Effective, p.scopes)
+	}
 	if len(p.changes) == 0 {
 		return nil, nil
 	}

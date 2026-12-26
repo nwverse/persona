@@ -435,6 +435,8 @@ type Settings struct {
 	InboxTranslateEnabled *bool `json:"inbox_translate_enabled,omitempty"`
 	// SchedulesPaused stops automatic due-task dispatch while keeping the stored schedule and its state. nil is off.
 	SchedulesPaused *bool `json:"schedules_paused,omitempty"`
+	// RuleSuggestionsEnabled: cards may suggest a standing rule (rule_suggest.go). nil is on; rules already made hold either way.
+	RuleSuggestionsEnabled *bool `json:"rule_suggestions_enabled,omitempty"`
 
 	// InboxSignals: new Inbox messages the judge links to a supervised task reach its supervisor as the signal inbox
 	// (#4293, supervise_inbox.go). nil is off (the default): each one is a supervisor turn.
@@ -1354,6 +1356,7 @@ func (s *Service) settingsChanged(ctx context.Context) {
 	s.revalidateFailedStartDeferrals(ctx)
 	s.todos.workCache.Invalidate() // the Can wait SLA may have changed how long held decisions stay held (#39237)
 	s.syncInboxMainHandoff(ctx)
+	s.ruleCardsChanged(ctx) // pending cards lose their suggested rule once the owner switches suggestions off
 	s.publish(ctx)
 }
 
@@ -1549,9 +1552,10 @@ type assistantView struct {
 	AgentAutoNamingMax           int    `json:"agent_auto_naming_max"`
 	AgentAutoNamingIntervalHours int    `json:"agent_auto_naming_interval_hours"`
 
-	InboxTriageEnabled    bool `json:"inbox_triage_enabled"`
-	InboxTranslateEnabled bool `json:"inbox_translate_enabled"`
-	SchedulesPaused       bool `json:"schedules_paused"`
+	InboxTriageEnabled     bool `json:"inbox_triage_enabled"`
+	InboxTranslateEnabled  bool `json:"inbox_translate_enabled"`
+	SchedulesPaused        bool `json:"schedules_paused"`
+	RuleSuggestionsEnabled bool `json:"rule_suggestions_enabled"`
 
 	// InboxSignals is in effect, like DoneNeedsDelivery.
 	InboxSignals bool `json:"inbox_signals"`
@@ -1624,10 +1628,10 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 	meetingReady, dictationReady := s.readTranscriptionReady(v)
 	v.MeetingTranscriptionInstall = nil // the hub's own, never shown
 	v.DictationTranscriptionInstall = nil
-	// The retired v2 boolean shells stay in storage for binary rollback, but the
-	// protocol-2 wire projection must never emit them. Clear the promoted copies
-	// so the embedded Settings cannot serialize the rollback values.
-	v.TodosV2, v.IntegrationsV2, v.SettingsV2 = nil, nil, labsPreference{}
+	// Keep the retired Labs values in storage for binary rollback, but omit them from the protocol-2 wire copy.
+	v.TodosV2 = nil
+	v.IntegrationsV2 = nil
+	v.SettingsV2 = labsPreference{}
 	if sp == "" {
 		v.MainMachineID = s.confirmedMainMachine(ctx, v)
 	} else {
@@ -1756,6 +1760,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		InboxTriageEnabled:             inboxTriageEnabledOf(v),
 		InboxTranslateEnabled:          inboxTranslateEnabledOf(v),
 		SchedulesPaused:                schedulesPausedOf(v),
+		RuleSuggestionsEnabled:         quietOn(v.RuleSuggestionsEnabled),
 		InboxSignals:                   v.InboxSignals != nil && *v.InboxSignals,
 		InboxTodoForward:               v.InboxTodoForward != nil && *v.InboxTodoForward,
 		PREventsRouteToAgent:           autonomy.BoolSetting(v.OrchestrationPolicy, "assistant.pr_events_route_to_agent", v.PREventsRouteToAgent),

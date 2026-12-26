@@ -52,6 +52,10 @@ func (s Setting) Get(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	// s.read already reconciled the canonical fold (before takeover) or derived timeline fold (after takeover).
+	if s.bots.now() {
+		showBots(&state)
+	}
 	defaults, err := recommended(state)
 	if err != nil {
 		return "", err

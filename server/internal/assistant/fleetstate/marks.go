@@ -61,6 +61,13 @@ func PublishMode(publishing, complete bool) FillMode {
 	return FillPublishComplete()
 }
 
+// DecorationPublishMode is PublishMode for a decoration pass that keeps a complete list's offline conversations only
+// when it has read the assistant's profile (keptOffline). A complete list that left them out for want of the profile is
+// not known to hold everything, so it prunes nothing (#41936).
+func DecorationPublishMode(publishing, complete, keptOffline bool) FillMode {
+	return PublishMode(publishing, complete && keptOffline)
+}
+
 // State is the last published state.
 func (m Mark) State() string { return m.state }
 

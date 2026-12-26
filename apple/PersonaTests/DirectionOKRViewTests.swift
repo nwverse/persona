@@ -116,6 +116,30 @@ struct DirectionOKRViewTests {
     }
 
     @Test func missingMeasurementDisplaysPlaceholderInsteadOfBaselineFallback() throws {
+        let omittedJSON = #"""
+        {
+          "series": { "id": "s1", "metric_id": "m1", "env_fingerprint": "ios", "role": "primary" },
+          "baseline": 640,
+          "verified_self": 0,
+          "verified_external": 0,
+          "unverified": 0,
+          "measurement_trust": "missing",
+          "target_status": "no_measurement",
+          "budget_status": "unknown",
+          "change_significance": "observing",
+          "attribution_status": "none",
+          "freshness_state": "missing"
+        }
+        """#
+        let omitted = try JSONDecoder().decode(DirectionOKRSeriesState.self, from: Data(omittedJSON.utf8))
+        #expect(omitted.current == nil)
+        #expect(omitted.netChange == nil)
+        #expect(DirectionOKRFormat.currentValue(for: omitted, unit: "ms") == "—")
+        #expect(DirectionOKRFormat.signedDelta(for: omitted, unit: "ms") == "—")
+        #expect(DirectionOKRFormat.percent(for: omitted) == nil)
+        #expect(DirectionOKRFormat.changeRate(for: omitted) == nil)
+        #expect(DirectionOKRFormat.clampedProgress(for: omitted) == nil)
+
         let missingJSON = #"""
         {
           "series": { "id": "s1", "metric_id": "m1", "env_fingerprint": "ios", "role": "primary" },
@@ -150,6 +174,14 @@ struct DirectionOKRViewTests {
         let noMeasurement = try JSONDecoder().decode(DirectionOKRSeriesState.self, from: Data(noMeasurementJSON.utf8))
         #expect(DirectionOKRFormat.currentValue(for: noMeasurement, unit: "ms") == "—")
         #expect(DirectionOKRFormat.currentValue(for: nil, unit: "ms") == "—")
+
+        // Definition-migration fallback without a backing observation also suppresses baseline/zero fallback.
+        let migrationFallbackJSON = missingJSON
+            .replacingOccurrences(of: #""measurement_trust": "missing""#, with: #""measurement_trust": "definition_changed""#)
+            .replacingOccurrences(of: #""target_status": "no_measurement""#, with: #""target_status": "not_configured""#)
+        let migrationFallback = try JSONDecoder().decode(DirectionOKRSeriesState.self, from: Data(migrationFallbackJSON.utf8))
+        #expect(DirectionOKRFormat.currentValue(for: migrationFallback, unit: "ms") == "—")
+        #expect(DirectionOKRFormat.signedDelta(for: migrationFallback, unit: "ms") == "—")
 
         // When a real measurement exists, current value and ratios render normally.
         let validJSON = missingJSON
@@ -351,7 +383,7 @@ struct DirectionOKRViewTests {
         await mock.enqueue(json: #"{"default":"assistant","managers":[{"id":"assistant","online":true,"tasks_contracts_v1":true,"module_features":["modules","module.task-workspace"]}]}"#)
         await mock.enqueue(json: #"{"tasks":[],"counts":{"open":0,"closed":0,"needs_you":0}}"#)
 
-        let session = TasksKernelSession()
+        let session = TasksKernelSession(kept: .forTests())
         session.configure(.init(makeTransport: { _ in mock.makeTransport() }, toast: { _ in }))
 
         let scopeA = TasksKernelScopeKey(
