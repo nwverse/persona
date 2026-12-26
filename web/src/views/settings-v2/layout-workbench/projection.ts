@@ -7,7 +7,7 @@ import { COMPOSER_ACTIONS_REGION } from "../../chat/composer-actions-placements"
 import { COMPOSER_STATUS_BAR_REGION } from "../../chat/composer-status-bar-placements";
 import { MESSAGE_BACKGROUND_ACTIVITY } from "../../chat/message-process-blocks-placements";
 import { NAV_CONVERSATION_ROW_DIRECTION_BADGE, SIDEBAR_CONVERSATIONS_REGION } from "../../sidebar-placements";
-import { isAdvancedTarget, WORKBENCH_DOMAINS, WORKBENCH_REGIONS, type WorkbenchDomainId } from "../interface-layout-catalog";
+import { isAdvancedItem, isAdvancedRegion, WORKBENCH_DOMAINS, WORKBENCH_REGIONS, type WorkbenchDomainId } from "../interface-layout-catalog";
 import {
   COMPOSER_TRAILING_ACTIONS_REGION,
   resolveOverviewWorkbenchRegion,
@@ -78,6 +78,7 @@ export function createWorkbenchProjection(
 
 export function visibleWorkbenchRegions(regions: readonly ResolvedWorkbenchRegion[]): readonly ResolvedWorkbenchRegion[] {
   return regions.filter((resolved) => {
+    if (resolved.leftOut) return false;
     if (
       (resolved.region.id === COMPOSER_STATUS_BAR_REGION || resolved.region.id === COMPOSER_TRAILING_ACTIONS_REGION) &&
       resolved.items.length === 0
@@ -94,19 +95,20 @@ export function visibleWorkbenchRegions(regions: readonly ResolvedWorkbenchRegio
 }
 
 /** A region as the workbench shows it with advanced options off. Never compute a write from it: it is incomplete. */
-function withoutAdvancedItems(resolved: ResolvedWorkbenchRegion): ResolvedWorkbenchRegion {
-  const items = resolved.items.filter((entry) => !entry.item.advanced);
+function withoutAdvanced(resolved: ResolvedWorkbenchRegion): ResolvedWorkbenchRegion {
+  if (isAdvancedRegion(resolved.region)) return { ...resolved, items: [], modified: false, leftOut: true };
+  const items = resolved.items.filter((entry) => !isAdvancedItem(entry.item));
   if (items.length === resolved.items.length) return resolved;
   return { ...resolved, items, modified: Boolean(resolved.areaModified) || items.some((entry) => entry.overridden) };
 }
 
-/** How many advanced settings are customized; the order of an all-advanced region counts as one. */
+/** How many advanced settings are customized. The style, limit and order of a left-out region count as one: nothing else tells. */
 function countCustomizedAdvanced(regions: readonly ResolvedWorkbenchRegion[]): number {
   return regions.reduce(
     (sum, { region, items, areaModified }) =>
       sum +
-      items.filter((entry) => entry.item.advanced && entry.overridden).length +
-      (areaModified && isAdvancedTarget(region.id) ? 1 : 0),
+      items.filter((entry) => entry.overridden && isAdvancedItem(entry.item)).length +
+      (areaModified && isAdvancedRegion(region) ? 1 : 0),
     0,
   );
 }
@@ -146,7 +148,7 @@ export function withNavigationPreferences(
   });
   const regionsById = byRegionId(resolvedRegions);
   const searchableRegions = visibleWorkbenchRegions(resolvedRegions);
-  const shownRegions = advancedOptions ? resolvedRegions : resolvedRegions.map(withoutAdvancedItems);
+  const shownRegions = advancedOptions ? resolvedRegions : resolvedRegions.map(withoutAdvanced);
   const visibleRegions = advancedOptions ? searchableRegions : visibleWorkbenchRegions(shownRegions);
   const shownRegionsById = advancedOptions ? regionsById : byRegionId(shownRegions);
   return {
@@ -155,7 +157,7 @@ export function withNavigationPreferences(
     searchableRegions,
     visibleRegions,
     shownRegionsById,
-    customizedAdvancedCount: countCustomizedAdvanced(resolvedRegions),
+    customizedAdvancedCount: countCustomizedAdvanced(searchableRegions),
     overviewModified: regionsById.get("core/overview.cards-and-sections")?.modified ?? false,
     activeRegion: (regionId: string) => {
       const target = shownRegionsById.get(regionId);

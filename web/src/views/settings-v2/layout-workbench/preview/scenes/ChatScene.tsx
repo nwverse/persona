@@ -853,7 +853,7 @@ export function ChatScene({
             {!answerBodyEntry && <div data-testid="uil-preview-plain-reply">{answerBody}</div>}
 
             {/* Approval & Action Cards (host-protected surface using real WorkGroupHeaderView + Button atoms) */}
-            <PreviewZone
+            {!interactionRegion.leftOut && <PreviewZone
               regionId="core/conversation.interactive-cards"
               activeRegionId={activeRegionId}
               focusedItemId={focusedItemId}
@@ -906,7 +906,7 @@ export function ChatScene({
                   </span>
                 </div>
               </div>
-            </PreviewZone>
+            </PreviewZone>}
 
             {/* Assistant Reply Model Label + Real ReplyBar Footer */}
             <div className="flex flex-col gap-0.5">
@@ -944,6 +944,7 @@ export function ChatScene({
                 ))}
                 <PreviewZone
                   regionId={messageMenu.region.id}
+                  leftOut={messageMenu.leftOut}
                   activeRegionId={activeRegionId}
                   focusedItemId={focusedItemId}
                   onSelectZone={onSelectZone}
@@ -974,7 +975,7 @@ export function ChatScene({
                         className={cx(REPLY_BAR_BUTTON, "hover:text-ink")}
                         onClick={(e) => {
                           e.stopPropagation();
-                          onSelectZone(messageMenu.region.id, null);
+                          onSelectZone(messageMenu.leftOut ? messageFooterRegion.region.id : messageMenu.region.id, null);
                           replyMoreMenu.open(e);
                         }}
                       />

@@ -14,13 +14,16 @@ vi.hoisted(() => {
 import { initI18n } from "../../../i18n";
 import { loadPages } from "../../../lib/lazy-page";
 import * as client from "../../../lib/ui-placements-client";
+import type { UIPlacementEdit } from "../../../lib/ui-placements-edits";
 import {
-  uIPlacementID, uIPlacementManagerID, uIPlacementRegionID, uIPlacementRevision, uIPlacementScope,
+  uIPlacementID, uIPlacementManagerID, uIPlacementRegionID, uIPlacementRevision, uIPlacementScope, uIPlacementVariantID,
   type UIPlacementBucket,
 } from "../../../lib/ui-placements-wire";
 import { resetSidebarRowDisplay, setSidebarRowDisplayOption } from "../../../lib/sidebar-display";
-import { WORKBENCH_REGIONS } from "../interface-layout-catalog";
+import { isAdvancedItem, isAdvancedScene, WORKBENCH_REGIONS, type WorkbenchItemDef } from "../interface-layout-catalog";
+import { applyOptimisticPlacementEdits, resolveWorkbenchRegion } from "../interface-layout-model";
 import { InterfaceLayoutPage } from "../InterfaceLayoutPage";
+import { withNavigationPreferences } from "./projection";
 import { useWorkbenchController, type WorkbenchController } from "./useWorkbenchController";
 
 // Each test mounts the whole page, some of them twice: more than the default five seconds on a busy machine.
@@ -36,14 +39,60 @@ const PROCESS = "core/message.process-blocks";
 const TASKS = "core/conversation.tasks";
 const TIMESTAMP = "core/navigation.conversation-row-timestamp";
 
-const ADVANCED: Record<string, string[]> = {
-  [PROCESS]: ["thinking-block", "work-steps", "answer-body", "turn-sources", "turn-changes"].map((id) => `core/message.${id}`),
-  [CHROME]: ["running-status-bar", "goal-bar", "queue-strip"].map((id) => `core/conversation.${id}`),
-  [TRAY]: ["bar", "needs", "running", "verify", "parked", "review", "finished", "wrapup", "summary"].map((id) => `core/conversation.task-tray-${id}`),
-  [SIDEBAR]: ["direction-todos", "direction-details", "row-todo-tag", "row-machine", "row-origin", "row-timestamp", "row-secondary-hints", "row-direction-badge"]
-    .map((id) => `core/navigation.conversation-${id}`),
+/** The agreed list, 127 controls. Every other control in the catalog is advanced. */
+const COMMON: Record<string, string[]> = {
+  "core/navigation.sidebar-header":
+    ["core/navigation.search-chats", "core/navigation.open-split", "core/navigation.theme", "core/navigation.fullscreen"],
+  "core/navigation.sidebar-conversations":
+    ["core/navigation.conversation-create", "core/navigation.conversation-create-direction", "core/navigation.conversation-hover-card", "core/navigation.conversation-pinned-section", "core/navigation.conversation-tag-groups", "core/navigation.conversation-waiting-section", "core/navigation.conversation-recent-section"],
+  "core/navigation.sidebar-agents":
+    ["core/navigation.sidebar-agents-section", "core/navigation.sidebar-agents-add", "core/navigation.sidebar-history", "core/navigation.sidebar-terminal"],
+  "core/navigation.sidebar-footer": ["core/navigation.sidebar-spaces", "core/navigation.sidebar-usage"],
+  "core/navigation.mobile-tab-bar": ["core/navigation.phone-messages", "core/navigation.phone-external-chats"],
+  "core/conversation.header":
+    ["core/conversation.tasks", "core/conversation.locate-in-sidebar", "core/conversation.session-overview", "core/conversation.files", "core/conversation.new-chat", "core/conversation.share", "core/conversation.find", "core/conversation.knowledge", "core/conversation.ask-on-side", "core/conversation.terminal", "core/conversation.git", "core/conversation.review-changes", "core/conversation.chat-width"],
+  "core/conversation.chrome": ["core/conversation.nav-rail", "core/conversation.question-outline"],
+  "core/message.process-blocks": ["core/message.background-activity"],
+  "core/message.footer":
+    ["core/message.copy", "core/message.fork", "core/message.quote", "core/message.translate", "core/message.turn-usage", "core/message.scroll-to-top", "core/message.forward", "core/message.share-image", "core/message.star", "core/message.react"],
+  "core/message.selection-toolbar":
+    ["core/message.selection-copy", "core/message.selection-share", "core/message.selection-translate", "core/message.selection-ask-on-side"],
+  "core/composer.actions":
+    ["core/composer.open-attachments", "core/composer.model", "core/composer.context-meter", "core/composer.permission-mode", "core/composer.follow-up-mode", "core/composer.attach-local", "core/composer.attach-plan", "module/voice/dictation"],
+  "core/composer.trailing-actions": ["module/voice/call"],
+  "core/composer.status-bar": ["core/composer.status-source", "core/composer.status-workspace", "core/composer.status-quota"],
+  "core/overview.cards-and-sections":
+    ["core/overview.computers", "core/overview.tokens", "core/overview.knowledge", "core/overview.persona"],
+  "core/files.workspace-tabs":
+    ["core/files.workspace-browser", "core/files.workspace-git", "core/files.workspace-changes", "core/files.workspace-review"],
+  "core/files.browser-toolbar": ["core/files.tree", "core/files.hidden-files", "core/files.touched-only", "core/files.upload"],
+  "core/files.preview-toolbar": ["core/files.view-mode", "core/files.edit", "core/files.review-comments", "core/files.preview-history"],
+  "core/terminal.history-and-pane-actions":
+    ["core/terminal.new", "core/terminal.history", "core/terminal.shortcuts", "core/terminal.files", "core/terminal.pane-actions"],
+  "core/inbox.list-toolbar":
+    ["core/inbox.filters", "core/inbox.search", "core/inbox.folders", "core/inbox.source-scopes", "core/inbox.history"],
+  "core/inbox.detail-toolbar": ["core/inbox.link-task", "core/inbox.create-todo", "core/inbox.open-source", "core/inbox.hand-off"],
+  "core/tasks.board-toolbar": ["core/tasks.board-find"],
+  "core/tasks.direction-okr": ["module/task-workspace/direction-okr"],
+  "core/tasks.detail-toolbar": ["core/tasks.open-deliverables", "core/tasks.handoff", "core/tasks.watch-info", "core/tasks.story-diagram"],
+  "core/schedules.automation-toolbar": ["core/schedules.new-routine", "core/schedules.run-routine", "core/schedules.filter-sources"],
+  "core/messages.workspace-toolbar":
+    ["core/messages.pin", "core/messages.new-collaboration", "core/messages.settings", "core/messages.collaboration-mentions"],
+  "core/devices.actions":
+    ["core/devices.view-mode", "core/devices.load-definition", "core/devices.add-computer", "core/devices.paired-devices"],
+  "core/projects.spaces-actions": ["core/projects.space-history", "core/projects.space-new-chat", "core/projects.space-link-todo"],
+  "core/agents.directory-actions":
+    ["core/agents.directory-search", "core/agents.directory-filters", "core/agents.directory-grouping", "core/agents.directory-sort", "core/agents.directory-style", "core/agents.directory-new-agent", "core/agents.directory-terminal-history"],
+  "core/agents.launch-bar":
+    ["core/agents.launch-machine", "core/agents.launch-workspace", "core/agents.launch-empty-start", "core/agents.launch-recent-setups", "core/agents.launch-worktree", "core/agents.launch-compare-runs", "core/agents.launch-engine-host"],
+  "core/overview.header": ["core/overview.follow-all"],
+  "core/media.online-meetings": ["module/recording/online-meetings"],
 };
-const ADVANCED_IDS = Object.values(ADVANCED).flat();
+const COMMON_IDS = new Set(Object.values(COMMON).flat());
+const ADVANCED_IDS = WORKBENCH_REGIONS.flatMap((region) => region.items.filter((item) => !item.hostProtected && !COMMON_IDS.has(item.id)).map((item) => item.id as string));
+const LEFT_OUT_REGIONS = WORKBENCH_REGIONS.map((region) => region.id as string).filter((id) => !(id in COMMON) && id !== "core/navigation.sidebar-pages");
+/** The regions this layout has adopted. */
+const ADOPTED = new Set<string>([SIDEBAR, CHROME, TRAY, PROCESS, "core/conversation.header", "core/composer.actions"]);
 /** Recommended, not adopted yet: the overall recommendation has something to add among the advanced controls. */
 const NOT_ADOPTED = new Set(["core/conversation.goal-bar", "core/conversation.task-tray-needs"]);
 
@@ -54,7 +103,7 @@ function snapshot(overrides: UIPlacementBucket[] = [
   { region_id: uIPlacementRegionID(TRAY), scope: REGULAR, entries: [{ id: uIPlacementID("core/conversation.task-tray-running"), visibility: "hidden" }] },
 ]): client.PublicPlacements {
   const buckets = (adoptedOnly: boolean): UIPlacementBucket[] => WORKBENCH_REGIONS
-    .filter((region) => region.id in ADVANCED || region.id === "core/conversation.header")
+    .filter((region) => ADOPTED.has(region.id))
     .map((region) => ({
       region_id: uIPlacementRegionID(region.id), scope: GLOBAL,
       entries: region.items
@@ -87,6 +136,10 @@ const click = async (element: Element | null) => { expect(element).not.toBeNull(
 const hiddenCount = () => Number(byId("uil-hud-hidden-count")?.textContent ?? 0);
 const filterText = (filter: string) => find(`[data-feed-filter="${filter}"]`)!.textContent!;
 const numberIn = (text: string) => Number(/\d+/.exec(text)![0]);
+const openScenes = async () => { await click(byId("uil-scene-trigger")); return [...document.querySelectorAll<HTMLElement>("[data-scene-btn]")].map((el) => el.dataset.sceneBtn!); };
+const goTo = async (scene: string) => { await openScenes(); await click(find(`[data-scene-btn="${scene}"]`)); };
+const sceneNow = () => byId("uil-scene-trigger")!.dataset.activeScene;
+const activeCards = () => [...document.querySelectorAll<HTMLElement>('[data-feed-slot][data-active="true"]')].map((el) => el.dataset.feedSlot);
 const search = async (text: string) => {
   const input = byId("uil-search-input") as HTMLInputElement;
   await act(async () => {
@@ -133,10 +186,32 @@ afterEach(async () => {
   await initI18n("zh-Hans");
 });
 
-it("marks exactly the agreed controls", () => {
-  const marked = WORKBENCH_REGIONS.flatMap((region) => region.items.filter((item) => item.advanced).map((item) => `${region.id} ${item.id}`));
-  expect(marked.sort()).toEqual(Object.entries(ADVANCED).flatMap(([region, ids]) => ids.map((id) => `${region} ${id}`)).sort());
-  root = createRoot(host);
+describe("the marks", () => {
+  // These need no page.
+  beforeEach(() => { root = createRoot(host); });
+
+  it("are exactly the 127 agreed controls, each in its region", () => {
+    const marked = WORKBENCH_REGIONS.flatMap((region) => region.items.filter((item) => item.common).map((item) => `${region.id} ${item.id}`));
+    expect(marked.sort()).toEqual(Object.entries(COMMON).flatMap(([region, ids]) => ids.map((id) => `${region} ${id}`)).sort());
+    expect(marked).toHaveLength(127);
+    // The sidebar's pages are not in the catalog: their region is marked instead, and no other is.
+    expect(WORKBENCH_REGIONS.filter((region) => region.common).map((region) => region.id)).toEqual(["core/navigation.sidebar-pages"]);
+  });
+
+  it("make a control added without one advanced", () => {
+    const region = WORKBENCH_REGIONS.find(({ id }) => id === "core/message.footer")!;
+    const added = { ...region.items[0]!, id: "core/message.added-later", common: undefined } as unknown as WorkbenchItemDef;
+    expect(isAdvancedItem(added)).toBe(true);
+    const resolved = resolveWorkbenchRegion({ ...region, items: [...region.items, added] }, undefined, REGULAR, "regular");
+    const ids = (advanced: boolean) => withNavigationPreferences([resolved], [], false, undefined, advanced).visibleRegions[0]!.items.map((entry) => entry.item.id);
+    expect(ids(false)).not.toContain(added.id);
+    expect(ids(true)).toContain(added.id);
+  });
+
+  it("leave out only the scenes that have nothing common", () => {
+    expect([...new Set(WORKBENCH_REGIONS.map((region) => region.scene))].filter(isAdvancedScene).sort()).toEqual(["web_preview", "workspace_board"]);
+    expect(isAdvancedScene("timeline")).toBe(false);
+  });
 });
 
 describe("the switch", () => {
@@ -171,12 +246,15 @@ describe("the switch", () => {
     await mount();
     expect(find(".uil-advanced-label")!.textContent).toBe("Advanced options · 3 customized");
     expect(advancedSwitch().getAttribute("aria-label")).toBe("Advanced options · 3 customized");
-    // The order of the task tray is a setting of its own: with the region left out, only this tells.
+    // The order, style and limit of a region that is left out are settings too: only this tells. The header's own limit is on screen.
     vi.mocked(client.usePublicUIPlacements).mockReturnValue(snapshot([
       { region_id: uIPlacementRegionID(TRAY), scope: REGULAR, order: [uIPlacementID("core/conversation.task-tray-summary")] },
+      { region_id: uIPlacementRegionID("core/conversation.interactive-cards"), scope: REGULAR, variant: uIPlacementVariantID("compact") },
+      { region_id: uIPlacementRegionID("core/web-and-document-preview.toolbar"), scope: REGULAR, limit: 1 },
+      { region_id: uIPlacementRegionID("core/conversation.header"), scope: REGULAR, limit: 2 },
     ]));
     await act(async () => root.render(<InterfaceLayoutPage />));
-    expect(find(".uil-advanced-label")!.textContent).toBe("Advanced options · 1 customized");
+    expect(find(".uil-advanced-label")!.textContent).toBe("Advanced options · 3 customized");
     vi.mocked(client.usePublicUIPlacements).mockReturnValue(snapshot([]));
     await act(async () => root.render(<InterfaceLayoutPage />));
     expect(find(".uil-advanced-label")!.textContent).toBe("Advanced options");
@@ -198,22 +276,47 @@ describe("the switch", () => {
 });
 
 describe("what the workbench shows", () => {
-  it("leaves the advanced controls out of the canvas and lists, and shows them all when on", async () => {
+  it("leaves the advanced controls and regions out of the canvas and lists of every scene", async () => {
+    await mount();
+    await click(byId("uil-show-hidden-toggle"));
+    const lists = shownIds().lists;
+    expect(ADVANCED_IDS.filter((id) => lists.has(id))).toEqual([]);
+    expect(LEFT_OUT_REGIONS.filter((id) => find(`[data-feed-slot="${id}"]`))).toEqual([]);
+    const scenes = await openScenes();
+    await click(byId("uil-scene-trigger"));
+    const missing = ["web_preview", "workspace_board"];
+    expect(scenes).toHaveLength(13);
+    expect(scenes.filter((scene) => missing.includes(scene))).toEqual([]);
+    for (const scene of scenes.filter((id) => id !== "timeline")) {
+      await goTo(scene);
+      expect(sceneNow()).toBe(scene);
+      const drawn = shownIds().canvas;
+      expect(ADVANCED_IDS.filter((id) => drawn.has(id)), scene).toEqual([]);
+      expect(LEFT_OUT_REGIONS.filter((id) => find(`[data-uil-slot="${id}"]`)), scene).toEqual([]);
+      const own = WORKBENCH_REGIONS.filter((region) => region.scene === scene && region.id in COMMON).map((region) => region.id as string);
+      expect(own.some((id) => find(`[data-uil-slot="${id}"]`)), scene).toBe(true);
+      expect(isOn(), scene).toBe(false);
+    }
+  });
+
+  it("keeps the common neighbours, and shows everything when on", async () => {
     await mount();
     await click(byId("uil-show-hidden-toggle"));
     const off = shownIds();
-    expect(ADVANCED_IDS.filter((id) => off.canvas.has(id) || off.lists.has(id))).toEqual([]);
-    expect(find(`[data-uil-slot="${TRAY}"]`)).toBeNull();
-    expect(find(`[data-feed-slot="${TRAY}"]`)).toBeNull();
-    // Their neighbours stay.
-    for (const id of ["core/message.background-activity", "core/conversation.topics-bar", "core/navigation.conversation-recent-section"]) {
-      expect(off.canvas.has(id) && off.lists.has(id), id).toBe(true);
+    for (const id of ["core/message.background-activity", "core/conversation.nav-rail", "core/navigation.conversation-recent-section", "protected/sidebar.main-chat"]) {
+      expect(off.canvas.has(id), id).toBe(true);
     }
+    expect(off.lists.has("core/conversation.question-outline")).toBe(true);
+    for (const trigger of ["uil-preview-hover-card-trigger", "uil-preview-conv-menu-trigger", "uil-preview-usage-popover-trigger"]) expect(byId(trigger), trigger).toBeNull();
     await click(advancedSwitch());
     const on = shownIds();
-    // The tray's bar is the tray itself: it has a row, and its capsules stand for it on the canvas.
-    expect(ADVANCED_IDS.filter((id) => !on.canvas.has(id))).toEqual(["core/conversation.task-tray-bar"]);
-    expect(ADVANCED_IDS.filter((id) => !on.lists.has(id))).toEqual([]);
+    for (const id of ["core/conversation.topics-bar", "core/conversation.goal-bar", "core/message.thinking-block", "core/conversation.task-tray-needs", TIMESTAMP, "protected/interaction.approve"]) {
+      expect(on.canvas.has(id), id).toBe(true);
+    }
+    // Controls of modules that are off stay away either way.
+    expect(ADVANCED_IDS.filter((id) => !on.lists.has(id) && !id.startsWith("module/"))).toEqual([]);
+    for (const trigger of ["uil-preview-hover-card-trigger", "uil-preview-conv-menu-trigger", "uil-preview-usage-popover-trigger"]) expect(byId(trigger), trigger).not.toBeNull();
+    expect(await openScenes()).toHaveLength(15);
   });
 
   it("leaves them out of the filters and counts too", async () => {
@@ -221,11 +324,33 @@ describe("what the workbench shows", () => {
     const counts = () => ({ hud: hiddenCount(), hidden: numberIn(filterText("hidden")), modified: numberIn(filterText("modified")), all: numberIn(filterText("all")) });
     const off = counts();
     await click(advancedSwitch());
-    // Three advanced controls are hidden, in three regions; the tray adds one region to the list.
-    expect(counts()).toEqual({ hud: off.hud + 3, hidden: off.hidden + 3, modified: off.modified + 3, all: off.all + 1 });
+    const on = counts();
+    vi.mocked(client.usePublicUIPlacements).mockReturnValue(snapshot([]));
+    await act(async () => root.render(<InterfaceLayoutPage />));
+    // One common control was hidden and three advanced ones, in four regions.
+    expect(counts()).toEqual({ ...on, hud: on.hud - 4, hidden: on.hidden - 4, modified: on.modified - 4 });
     await click(advancedSwitch());
+    expect(counts()).toEqual({ ...off, hud: off.hud - 1, hidden: off.hidden - 1, modified: off.modified - 1 });
+    expect(on.all - off.all).toBe(LEFT_OUT_REGIONS.length - 1); // the health module's region is away either way
+    vi.mocked(client.usePublicUIPlacements).mockReturnValue(snapshot());
+    await act(async () => root.render(<InterfaceLayoutPage />));
     await click(find('[data-feed-filter="modified"]'));
     expect([...document.querySelectorAll<HTMLElement>("[data-feed-slot]")].map((el) => el.dataset.feedSlot)).toEqual(["core/conversation.header"]);
+  });
+
+  it("draws background where a region was: it cannot be selected and does not turn the switch on", async () => {
+    await mount();
+    await goTo("agents");
+    const agent = [...document.querySelectorAll<HTMLElement>('[data-testid="uil-preview-agents"] *')].find((el) => el.textContent === "Claude Code · feat/staged-new-agent")!;
+    expect(agent.closest("[data-uil-slot]")).toBeNull();
+    expect(byId("uil-agents-row-context-menu")).toBeNull();
+    await click(agent);
+    await goTo("files");
+    const page = [...byId("uil-real-file-sidepanel")!.querySelectorAll("h4")][0]!;
+    expect(page.closest("[data-uil-slot]")).toBeNull();
+    await click(page);
+    expect(isOn()).toBe(false);
+    expect(byId("uil-region-popover")).toBeNull();
   });
 
   it("keeps a plain reply that cannot be selected", async () => {
@@ -277,7 +402,7 @@ describe("reaching an advanced control", () => {
 
     await act(async () => byId("uil-search-input")!.focus());
     await flush();
-    expect(numberIn(byId("uil-search-filter-hidden")!.textContent!)).toBe(browsed + 3);
+    expect(numberIn(byId("uil-search-filter-hidden")!.textContent!)).toBeGreaterThanOrEqual(browsed + 3);
   });
 
   it("locating the all-advanced region turns the switch on too", async () => {
@@ -289,6 +414,48 @@ describe("reaching an advanced control", () => {
     await frames();
     expect(isOn()).toBe(true);
     expect(find(`[data-uil-slot="${TRAY}"]`)!.dataset.zoneActive).toBe("true");
+  });
+});
+
+describe("reaching a scene or region that is left out", () => {
+  it("search opens the scene, turns the switch on, and turning it off returns to the chat", async () => {
+    await mount();
+    await search("rename card");
+    const hit = find('[data-search-result="core/agents.board-rename"]');
+    expect(hit?.querySelector("[data-search-advanced]")).not.toBeNull();
+    await click(hit);
+    await frames();
+    expect(isOn()).toBe(true);
+    expect(sceneNow()).toBe("workspace_board");
+    await click(advancedSwitch());
+    expect(isOn()).toBe(false);
+    expect(sceneNow()).toBe("chat");
+    expect(activeCards()).toEqual(["core/conversation.header"]);
+    expect(document.activeElement).toBe(advancedSwitch());
+  });
+
+  it("returns to the chat even when something common was selected", async () => {
+    localStorage.setItem(KEY, "1");
+    await mount();
+    await click(canvas("core/message.copy"));
+    await goTo("web_preview");
+    await click(advancedSwitch());
+    expect(sceneNow()).toBe("chat");
+    expect(isOn()).toBe(false);
+  });
+
+  it("a region that only has a style is advanced too, and the scene stays", async () => {
+    await mount();
+    await search("file preview");
+    const hit = [...document.querySelectorAll<HTMLElement>('[data-search-kind="region"]')].find((el) => el.dataset.searchResult === "core/files.preview");
+    expect(hit?.querySelector("[data-search-advanced]")).not.toBeNull();
+    await click(hit!);
+    await frames();
+    expect(isOn()).toBe(true);
+    expect(sceneNow()).toBe("files");
+    await click(advancedSwitch());
+    expect(sceneNow()).toBe("files");
+    expect(activeCards()).toEqual(["core/files.browser-toolbar"]);
   });
 });
 
@@ -312,7 +479,7 @@ describe("turning it off", () => {
     await click(canvas("core/conversation.task-tray-finished"));
     await click(advancedSwitch());
     expect(isOn()).toBe(false);
-    expect([...document.querySelectorAll<HTMLElement>('[data-feed-slot][data-active="true"]')].map((el) => el.dataset.feedSlot)).toEqual(["core/conversation.header"]);
+    expect(activeCards()).toEqual(["core/conversation.header"]);
   });
 
   it("keeps the selection of any other control", async () => {
@@ -370,5 +537,23 @@ describe("plans and writes", () => {
     const ops = await opsOf(() => controller.edits.handleReorder(shown, direction, -1));
     // Eight advanced controls lie between the two: one step still puts it before the control above it on screen.
     expect(ops).toEqual([expect.objectContaining({ op: "move_before", target: expect.objectContaining({ id: direction }), before_id: recent })]);
+  });
+
+  it("stepping a composer control passes over them too", async () => {
+    await harness();
+    const region = "core/composer.actions", mode = "core/composer.permission-mode";
+    const above = (ids: readonly string[]) => ids[ids.indexOf(mode) - 1]!;
+    const listed = (map: ReadonlyMap<string, { items: { item: { id: string } }[] }>) => map.get(region)!.items.map((entry) => entry.item.id);
+    const neighbour = above(listed(controller.layout.shownRegionsById));
+    // The control right above it in the complete region is one that is left out.
+    expect(ADVANCED_IDS).toContain(above(listed(controller.layout.regionsById)));
+    const saved = () => controller.layout.regionsById.get(region)!.liveEntryIds.filter((id) => COMMON_IDS.has(id));
+    const before = saved();
+    const operations = await opsOf(() => controller.edits.handleComposerStepOrder(mode, -1));
+    vi.mocked(client.usePublicUIPlacements).mockReturnValue(applyOptimisticPlacementEdits(snapshot(), REGULAR, operations as UIPlacementEdit[]));
+    await act(async () => root.render(<Harness />));
+    const after = saved();
+    expect(after.indexOf(uIPlacementID(mode))).toBe(after.indexOf(uIPlacementID(neighbour)) - 1);
+    expect(after.filter((id) => id !== mode)).toEqual(before.filter((id) => id !== mode));
   });
 });

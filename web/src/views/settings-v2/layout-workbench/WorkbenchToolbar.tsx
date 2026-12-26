@@ -9,7 +9,7 @@ import { uIPlacementScope, type UIPlacementScope } from "../../../lib/ui-placeme
 import { Switch } from "../../../ui/atoms";
 import { Icon, type IconName } from "../../../ui/icons";
 import { setTheme } from "../../theme";
-import type { WorkbenchScene } from "../interface-layout-catalog";
+import { isAdvancedScene, type WorkbenchScene } from "../interface-layout-catalog";
 import { COPY_TARGET_OPTIONS } from "../interface-layout-model";
 import { HistoryPopover } from "./HistoryPopover";
 import type { LayoutTransferMode } from "./LayoutTransferDialog";
@@ -134,6 +134,7 @@ export function WorkbenchToolbar({
     restoreAlignRight,
   } = navigation.toolbar;
   const { assistantName, totalHiddenCount, regionsById, customizedAdvancedCount } = layout;
+  const sceneShown = ({ id }: { id: WorkbenchScene }) => advancedOptions || !isAdvancedScene(id);
   const advancedRef = useRef<HTMLLabelElement>(null);
   const advancedLabel = customizedAdvancedCount > 0
     ? t("settings-ui-layout.advanced_options_customized", { count: customizedAdvancedCount })
@@ -394,7 +395,7 @@ export function WorkbenchToolbar({
               >
                 <div className="uil-locate-group">
                   <div className="uil-locate-group-label">{t("settings-ui-layout.scene_primary_menu_title")}</div>
-                  {PRIMARY_SCENES.map((entry) => {
+                  {PRIMARY_SCENES.filter(sceneShown).map((entry) => {
                     const selected = scene === entry.id;
                     return (
                       <button
@@ -419,7 +420,7 @@ export function WorkbenchToolbar({
                 </div>
                 <div className="uil-locate-group">
                   <div className="uil-locate-group-label">{t("settings-ui-layout.scene_more_menu_title")}</div>
-                  {SECONDARY_SCENES.map((entry) => {
+                  {SECONDARY_SCENES.filter(sceneShown).map((entry) => {
                     const selected = scene === entry.id;
                     return (
                       <button

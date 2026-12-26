@@ -9,7 +9,10 @@ import { COMPOSER_SAVED_PROMPTS_REGION } from "../../chat/composer-saved-prompt-
 import {
   getWorkbenchItem,
   getWorkbenchRegion,
+  isAdvancedRegion,
+  isAdvancedScene,
   isAdvancedTarget,
+  WORKBENCH_REGIONS,
   type WorkbenchManagementLink,
   type WorkbenchScene,
 } from "../interface-layout-catalog";
@@ -130,6 +133,12 @@ export function computeScopeMismatch(
 const ADVANCED_OPTIONS_KEY = "persona.ui-layout.advanced-options";
 const DEFAULT_REGION_ID = "core/conversation.header";
 
+/** Where the selection goes when its region is left out: one the scene still has. */
+function shownRegionIn(scene: WorkbenchScene): string {
+  if (scene === "chat" || isAdvancedScene(scene)) return DEFAULT_REGION_ID;
+  return WORKBENCH_REGIONS.find((region) => region.scene === scene && !isAdvancedRegion(region))?.id ?? DEFAULT_REGION_ID;
+}
+
 function rememberedAdvancedOptions(): boolean {
   try {
     return browserStorage()?.getItem(ADVANCED_OPTIONS_KEY) === "1";
@@ -235,13 +244,14 @@ export function useWorkbenchNavigation({ onNavigate }: InterfaceLayoutPageProps)
       setOverlayAnchor(null);
       setRawSelection((cur) =>
         isAdvancedTarget(cur.regionId, cur.itemId)
-          ? selectWorkbenchRegion(cur, isAdvancedTarget(cur.regionId) ? DEFAULT_REGION_ID : cur.regionId)
+          ? selectWorkbenchRegion(cur, isAdvancedTarget(cur.regionId) ? shownRegionIn(scene) : cur.regionId)
           : cur,
       );
+      if (isAdvancedScene(scene)) setScene("chat");
     }
     setAdvancedOptionsState(on);
     rememberAdvancedOptions(on);
-  }, []);
+  }, [scene]);
 
   // Whatever leads to an advanced control (search, a link, a list) also shows it, before the next paint.
   const selectionNeedsAdvanced = !advancedOptions && isAdvancedTarget(activeRegionId, focusedItemId);

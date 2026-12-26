@@ -7,7 +7,7 @@ import { DEFAULT_ROW_DISPLAY } from "../../../lib/sidebar-display";
 import type { PublicPlacements } from "../../../lib/ui-placements-client";
 import { Icon, type IconName } from "../../../ui/icons";
 import { COMPOSER_SAVED_PROMPTS_REGION } from "../../chat/composer-saved-prompt-placements";
-import { isAdvancedTarget, WORKBENCH_DOMAINS, type WorkbenchPlatform, type WorkbenchScene } from "../interface-layout-catalog";
+import { isAdvancedItem, isAdvancedRegion, WORKBENCH_DOMAINS, type WorkbenchPlatform, type WorkbenchScene } from "../interface-layout-catalog";
 import { navPagePlacementId } from "./preview/previewShared";
 import type { WorkbenchController } from "./useWorkbenchController";
 import type { PreviewHost } from "./useWorkbenchNavigation";
@@ -207,7 +207,7 @@ export function WorkbenchSearch({ controller }: WorkbenchSearchProps) {
       const regionHosts: readonly WorkbenchPlatform[] =
         regionHostSet.size > 0 ? KNOWN_HOSTS.filter((h) => regionHostSet.has(h)) : region.clients;
 
-      const regionHasHidden = items.some((e) => e.visibility === "hidden" && (advancedOptions || !e.item.advanced));
+      const regionHasHidden = items.some((e) => e.visibility === "hidden" && (advancedOptions || !isAdvancedItem(e.item)));
       list.push({
         key: `region:${region.id}`,
         kind: "region",
@@ -217,7 +217,7 @@ export function WorkbenchSearch({ controller }: WorkbenchSearchProps) {
         scene: region.scene,
         icon: region.icon,
         status: regionHasHidden ? "hidden" : "visible",
-        advanced: isAdvancedTarget(region.id),
+        advanced: isAdvancedRegion(region),
         supportedHosts: regionHosts,
         supportedOnPreviewHost: hostSupported(regionHosts, previewHost),
         aliasText: regionAliases.toLowerCase(),
@@ -256,7 +256,7 @@ export function WorkbenchSearch({ controller }: WorkbenchSearchProps) {
           scene: region.scene,
           icon: item.icon,
           status,
-          advanced: item.advanced,
+          advanced: isAdvancedRegion(region) || isAdvancedItem(item),
           supportedHosts,
           supportedOnPreviewHost: hostSupported(supportedHosts, previewHost),
           aliasText: `${aliases}${hiddenWords}`.toLowerCase(),

@@ -100,7 +100,7 @@ export function useWorkbenchController(props: InterfaceLayoutPageProps = {}) {
   const restore = useWorkbenchRestore(layout, persistence, navigation.toolbar);
   const {
     snapshot, displaySnapshot, privateSnapshot, sidebarPrefs, overviewPrefs, shownManagerId,
-    effectiveScope, resolvedRegions, regionsById, privateResolved, publicWritable, privateWritable,
+    effectiveScope, resolvedRegions, regionsById, shownRegionsById, privateResolved, publicWritable, privateWritable,
   } = layout;
   const { runPlacementPatch, runPrivatePlacementPatch, applyLocalEdit, saving, privateSaving, protectedUndoing } = persistence;
   const { restoringAll, restoringHistoryId, retryingSource } = restore;
@@ -315,12 +315,14 @@ export function useWorkbenchController(props: InterfaceLayoutPageProps = {}) {
               (row.visibility !== "pinned" || activeDestinationOf(row) === activeDest),
           )
         : legacyPeers.filter((row) => (row.item.targetRegionId ?? composerResolved.region.id) === entryTargetRegion);
-      const idx = slotPeers.findIndex((row) => row.item.id === entryId);
-      const neighbor = slotPeers[idx + direction];
+      const shownIds = new Set(shownRegionsById.get(COMPOSER_ACTIONS_REGION)?.items.map((row) => row.item.id));
+      const shownPeers = slotPeers.filter((row) => shownIds.has(row.item.id));
+      const idx = shownPeers.findIndex((row) => row.item.id === entryId);
+      const neighbor = shownPeers[idx + direction];
       if (idx < 0 || !neighbor) return;
       handleMoveItem(composerResolved, entryId, neighbor.item.id, direction > 0 ? "after" : "before");
     },
-    [canWritePlacements, handleMoveItem, regionsById, snapshot],
+    [canWritePlacements, handleMoveItem, regionsById, shownRegionsById, snapshot],
   );
 
   // Keyboard & button non-drag alternative: switch a Composer item between in-composer and bottom-bar (#28869 Phase 12-2).

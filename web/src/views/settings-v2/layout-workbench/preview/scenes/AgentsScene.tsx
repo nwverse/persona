@@ -340,6 +340,7 @@ export function AgentsScene({
           {rowRegion && (
             <PreviewZone
               regionId={ROW_MENU_REGION}
+              leftOut={rowRegion.leftOut}
               activeRegionId={activeRegionId}
               focusedItemId={focusedItemId}
               onSelectZone={onSelectZone}
@@ -363,20 +364,20 @@ export function AgentsScene({
                     <span className="font-mono text-submeta text-ink-3">~/workspace/persona</span>
                   </>
                 }
-                trailing={
+                trailing={!rowRegion.leftOut && (
                   <span
                     aria-hidden="true"
                     className="flex size-7 items-center justify-center rounded-control bg-hover text-ink"
                   >
                     <Icon name="more" size={14} />
                   </span>
-                }
+                )}
               />
 
               {/* Background sibling rows on desktop so the attached context menu reads like a real list overlay */}
               <div className="relative">
-                {!isCompact && (
-                  <div aria-hidden="true" className="pointer-events-none flex flex-col gap-2 opacity-70">
+                {(!isCompact || rowRegion.leftOut) && (
+                  <div aria-hidden="true" className={cx("pointer-events-none flex flex-col gap-2", !rowRegion.leftOut && "opacity-70")}>
                     <AgentDirectoryRowShell
                       avatar={
                         <span className="flex size-8 items-center justify-center rounded-full bg-field text-ink-2">
@@ -417,7 +418,7 @@ export function AgentsScene({
                 )}
 
                 {/* Attached right-click / row overflow context menu */}
-                <div
+                {!rowRegion.leftOut && <div
                   role="menu"
                   data-testid="uil-agents-row-context-menu"
                   className={cx(
@@ -472,13 +473,13 @@ export function AgentsScene({
                       )}
                     </>
                   )}
-                </div>
+                </div>}
               </div>
             </PreviewZone>
           )}
 
           {/* Compact History & Archive Bar */}
-          {historyRegion && (
+          {historyRegion && !historyRegion.leftOut && (
             <PreviewZone
               regionId={HISTORY_REGION}
               activeRegionId={activeRegionId}

@@ -278,6 +278,8 @@ export interface ResolvedWorkbenchRegion {
   modified: boolean;
   /** True when those overrides include the region's own order, limit, style or indentation, not only its entries. */
   areaModified?: boolean;
+  /** Set on a region the workbench leaves out while advanced options are off. The canvas then draws no control of it. */
+  leftOut?: boolean;
   /** Live entry IDs in projected order (anchors valid for move_before and copyUIPlacementRegion). */
   liveEntryIds: readonly UIPlacementID[];
   /** Allowed indentation bounds & defaults when declared for this exact scope and region. */
