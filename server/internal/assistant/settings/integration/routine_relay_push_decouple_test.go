@@ -613,6 +613,53 @@ func TestRoutineRelayPushDecoupledFromBackgroundFoldAndLayout(t *testing.T) {
 		// Flip fold true -> false via unified legacy PUT on adopted timeline.
 		relayPutAssistant(t, svc, `{"main_background_folded":false}`)
 		assertPushFlagsUnchanged("post-takeover PUT fold=false", false)
+		// Mixed batch [background-activity=hidden, mode_change=inside] and [background-activity=pinned, supervision=inside]
+		// plus undo must keep routine_relay_push_quiet and fold_routine_relay_replies unchanged.
+		curRec := doPlacement(svc, http.MethodGet, nil)
+		if curRec.Code != http.StatusOK {
+			t.Fatalf("GET placements before mixed batch -> %d: %s", curRec.Code, curRec.Body.String())
+		}
+		var curState assistantwire.UIPlacementState
+		if err := json.Unmarshal(curRec.Body.Bytes(), &curState); err != nil {
+			t.Fatal(err)
+		}
+		mixRec := doPlacement(svc, http.MethodPatch, assistantwire.UIPlacementPatch{
+			Owner:    curState.Layout.Owner,
+			Revision: curState.Layout.Revision,
+			PresetID: "compact_focus",
+			Operations: []assistantwire.UIPlacementOp{
+				{
+					Op:         assistantwire.UIPlacementOpSetVisibility,
+					Target:     &assistantwire.UIPlacementTarget{Scope: "global", RegionID: "core/message.process-blocks", ID: "core/message.background-activity"},
+					Visibility: assistantwire.UIPlacementVisibilityHidden,
+				},
+				{
+					Op:       assistantwire.UIPlacementOpSetTimelinePosition,
+					Scope:    "global",
+					ClassID:  assistantwire.UIPlacementTimelineClassIDModeChange,
+					Position: assistantwire.UIPlacementTimelinePositionInside,
+				},
+			},
+		})
+		if mixRec.Code != http.StatusOK {
+			t.Fatalf("mixed fold+timeline PATCH -> %d: %s", mixRec.Code, mixRec.Body.String())
+		}
+		var mixReceipt assistantwire.UIPlacementReceipt
+		if err := json.Unmarshal(mixRec.Body.Bytes(), &mixReceipt); err != nil {
+			t.Fatal(err)
+		}
+		assertPushFlagsUnchanged("post-takeover mixed fold+timeline PATCH", true)
+		undoMix := doPlacement(svc, http.MethodPatch, assistantwire.UIPlacementPatch{
+			Owner:    curState.Layout.Owner,
+			Revision: mixReceipt.Layout.Revision,
+			Operations: []assistantwire.UIPlacementOp{
+				{Op: assistantwire.UIPlacementOpUndoGroupedAdoption, Revision: mixReceipt.Layout.Revision},
+			},
+		})
+		if undoMix.Code != http.StatusOK {
+			t.Fatalf("undo mixed fold+timeline PATCH -> %d: %s", undoMix.Code, undoMix.Body.String())
+		}
+		assertPushFlagsUnchanged("undo mixed fold+timeline PATCH", false)
 	}); pushed {
 		t.Fatal("post-takeover fold change altered routine relay push eligibility")
 	}

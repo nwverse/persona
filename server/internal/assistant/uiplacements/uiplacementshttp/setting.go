@@ -150,7 +150,7 @@ type proposal struct {
 
 // Prepare validates the entire edit in memory. A nil proposal means no visible change.
 func (s Setting) Prepare(ctx context.Context, action string, value json.RawMessage) (*proposal, error) {
-	state, raw, workingRaw, beforeFold, adopted, err := s.read(ctx)
+	state, raw, workingRaw, _, adopted, err := s.read(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -187,17 +187,16 @@ func (s Setting) Prepare(ctx context.Context, action string, value json.RawMessa
 		}
 	} else {
 		req := w.UIPlacementPatch{Owner: p.owner, Revision: p.base, Operations: ops}
-		result, err := uiplacementsadapt.Patch(uiplacementsadapt.Record{Stored: workingRaw, EntryPresentation: true, ComposerSlots: true}, state.Recommendation, req, p.next)
+		rec := state.Recommendation
+		if adopted && rec.Timeline == nil {
+			rec.Timeline = timelineRecommendationForView(view).Timeline
+		}
+		result, err := uiplacementsadapt.Patch(uiplacementsadapt.Record{Stored: workingRaw, EntryPresentation: true, ComposerSlots: true}, rec, req, p.next)
 		if err != nil {
 			return nil, err
 		}
 		if result.Rejection != nil {
 			return nil, fmt.Errorf("layout edit rejected (%s). Check the entry choices and order with get", result.Rejection.Code)
-		}
-		if adopted && backgroundActivityVisibilityTouched(ops) {
-			if err := applyAdoptedLegacyFoldInBatch(s.backgroundActivity, workingRaw, &result, view, ops, beforeFold); err != nil {
-				return nil, err
-			}
 		}
 		p.stored = result.Stored
 		p.backgroundOps = ops

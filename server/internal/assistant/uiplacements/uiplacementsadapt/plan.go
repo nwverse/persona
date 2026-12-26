@@ -3,6 +3,7 @@ package uiplacementsadapt
 import (
 	"encoding/json"
 	"errors"
+	"reflect"
 	"slices"
 	"strings"
 
@@ -243,6 +244,53 @@ func ApplyPlan(
 		tv := newTimelineWireVisitor()
 		av.layout.AcceptTimeline(tv)
 		stored.Timeline = mergeTimeline(row.Value().Timeline, tv.value, mirrored)
+	} else if beforeAdopted && row.Value().Timeline != nil {
+		restoredTL, tlErr := restoreStoredTimeline(row.Value().Timeline.Value())
+		if tlErr != nil {
+			return Record{}, tlErr
+		}
+		adoptedLayout := av.layout.WithTimeline(restoredTL)
+		if !current.IncludeTimeline {
+			if legacyTarget := catalogSource.LegacyFoldTarget(); legacyTarget != nil {
+				visKey := string(legacyTarget.RegionID) + ":" + string(legacyTarget.ID) + ":visibility"
+				bindKey := string(legacyTarget.RegionID) + ":" + string(legacyTarget.ID) + ":binding"
+				if slices.Contains(op.Selected, visKey) || slices.Contains(op.Selected, bindKey) {
+					projected, projFail := outcome.Unpack(uiplacements.Project(av.layout, rec, uiplacements.ParseScope(op.Scope.String())))
+					if projFail != nil {
+						return Record{}, failureError("apply plan legacy fold projection", projFail)
+					}
+					if targetBool, ok := legacyFoldBoolFromBuckets(sheetToWire(projected), *legacyTarget); ok {
+						foldedLayout, foldErr := applyLegacyFoldDomain(adoptedLayout, rec, currentOwner, next, targetBool)
+						if foldErr != nil {
+							return Record{}, foldErr
+						}
+						adoptedLayout = foldedLayout
+						tv := newTimelineWireVisitor()
+						adoptedLayout.AcceptTimeline(tv)
+						derived, derivedErr := derivedLegacyFoldBool(adoptedLayout, rec)
+						if derivedErr != nil {
+							return Record{}, derivedErr
+						}
+						targetFold = &derived
+						stored.Timeline = mergeTimeline(row.Value().Timeline, tv.value, &derived)
+						if !reflect.DeepEqual(timelineSectionWire(row.Value().Timeline), &tv.value) {
+							for _, scope := range []assistantwire.UIPlacementScope{"global", "compact", "regular"} {
+								if !slices.Contains(av.scopes, scope) {
+									av.scopes = append(av.scopes, scope)
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+		if targetFold == nil {
+			derived, derivedErr := derivedLegacyFoldBool(adoptedLayout, rec)
+			if derivedErr != nil {
+				return Record{}, derivedErr
+			}
+			targetFold = &derived
+		}
 	}
 	var previousFold *bool
 	if !beforeAdopted && current.TimelineFold != nil {
@@ -562,6 +610,26 @@ func reconcileAppliedComposerOrder(
 		wire.Overrides[idx].Order = desiredActive
 	}
 	return before.mergeComposer(wire), nil
+}
+
+func legacyFoldBoolFromBuckets(buckets []assistantwire.UIPlacementBucket, target assistantwire.UIPlacementTarget) (bool, bool) {
+	for _, bucket := range buckets {
+		if bucket.RegionID != target.RegionID {
+			continue
+		}
+		for _, entry := range bucket.Entries {
+			if entry.ID != target.ID {
+				continue
+			}
+			switch entry.Visibility {
+			case assistantwire.UIPlacementVisibilityHidden:
+				return true, true
+			case assistantwire.UIPlacementVisibilityPinned:
+				return false, true
+			}
+		}
+	}
+	return false, false
 }
 
 func planScopeHost(scope assistantwire.UIPlacementScope) (assistantwire.UIPlacementHost, bool) {

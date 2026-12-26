@@ -68,7 +68,7 @@ func (h handler) patchChecked(w http.ResponseWriter, ctx context.Context, st che
 			fold := profileFold
 			record.TimelineFold = &fold
 		}
-		update, err := uiplacementsadapt.Patch(record, view.recommendation, req, newRevision())
+		update, err := uiplacementsadapt.Patch(record, recommendationWithTimeline(view, beforeAdopted), req, newRevision())
 		if err != nil {
 			unavailable(w)
 			return
@@ -76,12 +76,6 @@ func (h handler) patchChecked(w http.ResponseWriter, ctx context.Context, st che
 		if update.Rejection != nil {
 			reject(w, *update.Rejection)
 			return
-		}
-		if beforeAdopted && backgroundActivityVisibilityTouched(req.Operations) {
-			if err := applyAdoptedLegacyFoldInBatch(h.backgroundActivity, workingRaw, &update, view, req.Operations, profileFold); err != nil {
-				unavailable(w)
-				return
-			}
 		}
 		if len(update.Stored) > maxRecordBytes {
 			apierr.WriteCode(w, http.StatusRequestEntityTooLarge, proto.CodeTooLarge, errors.New(http.StatusText(http.StatusRequestEntityTooLarge)))

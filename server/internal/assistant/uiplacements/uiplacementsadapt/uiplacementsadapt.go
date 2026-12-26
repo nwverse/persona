@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"slices"
 
 	"github.com/nwverse/persona/server/internal/assistant/uiplacements"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -37,6 +38,9 @@ type Record struct {
 	TimelineAdopted  bool
 	TimelineDiverged bool
 	TimelineChanged  bool
+	// FoldChanged reports whether the committed batch or undo changed the effective fold boolean relative to the
+	// pre-batch row, so non-checked store bridges only write the profile when the derived fold actually moved.
+	FoldChanged bool
 	// BotsListed reports whether any computer currently lists a bot's chat, activating Android's
 	// non-stored default visibility for core/agents.directory-bots when the user has not chosen Show or Hide.
 	BotsListed bool
@@ -66,13 +70,22 @@ func Patch(current Record, recommendation assistantwire.UIPlacementRecommendatio
 	if current.TimelineFold != nil {
 		folded = *current.TimelineFold
 	}
-	timelineTouched := requestTouchesTimeline(request.Operations)
-	if timelineTouched {
-		// Decode the section only for a write that changes it. A legacy PATCH carries the preserving pointer through
-		// untouched, so future timeline members cannot make an old client's write fail or round-trip through the domain.
-		current.IncludeTimeline = true
+	explicitTimeline := requestTouchesTimeline(request.Operations)
+	includeTimelineInReceipt := current.IncludeTimeline || explicitTimeline
+	beforeAdopted, _, inspectErr := inspectTimeline(current.Stored)
+	if inspectErr != nil {
+		return Record{}, inspectErr
 	}
-	row, layout, err := decodeRow(current)
+	legacyFoldTouched := beforeAdopted && requestTouchesLegacyFold(request.Operations)
+	timelineEvaluated := explicitTimeline || legacyFoldTouched
+	decodeRec := current
+	if timelineEvaluated {
+		// Decode the section only for a write that changes it (explicit timeline op or adopted legacy fold op).
+		// An unrelated legacy PATCH carries the preserving pointer through untouched, so future timeline members
+		// cannot make an old client's write fail or round-trip through the domain.
+		decodeRec.IncludeTimeline = true
+	}
+	row, layout, err := decodeRow(decodeRec)
 	if err != nil {
 		return Record{}, err
 	}
@@ -103,7 +116,7 @@ func Patch(current Record, recommendation assistantwire.UIPlacementRecommendatio
 	if op, ok := singletonUndo(request); ok {
 		return patchProtectedUndo(current, row, rec, request, op, next)
 	}
-	d := decoder{timelineSeed: timelineFoldSeed(folded), presentation: current.EntryPresentation}
+	d := decoder{timelineSeed: timelineFoldSeed(folded), presentation: current.EntryPresentation, timelineAdopted: beforeAdopted}
 	batch := d.batch(request)
 	if d.err != nil {
 		return Record{Rejection: &assistantwire.UIPlacementRejection{Code: assistantwire.UIPlacementRejectCodeInvalidOperation}}, nil
@@ -118,7 +131,22 @@ func Patch(current Record, recommendation assistantwire.UIPlacementRecommendatio
 	before := layoutWire{value: assistantwire.UIPlacementLayout{Owner: row.Value().Owner.Value()}}
 	layout.Accept(&before)
 	beforeTimeline := timelineSectionWire(row.Value().Timeline)
-	beforeAdopted := row.Value().Timeline != nil && row.Value().Timeline.Value().Adopted
+	beforeDerivedFold := folded
+	if beforeAdopted && row.Value().Timeline != nil {
+		beforeLayout := layout
+		if !decodeRec.IncludeTimeline {
+			restoredBefore, restErr := restoreStoredTimeline(row.Value().Timeline.Value())
+			if restErr != nil {
+				return Record{}, restErr
+			}
+			beforeLayout = beforeLayout.WithTimeline(restoredBefore)
+		}
+		beforeDerived, derivedErr := derivedLegacyFoldBool(beforeLayout, rec)
+		if derivedErr != nil {
+			return Record{}, derivedErr
+		}
+		beforeDerivedFold = beforeDerived
+	}
 	result, failure := outcome.Unpack(uiplacements.Decide(layout, rec, batch, fresh))
 	if failure != nil {
 		return Record{Rejection: rejection(failure)}, nil
@@ -127,7 +155,7 @@ func Patch(current Record, recommendation assistantwire.UIPlacementRecommendatio
 	result.Accept(&wire)
 	timelineWire := newTimelineWireVisitor()
 	result.AcceptTimeline(timelineWire)
-	timelineChanged := timelineTouched &&
+	timelineChanged := timelineEvaluated &&
 		!reflect.DeepEqual(beforeTimeline, &timelineWire.value)
 	var stored storedLayout
 	if current.EntryPresentation {
@@ -137,7 +165,8 @@ func Patch(current Record, recommendation assistantwire.UIPlacementRecommendatio
 	}
 	var targetFold *bool
 	timelineAdopted := beforeAdopted
-	if timelineTouched {
+	foldChanged := false
+	if timelineEvaluated {
 		timelineAdopted = result.TimelineAdopted()
 		var mirrored *bool
 		if timelineAdopted {
@@ -147,6 +176,7 @@ func Patch(current Record, recommendation assistantwire.UIPlacementRecommendatio
 			}
 			mirrored = &derived
 			targetFold = &derived
+			foldChanged = derived != beforeDerivedFold
 		}
 		stored.Timeline = mergeTimeline(row.Value().Timeline, timelineWire.value, mirrored)
 	} else if beforeAdopted && row.Value().Timeline != nil {
@@ -166,6 +196,15 @@ func Patch(current Record, recommendation assistantwire.UIPlacementRecommendatio
 		f := folded
 		previousFold = &f
 	}
+	var scopes []assistantwire.UIPlacementScope
+	if legacyFoldTouched && timelineChanged {
+		scopes = OperationScopes(request.Operations)
+		for _, scope := range []assistantwire.UIPlacementScope{"global", "compact", "regular"} {
+			if !slices.Contains(scopes, scope) {
+				scopes = append(scopes, scope)
+			}
+		}
+	}
 	if err := maintainProtectedUndo(&stored, current.Stored, request.Operations, request.PresetID, layoutChanged, next, previousFold); err != nil {
 		return Record{}, err
 	}
@@ -175,12 +214,12 @@ func Patch(current Record, recommendation assistantwire.UIPlacementRecommendatio
 	}
 	receipt := &assistantwire.UIPlacementReceipt{Layout: stored.receipt(current.EntryPresentation, current.ComposerSlots)}
 	receipt.ProtectedUndo = ProtectedUndoProjection(stored)
-	includeTimeline := current.IncludeTimeline
-	projectTimelineMembership(&receipt.Layout, includeTimeline)
+	projectTimelineMembership(&receipt.Layout, includeTimelineInReceipt)
 	return Record{
-		EntryPresentation: current.EntryPresentation, Stored: encoded, Receipt: receipt,
+		EntryPresentation: current.EntryPresentation, Stored: encoded, Receipt: receipt, Scopes: scopes,
 		TimelineOnly: timelineOnlyOperations(request.Operations) && !timelineAdopted,
-		TargetFold:   targetFold, TimelineAdopted: timelineAdopted,
+		TargetFold:   targetFold, TimelineAdopted: timelineAdopted, TimelineChanged: timelineChanged,
+		FoldChanged: foldChanged,
 	}, nil
 }
 

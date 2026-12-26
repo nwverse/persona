@@ -1102,6 +1102,22 @@ func applyLegacyFoldTimeline(timeline Timeline, recommendation TimelineRecommend
 	return out.Ok(next)
 }
 
+func visibilityToLegacyFold(v opt.Option[Visibility]) (LegacyFoldState, bool) {
+	var state LegacyFoldState
+	ok := false
+	v.Match(func(vis Visibility) {
+		switch vis.visibility {
+		case "hidden":
+			state = LegacyFoldState{legacyFoldState: "folded"}
+			ok = true
+		case "pinned":
+			state = LegacyFoldState{legacyFoldState: "expanded"}
+			ok = true
+		}
+	}, func() {})
+	return state, ok
+}
+
 type applyLegacyFold struct{ target LegacyFoldState }
 
 // NewApplyLegacyFold applies a legacy fold toggle to an adopted timeline using the same-value no-op / global-7-class rule.
@@ -1115,6 +1131,81 @@ func (c applyLegacyFold) edit(layout *Layout, recommendation Recommendation) Fai
 		return failure
 	}
 	layout.timeline = next
+	return nil
+}
+
+type clearLegacyFoldOverride struct{ confirmation Confirmation }
+
+// NewClearLegacyFoldOverride clears a legacy background-activity visibility override and, when the timeline is
+// adopted, applies the resulting baseline fold state to the timeline at this exact position in the batch.
+func NewClearLegacyFoldOverride(confirmation Confirmation) Command {
+	return clearLegacyFoldOverride{confirmation: confirmation}
+}
+
+func (c clearLegacyFoldOverride) edit(layout *Layout, recommendation Recommendation) Fail {
+	if c.confirmation.leaf.leaf != "visibility" || !c.confirmation.target.knownRegion(recommendation) || c.confirmation.target.key.IsNone() {
+		return bad("override")
+	}
+	id := c.confirmation.target.entryID()
+	if c.confirmation.valid(*layout, recommendation) {
+		if failure := clearLeaf(layout, recommendation, c.confirmation); failure != nil {
+			return failure
+		}
+	} else if !layout.timeline.adoption.IsAdopted() || c.confirmation.target.active(recommendation).entry(id).binding.IsNone() {
+		return bad("override")
+	}
+	if !layout.timeline.adoption.IsAdopted() {
+		return nil
+	}
+	loc := c.confirmation.target.location
+	vis := combine(loc, layout.baseline.layers(loc)).entry(id).presentation.visibility
+	if vis.IsNone() {
+		vis = c.confirmation.target.active(recommendation).entry(id).presentation.visibility
+	}
+	if fold, ok := visibilityToLegacyFold(vis); ok {
+		next, failure := outcome.Unpack(applyLegacyFoldTimeline(layout.timeline, recommendation.timeline, fold))
+		if failure != nil {
+			return failure
+		}
+		layout.timeline = next
+	}
+	return nil
+}
+
+type adoptionWithLegacyFold struct {
+	base         adoption
+	legacyTarget Target
+}
+
+// NewAdoptionWithLegacyFold adopts the selected recommendation leaves and, when the timeline is adopted, applies
+// the adopted legacy fold entry's baseline visibility to the timeline at this exact position in the batch.
+func NewAdoptionWithLegacyFold(revision Revision, digest Digest, confirmed []Confirmation, legacyTarget Target) Command {
+	return adoptionWithLegacyFold{
+		base:         adoption{revision: revision, digest: digest, confirmations: slices.Clone(confirmed)},
+		legacyTarget: legacyTarget,
+	}
+}
+
+func (c adoptionWithLegacyFold) edit(layout *Layout, recommendation Recommendation) Fail {
+	if failure := c.base.edit(layout, recommendation); failure != nil {
+		return failure
+	}
+	if !layout.timeline.adoption.IsAdopted() || c.legacyTarget.key.IsNone() {
+		return nil
+	}
+	loc := c.legacyTarget.location
+	id := c.legacyTarget.entryID()
+	vis := combine(loc, layout.baseline.layers(loc)).entry(id).presentation.visibility
+	if vis.IsNone() {
+		vis = c.legacyTarget.active(recommendation).entry(id).presentation.visibility
+	}
+	if fold, ok := visibilityToLegacyFold(vis); ok {
+		next, failure := outcome.Unpack(applyLegacyFoldTimeline(layout.timeline, recommendation.timeline, fold))
+		if failure != nil {
+			return failure
+		}
+		layout.timeline = next
+	}
 	return nil
 }
 

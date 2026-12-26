@@ -137,6 +137,30 @@ func timelineRecommendationForView(view placementView) assistantwire.UIPlacement
 	return timelineRecommendation(view.recommendation)
 }
 
+// timelineIsAdopted reports whether raw carries a valid timeline section with adopted=true.
+func timelineIsAdopted(raw json.RawMessage) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	var row struct {
+		Timeline struct {
+			Adopted bool `json:"adopted"`
+		} `json:"timeline"`
+	}
+	return json.Unmarshal(raw, &row) == nil && row.Timeline.Adopted
+}
+
+// recommendationWithTimeline attaches the timeline catalog/baseline to a copy of view.recommendation when attach is
+// true and the view did not negotiate timeline=1, preserving view.recommendation.Digest so legacy adoption/plan digests
+// keep matching while adopted timeline evaluation still sees the full timeline catalog.
+func recommendationWithTimeline(view placementView, attach bool) assistantwire.UIPlacementRecommendation {
+	rec := view.recommendation
+	if attach && rec.Timeline == nil {
+		rec.Timeline = timelineRecommendationForView(view).Timeline
+	}
+	return rec
+}
+
 // reconcileReadWithFold resolves adopted timeline rollback divergence (mirrored_fold != profileFold) and returns
 // the read record to project plus the effective fold boolean (derived from timeline once adopted, or profileFold before).
 func reconcileReadWithFold(raw json.RawMessage, view placementView, profileFold bool) (uiplacementsadapt.Record, bool, bool, error) {
@@ -150,90 +174,4 @@ func reconcileReadWithFold(raw json.RawMessage, view placementView, profileFold 
 		effectiveFold = *reconciled.TargetFold
 	}
 	return reconciled, effectiveFold, reconciled.TimelineAdopted, nil
-}
-
-// applyAdoptedLegacyFoldInBatch applies the unified legacy fold rule to an already-adopted layout batch that also
-// touched the legacy core/message.background-activity leaf. It runs the unified handler against workingRaw (so same-value
-// writes leave the timeline untouched and different-value writes move all seven global legacy classes while preserving
-// narrower scopes), then grafts the resulting timeline onto update.Stored while keeping update's revision, layout edits,
-// and protected-undo marker intact.
-func applyAdoptedLegacyFoldInBatch(
-	bridge *BackgroundActivityBridge,
-	workingRaw json.RawMessage,
-	update *uiplacementsadapt.Record,
-	view placementView,
-	ops []assistantwire.UIPlacementOp,
-	profileFold bool,
-) error {
-	applyPlanBG := applyPlanTargetsBackgroundActivity(ops)
-	if (!backgroundActivityVisibilityTouched(ops) && !applyPlanBG) || update == nil || update.Rejection != nil || len(update.Stored) == 0 {
-		return nil
-	}
-	var targetVis assistantwire.UIPlacementVisibility
-	if requested, ok := backgroundActivityVisibility(ops); ok {
-		targetVis = requested
-	} else if applyPlanBG {
-		synced, ok := applyPlanBackgroundSync(workingRaw, update.Stored, view, ops)
-		if !ok {
-			return nil
-		}
-		targetVis = synced
-	} else if synced, ok := backgroundCommittedSync(workingRaw, update.Stored, view, ops); ok {
-		targetVis = synced
-	} else {
-		return nil
-	}
-	targetFold, supported := BackgroundActivityFolded(targetVis)
-	if !supported {
-		return errUnsupportedBackgroundVisibility
-	}
-	timelineRec := timelineRecommendationForView(view)
-	nextRev := newRevision()
-	if update.Receipt != nil && update.Receipt.Layout.Revision != "" {
-		nextRev = update.Receipt.Layout.Revision
-	}
-	foldRecord, err := bridge.ApplyLegacyFold(view.record(workingRaw), timelineRec, profileFold, targetFold, nextRev)
-	if err != nil {
-		return err
-	}
-	if !foldRecord.TimelineAdopted {
-		return nil
-	}
-	update.TimelineAdopted = true
-	update.TargetFold = foldRecord.TargetFold
-	if !foldRecord.TimelineChanged {
-		return nil
-	}
-	merged, err := replaceStoredTimeline(update.Stored, foldRecord.Stored)
-	if err != nil {
-		return err
-	}
-	update.Stored = merged
-	for _, scope := range foldRecord.Scopes {
-		if scope != "" && !slices.Contains(update.Scopes, scope) {
-			update.Scopes = append(update.Scopes, scope)
-		}
-	}
-	if update.Receipt != nil && view.timeline {
-		state, err := uiplacementsadapt.Read(view.record(update.Stored), view.recommendation)
-		if err != nil {
-			return err
-		}
-		update.Receipt.Layout.Timeline = state.Layout.Timeline
-	}
-	return nil
-}
-
-func replaceStoredTimeline(dst, src json.RawMessage) (json.RawMessage, error) {
-	var dstMap, srcMap map[string]json.RawMessage
-	if err := json.Unmarshal(dst, &dstMap); err != nil {
-		return nil, err
-	}
-	if err := json.Unmarshal(src, &srcMap); err != nil {
-		return nil, err
-	}
-	if timelineRaw, ok := srcMap["timeline"]; ok {
-		dstMap["timeline"] = timelineRaw
-	}
-	return json.Marshal(dstMap)
 }

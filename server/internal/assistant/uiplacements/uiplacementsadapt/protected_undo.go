@@ -196,6 +196,24 @@ func patchProtectedUndo(current Record, row settingshape.Preserving[storedLayout
 	if restoredRow.Value().Owner.Value() != currentRow.Owner.Value() {
 		return conflict(), nil
 	}
+	beforeFoldKnown := false
+	beforeDerivedFold := false
+	if currentRow.Timeline != nil && currentRow.Timeline.Value().Adopted {
+		currentTimeline, timelineErr := restoreStoredTimeline(currentRow.Timeline.Value())
+		if timelineErr != nil {
+			return Record{}, timelineErr
+		}
+		currentLayout, layoutErr := restore(currentRow.layout(current.EntryPresentation))
+		if layoutErr != nil {
+			return Record{}, layoutErr
+		}
+		derived, derivedErr := derivedLegacyFoldBool(currentLayout.WithTimeline(currentTimeline), rec)
+		if derivedErr != nil {
+			return Record{}, derivedErr
+		}
+		beforeFoldKnown = true
+		beforeDerivedFold = derived
+	}
 	timelineOnly := marker.TimelineOnly
 	var targetFold *bool
 	timelineAdopted := false
@@ -239,6 +257,7 @@ func patchProtectedUndo(current Record, row settingshape.Preserving[storedLayout
 	}
 	receipt := &assistantwire.UIPlacementReceipt{Layout: restoredRow.Value().receipt(current.EntryPresentation, current.ComposerSlots)}
 	projectTimelineMembership(&receipt.Layout, current.IncludeTimeline)
+	foldChanged := targetFold != nil && (!beforeFoldKnown || *targetFold != beforeDerivedFold)
 	return Record{
 		EntryPresentation: current.EntryPresentation,
 		Stored:            restored,
@@ -247,5 +266,6 @@ func patchProtectedUndo(current Record, row settingshape.Preserving[storedLayout
 		TimelineOnly:      timelineOnly,
 		TargetFold:        targetFold,
 		TimelineAdopted:   timelineAdopted,
+		FoldChanged:       foldChanged,
 	}, nil
 }

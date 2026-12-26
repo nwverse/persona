@@ -246,7 +246,6 @@ func (h handler) patchApplyPlan(w http.ResponseWriter, r *http.Request, st Store
 
 	var result uiplacementsadapt.Record
 	var beforeRaw json.RawMessage
-	var beforeAdopted bool
 	_, err := st.UpdateSetting(ctx, settingKey(owner), func(current json.RawMessage) (json.RawMessage, error) {
 		switch {
 		case req.Owner != owner:
@@ -263,7 +262,6 @@ func (h handler) patchApplyPlan(w http.ResponseWriter, r *http.Request, st Store
 			if recErr != nil {
 				return nil, recErr
 			}
-			beforeAdopted = adopted
 			workingRaw := current
 			if reconciled.TimelineDiverged {
 				workingRaw = reconciled.Stored
@@ -274,14 +272,9 @@ func (h handler) patchApplyPlan(w http.ResponseWriter, r *http.Request, st Store
 				record.TimelineFold = &f
 			}
 			record.BotsListed = owner.Kind == assistantwire.UIPlacementOwnerKindHubPublic && h.bots.now()
-			update, applyErr := uiplacementsadapt.ApplyPlan(record, view.recommendation, h.released, h.resolvedPlanCatalog(), req, newRevision())
+			update, applyErr := uiplacementsadapt.ApplyPlan(record, recommendationWithTimeline(view, adopted), h.released, h.resolvedPlanCatalog(), req, newRevision())
 			if applyErr != nil {
 				return nil, applyErr
-			}
-			if adopted && applyPlanTargetsBackgroundActivity(req.Operations) {
-				if foldErr := applyAdoptedLegacyFoldInBatch(h.backgroundActivity, workingRaw, &update, view, req.Operations, profileFold); foldErr != nil {
-					return nil, foldErr
-				}
 			}
 			if len(update.Stored) > maxRecordBytes {
 				return nil, errRecordTooLarge
@@ -304,8 +297,8 @@ func (h handler) patchApplyPlan(w http.ResponseWriter, r *http.Request, st Store
 			return
 		}
 		if h.backgroundActivity != nil && owner.Kind == assistantwire.UIPlacementOwnerKindHubPublic && !result.TimelineOnly {
-			if beforeAdopted {
-				if applyPlanTargetsBackgroundActivity(req.Operations) && result.TargetFold != nil && (legacyFold == nil || *result.TargetFold != *legacyFold) {
+			if result.TargetFold != nil {
+				if legacyFold == nil || *result.TargetFold != *legacyFold {
 					if syncErr := h.backgroundActivity.SetVisibility(ctx, BackgroundActivityVisibility(*result.TargetFold)); syncErr != nil {
 						unavailable(w)
 						return
@@ -366,7 +359,7 @@ func (h handler) patchApplyPlanChecked(w http.ResponseWriter, ctx context.Contex
 			record.TimelineFold = &f
 		}
 		record.BotsListed = owner.Kind == assistantwire.UIPlacementOwnerKindHubPublic && h.bots.now()
-		update, err := uiplacementsadapt.ApplyPlan(record, view.recommendation, h.released, h.resolvedPlanCatalog(), req, newRevision())
+		update, err := uiplacementsadapt.ApplyPlan(record, recommendationWithTimeline(view, beforeAdopted), h.released, h.resolvedPlanCatalog(), req, newRevision())
 		if err != nil {
 			unavailable(w)
 			return
@@ -374,12 +367,6 @@ func (h handler) patchApplyPlanChecked(w http.ResponseWriter, ctx context.Contex
 		if update.Rejection != nil {
 			reject(w, *update.Rejection)
 			return
-		}
-		if beforeAdopted && applyPlanTargetsBackgroundActivity(req.Operations) {
-			if err := applyAdoptedLegacyFoldInBatch(h.backgroundActivity, workingRaw, &update, view, req.Operations, profileFold); err != nil {
-				unavailable(w)
-				return
-			}
 		}
 		if len(update.Stored) > maxRecordBytes {
 			apierr.WriteCode(w, http.StatusRequestEntityTooLarge, proto.CodeTooLarge, errors.New(http.StatusText(http.StatusRequestEntityTooLarge)))
