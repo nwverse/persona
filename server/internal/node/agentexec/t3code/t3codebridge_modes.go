@@ -57,7 +57,8 @@ type t3codeStart struct {
 	instance, model              string
 	effort                       string
 	runtimeMode, interactionMode string
-	generateTitle                bool // the launch asks T3 Code to name the thread (t3codebridge_titles.go)
+	generateTitle                bool   // the launch asks T3 Code to name the thread (t3codebridge_titles.go)
+	worktreePath                 string // external Git linked worktree root bound via existing_worktree (t3codebridge_worktree.go)
 }
 
 // startFor is what a new thread in project p starts with for what its start asked (modelFor, then the effort and the
