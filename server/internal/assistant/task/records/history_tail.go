@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -16,9 +17,16 @@ type historyReader interface {
 	QueryRow(context.Context, string, ...any) pgx.Row
 }
 
-func retain[T any](events []T, keep []bool) []T {
+func retain[T any](events []T, keep []bool, preview json.RawMessage) []T {
 	if len(events) != len(keep) {
 		return events
+	}
+	if preview != nil && len(events) > 0 {
+		var compact T
+		if json.Unmarshal(preview, &compact) == nil {
+			events = slices.Clone(events)
+			events[len(events)-1] = compact
+		}
 	}
 	var out []T
 	for i, ok := range keep {
@@ -53,16 +61,16 @@ func SaveReviews[T any](ctx context.Context, store reviewWriter, row db.TodoSupe
 // ReviewTail is computed before publishing a committed ledger. Keep the
 // original array intact until the transaction has archived every omission.
 func ReviewTail[T any](reviews []T, raw []byte) []T {
-	keep, err := todohistory.Select(todohistory.Reviews, raw)
+	keep, preview, _, err := todohistory.Project(todohistory.Reviews, raw, todohistory.Summary{})
 	if err != nil {
 		return reviews
 	}
-	return retain(reviews, keep)
+	return retain(reviews, keep, preview)
 }
 
 // SaveBrief returns the bounded in-memory array only after durable success.
 // Process-local rollback markers stay attached to the retained values.
-func SaveBrief[T any](ctx context.Context, st BriefStore, id string, raw []byte, log []T) ([]T, error) {
+func SaveBrief[T any](ctx context.Context, st BriefStore, id string, raw []byte, log []T, summary *todohistory.Summary) ([]T, error) {
 	if st == nil {
 		return log, nil
 	}
@@ -72,7 +80,7 @@ func SaveBrief[T any](ctx context.Context, st BriefStore, id string, raw []byte,
 	if err := json.Unmarshal(raw, &state); err != nil {
 		return nil, err
 	}
-	keep, err := todohistory.Select(todohistory.Brief, state.Log)
+	keep, preview, next, err := todohistory.Project(todohistory.Brief, state.Log, *summary)
 	if err != nil {
 		return nil, err
 	}
@@ -83,16 +91,26 @@ func SaveBrief[T any](ctx context.Context, st BriefStore, id string, raw []byte,
 	if !ok {
 		return nil, errors.New("task brief was not updated")
 	}
-	return retain(log, keep), nil
+	*summary = next
+	return retain(log, keep, preview), nil
+}
+
+// ReviewTimeline gives rounds, journey and trace the same ordered reviews.
+func ReviewTimeline[T any](ctx context.Context, store any, id string, reviews *[]T) error {
+	return loadTimeline(ctx, store, todohistory.Reviews, id, reviews)
 }
 
 // BriefTimeline loads only the requested brief, leaving list projections hot.
 func BriefTimeline[T any](ctx context.Context, store any, id string, log *[]T) error {
+	return loadTimeline(ctx, store, todohistory.Brief, id, log)
+}
+
+func loadTimeline[T any](ctx context.Context, store any, kind, id string, log *[]T) error {
 	db, ok := store.(historyReader)
 	if !ok || id == "" {
 		return nil
 	}
-	full, err := todohistory.Read(ctx, db, todohistory.Brief, id)
+	full, err := todohistory.Read(ctx, db, kind, id)
 	if err != nil || full == nil {
 		return err
 	}
@@ -109,17 +127,9 @@ func Timeline(ctx context.Context, store any, raw json.RawMessage, t *timelinewi
 	if err := json.Unmarshal(raw, t); err != nil {
 		return err
 	}
-	db, ok := store.(historyReader)
-	if ok && t.Supervision != nil {
-		full, err := todohistory.Read(ctx, db, todohistory.Reviews, t.ID)
-		if err != nil {
+	if t.Supervision != nil {
+		if err := ReviewTimeline(ctx, store, t.ID, &t.Supervision.Reviews); err != nil {
 			return err
-		}
-		if full != nil {
-			t.Supervision.Reviews = nil
-			if err = json.Unmarshal(full, &t.Supervision.Reviews); err != nil {
-				return err
-			}
 		}
 	}
 	if t.Brief == nil {
@@ -156,7 +166,8 @@ func Timeline(ctx context.Context, store any, raw json.RawMessage, t *timelinewi
 }
 
 // ScopeChanges counts only changes to scope or estimate. Both kinds stay
-// in the bounded log so the policy check and its advisory use one count.
+// in the bounded log when space permits. Include displaced changes in both
+// the policy check and its advisory.
 func ScopeChanges[T any](log []T, kind func(T) string) int {
 	n := 0
 	for _, e := range log {

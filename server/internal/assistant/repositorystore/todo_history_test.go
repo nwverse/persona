@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -222,4 +224,166 @@ func TestTodoHistoryBriefRollbackAndConflict(t *testing.T) {
  INSERT INTO todo_history_segments(kind,brief_id,version,seq,position,payload,digest)
  VALUES ('brief','brief',1,0,1,'{}',sha256(convert_to('{}','UTF8')))`)
 	verify(1)
+}
+
+func TestTodoHistoryOverflowTerminalAndRollbackRestore(t *testing.T) {
+	for _, verdict := range []string{"accepted", "cancelled"} {
+		t.Run(verdict, func(t *testing.T) {
+			d, ctx := open(t), t.Context()
+			row := historyLedger(t, d)
+			var entries []historyItem
+			for i := range 26 {
+				entries = append(entries, historyItem{"verdict": "parked", "at": row.UpdatedAt.Add(time.Duration(i) * time.Second), "agent_wait": historyItem{"id": fmt.Sprint(i)}, "reason": strings.Repeat("e", 16000)})
+			}
+			// Simulate the pre-archive writer, including a non-canonical timestamp.
+			entries[0]["at"] = "2026-01-01T08:00:00.500+08:00"
+			if err := d.PutTodoSupervision(ctx, row); err != nil {
+				t.Fatal(err)
+			}
+			if err := d.Transaction(ctx, func(tx pgx.Tx) error {
+				_, err := tx.Exec(ctx, `UPDATE todo_supervision SET reviews=$1 WHERE todo_id='task'`, historyJSON(t, entries))
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			entries[0]["at"] = "2026-01-01T00:00:00.5Z"
+			entries = append(entries, historyItem{"verdict": verdict, "note": strings.Repeat("z", 300000)})
+			row.Reviews = historyJSON(t, entries)
+			row.State = verdict
+			if _, ok, err := d.ReviewTodo(ctx, row.TodoID, "Finished", verdict == "accepted", row.UpdatedAt.Add(time.Minute), &row, nil, db.TodoReviewGuard{}, nil); err != nil || !ok {
+				t.Fatal("closure blocked", err)
+			}
+			rows, err := d.ListTodoSupervision(ctx)
+			if err != nil || len(rows) != 1 {
+				t.Fatal("read", err)
+			}
+			var hot []historyItem
+			if json.Unmarshal(rows[0].Reviews, &hot) != nil || len(hot) == 0 || len(hot) > 20 || len(historyJSON(t, hot)) > 256<<10 || hot[len(hot)-1]["verdict"] != verdict {
+				t.Fatal("terminal tail invalid")
+			}
+			for range 2 {
+				if err := todohistory.RestoreForRollback(ctx, d, todohistory.Reviews, row.TodoID); err != nil {
+					t.Fatal("restore", err)
+				}
+			}
+			var same bool
+			if err := d.QueryRow(ctx, `SELECT reviews=$1::jsonb AND history_cursor IS NULL AND NOT EXISTS(SELECT FROM todo_history_segments) FROM todo_supervision WHERE todo_id='task'`, row.Reviews).Scan(&same); err != nil || !same {
+				t.Fatal("incomplete restoration", err)
+			}
+		})
+	}
+}
+
+func TestTodoHistoryOverflowBriefResultAndScopeSummary(t *testing.T) {
+	d, ctx := open(t), t.Context()
+	now := time.Now().UTC()
+	var log []historyItem
+	for i := range 100 {
+		log = append(log, historyItem{"kind": []string{"scope", "estimate"}[i%2], "at": now.Add(time.Duration(i) * time.Minute), "change": strings.Repeat("v", 30000), "approval": historyItem{"conversation": "approval-" + fmt.Sprint(i)}})
+	}
+	if ok, err := d.CreateTaskBrief(ctx, db.TaskBriefRow{ID: "brief", Brief: json.RawMessage(`{}`), CreatedAt: now, UpdatedAt: now}); !ok || err != nil {
+		t.Fatal("create", err)
+	}
+	state := historyJSON(t, historyItem{"log": log, "result": historyItem{"verdict": "accepted"}})
+	if ok, err := d.PutTaskBriefState(ctx, "brief", state, now); !ok || err != nil {
+		t.Fatal("result blocked", err)
+	}
+	rows, err := d.TaskBriefsByID(ctx, []string{"brief"})
+	if err != nil || len(rows) != 1 {
+		t.Fatal("brief read", err)
+	}
+	var hot struct {
+		Log    []historyItem
+		Result map[string]string
+	}
+	if json.Unmarshal(rows[0].State, &hot) != nil || hot.Result["verdict"] != "accepted" || len(historyJSON(t, hot.Log)) > 1<<20 {
+		t.Fatal("result or tail invalid")
+	}
+	summary := rows[0].History
+	if summary.Scopes == 0 || !slices.Contains(summary.Conversations, "approval-0") || summary.Scopes+records.ScopeChanges(hot.Log, func(e historyItem) string { return e["kind"].(string) }) != 100 {
+		t.Fatal("scope budget or approval lost")
+	}
+	if ok, err := d.PutTaskBriefState(ctx, "brief", rows[0].State, now); !ok || err != nil {
+		t.Fatal("update", err)
+	}
+	full, _, _, err := d.TaskBriefWindow(ctx, time.Time{})
+	if err != nil || len(full) != 1 || full[0].History.Scopes != summary.Scopes {
+		t.Fatal("restart lost count", err)
+	}
+	if err := todohistory.RestoreForRollback(ctx, d, todohistory.Brief, "brief"); err != nil {
+		t.Fatal(err)
+	}
+	var same bool
+	if err := d.QueryRow(ctx, `SELECT state=$1::jsonb AND history_cursor IS NULL AND NOT EXISTS(SELECT FROM todo_history_segments) FROM task_briefs WHERE id='brief'`, state).Scan(&same); err != nil || !same {
+		t.Fatal("result or history changed", err)
+	}
+}
+
+func TestTodoHistoryAutoReworkRollback(t *testing.T) {
+	for _, n := range []int{3, 20, 25} {
+		t.Run(fmt.Sprint(n), func(t *testing.T) {
+			d, ctx := open(t), t.Context()
+			row := historyLedger(t, d)
+			var before []historyItem
+			for i := range n {
+				before = append(before, historyItem{"at": row.UpdatedAt.Add(time.Duration(i) * time.Second), "verdict": "parked"})
+			}
+			row.State = "rework"
+			row.Round = 1
+			row.AutoReview = json.RawMessage(`{"id":"review-run","state":"blocking"}`)
+			row.Reviews = historyJSON(t, append(before, historyItem{"at": row.UpdatedAt.Add(time.Minute), "by": "reviewer", "verdict": "rework", "round": 1}))
+			if err := d.PutTodoSupervision(ctx, row); err != nil {
+				t.Fatal(err)
+			}
+			rows, err := d.ListTodoSupervision(ctx)
+			if err != nil || len(rows) != 1 {
+				t.Fatal(err)
+			}
+			var hot []historyItem
+			if err := json.Unmarshal(rows[0].Reviews, &hot); err != nil {
+				t.Fatal(err)
+			}
+			row.Reviews = historyJSON(t, hot[:len(hot)-1])
+			row.State = "pending_review"
+			row.Round = 0
+			row.AutoReview = json.RawMessage(`{"id":"other-run","state":"blocking"}`)
+			if err := d.PutTodoSupervision(ctx, row); err == nil {
+				t.Fatal("unrelated rollback accepted")
+			}
+			row.AutoReview = json.RawMessage(`{"id":"review-run","state":"blocking","error":"dispatch skipped"}`)
+			if err := d.PutTodoSupervision(ctx, row); err != nil {
+				t.Fatal("rework rollback failed", err)
+			}
+			if err := todohistory.RestoreForRollback(ctx, d, todohistory.Reviews, row.TodoID); err != nil {
+				t.Fatal(err)
+			}
+			var ok bool
+			if err := d.QueryRow(ctx, `SELECT reviews=$1::jsonb AND state='pending_review' AND round=0 FROM todo_supervision WHERE todo_id='task'`, historyJSON(t, before)).Scan(&ok); err != nil || !ok {
+				t.Fatal("rollback changed earlier history", err)
+			}
+		})
+	}
+}
+
+func TestTodoHistoryDetectsLegacyTruncation(t *testing.T) {
+	d, ctx := open(t), t.Context()
+	row := historyLedger(t, d)
+	var entries []historyItem
+	for i := range 21 {
+		entries = append(entries, historyItem{"at": row.UpdatedAt.Add(time.Duration(i) * time.Second), "verdict": "parked"})
+	}
+	row.Reviews = historyJSON(t, entries)
+	if err := d.PutTodoSupervision(ctx, row); err != nil {
+		t.Fatal(err)
+	}
+	historySQL(t, d, `UPDATE todo_supervision SET reviews=(reviews - 0) || '[{"verdict":"accepted"}]'::jsonb WHERE todo_id='task'`)
+	if _, err := todohistory.Read(ctx, d, todohistory.Reviews, row.TodoID); err == nil {
+		t.Fatal("misaligned tail served")
+	}
+	if err := d.PutTodoSupervision(ctx, row); err == nil {
+		t.Fatal("misaligned tail overwritten")
+	}
+	if err := todohistory.RestoreForRollback(ctx, d, todohistory.Reviews, row.TodoID); err == nil {
+		t.Fatal("misaligned tail restored")
+	}
 }

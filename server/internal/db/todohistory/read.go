@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -46,6 +47,9 @@ func Read(ctx context.Context, db reader, kind, id string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := c.checkHot(hot); err != nil {
+		return nil, err
+	}
 	var cold []segment
 	if json.Unmarshal(archive, &cold) != nil || int64(len(cold)) != c.Count || len(hot) < len(c.Positions) {
 		return nil, corrupt
@@ -61,7 +65,10 @@ func Read(ctx context.Context, db reader, kind, id string) ([]byte, error) {
 			i++
 		}
 		if i < len(c.Positions) && c.Positions[i] == item.Position {
-			return nil, corrupt
+			if !slices.Contains(c.Previews, item.Position) {
+				return nil, corrupt
+			}
+			i++
 		}
 		all = append(all, item.Payload)
 	}

@@ -383,7 +383,7 @@ func putTodoSupervision(ctx context.Context, q pgx.Tx, r TodoSupervisionRow) err
 	if err != nil {
 		return err
 	}
-	reviews, cursor, err := todohistory.ReviewsForWrite(ctx, q, r.TodoID, r.Reviews)
+	reviews, cursor, err := todohistory.ReviewsForWrite(ctx, q, r.TodoID, r.Reviews, r.State, r.Round, r.AutoReview)
 	if err != nil {
 		return err
 	}

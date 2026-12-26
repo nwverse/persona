@@ -10,16 +10,21 @@ import (
 )
 
 // ReviewsForWrite runs under the existing todo lock, including acceptance.
-func ReviewsForWrite(ctx context.Context, tx pgx.Tx, id string, raw []byte) ([]byte, []byte, error) {
+func ReviewsForWrite(ctx context.Context, tx pgx.Tx, id string, raw []byte, state string, round int, auto []byte) ([]byte, []byte, error) {
 	if raw != nil && len(raw) == 0 {
 		return nil, nil, corrupt
 	}
 	var prior, meta []byte
-	err := tx.QueryRow(ctx, `SELECT reviews,history_cursor FROM todo_supervision WHERE todo_id=$1 FOR UPDATE`, id).Scan(&prior, &meta)
+	var undoRound int
+	err := tx.QueryRow(ctx, `SELECT reviews,history_cursor,
+ CASE WHEN state='rework' AND $2='pending_review' AND round=$3+1
+  AND auto_review->>'state'='blocking' AND auto_review->>'id'=$4::jsonb->>'id'
+  AND $4::jsonb->>'state'='blocking' THEN round ELSE 0 END
+ FROM todo_supervision WHERE todo_id=$1 FOR UPDATE`, id, state, round, auto).Scan(&prior, &meta, &undoRound)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil, err
 	}
-	return prepare(ctx, tx, Reviews, id, raw, prior, meta)
+	return prepare(ctx, tx, Reviews, id, raw, prior, meta, undoRound)
 }
 
 func CreateBrief(ctx context.Context, tx pgx.Tx, id string, brief, state []byte, created, updated time.Time) (bool, error) {
@@ -53,7 +58,7 @@ func PutBrief(ctx context.Context, tx pgx.Tx, id string, state []byte, at time.T
 	if json.Unmarshal(state, &doc) != nil || doc == nil {
 		return false, corrupt
 	}
-	hot, next, err := prepare(ctx, tx, Brief, id, doc["log"], old, meta)
+	hot, next, err := prepare(ctx, tx, Brief, id, doc["log"], old, meta, 0)
 	if err != nil {
 		return false, err
 	}

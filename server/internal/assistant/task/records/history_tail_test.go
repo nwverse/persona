@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/db/todohistory"
 	"testing"
 	"time"
 )
@@ -38,7 +39,7 @@ func TestBriefTailPreservesScopeLimitsAndApprovals(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		hot, err := SaveBrief(t.Context(), historyWriter{updated: true}, "brief", state, log)
+		hot, err := SaveBrief(t.Context(), historyWriter{updated: true}, "brief", state, log, &todohistory.Summary{})
 		if err != nil || len(hot) != 128 {
 			t.Fatalf("limit %d: %d hot, %v", limit, len(hot), err)
 		}
@@ -50,7 +51,7 @@ func TestBriefTailPreservesScopeLimitsAndApprovals(t *testing.T) {
 				t.Fatal("approval or rollback marker lost")
 			}
 		}
-		if _, err := SaveBrief(t.Context(), historyWriter{}, "brief", state, log); err == nil {
+		if _, err := SaveBrief(t.Context(), historyWriter{}, "brief", state, log, &todohistory.Summary{}); err == nil {
 			t.Fatal("zero-row update published")
 		}
 		if len(log) != limit+300 || log[limit].Round != "0" {

@@ -272,7 +272,7 @@ func (s *Service) applyScope(ctx context.Context, t Todo, c scopeChange) (TaskBr
 			"spending their money or deleting what is theirs), and neither the brief, the owner's request nor their recorded "+
 			"decisions and standing authorizations say it: it was not applied. %s", strings.Join(words, ", "), s.ownerStepRoute(ctx, c.By))
 	}
-	scopes := records.ScopeChanges(brief.Log, func(e BriefEvent) string { return e.Kind })
+	scopes := brief.history.Scopes + records.ScopeChanges(brief.Log, func(e BriefEvent) string { return e.Kind })
 	scopeLimit := briefLogMax
 	if s.modelLedOrchestration(ctx) {
 		scopeLimit = briefLogMaxModelLed
@@ -565,7 +565,7 @@ func (s *Service) toolTaskScope(ctx context.Context, machine, self string, args 
 		fmt.Fprintf(&b, " Effective work_mode is %s.", brief.WorkModeNow)
 	}
 	if s.modelLedOrchestration(ctx) {
-		scopes := records.ScopeChanges(brief.Log, func(e BriefEvent) string { return e.Kind })
+		scopes := brief.history.Scopes + records.ScopeChanges(brief.Log, func(e BriefEvent) string { return e.Kind })
 		if scopes > briefLogMax {
 			fmt.Fprintf(&b, " Note: this task has %d scope updates (hard limit %d); consider splitting into a new task if goals diverged.", scopes, briefLogMaxModelLed)
 		}

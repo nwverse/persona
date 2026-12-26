@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -17,6 +18,9 @@ import (
 // so a wait that needs delivery can outlive its neighbors without changing
 // their order. Count detects missing batches on a timeline read.
 type cursor struct {
+	Summary
+	HotDigest []byte  `json:"hot_digest"`
+	Previews  []int64 `json:"previews,omitempty"`
 	Version   int64   `json:"version"`
 	Count     int64   `json:"count"`
 	Next      int64   `json:"next"`
@@ -40,7 +44,7 @@ func parseCursor(raw []byte) (cursor, error) {
 	if len(raw) == 0 {
 		return c, nil
 	}
-	if json.Unmarshal(raw, &c) != nil || c.Version < 1 || c.Count < c.Version || c.Next < c.Count+int64(len(c.Positions)) {
+	if json.Unmarshal(raw, &c) != nil || c.Scopes < 0 || len(c.HotDigest) != sha256.Size || c.Version < 1 || c.Count < c.Version || c.Next < c.Count+int64(len(c.Positions)-len(c.Previews)) {
 		return cursor{}, corrupt
 	}
 	var last int64
@@ -50,7 +54,49 @@ func parseCursor(raw []byte) (cursor, error) {
 		}
 		last = pos
 	}
+	last = 0
+	for _, pos := range c.Previews {
+		if pos <= last || !slices.Contains(c.Positions, pos) {
+			return cursor{}, corrupt
+		}
+		last = pos
+	}
 	return c, nil
+}
+
+// A legacy writer may append to a plain hot array. It may not shift, replace
+// or remove any of the positions that the cursor authenticates. PostgreSQL
+// returns jsonb in its normalized text representation, including key order.
+func (c cursor) checkHot(items []json.RawMessage) error {
+	if c.Version == 0 {
+		return nil
+	}
+	if len(items) < len(c.Positions) {
+		return corrupt
+	}
+	h := sha256.New()
+	h.Write([]byte("["))
+	for i, item := range items[:len(c.Positions)] {
+		if i > 0 {
+			h.Write([]byte(", "))
+		}
+		h.Write(item)
+	}
+	h.Write([]byte("]"))
+	if !bytes.Equal(c.HotDigest, h.Sum(nil)) {
+		return corrupt
+	}
+	return nil
+}
+
+// Compare equivalent RFC 3339 instants across a typed read and re-encode.
+// Legacy numeric timestamps keep their exact equality semantics.
+func sameTime(a, b json.RawMessage) bool {
+	if bytes.Equal(a, b) {
+		return true
+	}
+	var x, y time.Time
+	return len(a) > 0 && len(b) > 0 && a[0] == '"' && b[0] == '"' && json.Unmarshal(a, &x) == nil && json.Unmarshal(b, &y) == nil && x.Equal(y)
 }
 
 // The caller owns the parent lock until both writes commit. Check the complete
@@ -92,7 +138,7 @@ func storeBatch(ctx context.Context, tx pgx.Tx, kind, id string, version int64, 
 
 // prepare returns the hot array and its cursor for the parent write. The
 // initial plain array needs no cursor until the first event moves to storage.
-func prepare(ctx context.Context, tx pgx.Tx, kind, id string, raw, old, meta []byte) ([]byte, []byte, error) {
+func prepare(ctx context.Context, tx pgx.Tx, kind, id string, raw, old, meta []byte, undoRound int) ([]byte, []byte, error) {
 	s, err := selectEvents(kind, raw)
 	if err != nil {
 		return nil, nil, err
@@ -105,6 +151,9 @@ func prepare(ctx context.Context, tx pgx.Tx, kind, id string, raw, old, meta []b
 	if err != nil {
 		return nil, nil, err
 	}
+	if err := c.checkHot(previous); err != nil {
+		return nil, nil, err
+	}
 	input, err := json.Marshal(s.entries)
 	if err != nil {
 		return nil, nil, err
@@ -113,7 +162,7 @@ func prepare(ctx context.Context, tx pgx.Tx, kind, id string, raw, old, meta []b
 	replay := bytes.Equal(c.Input, digest[:])
 	hot := make([]json.RawMessage, 0, len(s.entries))
 	var cold []segment
-	var positions []int64
+	var positions, previews []int64
 	// Replaying the same full input after a lost commit response must verify
 	// the original segment instead of assigning new positions to its events.
 	if replay {
@@ -134,8 +183,8 @@ func prepare(ctx context.Context, tx pgx.Tx, kind, id string, raw, old, meta []b
 		c.Next++
 		c.Positions = append(c.Positions, c.Next)
 	}
-	if c.Version != 0 || slices.Contains(s.keep, false) || len(previous) > len(s.entries) {
-		if err := align(kind, &c, previous, s); err != nil {
+	if c.Version != 0 || s.preview != nil || slices.Contains(s.keep, false) || len(previous) > len(s.entries) {
+		if err := align(kind, &c, previous, s, undoRound); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -164,11 +213,20 @@ func prepare(ctx context.Context, tx pgx.Tx, kind, id string, raw, old, meta []b
 			c.Next++
 			pos = c.Next
 		}
+		mirrored := slices.Contains(c.Previews, pos)
+		oversized := s.preview != nil && i == len(s.entries)-1
+		if (!s.keep[i] || oversized) && !mirrored {
+			cold = append(cold, segment{pos, item})
+		}
 		if s.keep[i] {
+			if oversized {
+				item = s.preview
+			}
+			if oversized || mirrored {
+				previews = append(previews, pos)
+			}
 			positions = append(positions, pos)
 			hot = append(hot, item)
-		} else {
-			cold = append(cold, segment{pos, item})
 		}
 	}
 	if len(cold) > 0 {
@@ -181,23 +239,32 @@ func prepare(ctx context.Context, tx pgx.Tx, kind, id string, raw, old, meta []b
 	} else {
 		c.Input = nil
 	}
+	data, err := json.Marshal(hot)
+	if err != nil {
+		return nil, nil, err
+	}
 	if c.Version == 0 {
 		meta = nil
 	} else {
-		c.Positions = positions
+		c.Positions, c.Previews = positions, previews
+		if kind == Brief {
+			c.Summary = s.summarize(c.Summary)
+		}
+		if err = tx.QueryRow(ctx, `SELECT sha256(convert_to($1::jsonb::text,'UTF8'))`, data).Scan(&c.HotDigest); err != nil {
+			return nil, nil, err
+		}
 		meta, err = json.Marshal(c)
 		if err != nil {
 			return nil, nil, err
 		}
 	}
-	data, err := json.Marshal(hot)
-	return data, meta, err
+	return data, meta, nil
 }
 
 // Match on immutable identity only. A park can acquire an outcome or an
 // answer after newer reviews have arrived. Continuations can retract their
 // own scope event, and a fulfilled commitment removes its temporary decision.
-func align(kind string, c *cursor, previous []json.RawMessage, s selection) error {
+func align(kind string, c *cursor, previous []json.RawMessage, s selection, undoRound int) error {
 	slots := make([]int64, 0, len(previous))
 	for i, raw := range previous {
 		var prior event
@@ -206,12 +273,13 @@ func align(kind string, c *cursor, previous []json.RawMessage, s selection) erro
 		}
 		if len(slots) < len(s.events) {
 			e := s.events[len(slots)]
-			if bytes.Equal(prior.At, e.At) && prior.Verdict == e.Verdict && prior.Kind == e.Kind && prior.Round == e.Round && prior.Todo == e.Todo {
+			if sameTime(prior.At, e.At) && prior.Verdict == e.Verdict && prior.Kind == e.Kind && prior.Round == e.Round && prior.Todo == e.Todo {
 				slots = append(slots, c.Positions[i])
 				continue
 			}
 		}
-		if len(previous) == len(s.events)+1 && (kind == Brief && (prior.Kind == "scope" || prior.Kind == "estimate") || kind == Reviews && i == len(previous)-1 && strings.HasPrefix(prior.Note, "outward-promise:")) {
+		undo := undoRound > 0 && prior.Verdict == "rework" && prior.By == "reviewer" && prior.ReworkRound == undoRound
+		if len(previous) == len(s.events)+1 && (kind == Brief && (prior.Kind == "scope" || prior.Kind == "estimate") || kind == Reviews && i == len(previous)-1 && (strings.HasPrefix(prior.Note, "outward-promise:") || undo)) {
 			continue
 		}
 		return errors.New("task history changed before write")
@@ -223,7 +291,10 @@ func align(kind string, c *cursor, previous []json.RawMessage, s selection) erro
 func replayBatch(ctx context.Context, tx pgx.Tx, kind, id string, s selection, old, meta []byte, c cursor) ([]byte, []byte, error) {
 	var hot, cold []json.RawMessage
 	for i, item := range s.entries {
-		if s.keep[i] {
+		if i == len(s.entries)-1 && s.preview != nil {
+			hot = append(hot, s.preview)
+			cold = append(cold, item)
+		} else if s.keep[i] {
 			hot = append(hot, item)
 		} else {
 			cold = append(cold, item)

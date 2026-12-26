@@ -12,6 +12,7 @@ import (
 // TaskBriefRow is a task's brief (#3822): Brief is what was asked when the work was handed out, written once and never
 // again; State is what happened to it since (scope changes, the overdue mark, the result), JSON the assistant owns.
 type TaskBriefRow struct {
+	History   todohistory.Summary
 	ID        string
 	Brief     json.RawMessage
 	State     json.RawMessage
@@ -53,7 +54,7 @@ func (d *DB) TaskBriefWindow(ctx context.Context, since time.Time) ([]TaskBriefR
 		)) AS hot FROM task_briefs b
 	)
 	SELECT id, created_at, updated_at, hot,
-		CASE WHEN hot THEN brief END, CASE WHEN hot THEN state END,
+		CASE WHEN hot THEN brief END, CASE WHEN hot THEN state END, coalesce(convert_from(history_cursor,'UTF8')::jsonb,'{}'::jsonb),
 		CASE WHEN NOT hot THEN coalesce(
 			jsonb_path_query_array(state, '$.log[*] ? (@.kind == "scope").work_mode ? (@ != "")')->>-1,
 			brief->>'work_mode', '') ELSE '' END,
@@ -64,6 +65,7 @@ func (d *DB) TaskBriefWindow(ctx context.Context, since time.Time) ([]TaskBriefR
 		CASE WHEN NOT hot THEN ARRAY(
 			SELECT DISTINCT ref FROM (
 				SELECT brief->>'conversation' AS ref
+				UNION ALL SELECT jsonb_array_elements_text(convert_from(history_cursor,'UTF8')::jsonb->'conversations')
 				UNION ALL SELECT brief#>>'{request,conversation}'
 				UNION ALL SELECT jsonb_array_elements_text(jsonb_path_query_array(brief, '$.request.via[*]'))
 				UNION ALL SELECT jsonb_array_elements_text(jsonb_path_query_array(state, '$.log[*].by'))
@@ -82,7 +84,7 @@ func (d *DB) TaskBriefWindow(ctx context.Context, since time.Time) ([]TaskBriefR
 		var r TaskBriefRow
 		var h TaskBriefHeader
 		var full bool
-		if err := rows.Scan(&r.ID, &r.CreatedAt, &r.UpdatedAt, &full, &r.Brief, &r.State, &h.WorkMode, &h.CompletionMode, &h.HasCriteria, &h.Conversations); err != nil {
+		if err := rows.Scan(&r.ID, &r.CreatedAt, &r.UpdatedAt, &full, &r.Brief, &r.State, &r.History, &h.WorkMode, &h.CompletionMode, &h.HasCriteria, &h.Conversations); err != nil {
 			return nil, nil, nil, err
 		}
 		if full {
@@ -103,7 +105,7 @@ func (d *DB) TaskBriefsByID(ctx context.Context, ids []string) ([]TaskBriefRow, 
 	if len(ids) == 0 {
 		return nil, nil
 	}
-	rows, err := d.pool.Query(ctx, `SELECT id, brief, state, created_at, updated_at FROM task_briefs WHERE id = ANY($1)`, ids)
+	rows, err := d.pool.Query(ctx, `SELECT id, brief, state, created_at, updated_at, coalesce(convert_from(history_cursor,'UTF8')::jsonb,'{}'::jsonb) FROM task_briefs WHERE id = ANY($1)`, ids)
 	if err != nil {
 		return nil, err
 	}
@@ -111,7 +113,7 @@ func (d *DB) TaskBriefsByID(ctx context.Context, ids []string) ([]TaskBriefRow, 
 	for rows.Next() {
 		var r TaskBriefRow
 		var brief, state []byte
-		if err := rows.Scan(&r.ID, &brief, &state, &r.CreatedAt, &r.UpdatedAt); err != nil {
+		if err := rows.Scan(&r.ID, &brief, &state, &r.CreatedAt, &r.UpdatedAt, &r.History); err != nil {
 			rows.Close()
 			return nil, err
 		}
