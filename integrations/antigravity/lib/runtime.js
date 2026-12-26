@@ -5907,8 +5907,10 @@ async function runQueue(rawId, pid, runner, entry) {
         runner.finishPending = undefined;
         if (finish) { // the turn may have gone on after it was settled: what it asks for next is known only now
           finish();
-          followUp = chooseFollowUp();
-          entry = head();
+          if (!entry?.reject) { // a sender that waits for its receipt goes first
+            followUp = chooseFollowUp();
+            entry = head();
+          }
         }
         if (!native?.open) flushDeferredMcpInvalidation(runner, rawId);
         if (!entry || abandoned()) break;
