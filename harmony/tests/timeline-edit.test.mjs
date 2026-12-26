@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { registerHooks } from 'node:module';
+import { registerHooks, stripTypeScriptTypes } from 'node:module';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -29,12 +29,14 @@ registerHooks({
 
 const {
   harmonyTimelineEditor,
+  resolveTimelineTakeoverOutcome,
   timelineClassLabelKey,
   timelineClearOverridePatch,
   timelineInactiveChoiceLabelKeys,
   timelineInactiveChoices,
   timelinePositionEditPatch,
   timelineScopeLabelKey,
+  timelineTakeoverStillCurrent,
 } = await import(pathToFileURL(path.join(coreDir, 'TimelineEdits.ts')).href);
 
 const {
@@ -44,7 +46,7 @@ const {
   UI_PLACEMENTS_TIMELINE_V2_FEATURE,
 } = await import(pathToFileURL(path.join(coreDir, 'UIPlacementsLegacyCompat.ts')).href);
 
-const { UIPlacementReads } = await import(pathToFileURL(path.join(coreDir, 'UIPlacementReads.ts')).href);
+const { placementEditorNoticeKey, UIPlacementReads } = await import(pathToFileURL(path.join(coreDir, 'UIPlacementReads.ts')).href);
 
 const owner = { kind: 'hub_public', hub_scope: 'example-hub', manager_id: 'layout-manager' };
 const recommendationDigest = 'timeline-recommendation-v2';
@@ -425,9 +427,12 @@ test('ConversationLayoutSettings wires per-class position editing and takeover s
   const editsSource = fs.readFileSync(path.join(coreDir, 'TimelineEdits.ts'), 'utf8');
   assert.equal(editsSource.includes('timelineSceneEditPatch'), false);
   assert.equal(editsSource.includes('effectiveBucketForScope'), false);
+  assert.equal(editsSource.includes('timelineTakeoverFailureKey'), false);
   assert.match(editsSource, /effectiveTimelineForFormFactor/);
+  assert.match(editsSource, /placementEditorNoticeKey/);
 
   const source = fs.readFileSync(path.join(componentsDir, 'ConversationLayoutSettings.ets'), 'utf8');
+  assert.equal(source.includes('private noticeKey('), false, 'status notice mapping should live in one place');
   assert.match(source, /harmonyTimelineEditor/);
   assert.match(source, /timelinePositionEditPatch/);
   assert.match(source, /timelineClearOverridePatch/);
@@ -453,6 +458,664 @@ test('ConversationLayoutSettings wires per-class position editing and takeover s
     path.join(modelsDir, 'ClientConnectionController.ets'),
   ]) {
     assert.equal(fs.readFileSync(file, 'utf8').includes('timelineOrResolvedHost'), false, file);
+  }
+
+  // Takeover sheet reuses system close action (no duplicate Cancel footer), spans confirm full width,
+  // displays inline takeover errors, preserves pending state via resolveTimelineTakeoverOutcome,
+  // and routes system close through onCancel while blocking dismissal during submission.
+  const takeoverSheet = source.slice(
+    source.indexOf('@Builder timelineTakeoverSheet()'),
+    source.indexOf('@Builder backgroundActivitySection()'),
+  );
+  assert.equal(takeoverSheet.includes("Button(tr('cancel'))"), false, 'takeover sheet must not add a duplicate Cancel button');
+  assert.match(takeoverSheet, /if \(this\.timelineTakeoverError\) this\.detail\(this\.timelineTakeoverError\)/);
+  assert.match(
+    takeoverSheet,
+    /Button\(tr\('timeline_takeover_confirm'\)\)[\s\S]*?\.width\('100%'\)[\s\S]*?\.id\('settings\.timeline-takeover\.confirm'\)/,
+  );
+
+  const backgroundSection = source.slice(
+    source.indexOf('@Builder backgroundActivitySection()'),
+    source.indexOf('@Builder placementRows('),
+  );
+  assert.match(backgroundSection, /showClose:\s*true/);
+  assert.match(
+    backgroundSection,
+    /onWillDismiss:\s*\(dismiss:\s*DismissSheetAction\):\s*void\s*=>\s*\{[\s\S]*?if\s*\(!this\.timelineApplying\)\s*\{[\s\S]*?this\.onCancel\(\);[\s\S]*?dismiss\.dismiss\(\);[\s\S]*?\}/,
+  );
+
+  const confirmMethod = source.slice(
+    source.indexOf('private async confirmTimelineTakeover()'),
+    source.indexOf('@Builder timelineClassRow('),
+  );
+  assert.match(confirmMethod, /saved = await this\.model\.editTimelinePlacement\(patch\)/);
+  assert.match(confirmMethod, /resolveTimelineTakeoverOutcome\(/);
+  const finallyBlock = confirmMethod.slice(confirmMethod.indexOf('finally {'), confirmMethod.indexOf('const outcome'));
+  assert.equal(finallyBlock.includes('timelineTakeoverOpen = false'), false, 'finally must not unconditionally close the sheet');
+  assert.equal(finallyBlock.includes('timelinePendingEdit = undefined'), false, 'finally must not unconditionally drop pending edit');
+});
+
+test('unknown timeline class IDs fall back to a generic localized label across all HarmonyOS locales', () => {
+  const unknownClassId = 'future_agent_digest';
+  const key = timelineClassLabelKey(unknownClassId);
+  assert.equal(key, 'conversation_layout_recommendation_item');
+  assert.notEqual(key, undefined);
+  assert.equal(key.includes(unknownClassId), false);
+
+  const read = makeRead({
+    adopted: false,
+    overrides: [
+      {
+        scope: 'web:regular',
+        entries: [
+          { class_id: unknownClassId, position: 'inside' },
+          { class_id: '', position: 'outside' },
+        ],
+      },
+    ],
+  });
+
+  const choices = timelineInactiveChoices(read);
+  assert.deepEqual(choices, [
+    { scope: 'web:regular', kind: 'position', classId: unknownClassId, position: 'inside' },
+  ]);
+
+  const keys = timelineInactiveChoiceLabelKeys(choices[0]);
+  assert.deepEqual(keys, [
+    'timeline_scope_web_regular',
+    'conversation_layout_recommendation_item',
+    'timeline_editor_position_inside',
+  ]);
+
+  for (const locale of ['base', 'en_US', 'zh_CN', 'ja_JP']) {
+    const stringEntries = JSON.parse(
+      fs.readFileSync(path.join(resourcesDir, locale, 'element', 'string.json'), 'utf8'),
+    ).string;
+    const byName = new Map(stringEntries.map((item) => [item.name, item.value]));
+    const rendered = keys.map((k) => {
+      const value = byName.get(k);
+      assert.ok(value, `${locale} missing fallback label key ${k}`);
+      return value;
+    }).join(' · ');
+    assert.equal(rendered.includes(unknownClassId), false, `${locale} leaked raw class ID in "${rendered}"`);
+  }
+});
+
+test('failed takeover write with unchanged revision/digest preserves pending edit and keep_inactive choice for manual retry', async () => {
+  const helloV2 = {
+    hub_id: 'example-hub',
+    features: ['ui_placements_v1', UI_PLACEMENTS_TIMELINE_V1_FEATURE, UI_PLACEMENTS_TIMELINE_V2_FEATURE],
+    ui_placements_owner: owner,
+  };
+
+  let current = {
+    layout: {
+      owner,
+      revision: 'r1',
+      baseline: [],
+      overrides: [],
+      timeline: {
+        adopted: false,
+        baseline: [],
+        overrides: [{ scope: 'web:regular', entries: [{ class_id: 'mode_change', position: 'inside' }] }],
+      },
+    },
+    recommendation: makeTimelineRecommendation(),
+    effective_timeline: makeTimelineRecommendation().timeline.baseline,
+  };
+
+  let published;
+  let status = 'loading';
+  let writeAttempt = 0;
+  const submittedPatches = [];
+
+  const reads = new UIPlacementReads(
+    (value) => { published = value; },
+    (nextStatus) => { status = nextStatus; },
+  );
+
+  await reads.connect(
+    helloV2,
+    'example-hub',
+    async () => current,
+    async (patch) => {
+      writeAttempt += 1;
+      submittedPatches.push(patch);
+      if (writeAttempt === 1) {
+        const err = new Error('transient hub error');
+        err.status = 500;
+        throw err;
+      }
+      current = {
+        layout: {
+          owner,
+          revision: 'r2',
+          baseline: [],
+          overrides: [],
+          timeline: {
+            adopted: true,
+            baseline: [],
+            overrides: [
+              { scope: 'web:regular', entries: [{ class_id: 'mode_change', position: 'inside' }] },
+              { scope: 'harmony:compact', entries: [{ class_id: 'supervision', position: 'outside' }] },
+            ],
+          },
+        },
+        recommendation: makeTimelineRecommendation(),
+        effective_timeline: [
+          { scope: 'harmony:compact', entries: [{ class_id: 'supervision', position: 'outside' }] },
+        ],
+      };
+      return { layout: current.layout };
+    },
+  );
+
+  // User opens takeover sheet and toggles keep_inactive_choices = true.
+  const initialEditor = harmonyTimelineEditor(published, 'compact', status);
+  assert.ok(initialEditor);
+  let open = true;
+  let pendingEdit = { classId: 'supervision', position: 'outside' };
+  let keepInactive = true;
+  let errorKey = '';
+  const expectedRevision = initialEditor.revision;
+  const expectedDigest = initialEditor.recommendationDigest;
+
+  // Attempt 1: transient failure with unchanged revision and digest.
+  const firstPatch = timelinePositionEditPatch(published, 'compact', pendingEdit.classId, pendingEdit.position, keepInactive);
+  assert.ok(firstPatch);
+  const firstSaved = await reads.patch(firstPatch);
+  assert.equal(firstSaved, false);
+  assert.equal(status, 'failed');
+
+  const editorAfterFailure = harmonyTimelineEditor(published, 'compact', status);
+  assert.ok(editorAfterFailure);
+  assert.equal(editorAfterFailure.canEdit, true);
+  const firstOutcome = resolveTimelineTakeoverOutcome(
+    firstSaved, editorAfterFailure, initialEditor.scope, expectedRevision, expectedDigest, status);
+  assert.deepEqual(firstOutcome, { close: false, errorKey: 'conversation_layout_unconfirmed' });
+  if (firstOutcome.close) {
+    open = false;
+    pendingEdit = undefined;
+  } else {
+    errorKey = firstOutcome.errorKey;
+  }
+
+  // Sheet stays open, pending edit and keepInactive choice are preserved, and failure notice is set.
+  assert.equal(open, true);
+  assert.deepEqual(pendingEdit, { classId: 'supervision', position: 'outside' });
+  assert.equal(keepInactive, true);
+  assert.equal(errorKey, 'conversation_layout_unconfirmed');
+
+  // Attempt 2: user explicitly taps Confirm again and succeeds with the same preserved selections.
+  const retryPatch = timelinePositionEditPatch(published, 'compact', pendingEdit.classId, pendingEdit.position, keepInactive);
+  assert.ok(retryPatch);
+  const secondSaved = await reads.patch(retryPatch);
+  assert.equal(secondSaved, true);
+  assert.equal(submittedPatches.length, 2);
+  assert.equal(submittedPatches[1].operations[0].op, 'take_over_timeline');
+  assert.equal(submittedPatches[1].operations[0].keep_inactive_choices, true);
+  assert.deepEqual(submittedPatches[1].operations[1], {
+    op: 'set_timeline_position',
+    scope: 'harmony:compact',
+    class_id: 'supervision',
+    position: 'outside',
+  });
+
+  const editorAfterSuccess = harmonyTimelineEditor(published, 'compact', status);
+  const secondOutcome = resolveTimelineTakeoverOutcome(
+    secondSaved, editorAfterSuccess, initialEditor.scope, expectedRevision, expectedDigest, status);
+  assert.deepEqual(secondOutcome, { close: true, errorKey: '' });
+  if (secondOutcome.close) {
+    open = false;
+    pendingEdit = undefined;
+    errorKey = '';
+  }
+  assert.equal(open, false);
+  assert.equal(pendingEdit, undefined);
+  assert.equal(errorKey, '');
+  assert.equal(published?.layout.timeline?.adopted, true);
+});
+
+test('failed takeover write closes sheet when revision, recommendation digest, or adoption state changed, and maps unavailable status', async () => {
+  const helloV2 = {
+    hub_id: 'example-hub',
+    features: ['ui_placements_v1', UI_PLACEMENTS_TIMELINE_V1_FEATURE, UI_PLACEMENTS_TIMELINE_V2_FEATURE],
+    ui_placements_owner: owner,
+  };
+
+  let current = {
+    layout: { owner, revision: 'r1', baseline: [], overrides: [], timeline: { adopted: false, baseline: [], overrides: [] } },
+    recommendation: makeTimelineRecommendation(),
+    effective_timeline: makeTimelineRecommendation().timeline.baseline,
+  };
+  let published;
+  let status = 'loading';
+  const reads = new UIPlacementReads((value) => { published = value; }, (next) => { status = next; });
+  await reads.connect(
+    helloV2,
+    'example-hub',
+    async () => current,
+    async () => {
+      // Simulate another peer committing r2 while our PATCH conflicts (409).
+      current = {
+        ...current,
+        layout: { ...current.layout, revision: 'r2' },
+      };
+      const err = new Error('conflict');
+      err.status = 409;
+      throw err;
+    },
+  );
+
+  const patch = timelinePositionEditPatch(published, 'compact', 'supervision', 'outside');
+  const saved = await reads.patch(patch);
+  assert.equal(saved, false);
+  assert.equal(status, 'conflict');
+  assert.equal(published?.layout.revision, 'r2');
+
+  const afterConflictEditor = harmonyTimelineEditor(published, 'compact', status);
+  assert.deepEqual(
+    resolveTimelineTakeoverOutcome(saved, afterConflictEditor, 'harmony:compact', 'r1', recommendationDigest, status),
+    { close: true, errorKey: '' },
+  );
+
+  // Recommendation digest changed with same revision -> closes.
+  const digestChangedRead = makeRead({ revision: 'r1', adopted: false });
+  digestChangedRead.recommendation.digest = 'timeline-recommendation-v3';
+  const digestChangedEditor = harmonyTimelineEditor(digestChangedRead, 'compact', 'failed');
+  assert.deepEqual(
+    resolveTimelineTakeoverOutcome(false, digestChangedEditor, 'harmony:compact', 'r1', recommendationDigest, 'failed'),
+    { close: true, errorKey: '' },
+  );
+
+  // Scope changed with same revision & digest -> closes.
+  const scopeChangedEditor = harmonyTimelineEditor(makeRead({ revision: 'r1', adopted: false }), 'regular', 'failed');
+  assert.equal(timelineTakeoverStillCurrent(scopeChangedEditor, 'harmony:compact', 'r1', recommendationDigest), false);
+  assert.deepEqual(
+    resolveTimelineTakeoverOutcome(false, scopeChangedEditor, 'harmony:compact', 'r1', recommendationDigest, 'failed'),
+    { close: true, errorKey: '' },
+  );
+
+  // Same scope, revision & digest -> maps each status through placementEditorNoticeKey without fabricating unconfirmed.
+  const unchangedRead = makeRead({ revision: 'r1', adopted: false });
+  const expectedByStatus = [
+    ['loading', 'conversation_layout_checking'],
+    ['saving', 'saving'],
+    ['legacy', 'conversation_layout_legacy'],
+    ['offline', 'conversation_layout_offline'],
+    ['unavailable', 'conversation_layout_offline'],
+    ['conflict', 'conversation_layout_conflict'],
+    ['failed', 'conversation_layout_unconfirmed'],
+    ['ready', ''],
+  ];
+  for (const [editorStatus, expectedNotice] of expectedByStatus) {
+    assert.equal(placementEditorNoticeKey(editorStatus), expectedNotice);
+    const editorForStatus = harmonyTimelineEditor(unchangedRead, 'compact', editorStatus);
+    assert.deepEqual(
+      resolveTimelineTakeoverOutcome(false, editorForStatus, 'harmony:compact', 'r1', recommendationDigest, editorStatus),
+      { close: false, errorKey: expectedNotice },
+    );
+  }
+
+  // Missing editor (e.g., disconnected) -> closes.
+  assert.deepEqual(
+    resolveTimelineTakeoverOutcome(false, undefined, 'harmony:compact', 'r1', recommendationDigest, 'offline'),
+    { close: true, errorKey: '' },
+  );
+});
+
+function loadConversationLayoutSettingsClass() {
+  const source = fs.readFileSync(path.join(componentsDir, 'ConversationLayoutSettings.ets'), 'utf8');
+  const plain = source.slice(source.indexOf('const secondaryGroups'))
+    .replace(/^  (?:@Builder (\w+)|build)\([^\n]*\) \{[\s\S]*?^  \}$/gm, '')
+    .replace(/@Monitor\([^\n]*\)/g, '')
+    .replace(/@(ComponentV2|Require|Param|Event|Local|Computed|Builder)\b\s*/g, '')
+    .replace('export struct ConversationLayoutSettings', 'class ConversationLayoutSettings');
+
+  const noop = () => undefined;
+  const bindings = {
+    BACKGROUND_ACTIVITY_PLACEMENT_ID: 'core/message.process-blocks.background-activity',
+    COMPACT_FOCUS_PRESET_ID: 'compact_focus',
+    Colors: {},
+    ButtonStyles: {},
+    SelectStyles: {},
+    PhoneSettingsRow: noop,
+    Symbols: {},
+    Tokens: {},
+    ComposerModelLabel: noop,
+    SidebarLayoutSettings: noop,
+    LayoutMoveButtons: noop,
+    composerModelEditor: noop,
+    deviceChatToolRows: () => [],
+    conversationPlacementReset: noop,
+    conversationPlacementRows: () => [],
+    messageProcessBlocksRegion: 'core/message.process-blocks',
+    modelID: 'core/composer.model',
+    savedPromptPlacementRegion: 'core/composer.saved-prompts',
+    savedPromptPlacementReset: noop,
+    savedPromptPlacementRows: () => [],
+    secondaryPlacementReset: noop,
+    secondaryPlacementRows: () => [],
+    secondaryPlacementSections: () => [],
+    secondarySectionLabel: () => '',
+    sidebarConversationsVariantEditor: noop,
+    isSidebarDerivedNavEnabled: () => false,
+    layoutSectionTitleKey: () => '',
+    harmonyTimelineEditor,
+    resolveTimelineTakeoverOutcome,
+    timelineClearOverridePatch,
+    timelineInactiveChoiceLabelKeys,
+    timelinePositionEditPatch,
+    timelineTakeoverStillCurrent,
+    overallDefaultSelectedKeys: () => [],
+    overallRecommendationDismissKey: () => '',
+    planOverallLayoutAdoption: noop,
+    placementEditorWritable: (status) => status === 'ready' || status === 'conflict' || status === 'failed',
+    placementMovePatch: noop,
+    planPresetApply: noop,
+    presetApplyPatch: noop,
+    protectedUndoPatch: noop,
+    placementEditorNoticeKey,
+    isSingularCount: () => false,
+    tr: (key) => key,
+    deviceLook: { hiddenChatTools: [], ready: true },
+    savedPromptsFor: () => ({ configure: noop, promptsFor: () => [], state: 'ready', error: '' }),
+    nativeEnvironment: { isCompactSlab: false, safeBottomPx: 0 },
+    overallRecommendationPreference: { load: noop, snapshot: () => [], dismiss: noop },
+    nativeSheetInset: () => 0,
+  };
+
+  return new Function(
+    ...Object.keys(bindings),
+    stripTypeScriptTypes(plain, { mode: 'transform' }) + '\nreturn ConversationLayoutSettings;',
+  )(...Object.values(bindings));
+}
+
+function createSettingsPage({ read, status = 'ready', formFactor = 'compact', viewerRole = 'full', editTimelinePlacement }) {
+  const SettingsClass = loadConversationLayoutSettingsClass();
+  const page = new SettingsClass();
+  page.active = true;
+  page.formFactor = formFactor;
+  page.model = {
+    connected: true,
+    viewerRole,
+    publicPlacementRead: read,
+    publicPlacementEditorStatus: status,
+    scope: () => 'example-hub',
+    connectionGeneration: () => 1,
+    editTimelinePlacement,
+  };
+  return page;
+}
+
+test('ConversationLayoutSettings: switching formFactor while takeover sheet is idle closes sheet and blocks cross-scope confirm', async () => {
+  const submitted = [];
+  const read = makeRead({
+    revision: 'r1',
+    adopted: false,
+    overrides: [{ scope: 'web:regular', entries: [{ class_id: 'mode_change', position: 'inside' }] }],
+  });
+  const page = createSettingsPage({
+    read,
+    formFactor: 'compact',
+    editTimelinePlacement: async (patch) => {
+      submitted.push(patch);
+      return true;
+    },
+  });
+
+  const supervisionRow = page.timelineEditor.rows.find((row) => row.classId === 'supervision');
+  assert.ok(supervisionRow);
+  page.requestTimelinePosition(supervisionRow, 1, page.editorKey());
+  page.timelineKeepInactive = true;
+  assert.equal(page.timelineTakeoverOpen, true);
+  assert.equal(page.timelineTakeoverScope, 'harmony:compact');
+
+  // Switching compact -> regular while idle closes and resets via closeTimelineTakeoverOnChange.
+  page.formFactor = 'regular';
+  page.closeTimelineTakeoverOnChange();
+  assert.equal(page.timelineTakeoverOpen, false);
+  assert.equal(page.timelinePendingEdit, undefined);
+  assert.equal(page.timelineKeepInactive, false);
+  assert.equal(page.timelineTakeoverScope, '');
+  assert.equal(submitted.length, 0);
+
+  // Even if confirm runs before the monitor fires after a formFactor switch, it closes without writing.
+  page.formFactor = 'compact';
+  page.requestTimelinePosition(supervisionRow, 1, page.editorKey());
+  page.timelineKeepInactive = true;
+  page.formFactor = 'regular';
+  await page.confirmTimelineTakeover();
+  assert.equal(page.timelineTakeoverOpen, false);
+  assert.equal(page.timelinePendingEdit, undefined);
+  assert.equal(page.timelineKeepInactive, false);
+  assert.equal(page.timelineTakeoverScope, '');
+  assert.equal(submitted.length, 0);
+});
+
+test('ConversationLayoutSettings: switching formFactor during an in-flight takeover write waits for completion and closes on both failure and success', async () => {
+  // Case 1: in-flight write fails while formFactor changes compact -> regular (revision and digest unchanged).
+  {
+    const submitted = [];
+    let finishWrite;
+    const read = makeRead({
+      revision: 'r1',
+      adopted: false,
+      overrides: [{ scope: 'web:regular', entries: [{ class_id: 'mode_change', position: 'inside' }] }],
+    });
+    const page = createSettingsPage({
+      read,
+      formFactor: 'compact',
+      editTimelinePlacement: (patch) => {
+        submitted.push(patch);
+        return new Promise((resolve) => { finishWrite = resolve; });
+      },
+    });
+
+    const supervisionRow = page.timelineEditor.rows.find((row) => row.classId === 'supervision');
+    page.requestTimelinePosition(supervisionRow, 1, page.editorKey());
+    page.timelineKeepInactive = true;
+
+    const confirmPromise = page.confirmTimelineTakeover();
+    assert.equal(page.timelineApplying, true);
+    assert.equal(submitted.length, 1);
+    assert.equal(submitted[0].operations[1].scope, 'harmony:compact');
+
+    // Form factor changes mid-flight: sheet waits until the write returns.
+    page.formFactor = 'regular';
+    page.closeTimelineTakeoverOnChange();
+    assert.equal(page.timelineTakeoverOpen, true, 'sheet stays open until in-flight write returns');
+
+    page.model.publicPlacementEditorStatus = 'failed';
+    finishWrite(false);
+    await confirmPromise;
+
+    assert.equal(page.timelineApplying, false);
+    assert.equal(page.timelineTakeoverOpen, false, 'sheet closes after failed write returns on changed scope');
+    assert.equal(page.timelinePendingEdit, undefined);
+    assert.equal(page.timelineKeepInactive, false);
+    assert.equal(page.timelineTakeoverError, '');
+    assert.equal(page.timelineTakeoverScope, '');
+    assert.equal(submitted.length, 1, 'must not auto-retry or write to harmony:regular');
+  }
+
+  // Case 2: in-flight write succeeds while formFactor changes compact -> regular.
+  {
+    const submitted = [];
+    let finishWrite;
+    const read = makeRead({ revision: 'r1', adopted: false });
+    const page = createSettingsPage({
+      read,
+      formFactor: 'compact',
+      editTimelinePlacement: (patch) => {
+        submitted.push(patch);
+        return new Promise((resolve) => { finishWrite = resolve; });
+      },
+    });
+
+    const supervisionRow = page.timelineEditor.rows.find((row) => row.classId === 'supervision');
+    page.requestTimelinePosition(supervisionRow, 1, page.editorKey());
+
+    const confirmPromise = page.confirmTimelineTakeover();
+    assert.equal(page.timelineApplying, true);
+    assert.equal(submitted.length, 1);
+    assert.equal(submitted[0].operations[1].scope, 'harmony:compact');
+
+    page.formFactor = 'regular';
+    page.closeTimelineTakeoverOnChange();
+    assert.equal(page.timelineTakeoverOpen, true, 'sheet stays open until in-flight write returns');
+
+    page.model.publicPlacementRead = makeRead({ revision: 'r2', adopted: true });
+    finishWrite(true);
+    await confirmPromise;
+
+    assert.equal(page.timelineApplying, false);
+    assert.equal(page.timelineTakeoverOpen, false);
+    assert.equal(page.timelinePendingEdit, undefined);
+    assert.equal(page.timelineTakeoverScope, '');
+    assert.equal(submitted.length, 1);
+  }
+});
+
+test('ConversationLayoutSettings: same-scope failure preserves pending edit for manual retry, and non-submitted statuses never report unconfirmed', async () => {
+  // Part A: real UIPlacementReads failure on same scope -> preserves state -> manual retry succeeds.
+  const helloV2 = {
+    hub_id: 'example-hub',
+    features: ['ui_placements_v1', UI_PLACEMENTS_TIMELINE_V1_FEATURE, UI_PLACEMENTS_TIMELINE_V2_FEATURE],
+    ui_placements_owner: owner,
+  };
+  let current = {
+    layout: {
+      owner,
+      revision: 'r1',
+      baseline: [],
+      overrides: [],
+      timeline: {
+        adopted: false,
+        baseline: [],
+        overrides: [{ scope: 'web:regular', entries: [{ class_id: 'mode_change', position: 'inside' }] }],
+      },
+    },
+    recommendation: makeTimelineRecommendation(),
+    effective_timeline: makeTimelineRecommendation().timeline.baseline,
+  };
+  let attempts = 0;
+  const submittedPatches = [];
+  const page = createSettingsPage({
+    read: undefined,
+    status: 'loading',
+    formFactor: 'compact',
+    editTimelinePlacement: async (patch) => reads.patch(patch),
+  });
+  const reads = new UIPlacementReads(
+    (value) => { page.model.publicPlacementRead = value; },
+    (nextStatus) => { page.model.publicPlacementEditorStatus = nextStatus; },
+  );
+  await reads.connect(
+    helloV2,
+    'example-hub',
+    async () => current,
+    async (patch) => {
+      attempts += 1;
+      submittedPatches.push(patch);
+      if (attempts === 1) {
+        const err = new Error('transient error');
+        err.status = 500;
+        throw err;
+      }
+      current = {
+        ...current,
+        layout: {
+          ...current.layout,
+          revision: 'r2',
+          timeline: {
+            adopted: true,
+            baseline: [],
+            overrides: [
+              { scope: 'web:regular', entries: [{ class_id: 'mode_change', position: 'inside' }] },
+              { scope: 'harmony:compact', entries: [{ class_id: 'supervision', position: 'outside' }] },
+            ],
+          },
+        },
+      };
+      return { layout: current.layout };
+    },
+  );
+
+  const supervisionRow = page.timelineEditor.rows.find((row) => row.classId === 'supervision');
+  page.requestTimelinePosition(supervisionRow, 1, page.editorKey());
+  page.timelineKeepInactive = true;
+
+  await page.confirmTimelineTakeover();
+  assert.equal(page.timelineTakeoverOpen, true);
+  assert.deepEqual(page.timelinePendingEdit?.classId, 'supervision');
+  assert.equal(page.timelinePendingEdit?.position, 'outside');
+  assert.equal(page.timelineKeepInactive, true);
+  assert.equal(page.timelineTakeoverScope, 'harmony:compact');
+  assert.equal(page.timelineTakeoverError, 'conversation_layout_unconfirmed');
+
+  await page.confirmTimelineTakeover();
+  assert.equal(page.timelineTakeoverOpen, false);
+  assert.equal(page.timelinePendingEdit, undefined);
+  assert.equal(submittedPatches.length, 2);
+  assert.equal(submittedPatches[1].operations[0].keep_inactive_choices, true);
+  assert.equal(submittedPatches[1].operations[1].scope, 'harmony:compact');
+
+  // Part B: non-submitted statuses inside confirmTimelineTakeover use placementEditorNoticeKey and never show unconfirmed.
+  let blockedWrites = 0;
+  const statusPage = createSettingsPage({
+    read: makeRead({ revision: 'r1', adopted: false }),
+    status: 'ready',
+    formFactor: 'compact',
+    editTimelinePlacement: async () => {
+      blockedWrites += 1;
+      return false;
+    },
+  });
+  const row = statusPage.timelineEditor.rows.find((candidate) => candidate.classId === 'supervision');
+  statusPage.requestTimelinePosition(row, 1, statusPage.editorKey());
+
+  for (const [statusCase, expectedNotice] of [
+    ['loading', 'conversation_layout_checking'],
+    ['saving', 'saving'],
+    ['legacy', 'conversation_layout_legacy'],
+    ['unavailable', 'conversation_layout_offline'],
+    ['offline', 'conversation_layout_offline'],
+  ]) {
+    statusPage.model.publicPlacementEditorStatus = statusCase;
+    statusPage.timelineTakeoverError = '';
+    await statusPage.confirmTimelineTakeover();
+    assert.equal(statusPage.timelineTakeoverOpen, true, `${statusCase} keeps sheet open`);
+    assert.equal(statusPage.timelineTakeoverError, expectedNotice, `${statusCase} maps to ${expectedNotice}`);
+    assert.equal(blockedWrites, 0, `${statusCase} must not submit a write`);
+  }
+
+  // When viewerRole is not full (canEdit effectively false) and status is ready, do not report a write failure.
+  statusPage.model.publicPlacementEditorStatus = 'ready';
+  statusPage.model.viewerRole = 'readonly';
+  statusPage.timelineTakeoverError = 'conversation_layout_unconfirmed';
+  await statusPage.confirmTimelineTakeover();
+  assert.equal(statusPage.timelineTakeoverOpen, true);
+  assert.equal(statusPage.timelineTakeoverError, '', 'ready without full permission must not report write failure');
+  assert.equal(blockedWrites, 0);
+
+  // All non-empty notice keys exist across all four HarmonyOS locales.
+  const noticeKeys = [
+    'conversation_layout_checking',
+    'saving',
+    'conversation_layout_legacy',
+    'conversation_layout_offline',
+    'conversation_layout_conflict',
+    'conversation_layout_unconfirmed',
+  ];
+  for (const locale of ['base', 'en_US', 'zh_CN', 'ja_JP']) {
+    const entries = JSON.parse(
+      fs.readFileSync(path.join(resourcesDir, locale, 'element', 'string.json'), 'utf8'),
+    ).string;
+    const byName = new Map(entries.map((item) => [item.name, item.value]));
+    for (const key of noticeKeys) {
+      assert.ok(byName.get(key), `${locale} missing notice key ${key}`);
+    }
   }
 });
 

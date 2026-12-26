@@ -7,7 +7,7 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
-from test_persona_script_identity import FORMER_NAME, FORMER_PREFIX
+from test_persona_script_identity import FORMER_NAME, FORMER_PREFIX, environment
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # scripts/, for host_bash
 import host_bash  # noqa: E402
@@ -37,8 +37,7 @@ class PersonaServiceEnvironmentTests(unittest.TestCase):
                         path = commands / name
                         path.write_text(body)
                         path.chmod(0o755)
-                    env = {k: v for k, v in os.environ.items() if not k.startswith(('PERSONA_', FORMER_PREFIX))}
-                    env.update({'HOME': str(home), 'PATH': str(commands) + ':' + os.environ['PATH']})
+                    env = environment(home, PATH=str(commands) + ':' + os.environ['PATH'])
                     if custom:
                         env['PERSONA_HOME'] = str(state)
                         env[FORMER_PREFIX + 'HOME'] = str(home / 'ignored-former-profile')
@@ -92,8 +91,7 @@ class PersonaServiceEnvironmentTests(unittest.TestCase):
                 path = commands / name
                 path.write_text(body)
                 path.chmod(0o755)
-            env = {k: v for k, v in os.environ.items() if not k.startswith(('PERSONA_', FORMER_PREFIX))}
-            env.update({'HOME': str(home), 'PATH': str(commands) + ':' + os.environ['PATH']})
+            env = environment(home, PATH=str(commands) + ':' + os.environ['PATH'])
             result = subprocess.run([host_bash.bash(), str(SCRIPT), 'restart-idle'], env=env, capture_output=True, text=True, timeout=15)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn('restarts once no conversation is busy', result.stdout)

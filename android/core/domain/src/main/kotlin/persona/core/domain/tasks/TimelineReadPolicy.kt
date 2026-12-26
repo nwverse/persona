@@ -8,7 +8,10 @@ import persona.core.contracts.generated.TimelineEntryMeta
 import persona.core.contracts.generated.TimelineSourceKind
 import persona.core.contracts.generated.UIPlacementScope
 import persona.core.contracts.generated.UIPlacementTimelineBucket
+import persona.core.contracts.generated.UIPlacementTimelineDisclosure
+import persona.core.contracts.generated.UIPlacementTimelineGrouping
 import persona.core.contracts.generated.UIPlacementTimelinePosition
+import persona.core.contracts.generated.UIPlacementTimelineStyle
 
 /** Fail-closed disposition for a timeline entry under an adopted read policy (#37328). */
 enum class TimelineDisposition { Inside, Outside }
@@ -42,15 +45,14 @@ data class TimelineAssessment(
  * 3. Target conversation's history manager supports `fold_classes` (`assistant_timeline_v1`);
  * 4. An exact effective timeline bucket exists for the host scope chain (no client-side inheritance merge).
  *
- * When [valid] is false (for example, an empty scope), [insideClasses] and [foldClasses] are empty so every entry
- * fails visible without reverting to legacy `fold_background=1`. Android currently consumes only per-class
- * inside/outside positions; timeline scene options (`initial_disclosure`, `grouping`, `style`) are not yet rendered
- * on Android and are intentionally not parsed here.
+ * When [valid] is false (for example, a blank scope or an unknown future scene value in `initial_disclosure`,
+ * `grouping`, or `style`), [insideClasses] is empty so every entry fails visible without reverting to legacy
+ * `fold_background=1`. Android currently consumes only per-class inside/outside positions and therefore does not
+ * store the unused scene fields after validating them.
  */
 data class TimelineReadPolicy(
     val scope: UIPlacementScope,
     val insideClasses: Set<TimelineEntryClass>,
-    val foldClasses: String,
     val valid: Boolean = true,
 ) {
     fun includes(classId: TimelineEntryClass?): Boolean =
@@ -87,8 +89,12 @@ fun resolveTimelineReadPolicy(
 }
 
 internal fun resolveTimelineBucket(bucket: UIPlacementTimelineBucket): TimelineReadPolicy {
-    if (bucket.scope.raw.isBlank()) {
-        return TimelineReadPolicy(bucket.scope, emptySet(), "", valid = false)
+    val hasUnknownScene =
+        bucket.initialDisclosure is UIPlacementTimelineDisclosure.Unknown ||
+            bucket.grouping is UIPlacementTimelineGrouping.Unknown ||
+            bucket.style is UIPlacementTimelineStyle.Unknown
+    if (bucket.scope.raw.isBlank() || hasUnknownScene) {
+        return TimelineReadPolicy(bucket.scope, emptySet(), valid = false)
     }
     val inside = LinkedHashSet<TimelineEntryClass>()
     for (entry in bucket.entries.orEmpty()) {
@@ -96,11 +102,9 @@ internal fun resolveTimelineBucket(bucket: UIPlacementTimelineBucket): TimelineR
         val classId = TimelineEntryClass.of(entry.classId.raw)
         if (isMovableTimelineClass(classId)) inside += classId
     }
-    val foldClasses = inside.map { it.raw }.sorted().joinToString(",")
     return TimelineReadPolicy(
         scope = bucket.scope,
         insideClasses = inside,
-        foldClasses = foldClasses,
         valid = true,
     )
 }
@@ -162,16 +166,4 @@ fun assessTimelineEntry(
         return TimelineAssessment(TimelineDisposition.Outside, TimelineSafetyReason.PositionOutside, classId)
     }
     return TimelineAssessment(TimelineDisposition.Inside, TimelineSafetyReason.Movable, classId)
-}
-
-/** Map a client-projected unified background round category to its canonical timeline class, or null if unknown. */
-internal fun timelineClassForUnifiedCategory(category: String?): TimelineEntryClass? = when (category) {
-    BackgroundFoldCategories.SUPERVISION -> TimelineEntryClass.Supervision
-    BackgroundFoldCategories.CONVERSATION -> TimelineEntryClass.ConversationRelay
-    BackgroundFoldCategories.PATROL -> TimelineEntryClass.PatrolFollowup
-    BackgroundFoldCategories.SCHEDULED_TASK -> TimelineEntryClass.ScheduledTask
-    BackgroundFoldCategories.SETTLED_APPROVAL -> TimelineEntryClass.SettledApproval
-    BackgroundFoldCategories.EXTENSION -> TimelineEntryClass.ExtensionInfo
-    BackgroundFoldCategories.NOTICE -> TimelineEntryClass.TaskDoneNotice
-    else -> null
 }
