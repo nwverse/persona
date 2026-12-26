@@ -15,7 +15,9 @@ import {
   webUIPlacementScope,
   type UIPlacementFormFactor,
 } from "../../lib/ui-placements-projection";
+import { WEB_UI_PLACEMENTS_RELEASED } from "../../lib/ui-placements-released.gen";
 import {
+  UIPLACEMENT_TIMELINE_CLASS_IDS,
   UIPLACEMENT_VISIBILITIES,
   uIPlacementEntryVariantID,
   uIPlacementID,
@@ -30,6 +32,7 @@ import {
   type UIPlacementID,
   type UIPlacementIndent,
   type UIPlacementIndentChoices,
+  type UIPlacementPlan,
   type UIPlacementRegionID,
   type UIPlacementScope,
   type UIPlacementSlotID,
@@ -72,7 +75,7 @@ import {
 } from "../sidebar-placements";
 import { DEFAULT_USAGE_POPOVER, USAGE_POPOVER_REGION } from "../usage-popover-placements";
 import {
-  getWorkbenchItem,
+  getWorkbenchRegion,
   limitConfigForScope,
   OVERVIEW_PLACEMENT_ID_BY_SECTION,
   WORKBENCH_REGIONS,
@@ -275,6 +278,10 @@ export interface ResolvedWorkbenchRegion {
   hubBacked: boolean;
   /** True when the region has explicit overrides in the active scope. */
   modified: boolean;
+  /** True when those overrides include the region's own order, limit, style or indentation, not only its entries. */
+  areaModified?: boolean;
+  /** Set on a region the workbench leaves out while advanced options are off. The canvas then draws no control of it. */
+  leftOut?: boolean;
   /** Live entry IDs in projected order (anchors valid for move_before and copyUIPlacementRegion). */
   liveEntryIds: readonly UIPlacementID[];
   /** Allowed indentation bounds & defaults when declared for this exact scope and region. */
@@ -309,7 +316,35 @@ export function supportsWorkbenchReorder(regionId: string): boolean {
   return regionId !== CONVERSATION_CHROME_REGION && regionId !== "core/message.more";
 }
 
-function bundledVisibilityOf(item: WorkbenchItemDef, formFactor: UIPlacementFormFactor): UIPlacementVisibility {
+function webReleasedVisibilityOf(
+  regionId: string,
+  entryId: string,
+  scope: UIPlacementScope,
+): UIPlacementVisibility | undefined {
+  const releasedScope = scope === "web:regular" ? "web:regular" : scope === "web:compact" ? "web:compact" : undefined;
+  if (!releasedScope) return undefined;
+  const entry =
+    WEB_UI_PLACEMENTS_RELEASED[regionId]?.[releasedScope]?.entries.find(
+      (candidate) => candidate.id === entryId,
+    ) ??
+    (regionId === COMPOSER_ACTIONS_REGION
+      ? WEB_UI_PLACEMENTS_RELEASED[COMPOSER_STATUS_BAR_REGION]?.[releasedScope]?.entries.find(
+          (candidate) => candidate.id === entryId,
+        )
+      : undefined);
+  // Regions with per-mount defaults (such as core/message.more) expose mount-level defaults in the catalog.
+  if (!entry || entry.mounts) return undefined;
+  return entry.visibility;
+}
+
+function bundledVisibilityOf(
+  regionId: string,
+  item: WorkbenchItemDef,
+  scope: UIPlacementScope,
+  formFactor: UIPlacementFormFactor,
+): UIPlacementVisibility {
+  const webReleased = webReleasedVisibilityOf(regionId, item.id, scope);
+  if (webReleased !== undefined) return webReleased;
   if (item.id === CONVERSATION_TASKS) return bundledConversationTasks(formFactor);
   if (formFactor === "compact" && item.compactVisibility) return item.compactVisibility;
   return item.releasedVisibility ?? item.defaultVisibility;
@@ -365,9 +400,12 @@ function adoptableVisibilityOf(
   item: WorkbenchItemDef,
   recVisibility: UIPlacementVisibility | undefined,
   hasProjectedBucket: boolean,
+  scope: UIPlacementScope,
   formFactor: UIPlacementFormFactor,
 ): UIPlacementVisibility {
-  if (item.releasedVisibility) return bundledVisibilityOf(item, formFactor);
+  const webReleased = webReleasedVisibilityOf(regionId, item.id, scope);
+  if (webReleased !== undefined) return webReleased;
+  if (item.releasedVisibility) return bundledVisibilityOf(regionId, item, scope, formFactor);
   if (recVisibility === "hidden" || RUNTIME_HIDDEN_UNTIL_ADOPTED.has(item.id)) {
     return "hidden";
   }
@@ -383,7 +421,7 @@ function adoptableVisibilityOf(
       return "hidden";
     }
   }
-  return recVisibility ?? bundledVisibilityOf(item, formFactor);
+  return recVisibility ?? bundledVisibilityOf(regionId, item, scope, formFactor);
 }
 
 function recommendedEntriesAt(
@@ -493,9 +531,9 @@ function overrideState(
     }
   }
   const indentOverridden = buckets.some((bucket) => hasIndentFields(bucket.indent));
-  const modified = overriddenEntryIds.size > 0 || indentOverridden || buckets.some((bucket) =>
+  const areaModified = indentOverridden || buckets.some((bucket) =>
     bucket.order?.length || bucket.limit !== undefined || bucket.variant !== undefined);
-  return { overriddenEntryIds, indentOverridden, modified };
+  return { overriddenEntryIds, indentOverridden, areaModified, modified: overriddenEntryIds.size > 0 || areaModified };
 }
 
 function workbenchOrderGroups(regionId: string, ids: string[]): string[][] {
@@ -631,7 +669,7 @@ export function resolveWorkbenchRegion(
   };
 
   const primaryMeta = regionMeta(regionId);
-  const { indentOverridden, modified: primaryModified } = overrideState(overrideBucketsAt(snapshot, regionId, scope), availableIds);
+  const { indentOverridden, areaModified, modified: primaryModified } = overrideState(overrideBucketsAt(snapshot, regionId, scope), availableIds);
   const liveOrder: UIPlacementID[] = [];
   for (const entry of projectedBucket?.entries ?? []) {
     if (!entry.binding?.hosts.includes("web") || !entry.visibility) continue;
@@ -651,7 +689,7 @@ export function resolveWorkbenchRegion(
     if (item.hostProtected) {
       return {
         item,
-        visibility: bundledVisibilityOf(item, formFactor),
+        visibility: bundledVisibilityOf(regionId, item, scope, formFactor),
         source: "protected",
         overridden: false,
       };
@@ -699,6 +737,7 @@ export function resolveWorkbenchRegion(
               item,
               rec.visibility,
               meta.bucket !== undefined,
+              scope,
               formFactor,
             ),
         slot: effectiveSlot,
@@ -709,7 +748,7 @@ export function resolveWorkbenchRegion(
     }
     return {
       item,
-      visibility: item.visibilityLocked ? "pinned" : bundledVisibilityOf(item, formFactor),
+      visibility: item.visibilityLocked ? "pinned" : bundledVisibilityOf(itemRegionId, item, scope, formFactor),
       source: "bundled",
       overridden: false,
     };
@@ -746,6 +785,7 @@ export function resolveWorkbenchRegion(
     offeredVariants,
     hubBacked,
     modified,
+    areaModified,
     liveEntryIds: liveOrder,
     indentChoices,
     indent,
@@ -1043,6 +1083,24 @@ export function buildAdoptEntryOps(
   return ops;
 }
 
+function storedVisibilityEntryIdsAt(
+  snapshot: PublicPlacements,
+  regionId: UIPlacementRegionID,
+  scope: UIPlacementScope,
+): Set<UIPlacementID> {
+  const applicableScopes = new Set<string>(scopeLayers(scope));
+  const ids = new Set<UIPlacementID>();
+  for (const sheet of [snapshot.layout.baseline, snapshot.layout.overrides]) {
+    for (const bucket of sheet) {
+      if (bucket.region_id !== regionId || !applicableScopes.has(bucket.scope)) continue;
+      for (const entry of bucket.entries ?? []) {
+        if (entry.visibility !== undefined) ids.add(entry.id);
+      }
+    }
+  }
+  return ids;
+}
+
 /** Build an atomic adoption + reorder batch when reordering a region that still contains adoptable entries. */
 export function buildAdoptAndReorderOps(
   snapshot: PublicPlacements,
@@ -1052,6 +1110,8 @@ export function buildAdoptAndReorderOps(
   fromId: UIPlacementID,
   toId: UIPlacementID,
   position: "before" | "after" = "before",
+  scope?: UIPlacementScope,
+  currentVisibilities?: ReadonlyMap<UIPlacementID, UIPlacementVisibility>,
 ): UIPlacementEdit[] {
   if (!supportsWorkbenchReorder(regionId)) return [];
   const pending = new Set(adoptableIds);
@@ -1061,11 +1121,21 @@ export function buildAdoptAndReorderOps(
   const needed = participants.filter((id) => pending.has(id));
   if (!needed.length) return placementOrderEdits(regionId, participants, desired);
   const liveOrder = participants.filter((id) => !pending.has(id));
-  // Reordering a shipped row must not hide it when adoption seeds a hidden recommendation.
+  // Reordering only changes order: skip `set_visibility` only when the recommended visibility matches what
+  // the user sees AND no applicable layer (`baseline` or `overrides` across `scopeLayers(scope)`) already
+  // stores a dormant visibility that adopting the binding would activate (`uiplacements/edit.go` preserves
+  // existing stored visibility on binding adoption).
   const ops = [adoptBindings(snapshot, regionId, needed)];
-  for (const id of needed) {
-    const visibility = getWorkbenchItem(id)?.item.releasedVisibility;
-    if (visibility) ops.push({ op: "set_visibility", target: { region_id: regionId, id }, visibility });
+  if (scope && currentVisibilities) {
+    const recEntries = recommendedEntriesAt(snapshot, regionId, scope);
+    const storedVisIds = storedVisibilityEntryIdsAt(snapshot, regionId, scope);
+    for (const id of needed) {
+      const currentVis = currentVisibilities.get(id);
+      const seededVis = recEntries.get(id)?.visibility;
+      if (currentVis && (seededVis !== currentVis || storedVisIds.has(id))) {
+        ops.push({ op: "set_visibility", target: { region_id: regionId, id }, visibility: currentVis });
+      }
+    }
   }
   return [...ops, ...placementOrderEdits(regionId, liveOrder, desired)];
 }
@@ -1326,7 +1396,14 @@ export function applyOptimisticPlacementEdits(
   };
 
   for (const op of operations) {
-    if (op.op === "undo_grouped_adoption" || op.op === "adopt_timeline_baseline") continue;
+    if (
+      op.op === "undo_grouped_adoption" ||
+      op.op === "adopt_timeline_baseline" ||
+      op.op === "apply_plan" ||
+      op.op === "take_over_timeline"
+    ) {
+      continue;
+    }
     if (op.op === "set_timeline_position") {
       if (timeline) {
         const opScope = op.scope ?? scope;
@@ -1762,4 +1839,83 @@ export function buildOverviewMovePrefs(
 /** Reset the 4 built-in Overview cards to default order and visibility while preserving any unedited extension cards or unknown sections. */
 export function buildOverviewResetPrefs(prefs: readonly OverviewEntry[]): OverviewEntry[] {
   return prefs.filter((entry) => !isSection(entry) || !(SECTIONS as readonly string[]).includes(entry.section));
+}
+
+const KNOWN_TIMELINE_CLASS_IDS: ReadonlySet<string> = new Set<string>(UIPLACEMENT_TIMELINE_CLASS_IDS);
+
+/**
+ * Return the merged workbench catalog item definitions recognized for `regionId`.
+ * Combines the static catalog definition with any unified-composer merged items so both
+ * `core/composer.actions` (which can include folded trailing/status-bar controls across hosts)
+ * and `core/composer.trailing-actions` / `core/composer.status-bar` resolve human-readable titles.
+ */
+export function workbenchCatalogItemsById(
+  regionId: string,
+  regionsById?: ReadonlyMap<string, ResolvedWorkbenchRegion>,
+): Map<string, WorkbenchItemDef> {
+  const byId = new Map<string, WorkbenchItemDef>();
+  const catalogRegion = getWorkbenchRegion(regionId);
+  for (const item of catalogRegion?.items ?? []) byId.set(item.id, item);
+  const resolved = regionsById?.get(regionId);
+  for (const item of resolved?.region.items ?? []) {
+    if (!byId.has(item.id)) byId.set(item.id, item);
+  }
+  if (regionId === COMPOSER_ACTIONS_REGION) {
+    for (const extraId of [COMPOSER_TRAILING_ACTIONS_REGION, COMPOSER_STATUS_BAR_REGION]) {
+      for (const item of getWorkbenchRegion(extraId)?.items ?? []) {
+        if (!byId.has(item.id)) byId.set(item.id, item);
+      }
+    }
+  }
+  return byId;
+}
+
+/**
+ * Filter a server-computed diff plan (`ui_placements_plan_v1`) to changes the Interface Layout workbench can
+ * render and explain (shared by both recommendation and preset plans):
+ * - Region must exist in `WORKBENCH_REGIONS` with `owner === "ui_placements"`.
+ * - Entry-level changes (`change.id` set) must match a non-`hostProtected`, currently available item in that region.
+ * - Region-level `order` changes keep only entries where at least one ID in the order list is a recognized displayable item.
+ * - `timeline_changes` keep only recognized `UIPlacementTimelineClassID` classes.
+ * Preserves `owner`, `revision`, `plan_digest`, `scope`, `source`, and every retained change `key` verbatim.
+ */
+export function filterWorkbenchServerPlan(
+  plan: UIPlacementPlan,
+  regionsById?: ReadonlyMap<string, ResolvedWorkbenchRegion>,
+  isEntryAvailable?: EntryAvailabilityPredicate,
+): UIPlacementPlan {
+  const itemMaps = new Map<string, Map<string, WorkbenchItemDef>>();
+  const isDisplayableEntry = (regionId: string, id: string): boolean => {
+    let byId = itemMaps.get(regionId);
+    if (!byId) {
+      byId = workbenchCatalogItemsById(regionId, regionsById);
+      itemMaps.set(regionId, byId);
+    }
+    const item = byId.get(id);
+    if (!item || item.hostProtected) return false;
+    return isEntryAvailable ? isEntryAvailable(item.id) : true;
+  };
+
+  const changes = plan.changes.filter((change) => {
+    const regionDef = getWorkbenchRegion(change.region_id);
+    if (!regionDef || regionDef.owner !== "ui_placements") return false;
+    if (change.id !== undefined) {
+      return isDisplayableEntry(change.region_id, change.id);
+    }
+    if (change.leaf === "order") {
+      const orderIds = change.target.order?.length ? change.target.order : (change.current?.order ?? []);
+      return orderIds.some((id) => isDisplayableEntry(change.region_id, id));
+    }
+    return true;
+  });
+
+  const timelineChanges = plan.timeline_changes?.filter((change) =>
+    KNOWN_TIMELINE_CLASS_IDS.has(change.class_id),
+  );
+
+  return {
+    ...plan,
+    changes,
+    ...(plan.timeline_changes !== undefined ? { timeline_changes: timelineChanges } : {}),
+  };
 }

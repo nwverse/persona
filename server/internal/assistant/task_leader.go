@@ -70,6 +70,11 @@ func (t PlanTask) linkSource() (source, via string) {
 func (s *Service) linkPlanAgent(ctx context.Context, t PlanTask, mid, sid string, allowDone bool) error {
 	source, via := t.linkSource()
 	mode := todoAgentLinkMode{allowDone: allowDone, planID: t.planID, handedOver: t.handedOver}
+	if t.deferredStart != nil {
+		mode.linkedAt = &t.deferredStart.linkedAt
+	} else {
+		mode.replacement = taskapp.NewReplacement(t.stopped)
+	}
 	if ls, ok := s.store().(planTaskSettlementStore); ok && t.planID != "" {
 		mode.storeLink = func(now time.Time) ([]string, error) {
 			return ls.LinkTodoAgentForPlanTask(ctx, t.TodoID, mid, sid, t.Title, t.Cwd, t.startedAgent, "", source, via, allowDone, now, t.planID, t.planIndex, t.startAttempt.KeyString(), t.run)
@@ -455,7 +460,7 @@ func (s *Service) escalateLeaderSignalAs(ctx context.Context, g superviseSignal,
 			short(sid), g.Kind, clip(oneLine(g.Detail), 300)), "leader-unconfirmed@"
 	}
 	return superviseSignal{Todo: g.Todo, Kind: sigDecide, To: up, Key: key + g.Todo + "@" + g.Kind + "@" + g.Key,
-		Detail: why, At: g.At, Unreachable: true}
+		Detail: why, At: g.At, Unreachable: true, Rewound: g.Rewound, Untold: g.Untold}
 }
 
 // leaderRoute says where signal g of a task goes when its supervisor is a leader agent: handled false for any other

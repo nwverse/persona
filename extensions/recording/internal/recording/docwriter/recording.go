@@ -111,7 +111,13 @@ func (s *Service) PutRecording(ctx context.Context, req PutRecordingRequest) (*W
 			m.AttendingSession = nil
 			attendanceProblem = roomProblem
 		}
-		_ = meetingParts
+		if u.Capture != nil && u.Kind == materialalgo.KindMeeting {
+			captureChanged, err := applyUploadCapture(meet, u.Capture)
+			if err != nil {
+				return kbdoc.Commit{}, err
+			}
+			meetingChanged = meetingChanged || captureChanged
+		}
 
 		// The hub stopped this record: whatever the recorder sends now is its
 		// last state and stays complete (stoppedUpload).
@@ -123,7 +129,11 @@ func (s *Service) PutRecording(ctx context.Context, req PutRecordingRequest) (*W
 		}
 
 		m.Segments = len(segs)
-		m.Chars = recordChars(segs)
+		record, _, err := s.recordText(ctx, string(did), exists && meet.hubTranscribed(), segs)
+		if err != nil {
+			return kbdoc.Commit{}, err
+		}
+		m.Chars = recordChars(record)
 		m.Name = recordingName(m, s.zoneFor(m))
 		m.Updated = now
 		if exists && m.Revision > cur.Revision {
@@ -147,7 +157,7 @@ func (s *Service) PutRecording(ctx context.Context, req PutRecordingRequest) (*W
 		if err != nil {
 			return kbdoc.Commit{}, err
 		}
-		transcript := renderTranscriptAt(m, segs, s.zoneFor(m))
+		transcript := renderTranscriptAt(m, record, s.zoneFor(m))
 
 		out.Base = m.Base
 		out.Next = m.Next

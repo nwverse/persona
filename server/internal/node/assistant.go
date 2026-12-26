@@ -1456,7 +1456,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		// do not publish requested_model="" (launcher default) for an explicit model start.
 		n.state.updateOrCreate(id, sessionState{Launcher: launcher, Cwd: fileCwd, Model: execution.Model, ModelFingerprint: execution.Fingerprint, ModelEffort: execution.Effort, Visitor: visitor}, func(v *sessionState) bool {
 			v.Origin, v.OriginKnown = origin, originKnown
-			v.Visitor = v.Visitor || visitor
+			v.Visitor = visitor // a visitor's record stays one (storeLocked)
 			if router {
 				v.SessionProfile = string(assistantwire.SessionProfileRouter)
 			}
@@ -1549,7 +1549,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 				if held := n.takeAssistant(id); held != nil {
 					stopAndWait([]*assistantProc{held})
 				}
-				n.rememberTasks(id, nil)
+				n.clearTasks(id)
 				p = nil
 				why.Add("refusal_heal")
 			}
@@ -1608,7 +1608,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		joins = r.keptBusy()
 		if round.anchor != "" {
 			if p != nil {
-				n.rememberTasks(id, nil) // idle, with no background task (superviseRound)
+				n.clearTasks(id) // idle, with no background task (superviseRound)
 				p = nil
 				why.Add("supervision_round")
 			}
@@ -1872,7 +1872,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 			if roleChangeCodex || restartForRecovery || ordinaryCodex {
 				p.forgetTaskInventory()
 				p.stop()
-				n.rememberTasks(id, nil)
+				n.clearTasks(id)
 			} else {
 				n.stopAssistantProcessAndForgetTasks(id)
 			}
@@ -2088,19 +2088,8 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 			return "", err
 		}
 		p.mu.Lock()
-		wasBusy := p.busy
-		p.busy = true
+		p.beginTurnLocked(clientID, execution, recovery, fromRecovery)
 		p.printed()
-		p.turnInterrupted = false
-		p.turnError = ""
-		p.turnErrorKind = ""
-		p.lastActive = time.Now()
-		p.model.NewModelChoice = execution.NewModelChoice
-		if recovery != nil || !wasBusy {
-			p.turnRecovery = recovery
-			p.model.PersistedModel = execution.PersistedModel
-			p.model.FromRecovery = fromRecovery
-		}
 		p.mu.Unlock()
 		n.clearAssistantExitError(id)
 		codexLive := live
@@ -2236,21 +2225,11 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 			}
 		}
 		p.mu.Lock()
-		wasBusy := p.busy
-		in.midTurn, p.busy = wasBusy, true
+		wasBusy := p.beginTurnLocked(clientID, execution, recovery, fromRecovery)
 		p.printed() // Claude's idle record and transcript can still describe the previous turn.
-		p.turnInterrupted = false
-		p.turnError = ""
-		p.turnErrorKind = ""
+		in.midTurn = wasBusy
 		p.compacted = false // a new turn: compact again when it is idle and long
-		p.lastActive = time.Now()
 		p.partial.Reset()
-		p.model.NewModelChoice = execution.NewModelChoice
-		if recovery != nil || !wasBusy {
-			p.turnRecovery = recovery
-			p.model.PersistedModel = execution.PersistedModel
-			p.model.FromRecovery = fromRecovery
-		}
 		p.mu.Unlock()
 		n.clearAssistantExitError(id)
 		var timeout *assistantControlTimeoutError
@@ -2384,6 +2363,31 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	commit()
 	nodeassistant.AwaitList(n.notifySessionsSoon(), listPushWait)
 	return id, nil
+}
+
+func (p *assistantProc) beginTurnLocked(clientID string, execution modelExecution, recovery *assistantTurnRecovery, fromRecovery bool) bool {
+	wasBusy := p.busy
+	if p.runner != nil && !wasBusy {
+		p.runner.trace.Begin(clientID)
+	}
+	p.busy = true
+	p.turnInterrupted = false
+	p.turnError, p.turnErrorKind = "", ""
+	p.lastActive = time.Now()
+	p.model.NewModelChoice = execution.NewModelChoice
+	if recovery != nil || !wasBusy {
+		p.turnRecovery = recovery
+		p.model.PersistedModel = execution.PersistedModel
+		p.model.FromRecovery = fromRecovery
+	}
+	return wasBusy
+}
+
+func (p *assistantProc) finishTurnLocked() {
+	p.busy = false
+	if p.runner != nil {
+		p.runner.trace.Clear()
+	}
 }
 
 // storedCwd is where a conversation resumed without a folder runs: the folder it ran in before (the node's state, kept
@@ -2549,8 +2553,7 @@ func (n *Node) readAssistant(p *assistantProc, r io.Reader) {
 				continue
 			}
 			if ev.Subtype == "task_started" || ev.Subtype == "task_updated" || ev.Subtype == "task_notification" {
-				if tasks, handled, changed := p.recordStreamTaskEvent(ev.Subtype, line); handled {
-					n.rememberTasks(p.id, tasks)
+				if handled, changed := p.recordStreamTaskEvent(n, ev.Subtype, line); handled {
 					if changed {
 						n.notifySessionsSoon()
 					}
@@ -2563,12 +2566,10 @@ func (n *Node) readAssistant(p *assistantProc, r io.Reader) {
 			if ev.Subtype != "background_tasks_changed" {
 				continue
 			}
-			tasks, _, err := p.recordBackgroundTasksChanged(ev.Tasks)
-			if err != nil {
+			if _, _, err := p.recordBackgroundTasksChanged(n, ev.Tasks); err != nil {
 				n.logf("assistant background inventory: %v", err)
 				continue
 			}
-			n.rememberTasks(p.id, tasks)
 			// A subagent/background shell starting or ending must reach the hub without waiting for the next poll;
 			// notifySessionsSoon coalesces bursts (#29846).
 			n.notifySessionsSoon()
@@ -2727,7 +2728,7 @@ func (n *Node) readAssistant(p *assistantProc, r io.Reader) {
 			changed, idleAt := p.followWindow(window), p.compactIdleAt
 			p.compacting = false
 			if !recovering {
-				p.busy = false
+				p.finishTurnLocked()
 				turnEnded = p.turns.Ended(p.id)
 				p.finalMessage = false
 				// A failed turn (is_error, or an answer that is only an auth / upstream error) is the session's turn
@@ -2977,7 +2978,7 @@ func (n *Node) persistAssistantSendMetadata(id, launcher, cwd string, execution 
 				st.ModelFromRecovery = fromRecovery
 			}
 		}
-		st.Origin, st.OriginKnown, st.Visitor = execution.Origin, execution.OriginKnown, st.Visitor || execution.Visitor
+		st.Origin, st.OriginKnown, st.Visitor = execution.Origin, execution.OriginKnown, execution.Visitor
 		st.ModelSource = execution.Source
 		st.IsMain, st.IsLeader, st.MainCompactWindow = execution.IsMain, execution.IsLeader, execution.MainCompactWindow
 		st.SupervisionInstructions = execution.SupervisionInstructions

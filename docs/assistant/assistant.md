@@ -1667,7 +1667,7 @@ The transcript repair is modeled on the refusal prune in `node/claude_refusal_pr
 
 Integration in `node/assistant_compact.go`:
 
-- **Idle warm process**: at the top of `assistantCompact`, a live, idle (`!busy && !compacting`) Claude process with zero background tasks and a trailing overflow transcript — and no Claude session open elsewhere — is stopped with the same `takeAssistant` + `stopAndWait` machinery as the send-path refusal heal, followed by `rememberTasks(id, nil)` and `delete(n.ctxSent, id)`; the local process pointer is cleared and a `warmOverflowHealed` flag lets the call fall through to the cold-start branch even when `only_running` is true (the process was running and is intentionally stopped; the hub's meeting-room compaction must not get `not_running`). Because the overflow scan reads the whole JSONL without the process lock, the stop is preceded by an atomic in-lock re-check (`takeWarmOverflowHeal`): the same registered process must still be alive and `workingLocked()` must be false (no turn, background task, compaction, or delivered message Claude has not finished with, including a queued message in `p.written`); if work or a queue message appeared during the scan the claim fails, the process is left registered and the ordinary in-place `/compact` runs instead, so a message already delivered to Claude is never lost to the kill. The open-elsewhere ownership check excludes this node's own process tree beyond the tracked pid: exact pid, the same process group (a wrapper child), and a bounded parent-chain walk that claims the `claude_interactive` topology — the tracked `assistant-tui` bridge → its private foreground `tmux` server → the pane shell that `exec`s Claude Code in tmux's own process group and writes `sessions/<pid>.json`. A Claude in the desktop app or an undriven terminal has no chain to the bridge and stays reported as open elsewhere, so the kill guard keeps its protection. A process with `len(p.tasks) > 0` is left on the ordinary in-place `/compact` path; non-Claude agents and clean/other-error transcripts keep current behavior.
+- **Idle warm process**: at the top of `assistantCompact`, a live, idle (`!busy && !compacting`) Claude process with zero background tasks and a trailing overflow transcript — and no Claude session open elsewhere — is stopped with the same `takeAssistant` + `stopAndWait` machinery as the send-path refusal heal, followed by `clearTasks(id)` and `delete(n.ctxSent, id)`; the local process pointer is cleared and a `warmOverflowHealed` flag lets the call fall through to the cold-start branch even when `only_running` is true (the process was running and is intentionally stopped; the hub's meeting-room compaction must not get `not_running`). Because the overflow scan reads the whole JSONL without the process lock, the stop is preceded by an atomic in-lock re-check (`takeWarmOverflowHeal`): the same registered process must still be alive and `workingLocked()` must be false (no turn, background task, compaction, or delivered message Claude has not finished with, including a queued message in `p.written`); if work or a queue message appeared during the scan the claim fails, the process is left registered and the ordinary in-place `/compact` runs instead, so a message already delivered to Claude is never lost to the kill. The open-elsewhere ownership check excludes this node's own process tree beyond the tracked pid: exact pid, the same process group (a wrapper child), and a bounded parent-chain walk that claims the `claude_interactive` topology — the tracked `assistant-tui` bridge → its private foreground `tmux` server → the pane shell that `exec`s Claude Code in tmux's own process group and writes `sessions/<pid>.json`. A Claude in the desktop app or an undriven terminal has no chain to the bridge and stays reported as open elsewhere, so the kill guard keeps its protection. A process with `len(p.tasks) > 0` is left on the ordinary in-place `/compact` path; non-Claude agents and clean/other-error transcripts keep current behavior.
 - **Cold start**: alongside `healClaudeRefusalTranscript` (refusal first, overflow second; distinct signatures), `healClaudeContextOverflowTranscript` runs for `agentKind == "claude"`. `pruned && hasCleanTurns` continues the normal cold spawn and `/compact` on the repaired history. `pruned && !hasCleanTurns` (the very first prompt turn overflowed; the backup remains) does not spawn a Claude process that would only answer "Not enough messages to compact": `completeHealedOverflowCompact` clears the same context caches as a `compact_boundary` (`contextCompacted`: ctxSent watermark, recovery/fallback/model-recovery state), calls `finishAutomaticCompact(id, true)` for an automatic request, records `compaction: done` with a finish timestamp and pushes the session list, and returns nil. That shortcut leaves neither a live process nor a JSONL row, so the ordinary session-list sources would omit the conversation and a Web client's `waitForAssistantCompaction` could never observe the new done state; `completeHealedOverflowCompact` therefore records a bounded (30-minute) fileless done snapshot for the id, and `sessionList` publishes it as a normal row with the state's `compaction: done` attached. The snapshot is the last-resort row: it is appended only after every real source (live panes and agents, external Claude processes, TRAE/Codex rows and the offline JSONL scan, whose rows are registered in the dedup ledger after the restart-interrupt marking) has run, so if the user resends and a real transcript or process reappears for the id inside the TTL (a fresh JSONL written and the process exited), that real row wins with its status, last reply and revision and the stale idle snapshot is skipped instead of shadowing it. The pushed row lets the compact-and-resend flow resolve `done` even when the state goes straight to done with no running phase, and then resend the original message.
 
 When the **very first user turn alone** exceeds the gateway context limit there is no prior clean turn for `/compact` to summarize: Persona safely settles the compaction as done and keeps the complete `<id>.overflow.bak` backup on disk, while the context-too-long card stays available. The practical recovery is to shorten or split that first message (or start a new chat with a smaller opening); the backed-up transcript remains recoverable.
@@ -1750,7 +1750,7 @@ A long-used main chat accumulates large context; users can replace it: `POST /ap
    alike. The summary is carried either way. A node that predates the flag ignores it and hands over every round.
 3. Clear `assistant.main`, add old id to `assistant.former_main` (up to 10, in profile `keep`, so hub ensures node always lists them),
    rename "Old main chat · Through M/D" (user-assigned, not overridden by autonaming), archive—all in one assistant operation.
-4. The next main-chat message creates a new session (App `POST /api/v1/assistant/conversations` with `main:true`, Lark bot / plugin main-chat sends created by assistant with `main`, all via `startMain`),
+4. The next main-chat message creates a new session (App `POST /api/v1/assistant/conversations` with `main:true`, Lark bot / plugin main-chat sends created by assistant with `main`, all via `Chat.Start`),
    with `assistant/main_handoff.md` prepending background as `<persona-context kind="context" title="接上旧主对话">` (`title` means "Continue old main chat"; App context tag), then clearing it;
    `carry: none` still includes the old main-chat id, allowing `conversation_read`.
    Android first creates an empty `prompt`, then sends separately: bind background to the new session id (`for`) and include it with the first `POST …/messages` or Lark / channel message, all through `assistant.send_params`, not as a separate turn.
@@ -1803,11 +1803,11 @@ is the optional, read-only machine and session reference of the automatically ar
 ### Clear context (2026-11-12, #5095)
 
 "Clear context" (web: `/clear` in the main chat and its ⋯ menu) is Cindy's `/clear` for the main chat: the context is cleared in place and the next message starts with a fresh one.
-`POST /api/v1/assistant/main/clear` (hub feature `assistant_main_clear`, `clearMain` in `assistant/start.go`). Past the check it runs to the end even when the app stops waiting (`context.WithoutCancel`):
+`POST /api/v1/assistant/main/clear` (hub feature `assistant_main_clear`, `Chat.Clear` in `assistant/conversation/mainchat`). Past the check it runs to the end even when the app stops waiting (`context.WithoutCancel`):
 
-1. Under the same lock as `main/new` and `startMain`: `expect` as for `main/new` (another device's change since is refused, 409 `main_changed`); a background an earlier `main/new` left waiting (`assistant.main_handoff`) is dropped; the conversation is put away as `main/new` puts it (`putAwayMain`): first in `former` (so its machine keeps listing it), renamed "旧主对话 · 至 M月D日" and archived.
+1. Under the same lock as `main/new` and `Chat.Start`: `expect` as for `main/new` (another device's change since is refused, 409 `main_changed`); a background an earlier `main/new` left waiting (`assistant.main_handoff`) is dropped; the conversation is put away as `main/new` puts it (`putAway`): first in `former` (so its machine keeps listing it), renamed "旧主对话 · 至 M月D日" and archived.
 2. After the lock (the node may be slow, and every main-chat message waits on that lock): a turn is no refusal (Cindy stops it too). Persona's own process for the conversation is closed (`session.close`; the node stops it with what it ran in the background, so nothing starts another turn there) and a question it waits on is withdrawn. A conversation the user resumed in a terminal (a pane) is not closed: the node's `session.close` would close that terminal (`closeMain` is in the terminal guard's list as a user action; `session.stop` refuses assistant conversations). Unlike the Stop button it does not stop a Feishu request the conversation reports on (`UserStopped`): that would interrupt the Agents on the tasks it handed out, and a clear leaves that work running. A failed close is logged.
-3. Nothing is carried over: no summary, not even the old id. The next main-chat message starts a new conversation without `--resume` (`startMain`) and with that message alone.
+3. Nothing is carried over: no summary, not even the old id. The next main-chat message starts a new conversation without `--resume` (`Chat.Start`) and with that message alone.
 
 Why archive and not delete or hide in place: the old conversation's id is what other flows keep: to-dos and tasks it handed out (their origin, reports and briefs), `conversation_read`, the knowledge base's reading of past conversations and the run history. Archiving keeps all of them working and the messages reachable under **All chats › Archived**; sending to it again restores it (`unarchiveOnSend`). Why a new conversation and not the same id: the session id is the runtime's own (Claude Code's transcript, Codex's thread), and a fresh context is a new one.
 `former` keeps the last 10 main conversations put away, by New main chat and Clear context alike: someone who clears often pushes older ones out sooner, and those are then ordinary archived conversations (still listed while their machine lists them, still found by id).
@@ -2439,8 +2439,15 @@ explicit user-facing actions still follow the usual visibility rules.
   formatting and links remain available. Its work keeps the usual collapsed summary. Intermediate narration,
   generated quiet-heartbeat acknowledgements and empty turns stay folded. A successful silent finish keeps its round
   folded unless an explicit user-visible action promoted it. The owner can also enable **Fold routine relay replies**
-  in Assistant settings. With both folding switches on, a routine `conversation_send` reply in the main chat skips
-  the ordinary finished notification; the reply itself stays on the timeline (#38608). A direct answer or an explicitly promoted
+  in Assistant settings. Routine `conversation_send` replies in the main chat skip the ordinary finished notification
+  according to an internal per-assistant push flag (`routine_relay_push_quiet`, #37328) rather than reading
+  `main_background_folded` directly: on startup, when that internal flag is absent, the manager populates it once from
+  the pre-migration effective condition (`fold_routine_relay_replies && main_background_folded`, with absent fold
+  treated as on) using a revision-checked settings write, without rewriting `fold_routine_relay_replies`. Subsequent
+  changes to `fold_routine_relay_replies` through `PUT /api/v1/assistant` or `persona_settings` (including batch,
+  templates, restore and rollback) update the internal push flag in step, while changing `main_background_folded` or
+  Interface Layout no longer changes push delivery; `main_background_to_notifications` keeps its own strict-main path.
+  The reply itself stays on the timeline (#38608). A direct answer or an explicitly promoted
   report still gets its ordinary treatment even if another conversation has already sent its next input. The manager
   checks the completed turn for Claude, Codex and runtime chats. Errors, interrupted turns and work waiting on the
   owner keep their alerts. Leaders and scheduled rounds keep their usual reply display. Delivery and hop/answer
@@ -2737,16 +2744,52 @@ operation then read as accepted and the bubble waited for the transcript and wen
 
   | Outcome | Errors | `conversation_send` | Every other path |
   | --- | --- | --- | --- |
-  | In doubt | the time ran out, or the link dropped while it went (`relayInDoubt`) | queued | looked for in the conversation, then tried again under the same `once_id` (#10690) |
-  | Not now | a node error with no code, `internal`, `machine_offline` (also in the shapes the bus and the manager's own computers give it), `node_closed` | queued | stays queued |
-  | Not now, by a code | `busy`, `adapter_busy`, `compacting`, `runtime_away`, `assistant_control_failed`, `adapter_timeout`, `adapter_unavailable`, `adapter_revision_mismatch`, `handover`, `node_restarting`, `deadline` | returned to the sender until decision 1 of #11393 is answered | stays queued |
-  | The owner fixes the setup | `claude_missing`, `launcher_missing`, `no_device`, `node_outdated` (the manager's devices layer answers it before the node is reached), the conversation's model pick that cannot run there (`launcher_out_of_scope`, `launcher_own_service`, `launcher_other_kind`, `assistant_launcher_profile_switch`), and every other refusal of an external launcher's connection (`adapter_disabled`, `adapter_credentials_missing`, `adapter_config_conflict` and the rest of `RelayAdapterSetupCodes`) | returned | stays queued and goes in once the setup is fixed; the owner, and each conversation that sent one, are told once (`recordSetupFailureLocked`) |
+  | In doubt | the time ran out, or the link dropped while it went (`relayInDoubt`), and any answer that does not say that nothing was taken (`delivered` other than `none`) in a conversation that was switched | queued | looked for in the conversation, then tried again under the same `once_id` (#10690) |
+  | Passes by itself | a node error with no code, `internal`, `node_closed`, a conversation or runtime that is busy, compacting, starting, restarting or away (`RelayBusyCodes`, `RelayWaitCodes`), `agy_mcp_unavailable`, `codex_writer_busy` | queued | stays queued for 24 hours, then ends as refused for good with `undelivered_24h` |
+  | The computer is offline | `machine_offline`, also in the shapes the bus and the manager's own computers give it | queued | stays queued until the computer is back |
+  | Somebody puts it right | a launcher that is missing, signed out, not allowed there or at its limit, an outdated computer, a pick or model that can't run, a refusal of an external launcher's connection (`RelaySetupCodes`) | queued | stays queued until that is done |
   | Gone | the conversation "is gone" | returned | dropped |
   | The manager's own | an error the manager raises without a code (a pick, model or connection that is gone or cannot be read) | returned | stays queued |
   | Refused for good | any other code, `assistant_supervision_runtime` included | returned | leaves delivery once, by its kind (below) |
 
-  The "not now" and setup codes were read from the refusals the node and the manager's devices layer give on
-  `assistant.send`, not observed: a code missing from both lists reads as refused for good. A message refused for good
+  A switched conversation notes the segment as used before it sends, which made every later refusal "may have arrived".
+  The computer's own `delivered: "none"` now stands there too (`managerhost.FinishLogicalError`), so such a refusal is
+  neither looked for nor sent again at once.
+
+  While messages wait, `supervisequeue.PaceOf` says how often they are tried and who hears of it (#42459):
+
+  | Waits for | Longest gap | The sending conversation is told | The owner is told |
+  | --- | --- | --- | --- |
+  | Something that passes | 10 minutes (30 seconds while the conversation is just busy, 5 minutes for a thread open elsewhere) | at the first refusal; after 5 minutes for what usually passes in minutes (busy, compacting, reconnecting) | after 1 hour |
+  | An offline computer | 5 minutes, and at once when it connects | after 5 minutes | no |
+  | Somebody to put it right | 1 hour | at the first refusal | at the first refusal, with what to do; of a usage limit by the limit's own notice |
+
+  What passes is waited out by each message on its own, since the next one may well be taken (#10194). The other holds,
+  tools that did not load and a thread open elsewhere are the whole conversation's: its messages wait out one gap.
+
+  Each is told once until a message goes in there, also with the result of a tool in a turn that the owner started, a
+  sender until none of its refused ones is left. When the last of a sender's messages leaves some other way (refused for
+  good, taken back), its next one is news to it again (`supervisequeue.Left`, noted with the change of the queue). The
+  owner still knows of the problem then. The answer of
+  `conversation_send` counts as telling its sender, also when the message only queues behind a held one. The owner gets
+  one notice for the same problem on the same computer, however many conversations it holds up. A sender that was told
+  also hears when its messages go in, with its next turn (`relay_resumed.md`). A notice that still waits in the sender's
+  own queue by then is dropped, and these notices have no sender of their own to tell: two conversations that both take
+  nothing do not go on telling each other. The hour and the day count refusals without a pause of more than three hours,
+  as nothing is refused while the conversation is at work. What was told, and since when, is kept in
+  `relayState.SetupNotified`: a restart neither repeats it nor, once the refusals have lasted five minutes, starts them
+  again. After a day without a refusal it no longer counts. What can't leave the queue (an approval result, an answer in
+  the main conversation) goes on at the same pace after its day.
+
+  The gap ends early when the default, the conversation's launcher or its pin is chosen again (`choiceChanged`), when a switch of the
+  conversation takes effect, when a computer's launchers change, and at the end of a turn the owner starts there
+  themselves. A conversation whose messages wait for something to be put right, or for an offline computer, can be
+  switched meanwhile, unless one of them may have arrived (`supervisequeue.OnlyChangeHelps`). Before, waiting messages kept every conversation from being
+  switched, also when a switch was the only thing that could let them in.
+
+  A runtime that takes the message and only then fails the turn (a signed-out Claude Code or Codex) is not a refusal and is
+  not covered. The codes were read from the refusals the node and the manager's devices layer give on `assistant.send`:
+  a code missing from the lists reads as refused for good. A message refused for good
   is handled in one place, `relayRefused`, by its kind, and is reported once:
 
   | Message | Then |

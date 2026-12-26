@@ -176,6 +176,9 @@ func (a *recordingAPI) handlePut(w http.ResponseWriter, r *http.Request) {
 			_ = writer.MergeTranscriptionTimeline(r.Context(), r.PathValue("id"), &tl)
 		}
 	}
+	if a.app.capture != nil && out.Status == docwriter.StatusStored && out.Transcription == docwriter.TranscriptionHub {
+		a.app.capture.DeviceUploaded(r.Context(), r.PathValue("id"))
+	}
 	a.applyInitialExplainer(r.Context(), r.PathValue("id"), in.Explainer)
 	if out.MinutesDue || out.TitleDue || out.DayRecapDue {
 		if a.app.background != nil {
@@ -188,6 +191,7 @@ func (a *recordingAPI) handlePut(w http.ResponseWriter, r *http.Request) {
 	} else if len(in.Segments) > 0 {
 		a.app.onLiveLines(r.PathValue("id"))
 	}
+	a.app.trackGuard(out)
 	if out.Room {
 		a.app.queuePhotoForward(r.PathValue("id"))
 	}

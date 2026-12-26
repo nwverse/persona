@@ -121,7 +121,8 @@ const { toast } = await import("../../ui/atoms");
 const { t } = await import("../../i18n");
 const { applyCompleteSessions, getSession, getState, onHubEvent, send, setOutbox, subscribe } = await import("../../lib/store");
 const { setRoute } = await import("../../lib/feed");
-const { acceptOutgoing, checkOutbox, FAILED_RETENTION_MS, keepFailed, keepOutgoing, outboxKey, resetOutboxClaimsForTests, resetRestoredForTests, restoreOutbox, sendToSession, SENT_GRACE_MS, startOutboxRechecks } = await import("../../lib/outbox");
+const { acceptOutgoing, checkOutbox, FAILED_RETENTION_MS, keepFailed, keepOutgoing, outboxKey, resetOutboxClaimsForTests, resetRestoredForTests, restoreOutbox, SENT_GRACE_MS, startOutboxRechecks } = await import("../../lib/outbox");
+const { sendToSession } = await import("../../lib/outbox-ask");
 const { setToken } = await import("../../lib/api");
 const { ApiError, credentialOwner } = await import("../../lib/api");
 const { chooseManager } = await import("../../lib/manager-choice");
@@ -688,6 +689,27 @@ describe("the working chat's outgoing queue", () => {
       expect(rows()).toEqual([]);
       expect(host.querySelector("[data-user-bubble], [data-outbox]")).toBeNull();
     } finally {
+      act(() => chooseManager(null));
+    }
+  });
+
+  // The queue update can come later than the 4 s the panel waits for it. Then nobody asked the server for anything.
+  it.each((["stays", "another assistant is chosen"] as const).flatMap((who) => ["delete", "edit"].map((how) => [who, how] as const)))(
+    "never says that a queued message was taken back when nothing was asked of the server (%s, %s)", async (who, how) => {
+    await open();
+    const sent = sendFromBox({ text: "Remove this", images: [] });
+    await flush();
+    vi.mocked(toast).mockClear();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    try {
+      if (who !== "stays") await act(async () => { chooseManager("another"); await vi.advanceTimersByTimeAsync(10); });
+      await act(async () => { replies[0](json({ ok: true, queued: true })); await vi.advanceTimersByTimeAsync(50); await sent; });
+      await act(async () => { rows()[0].querySelector<HTMLButtonElement>(`[data-queue-${how}]`)!.click(); await vi.advanceTimersByTimeAsync(5_000); });
+      expect(editQueue).not.toHaveBeenCalled();
+      expect(toast).toHaveBeenLastCalledWith(t("chat-queuepanel.withdraw_retry"), "error");
+      expect(rows()).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
       act(() => chooseManager(null));
     }
   });

@@ -56,7 +56,7 @@ func (n *Node) assistantInterruptAt(id string, hubAt time.Time) error {
 	n.cancelExternalStartups(id)
 	n.cancelAssistantRecovery(id)
 	if n.stopAwaited(id) { // a message waits for the round's turn, holding the lock: it goes in now (assistant_round.go)
-		n.rememberTasks(id, nil)
+		n.clearTasks(id)
 		return nil
 	}
 	defer n.execution().Writes().Take(id)()
@@ -83,7 +83,7 @@ func (n *Node) assistantInterruptAt(id string, hubAt time.Time) error {
 
 func (c *codexConn) finishInterrupt(err error) {
 	p := c.p
-	c.updateTaskInventory(func(n *Node, current, kept bool) bool {
+	p.commitTasks(c.n, func(n *Node, current, kept bool) bool {
 		p.taskStopPending.Store(false)
 		if !current && !kept && (n.processes.Session(p.id) != nil || n.assistantState.recoveryClosed) {
 			return false
@@ -132,7 +132,7 @@ func (n *Node) stopAssistantProcessAndForgetTasks(id string) {
 		p.forgetTaskInventory()
 		p.stop()
 	}
-	n.rememberTasks(id, nil)
+	n.clearTasks(id)
 }
 
 // takeAssistant removes id's process from this Node's and returns it (nil for none).
@@ -172,7 +172,7 @@ func (n *Node) retireAuthority(ok bool, p *assistantProc, keepRecovery bool) { /
 // they have exited (stopAndWait). Each process leads its own group, so nothing else takes them down with the node: a
 // node the manager killed left them running beside the processes the next node started for the same conversations, the
 // old ones refused the assistant's tools by that node (mcpSession) and their background tasks reported lost while
-// still running (#4259). What they were running is still remembered (rememberTasks), so the next node tells each
+// still running (#4259). What they were running is still remembered (commitTasks), so the next node tells each
 // conversation.
 func (n *Node) stopAtConnectionEnd(ids []string, spare *assistantProc) {
 	seen := map[*assistantProc]bool{}
@@ -244,13 +244,17 @@ func (p *assistantProc) stop() { p.stopOwned(false) }
 // Only a shutdown that wins the stop race for a registered, busy process
 // may leave restart evidence. Ordinary retirement and warm spares never do.
 func (p *assistantProc) stopOwned(restart bool) {
-	if p.stopped.Swap(true) {
+	var trace *nodeassistant.RunnerTrace
+	var pid int
+	if p.runner != nil {
+		trace, pid = &p.runner.trace, p.runner.childPID
+	}
+	id, _ := nodeassistant.ExitSnapshot(p)
+	if !nodeassistant.BeginStop(&p.stopped, id, p.cmd, restart, trace, pid) {
 		return
 	}
 	if n := p.owner.Load(); restart && n != nil && p.attributable() {
-		p.mu.Lock()
-		id, busy := p.id, p.busy
-		p.mu.Unlock()
+		id, busy := nodeassistant.ExitSnapshot(p)
 		if st, ok := n.state.get(id); busy && ok && id != "" && st.StopCause == proto.StopUnknown {
 			at := max(time.Now().UnixNano(), st.StopCauseAt+1)
 			if err := nodeassistant.QueueRestart(n.dir, id, st.StartedAt, st.StopCauseAt, at); err != nil {
@@ -554,9 +558,7 @@ func (d w122Deps) CompactionEnded(id, failure string) {
 func (d w122Deps) StopAssistant(id string) { d.n.stopAssistant(id) }
 
 func (d w122Deps) CancelAssistantRecovery(id string) { d.n.cancelAssistantRecovery(id) }
-func (d w122Deps) RememberTasks(id string, tasks []string) {
-	d.n.rememberTasks(id, tasks)
-}
+func (d w122Deps) ClearTasks(id string)              { d.n.clearTasks(id) }
 
 func (d w122Deps) TakeAssistantLocked(id string) nodeassistant.Proc {
 	p := d.n.takeAssistantLocked(id)

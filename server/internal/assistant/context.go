@@ -338,7 +338,7 @@ func (s *Service) contextSnapshotRev(ctx context.Context, scope string, backgrou
 	loc := zoneOf(cfg.Timezone)
 	out.Now = time.Now().In(loc)
 	out.Language = answerLanguage(s.hello(ctx).Locale)
-	cs.asked.Select(&out, machine, self, askSnapshotMax)
+	cs.asked.Select(&out, machine, self, askSnapshotMax, isOutwardReader(ctx) || s.outwardReader(ctx, machine, self))
 	recentConv := cmp.Or(self, scope)
 	if recentConv == "" && (main || mainKnown) {
 		recentConv = cfg.Main
@@ -592,7 +592,7 @@ func (s *Service) ProfileChanged(ctx context.Context) {
 		s.mcpChanges.Notify()
 	}
 	s.models().InvalidateLauncherListCache("")
-	s.resumeSetupRelays(ctx, "", "", false)
+	s.resumeSetupRelays(ctx, "", "")
 	// A manager.json pin may have changed the supervision interval even though the saved settings did not.
 	s.rescheduleSupervision()
 }

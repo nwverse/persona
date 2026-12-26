@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
+	"github.com/nwverse/persona/server/internal/node/codexrewrite"
 	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -433,14 +434,8 @@ func (n *Node) codexWaitThread(w *codexWait, held codexHeld) (string, string) {
 // process of the pane's holds (rule 1) and no new thread begins (rules 3, 4). A name cut short ("…") or shared by two
 // threads names none.
 func (n *Node) codexTitleThread(home string, a host.Agent) string {
-	i := strings.LastIndex(a.Title, " | ")
-	if i <= 0 {
-		return ""
-	}
-	name := strings.TrimSpace(a.Title[:i])
-	name = strings.TrimPrefix(name, "[ . ] Action Required | ")
-	name = strings.TrimPrefix(name, "[ ! ] Action Required | ")
-	if name == "" || strings.HasSuffix(name, "...") || strings.HasSuffix(name, "…") {
+	name, _, ok := codexrewrite.TitleName(a.Title)
+	if !ok || strings.HasSuffix(name, "...") || strings.HasSuffix(name, "…") {
 		return ""
 	}
 	var found []string
@@ -739,7 +734,7 @@ func (s *stateFile) stageCodexWaitPromotion(waitID, thread, pane string, manual 
 		next.Pane, next.OrcaTerminal = pane, nil
 		if next, ok := s.preserveLocked(thread, next); ok {
 			s.indexStartAlias(thread, next.LaunchTranscript)
-			s.storeLocked(thread, next)
+			next = s.storeLocked(thread, next)
 			if persist != nil {
 				out = append(out, func() { persist(thread, next) })
 			}
@@ -747,7 +742,7 @@ func (s *stateFile) stageCodexWaitPromotion(waitID, thread, pane string, manual 
 	}
 	if had && old.Pane != "" {
 		old.Pane, old.OrcaTerminal = "", nil
-		s.storeLocked(waitID, old)
+		old = s.storeLocked(waitID, old)
 		if persist != nil {
 			out = append(out, func() { persist(waitID, old) })
 		}
