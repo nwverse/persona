@@ -139,7 +139,10 @@ func TestPlanRapidInvariants(t *testing.T) {
 			uiplacements.PlanEntryPolicyProtected(),
 			opt.None[uiplacements.Label](),
 		))
-		var emptyReleased uiplacements.ReleasedCatalog
+		overflowRule, _ := outcome.Unpack(uiplacements.ParseCountRule("overflow"))
+		relTarget, _ := outcome.Unpack(uiplacements.NewReleasedTarget(uiplacements.NewLocation(webRegular, regionKey), opt.None[uiplacements.Label](), overflowRule))
+		relRegion, _ := outcome.Unpack(uiplacements.RestoreReleasedRegion(relTarget, emptyStyle, nil))
+		emptyReleased, _ := outcome.Unpack(uiplacements.RestoreReleasedCatalog([]uiplacements.ReleasedRegion{relRegion}))
 		catalog, _ := outcome.Unpack(uiplacements.NewPlanCatalog(nil, []uiplacements.PlanEntryRule{protRule}))
 		input := uiplacements.NewPlanInput(webRegular, uiplacements.NewRecommendationSource(), uiplacements.NewPlanView(), opt.None[uiplacements.TimelinePosition]()).WithCatalog(catalog)
 

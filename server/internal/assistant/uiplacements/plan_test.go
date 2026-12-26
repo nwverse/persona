@@ -514,6 +514,24 @@ func TestPlanCurrentValuesMatchResolve(t *testing.T) {
 	}
 }
 
+func mustReleasedRegions(t *testing.T, scopes []string, regions ...string) uiplacements.ReleasedCatalog {
+	t.Helper()
+	rule := domaintest.Ok(t, uiplacements.ParseCountRule("overflow"))
+	var emptyStyle uiplacements.Style
+	var list []uiplacements.ReleasedRegion
+	for _, sc := range scopes {
+		for _, r := range regions {
+			target := domaintest.Ok(t, uiplacements.NewReleasedTarget(
+				uiplacements.NewLocation(uiplacements.ParseScope(sc), mustKey(t, r)),
+				opt.None[uiplacements.Label](),
+				rule,
+			))
+			list = append(list, domaintest.Ok(t, uiplacements.RestoreReleasedRegion(target, emptyStyle, nil)))
+		}
+	}
+	return domaintest.Ok(t, uiplacements.RestoreReleasedCatalog(list))
+}
+
 func TestPlanDigestBindsAllInputsAndEffects(t *testing.T) {
 	owner1 := domaintest.Ok(t, uiplacements.ParseOwner("hub_public", "hub-a", "mgr-a"))
 	owner2 := domaintest.Ok(t, uiplacements.ParseOwner("hub_public", "hub-b", "mgr-a"))
@@ -526,7 +544,7 @@ func TestPlanDigestBindsAllInputsAndEffects(t *testing.T) {
 	itemA := "core/conversation.files"
 	itemB := "core/conversation.new-chat"
 	var emptyStyle uiplacements.Style
-	var emptyReleased uiplacements.ReleasedCatalog
+	emptyReleased := mustReleasedRegions(t, []string{"web:regular", "web:compact"}, region)
 
 	baseSheet := mustSheet(t, mustBucket(t, "global", region, []uiplacements.Entry{
 		boundEntry(t, itemA, "pinned", "", "web", "ios"),
@@ -622,7 +640,7 @@ func TestPlanRegionOrderInGroupPermutationAndProtection(t *testing.T) {
 	}
 
 	var emptyStyle uiplacements.Style
-	var emptyReleased uiplacements.ReleasedCatalog
+	emptyReleased := mustReleasedRegions(t, []string{"web:regular"}, region)
 	baseSheet := mustSheet(t, mustBucket(t, "global", region, []uiplacements.Entry{
 		mkSlotted(aKey, "pinned", slotLeft),
 		boundEntry(t, unkKey, "pinned", "", "web"),
@@ -743,7 +761,7 @@ func TestPlanScopeRules41353_41420_41474(t *testing.T) {
 	var emptyStyle uiplacements.Style
 	var emptySheet uiplacements.Sheet
 	var emptyChoices uiplacements.Choices
-	var emptyReleased uiplacements.ReleasedCatalog
+	emptyReleased := mustReleasedRegions(t, []string{"web:regular"}, region)
 
 	recSheet := mustSheet(t, mustBucket(t, "global", region, []uiplacements.Entry{
 		boundEntry(t, createBtn, "pinned", "", "web", "ios"),
@@ -908,7 +926,7 @@ func TestPlanPresetCompactFocusWriteScopesAndLegacyFold(t *testing.T) {
 	limit2 := domaintest.Ok(t, uiplacements.ParseLimit(2))
 	var emptyIndent uiplacements.Indent
 	var emptyStyle uiplacements.Style
-	var emptyReleased uiplacements.ReleasedCatalog
+	emptyReleased := mustReleasedRegions(t, []string{"web:regular"}, headerRegion, processRegion)
 
 	baseSheet := mustSheet(t,
 		mustBucket(t, "global", headerRegion, []uiplacements.Entry{
@@ -1001,7 +1019,7 @@ func TestDecidePlanRejections(t *testing.T) {
 	var emptyStyle uiplacements.Style
 	var emptySheet uiplacements.Sheet
 	var emptyChoices uiplacements.Choices
-	var emptyReleased uiplacements.ReleasedCatalog
+	emptyReleased := mustReleasedRegions(t, []string{"web:regular"}, region)
 
 	baseSheet := mustSheet(t, mustBucket(t, "global", region, []uiplacements.Entry{
 		boundEntry(t, itemA, "pinned", "", "web"),
@@ -1145,7 +1163,7 @@ func TestPlanCompactFocusTimelineChangesPreAndPostTakeover(t *testing.T) {
 	var emptyIndent uiplacements.Indent
 	var emptyChoices uiplacements.Choices
 	var emptySheet uiplacements.Sheet
-	var emptyReleased uiplacements.ReleasedCatalog
+	emptyReleased := mustReleasedRegions(t, []string{"web:regular"}, "core/conversation.header", "core/message.process-blocks")
 	var emptyScene uiplacements.TimelineScene
 
 	recHeader := domaintest.Ok(t, uiplacements.RestoreBucket(

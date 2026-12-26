@@ -945,6 +945,22 @@ func defaultReleasedRegion(released ReleasedCatalog, loc Location) ReleasedRegio
 	return ReleasedRegion{releasedTarget: ReleasedTarget{location: loc}}
 }
 
+// hasReleasedRegion reports whether loc exists in the host's released catalog (under any mount) or
+// adapter-resolved view. Regions absent from the host's released catalog produce no region/entry changes.
+func hasReleasedRegion(released ReleasedCatalog, input PlanInput, loc Location) bool {
+	for _, region := range released.releasedCatalog {
+		if region.releasedTarget.location == loc {
+			return true
+		}
+	}
+	for _, bucket := range input.planResolved.resolvedView {
+		if bucket.releasedTarget.location == loc {
+			return true
+		}
+	}
+	return false
+}
+
 func defaultResolvedBucket(view ResolvedView, loc Location) (ResolvedBucket, bool) {
 	for _, bucket := range view.resolvedView {
 		if bucket.releasedTarget.location == loc && bucket.releasedTarget.mount.IsNone() {
@@ -1000,6 +1016,9 @@ func planRecommendation(current Layout, recommendation Recommendation, released 
 	var changes []PlanChange
 	for _, region := range regions {
 		loc := Location{scope: scope, key: region}
+		if !hasReleasedRegion(released, input, loc) {
+			continue
+		}
 		recBucket := combine(loc, recommendation.baseline.layers(loc))
 		resolved := resolvedRegionForPlan(current, recommendation, released, hostLabel, input, loc)
 		baseBucket := combine(loc, current.baseline.layers(loc))
@@ -1259,10 +1278,11 @@ func planPreset(current Layout, recommendation Recommendation, released Released
 	for _, presetBucket := range preset.presetSheet.sheet {
 		region := presetBucket.location.key
 		targetLoc := Location{scope: targetScope, key: region}
+		regionPresent := hasReleasedRegion(released, input, targetLoc)
 		resolvedTarget := resolvedRegionForPlan(current, recommendation, released, hostLabel, input, targetLoc)
 
 		// 1. Region limit leaf (writes to targetScope; current comes directly from Resolve).
-		if !presetBucket.style.limit.IsNone() && recommendation.baseline.defines(targetLoc) {
+		if regionPresent && !presetBucket.style.limit.IsNone() && recommendation.baseline.defines(targetLoc) {
 			curLimit := resolvedTarget.style.limit
 			if curLimit != presetBucket.style.limit {
 				exactOverride := current.overrides.at(targetLoc)
@@ -1285,7 +1305,7 @@ func planPreset(current Layout, recommendation Recommendation, released Released
 		}
 
 		// 2. Region variant leaf (writes to targetScope; current comes directly from Resolve).
-		if !presetBucket.style.variant.IsNone() && recommendation.baseline.defines(targetLoc) && recommendation.allowsVariant(targetLoc, labelOf(presetBucket.style.variant)) {
+		if regionPresent && !presetBucket.style.variant.IsNone() && recommendation.baseline.defines(targetLoc) && recommendation.allowsVariant(targetLoc, labelOf(presetBucket.style.variant)) {
 			curVar := resolvedTarget.style.variant
 			if curVar != presetBucket.style.variant {
 				exactOverride := current.overrides.at(targetLoc)
@@ -1316,6 +1336,9 @@ func planPreset(current Layout, recommendation Recommendation, released Released
 			targetVis := presetEntry.presentation.visibility
 			if current.timeline.adoption.IsAdopted() && catalog.isLegacyFoldEntry(region, id) {
 				timelineChanges = append(timelineChanges, planTimelineLegacyFold(current, recommendation, targetVis)...)
+				continue
+			}
+			if !regionPresent {
 				continue
 			}
 			writeScope := targetScope

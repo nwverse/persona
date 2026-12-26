@@ -1179,3 +1179,181 @@ func TestPlanHTTPComposerPartialStatusBarRealCatalog(t *testing.T) {
 		}
 	}
 }
+
+func TestPlanHTTPRealCatalogRegionsMatchResolvedAllHosts(t *testing.T) {
+	catalog := uiplacementscatalog.DefaultReleasedSource()
+	viewQuery := "&view=" + assistantwire.CapabilityUIPlacementsEntryPresentationV1 + "&composer_slots=1"
+	patchQuery := "?view=" + assistantwire.CapabilityUIPlacementsEntryPresentationV1 + "&composer_slots=1"
+	emptyBaseline := func() []assistantwire.UIPlacementBucket { return []assistantwire.UIPlacementBucket{} }
+
+	type scopeCase struct {
+		host  assistantwire.UIPlacementHost
+		scope assistantwire.UIPlacementScope
+	}
+	allScopes := []scopeCase{
+		{assistantwire.UIPlacementHostWeb, "web:compact"},
+		{assistantwire.UIPlacementHostWeb, "web:regular"},
+		{assistantwire.UIPlacementHostIos, "ios:compact"},
+		{assistantwire.UIPlacementHostIos, "ios:regular"},
+		{assistantwire.UIPlacementHostMacos, "macos:regular"},
+		{assistantwire.UIPlacementHostAndroid, "android:compact"},
+		{assistantwire.UIPlacementHostAndroid, "android:regular"},
+		{assistantwire.UIPlacementHostHarmony, "harmony:compact"},
+		{assistantwire.UIPlacementHostHarmony, "harmony:regular"},
+	}
+
+	mobileTabBarScopes := map[assistantwire.UIPlacementScope]bool{
+		"ios:compact": true,
+		"web:compact": true,
+		"web:regular": true,
+	}
+
+	resolvedRegionSet := func(buckets []assistantwire.UIPlacementResolvedBucket, scope assistantwire.UIPlacementScope) map[assistantwire.UIPlacementRegionID]bool {
+		out := make(map[assistantwire.UIPlacementRegionID]bool)
+		for _, b := range buckets {
+			if b.Scope != scope {
+				continue
+			}
+			rid := b.RegionID
+			if rid == "core/composer.status-bar" {
+				rid = "core/composer.actions"
+			}
+			out[rid] = true
+		}
+		return out
+	}
+
+	checkPlanRegions := func(t *testing.T, mux *http.ServeMux, sc scopeCase, sourceQuery string, wantMobileTabLimit bool) {
+		t.Helper()
+		state := response[assistantwire.UIPlacementState](t, uiPlacementRequest(mux, http.MethodGet,
+			assistantwire.UIPlacementsPath+patchQuery+"&resolved="+string(sc.host), "home-hub", "full", nil), http.StatusOK)
+		allowed := resolvedRegionSet(state.Resolved, sc.scope)
+
+		plan := response[assistantwire.UIPlacementPlan](t, uiPlacementRequest(mux, http.MethodGet,
+			assistantwire.UIPlacementsPlanPath+"?scope="+string(sc.scope)+"&"+sourceQuery+viewQuery, "home-hub", "full", nil), http.StatusOK)
+
+		hasMobileTabLimit := false
+		for _, ch := range plan.Changes {
+			if !allowed[ch.RegionID] {
+				t.Fatalf("scope=%s %s emitted change %s for region %s absent from resolved regions %v",
+					sc.scope, sourceQuery, ch.Key, ch.RegionID, allowed)
+			}
+			if ch.RegionID == "core/navigation.mobile-tab-bar" && ch.Leaf == assistantwire.UIPlacementLeafLimit {
+				hasMobileTabLimit = true
+			}
+		}
+		if wantMobileTabLimit && !hasMobileTabLimit {
+			t.Fatalf("scope=%s %s missing expected core/navigation.mobile-tab-bar::limit", sc.scope, sourceQuery)
+		}
+		if !wantMobileTabLimit && hasMobileTabLimit {
+			t.Fatalf("scope=%s %s unexpectedly emitted core/navigation.mobile-tab-bar::limit", sc.scope, sourceQuery)
+		}
+	}
+
+	for _, sc := range allScopes {
+		t.Run("recommendation/"+string(sc.scope), func(t *testing.T) {
+			store := &platformtest.MemStore{}
+			mux := http.NewServeMux()
+			Routes(muxBinder(mux), "carrier", func() Store { return store }, func(context.Context, assistantwire.UIPlacementInvalidation) {},
+				emptyBaseline, WithReleasedCatalog(catalog))
+			checkPlanRegions(t, mux, sc, "source=recommendation", mobileTabBarScopes[sc.scope])
+		})
+
+		for _, preset := range uiplacementscatalog.PublicPresets() {
+			t.Run("preset/"+string(preset.ID)+"/"+string(sc.scope), func(t *testing.T) {
+				store := &platformtest.MemStore{}
+				mux := http.NewServeMux()
+				Routes(muxBinder(mux), "carrier", func() Store { return store }, func(context.Context, assistantwire.UIPlacementInvalidation) {},
+					emptyBaseline, WithReleasedCatalog(catalog))
+				checkPlanRegions(t, mux, sc, "source=preset&preset="+string(preset.ID), false)
+			})
+		}
+	}
+
+	// Verify Web composer.actions is never skipped in either unmerged (0 status active) or merged (>=1 status active) state.
+	for _, sc := range []scopeCase{{assistantwire.UIPlacementHostWeb, "web:compact"}, {assistantwire.UIPlacementHostWeb, "web:regular"}} {
+		t.Run("composer_unmerged_and_merged/"+string(sc.scope), func(t *testing.T) {
+			store := &platformtest.MemStore{}
+			mux := http.NewServeMux()
+			Routes(muxBinder(mux), "carrier", func() Store { return store }, func(context.Context, assistantwire.UIPlacementInvalidation) {},
+				emptyBaseline, WithReleasedCatalog(catalog))
+
+			// Adopt one composer action and override its visibility so recommendation has a genuine diff in core/composer.actions
+			// while zero status-bar entries are adopted (separate core/composer.actions and core/composer.status-bar).
+			initState := response[assistantwire.UIPlacementState](t, uiPlacementRequest(mux, http.MethodGet,
+				assistantwire.UIPlacementsPath+patchQuery+"&resolved=web", "home-hub", "full", nil), http.StatusOK)
+			actionTarget := assistantwire.UIPlacementTarget{Scope: sc.scope, RegionID: "core/composer.actions", ID: "core/composer.open-attachments"}
+			overrideBody, err := json.Marshal(assistantwire.UIPlacementPatch{
+				Owner:    initState.Layout.Owner,
+				Revision: initState.Layout.Revision,
+				Operations: []assistantwire.UIPlacementOp{
+					{
+						Op:                   assistantwire.UIPlacementOpAdoptRecommendation,
+						Revision:             initState.Layout.Revision,
+						RecommendationDigest: initState.Recommendation.Digest,
+						Confirmed:            []assistantwire.UIPlacementConfirmation{{Target: actionTarget, Leaf: assistantwire.UIPlacementLeafBinding}},
+					},
+					{Op: assistantwire.UIPlacementOpSetVisibility, Target: &actionTarget, Visibility: hidden},
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			afterOverride := response[assistantwire.UIPlacementReceipt](t, uiPlacementRequest(mux, http.MethodPatch,
+				assistantwire.UIPlacementsPath+patchQuery, "home-hub", "full", overrideBody), http.StatusOK)
+
+			// 1. Unmerged state (zero status-bar entries adopted): resolved keeps status-bar separate and plan still emits core/composer.actions diff.
+			unmergedState := response[assistantwire.UIPlacementState](t, uiPlacementRequest(mux, http.MethodGet,
+				assistantwire.UIPlacementsPath+patchQuery+"&resolved=web", "home-hub", "full", nil), http.StatusOK)
+			if !slices.ContainsFunc(unmergedState.Resolved, func(b assistantwire.UIPlacementResolvedBucket) bool {
+				return b.Scope == sc.scope && b.RegionID == "core/composer.status-bar"
+			}) {
+				t.Fatalf("scope=%s expected separate core/composer.status-bar before status adoption", sc.scope)
+			}
+			checkPlanRegions(t, mux, sc, "source=recommendation", true)
+			unmergedPlan := response[assistantwire.UIPlacementPlan](t, uiPlacementRequest(mux, http.MethodGet,
+				assistantwire.UIPlacementsPlanPath+"?scope="+string(sc.scope)+"&source=recommendation"+viewQuery, "home-hub", "full", nil), http.StatusOK)
+			if !slices.ContainsFunc(unmergedPlan.Changes, func(ch assistantwire.UIPlacementPlanChange) bool {
+				return ch.RegionID == "core/composer.actions" && ch.ID == "core/composer.open-attachments"
+			}) {
+				t.Fatalf("scope=%s unmerged composer skipped core/composer.actions change: %+v", sc.scope, unmergedPlan.Changes)
+			}
+
+			// 2. Merged state (one status-bar entry adopted): resolved omits status-bar and plan still emits core/composer.actions diff.
+			patchBody, err := json.Marshal(assistantwire.UIPlacementPatch{
+				Owner:    afterOverride.Layout.Owner,
+				Revision: afterOverride.Layout.Revision,
+				Operations: []assistantwire.UIPlacementOp{{
+					Op:                   assistantwire.UIPlacementOpAdoptRecommendation,
+					Revision:             afterOverride.Layout.Revision,
+					RecommendationDigest: initState.Recommendation.Digest,
+					Confirmed: []assistantwire.UIPlacementConfirmation{{
+						Target: assistantwire.UIPlacementTarget{Scope: sc.scope, RegionID: "core/composer.actions", ID: "core/composer.status-source"},
+						Leaf:   assistantwire.UIPlacementLeafBinding,
+					}},
+				}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = response[assistantwire.UIPlacementReceipt](t, uiPlacementRequest(mux, http.MethodPatch,
+				assistantwire.UIPlacementsPath+patchQuery, "home-hub", "full", patchBody), http.StatusOK)
+
+			mergedState := response[assistantwire.UIPlacementState](t, uiPlacementRequest(mux, http.MethodGet,
+				assistantwire.UIPlacementsPath+patchQuery+"&resolved=web", "home-hub", "full", nil), http.StatusOK)
+			if slices.ContainsFunc(mergedState.Resolved, func(b assistantwire.UIPlacementResolvedBucket) bool {
+				return b.Scope == sc.scope && b.RegionID == "core/composer.status-bar"
+			}) {
+				t.Fatalf("scope=%s expected merged core/composer.actions without separate status-bar", sc.scope)
+			}
+			checkPlanRegions(t, mux, sc, "source=recommendation", true)
+			mergedPlan := response[assistantwire.UIPlacementPlan](t, uiPlacementRequest(mux, http.MethodGet,
+				assistantwire.UIPlacementsPlanPath+"?scope="+string(sc.scope)+"&source=recommendation"+viewQuery, "home-hub", "full", nil), http.StatusOK)
+			if !slices.ContainsFunc(mergedPlan.Changes, func(ch assistantwire.UIPlacementPlanChange) bool {
+				return ch.RegionID == "core/composer.actions" && ch.ID == "core/composer.open-attachments"
+			}) {
+				t.Fatalf("scope=%s merged composer skipped core/composer.actions change: %+v", sc.scope, mergedPlan.Changes)
+			}
+		})
+	}
+}
