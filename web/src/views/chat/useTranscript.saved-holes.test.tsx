@@ -359,6 +359,17 @@ it("an Agent chat's copy never had the fault: it is continued", async () => {
   expect((await savesOnly(names(1, 2, 3, 4, 5), "agent")).hasMore).toBe(false);
 });
 
+it("does not come back with a new history that arrives before the page that replaced it is drawn", async () => {
+  await import("../../lib/transcript-reconcile");
+  await leave();
+  await openAway();
+  await act(async () => {
+    listener!.items!({ ...newest(14, 15), from_seq: 139 } as never);
+    listener!.items!({ ...newest(14, 15), history: "h2" } as never);
+  });
+  expect([ids(), shown.hasMore]).toEqual([names(14, 15), true]);
+});
+
 it("a step the reader opened goes with the rows it belonged to, and its fold comes back", async () => {
   const fold = item("f14", 143, "assistant", { kind: "fold", text: "", fold: { items: 2, tools: 2, thoughts: 0, through_seq: 145 } as Item["fold"] });
   const page = [...turns(13), item("q14", 140, "user"), fold, item("a14", 146)];
