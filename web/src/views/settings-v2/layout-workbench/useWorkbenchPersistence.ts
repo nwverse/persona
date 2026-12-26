@@ -107,7 +107,9 @@ export function extractLeafChangesFromOps(
   for (const op of operations) {
     if (
       op.op === "undo_grouped_adoption" ||
-      op.op === "adopt_timeline_baseline"
+      op.op === "adopt_timeline_baseline" ||
+      op.op === "apply_plan" ||
+      op.op === "take_over_timeline"
     ) {
       continue;
     }

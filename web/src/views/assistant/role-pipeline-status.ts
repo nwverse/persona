@@ -12,10 +12,8 @@ import type { RolePipelineAttentionState, RolePipelineSeatState, RolePipelineSum
 import { TODO_STATUS_INFO, type Todo } from "../../lib/todos";
 import { answeredLookup } from "./answered-lookup";
 import { statusOf } from "./Tasks";
-import {
-  isOpenPipelineState, rolePipelineAttention, rolePipelineAutoProcessing, rolePipelineEffectiveState, rolePipelineInConversation,
-  rolePipelineNeedsOwner, rolePipelineParked, rolePipelineVisibleInDock, type EffectiveSource,
-} from "./role-pipeline-open";
+import { isOpenPipelineState, rolePipelineEffectiveState, rolePipelineInConversation, rolePipelineVisibleInDock, type EffectiveSource } from "./role-pipeline-open";
+import { rolePipelineAttention, rolePipelineAutoProcessing, rolePipelineNeedsOwner, rolePipelineParked } from "./role-pipeline-attention";
 
 /** A stage whose session stopped without a receipt, or stopped abnormally: its word and whether its tone is red
  *  (Interrupted, Didn't start) rather than orange (Usage limit, Stopped without a receipt). */

@@ -1602,8 +1602,10 @@ export interface OkrAttributionEntry {
 
 export interface OkrReconciliation {
   baseline: number;
-  current: number;
-  net_change: number;
+  /** Absent when the series has no usable current observation. */
+  current?: number | null;
+  /** Absent when the series has no usable current observation. */
+  net_change?: number | null;
   verified_self: number;
   verified_external: number;
   unverified: number;

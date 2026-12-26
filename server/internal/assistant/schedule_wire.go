@@ -239,7 +239,7 @@ func (h scheduleHost) SpaceDisabled(space string) bool {
 	return space == SpaceHealth && !h.s.healthOn()
 }
 func (h scheduleHost) HealthWorkoutsDisabled() bool {
-	return !h.s.legacyHealthOn() && !h.s.healthClaimed(context.Background())
+	return !h.s.healthClaimed(context.Background())
 }
 
 func (h scheduleHost) ScheduleConclusionRelay(ctx context.Context) (string, *bool) {

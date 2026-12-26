@@ -111,6 +111,7 @@
   "operation_failed": "The extension operation failed",
   "view_invalid": "The extension returned a view this app cannot display",
   "auth_failed": "Could not complete the extension’s sign-in request",
+  "sandbox_harmony": "HarmonyOS PC does not support Linux namespace sandboxes",
   "sandbox_no_bwrap": "This machine has no bwrap (bubblewrap)",
   "sandbox_bwrap_start": "bwrap cannot start the sandbox: {err}",
   "sandbox_no_exec": "This machine has no sandbox-exec",

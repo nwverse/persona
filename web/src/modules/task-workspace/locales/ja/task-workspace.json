@@ -381,6 +381,7 @@
   "okr_data_fresh": "データ最新",
   "okr_data_stale": "データ期限切れ",
   "okr_data_missing": "有効データなし",
+  "okr_no_data": "データなし",
   "okr_data_untrusted": "前回計測無効",
   "okr_data_provisional": "暫定値",
   "okr_data_definition_changed": "定義更新済み",
