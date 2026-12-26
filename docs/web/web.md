@@ -5417,7 +5417,9 @@ error. The transcript format preference works independently of this field
 
 **Use the herdr tab name as the session name** in Settings › Agents defaults
 to off and syncs across devices on the paired hub. When enabled, the sidebar,
-chat header and session search show the tab name first. A different CLI title
+chat header and session search show the tab name first. An Agent outside its
+tab's first pane adds its own title ("Plan · Review the export"), so the Agents
+of one tab do not all read the same (#42321). A different CLI title
 appears in the hover text or the search result's secondary line. A name edited
 in herdr appears at the next inventory refresh. The **Rename** dialog offers
 one **Name** field, which updates the tab and the CLI title where supported.
