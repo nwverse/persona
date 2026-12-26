@@ -1,8 +1,17 @@
 # Lessons: extension settings lifecycle
 
+- Checking alerts can rewrite the budget file even when nobody edits a limit (#42279).
+  Reject unknown fields and duplicate model and span pairs before selecting reminders.
+  Verify the original bytes survive a failed check and a corrected file works on the next read.
+
 - An omitted model selects the global budget (#42229). Check tool arguments against the advertised
   field names before decoding into a struct. A typo or a null value can otherwise look like omission.
   Test the saved limits after a rejected call and a corrected retry in the same session.
+
+- A saved trip can make an old preview's proposed date equal to the current departure
+  (#42281). Show the stale-preview message before treating it as a new request for
+  the same day. Test a redraw and a second save from the same old page state, and
+  check the write guard again from a separate storage handle.
 
 - Keep hub calls outside the usage store lock (#42218). A pending notification or quota lookup
   can otherwise block a local card. In tests, have the fake hub wait for a local read before replying.
@@ -346,7 +355,7 @@ already rang. Do not infer ownership of an old call without a receipt from a mat
   owner's alone, refuse it where the card's class is known, in the manager, for every route that reaches the same answer
   (`resolve`, `/choose` forwarded as a resolve, `/reanswer`), and keep the "no" (decline, dismiss) open so the extension can still
   stop work. Check the answer's shape by what it would do, not by one flag: a deny that also carries field values, keys or an
-  "Always" is not only a deny (`answerOnlyDeclines` in `server/internal/assistant/owner_only_cards.go`). Say it on the install
+  "Always" is not only a deny (`ownercard.AnswerOnlyDeclines`, `server/internal/assistant/ownercard`). Say it on the install
   page too: consent covers the scope's wording, so a scope that cannot do something must say so.
 - Checking the card being answered is not enough: look for what the answer leaves behind and who else holds the scope. An
   "Always allow in this session" on an ordinary card becomes a standing grant that later allows the conversation's owner-only

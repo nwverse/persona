@@ -9,6 +9,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/channelroute"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/pushgrade"
+	"github.com/nwverse/persona/server/internal/assistant/screencard"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -381,6 +382,15 @@ func (s *Service) channelInteractionEnded(ix proto.Interaction, inChat bool) {
 	channelpace.InteractionEnded(context.Background(), channelPorts{s}, ix, inChat)
 }
 
+// channelInteractionBack: a card that went is back as the same question: the chats that asked it take its answer again.
+func (s *Service) channelInteractionBack(ix proto.Interaction) {
+	s.chans.mu.Lock()
+	s.chans.mem.ReopenScreenEnd(ix)
+	s.chans.mu.Unlock()
+	channelpace.InteractionBack(context.Background(), channelPorts{s}, ix)
+	s.larkModule().AskBack(ix)
+}
+
 // resolveInteraction answers a card as the user did in channel ch (interactions.resolve), with the owner's action the
 // hub handed over with that message or press there (the hub refuses one without it, or one of another channel):
 // false when it is no longer pending.
@@ -632,6 +642,10 @@ func (p channelPorts) LastEnded(id string) (*channel.Ask, time.Time, bool) {
 }
 func (p channelPorts) DeleteLastEnded(id string) { p.s.chans.mem.DeleteLastEnded(id) }
 func (p channelPorts) Now() time.Time            { return p.s.chans.clock() }
+func (p channelPorts) PutAwayIDs() (ids map[string]bool) {
+	p.s.fleet.withLock(func() { ids = screencard.PutAwayIDs(p.s.fleet.screenDetached) })
+	return ids
+}
 func (p channelPorts) PendingIDs(ctx context.Context) map[string]time.Time {
 	return p.s.pendingIDs(ctx)
 }

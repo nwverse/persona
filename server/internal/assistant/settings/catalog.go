@@ -243,7 +243,8 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 			About: "off (the default): Agents dispatched by Persona conversations appear both under their owning conversation/task " +
 				"and in the Agents list. on: conversation-dispatched Agents stay attached under their owning conversation and task " +
 				"(directions tree, related tasks, conversation cards, and direct session links) and are hidden from the Agents list " +
-				"and its counts; standalone manually opened Agents are unaffected. Syncs across devices and applies immediately",
+				"and its counts; standalone manually opened Agents are unaffected. Syncs across devices and applies immediately. " +
+				"Every change requires the user's own approval",
 			Value: "true or false (default false)",
 		},
 		"modules": {
@@ -277,21 +278,17 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 		},
 		CompactInstructionsModeKey: {
 			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_compact_instructions_mode"),
-			About: "default (the upstream template, unchanged): the additional instruction appended to /compact and the runtime compact prompts. " +
-				"custom: use assistant.compact_instructions_custom verbatim. none: send a bare /compact and use the runtime's built-in compact prompt. " +
-				"Applies to the main conversation and direction leaders alike on the next context load",
-			Value: `"default" (default), "custom" or "none"`,
+			About: "default (default): add no compaction instructions and use each runtime's native compaction (bare /compact for Claude and Antigravity, no compact_prompt for Codex, no compaction paragraph in generated instruction files). " +
+				"custom: use assistant.compact_instructions_custom verbatim. none: accepted alias for default. " +
+				"Applies on the next context load for Claude and Antigravity, and on the next process start for Codex",
+			Value: `"default" (default), "custom" or "none" (same as default)`,
 		},
 		CompactInstructionsCustomKey: {
 			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_compact_instructions_custom"),
 			About: "The owner's own additional compact instruction text, used only when assistant.compact_instructions_mode is custom. " +
-				"Up to 16 KiB; it is appended to /compact and embedded in CLAUDE.md verbatim",
+				"Up to 16 KiB; appended to /compact, passed as Codex compact_prompt, and embedded in generated instruction files verbatim. " +
+				"Applies on the next context load for Claude and Antigravity, and on the next process start for Codex",
 			Value: "a string up to 16384 bytes",
-		},
-		CompactSummaryMaxBytesKey: {
-			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_compact_summary_max_bytes"),
-			About: "Delivery limit in UTF-8 bytes. Zero removes the limit. Discussions use 10240. Ignored in custom and none modes",
-			Value: "0 for no limit, or 256–65536. Default 4096",
 		},
 		"assistant.conversation_topics_context": {
 			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_conversation_topics_context"),
@@ -1521,7 +1518,6 @@ var CardTitleKeys = map[string]string{
 	ExtensionInstructionsModeKey:                    "title_extension_instructions_mode",
 	CompactInstructionsModeKey:                      "title_compact_instructions_mode",
 	CompactInstructionsCustomKey:                    "title_compact_instructions_custom",
-	CompactSummaryMaxBytesKey:                       "title_compact_summary_max_bytes",
 	"assistant.conversation_topics_context":         "title_conversation_topics_context",
 	"assistant.conversation_topics_auto":            "title_conversation_topics_auto",
 	"assistant.main_tasks_quiet":                    "title_main_tasks_quiet",
