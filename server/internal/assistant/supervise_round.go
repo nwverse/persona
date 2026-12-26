@@ -262,11 +262,13 @@ func (s *Service) backgroundMatcher(ctx context.Context, machine string) backgro
 		return backgroundMatch{}
 	}
 	base, bgMachine, cfgMachine, mainID := s.cachedBackgroundSettings(ctx)
+	if base != "" && bgMachine == "" && cfgMachine == "" { // the assistant's computer can come from the manager's defaults alone
+		cfgMachine = s.settings(ctx).MachineID
+	}
 	return s.backgroundMatchOf(ctx, machine, base, cmp.Or(bgMachine, cfgMachine), mainID)
 }
 
-// backgroundMatchOf is backgroundMatcher for the background supervisor base, the machine its route goes to and the main
-// conversation as the caller read them (the inventory: from the settings as last read).
+// backgroundMatchOf is backgroundMatcher for the background base, route machine and main conversation the caller read.
 func (s *Service) backgroundMatchOf(ctx context.Context, machine, base, routeMachine, mainID string) backgroundMatch {
 	if machine == "" || base == "" {
 		return backgroundMatch{}

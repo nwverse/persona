@@ -718,7 +718,8 @@ func (s *Service) decorateInventory(machine string, list []proto.Session, comple
 	if s.devs != nil {
 		held = s.devs.HeldMessages(machine, lang)
 	}
-	cfg, cfgKnown := s.cachedSettingsRead() // the settings as last read: the decoration waits on no store (#41936)
+	raw, cfgKnown := s.cachedSettingsRead()       // the settings as last read: the decoration waits on no store (#41936)
+	cfg := s.effective(context.Background(), raw) // with the manager's defaults (the assistant's computer), as settings() gives them
 	if complete {
 		list = s.addHeldRows(machine, list, held)
 		if cfgKnown { // before the first profile, offline conversations are not kept in this list
