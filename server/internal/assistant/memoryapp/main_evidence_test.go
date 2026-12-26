@@ -1,0 +1,40 @@
+package memoryapp
+
+import (
+	"strconv"
+	"testing"
+
+	"github.com/nwverse/persona/sdk/go/wire"
+)
+
+func TestMainFactsVerificationCoverage(t *testing.T) {
+	const query = "Atlas 绘图工具过去用哪个编辑器环境做真机验收？" // i18n-ignore: synthetic query
+	var rows []Entry
+	for i, text := range []string{
+		"Atlas 编辑器已在测试环境验收。", // i18n-ignore: synthetic evidence
+		"Atlas 编辑器真机验收。",     // i18n-ignore: synthetic evidence
+		"哪个编辑器允许导出？",         // i18n-ignore: synthetic evidence
+		"绘图编辑器验收。",           // i18n-ignore: synthetic evidence
+		"编辑器在沙箱环境保留明暗截图。",    // i18n-ignore: synthetic evidence
+		"无关的日历明暗截图。",         // i18n-ignore: synthetic evidence
+	} {
+		row, ok, _ := FromWire(wire.MemoryEntry{ID: strconv.Itoa(i + 1), SourceRef: "projects/example/summary.md", Text: text, Layer: "fact", Status: "active"})
+		if !ok {
+			t.Fatal("invalid fixture")
+		}
+		rows = append(rows, row)
+	}
+	got := FuseMainFacts(query, rows, nil)
+	found := false
+	for i, row := range got {
+		if row.ID() == rows[2].ID() || row.ID() == rows[5].ID() {
+			t.Error("question wording or an unrelated artifact admitted")
+		}
+		if i < FactCount && row.ID() == rows[4].ID() {
+			found = true
+		}
+	}
+	if !found {
+		t.Error("missing verification evidence in rendered shortlist")
+	}
+}

@@ -146,13 +146,18 @@ func HasFactAnchor(query string) bool { return len(sceneTerms(query)) > 0 }
 // HasFactSubject rules out filler and one incidental keyword.
 func HasFactSubject(query string) bool { return len(sceneTerms(query)) >= relevantTerms }
 
+// Strip interrogatives before bigram extraction so fragments spanning
+// the question word and the object cannot count as independent evidence.
+var mainQuestions = strings.NewReplacer("哪个", " ", "哪种", " ", "哪些", " ") // i18n-ignore: query vocabulary
+
 // FuseMainFacts ranks direct, authorized evidence together. Require stronger
 // overlap for local text than for a provider's semantic shortlist.
 func FuseMainFacts(query string, local, semantic []Entry) []Entry {
 	requested := evidenceFor(query)
 	coverage := map[string]factCoverage{}
-	terms := sceneTerms(query)
-	allTerms := splitTerms(query, true)
+	subject := mainQuestions.Replace(query)
+	terms := sceneTerms(subject)
+	allTerms := splitTerms(subject, true)
 	ids := recallNumber.FindAllString(query, -1)
 	scores := map[string]int{}
 	topics := map[string]string{}
@@ -219,6 +224,11 @@ func FuseMainFacts(query string, local, semantic []Entry) []Entry {
 				score += 3
 				break
 			}
+		}
+		// A complete visual comparison adds verification detail only after
+		// the record qualifies on its own merits.
+		if requested.has(verification) && facets.has(screenshot|pairedThemes) {
+			overlap.mask |= screenshot | pairedThemes
 		}
 		score += 2 * overlap.count()
 		if rule {
