@@ -100,20 +100,26 @@ export function projectSidebarHoverCard(
   const resolved = resolveRegionPlacements(placements, formFactor, releasedSidebarHoverCardSpec());
   if (!resolved.fromServerResolved && !resolved.hasBucket) return DEFAULT_SIDEBAR_HOVER_CARD;
 
-  const on = (id: SidebarHoverCardEntryID) => resolved.visibility[id] !== "hidden";
-  const detailOrder = resolved.order.filter(
-    (id): id is SidebarHoverDetailEntryID => DETAIL_IDS.has(id) && resolved.visibility[id] !== "hidden",
-  );
+  const visById = new Map<string, UIPlacementVisibility>();
+  for (const entry of resolved.entries) {
+    visById.set(entry.id, entry.visibility);
+  }
+  const detailOrder: SidebarHoverDetailEntryID[] = [];
+  for (const nextId of resolved.order) {
+    if (DETAIL_IDS.has(nextId) && visById.get(nextId) !== "hidden") {
+      detailOrder.push(nextId as SidebarHoverDetailEntryID);
+    }
+  }
 
   return {
-    showPreview: on(NAV_HOVER_PREVIEW),
-    showChips: on(NAV_HOVER_CHIPS),
-    showActivity: on(NAV_HOVER_ACTIVITY),
-    showMachine: on(NAV_HOVER_MACHINE),
-    showWorkspace: on(NAV_HOVER_WORKSPACE),
-    showBranch: on(NAV_HOVER_BRANCH),
-    showSource: on(NAV_HOVER_SOURCE),
-    showTodo: on(NAV_HOVER_TODO),
+    showPreview: visById.get(NAV_HOVER_PREVIEW) !== "hidden",
+    showChips: visById.get(NAV_HOVER_CHIPS) !== "hidden",
+    showActivity: visById.get(NAV_HOVER_ACTIVITY) !== "hidden",
+    showMachine: visById.get(NAV_HOVER_MACHINE) !== "hidden",
+    showWorkspace: visById.get(NAV_HOVER_WORKSPACE) !== "hidden",
+    showBranch: visById.get(NAV_HOVER_BRANCH) !== "hidden",
+    showSource: visById.get(NAV_HOVER_SOURCE) !== "hidden",
+    showTodo: visById.get(NAV_HOVER_TODO) !== "hidden",
     detailOrder,
   };
 }
