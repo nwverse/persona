@@ -54,9 +54,9 @@ func find(w io.Writer, src, hash string, places []string) error {
 			if err != nil {
 				return err
 			}
-			var at runtimepkg.Place
-			if at, found = runtimepkg.SourcePosition(source, f.Data, line, column); found {
-				fmt.Fprintf(w, "integrations/%s:%d:%d\t%s\n", f.Path, at.Line, at.Column, at.Text)
+			var around string
+			if line, column, around, found = runtimepkg.SourcePosition(source, f.Data, line, column); found {
+				fmt.Fprintf(w, "integrations/%s:%d:%d\t%s\n", f.Path, line, column, around)
 			}
 		}
 		if !found {

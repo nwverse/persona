@@ -183,17 +183,17 @@ func TestSourcePosition(t *testing.T) {
 	}
 	for _, tc := range []struct {
 		line, column int
-		want         Place
+		want         place
 	}{
-		{1, 3, Place{1, 3, "#!/usr/bin/env node"}},
-		{2, 7, Place{3, 7, "const a = '\U0001F600'"}},   // a
-		{2, 12, Place{3, 14, "const a = '\U0001F600'"}}, // the quote after the emoji
-		{3, 1, Place{5, 1, "f(a,"}},                     // f
-		{3, 5, Place{6, 14, "/* drop */ `x"}},           // the template
-		{4, 1, Place{7, 1, "y`,"}},                      // its second line
-		{4, 6, Place{8, 5, "b.c)"}},                     // c
+		{1, 3, place{1, 3, "#!/usr/bin/env node"}},
+		{2, 7, place{3, 7, "const a = '\U0001F600'"}},   // a
+		{2, 12, place{3, 14, "const a = '\U0001F600'"}}, // the quote after the emoji
+		{3, 1, place{5, 1, "f(a,"}},                     // f
+		{3, 5, place{6, 14, "/* drop */ `x"}},           // the template
+		{4, 1, place{7, 1, "y`,"}},                      // its second line
+		{4, 6, place{8, 5, "b.c)"}},                     // c
 	} {
-		if got, ok := SourcePosition([]byte(src), []byte(packed), tc.line, tc.column); !ok || got != tc.want {
+		if got, ok := sourcePlace([]byte(src), []byte(packed), tc.line, tc.column); !ok || got != tc.want {
 			t.Errorf("%d:%d: %+v, %t; want %+v", tc.line, tc.column, got, ok, tc.want)
 		}
 	}
@@ -208,12 +208,12 @@ func TestSourcePosition(t *testing.T) {
 		"another token":       {strings.Replace(src, "b.c", "b.d", 1), packed, 4, 6},
 		"it is no JavaScript": {"'\n" + src, "'\n" + packed, 4, 1},
 	} {
-		if got, ok := SourcePosition([]byte(tc.src), []byte(tc.packed), tc.line, tc.column); ok {
+		if got, ok := sourcePlace([]byte(tc.src), []byte(tc.packed), tc.line, tc.column); ok {
 			t.Errorf("%s: found %+v", name, got)
 		}
 	}
 	long := strings.Repeat("a;", 5000) + "b;" + strings.Repeat("c;", 5000)
-	if got, ok := SourcePosition([]byte(long), []byte(long), 1, 10001); !ok || got.Column != 10001 || len(got.Text) != 2*placeText || !strings.Contains(got.Text, "a;b;c;") {
+	if got, ok := sourcePlace([]byte(long), []byte(long), 1, 10001); !ok || got.column != 10001 || len(got.text) != 2*placeText || !strings.Contains(got.text, "a;b;c;") {
 		t.Errorf("in a long line: %+v, %t", got, ok)
 	}
 }
@@ -237,8 +237,8 @@ func checkSourcePositions(t testing.TB, name string, src, packed []byte) {
 				continue
 			}
 			at, want := placeOf(packed, from[i].offset+in), placeOf(src, to[i].offset+in)
-			if got, ok := SourcePosition(src, packed, at.Line, at.Column); !ok || got != want {
-				t.Errorf("%s: %q at %d:%d is said to come from %+v (%t), not from %+v", name, from[i].text, at.Line, at.Column, got, ok, want)
+			if got, ok := sourcePlace(src, packed, at.line, at.column); !ok || got != want {
+				t.Errorf("%s: %q at %d:%d is said to come from %+v (%t), not from %+v", name, from[i].text, at.line, at.column, got, ok, want)
 				return
 			}
 		}

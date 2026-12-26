@@ -7,41 +7,46 @@ import (
 	"github.com/tdewolff/parse/v2/js"
 )
 
-// Place is a place in a source: its line and column, which count from 1 (columns in UTF-16 units, as Node writes them),
+// place is a place in a source: its line and column, which count from 1 (columns in UTF-16 units, as Node writes them),
 // and the text around it.
-type Place struct {
-	Line, Column int
-	Text         string
+type place struct {
+	line, column int
+	text         string
 }
 
-// placeText is how much of a line Place shows on each side of the place.
+// placeText is how much of a line a place shows on each side.
 const placeText = 100
 
-// SourcePosition leads a stack trace back to integrations/: the place in src, a runtime package's script, of what stands
-// at line and column of packed, the same script as Generate packs it. The two files have the same tokens in the same order
-// (packedJS). ok is false when they do not, when one of them cannot be read as JavaScript, or when packed has nothing
-// there.
-func SourcePosition(src, packed []byte, line, column int) (place Place, ok bool) {
+// SourcePosition leads a stack trace back to integrations/: the line and column in src, a runtime package's script, of
+// what stands at line and column of packed, the same script as Generate packs it, and the text around it. Both count from
+// 1, and columns in UTF-16 units, as Node writes them. The two files have the same tokens in the same order (packedJS). ok
+// is false when they do not, when one of them cannot be read as JavaScript, or when packed has nothing there.
+func SourcePosition(src, packed []byte, line, column int) (srcLine, srcColumn int, around string, ok bool) {
+	at, ok := sourcePlace(src, packed, line, column)
+	return at.line, at.column, at.text, ok
+}
+
+func sourcePlace(src, packed []byte, line, column int) (place, bool) {
 	at, ok := offsetOf(packed, line, column)
 	if !ok {
-		return Place{}, false
+		return place{}, false
 	}
 	from, fromOK := tokenStarts(packed)
 	to, toOK := tokenStarts(src)
 	if !fromOK || !toOK || len(from) != len(to) {
-		return Place{}, false
+		return place{}, false
 	}
 	for i := len(from) - 1; i >= 0; i-- {
 		if from[i].offset > at {
 			continue
 		}
 		if from[i].text != to[i].text {
-			return Place{}, false
+			return place{}, false
 		}
 		// Between two tokens, where only a space stands, it is the end of the one before.
 		return placeOf(src, to[i].offset+min(at-from[i].offset, len(to[i].text))), true
 	}
-	return Place{}, false
+	return place{}, false
 }
 
 type tokenStart struct {
@@ -85,7 +90,7 @@ func offsetOf(text []byte, line, column int) (offset int, ok bool) {
 }
 
 // placeOf is the place at offset in text.
-func placeOf(text []byte, offset int) Place {
+func placeOf(text []byte, offset int) place {
 	line, start := 1, 0
 	end, brk := lineEnd(text)
 	for brk > 0 && start+end < offset {
@@ -104,7 +109,7 @@ func placeOf(text []byte, offset int) Place {
 	for to < start+end && !utf8.RuneStart(text[to]) {
 		to++
 	}
-	return Place{Line: line, Column: column, Text: string(bytes.TrimSpace(text[from:max(from, to)]))}
+	return place{line: line, column: column, text: string(bytes.TrimSpace(text[from:max(from, to)]))}
 }
 
 // lineEnd is how long text's first line is, and how long the line break after it (0: there is none).
