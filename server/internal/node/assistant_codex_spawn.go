@@ -249,7 +249,7 @@ func (n *Node) watchCodexExit(p *assistantProc, c *codexConn, key string, wait f
 		return
 	}
 	if recovery != nil {
-		owner.finishAssistantRecoveryOnExit(p, recovery)
+		owner.finishAssistantRecoveryOnExit(p, recovery, waitErr)
 		return
 	}
 	o := p.ownerOr(owner)

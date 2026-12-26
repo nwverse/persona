@@ -2089,6 +2089,9 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		}
 		p.mu.Lock()
 		wasBusy := p.busy
+		if p.runner != nil && !wasBusy {
+			p.runner.trace.Begin(clientID)
+		}
 		p.busy = true
 		p.printed()
 		p.turnInterrupted = false
@@ -2237,6 +2240,9 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		}
 		p.mu.Lock()
 		wasBusy := p.busy
+		if p.runner != nil && !wasBusy {
+			p.runner.trace.Begin(clientID)
+		}
 		in.midTurn, p.busy = wasBusy, true
 		p.printed() // Claude's idle record and transcript can still describe the previous turn.
 		p.turnInterrupted = false

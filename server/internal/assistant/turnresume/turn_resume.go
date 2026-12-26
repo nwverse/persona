@@ -129,7 +129,7 @@ func (c *Component) Sweep(ctx context.Context, started time.Time) {
 		if now.Sub(t.UpdatedAt) < turnResumeMinAge {
 			continue
 		}
-		c.reconcile(ctx, t, nil, started)
+		c.reconcile(ctx, t, nil, started, false)
 	}
 }
 
@@ -195,12 +195,12 @@ func (c *Component) fetchScope(ctx context.Context, machineID, physicalSession, 
 }
 
 func (c *Component) RecoverOne(ctx context.Context, t db.TurnExecution) {
-	c.reconcile(ctx, t, nil, time.Now())
+	c.reconcile(ctx, t, nil, time.Now(), false)
 }
 
 // reconcile settles or continues one unfinished turn. end is the session whose end event
 // asked for it, nil for a scan by the manager that started at started.
-func (c *Component) reconcile(ctx context.Context, t db.TurnExecution, end *proto.Session, started time.Time) {
+func (c *Component) reconcile(ctx context.Context, t db.TurnExecution, end *proto.Session, started time.Time, answerOnly bool) {
 	endEvent := end != nil
 	if c.conversationDisabled != nil && c.conversationDisabled(ctx, t.Machine, t.Session) {
 		return
@@ -288,6 +288,9 @@ func (c *Component) reconcile(ctx context.Context, t db.TurnExecution, end *prot
 	boundary, reason := assess(pageItems)
 	if reason == transcript.TurnResumeNoOwner && len(t.OwnerTextHash) == 32 && c.hydrateTruncatedUserItems(ctx, active.MachineID, active.SessionID, pageItems, !transcript.IsSystemTurnID(t.ClientMsgID)) {
 		boundary, reason = assess(pageItems)
+	}
+	if answerOnly && reason != transcript.TurnResumeAlreadyAnswered {
+		return
 	}
 	switch reason {
 	case transcript.TurnResumeAlreadyAnswered:
@@ -552,6 +555,16 @@ func (c *Component) awaitInput(ctx context.Context, t db.TurnExecution, items []
 
 // SettleLedger reconciles an end event under the manager's run context.
 func (c *Component) SettleLedger(ctx context.Context, machine string, sess proto.Session) {
+	c.settleLedger(ctx, machine, sess, false)
+}
+
+// CheckAnswer handles a late revision without replaying turn-end side effects.
+// A tool-only revision cannot claim a continuation or trigger a missing-reply notice.
+func (c *Component) CheckAnswer(ctx context.Context, machine string, sess proto.Session) {
+	c.settleLedger(ctx, machine, sess, true)
+}
+
+func (c *Component) settleLedger(ctx context.Context, machine string, sess proto.Session, answerOnly bool) {
 	if ctx.Err() != nil {
 		return
 	}
@@ -608,7 +621,7 @@ func (c *Component) SettleLedger(ctx context.Context, machine string, sess proto
 			return
 		}
 		for _, t := range rows {
-			c.reconcile(ctx, t, &sess, time.Time{})
+			c.reconcile(ctx, t, &sess, time.Time{}, answerOnly)
 		}
 		return
 	}

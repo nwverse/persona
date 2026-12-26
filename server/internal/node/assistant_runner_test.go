@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -19,6 +20,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/noderunner"
 	"github.com/nwverse/persona/server/internal/noderunner/runnerproto"
 	"github.com/nwverse/persona/server/internal/osproc"
@@ -371,4 +373,61 @@ func TestRunnerStartHandlesADataFolderTooLongForItsSockets(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(long, "run")); !os.IsNotExist(err) {
 		t.Fatalf("something was made for the runner before the refusal: %v", err)
 	}
+}
+
+func TestRunnerExitDiagnostics(t *testing.T) {
+	buf := &syncBuffer{}
+	old := log.Writer()
+	log.SetOutput(buf)
+	defer log.SetOutput(old)
+	r := &runnerProcess{conv: "fixture", childPID: 42, streams: sessionexec.NewRunnerStreams(0)}
+	r.trace.Begin("private-input")
+	r.streams.CloseWrite()
+	if err := r.W123StreamHand(false, 7, []byte("private-body")); !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("delivery error = %v", err)
+	}
+	r.W123RecordExit(-1, "signal: killed")
+	if r.err == nil || r.exitCode != -1 {
+		t.Fatal("missing child failure")
+	}
+	r.W123RecordExit(1, "private-path")
+	p := &assistantProc{id: "fixture"}
+	p.stop()
+	p.stop()
+	got := buf.String()
+	for _, want := range []string{`conv="fixture" proc=42 trace=` + proto.SendTraceID("private-input"), "reason=stream_delivery_failed stderr=false seq=7 error=closed_pipe", "reason=child_exit exit_code=-1 signal=SIGKILL", "exit_code=1 signal=none", "reason=stop"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %s in %s", want, got)
+		}
+	}
+	if strings.Contains(got, "private-") || strings.Count(got, "reason=stop") != 1 {
+		t.Fatalf("unsafe or duplicate diagnostic: %s", got)
+	}
+}
+
+func TestRunnerActiveExitReachesHub(t *testing.T) {
+	f := cliTestBash(t)
+	writeScript(t, filepath.Join(os.Getenv("HOME"), "bin", "claude"), "#!/bin/sh\nread -r line\nkill -9 $$\n", 0700)
+	id := newUUID()
+	p, err := f.n.spawnClaude(id, t.TempDir(), "claude", false, false, cliExec())
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.mu.Lock()
+	p.busy = true
+	p.mu.Unlock()
+	f.n.notifyList([]proto.Session{{SessionID: id, Assistant: true, Status: proto.StatusWorking}}, false)
+	if _, err = p.stdin.Write([]byte("{}\n")); err != nil {
+		t.Fatal(err)
+	}
+	waitWithin(t, 3*time.Second, "active child failure at hub", func() bool {
+		f.fh.mu.Lock()
+		defer f.fh.mu.Unlock()
+		for _, event := range f.fh.byEvent["sessions.changed"] {
+			if strings.Contains(event, id) && strings.Contains(event, "exited unexpectedly") && strings.Contains(event, `"incomplete":true`) {
+				return true
+			}
+		}
+		return false
+	})
 }
