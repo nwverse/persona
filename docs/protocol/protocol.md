@@ -8464,9 +8464,10 @@ with fresh resolution state.
 Which cards a chat has after a rewind or a clear is the server's to say; no event names the cards that went. A client
 does not infer them from rows that disappear, which also happens when a newer page replaces older rows, and does not
 count generations by itself. When the transcript was rewritten (another `history`, or its last row is gone) it reads the
-newest feed page again and drops the cards in that window that are not in the answer. The server archives a rewind's
-cards only after the rows changed, so a client reads again a little later while a card still names a row that went, and
-holds that card until then. Cards that arrive outside a feed read are not sorted by the fence: an older card that
+newest feed page again and drops the cards in that window that are not in the answer; receipts, reports and reviews are
+not part of that page. The server archives a rewind's
+cards only after the rows changed, so a client reads once more a little later, and holds a card that names a row that
+went until then. Cards that arrive outside a feed read are not sorted by the fence: an older card that
 changed is broadcast again, and the client goes by its `at` against `clear_floor_at`.
 
 ## MCP tools (`personad mcp`)

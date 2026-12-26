@@ -1435,24 +1435,28 @@ export async function loadBeforeClearFeed(conversation: string, signal: AbortSig
   await readFeedPages(conversation, { beforeClear: true, signal });
 }
 
-/** Chats whose newest cards are to be read whole again (rereadFeed). */
+/** Chats whose next read is to give the newest cards whole. It stays until such a read worked, also when the chat is left. */
 const rewritten = new Set<string>();
+export function oweWholeRead(conversation: string): void { rewritten.add(conversation); }
 /** The cards the hub did not send again then, each with its generation: a later push does not bring one back, unless it is a
  *  newer card under the same id. */
 const takenBack = new Map<string, Map<string, number>>();
 
 /** Reads a chat's newest cards again, and lets go of those the hub no longer sends. */
 export function rereadFeed(conversation: string, main: boolean): Promise<void> {
-  rewritten.add(conversation);
+  oweWholeRead(conversation);
   return loadFeed(conversation, { main });
 }
+
+/** Kinds the newest cards come without: they are read with their tasks. That one is missing says nothing. */
+const READ_WITH_TASKS: ReadonlySet<string> = new Set(["receipt", "report", "review"]);
 
 /** Lets go of the cards the page held before a whole read of the newest ones and that are not among `sent`: turns were taken
  *  back, or the chat was cleared. Those not after `from`, the oldest one sent, may just not have been in it. */
 function letGo(conversation: string, held: FeedItem[], sent: FeedItem[], from: number) {
   const absent = new Set(held.map((card) => card.id)), taken = takenBack.get(conversation) ?? new Map<string, number>();
   for (const { id } of sent) { absent.delete(id); taken.delete(id); }
-  const cards = st.feeds[conversation] ?? [], gone = new Set(cards.filter((card) => absent.has(card.id) && !(Date.parse(card.at) <= from)));
+  const cards = st.feeds[conversation] ?? [], gone = new Set(cards.filter((card) => absent.has(card.id) && !READ_WITH_TASKS.has(card.kind) && !(Date.parse(card.at) <= from)));
   for (const card of gone) taken.set(card.id, card.causal_epoch ?? 0);
   takenBack.set(conversation, taken);
   if (!gone.size) return;
@@ -1485,7 +1489,7 @@ async function readFeedPages(conversation: string, { beforeClear = false, signal
       ?? (roster?.managers.length === 1 ? roster.managers[0].id : undefined);
     const tailSize = main || assistant?.main === conversation ? MAIN_FEED_TAIL : FEED_TAIL;
     if (manager && managerOf(roster, manager)?.feed_tail === true && await readFeedTail(conversation, manager, tailSize, epoch)) return;
-    rewritten.delete(conversation); // an older manager has no such read: what it holds back shows after a reload
+    rewritten.delete(conversation); // an older manager has no such read: the cards that went stay until the page is loaded again
   }
   const headers = tail ? stampedHeaders(tail.manager) : itemHeaders(owner);
   let last = beforeClear ? undefined : tail?.watermark ?? st.feeds[conversation]?.at(-1)?.at;
@@ -1576,7 +1580,11 @@ async function readFeedTail(conversation: string, manager: string, tailSize: num
   const endpoint = feedEndpoint(conversation);
   const headers = stampedHeaders(manager);
   const held = st.feeds[conversation] ?? [];
-  const first = await api<FeedPage>(`${endpoint}?tail=${tailSize}&plans=ref`, { headers });
+  const owed = rewritten.delete(conversation); // one asked for from now on is a read of its own
+  const first = await api<FeedPage>(`${endpoint}?tail=${tailSize}&plans=ref`, { headers }).catch((error: unknown) => {
+    if (owed) rewritten.add(conversation);
+    throw error;
+  });
   if (!canApplyFeed(conversation, scope, epoch)) return true;
   if (!first.watermark) return false; // the manager may have rolled back since the roster was read
   if (first.clear_floor_at || first.clear_floor_seq !== undefined) {
@@ -1612,7 +1620,6 @@ async function readFeedTail(conversation: string, manager: string, tailSize: num
   const oldest = first.items?.[0]?.at;
   feedReads.set(conversation, { manager, watermark: first.watermark, older: first.older_cursor, oldest: oldest ? Date.parse(oldest) : undefined });
   applyFeedPage(conversation, { ...first, items, plans, task_cards: taskCards, pending_plan_ids: hasPendingIDs ? [...pendingIDs] : undefined }, readingAt, manager);
-  rewritten.delete(conversation);
   letGo(conversation, held, items, first.older_cursor && oldest ? Date.parse(oldest) : -Infinity);
   return true;
 }
@@ -2244,7 +2251,10 @@ export function displayLines(lines: ChatLine[], all: FeedItem[], from?: number, 
   const causalActive = options?.causalFields ?? drawn.some(namesItsRow);
   if (!causalActive) {
     const feed = drawn.filter((item) => from === undefined || !(Date.parse(item.at) < from));
-    return withDays(legacyDisplayLines(lines, feed));
+    // rows from before a clear stay out with any card the hub counts, not only with one that names its row
+    const floor = drawn.some((item) => u7HasCausalFields(item)) ? options?.clearFloor ?? 0 : 0;
+    const kept = floor > 0 ? buildCausalLineEntries(lines, options?.items).filter(({ entry }) => u7EffectiveCausalSeq(entry) >= floor).map(({ line }) => line) : lines;
+    return withDays(legacyDisplayLines(kept, feed));
   }
   const causalCards = drawn.filter(namesItsRow);
   const legacyCards = drawn.filter((item) => !namesItsRow(item) && (from === undefined || !(Date.parse(item.at) < from)));

@@ -132,12 +132,13 @@ afterEach(() => {
 });
 
 describe("a chat that was cleared", () => {
-  const sid = "cleared";
+  let sid = "", runs = 0;
+  beforeEach(() => { sid = `cleared-${++runs}`; }); // a chat of its own each time
   const rows: Item[] = [
     userItem("u1", 11, "Question one", "2026-12-20T10:00:00Z", 11), { ...userItem("a1", 12, "Answer one", "2026-12-20T10:00:10Z", 12), role: "assistant" },
     userItem("u2", 13, "Question two", "2026-12-20T11:00:00Z", 13), { ...userItem("a2", 14, "Answer two", "2026-12-20T11:00:10Z", 14), role: "assistant" },
   ];
-  const cards = [notice("n1", sid, "2026-12-20T10:00:20Z", "Notice one", 1, "u1"), { ...notice("t1", sid, "2026-12-20T10:00:30Z", "Card one", 2, ""), after_item_id: undefined, turn_id: undefined }];
+  const cards = () => [notice("n1", sid, "2026-12-20T10:00:20Z", "Notice one", 1, "u1"), { ...notice("t1", sid, "2026-12-20T10:00:30Z", "Card one", 2, ""), after_item_id: undefined, turn_id: undefined }];
   // what is on the page, from top to bottom
   const shown = () => [...(host.textContent ?? "").matchAll(/(?:Question|Answer|Notice|Card) (?:one|two)/g)].map(([words]) => words);
 
@@ -155,7 +156,7 @@ describe("a chat that was cleared", () => {
     expect(shown()).toEqual(["Question one", "Answer one", "Question two", "Answer two"]);
     act(() => root.unmount());
     root = createRoot(host);
-    await open({ beforeClear: true }, cards);
+    await open({ beforeClear: true }, cards());
     expect(shown()).toEqual(["Question one", "Answer one", "Notice one", "Card one", "Question two", "Answer two"]);
   });
 
@@ -180,5 +181,12 @@ describe("a chat that was cleared", () => {
     act(() => receiveFeedItems([notice("n2", sid, "2026-12-20T11:00:20Z", "Notice two", 3, "u2")]));
     await settle();
     expect(shown()).toEqual(["Question two", "Answer two", "Notice two"]);
+  });
+
+  it("leaves them out also when no card names a row", async () => {
+    await open({}, []);
+    act(() => receiveFeedItems([{ ...cards()[1]!, id: "t2", at: "2026-12-20T11:00:20Z" }]));
+    await settle();
+    expect(shown()).toEqual(["Question two", "Answer two", "Card one"]);
   });
 });

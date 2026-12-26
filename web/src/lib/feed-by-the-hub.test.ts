@@ -18,9 +18,10 @@ afterEach(() => { disconnect(); reset(); resetRoster(); resetManagerChoice(); vi
 /** A hub with one chat, and what the page does when it hears of what happens there: a chat that is not open gets the pushes alone. `whole`: its reads give the newest cards whole. */
 function chat(id: string, whole = true) {
   let clock = 0, counter = 0, epoch = 1, online = true, open = false;
-  let fence = { epoch: 0, counter: 0, at: "" }, cards: FeedItem[] = [];
+  let fence = { epoch: 0, counter: 0, at: "" };
+  const cards: FeedItem[] = [], archived = new Set<string>();
   const time = () => new Date(Date.UTC(2026, 10, 1, 8, 0, ++clock)).toISOString();
-  const has = () => cards.filter((card) => card.causal_epoch! >= fence.epoch && card.causal_seq! > fence.counter && card.at > fence.at);
+  const has = () => cards.filter((card) => !archived.has(card.id) && card.causal_epoch! >= fence.epoch && card.causal_seq! > fence.counter && card.at > fence.at);
   const push = (card: FeedItem) => { if (online) socket.onmessage?.({ data: JSON.stringify({ type: "assistant_feed", item: card, manager: "m1" }) }); };
   setRoster({ managers: [{ id: "m1", name: "M", online: true, feed_tail: whole }], default: "m1" });
   noteConversation(id, "m1");
@@ -37,13 +38,14 @@ function chat(id: string, whole = true) {
     page: () => ids(getFeedState().feeds[id] ?? []),
     read: () => { open = true; return loadFeed(id); },
     card() { cards.push({ id: String(++counter), conversation: id, at: time(), kind: "task", ref: `todo_${counter}`, body: {}, causal_seq: counter, causal_epoch: epoch }); push(cards.at(-1)!); },
-    /** An older card changed, such as a draft whose reply went out: the hub pushes it, from before a clear or not. */
+    /** An older card changed, such as a draft whose reply went out: the hub pushes it, from before a clear or a turn that was taken back, too. */
     again(pick: number) { if (cards.length) push({ ...cards[pick % cards.length], body: { sent_at: "now" } }); },
     clear() { fence = { epoch: ++epoch, counter, at: time() }; clock++; },
-    /** The last cards' turn is taken back. The rows change first; which cards went is settled after the page's first read. */
+    /** The last cards' turn is taken back. The rows change first; which cards went is settled after the page's first read, and
+     *  the page reads once more after that (useFeedReread). */
     async rewind(taken: number) {
       if (open && online) await rereadFeed(id, false);
-      cards = cards.slice(0, cards.length - taken);
+      if (taken) for (const card of cards.filter(({ id }) => !archived.has(id)).slice(-taken)) archived.add(card.id);
       epoch++;
       if (open && online) await rereadFeed(id, false);
     },
@@ -78,6 +80,8 @@ it("the cards of a turn that was taken back go, and stay away when one is pushed
   const one = chat("taken-back");
   one.card(); one.card(); await one.read();
   await one.rewind(1);
+  expect(one.page()).toEqual(["1"]);
+  one.again(1);
   expect(one.page()).toEqual(["1"]);
   one.again(0);
   expect(one.page()).toEqual(["1"]);

@@ -63,6 +63,7 @@ const control = vi.hoisted(() => ({
   onState: undefined as ((next: unknown) => void) | undefined,
   loadFeed: [] as string[],
   loadBeforeClear: [] as string[],
+  hubAnswers: false,
 }));
 
 vi.mock("./useTranscript", async () => {
@@ -83,7 +84,10 @@ vi.mock("../../lib/feed", async (orig) => {
   const real = await orig<typeof import("../../lib/feed")>();
   return {
     ...real,
-    loadFeed: async (conversation: string) => { control.loadFeed.push(conversation); },
+    loadFeed: async (conversation: string) => {
+      control.loadFeed.push(conversation);
+      if (control.hubAnswers) await real.loadFeed(conversation);
+    },
     loadToday: async () => {},
     loadBeforeClearFeed: async (conversation: string) => { control.loadBeforeClear.push(conversation); },
   };
@@ -148,6 +152,7 @@ beforeEach(() => {
   control.onState = undefined;
   control.loadFeed = [];
   control.loadBeforeClear = [];
+  control.hubAnswers = false;
   Object.assign(getState(), {
     loaded: true,
     assistant: { machine_id: "m", main: "u7-main", conversations: [] },
@@ -283,6 +288,7 @@ describe("ChatView U7 ARK remediations", () => {
     renderSession(sid, "working");
     await settle();
     // the read after the clear: the hub sends nothing from before it, though this card's time is after
+    control.hubAnswers = true;
     setRoster({ managers: [{ id: "m1", name: "M", online: true, feed_tail: true }], default: "m1" });
     const body = JSON.stringify({ items: [], watermark: "2026-12-20T10:07:00Z", clear_floor_at: clearAt, clear_floor_seq: 101 });
     vi.stubGlobal("fetch", vi.fn(async (url: string) => ({ ok: true, status: 200, headers: new Headers(), text: async () => (String(url).includes("/feed") ? body : "{}"), json: async () => JSON.parse(String(url).includes("/feed") ? body : "{}") })));
