@@ -10,8 +10,9 @@ import persona.core.contracts.api.AgentBotStatus
 import persona.core.contracts.api.AgentBots
 
 /** The paired hub's bots for a test: [bots] as the hub last sent them, and how many screens follow them. */
-internal class FakeBots(list: List<AgentBot> = emptyList()) : AgentBots {
+internal class FakeBots(list: List<AgentBot> = emptyList(), initialRestored: Boolean = true) : AgentBots {
     override val bots = MutableStateFlow(list)
+    override val restored = MutableStateFlow(initialRestored)
     val following = AtomicInteger()
     val reads = AtomicInteger()
     override suspend fun follow() {

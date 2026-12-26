@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/exttools"
+	"github.com/nwverse/persona/server/internal/assistant/feedwindow"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/spacework"
 	"github.com/nwverse/persona/server/internal/assistant/views"
@@ -141,19 +142,68 @@ func (c *Component) persistDraft(ctx context.Context, machine, session string, d
 	}
 	if existing, err := st.AssistantView(ctx, session, draft.CardID()); err == nil && existing != nil {
 		row = *existing // a replayed draft tool call must not create a second card
+		seen := feedwindow.NormalizeFeedItem(assistantwire.FeedItem{ID: feedID, Conversation: session, At: row.CreatedAt})
+		if lookup, ok := st.(interface {
+			FeedByRef(context.Context, string, []string, int) ([]db.FeedRow, error)
+		}); ok {
+			if rows, err := lookup.FeedByRef(ctx, draft.CardID(), []string{"view"}, 1); err == nil && len(rows) > 0 {
+				seen = feedwindow.FeedItemOfRow(rows[0])
+			} else if err != nil {
+				h.Logf("Health draft card feed lookup: %v", err)
+			}
+		}
+		h.ClaimCardShown(ctx, assistantwire.StrengthCard{
+			ID: draft.CardID(), Conversation: session, MachineID: machine, View: draft.View(),
+			Version: row.Version, FeedID: seen.ID, At: row.CreatedAt,
+			TurnID: seen.TurnID, AfterItemID: seen.AfterItemID, CausalSeq: seen.CausalSeq, CausalEpoch: seen.CausalEpoch,
+		})
+		return
 	} else if err != nil && !errors.Is(err, db.ErrAssistantViewNotFound) {
 		h.Logf("Health draft card read: %v", err)
 		return
+	}
+	feed := db.FeedRow{ID: feedID, Conversation: session, At: now, Kind: "view", Ref: draft.CardID()}
+	if causal, ok := st.(interface {
+		CreateAssistantViewWithFeed(context.Context, db.AssistantViewRow, *db.FeedRow) error
+	}); ok {
+		if err := causal.CreateAssistantViewWithFeed(ctx, row, &feed); err != nil {
+			h.Logf("Health draft card create: %v", err)
+			return
+		}
 	} else {
-		feed := db.FeedRow{ID: feedID, Conversation: session, At: now, Kind: "view", Ref: draft.CardID()}
+		if alloc, ok := st.(interface {
+			NextFeedCausal(context.Context, string) (int64, int64, error)
+		}); ok {
+			if seq, epoch, err := alloc.NextFeedCausal(ctx, session); err == nil {
+				feed.CausalSeq, feed.CausalEpoch = seq, epoch
+			} else {
+				h.Logf("Health draft card causal anchor: %v", err)
+				return
+			}
+		}
 		if err := st.CreateAssistantView(ctx, row, feed); err != nil {
 			h.Logf("Health draft card create: %v", err)
 			return
 		}
+		if feed.CausalSeq == 0 {
+			if lookup, ok := st.(interface {
+				FeedItem(context.Context, string) (*db.FeedRow, error)
+			}); ok {
+				if stored, err := lookup.FeedItem(ctx, feedID); err == nil && stored != nil {
+					feed = *stored
+				}
+			}
+		}
 	}
+	seen := feedwindow.NormalizeFeedItem(assistantwire.FeedItem{
+		ID: feed.ID, Conversation: session, At: row.CreatedAt, Kind: "view", Ref: draft.CardID(),
+		TurnID: assistantwire.FeedTurnID(feed.TurnID), AfterItemID: assistantwire.FeedAnchorItemID(feed.AfterItemID),
+		CausalSeq: feed.CausalSeq, CausalEpoch: feed.CausalEpoch,
+	})
 	h.ClaimCardShown(ctx, assistantwire.StrengthCard{
 		ID: draft.CardID(), Conversation: session, MachineID: machine, View: draft.View(),
-		Version: row.Version, FeedID: feedID, At: row.CreatedAt,
+		Version: row.Version, FeedID: seen.ID, At: row.CreatedAt,
+		TurnID: seen.TurnID, AfterItemID: seen.AfterItemID, CausalSeq: seen.CausalSeq, CausalEpoch: seen.CausalEpoch,
 	})
 }
 

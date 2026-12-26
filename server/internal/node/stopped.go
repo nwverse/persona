@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -32,7 +33,7 @@ func (n *Node) desktopSession(id string) bool {
 	if n.sessionScope != nil || !claudeDesktopOpens {
 		return false
 	}
-	x := readClaudeDesktopIndex(n.home)
+	x := desktop.ReadIndex(n.home)
 	_, named := x.Visible[id]
 	return named || len(x.Earlier[id]) > 0
 }

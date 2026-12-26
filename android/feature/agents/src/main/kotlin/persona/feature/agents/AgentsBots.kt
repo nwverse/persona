@@ -12,6 +12,7 @@ import androidx.navigation3.runtime.NavKey
 import java.time.Instant
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.onStart
@@ -72,23 +73,27 @@ internal fun AgentBotsSection.landCritical(latest: AgentBotsSection?): AgentBots
 internal val AgentsPageState.botsAnswer: Boolean
     get() = bots != null && (settings.query.isNotBlank() || settings.quick != AgentQuickFilter.All)
 
-/** The paired hubs' bots for the Agents list, and the section's fold: kept on this phone, forgotten with a search that made it. */
-internal class AgentBotsState(private val service: AgentBots, private val preferences: AgentsPreferences) {
-    /** The section's last taps: its fold, ahead of its save or for the search it was made in, with the page build that shows it; the chat opened. */
-    private data class Tap(val kept: Boolean? = null, val inSearch: String? = null, val epoch: Int = 0, val opened: SessionKey? = null)
-    private val tap = MutableStateFlow(Tap())
+/** The section's last taps: its fold, ahead of its save or for the search it was made in, with the page build that shows it; the chat opened. */
+internal data class AgentBotsTap(val kept: Boolean? = null, val inSearch: String? = null, val epoch: Int = 0, val opened: SessionKey? = null)
 
-    /** Adds the section to each page as it is built, and to the last one when only the bots change. The list never waits for them. */
-    fun joinTo(pages: Flow<AgentsPageState>): Flow<AgentsPageState> {
-        val inputs = combine<_, _, _, Triple<List<AgentBot>, Boolean, Tap>?>(service.bots, preferences.botsFolded, tap, ::Triple).onStart { emit(null) }
-        return combine(pages, inputs) { page, input ->
-            val (bots, kept, tapped) = input ?: return@combine page
-            val query = page.settings.query
-            // A search opens every section while it runs, as the list's own folds do.
-            val folded = if (query.isEmpty()) tapped.kept ?: kept else tapped.inSearch == query
-            page.withBots(bots, folded, tapped.opened).copy(tapEpoch = maxOf(page.tapEpoch, tapped.epoch))
-        }
-    }
+/** Current bots, disk-restore flag, and user taps combined into one emission for [AgentsViewModel]. */
+internal data class AgentBotsSnapshot(
+    val bots: List<AgentBot> = emptyList(),
+    val restored: Boolean = true,
+    val tap: AgentBotsTap = AgentBotsTap(),
+)
+
+/** The paired hubs' bots for the Agents list, and the section's fold: kept on this phone, forgotten with a search that made it. */
+internal class AgentBotsState(private val service: AgentBots) {
+    private val tap = MutableStateFlow(AgentBotsTap())
+
+    /** Live bot rows, disk-restore readiness, and section taps. StateFlows emit immediately without a blank placeholder frame. */
+    val snapshot: Flow<AgentBotsSnapshot> = combine(
+        if (service.bots is StateFlow) service.bots else service.bots.onStart { emit(emptyList()) },
+        if (service.restored is StateFlow) service.restored else service.restored.onStart { emit(true) },
+        tap,
+        ::AgentBotsSnapshot,
+    )
 
     fun fold(folded: Boolean, query: String, epoch: Int) = tap.update {
         if (query.isEmpty()) it.copy(kept = folded, epoch = epoch) else it.copy(inSearch = query.takeIf { folded }, epoch = epoch)

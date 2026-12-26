@@ -11,6 +11,7 @@ import { t } from "../../../i18n";
 import { NARROW, useMedia } from "../../../lib/viewport";
 import { reportBoundary } from "../../../lib/error-hook";
 import { isChunkError } from "../../PageBoundary";
+import { isOmittedBotHome, omitListedBotHomes } from "../../../lib/agent-bot";
 import { isBotmux } from "../../../lib/agent-filter";
 import { isExtensionPageGroupId, useActiveAgentsView, useAgentsSidebar } from "../../../lib/looks";
 import { useBotmuxHidden } from "../../../lib/agents-display";
@@ -65,6 +66,7 @@ import { buildDispatchedTasksModel, type DispatchedTaskItem } from "../../../lib
 import type { DerivedPopoverTarget } from "../../assistant/DerivedChatsPopover";
 import { POPOVER_POINTER_LEAVE_MS } from "../../assistant/usePopoverPointerLeave";
 import { AgentsAdd } from "../../agents/AgentsAdd";
+import { resolveBotLocateTarget, useSidebarBotHomes } from "../../agents/bot-homes";
 import { hasActiveDimensionFilters } from "../../../lib/agent-chatlist-filter";
 import { useAgentListFilters } from "../../../lib/agent-list-filters";
 import { indexDerivedByConversation } from "../../../lib/conversation-derived";
@@ -526,7 +528,12 @@ export function SidebarDerived({ route, onSearch: rawOnSearch, onNewAgent, onNav
   const needFullWork = primaryTab !== "chats" || hasDimFilter || Boolean(derivedPopover);
   const fullWorkTab = useFullAgentSessions(needFullWork, !hasDimFilter);
   const rawWorkSessions = fullWorkTab.loaded || fullWorkTab.sessions.length > 0 ? fullWorkTab.sessions : agentSessions;
-  const scopedWorkSessions = useScoped(rawWorkSessions);
+  const botHomeKeys = useSidebarBotHomes(true);
+  const scopedWorkSessionsRaw = useScoped(rawWorkSessions);
+  const scopedWorkSessions = useMemo(
+    () => omitListedBotHomes(scopedWorkSessionsRaw, botHomeKeys) as Session[],
+    [scopedWorkSessionsRaw, botHomeKeys],
+  );
   const dispatchedModel = useMemo(
     () => buildDispatchedTasksModel({ sessions: scopedWorkSessions, todos: scopedTodos }),
     [scopedWorkSessions, scopedTodos],
@@ -539,6 +546,7 @@ export function SidebarDerived({ route, onSearch: rawOnSearch, onNewAgent, onNav
     active,
     activeKey,
     routeIdentity: routePath(route),
+    resolveTarget: (req) => resolveBotLocateTarget(req, botHomeKeys),
     onStart: (req) => {
       if (req.key === "persona") return;
       if (req.key.startsWith("j:")) {
@@ -1250,7 +1258,11 @@ function PendingAgents({ route, reg, hover, go, onNewAgent, onNavigate, onShowAg
   const interactions = useScopedInteractions();
   const answered = useStore((s) => s.answered);
   const machines = useScopedMachines();
-  const rows = useMemo(() => sidebarPending(sessions, interactions, answered), [sessions, interactions, answered]);
+  const botHomeKeys = useSidebarBotHomes(true);
+  const rows = useMemo(() => sidebarPending(sessions, interactions, answered).filter((row) => {
+    const s = row.session ?? (row.to.name === "session" ? getSession(row.to.mid, row.to.sid) : undefined);
+    return !s || !isOmittedBotHome(s, botHomeKeys);
+  }), [sessions, interactions, answered, botHomeKeys]);
   const shellEntry = useShellEntry();
   const goShell = useGoShell(go, route);
   const [folded, toggle] = useFolded("work-pending", false, { all: false });

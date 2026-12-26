@@ -73,10 +73,7 @@ func (s *Service) entityMemorySection(ctx context.Context, machine, session, que
 }
 
 func (s *Service) entityMemorySectionWith(ctx context.Context, machine, session, query string, dedup *memrecall.TurnDedup) string {
-	if strings.TrimSpace(query) == "" {
-		return ""
-	}
-	if !s.canReadPersonalMemory(ctx, machine, session) {
+	if strings.TrimSpace(query) == "" || !s.canReadPersonalMemory(ctx, machine, session) {
 		return ""
 	}
 	f := s.assembleForConversation(ctx, session, memoryapp.RoleRecall)
@@ -92,18 +89,18 @@ func (s *Service) entityMemorySectionWith(ctx context.Context, machine, session,
 	if dedup == nil {
 		dedup = s.standingTurnDedup(ctx, machine, session, b)
 	}
-	if f.Scene.InSpace() {
-		b = s.sceneBatch(ctx, f.Scene, true, b)
-	}
-	recallLines := s.unifiedRecallForTurn(ctx, machine, session, query, f, dedup)
-	if !legacyOpen && len(recallLines) == 0 {
+	recall := s.unifiedRecallForTurn(ctx, machine, session, query, f, dedup)
+	if !legacyOpen && len(recall.Lines()) == 0 {
 		return ""
 	}
 	var visible []memoryExtensionEntry
-	if legacyOpen {
+	if legacyOpen && !recall.SuppressLegacy() {
+		if f.Scene.InSpace() {
+			b = s.sceneBatch(ctx, f.Scene, true, b)
+		}
 		visible = s.nonSensitiveExtensionEntries(ctx, session, b, f)
 	}
-	section, delivered := f.Scene.DynamicWithRecall(recallLines, visible, f.MemoryLang, limit, dedup, normalizeMemoryLine, func(e memoryExtensionEntry) string {
+	section, delivered := f.Scene.DynamicWithRecall(recall, visible, f.MemoryLang, limit, dedup, normalizeMemoryLine, func(e memoryExtensionEntry) string {
 		if !f.MemoryCheck {
 			return ""
 		}

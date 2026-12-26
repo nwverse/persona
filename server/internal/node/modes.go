@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -151,7 +152,11 @@ func (g gatewayPort) Endpoint(probe any, ownSettings, configDir, cwd, home strin
 	return endpoint
 }
 func (g gatewayPort) SettingsDefaultMode(args []string, cwd, configDir, home string) string {
-	return claudeSettingsDefaultMode(args, cwd, configDir, home)
+	return claude.SettingsDefaultMode(
+		claudeManagedSettingsFiles(),
+		[][]string{claudeManagedSettingsDirs, claudeLinuxManagedSettingsDirs},
+		args, cwd, configDir, home,
+	)
 }
 func (g gatewayPort) AgentType(launcher string) string { return launcherAgentType(launcher) }
 func (g gatewayPort) Getenv(key string) string         { return os.Getenv(key) }

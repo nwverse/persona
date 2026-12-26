@@ -1,5 +1,13 @@
 # Lessons: web UI and interactions
 
+## A browser download can be declined silently (#42118)
+
+- In Share as Image the same click on a download link returned normally both when the browser wrote a PNG and when it
+  declined the file. Report that the image is ready. Keep the PNG until the preview changes so a second click can
+  use the finished image immediately, even when rendering outlasted the first gesture.
+- Test with downloads denied as well as allowed. Decode the thumbnail and check its dimensions, then change a mask and
+  check that the old URL is gone. A mock that checks only that the renderer ran misses both failures.
+
 ## A task's plan says how it started, not what it does now (#40216)
 
 - A row from `GET /tasks` has no `view` and no Agents, but its `phase` says what the task is doing. A task keeps the
@@ -43,6 +51,7 @@
   the layout effect of what replaces them (`views/chat/virtual/row-swap.ts`).
 - A scroll written to keep a row in place is not the reader's. Whoever writes it also moves the baseline of the anchors,
   or the next layout takes it for reading on and gives it back.
+  What the reader scrolled just before, with no event yet to tell, has to move the anchors too, or it is given back.
 - "Did not have to move" and "could not be placed" are different answers. Only the second may fall back to the
   difference in height.
 

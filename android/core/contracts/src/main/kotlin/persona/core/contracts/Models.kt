@@ -996,6 +996,10 @@ data class Session(
     @SerialName("execution_machine_id") val executionMachineId: String? = null,
     /** Optional driver capability descriptor for this session's family; omitted by older hubs. */
     @SerialName("driver") val driver: DriverDescriptorWire? = null,
+    /** The Orca bot that owns this session, when the hub stamps it (#42034); null for every other session and older hubs. */
+    @SerialName("bot") val bot: SessionBot? = null,
+    /** The runtime explicitly marked this turn unread again, even if the phone saw it before. */
+    @SerialName("runtime_marked_unread") val runtimeMarkedUnread: Boolean = false,
     /** Read-only history returned by /info. Local to an open page, never a list row or a wire flag. */
     @Transient val unlisted: Boolean = false,
 ) {
@@ -2128,7 +2132,25 @@ object WorkflowSerializer : WireSerializer<Workflow>(Workflow.generatedSerialize
 object WorkflowAgentSerializer : WireSerializer<WorkflowAgent>(WorkflowAgent.generatedSerializer())
 object WorkflowPhaseStatsSerializer : WireSerializer<WorkflowPhaseStats>(WorkflowPhaseStats.generatedSerializer())
 object WorkflowToolSerializer : WireSerializer<WorkflowTool>(WorkflowTool.generatedSerializer())
-object SessionSerializer : WireSerializer<Session>(Session.generatedSerializer())
+/** The Orca bot that owns a session, when the hub stamps it (`Session.bot`, #42034). [home] marks the bot's open Home Chat. */
+@KeepGeneratedSerializer
+@Serializable(with = SessionBotSerializer::class)
+data class SessionBot(
+    val id: String = "",
+    val name: String = "",
+    val home: Boolean = false,
+)
+object SessionBotSerializer : WireSerializer<SessionBot>(SessionBot.generatedSerializer())
+object SessionSerializer : WireSerializer<Session>(Session.generatedSerializer()) {
+    override fun deserialize(decoder: kotlinx.serialization.encoding.Decoder): Session {
+        val session = super.deserialize(decoder)
+        val raw = session.bot ?: return session
+        val id = raw.id.trim()
+        val name = raw.name.trim()
+        val normalized = if (id.isEmpty() && name.isEmpty()) null else SessionBot(id = id, name = name, home = raw.home)
+        return if (normalized == raw) session else session.copy(bot = normalized)
+    }
+}
 object WorkStateSerializer : WireSerializer<WorkState>(WorkState.generatedSerializer())
 object WorkAgentSerializer : WireSerializer<WorkAgent>(WorkAgent.generatedSerializer())
 object ImagePayloadSerializer : WireSerializer<ImagePayload>(ImagePayload.generatedSerializer())

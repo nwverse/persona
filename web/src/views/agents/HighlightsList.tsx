@@ -2,6 +2,7 @@
 // Renders server-ranked needs_you / focused / recent_quiet groups reusing SessionRow, Section, NeedsCount, ShowMoreRow, and AgentRowMenu.
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { t } from "../../i18n";
+import { isOmittedBotHome } from "../../lib/agent-bot";
 import {
   cachedAgentsHighlights,
   fetchAgentsHighlights,
@@ -41,6 +42,7 @@ import { NeedsCount, ShowMoreRow } from "../SidebarSection";
 import { ListLoading } from "../../ui/ListError";
 import { spaceLabel } from "../../lib/space-name";
 import { useAgentSelection } from "../../lib/agent-selection-context";
+import { useSidebarBotHomes } from "./bot-homes";
 
 const REFRESH_THROTTLE_MS = 5_000;
 
@@ -292,7 +294,15 @@ export function HighlightsList({
     };
   }, [load]);
 
-  const rawGroups = data?.groups ?? [];
+  const botHomeKeys = useSidebarBotHomes(true);
+  const rawGroups = useMemo(() => {
+    const groups = data?.groups ?? [];
+    if (!botHomeKeys.size || !groups.length) return groups;
+    return groups.flatMap((g) => {
+      const items = g.items.filter((it) => !isOmittedBotHome(resolveHighlightSession(it, liveByMachine, summaries), botHomeKeys));
+      return items.length ? [{ ...g, items }] : [];
+    });
+  }, [data?.groups, botHomeKeys, liveByMachine, summaries]);
   const stabilizedGroups = useMemo(() => {
     if (engaged && lockedRef.current.length > 0) {
       return lockHighlightGroupsOrder(lockedRef.current, rawGroups);

@@ -2045,6 +2045,12 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     readingAnchor.current = { session: sessionKey, line, offset: contentTop - scrollTop, contentTop, block, readingQuestion };
     semanticAnchor.current = captureSemanticAnchor(row, readingAnchor.current, scrollTop);
   }, [sessionKey]);
+  // A scroll that keeps something in place is not the reader's: the anchors go on from here. A window takes them anew at
+  // every commit; rows drawn whole only when the browser tells of the scroll, and a window can take over before.
+  const moveView = useCallback((el: HTMLDivElement, top: number) => {
+    setScrollTop(el, top);
+    if (!virtualRef.current) captureReadingAnchor(el);
+  }, [captureReadingAnchor, setScrollTop]);
   const keepReadingRow = useCallback((el: HTMLDivElement, row: HTMLElement, saved: ReadingAnchor, viewTop: number, changes: readonly SizeChange[] = []) => {
     // Compare content coordinates so a scroll that precedes its browser event is kept. A windowed row's content top
     // comes from the virtualizer's slot cache: while rows are being measured the DOM transform can lag one commit
@@ -2405,7 +2411,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     if (l && (l.row instanceof Range ? l.row.startContainer : l.row).isConnected) {
       const off = l.row.getBoundingClientRect().top - viewTop - l.at;
       if (Math.abs(off) >= 0.5) {
-        setScrollTop(sc, sc.scrollTop + off);
+        moveView(sc, sc.scrollTop + off);
         holdLanding(1200);
       }
       return;
@@ -2417,7 +2423,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         scrollTop: sc.scrollTop, scrollHeight: height, clientHeight: sc.clientHeight,
         viewTop: sc.getBoundingClientRect().top, edgeAt: r.top, elTop: r.top,
       });
-      if (Math.abs(next.scrollTop - sc.scrollTop) >= 0.5) setScrollTop(sc, next.scrollTop);
+      if (Math.abs(next.scrollTop - sc.scrollTop) >= 0.5) moveView(sc, next.scrollTop);
       clearTimeout(a.quiet);
       a.quiet = window.setTimeout(() => {
         if (anchor.current === a) {
@@ -2437,11 +2443,11 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       const anchorNow = semanticAnchor.current;
       if (anchorNow?.sessionKey === sessionKey && restoreSemanticAnchor(sc, anchorNow, {
         offsetOfLine: (id) => virtualRef.current?.offsetOfLine(id),
-      }, (top) => setScrollTop(sc, top))) return;
+      }, (top) => moveView(sc, top))) return;
       const shift = shiftAbove(changes, viewTop);
-      if (shift) setScrollTop(sc, sc.scrollTop + shift);
+      if (shift) moveView(sc, sc.scrollTop + shift);
     }
-  }, [holdLanding, restoreReadingAnchor, setScrollTop, sessionKey]);
+  }, [holdLanding, moveView, restoreReadingAnchor, setScrollTop, sessionKey]);
   const [topOverlayEl, setTopOverlayEl] = useState<HTMLDivElement | null>(null);
   const autoEarlierCountRef = useRef(0);
   // When the reader last scrolled by hand (a wheel, a finger, a key): only that re-arms the automatic earlier pages
@@ -3973,7 +3979,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     const alignRow = (row: Element | Range, offset: number) => {
       const shift = row.getBoundingClientRect().top - el.getBoundingClientRect().top - offset;
       if (Math.abs(shift) < 0.5) return false;
-      setScrollTop(el, el.scrollTop + shift);
+      moveView(el, el.scrollTop + shift);
       return true;
     };
     const place = !opensAtMessage && kept.current.place;
@@ -4012,8 +4018,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         const rows = { offsetOfLine: (id: string) => virtualRef.current?.offsetOfLine(id) };
         // Known and not moved is where it belongs. The difference in height is for a row nobody can place.
         const known = anchorNow?.sessionKey === sessionKey && anchorContentTop(el, anchorNow, rows) !== undefined;
-        if (known) restoreSemanticAnchor(el, anchorNow, rows, (top) => setScrollTop(el, top));
-        else if (prepended && prevHistory) setScrollTop(el, el.scrollTop + height - prevHistory.height);
+        if (known) restoreSemanticAnchor(el, anchorNow, rows, (top) => moveView(el, top));
+        else if (prepended && prevHistory) moveView(el, el.scrollTop + height - prevHistory.height);
       } else if (historyRewritten) {
         stopGlide();
         follow(true);
@@ -4023,7 +4029,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     } else if (!readingAnchor.current || readingAnchor.current.session !== sessionKey) {
       captureReadingAnchor(el);
     }
-  }, [scrollEl, tr.items, assistant, assistantLines, collapsed, earlier.stretches, earlier.projectedLivePage, earlier.projectedOtherPage, earlier.hasMore, pending, shownPending.length, outbox, visibleOutbox.length, outgoing, replyPreview, streaming, streamEnded, lastLive, busySegment, lines, interactions.length, historyScope, historyNow, firstLiveSeq, hasStretches, sessionKey, tr.replaceEpoch, tr.reconcileEpoch, tr.anchored, follow, land, holdLanding, captureReadingAnchor, keepReadingRow, setScrollTop, stopGlide, clearKeptPlace, opensAtMessage, isPersistentAssistant, live.firstRead]);
+  }, [scrollEl, tr.items, assistant, assistantLines, collapsed, earlier.stretches, earlier.projectedLivePage, earlier.projectedOtherPage, earlier.hasMore, pending, shownPending.length, outbox, visibleOutbox.length, outgoing, replyPreview, streaming, streamEnded, lastLive, busySegment, lines, interactions.length, historyScope, historyNow, firstLiveSeq, hasStretches, sessionKey, tr.replaceEpoch, tr.reconcileEpoch, tr.anchored, follow, land, holdLanding, captureReadingAnchor, keepReadingRow, moveView, setScrollTop, stopGlide, clearKeptPlace, opensAtMessage, isPersistentAssistant, live.firstRead]);
 
   const handoffGroupState = useMemo(() => new Map<string, boolean>(), [mid, sid]);
   const linesNow = useRef(lines);
@@ -4937,12 +4943,6 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     const sc = scroller.current;
     if (sc) setScrollTop(sc, top);
   }, [setScrollTop]);
-  // The window put the reading line back at its offset: that scroll is nobody's movement.
-  const keepAnchorsHere = useCallback(() => {
-    const top = scroller.current?.scrollTop ?? 0, reading = readingAnchor.current;
-    if (semanticAnchor.current) semanticAnchor.current.scrollTop = top;
-    if (reading) reading.contentTop = reading.offset + top;
-  }, []);
   // Hand only the last bounded preview to the window. Its module owns the persistent fold-aware cache.
   const preview = useMemo(() => ({ sessionKey, widthBucket, heights: new Map<string, number>() }), [sessionKey, widthBucket]);
   // as cindy's: gone once every step is done or a later message of the user's started another turn
@@ -5927,7 +5927,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
                           ? readingAnchor.current : null}
                         onRowSizeChange={onVirtualRowSize}
                         scrollToOffset={scrollVirtualTo}
-                        onReadingPlaced={keepAnchorsHere}
+                        anchors={{ reading: readingAnchor, semantic: semanticAnchor }}
                         measurements={preview}
                         onRowsCommitted={captureVirtualAnchor}
                       />

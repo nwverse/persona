@@ -17,6 +17,7 @@ import androidx.compose.ui.test.getBoundsInRoot
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.isSelected
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -33,6 +34,7 @@ import java.time.ZoneOffset
 import java.time.temporal.ChronoUnit
 import kotlinx.coroutines.flow.MutableStateFlow
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -41,11 +43,13 @@ import org.robolectric.annotation.GraphicsMode
 import persona.core.navigation.ConversationKind
 import persona.core.contracts.Machine
 import persona.core.contracts.Session
+import persona.core.contracts.SessionBot
 import persona.core.contracts.api.AgentBotStatus
 import persona.core.contracts.generated.UIPlacementVisibility
 import persona.core.designsystem.AppStyle
 import persona.core.designsystem.LocalHomeChrome
 import persona.core.designsystem.PersonaTheme
+import persona.core.domain.sort.AgentListDisplay
 import persona.core.domain.sort.AgentQuickFilter
 import persona.core.moduleapi.LocalUIPlacementState
 import persona.core.moduleapi.SecondaryAction
@@ -236,5 +240,96 @@ class AgentsBotsUiTest {
         rule.onNodeWithText("Compare the sources").performClick()
         rule.waitForIdle()
         assertEquals(1, litRows())
+    }
+
+    @Test fun botHomeChatAppearsOnceWhenShownAndCarriesBotMarkWhenHidden() {
+        val botHome = Session(
+            "laptop", "chat-Research bot", title = "Research Home", state = "needs_you",
+            cwd = "/home/example/bots/research", repoRoot = "/home/example/bots/research", worktree = "/home/example/bots/research",
+            lastText = "unique-bot-needle", bot = SessionBot("b-research", "Research bot", home = true),
+        )
+        val botNonHome = Session(
+            "laptop", "side-bot", title = "Research Side", state = "working",
+            cwd = "/home/example/site", repoRoot = "/home/example/site", worktree = "/home/example/site",
+            bot = SessionBot("b-research", "Research bot", home = false),
+        )
+        val ordinary = Session(
+            "laptop", "login", title = "Fix the login form", state = "working",
+            cwd = "/home/example/site", repoRoot = "/home/example/site", worktree = "/home/example/site",
+        )
+        model = agentsModel(listOf(botHome, botNonHome, ordinary), listOf(Machine("laptop", "Laptop", online = true)), bots = service)
+        rule.setContent {
+            PersonaTheme(style = AppStyle.Glass, reduceMotion = true) {
+                CompositionLocalProvider(LocalHomeChrome provides agentsHomeChrome, LocalUIPlacementState provides placement,
+                    LocalDetailKey provides detail.value) {
+                    Box(Modifier.width(400.dp)) { AgentsScreen(model, navigator, AgentsMetadata(), clock = Clock.fixed(now, ZoneOffset.UTC)) }
+                }
+            }
+        }
+        rule.waitUntil(5_000) { model.page.value.loaded }
+        rule.waitForIdle()
+
+        // Section shown: Research Home and its empty folder are absent, count excludes it, non-home bot chat stays with Bot mark.
+        row("Research bot").assertIsDisplayed()
+        rule.onNodeWithText("Research Home").assertDoesNotExist()
+        rule.onNodeWithText("research").assertDoesNotExist()
+        rule.onNodeWithText("2 sessions").assertIsDisplayed()
+        rule.onNodeWithText("Research Side").assertIsDisplayed()
+        assertEquals(1, rule.onAllNodesWithText("Bot").fetchSemanticsNodes().size)
+
+        // Deep link / notification open of covered bot Home Chat lights ONLY the bot row even beside the separate Agents list.
+        rule.runOnIdle { detail.value = ChatRoute("laptop", "chat-Research bot") }
+        rule.waitForIdle()
+        rule.onNode(isSelected() and hasContentDescription("Research bot, ", substring = true)).assertExists()
+
+        // Search matching a word inside the bot's chat (not its name) keeps the chat reachable with its Bot mark.
+        rule.runOnIdle { model.query("unique-bot-needle") }
+        rule.waitForIdle()
+        rule.onNodeWithText("Research Home").assertIsDisplayed()
+        rule.onNodeWithText("Bot").assertIsDisplayed()
+
+        // Section hidden: Research Home returns with a Bot mark spoken by TalkBack.
+        rule.runOnIdle {
+            model.query("")
+            placement.value = agentPlacement(SecondaryAction.DirectoryBots, UIPlacementVisibility.Hidden)
+        }
+        rule.waitForIdle()
+        rule.onNodeWithText("Bots").assertDoesNotExist()
+        rule.onNodeWithText("3 sessions").assertIsDisplayed()
+        rule.onNodeWithText("Research Home").assertIsDisplayed()
+        val spokenRows = rule.onAllNodes(SemanticsMatcher("merged row speaks Research Home and Bot") { node ->
+            val texts = node.config.getOrNull(SemanticsProperties.Text).orEmpty().map { it.text }
+            "Research Home" in texts && "Bot" in texts
+        }).fetchSemanticsNodes()
+        assertTrue("TalkBack reads Bot on the merged row", spokenRows.isNotEmpty())
+    }
+
+    @Test fun botMarkShowsAcrossStylesAndRowLayouts() {
+        placement.value = agentPlacement(SecondaryAction.DirectoryBots, UIPlacementVisibility.Hidden)
+        val botHome = Session(
+            "laptop", "chat-mybot", title = "Daily Bot", state = "working",
+            cwd = "/home/example/site", repoRoot = "/home/example/site", worktree = "/home/example/site",
+            bot = SessionBot("b-mybot", "Daily Bot", home = true),
+        )
+        val style = mutableStateOf(AppStyle.Glass)
+        model = agentsModel(listOf(botHome), listOf(Machine("laptop", "Laptop", online = true)), bots = service)
+        rule.setContent {
+            PersonaTheme(style = style.value, reduceMotion = true) {
+                CompositionLocalProvider(LocalHomeChrome provides agentsHomeChrome, LocalUIPlacementState provides placement) {
+                    Box(Modifier.width(400.dp)) { AgentsScreen(model, navigator, AgentsMetadata(), clock = Clock.fixed(now, ZoneOffset.UTC)) }
+                }
+            }
+        }
+        rule.waitUntil(5_000) { model.page.value.loaded }
+        for (display in AgentListDisplay.entries) {
+            rule.runOnIdle { style.value = AppStyle.Glass; model.display(display) }
+            rule.waitForIdle()
+            rule.onNodeWithText("Bot").assertIsDisplayed()
+        }
+        for (look in listOf(AppStyle.Brief, AppStyle.Board)) {
+            rule.runOnIdle { style.value = look; model.display(AgentListDisplay.Avatar) }
+            rule.waitForIdle()
+            rule.onNodeWithText("Bot").assertIsDisplayed()
+        }
     }
 }

@@ -13,35 +13,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/extension/sandbox"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 )
-
-func TestDoctorCommandErrorsSpeakTerminalLanguage(t *testing.T) {
-	for _, tc := range []struct {
-		name   string
-		env    map[string]string
-		expect string
-	}{
-		{name: "English", env: map[string]string{"PERSONA_LANG": "en"}, expect: "node doctor does not accept positional arguments"},
-		{name: "Chinese", env: map[string]string{"PERSONA_LANG": "zh-Hans"}, expect: "node doctor 不接受位置参数"},
-		{name: "Japanese", env: map[string]string{"PERSONA_LANG": "ja"}, expect: "node doctorは位置引数を受け付けません"},
-		{name: "unknown falls back to English", env: map[string]string{"PERSONA_LANG": "fr"}, expect: "node doctor does not accept positional arguments"},
-		{name: "POSIX locale", env: map[string]string{"LANG": "en_US.UTF-8"}, expect: "node doctor does not accept positional arguments"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			for _, key := range i18n.TerminalEnv {
-				t.Setenv(key, "")
-			}
-			for key, value := range tc.env {
-				t.Setenv(key, value)
-			}
-			var out strings.Builder
-			_, err := DoctorCommand(context.Background(), []string{"extra"}, &out)
-			if err == nil || err.Error() != tc.expect {
-				t.Fatalf("error = %v, want %q", err, tc.expect)
-			}
-		})
-	}
-}
 
 func TestDoctorRPCLocaleIsOptIn(t *testing.T) {
 	e := newDoctorEnv(t)
@@ -126,9 +99,11 @@ func TestDoctorLegacyOutputGolden(t *testing.T) {
 		t.Run("JSON "+locale, func(t *testing.T) {
 			setDoctorTestTerminal(t, locale)
 			var out strings.Builder
-			failed, err := doctorCommand(context.Background(), []string{"--json"}, &out, func() (DoctorOptions, error) {
-				return legacyGoldenDoctorOptions(t), nil
-			})
+			failed, err := doctor.RunCommand(context.Background(), []string{"--json"}, &out, func() (DoctorOptions, error) {
+				opts := legacyGoldenDoctorOptions(t)
+				ensureDoctorPorts(&opts)
+				return opts, nil
+			}, preflightChild)
 			if !failed || err != nil {
 				t.Fatalf("failed %v, error %v", failed, err)
 			}
@@ -182,9 +157,11 @@ func TestDoctorCommandSpeaksEveryTerminalLanguage(t *testing.T) {
 		t.Run(tc.locale, func(t *testing.T) {
 			setDoctorTestTerminal(t, tc.locale)
 			var out strings.Builder
-			failed, err := doctorCommand(context.Background(), nil, &out, func() (DoctorOptions, error) {
-				return legacyGoldenDoctorOptions(t), nil
-			})
+			failed, err := doctor.RunCommand(context.Background(), nil, &out, func() (DoctorOptions, error) {
+				opts := legacyGoldenDoctorOptions(t)
+				ensureDoctorPorts(&opts)
+				return opts, nil
+			}, preflightChild)
 			if !failed || err != nil {
 				t.Fatalf("failed %v, error %v", failed, err)
 			}
@@ -217,7 +194,7 @@ func TestAgentSandboxReasonsSpeakDoctorLanguage(t *testing.T) {
 			probeReason := sandbox.NewStatusReason("extension-status.sandbox_no_bwrap", nil)
 			agentSandboxFakes(t, sandbox.Support{OS: "linux", Why: probeReason.Error(), Reason: probeReason})
 			n := agentNode(t, false)
-			if got := checkAgentSandboxIn(n.dir, tc.lang); !strings.Contains(got.Detail, probeReason.Text(tc.lang)) {
+			if got := doctor.CheckAgentSandbox(n.dir, tc.lang, agentSandboxOn, agentSandboxProbe, sandboxStatusPort); !strings.Contains(got.Detail, probeReason.Text(tc.lang)) {
 				t.Errorf("live probe reason is not localized: %+v; want %q", got, probeReason.Text(tc.lang))
 			}
 
@@ -227,7 +204,7 @@ func TestAgentSandboxReasonsSpeakDoctorLanguage(t *testing.T) {
 			if record.Reason == nil || record.Reason.Key != "node-doctor.sandbox_pane_start" {
 				t.Fatalf("new pane record has no structured reason: %+v", record)
 			}
-			got := checkAgentSandboxIn(n.dir, tc.lang)
+			got := doctor.CheckAgentSandbox(n.dir, tc.lang, agentSandboxOn, agentSandboxProbe, sandboxStatusPort)
 			if want := record.Reason.Text(tc.lang); !strings.Contains(got.Detail, want) {
 				t.Errorf("persisted reason is not localized: %+v; want %q", got, want)
 			}
@@ -243,7 +220,7 @@ func TestAgentSandboxLegacyReasonStaysVerbatim(t *testing.T) {
 	why := i18n.T(i18n.Default, "extension-status.sandbox_no_bwrap")
 	recordAgentSandbox(n.dir, paneStartWhere, sandbox.AgentStatus{State: sandbox.AgentSkipped, Why: why})
 	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja, i18n.Resolve("fr")} {
-		if got := checkAgentSandboxIn(n.dir, lang); !strings.Contains(got.Detail, why) {
+		if got := doctor.CheckAgentSandbox(n.dir, lang, agentSandboxOn, agentSandboxProbe, sandboxStatusPort); !strings.Contains(got.Detail, why) {
 			t.Errorf("%s changed legacy why %q: %+v", lang, why, got)
 		}
 	}
@@ -332,7 +309,7 @@ func TestAgentSandboxInnerReasonsSpeakDoctorLanguage(t *testing.T) {
 						t.Errorf("legacy codexInner = %q, persisted why = %q", got, record.Why)
 					}
 				}
-				got := checkAgentSandboxIn(dir, language.lang)
+				got := doctor.CheckAgentSandbox(dir, language.lang, agentSandboxOn, agentSandboxProbe, sandboxStatusPort)
 				if want := record.Reason.Text(language.lang); !strings.Contains(got.Detail, want) {
 					t.Errorf("doctor does not contain %q: %+v", want, got)
 				}

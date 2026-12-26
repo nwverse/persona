@@ -11,11 +11,11 @@ import (
 	"time"
 )
 
-// FindCacheMax is how many directories' lists are kept.
-const FindCacheMax = 16
+// findCacheMax is how many directories' lists are kept.
+const findCacheMax = 16
 
-// FindDefaultTTL is how long a directory's list is reused by default.
-var FindDefaultTTL = 10 * time.Second
+// findDefaultTTL is how long a directory's list is reused by default.
+const findDefaultTTL = 10 * time.Second
 
 // FindCache is the construction alias for findCache.
 type FindCache = findCache
@@ -39,7 +39,7 @@ type findCache struct {
 
 // NewFindCache constructs an empty cache with the default TTL.
 func NewFindCache() *FindCache {
-	return &findCache{m: map[string]*findEntry{}, TTL: FindDefaultTTL}
+	return &findCache{m: map[string]*findEntry{}, TTL: findDefaultTTL}
 }
 
 // Reset drops every entry.
@@ -97,10 +97,10 @@ func (e *findEntry) Wait(ctx context.Context) error {
 	}
 }
 
-// evictLocked drops the oldest completed lists beyond FindCacheMax; keep is the
+// evictLocked drops the oldest completed lists beyond findCacheMax; keep is the
 // entry just added. Caller holds mu.
 func (c *findCache) evictLocked(keep string) {
-	for len(c.m) > FindCacheMax {
+	for len(c.m) > findCacheMax {
 		oldest, oldestAt := "", time.Time{}
 		for k, e := range c.m {
 			if k == keep || e.Res == nil {

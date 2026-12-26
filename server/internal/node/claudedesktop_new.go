@@ -62,9 +62,9 @@ func desktopSeedEnv(env []string) []string {
 }
 
 // desktopKeepsSessions: the desktop app on this computer keeps Claude Code sessions (its index directory is there), so
-// it can take one. claudeDesktopDirs knows the native platform's data directories.
+// it can take one. desktop.DefaultDirs knows the native platform's data directories.
 func (n *Node) desktopKeepsSessions() bool {
-	return desktop.DesktopNewKeepsSessions(claudeDesktopOpens, claudeDesktopDirs(n.home))
+	return desktop.DesktopNewKeepsSessions(claudeDesktopOpens, desktop.DefaultDirs(n.home))
 }
 
 // withDesktopLauncher is list with the desktop app's launcher after it, on a computer whose app keeps sessions and
@@ -171,7 +171,7 @@ func (n *Node) desktopStartDir(dir string) (string, error) {
 
 // desktopScratchDir is the scratch folder beside the folder holding most app sessions' folders.
 func (n *Node) desktopScratchDir() string {
-	return desktop.DesktopNewScratchDir(n.home, readClaudeDesktopIndex(n.home).About)
+	return desktop.DesktopNewScratchDir(n.home, desktop.ReadIndex(n.home).About)
 }
 
 // desktopTitle names a new chat of the Codex App (codexapp_new.go).
@@ -207,7 +207,7 @@ func (d *desktopStartDeps) SeedSession(ctx context.Context, claude, dir, id, tit
 	return seedDesktopSession(ctx, claude, dir, id, title)
 }
 func (d *desktopStartDeps) OpenLink(ctx context.Context, link string) error {
-	return openDesktopLink(ctx, link)
+	return desktop.OpenLink(ctx, link)
 }
 func (d *desktopStartDeps) StampMode(path, mode string) error { return stampDesktopMode(path, mode) }
 func (d *desktopStartDeps) NoteModel(id, model, from string)  { d.n.noteModel(id, model, from) }

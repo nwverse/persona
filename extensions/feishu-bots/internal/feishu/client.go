@@ -615,6 +615,63 @@ func (c *Client) PollMeetingActivities(ctx context.Context, meetingID, pageToken
 	return out, next, ended, nil
 }
 
+// MeetingParticipant represents one participant returned by GET /open-apis/vc/v1/meetings/:meeting_id.
+type MeetingParticipant struct {
+	Name   string
+	OpenID string
+	IsBot  bool
+}
+
+type rawMeetingParticipant struct {
+	ID         json.RawMessage `json:"id"`
+	OpenID     string          `json:"open_id"`
+	UserName   string          `json:"user_name"`
+	Name       string          `json:"name"`
+	UserType   json.RawMessage `json:"user_type"`
+	SenderType json.RawMessage `json:"sender_type"`
+	IsBot      bool            `json:"is_bot"`
+}
+
+// GetMeetingParticipants fetches participants for meetingID from
+// GET /open-apis/vc/v1/meetings/<meeting_id>?with_participants=true&user_id_type=open_id
+// using c.call (tenant token, no 3xx redirects). It tolerates both nested
+// data.meeting.participants and top-level data.participants response layouts.
+func (c *Client) GetMeetingParticipants(ctx context.Context, meetingID string) ([]MeetingParticipant, error) {
+	mid := strings.TrimSpace(meetingID)
+	if mid == "" {
+		return nil, errors.New("feishu get_meeting_participants: meeting_id is required")
+	}
+	path := "/open-apis/vc/v1/meetings/" + url.PathEscape(mid) + "?with_participants=true&user_id_type=open_id"
+	var out struct {
+		Meeting *struct {
+			Participants []rawMeetingParticipant `json:"participants"`
+		} `json:"meeting"`
+		Participants []rawMeetingParticipant `json:"participants"`
+	}
+	if err := c.call(ctx, "get_meeting_participants", http.MethodGet, path, nil, &out); err != nil {
+		return nil, err
+	}
+	rawList := out.Participants
+	if out.Meeting != nil && len(out.Meeting.Participants) > 0 {
+		rawList = out.Meeting.Participants
+	}
+	participants := make([]MeetingParticipant, 0, len(rawList))
+	for _, p := range rawList {
+		name := firstNonEmptyStr(p.UserName, p.Name)
+		oid := firstNonEmptyStr(p.OpenID, extractRawOpenID(p.ID))
+		if name == "" && oid == "" {
+			continue
+		}
+		uType := strings.ToLower(firstNonEmptyStr(rawJSONString(p.SenderType), rawJSONString(p.UserType)))
+		participants = append(participants, MeetingParticipant{
+			Name:   name,
+			OpenID: oid,
+			IsBot:  p.IsBot || isBotSenderType(uType),
+		})
+	}
+	return participants, nil
+}
+
 // CalendarMeeting represents one upcoming Feishu VC meeting on the user's primary calendar.
 type CalendarMeeting struct {
 	EventID   string
@@ -766,8 +823,13 @@ func BuildMarkdownCard(title, template, markdown string, buttons ...CardButton) 
 		},
 		"body": map[string]any{"elements": elements},
 	}
-	b, _ := json.Marshal(card)
-	return string(b)
+	// Use an encoder with HTML escaping disabled so native Feishu Card 2.0
+	// mention tags (<at id=ou_xxx></at>) serialize verbatim rather than \u003cat...
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(card)
+	return strings.TrimSuffix(buf.String(), "\n")
 }
 
 // CardButton defines one callback button on a Card JSON 2.0 card.

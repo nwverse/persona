@@ -12,7 +12,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -91,30 +90,6 @@ func TestADesktopSessionWithStaleCopiesIsListedOnce(t *testing.T) {
 	writeDesktopCopy(t, third, "account", "org", other, other, false, nil, "", time.Hour)
 	writeDesktopCopy(t, third, "account2", "org", other, other, false, nil, "", time.Hour)
 
-	x := readClaudeDesktopIndex(home)
-	if !x.Listed(now) || x.Listed(last) || x.Listed(oldest) || !x.Listed(other) {
-		t.Fatalf("listed: now %v, last %v, oldest %v, other %v", x.Listed(now), x.Listed(last), x.Listed(oldest), x.Listed(other))
-	}
-	for t2, a := range x.About {
-		if a.Local == "local_"+local && t2 != now {
-			t.Errorf("the session's entry is read for %s too", t2)
-		}
-	}
-	if x.About[now].Local != "local_"+local {
-		t.Errorf("about = %+v", x.About[now])
-	}
-	for _, id := range []string{last, oldest} {
-		if got := x.Earlier[id]; len(got) != 1 || got[0] != (desktop.ClaudeDesktopNow{Transcript: now}) {
-			t.Errorf("earlier[%s] = %v", id, got)
-		}
-	}
-	if got := x.Before[now]; !slices.Equal(got, []string{last, oldest}) {
-		t.Errorf("before = %v, want the last one first", got)
-	}
-	if len(x.Before[other]) != 0 || len(x.Earlier[other]) != 0 {
-		t.Errorf("a session whose copies agree went on from %v", x.Before[other])
-	}
-
 	rows := listedRows(t, n)
 	for id, want := range map[string]bool{now: true, other: true, last: false, oldest: false} {
 		if _, ok := rows[id]; ok != want {
@@ -146,10 +121,6 @@ func TestADesktopSessionWithStaleCopiesIsListedOnce(t *testing.T) {
 	// Archived in the app: its newest copy says so; an older copy that names the same transcript still says otherwise.
 	writeDesktopCopy(t, first, "account4", "org", local, now, false, []string{oldest}, "", 40*time.Minute)
 	writeDesktopCopy(t, third, "account", "org", local, now, true, []string{oldest}, `,"lastAssistantCliSessionId":"`+last+`"`, 0)
-	x = readClaudeDesktopIndex(home)
-	if x.Listed(now) || !x.Hidden(now, nil) || !x.Hidden(last, nil) || !x.Hidden(oldest, nil) {
-		t.Fatalf("archived: listed %v, earlier %v", x.Listed(now), x.Earlier)
-	}
 	rows = listedRows(t, n)
 	for _, id := range []string{now, last, oldest} {
 		if _, ok := rows[id]; ok {
@@ -160,9 +131,6 @@ func TestADesktopSessionWithStaleCopiesIsListedOnce(t *testing.T) {
 		t.Error("archived: another session went too")
 	}
 }
-
-// A session's copies that disagree with no copy naming the other's transcript as an earlier one: the newest copy wins,
-// and the other's transcript is one the session ran before. In a loop no app writes, the newest wins too.
 
 // A claude of the app still running a transcript its session went on from folds into the session's row (#14394), live
 // as at rest, unless it waits on the user: its question or permission prompt stays reachable. A terminal's claude that
@@ -215,7 +183,3 @@ func TestALiveClaudeOnAnEarlierDesktopTranscriptFolds(t *testing.T) {
 		}
 	}
 }
-
-// foldDesktopEarlier leaves a session's earlier transcript as it is while the session is not listed through the one it
-// runs now, and never takes a row in a pane, one Persona is starting, an assistant conversation or a kept one; an
-// earlier transcript only archived sessions ran goes without one.
