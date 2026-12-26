@@ -899,7 +899,8 @@ async function lookAtCutTurn(rawId, mark, before) {
     const waited = startsOf(true), unsure = startsOf(undefined).filter(at => !(at < began));
     const settled = () => void (fresh || writePrivate(brainDirOf(rawId), CUT_TURN, "")); // the next companion settles fresh ones
     if (!waited.length && !unsure.length) return settled();
-    const commands = (await processes())?.commands; // null: it cannot be told here; undefined: not this time
+    // A remote project runs its conversations and their commands on another computer.
+    const commands = options.remoteAgent ? null : (await processes())?.commands; // null: it cannot be told here; undefined: not this time
     const services = startsOf(false, tasks.running.filter(task => task.command)); // another tool has no process of its own
     const left = cutTurnLeft(waited, unsure, services, commands && (commands[rawId.toLowerCase()] ?? []), commands?.[""]);
     if (!still()) return;
@@ -1013,7 +1014,7 @@ function withoutStaleWorking(rawId, native) {
 // kept. One that is being taken up is not such a one.
 function ownerlessAtWork(rawId, native = readConversationStates().get(rawId)) {
   const pid = toPersonaId(rawId);
-  if (!native || !nativeWorking(native) || staleWorkingAt.has(rawId) || readStaleWorking(rawId) || hasLiveWork(pid) || queuedTurns.has(pid) ||
+  if (options.remoteAgent || !native || !nativeWorking(native) || staleWorkingAt.has(rawId) || readStaleWorking(rawId) || hasLiveWork(pid) || queuedTurns.has(pid) ||
       archived.has(rawId) || acpOf(rawId)?.isSessionLoaded(rawId)) return;
   const writtenAt = work.activityAt(rawId, parseValidMs(native.last_modified_time), conversationDir(rawId));
   if (writtenAt > 0) return { id: rawId, steps: native.step_count ?? -1, waits: native.status === "CASCADE_RUN_STATUS_IDLE", writtenAt };

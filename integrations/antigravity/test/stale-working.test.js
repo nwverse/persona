@@ -52,6 +52,7 @@ async function setupSession(t, {
   snapshotExtra = {},
   runtimeOpts = {},
   triggerStale = 'cancel', // 'cancel' | 'released' | 'none'
+  features,
 } = {}) {
   const home = mkdtempSync(join(tmpdir(), 'agy-stale-working-'))
   const config = join(home, 'config')
@@ -85,7 +86,7 @@ async function setupSession(t, {
   writeFileSync(binary, `#!/bin/sh\nexec '${process.execPath}' '${FAKE}' '${home}' "$@"\n`)
   chmodSync(binary, 0o700)
 
-  const node = await startFakeNode(t)
+  const node = await startFakeNode(t, features && { features })
   const policyRoot = join(config, POLICY_DIR_NAME)
   const logsOut = []
   let runtime
@@ -102,18 +103,19 @@ async function setupSession(t, {
   startRuntime()
   t.after(async () => { await runtime?.stop(); db.close(); rmSync(home, { recursive: true, force: true }) })
   await node.ready
-  await until('initial inventory', () => node.last('runtime.sessions')?.sessions.some((s) => s.session_id === SESSION), SLOW)
+  const session = `${runtimeOpts.prefix ?? 'agy-'}${RAW}`
+  await until('initial inventory', () => node.last('runtime.sessions')?.sessions.some((s) => s.session_id === session), SLOW)
 
   const restart = async (extraOpts = {}) => {
     await runtime.stop()
     const before = node.all('runtime.sessions').length
     startRuntime(extraOpts)
-    await until('restarted inventory', () => node.all('runtime.sessions').length > before && node.last('runtime.sessions')?.sessions.some((s) => s.session_id === SESSION), SLOW)
+    await until('restarted inventory', () => node.all('runtime.sessions').length > before && node.last('runtime.sessions')?.sessions.some((s) => s.session_id === session), SLOW)
     return runtime
   }
 
   const calls = () => readFileSync(join(home, 'calls.jsonl'), 'utf8').split('\n').filter(Boolean).map(JSON.parse)
-  const row = () => node.last('runtime.sessions')?.sessions.find((s) => s.session_id === SESSION)
+  const row = () => node.last('runtime.sessions')?.sessions.find((s) => s.session_id === session)
 
   if (triggerStale === 'cancel') {
     await node.peer.call('session.send', { session_id: SESSION, text: 'Interrupt me' })
@@ -1218,6 +1220,26 @@ for (const [name, kept] of Object.entries({
     assert.equal(fx.row()?.turn_error, undefined)
   })
 }
+
+// The conversation and its commands run on another computer then. What runs here says nothing about them.
+test('nothing is taken for dead or gone in a remote project', async (t) => {
+  const remote = { remoteAgent: true, runtime: 'agy-remote', launcher: 'agy-remote', prefix: 'agyr-', ...deadOwner, deadLook, cutCommandMs: 40, staleNativeWorkingMs: 24 * 3600_000 }
+  let looks = 0
+  const processes = async () => { looks++; return { commands: {} } }
+  const fx = await setupSession(t, { triggerStale: 'none', summaryStatus: 'CASCADE_RUN_STATUS_IDLE', features: ['remote_agent'], runtimeOpts: { ...remote, processes } })
+  startsBackgroundCommand(fx)
+  nativeState(fx, 'IDLE', 7, { ago: 3600_000 })
+  await fx.restart()
+  await new Promise((ok) => setTimeout(ok, 5 * deadLook.betweenMs))
+  assert.equal(fx.row()?.status, 'working', 'nobody here can tell that it died')
+  writeFileSync(join(fx.brainDir, STALE_WORKING), 'p:999991:999992\n')
+  await fx.restart()
+  await until('its turn was cut, and its command may still run', () => fx.row()?.turn_error === cutCommandText.unknown, SLOW)
+  await new Promise((ok) => setTimeout(ok, 200))
+  assert.equal(fx.row()?.turn_error, cutCommandText.unknown)
+  assert.equal(fx.row().agy_pane_background?.length, 1, 'the row still lists the command')
+  assert.equal(looks, 0)
+})
 
 test('a service that a cut turn left stays on the list when the command is gone', async (t) => {
   const fx = await setupSession(t, { triggerStale: 'none', summaryStatus: 'CASCADE_RUN_STATUS_IDLE' })
