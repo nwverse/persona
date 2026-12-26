@@ -1925,9 +1925,10 @@ export function createQueuedInputs(agyDir: string, identity: SessionIdentity, op
       journal.dispatch(rawId, input, { ordinal, after, at });
       noteSend(rawId, input.text, input.images, at, running, input, input);
     },
-    /** Antigravity gave a message back. sent: when and where it went out, for one that did not come from the queue. */
-    giveBack(rawId: string, input: QueuedInput, sent: Dispatch, returned: "unread" | "unknown") {
-      const marker = { ...sent, ...input.dispatch, returned };
+    /** Antigravity gave a message back. sent: when and where it went out, for one that did not come from the queue (by). */
+    giveBack(rawId: string, input: QueuedInput, sent: Dispatch, by?: object) {
+      for (const send of lately) if (send.by === by) send.by = input; // sent again, it is still the same message
+      const marker = { ...sent, ...input.dispatch, returned: sent.returned };
       if (input.dispatch) journal.remark(rawId, new Map([[input, marker]]));
       else journal.dispatch(rawId, input, marker);
     },

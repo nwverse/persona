@@ -55,7 +55,7 @@ function stepStatusFailed(step) {
 // A person's Stop is acknowledged once agy took the cancel, not when the turn finishes: the app unlocks at once and the
 // next status push settles the row. Programmatic callers (agent_interrupt, session.close, recovery) keep the full wait.
 const INTERACTIVE_INTERRUPT_SETTLE_MS = 450;
-// How long after a cut the turn that was cut can still write or stream.
+// How long after a cut the turn that was cut can still write or stream. What comes later is the next one's.
 const AFTER_CUT_MS = 15_000;
 function createAgyRuntime(options={}) {
   const fileVersions = createFileVersions();
@@ -715,7 +715,7 @@ async function handlePermissionRequest(acp,params){const proc=acp.proc,rawId=par
     }
     if(!allowOnceOpt)return{outcome:{outcome:"cancelled"}};
     const baseCwd=sessionCwds.get(rawId)||home,cmdCwd=permissionCommandCwd(tc,baseCwd)||baseCwd,askInput={...toolInput,command:Buffer.byteLength(rawCmd,"utf8")<=4*1024*1024?rawCmd:""},ac=new AbortController;
-    let asks=permissionAsks.get(rawId);asks||permissionAsks.set(rawId,asks=new Map),asks.set(ac,acp);markAsked(rawId);
+    let asks=permissionAsks.get(rawId);asks||permissionAsks.set(rawId,asks=new Map),asks.set(ac,acp);noteWork(turn);
     let res;
     try{res=await askPermissionAnswer(rawId,turn||autonomousTurns.get(pid),{id:interactionId(runtimeId,pid,"permission",tc.toolCallId||String(Date.now())),kind:"permission",session_id:pid,cwd:cmdCwd,tool_name:"Bash",tool_input:askInput,summary:summaryOf("Bash",askInput),permission_mode:"default",enforce_readonly:!0},ac.signal)}catch(err){if(ac.signal.aborted)return{outcome:{outcome:"cancelled"}};throw err}finally{asks.delete(ac),asks.size===0&&permissionAsks.get(rawId)===asks&&permissionAsks.delete(rawId);if(!permissionAsks.get(rawId)?.size&&turn)markForeground(rawId,pid,turn);const wake=autonomousTurns.get(pid);wake&&(wake.lastUpdate=Date.now()),want&&setImmediate(()=>{maybeExit()})}
     if(res?.unavailable)throw new Error(res.error_code==="runtime_conflict"?"Persona is updating the Antigravity runtime and could not complete the approval request. Try the command again shortly.":"Persona's node or hub connection was interrupted before the approval request completed. Try the command again after it reconnects.");
@@ -739,7 +739,7 @@ async function handlePermissionRequest(acp,params){const proc=acp.proc,rawId=par
   // and a follow-up firing at night stalled until it expired (#31736). Same verified Persona MCP envelope as Inbox.
   if(isAsst&&!isInbox&&!isGuest&&!isPlan&&!gateWrite&&effectiveModeOf(rawId)!=="plan"&&isInboxPersonaMcpAllowed({toolName,rawToolCall:tc}))return allowOnceOpt?{outcome:{outcome:"selected",optionId:allowOnceOpt.optionId}}:{outcome:{outcome:"cancelled"}};
   if ((gateWrite && (writeProfile.key==="blocked" || writeProfile.sandbox && writeProfile.key!==acp.writeProfile?.key || !rt.ready || !rt.nodeHas("assistant_write_boundary"))) || (isInbox && isCommandTool && !rt.ready)) return { outcome: { outcome: "cancelled" } };
-  if(!isPlan&&shouldBypassPermission(rawId)&&!gateWrite&&!(gateBash&&(isInbox||assistantCommandGate)))return bypassOpt?{outcome:{outcome:"selected",optionId:bypassOpt.optionId}}:{outcome:{outcome:"cancelled"}};if(isRestricted&&!allowOnceOpt)return{outcome:{outcome:"cancelled"}};const gateCmd=isAsst&&isBash||isInbox&&isCommandTool||gateWrite&&isCommandTool;let askInput=writePath===void 0?toolInput:writePath?{...toolInput,file_path:writePath,.../notebook/i.test(rawToolName)?{notebook_path:writePath}:{}}:{file_path:""};if(gateCmd)askInput={...toolInput,command:Buffer.byteLength(rawCmd,"utf8")<=4*1024*1024?rawCmd:""};const askToolName=isInbox&&isCommandTool&&rawCmd||gateWrite&&isCommandTool?"Bash":gateWrite&&writePath!==void 0&&isPlan?"Write":toolName,baseCwd=sessionCwds.get(rawId)||home,cmdCwd=gateCmd||gateWrite?permissionCommandCwd(tc,baseCwd)||(gateWrite?baseCwd:""):"",ac=new AbortController;let asks=permissionAsks.get(rawId);asks||permissionAsks.set(rawId,asks=new Map),asks.set(ac,acp);markAsked(rawId);let res;try{res=await askPermissionAnswer(rawId,turn||autonomousTurns.get(pid),{id:interactionId(runtimeId,pid,isPlan?"plan":"permission",tc.toolCallId||String(Date.now())),kind:isPlan?"plan":"permission",session_id:pid,...cmdCwd?{cwd:cmdCwd}:{},tool_name:askToolName,tool_input:askInput,...isPlan?{plan}:{},summary:summaryOf(askToolName,toolInput),...!isPlan&&alwaysLabel?{always_label:alwaysLabel}:{},...(gateBash&&!isInbox||gateWrite)?{permission_mode:effectiveModeOf(rawId)}:{}},ac.signal)}catch(err){if(ac.signal.aborted)return{outcome:{outcome:"cancelled"}};throw err}finally{asks.delete(ac),asks.size===0&&permissionAsks.get(rawId)===asks&&permissionAsks.delete(rawId);if(!permissionAsks.get(rawId)?.size&&turn)markForeground(rawId,pid,turn);const wake=autonomousTurns.get(pid);wake&&(wake.lastUpdate=Date.now()),want&&setImmediate(()=>{maybeExit()})}if(isPlan&&res&&!res.dismiss)res={...res,allow:res.approve===!0||res.allow===!0};if(res?.unavailable)throw new Error(res.error_code==="runtime_conflict"?"Persona is updating the Antigravity runtime and could not complete the approval request. Try the command again shortly.":"Persona's node or hub connection was interrupted before the approval request completed. Try the command again after it reconnects.");if(!res||res.dismiss||typeof res.allow!="boolean")return{outcome:{outcome:"cancelled"}};if(stopped||acp.proc!==proc||turn?.cancelled||detached()||cancelling.has(rawId)||archived.has(rawId))return{outcome:{outcome:"cancelled"}};
+  if(!isPlan&&shouldBypassPermission(rawId)&&!gateWrite&&!(gateBash&&(isInbox||assistantCommandGate)))return bypassOpt?{outcome:{outcome:"selected",optionId:bypassOpt.optionId}}:{outcome:{outcome:"cancelled"}};if(isRestricted&&!allowOnceOpt)return{outcome:{outcome:"cancelled"}};const gateCmd=isAsst&&isBash||isInbox&&isCommandTool||gateWrite&&isCommandTool;let askInput=writePath===void 0?toolInput:writePath?{...toolInput,file_path:writePath,.../notebook/i.test(rawToolName)?{notebook_path:writePath}:{}}:{file_path:""};if(gateCmd)askInput={...toolInput,command:Buffer.byteLength(rawCmd,"utf8")<=4*1024*1024?rawCmd:""};const askToolName=isInbox&&isCommandTool&&rawCmd||gateWrite&&isCommandTool?"Bash":gateWrite&&writePath!==void 0&&isPlan?"Write":toolName,baseCwd=sessionCwds.get(rawId)||home,cmdCwd=gateCmd||gateWrite?permissionCommandCwd(tc,baseCwd)||(gateWrite?baseCwd:""):"",ac=new AbortController;let asks=permissionAsks.get(rawId);asks||permissionAsks.set(rawId,asks=new Map),asks.set(ac,acp);noteWork(turn);let res;try{res=await askPermissionAnswer(rawId,turn||autonomousTurns.get(pid),{id:interactionId(runtimeId,pid,isPlan?"plan":"permission",tc.toolCallId||String(Date.now())),kind:isPlan?"plan":"permission",session_id:pid,...cmdCwd?{cwd:cmdCwd}:{},tool_name:askToolName,tool_input:askInput,...isPlan?{plan}:{},summary:summaryOf(askToolName,toolInput),...!isPlan&&alwaysLabel?{always_label:alwaysLabel}:{},...(gateBash&&!isInbox||gateWrite)?{permission_mode:effectiveModeOf(rawId)}:{}},ac.signal)}catch(err){if(ac.signal.aborted)return{outcome:{outcome:"cancelled"}};throw err}finally{asks.delete(ac),asks.size===0&&permissionAsks.get(rawId)===asks&&permissionAsks.delete(rawId);if(!permissionAsks.get(rawId)?.size&&turn)markForeground(rawId,pid,turn);const wake=autonomousTurns.get(pid);wake&&(wake.lastUpdate=Date.now()),want&&setImmediate(()=>{maybeExit()})}if(isPlan&&res&&!res.dismiss)res={...res,allow:res.approve===!0||res.allow===!0};if(res?.unavailable)throw new Error(res.error_code==="runtime_conflict"?"Persona is updating the Antigravity runtime and could not complete the approval request. Try the command again shortly.":"Persona's node or hub connection was interrupted before the approval request completed. Try the command again after it reconnects.");if(!res||res.dismiss||typeof res.allow!="boolean")return{outcome:{outcome:"cancelled"}};if(stopped||acp.proc!==proc||turn?.cancelled||detached()||cancelling.has(rawId)||archived.has(rawId))return{outcome:{outcome:"cancelled"}};
   if (gateWrite && !res.allow && res.reason === "write_boundary") {
     recordGateRuleDenial(turn || autonomousTurns.get(pid), res.message);
     return { outcome: { outcome: "cancelled" } };
@@ -764,7 +764,7 @@ async function handlePermissionRequest(acp,params){const proc=acp.proc,rawId=par
     live.hasNonOwnerRefusal ||= readonlyDenial || !!res.answered_by;
   }
   return chosen ? {outcome:{outcome:"selected",optionId:chosen.optionId}} : {outcome:{outcome:"cancelled"}};
-}async function handleElicitationRequest(acp,params){const proc=acp.proc,rawId=params?.sessionId,pid=toPersonaId(rawId),turn=promptTurns.get(pid);turn&&(turn.toolActivity=!0);if(acp?.inbox||isInboxSession(rawId)||acp?.guest||isGuestSession(rawId))return{action:"cancel"};const detached=()=>!!(turn?.pendingDetach||autonomousTurns.get(pid)?.pendingDetach);if(stopped||!proc||turn?.cancelled||detached()||cancelling.has(rawId)||archived.has(rawId))return{action:"cancel"};const mapped=mapElicitationRequest(params);if(!mapped)return{action:"cancel"};const toolCallId=typeof params?.toolCallId=="string"?params.toolCallId.trim():"",ac=new AbortController;let asks=permissionAsks.get(rawId);asks||permissionAsks.set(rawId,asks=new Map),asks.set(ac,acp);markAsked(rawId);let res;try{res=await rt.ask({id:interactionId(runtimeId,pid,mapped.mode==="url"?"elicitation":"question",mapped.elicitationId||toolCallId||newToken()),kind:mapped.mode==="url"?"elicitation":"question",session_id:pid,tool_name:"AskUserQuestion",...toolCallId?{tool_use_id:toolCallId}:{},...mapped.mode==="url"?{elicitation:{mode:"url",url:mapped.url,message:mapped.message,elicitation_id:mapped.elicitationId}}:{questions:mapped.questions},can_cancel:!0},{signal:ac.signal})}catch(err){if(ac.signal.aborted)return{action:"cancel"};throw err}finally{asks.delete(ac),asks.size===0&&permissionAsks.get(rawId)===asks&&permissionAsks.delete(rawId);if(!permissionAsks.get(rawId)?.size&&turn)markForeground(rawId,pid,turn);const wake=autonomousTurns.get(pid);wake&&(wake.lastUpdate=Date.now()),want&&setImmediate(()=>{maybeExit()})}return stopped||acp.proc!==proc||turn?.cancelled||detached()||cancelling.has(rawId)||archived.has(rawId)?{action:"cancel"}:mapElicitationAnswer(mapped,res)}function withdrawPermissionAsks(rawId,why,onlyAcp){const asks=permissionAsks.get(rawId);if(!asks)return;const matching=onlyAcp?[...asks].filter(([,owner])=>owner===onlyAcp).map(([ac])=>ac):[...asks.keys()];if(matching.length){for(const ac of matching)asks.delete(ac);asks.size===0&&permissionAsks.get(rawId)===asks&&permissionAsks.delete(rawId);for(const ac of matching)ac.abort(new Error(why))}}function readCacheMetadataAt(agyDir){const convs=fileVersions.text(join(agyDir,"cache","conversation_metadata.json"),text=>{try{return JSON.parse(text)?.conversations||{}}catch{return{}}}),cwdByConv=fileVersions.text(join(agyDir,"cache","last_conversations.json"),text=>{const out={};try{for(const[dir,cid]of Object.entries(JSON.parse(text)||{}))typeof cid=="string"&&!out[cid]&&(out[cid]=dir)}catch{}return out});return{convs,cwdByConv}}const personaSessionStore=createSessionStateStore(agyDir,{runtime:runtimeId,launcher:launcherName,prefix}),personaSessions=new Map,checkedPersonaSessions=new Set,drivenSessions=new Map;
+}async function handleElicitationRequest(acp,params){const proc=acp.proc,rawId=params?.sessionId,pid=toPersonaId(rawId),turn=promptTurns.get(pid);turn&&(turn.toolActivity=!0);if(acp?.inbox||isInboxSession(rawId)||acp?.guest||isGuestSession(rawId))return{action:"cancel"};const detached=()=>!!(turn?.pendingDetach||autonomousTurns.get(pid)?.pendingDetach);if(stopped||!proc||turn?.cancelled||detached()||cancelling.has(rawId)||archived.has(rawId))return{action:"cancel"};const mapped=mapElicitationRequest(params);if(!mapped)return{action:"cancel"};const toolCallId=typeof params?.toolCallId=="string"?params.toolCallId.trim():"",ac=new AbortController;let asks=permissionAsks.get(rawId);asks||permissionAsks.set(rawId,asks=new Map),asks.set(ac,acp);noteWork(turn);let res;try{res=await rt.ask({id:interactionId(runtimeId,pid,mapped.mode==="url"?"elicitation":"question",mapped.elicitationId||toolCallId||newToken()),kind:mapped.mode==="url"?"elicitation":"question",session_id:pid,tool_name:"AskUserQuestion",...toolCallId?{tool_use_id:toolCallId}:{},...mapped.mode==="url"?{elicitation:{mode:"url",url:mapped.url,message:mapped.message,elicitation_id:mapped.elicitationId}}:{questions:mapped.questions},can_cancel:!0},{signal:ac.signal})}catch(err){if(ac.signal.aborted)return{action:"cancel"};throw err}finally{asks.delete(ac),asks.size===0&&permissionAsks.get(rawId)===asks&&permissionAsks.delete(rawId);if(!permissionAsks.get(rawId)?.size&&turn)markForeground(rawId,pid,turn);const wake=autonomousTurns.get(pid);wake&&(wake.lastUpdate=Date.now()),want&&setImmediate(()=>{maybeExit()})}return stopped||acp.proc!==proc||turn?.cancelled||detached()||cancelling.has(rawId)||archived.has(rawId)?{action:"cancel"}:mapElicitationAnswer(mapped,res)}function withdrawPermissionAsks(rawId,why,onlyAcp){const asks=permissionAsks.get(rawId);if(!asks)return;const matching=onlyAcp?[...asks].filter(([,owner])=>owner===onlyAcp).map(([ac])=>ac):[...asks.keys()];if(matching.length){for(const ac of matching)asks.delete(ac);asks.size===0&&permissionAsks.get(rawId)===asks&&permissionAsks.delete(rawId);for(const ac of matching)ac.abort(new Error(why))}}function readCacheMetadataAt(agyDir){const convs=fileVersions.text(join(agyDir,"cache","conversation_metadata.json"),text=>{try{return JSON.parse(text)?.conversations||{}}catch{return{}}}),cwdByConv=fileVersions.text(join(agyDir,"cache","last_conversations.json"),text=>{const out={};try{for(const[dir,cid]of Object.entries(JSON.parse(text)||{}))typeof cid=="string"&&!out[cid]&&(out[cid]=dir)}catch{}return out});return{convs,cwdByConv}}const personaSessionStore=createSessionStateStore(agyDir,{runtime:runtimeId,launcher:launcherName,prefix}),personaSessions=new Map,checkedPersonaSessions=new Set,drivenSessions=new Map;
 // A model or effort change made while the conversation replies (#38181): pendingModels.
 const pendingModels=createPendingModels({read:rawId=>readFileSync(join(brainDirOf(rawId),PENDING_MODEL),"utf8"),write:(rawId,text)=>{writePrivate(brainDirOf(rawId),PENDING_MODEL,text)}}),pendingApplying=new Map,APPLY_PENDING=Symbol("pending model"),pendingCheckMs=options.pendingModelCheckMs??2e3;let pendingTimer;
 function restorePersonaSession(rawId){if(checkedPersonaSessions.has(rawId))return personaSessions.get(rawId);checkedPersonaSessions.add(rawId);pendingModels.load(rawId),pendingModels.waiting(rawId)&&schedulePendingCheck();restorePersonaDriven(rawId);restorePersonaTitle(rawId);restoreQueue(rawId);const saved=personaSessionStore.read(rawId);if(saved)personaSessions.set(rawId,saved),createdAt.set(rawId,saved.created_at),sessionCwds.set(rawId,saved.cwd),saved.assistant&&assistants.add(toPersonaId(rawId)),saved.enforce_readonly===!0&&readonlySessions.add(rawId),saved.origin===INBOX_ORIGIN&&inboxSessions.set(rawId,{policy:normalizeInboxPolicy(saved.inbox_policy,agyDir,home),rawPolicy:saved.inbox_policy,settingsPath:""}),saved.guest_policy&&(()=>{try{guestSessions.set(rawId,{policy:normalizeGuestPolicy(saved.guest_policy),rawPolicy:saved.guest_policy,settingsPath:""})}catch{}})(),saved.closed&&archived.add(rawId),saved.deferred&&saved.awaiting_first_message&&deferredStarts.set(rawId,!0),saved.title&&!manualTitles.has(rawId)&&sessionTitles.set(rawId,saved.title),saved.title_manual&&saved.title&&manualTitles.add(rawId),saved.model&&sessionModels.set(rawId,saved.model),saved.explicit_model&&explicitModels.set(rawId,saved.explicit_model),saved.mode_info&&sessionModes.set(rawId,{...saved.mode_info,nativeMode:void 0,applyingAuto:!1});return reconcileStaleOwner(rawId),saved}function persistPersonaSession(rawId,changes={}){const prior=personaSessions.get(rawId);if(!prior)return;const state={...prior,assistant:prior.assistant||isAssistant(rawId),model:sessionModels.get(rawId),explicit_model:explicitModels.get(rawId),mode_info:sessionModes.get(rawId),title:sessionTitles.get(rawId),title_manual:manualTitles.has(rawId)||void 0,deferred:deferredStarts.has(rawId),...changes};personaSessionStore.write(rawId,state),personaSessions.set(rawId,state)}function policyHash(policy){return createHash("sha256").update(policy).digest("hex")}function rememberPersonaSession(rawId,cwd,acp,overrides={}){const spec=acp.channelSpec,inbox=!!(acp.inbox||isInboxSession(rawId)),inboxRaw=inboxSessions.get(rawId)?.rawPolicy,guest=!!(acp.guest||isGuestSession(rawId)),guestRaw=guestSessions.get(rawId)?.rawPolicy,ro=!!(acp.enforceReadonly||isReadonlySession(rawId)),base={created_at:createdAt.get(rawId),cwd,assistant:acp.isAsst,awaiting_first_message:!0,supervision_policy:policyHash(readPolicy(policyRoot,rawId)),channel:{id:spec.id,auth_mode:spec.authMode,rev:spec.rev},...ro?{enforce_readonly:!0}:{},...inbox?{origin:INBOX_ORIGIN,...inboxRaw?{inbox_policy:inboxRaw}:{}}:{},...guest&&guestRaw?{guest_policy:guestRaw}:{},...overrides},state={...base,assistant:base.assistant||isAssistant(rawId),model:sessionModels.get(rawId),explicit_model:explicitModels.get(rawId),mode_info:sessionModes.get(rawId),title:sessionTitles.get(rawId),title_manual:manualTitles.has(rawId)||void 0,deferred:deferredStarts.has(rawId)};personaSessionStore.write(rawId,state),personaSessions.set(rawId,state),checkedPersonaSessions.add(rawId)}
@@ -1796,6 +1796,7 @@ function backgroundTasks(rawId,steps,now=Date.now()){let tasks=backgroundCache.g
       input, recovered: true, queueText: input.text, images: input.images,
       params: { session_id: pid, text: input.text, images: input.images, client_msg_id: input.clientMsgId, ...(input.onceId ? { once_id: input.onceId } : {}) },
     })));
+    markBehind(pid);
   }
 
   function checkQueue(rawId) {
@@ -1960,12 +1961,18 @@ function backgroundTasks(rawId,steps,now=Date.now()){let tasks=backgroundCache.g
   const sendable = entry => !entry.input?.dispatch || returned(entry) === "unread";
   const reviewIndexes = queue => queue.flatMap((entry, i) => sendable(entry) ? [] : [i]);
   const queueHead = pid => queuedTurns.get(pid)?.find(sendable);
-  const markAsked = rawId => { const turn = promptTurns.get(toPersonaId(rawId)); if (turn) turn.askedOwner = true; };
+  // A turn showed a sign of work. Soon after a cut it can still be the work of the turn that was cut.
+  const noteWork = turn => { if (turn?.written) turn.worked = Date.now() < turn.sureAt ? turn.worked ?? "maybe" : "sure"; };
   // A message came back, and nobody can say whether it was read. What waited behind it stays until the user moves on.
-  const heldBack = (pid, entry) => {
-    const queue = queuedTurns.get(pid) ?? [], doubt = queue.findIndex(each => returned(each) === "unknown");
-    return doubt >= 0 && doubt < queue.indexOf(entry) && !!(entry.recovered || entry.behind);
-  };
+  const inDoubt = pid => queuedTurns.get(pid)?.some(entry => returned(entry) === "unknown");
+  const heldBack = (pid, entry) => entry?.behind && inDoubt(pid);
+  function markBehind(pid, asked) {
+    let doubt;
+    for (const entry of queuedTurns.get(pid) ?? []) {
+      if (doubt && entry !== asked) entry.behind = true;
+      doubt ||= returned(entry) === "unknown";
+    }
+  }
   function shiftQueue(pid, entry) {
     const queue = queuedTurns.get(pid);
     const index = queue?.indexOf(entry) ?? -1;
@@ -1982,6 +1989,7 @@ function backgroundTasks(rawId,steps,now=Date.now()){let tasks=backgroundCache.g
   }
   // Only what a person sent has an id. An input that left the journal is in Antigravity's record.
   const canReturn = (rawId, entry) => !entry.pin && (entry.input ? queuedInputs.contains(rawId, entry.input) : !!entry.params.client_msg_id);
+  const recordedInputs = (turn, steps) => steps.filter(step => step.step_index > turn.exportedBaseMax && explicitInput(step));
   const summaryUnreadable = acp => profileIdOf(acp?.channelSpec?.id) ? profileSummaryFailures.has(acp.channelSpec.id) : summaryReadFailure.count > 0;
   // Antigravity answered a turn's request as cancelled although the user did not press Stop: Send now cut the turn for
   // another message (turn.cutFor), or Antigravity was still winding an earlier cut down. The messages of the turn that it
@@ -1989,54 +1997,52 @@ function backgroundTasks(rawId,steps,now=Date.now()){let tasks=backgroundCache.g
   // nobody can say, goes back unconfirmed.
   async function giveBackUntaken(rawId, pid, runner, turn) {
     const sent = turn.sent ?? [], messages = sent.map(({ params }) => ({ id: params.client_msg_id, text: params.text || "" }));
-    const deadline = workClock() + (turn.cancelUnconfirmed ? 0 : interruptSettleMs), { unrecorded: before, afterCut } = runner;
-    const live = !!(turn.askedOwner || turn.pendingThought || turn.activeThoughtStep || promptWork(turn, []) ||
-      turn.liveSteps.some(step => !explicitInput(step)));
-    // A step of the model that was written after the first message went out.
-    const answers = step => step.type === "PLANNER_RESPONSE" && step.step_index > turn.exportedBaseMax && atOrAfter(Date.parse(step.created_at), sent[0].writtenAt);
-    let taken = [], quiet = "", since = 0;
+    if (!sent.length) return;
+    const deadline = workClock() + (turn.cancelUnconfirmed ? 0 : interruptSettleMs), { before } = runner;
+    let taken, back, quiet = "", since = 0;
     turn.cancelDeadline = Infinity; // the cancel is answered: what is awaited here is the record
     for (;;) {
       if (stopped || turn.discardPending || archived.has(rawId) || rewinding.has(pid)) return;
       const { steps, branch } = readTurnExport(rawId).exported, now = workClock(), last = maxStepIndex(steps);
       const alive = runner.acp?.proc && !runner.acp.closed, known = turn.exportedBaseMax !== undefined && branch === turn.exportBranch;
-      const recorded = known ? steps.filter(step => step.step_index > turn.exportedBaseMax && explicitInput(step)) : [];
+      const recorded = known ? recordedInputs(turn, steps) : [];
       const seen = alive && known && !summaryUnreadable(runner.acp) && !isNativeBusy(rawId) &&
         !(nativeStateOf(rawId)?.step_count > last + 1) ? `${steps.length}:${last}` : "";
       if (seen !== quiet) { quiet = seen; since = now; }
-      const settled = !!quiet && now - since >= handBackSettleMs;
-      const inRecord = takenMessages(messages, recorded, { before });
-      turn.unrecorded = messages.filter((_, i) => inRecord[i] !== "read");
-      taken = takenMessages(messages, recorded, { before, work: live || steps.some(answers), afterCut, settled });
-      if (settled || !alive || now >= deadline || !taken.some((each, i) => each !== "read" && canReturn(rawId, sent[i]))) break;
+      const settled = quiet && now - since >= handBackSettleMs;
+      turn.unrecorded = messages.filter((_, i) => takenMessages(messages, recorded, { before })[i] !== "read");
+      // A step of the model that was written after the first message went out counts too.
+      const work = turn.worked ?? steps.some(step => step.type === "PLANNER_RESPONSE" && step.step_index > turn.exportedBaseMax &&
+        atOrAfter(Date.parse(step.created_at), sent[0].writtenAt));
+      taken = takenMessages(messages, recorded, { before, work, settled });
+      back = sent.filter((entry, i) => taken[i] !== "read" && canReturn(rawId, entry));
+      if (!back.length) return;
+      if (settled || !alive || now >= deadline) break;
       await waitBounded(new Promise(() => {}), exportPollMs);
     }
-    const back = sent.filter((entry, i) => taken[i] !== "read" && canReturn(rawId, entry));
-    if (!back.length) return;
     // What the page already showed of the ones that had joined the turn goes too.
-    const joined = new Set(back.filter(entry => entry !== sent[0]).map(entry => entry.liveInput).filter(Boolean));
-    if (joined.size) {
-      turn.liveSteps = turn.liveSteps.filter(step => !joined.has(step));
-      turn.deferredSteers = turn.deferredSteers?.filter(({ input }) => !joined.has(input));
-      for (let i = 0; i < joined.size; i++) sentMsgIds.delete(`${rawId}:${turn.inputCount--}`);
+    const joined = back.filter(entry => entry !== sent[0]).map(entry => entry.liveInput).filter(Boolean);
+    if (joined.length) {
+      turn.liveSteps = turn.liveSteps.filter(step => !joined.includes(step));
+      turn.deferredSteers = turn.deferredSteers?.filter(({ input }) => !joined.includes(input));
+      for (const _ of joined) sentMsgIds.delete(`${rawId}:${turn.inputCount--}`);
       pruneSteeredInputs(rawId, turn.inputCount);
       bumpSentMsgVersion(rawId);
     }
     putBack(rawId, pid, turn, back);
     for (const entry of back) {
       entry.givenBack = turn.cutFor ? 0 : (entry.givenBack ?? 0) + 1;
-      const outcome = taken[sent.indexOf(entry)] === "unread" && entry.givenBack < 2 ? "unread" : "unknown";
-      const marker = { ordinal: turn.inputCount + 1, after: turn.exportedBaseMax ?? -1, at: entry.writtenAt };
+      const unread = taken[sent.indexOf(entry)] === "unread" && entry.givenBack < 2;
+      const marker = { ordinal: turn.inputCount + 1, after: turn.exportedBaseMax ?? -1, at: entry.writtenAt, returned: unread ? "unread" : "unknown" };
       try {
-        if (!entry.input) throw queueFailure();
-        queuedInputs.giveBack(rawId, entry.input, marker, outcome);
+        queuedInputs.giveBack(rawId, entry.input, marker, entry);
       } catch { // the saved queue cannot be written: this copy of the queue has to know
-        if (outcome === "unknown") entry.input = { ...entry.input ?? acceptedInput(rawId, entry), dispatch: { ...marker, returned: outcome } };
+        if (!unread) entry.input = { ...entry.input ?? acceptedInput(rawId, entry), dispatch: marker };
       }
-      if (outcome === "unknown") for (const other of queuedTurns.get(pid)) other.behind ||= other !== entry && other !== turn.cutFor;
     }
+    markBehind(pid, turn.cutFor);
     turn.givenBack = back;
-    log(JSON.stringify({ event: "agy_queue_given_back", session: rawId, count: back.length, unconfirmed: back.filter(entry => !sendable(entry)).length }));
+    log(`agy gave ${back.length} input(s) back (${pid})`);
     rt.sessionsChanged(0);
     return back;
   }
@@ -2049,17 +2055,16 @@ function backgroundTasks(rawId,steps,now=Date.now()){let tasks=backgroundCache.g
     for (const entry of fresh) entry.input = acceptedInput(rawId, entry);
     try {
       if (fresh.length) replaceQueue(pid, next);
-      else queuedTurns.set(pid, next);
     } catch { // the saved queue cannot be written: they wait here all the same
       for (const entry of fresh) entry.input = undefined;
-      queuedTurns.set(pid, next);
     }
+    queuedTurns.set(pid, next);
     rt.sessionsChanged(0);
   }
   // The message in doubt has left the queue: the user took it back, or it is in the record after all. The rest goes on.
   function goOn(rawId, pid) {
     const queue = queuedTurns.get(pid) ?? [];
-    if (!queue.some(entry => entry.behind) || queue.some(entry => returned(entry) === "unknown")) return;
+    if (!queue.some(entry => entry.behind) || inDoubt(pid)) return;
     for (const entry of queue) entry.behind = false;
     const first = queueHead(pid), runner = activeTurns.get(pid);
     if (runner) runner.nativePrompt?.wake();
@@ -5673,7 +5678,7 @@ function trackTurnLive(pid,startedAtMs){return createTurnLiveTracker({startedAtM
     }
   }
 
-function markForeground(rawId,pid,turn,at=workClock(),work=!0){if(turn.foregroundAt===void 0||turn.cancelled)return;const effects=markForegroundActivity(turn,at,work);turn.workProbed=!1,applyCycleEffects(rawId,pid,turn,effects)}
+function markForeground(rawId,pid,turn,at=workClock(),work=!0){noteWork(turn);if(turn.foregroundAt===void 0||turn.cancelled)return;const effects=markForegroundActivity(turn,at,work);turn.workProbed=!1,applyCycleEffects(rawId,pid,turn,effects)}
 function liveUserInput(content,clientMsgId,createdAt,images){return{type:"USER_INPUT",source:"USER_EXPLICIT",status:"DONE",created_at:createdAt,content,client_msg_id:clientMsgId,...images.length?{media:images.map(({mimeType,data})=>({mime_type:mimeType,data}))}:{}}}
 function appendLiveInput(turn,input){turn.activeThoughtStep=turn.liveStep=null;turn.pendingThought="";input.step_index=turn.nextStepIndex++;turn.liveSteps.push(input)}
 function finishSteerInputs(rawId,pid,turn){if(!turn.deferredSteers?.length)return!1;syncLiveWake(rawId,pid,turn);if(!turn.deferredSteers.length)return!1;commitLiveText(pid,turn);for(const{input}of turn.deferredSteers)appendLiveInput(turn,input);return!0}function clearSessionReadFlights(rawId){for(const k of itemsFlights.keys())k.startsWith(`${rawId}:`)&&itemsFlights.delete(k);for(const k of prepareFlights.keys())k.startsWith(`${rawId}:`)&&prepareFlights.delete(k);cursorFlights.delete(rawId),deleteRollingTail(rawId),deleteListedIncState(rawId),deleteNavHighlightIndex(rawId)}function beginLiveTurn(rawId,pid,turn,images){missedWakes.delete(rawId),clearExportPoll(rawId),!turn.startedIso&&prepareLiveTurn(rawId,turn);let bumpedSent=!1,evictedOwnSent=!1;if((turn.userText||images.length)&&(appendLiveInput(turn,liveUserInput(turn.userText,turn.clientMsgId,turn.startedIso,images)),turn.clientMsgId)){for(sentMsgIds.set(`${rawId}:${turn.inputCount}`,{text:comparableInput(turn.userText),clientMsgId:turn.clientMsgId});sentMsgIds.size>512;){const oldest=sentMsgIds.keys().next().value;oldest.startsWith(`${rawId}:`)&&(evictedOwnSent=!0),sentMsgIds.delete(oldest)}bumpSentMsgVersion(rawId),bumpedSent=!0}evictedOwnSent&&(turn._carriedTail=void 0);const expectedSentVer=turn._carriedTail?turn._carriedTail.sentMsgVersion+(bumpedSent?1:0):-1;promptFailures.delete(rawId),promptTurns.set(pid,turn),clearSessionReadFlights(rawId),expectedSentVer>=0&&installCarriedRollingTail(rawId,pid,turn,expectedSentVer),rt.streamEnd(pid),syncTranscriptAppend(rawId),rt.sessionsChanged(0)}
@@ -5791,7 +5796,7 @@ async function sendTurn(params, preserveLatest = false, policyFollowUpCount = 0)
     }
     const ready = release && !waiting && promiseForEntry(entry);
     if (!ready) entry.input = acceptedInput(rawId, entry);
-    entry.behind = queue.some(each => heldBack(pid, each));
+    entry.behind = heldBack(pid, queue.at(-1));
     const autoDrain = !runner && waiting?.parkedBeforeWrite && !waiting.recovered && !hasLiveWork(pid) && !isNativeBusy(rawId);
     replaceQueue(pid, [...queue, entry]);
     if (autoDrain) {
@@ -5877,8 +5882,8 @@ async function runQueue(rawId, pid, runner, entry) {
   try {
     while (entry) {
       let refusal;
-      runner.unrecorded = runner.turn?.unrecorded;
-      runner.afterCut = !!runner.turn?.cancelled || Date.now() - (selfCancels.get(rawId) ?? 0) < AFTER_CUT_MS;
+      runner.sureAt = Math.max(selfCancels.get(rawId) ?? 0, runner.turn?.cancelled ? Date.now() : 0) + (options.afterCutMs ?? AFTER_CUT_MS);
+      runner.before = runner.turn?.unrecorded ?? (Date.now() < runner.sureAt ? undefined : []);
       // The record of a message that came back can still arrive while it waits.
       if (returned(entry)) await checkEchoes(rawId, exportedTranscriptOf(rawId).steps);
       const late = !!returned(entry) && !queuedInputs.contains(rawId, entry.input);
@@ -5999,7 +6004,7 @@ async function runQueue(rawId, pid, runner, entry) {
 async function runTurn(rawId,pid,runner,entry){const{params,images,cwd,isAsst,hasPolicy,prevPolicy,resolve:readyResolve,reject:readyReject,continuation}=entry;markEntry(entry,"turn");let{nextPolicy}=entry;const blocks=buildPromptBlocks(params,images);const userText=cleanUserText(params.text||"");
 const compaction = isCompactCommand(userText) ? { state: "running", started_at: new Date().toISOString() } : undefined;
 const { pin } = entry;
-const turn={pin,seq:nextTurnSeq++,historySeq:void 0,userText,compaction,clientMsgId:typeof params.client_msg_id=="string"&&params.client_msg_id?params.client_msg_id:void 0,streamingText:"",liveSteps:[],activeThoughtStep:null,pendingThought:"",liveToolsById:new Map,nextToolNum:0,thoughtTimer:void 0,priorPending:[],exportedBaseMax:void 0,baseMaxIndex:void 0,nextStepIndex:void 0,startedIso:"",failed:!1,newMessage:!1,startedAt:Date.now(),bgSettledIndex:void 0,pollTimer:void 0,cancelled:!1};runner.turn=turn,runner.exportPoll=void 0,runner.setupPending=!0,runner.pendingSteers=[];
+const turn={pin,seq:nextTurnSeq++,historySeq:void 0,userText,compaction,clientMsgId:typeof params.client_msg_id=="string"&&params.client_msg_id?params.client_msg_id:void 0,streamingText:"",liveSteps:[],activeThoughtStep:null,pendingThought:"",liveToolsById:new Map,nextToolNum:0,thoughtTimer:void 0,priorPending:[],exportedBaseMax:void 0,baseMaxIndex:void 0,nextStepIndex:void 0,startedIso:"",failed:!1,newMessage:!1,startedAt:Date.now(),bgSettledIndex:void 0,pollTimer:void 0,cancelled:!1,sureAt:runner.sureAt};runner.turn=turn,runner.exportPoll=void 0,runner.setupPending=!0,runner.pendingSteers=[];
 if (!continuation) {
 const cur=isAsst?assistantAcps.get(rawId):void 0;runner.acp=void 0,runner.nativePrompt=void 0,runner.activeIsAsst=isAsst,runner.activePolicy=nextPolicy,runner.activeEnvKey=isAsst?envKey(desiredEnv(cur,cleanEnv(params.env),entry.envSeq)??cur?.assistantEnv):"",runner.activeChannelKey=params.channel?normalizeChannel(params.channel,providerEnv,agyDir).key:(isAsst?cur?.channelSpec?.key:acpPool.sessionPools.has(rawId)?acpOf(rawId)?.channelSpec?.key:void 0)||(personaSessions.get(rawId)?.channel?savedChannelKey(rawId):defaultChannel.key),runner.activeGuest=!1,runner.activeInbox=!1,runner.activeGuestPolicyKey="",runner.activeInboxPolicyKey="",runner.heldSince=void 0,runner.activeModel=params.model||sessionModels.get(rawId)||readStoredModel(rawId)||configuredModel()||"",runner.activeMode=params.mode||effectiveModeOf(rawId),runner.activeEffort=params.effort||readStoredMode(rawId)?.effort||"";try{const g=wantGuestOf(rawId,params.guest_policy,params.origin),i=!g&&(params.origin!==void 0?params.origin===INBOX_ORIGIN:isInboxSession(rawId));runner.activeGuest=g,runner.activeInbox=i,g&&(runner.activeGuestPolicyKey=JSON.stringify(normalizeGuestPolicy(params.guest_policy??guestSessions.get(rawId)?.rawPolicy??personaSessions.get(rawId)?.guest_policy))),i&&(runner.activeInboxPolicyKey=JSON.stringify(normalizeInboxPolicy(params.inbox_policy??inboxSessions.get(rawId)?.rawPolicy??personaSessions.get(rawId)?.inbox_policy,agyDir,home)))}catch{}try{runner.activeOrchestrator=validateOrchestratorParam(params.orchestrator)}catch{runner.activeOrchestrator={planner:"",executor:""}}
 }
@@ -6252,7 +6257,7 @@ const { result: nativeResult, failure, semantic } = await nativePrompt.run(block
       }
     },
   });
-  if ((nativeResult?.stopReason === "cancelled" || semantic && turn.cancelled || failure && (runner.afterCut || turn.cutFor || isInterruptedErrorText(failure.message))) &&
+  if ((nativeResult?.stopReason === "cancelled" || semantic && turn.cancelled || failure && (turn.cutFor || /context cancell?ed/i.test(failure.message) || isInterruptedErrorText(failure.message) || !failure.acpResponse && Date.now() < runner.sureAt)) &&
       !pin && !recovery && !turn.compaction && !turn.discardPending &&
       (turn.cutFor || !turn.gateRuleDenials?.length && !turn.cancelled && !cancelling.has(rawId))) {
     const back = await giveBackUntaken(rawId, pid, runner, turn);
@@ -6274,8 +6279,7 @@ const { result: nativeResult, failure, semantic } = await nativePrompt.run(block
   if (recovery && !replaySent && (recoveryBlocked() || recoveryOptionsChanged(recovery.options))) throw recovery.error;
   let result = nativeResult;
   // The late record of a message that came back stands before this turn's own, so an empty answer cannot be told from a full one.
-  const lateRecord = runner.unrecorded?.length && turn.exportedBaseMax !== undefined && readTurnExport(rawId).exported.steps
-    .filter(step => step.step_index > turn.exportedBaseMax && explicitInput(step)).length > turn.sent?.length;
+  const lateRecord = runner.before?.length && recordedInputs(turn, readTurnExport(rawId).exported.steps).length > turn.sent?.length;
   const retry = pin || recovery || steered || continuation || lateRecord ? undefined : await retryPrompt(rawId, turn, {
     result, failure, cancelled: () => turn.yielded || cancelled(), allowAuthRetry: attempt === 0, closeError: () => acp.closeError,
     send: () => (turn.liveStep = null, nativePrompt.run(blocks, { cancelled, continuing: false, stopSteering() {}, drain: () => false })),
@@ -6370,7 +6374,7 @@ async function sendNow(params) {
   if (!head) throw queueRejected(pid, "send_now", "no_sendable_head", unconfirmedQueue());
   // The node and the hub also ask by themselves for a queue that stands still. That never goes past a message in doubt.
   if (automatic && heldBack(pid, head)) {
-    throw queueRejected(pid, "send_now", "given_back", new RpcError(unknownOutcomeText(), "queue_changed", { delivered: "none" }));
+    throw queueRejected(pid, "send_now", "given_back", new RpcError(unknownOutcomeText(), "queue_in_doubt", { delivered: "none" }));
   }
   if (!runner) {
     if (detectStuckIdleSession(rawId)) await recoverStuckIdleSession(rawId, "send_now");
@@ -6415,7 +6419,7 @@ async function sendNow(params) {
     const resumed = planned.map(plan => {
       if (!plan.next) return plan.entry;
       plan.entry.input.resumeKey = plan.commitKey; // commit only after full validation
-      return { ...plan.next, input: plan.entry.input };
+      return { ...plan.next, input: plan.entry.input, behind: plan.entry.behind };
     });
     queuedTurns.set(pid, resumed);
     const first = shiftQueue(pid, resumed.find(sendable));

@@ -92,10 +92,15 @@ func Settled(code string) bool {
 	return false
 }
 
+// inDoubt is the runtime's answer when a message at the front came back and nobody can say whether it was read. What
+// waits behind it goes on once the row lists no unconfirmed message any more: the owner took it back, or its record came.
+const inDoubt = "queue_in_doubt"
+
 type state struct {
 	inFlight bool
 	done     bool
 	blocked  bool
+	doubt    bool // refused with inDoubt
 	attempts int
 }
 
@@ -170,7 +175,7 @@ func (t *Tracker) Observe(serial int, rows []proto.Session, stopCauseOf func(str
 			st = &state{}
 			t.m[key] = st
 		}
-		if st.inFlight || st.done || st.blocked {
+		if st.inFlight || st.done || st.blocked || st.doubt && s.Hierarchy != nil && len(s.Hierarchy.QueuedUnconfirmed) > 0 {
 			t.mu.Unlock()
 			continue
 		}
@@ -266,7 +271,8 @@ func (t *Tracker) drive(key, id string, st *state, send SendNow, opts resumeOpti
 	t.mu.Lock()
 	if t.m[key] == st {
 		st.inFlight = false
-		if exhausted || !Retryable(code) {
+		st.doubt = code == inDoubt
+		if exhausted || !Retryable(code) && !st.doubt {
 			st.blocked = true
 		}
 	}

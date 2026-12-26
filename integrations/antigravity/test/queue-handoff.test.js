@@ -7697,6 +7697,7 @@ test('a late answer to a joined turn that is over leaves it as it is', async t =
 })
 
 // A turn whose permission card stays open: the next message cannot join it, so Send now cuts it.
+const someWords = { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Some words' } }
 async function cardOpen(t, options) {
   const held = await heldQueue(t, options)
   held.fx.n.resolve = () => new Promise(() => {})
@@ -7827,7 +7828,7 @@ test('only the owner goes past a message in doubt, and what is behind it still w
   await until('the first is written again', () => history.prompts().length === 3, SLOW)
   history.respond(2, undefined, 'cancelled')
   await until('all wait for the owner', () => fx.runtime.idle() && fx.row()?.queued?.length === 3, SLOW)
-  await assert.rejects(call('session.queue.send_now', { automatic: true }), { code: 'queue_changed', data: { delivered: 'none' } })
+  await assert.rejects(call('session.queue.send_now', { automatic: true }), { code: 'queue_in_doubt', data: { delivered: 'none' } })
   assert.equal(history.prompts().length, 3)
   await call('session.queue.send_now')
   await until('the owner sends the second', () => history.prompts().length === 4, SLOW)
@@ -7902,7 +7903,7 @@ for (const [what, between, want] of [
   ['a background command of an earlier turn says nothing about it', ({ history }) => history.backgroundTask(), 'again'],
   ['an interrupted error is the same as a cancel', ({ history }) => history.respond(1, { code: -32000, message: 'context canceled' }), 'again'],
   ['words can be the last ones of the cut turn', ({ fx }) => fx.pushUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'the end of the old answer' } }), 'doubt'],
-  ['a tool update can be of the cut turn', ({ fx }) => fx.pushUpdate({ sessionUpdate: 'tool_call_update', toolCallId: 'call-old', status: 'failed' }), 'doubt'],
+  ['an update of a tool that it never started is of the cut turn', ({ fx }) => fx.pushUpdate({ sessionUpdate: 'tool_call_update', toolCallId: 'call-old', status: 'failed' }), 'again'],
   ['an answer in the record means that something was read', ({ history }) => history.reply('Some answer'), 'doubt'],
   ['an input nobody knows can be this one', ({ history }) => history.input('Typed somewhere else'), 'doubt'],
 ]) {
@@ -7930,6 +7931,100 @@ for (const [what, between, want] of [
     }
   })
 }
+
+// The turn after a cut was read and answered; then Send now cuts it as well.
+for (const [what, options, take] of [
+  ['recorded with its quote', {}, ({ fx, history }) => { history.input(history.recorded()); fx.pushUpdate(someWords) }],
+  ['its words came when the cut turn was long over', { afterCutMs: 50 }, ({ fx }) => setTimeout(() => fx.pushUpdate(someWords), 200)],
+]) {
+  test(`a message that was read does not come back: ${what}`, async t => {
+    const held = await cardOpen(t, options), { fx, history, call, queue } = held
+    await queue('First follow-up', 'one', { context: '<persona-context kind="quote">\nquoted words\n</persona-context>' })
+    await call('session.queue.send_now')
+    await until('the first is out', () => history.prompts().length === 2, SLOW)
+    take(held)
+    await new Promise(resolve => setTimeout(resolve, 400))
+    await queue('Second follow-up', 'two', { mode: 'plan' })
+    await call('session.queue.send_now')
+    await until('the second is out', () => history.prompts().length === 3, SLOW)
+    assert.equal(fx.row().queued, undefined)
+    history.input('Second follow-up', 'two')
+    history.reply('Second reply')
+    history.respond(2)
+    await until('the second is answered', () => fx.runtime.idle(), SLOW)
+    assert.equal(fx.row().queued, undefined)
+    assert.equal(history.prompts().length, 3)
+  })
+}
+
+test('an error of the message after a cut is shown, and the message is not sent again', async t => {
+  const { fx, history, call, queue } = await cardOpen(t)
+  await queue('First follow-up', 'one')
+  await call('session.queue.send_now')
+  await until('the first is out', () => history.prompts().length === 2, SLOW)
+  history.respond(1, { code: -32000, message: 'RESOURCE_EXHAUSTED (code 429): You have exhausted your capacity on this model.' })
+  await until('the error shows', () => /exhausted/.test(fx.row()?.turn_error ?? ''), SLOW)
+  await new Promise(resolve => setTimeout(resolve, 300))
+  assert.equal(history.prompts().length, 2)
+})
+
+test('a message sent directly that came back once is settled by its record, also after a restart', async t => {
+  const fx = await startFixture(t)
+  const history = heldPromptExport(fx)
+  await fx.n.peer.call('session.start', { cwd: fx.dir, assistant: true })
+  await fx.n.peer.call('session.send', { session_id: fx.pid, assistant: true, text: 'First message', client_msg_id: 'one' })
+  await until('it is out', () => history.prompts().length === 1, SLOW)
+  history.respond(0, undefined, 'cancelled')
+  await until('it is sent again', () => history.prompts().length === 2, SLOW)
+  history.input('First message') // Antigravity mostly leaves the id out
+  history.reply('First reply')
+  history.respond(1)
+  await until('it is answered', () => fx.runtime.idle(), SLOW)
+  await fx.restart()
+  await fx.n.peer.call('session.items', { session_id: fx.pid })
+  assert.equal(fx.row().queued, undefined)
+  assert.equal(history.prompts().length, 2)
+})
+
+// First came back twice and is in doubt, Second and Third wait behind it, and the runtime restarts.
+async function restartedInDoubt(t) {
+  const held = await handedBack(t), { fx, history, queue } = held
+  await queue('Third follow-up', 'three')
+  await until('the first is written again', () => history.prompts().length === 3, SLOW)
+  history.respond(2, undefined, 'cancelled')
+  await until('all wait for the owner', () => fx.runtime.idle() && fx.row()?.queued?.length === 3, SLOW)
+  await fx.restart()
+  return held
+}
+
+test('after a restart too, only the one that the owner sends goes past a message in doubt', async t => {
+  const { fx, history, call } = await restartedInDoubt(t)
+  await assert.rejects(call('session.queue.send_now', { automatic: true }), { code: 'queue_in_doubt' })
+  await call('session.queue.send_now')
+  await until('the second is out', () => history.prompts().length === 4, SLOW)
+  assert.equal(history.prompts()[3], 'Second follow-up')
+  history.input('Second follow-up', 'two')
+  history.reply('Second reply')
+  history.respond(3)
+  await until('the second is answered', () => fx.runtime.idle(), SLOW)
+  await new Promise(resolve => setTimeout(resolve, 300))
+  assert.equal(history.prompts().length, 4)
+  assert.deepEqual(fx.row().queued, ['First follow-up', 'Third follow-up'])
+})
+
+test('after a restart the rest goes on by itself once the message in doubt is taken back', async t => {
+  const { fx, history, call } = await restartedInDoubt(t)
+  await assert.rejects(call('session.queue.send_now', { automatic: true }), { code: 'queue_in_doubt' })
+  await call('session.queue.edit', { keep: [1, 2], expected_queue: ['First follow-up', 'Second follow-up', 'Third follow-up'], expected_unconfirmed: [0] })
+  await until('nothing is in doubt', () => fx.row()?.queued?.length === 2 && !fx.row().queued_unconfirmed, SLOW)
+  await call('session.queue.send_now', { automatic: true }) // the node asks as soon as nothing is in doubt
+  await until('the second is out', () => history.prompts().length === 4, SLOW)
+  history.input('Second follow-up', 'two')
+  history.reply('Second reply')
+  history.respond(3)
+  await until('the third follows', () => history.prompts().length === 5, SLOW)
+  assert.deepEqual(history.prompts().slice(3), ['Second follow-up', 'Third follow-up'])
+})
 
 test('a message that came back is not written again when its record arrives while it waits', async t => {
   const { fx, history, call, queue } = await cardOpen(t)

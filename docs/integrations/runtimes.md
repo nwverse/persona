@@ -1691,20 +1691,25 @@ using Edit to recover one or Delete to withdraw it. A review edit can include `e
 `expected_unconfirmed` so a late receipt cannot shift a different input into the selected position.
 
 **Queued inputs that come back.** Send Now cuts the running turn when the next message cannot join it. Antigravity can
-then answer a request as cancelled, or with an error, that it never took: one the cut was meant for, or the next one, written
-while it still winds the cut down. The companion looks at the record before it goes on (`giveBackUntaken` in `lib/runtime.js`,
-rules in `src/turn-record.ts`). It waits until the record has not changed for two seconds with Antigravity idle, at most ten:
+then answer a request as cancelled that it never took: one the cut was meant for, or the next one, written while it still
+winds the cut down. The companion looks at the record before it goes on (`giveBackUntaken` in `lib/runtime.js`, rules in
+`src/turn-record.ts`). It waits until the record has not changed for two seconds with Antigravity idle, at most ten:
 
 - **Read:** the record has the message, by its client ID or its words, or the turn worked on it (a thought, words, a tool, a
-  permission card). It never comes back. In the 15 seconds after a cut such work can still belong to the turn that was cut,
-  so it only makes the first message uncertain. A late record of the turn before does not count either.
+  permission card). It never comes back. A sign of work in the first 15 seconds after a cut can still belong to the turn
+  that was cut, so without a record it only makes the first message uncertain. A late record of the turn before does not
+  count either.
 - **Never read:** it goes back to its place in the queue and is sent again in its turn. The record is read once more
   before that, because it can still arrive while the message waits.
 - **Nobody can say**, or it came back twice in a row: it goes back in `queued_unconfirmed`.
 
+Only an answer that means a cut counts: cancelled, an interrupted stream, a canceled context, or a companion process that
+ended right after a cut. Any other error is shown as the turn's error, and the message is not sent again.
+
 The message that Send Now was pressed for goes first. A message that Send Now cut before it was written goes back too.
 Stop brings nothing back. What waited behind a message in doubt does not go past it by itself, also after a restart: the
-user sends it, takes the one in doubt back, or its record arrives after all, and then the rest goes on.
+user sends it, takes the one in doubt back, or its record arrives after all, and then the rest goes on. A Send Now that the
+node or the hub asks for by itself (`automatic: true`) is refused with `queue_in_doubt` until then.
 
 An explicit native user input with a matching client ID clears the marker and payload. Without a client ID, a
 completed input is recognized by what it says and when (`claimSteps` in `src/queued-inputs.ts`): the same normalized

@@ -11,13 +11,17 @@ for (const [what, sent, recorded, options, want] of [
   ['the same while it is still busy, or its record is behind', [one], [], {}, ['unknown']],
   ['recorded with its id', [one], [input('anything', 'one')], {}, ['read']],
   ['recorded without an id, by its words', [one], [input('Look at the logs')], {}, ['read']],
-  ['recorded another way than it was sent', [one], [input('<USER_REQUEST>photo 1</USER_REQUEST>')], {}, ['read']],
-  ['the same right after a cut: it can be a late record', [one], [input('<USER_REQUEST>photo 1</USER_REQUEST>')], { afterCut: true, settled: true }, ['unknown']],
+  ['recorded with other line breaks', [{ text: 'Look\r\nat the logs' }], [input('Look\nat the logs')], { before: [], settled: true }, ['read']],
+  ['a long one, recorded without its middle', [{ text: `Look ${'at '.repeat(50)}the logs` }], [input('Look at \n<truncated 120 bytes>\nat the logs')], { before: [], settled: true }, ['read']],
+  ['an input that reads like something else: it can be this one or not', [one], [input('photo 1')], { before: [], settled: true }, ['unknown']],
+  ['recorded with its quote, after a turn that was cut with all of its messages recorded', [one], [input('Look at the logs\n\nContent of a quote')], { before: [], work: 'maybe', settled: true }, ['read']],
+  ['the same when a message of the turn before is not recorded yet', [two], [input('Then the tests\n\nContent of a quote')], { before: [one], settled: true }, ['unknown']],
+  ['the same when nobody knows what is still to come', [one], [input('Look at the logs\n\nContent of a quote')], settled, ['unknown']],
   ['the first of two is recorded', [one, two], [input('Look at the logs')], settled, ['read', 'unread']],
   ['only the second of two is recorded', [one, two], [input('Then the tests')], settled, ['unread', 'read']],
-  ['a turn that worked, not right after a cut', [one], [], { work: true }, ['read']],
-  ['the same with a message that joined it', [one, two], [], { work: true, settled: true }, ['read', 'unread']],
-  ['work right after a cut can be the turn before', [one], [], { work: true, afterCut: true, settled: true }, ['unknown']],
+  ['a turn that worked', [one], [], { work: 'sure' }, ['read']],
+  ['the same with a message that joined it', [one, two], [], { work: 'sure', settled: true }, ['read', 'unread']],
+  ['work right after a cut can be the turn before', [one], [], { work: 'maybe', settled: true }, ['unknown']],
   ['the late record of the message before', [two], [input('Look at the logs')], { before: [one], settled: true }, ['unread']],
   ['the late record of the message before, with its id', [two], [input('x', 'one')], { before: [one], settled: true }, ['unread']],
   ['both are recorded', [two], [input('Look at the logs'), input('Then the tests')], { before: [one] }, ['read']],
@@ -39,8 +43,8 @@ test('taken: whatever the record misses, one that it has is never sent again, an
     const took = sent.map(() => next(2) === 1), late = before.map(() => next(2) === 1)
     const record = message => input(message.text, message.id && next(2) ? message.id : undefined)
     const recorded = [...before.filter((_, i) => late[i]), ...sent.filter((_, i) => took[i])].map(record)
-    const settled = next(2) === 1, work = next(2) === 1, afterCut = next(2) === 1
-    const got = takenMessages(sent, recorded, { before, settled, work, afterCut })
+    const settled = next(2) === 1, work = [undefined, 'maybe', 'sure'][next(3)]
+    const got = takenMessages(sent, recorded, { before, settled, work })
     assert.equal(got.length, sent.length)
     // A message whose words went out once has one answer. The same words sent twice are told apart only by an id.
     sent.forEach((each, i) => {
