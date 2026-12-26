@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant"
+	"github.com/nwverse/persona/server/internal/assistant/todo/statestore"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/db/dbtest"
@@ -91,7 +92,8 @@ type wake struct {
 	From string `json:"from"`
 }
 
-// wantStored checks that st holds kept fingerprints, and one wake each, in order, for queued. It returns the wakes.
+// wantStored checks that st holds kept fingerprints, and one wake each, in order, for queued ("" for any
+// failure). It returns the wakes.
 func wantStored(t *testing.T, st failureStore, kept int, queued ...string) []wake {
 	t.Helper()
 	var doc struct {
@@ -123,7 +125,7 @@ func wantStored(t *testing.T, st failureStore, kept int, queued ...string) []wak
 	}
 	ids := map[string]bool{}
 	for i, fingerprint := range queued {
-		if ids[q[i].OnceID] = true; !strings.Contains(q[i].Text, "failure "+fingerprint+".") {
+		if ids[q[i].OnceID] = true; fingerprint != "" && !strings.Contains(q[i].Text, "failure "+fingerprint+".") {
 			t.Errorf("wake %d does not report %s: %s", i, fingerprint, q[i].Text)
 		}
 	}
@@ -201,7 +203,15 @@ func TestConcurrentDeploymentFailuresQueueOnce(t *testing.T) {
 		if !maps.Equal(count, want) {
 			t.Fatalf("statuses = %v, want %v", count, want)
 		}
-		wantStored(t, st, 3, "", "", "")
+		var texts strings.Builder
+		for _, w := range wantStored(t, st, 3, "", "", "") { // in the order they were admitted
+			texts.WriteString(w.Text)
+		}
+		for i := range 3 {
+			if n := strings.Count(texts.String(), "failure "+strconv.Itoa(i)+"."); n != 1 {
+				t.Errorf("failure %d is in %d wakes", i, n)
+			}
+		}
 	})
 }
 
@@ -294,6 +304,7 @@ func TestDeploymentFailureRoutesDoNotShareAnIdentity(t *testing.T) {
 	layouts(t, func(t *testing.T) {
 		database, now := open(t), time.Now().UTC()
 		useMain(t, database)
+		database.UseTodoState(statestore.Machine{})
 		const todo = "todo_deployment"
 		if err := database.CreateTodo(t.Context(), db.TodoRow{ID: todo, Title: "Deployment", CreatedAt: now, UpdatedAt: now}); err != nil {
 			t.Fatal(err)
