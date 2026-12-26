@@ -1,30 +1,20 @@
-package uiplacementshttp
+package uiplacementscatalog
 
-import (
-	"github.com/nwverse/persona/server/internal/assistantwire"
-)
+import "github.com/nwverse/persona/server/internal/assistantwire"
 
 // CompactFocusPresetID is the first built-in curated layout preset. It is offered only to the fixed hub-public owner;
 // the assistant-private recommendation carries no preset catalog.
 const CompactFocusPresetID assistantwire.UIPlacementPresetID = "compact_focus"
 
-// compactFocusLimit is the shared pointer constructor for region limit leaves.
-func compactFocusLimit(value int) *int { return &value }
-
-// compactFocusPreset is the Compact Focus single-owner preset. Its buckets are the canonical global
-// target template: a client applying the preset writes the leaves into its current client scope (the
-// follow-up Web slice), while the one global product decision, core/message.background-activity, stays
-// global. Every region and entry is registered in the public baseline; the catalog completeness test
-// in presets_test.go pins that so a renamed or removed ID fails CI instead of drifting the preset.
 func compactFocusPreset() assistantwire.UIPlacementPreset {
 	return assistantwire.UIPlacementPreset{
 		ID: CompactFocusPresetID,
 		Overrides: []assistantwire.UIPlacementBucket{
 			{
-				Scope: "global", RegionID: ConversationHeader, Limit: compactFocusLimit(2),
+				Scope: "global", RegionID: ConversationHeader, Limit: limitPtr(2),
 				Entries: []assistantwire.UIPlacementEntry{
-					{ID: conversationFiles, Visibility: more},
-					{ID: conversationNewChat, Visibility: more},
+					{ID: ConversationFiles, Visibility: more},
+					{ID: ConversationNewChat, Visibility: more},
 				},
 			},
 			{
@@ -39,14 +29,14 @@ func compactFocusPreset() assistantwire.UIPlacementPreset {
 			},
 			{
 				// Fold background activity into the compact row. This is the one leaf that remains global on apply.
-				Scope: "global", RegionID: messageProcessBlocks,
+				Scope: "global", RegionID: MessageProcessBlocks,
 				Entries: []assistantwire.UIPlacementEntry{
-					{ID: messageBackgroundActivity, Visibility: hidden},
+					{ID: MessageBackgroundActivity, Visibility: hidden},
 				},
 			},
 			{
 				// A denser conversation list: three rows and no per-row machine/origin/hints or hover card.
-				Scope: "global", RegionID: "core/navigation.sidebar-conversations", Limit: compactFocusLimit(3),
+				Scope: "global", RegionID: "core/navigation.sidebar-conversations", Limit: limitPtr(3),
 				Entries: []assistantwire.UIPlacementEntry{
 					{ID: "core/navigation.conversation-status-counts", Visibility: hidden},
 					{ID: "core/navigation.conversation-row-machine", Visibility: hidden},
@@ -67,8 +57,7 @@ func compactFocusPreset() assistantwire.UIPlacementPreset {
 	}
 }
 
-// publicPresets returns the curated catalog mounted on the hub-public recommendation. The slice is a fresh value per
-// recommendation so callers cannot mutate the package-level catalog through the returned wire struct.
-func publicPresets() []assistantwire.UIPlacementPreset {
+// PublicPresets returns a fresh slice of the curated preset catalog mounted on the hub-public recommendation.
+func PublicPresets() []assistantwire.UIPlacementPreset {
 	return []assistantwire.UIPlacementPreset{compactFocusPreset()}
 }

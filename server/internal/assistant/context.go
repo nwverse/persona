@@ -162,6 +162,9 @@ func (s *Service) Context(ctx context.Context, p ContextParams) ContextResult {
 	if (c.Main || c.Leader) && !background && !cleanRound {
 		c.Snapshot = appendSnapshotSection(c.Snapshot, s.rulebooks().Correction(ctx, p.MachineID, p.SessionID, time.Now()))
 	}
+	if (c.Leader || s.hasActiveConversationNotes(ctx, p.SessionID)) && !background && !cleanRound {
+		c.Snapshot = appendSnapshotSection(c.Snapshot, prompts.RenderDirectionNotes(s.directionPrompt(ctx, p.SessionID)))
+	}
 	s.notePromptProfile(p.SessionID, c)
 	text := prompts.RenderAssistantContext(c)
 	if modelLed && (cleanRound || s.runsScheduledTask(ctx, p.SessionID)) && s.visitor(ctx, p.MachineID, p.SessionID) == "" { // not the owner's queue

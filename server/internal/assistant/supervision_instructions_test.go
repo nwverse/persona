@@ -177,14 +177,14 @@ func TestSupervisionInstructionsFirstStartAndWarm(t *testing.T) {
 	ctx := context.Background()
 	yes := true
 	setSettings(t, s, func(v *Settings) { v.MainSupervisesOwnTasks = &yes })
-	policy := mustSupervisionRole(t, supervisionrole.RoleMain())
+	policy, safety := mustSupervisionRole(t, supervisionrole.RoleMain()), prompts.RenderSupervisionSafety()
 	for _, tc := range []struct {
-		name, purpose string
-		main, want    bool
+		name, purpose, want string
+		main                bool
 	}{
-		{"main", "", true, true},
-		{"side", "", false, false},
-		{"purpose alone is not authority", models.PurposeSupervise, false, false},
+		{"main", "", policy, true},
+		{"side", "", safety, false},
+		{"purpose alone is not authority", models.PurposeSupervise, safety, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if _, err := s.startOn(ctx, "server", StartParams{Text: "Hello", Purpose: tc.purpose}, tc.main); err != nil {
@@ -193,7 +193,7 @@ func TestSupervisionInstructionsFirstStartAndWarm(t *testing.T) {
 			f.mu.Lock()
 			got := f.sends[len(f.sends)-1]["supervision_instructions"]
 			f.mu.Unlock()
-			failSupervisionIf(t, (got == policy) != tc.want || !tc.want && got != "", "first start has the wrong policy")
+			failSupervisionIf(t, got != tc.want, "first start has the wrong policy")
 		})
 	}
 	// This existing main conversation has not accepted a compact baseline. A policy-only lookup therefore retains the

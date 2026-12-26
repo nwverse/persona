@@ -64,7 +64,8 @@ registerHooks({
     if (parent.endsWith('/StreamMarkdown.ts') && specifier === './Markdown') {
       return resolveArkTSImport(specifier, parent);
     }
-    if ((parent.endsWith('/core/UIPlacementProjection.ts') || parent.endsWith('/core/ConversationPlacements.ts') ||
+    if ((parent.endsWith('/core/UIPlacementProjection.ts') || parent.endsWith('/core/UIPlacementResolve.ts') ||
+      parent.endsWith('/core/ConversationPlacements.ts') ||
       parent.endsWith('/core/SecondaryPlacements.ts')) && specifier.startsWith('.')) {
       return resolveArkTSImport(specifier, parent);
     }

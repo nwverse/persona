@@ -33,7 +33,10 @@ import persona.core.contracts.UIPlacementEditor
 import persona.core.contracts.UIPlacementEditorState
 import persona.core.contracts.UIPlacementEntryPresentationFeature
 import persona.core.contracts.UIPlacementPlanFeature
+import persona.core.contracts.UIPlacementResolvedFeature
 import persona.core.contracts.UIPlacementSnapshot
+import persona.core.contracts.UIPlacementTimelineFeature
+import persona.core.contracts.UIPlacementTimelineV2Feature
 import persona.core.contracts.UIPlacementsChangedEvent
 import persona.core.contracts.UIPlacementsFeature
 import persona.core.contracts.api.AssistantManagerChoice
@@ -251,10 +254,13 @@ class UIPlacementsReader internal constructor(
                     onReceiptOutcome(UIPlacementEditResult.Saved)
                     // Keep the receipt as an immediate preview while the authoritative GET for the same owner and view
                     // runs, only while this session is still current (never install or cache a retired session's data).
+                    // Clear server-computed effective/resolved so the preview recomputes from updated layout + released defaults.
                     if (current) {
                         val acceptedSnapshot = preview.copy(
                             layout = receipt.layout,
                             protectedUndo = receipt.protectedUndo,
+                            effective = null,
+                            resolved = null,
                         )
                         acceptPreview(acceptedSnapshot)
                     }
@@ -308,6 +314,8 @@ class UIPlacementsReader internal constructor(
                 read(socket, owner)?.copy(
                     entryPresentation = socket.entryPresentation(owner),
                     planSupported = socket.planSupported(owner),
+                    resolvedSupported = socket.resolvedSupported(owner),
+                    timelineV2 = socket.timelineV2(owner),
                 )
             } catch (failure: IOException) {
                 if ((failure as? HubFailure)?.status == 404 && current) {
@@ -368,6 +376,18 @@ private fun SocketHello.entryPresentation(owner: UIPlacementOwnerRef) =
 private fun SocketHello.planSupported(owner: UIPlacementOwnerRef) =
     owner.kind == UIPlacementOwnerKind.HubPublic && UIPlacementsFeature in hello.features && UIPlacementPlanFeature in hello.features
 
+/** `resolved=android` is only valid on public GET alongside `view=ui_placements_entry_presentation_v1`. */
+private fun SocketHello.resolvedSupported(owner: UIPlacementOwnerRef) =
+    entryPresentation(owner) && UIPlacementResolvedFeature in hello.features
+
+private fun SocketHello.timelineNegotiated(owner: UIPlacementOwnerRef) =
+    owner.kind == UIPlacementOwnerKind.HubPublic && UIPlacementsFeature in hello.features &&
+        (UIPlacementTimelineFeature in hello.features || UIPlacementTimelineV2Feature in hello.features)
+
+private fun SocketHello.timelineV2(owner: UIPlacementOwnerRef) =
+    owner.kind == UIPlacementOwnerKind.HubPublic && UIPlacementsFeature in hello.features &&
+        UIPlacementTimelineV2Feature in hello.features
+
 private fun UIPlacementPatch.requiresPlan() = operations.any { it is UIPlacementApplyPlan }
 
 private fun UIPlacementPatch.requiresEntryPresentation() = operations.any { operation ->
@@ -392,9 +412,15 @@ private suspend inline fun <reified T> OkHttpHubConnection.placementRequest(
     val path = if (owner.kind == UIPlacementOwnerKind.AssistantPrivate) {
         HttpUrl.Builder().scheme("https").host("example.com").addPathSegments("api/v1/managers")
             .addPathSegment(owner.managerId.raw).addPathSegments("navigation/placements").build().encodedPath
-    } else if (socket.entryPresentation(owner)) {
-        "/api/v1/navigation/placements?view=$UIPlacementEntryPresentationFeature"
-    } else "/api/v1/navigation/placements"
+    } else {
+        val params = buildList {
+            if (socket.entryPresentation(owner)) add("view=$UIPlacementEntryPresentationFeature")
+            if (patch == null && socket.resolvedSupported(owner)) add("resolved=android")
+            if (socket.timelineNegotiated(owner)) add("timeline=1")
+        }
+        if (params.isEmpty()) "/api/v1/navigation/placements"
+        else "/api/v1/navigation/placements?${params.joinToString("&")}"
+    }
     request(
         path,
         method = if (patch == null) "GET" else "PATCH",
@@ -427,6 +453,9 @@ private suspend fun OkHttpHubConnection.placementPlanRequest(
             }
             if (socket.entryPresentation(owner)) {
                 addQueryParameter("view", UIPlacementEntryPresentationFeature)
+            }
+            if (socket.timelineNegotiated(owner)) {
+                addQueryParameter("timeline", "1")
             }
         }
         .build()

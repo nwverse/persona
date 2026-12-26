@@ -8,11 +8,14 @@ import (
 	"os"
 	"runtime/debug"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 	"unicode/utf8"
+
+	"pgregory.net/rapid"
 
 	"github.com/nwverse/persona/sdk/go/wire"
 )
@@ -212,6 +215,161 @@ func TestScrubMessageEscapedQuotes(t *testing.T) {
 			t.Fatalf("report leaked %q: %+v", leaked, r)
 		}
 	}
+}
+
+// A program's own version stays whole in its reports; the same text in an app's report, or anywhere else in its own, does
+// not, and what only resembles a version is scrubbed in both.
+func TestOwnReportKeepsTheBuiltVersion(t *testing.T) {
+	s := NewScrubber("studio-mini")
+	for _, version := range []string{"v0.27.0", "v0.27.0-beta.1", "v0.27.0-beta.1-903-g5ba965eb08e-202612250711", "v0.27.0-beta.1-1321-g202a39ab297-202612260559",
+		"v0.27.0-beta.1-1321-g202a39ab29f-202612260559", "v0.27.0-beta.1-10000-g1234567890-202701010000", "v0.27.0-beta.1-10000-gabcdefabcd-dirty-202701010000",
+		"web-dev-202a39ab297c-202612260559", "master-202a39ab297c-202612260559", "v999.999.999-beta.999-999999-gabcdefabcdefab-dirty-202612312359"} {
+		r := wire.ErrorReport{Release: version, Message: "started " + version}
+		if s.OwnReport(&r); r.Release != version {
+			t.Errorf("%s became %q", version, r.Release)
+		}
+		if want := s.Message("started " + version); r.Message != want {
+			t.Errorf("the message was let through with it: %q, want %q", r.Message, want)
+		}
+	}
+	long := "v0.27.0-beta.1-1321-g202a39ab297-202612260559"
+	if r := (wire.ErrorReport{Release: long}); !strings.Contains(func() string { s.Report(&r); return r.Release }(), Redacted) {
+		t.Errorf("an app's release goes unscrubbed: %q", r.Release)
+	}
+	for _, not := range []string{long + "-studio-mini", "v0.27.0-1321-gsk1234567890abcdef-202612260559", "v0.27.0-beta.1-1321-g202a39ab297-209913991399",
+		"0.27.0-beta.1-1321-g202a39ab297-202612260559", "v0.27.0-beta.1-1321-g202A39AB297-202612260559", long + "\nsecret", " " + long,
+		// more digits than a version has
+		"v0.27.1234-beta.1-1321-g202a39ab297-202612260559", "v0.27.0-beta.1234-1321-g202a39ab297-202612260559",
+		"v0.27.0-beta.1-1234567-g202a39ab297-202612260559", "v0.27.0-beta.1-1321-gabcdefabcdefabc-202612260559",
+		"web-dev-202a39ab297cd-202612260559", "nightly-202a39ab297c-202612260559-studio-mini", "master-202a39ab297c-202612260559123"} {
+		if BuiltVersion(not) {
+			t.Errorf("%q passes for a version", not)
+		}
+		r := wire.ErrorReport{Release: not}
+		if s.OwnReport(&r); r.Release == not {
+			t.Errorf("%q left as it is", not)
+		}
+	}
+	// One step past each limit, asked directly: Report leaves many of these as they are too.
+	for _, not := range []string{"", "v0.27", "v1234.0.0", "v0.1234.0", "v0.0.1234", "v0.27.0-beta.1234", "v0.27.0-1234567-gabcdef0", "v0.27.0-1-gabcdef",
+		"v0.27.0-1-gabcdefabcdefabc", "v0.27.0-1", "v0.27.0-gabcdef0", "v0.27.0-202612260559-dirty", "v0.27.0-20261226055", "v0.27.0-192612260559",
+		"master-202a39ab297c", "master-202a39ab297-202612260559", "web-dev-202a39ab297cd-202612260559", "web-202a39ab297c-202612260559"} {
+		if BuiltVersion(not) || madeByABuild(not) {
+			t.Errorf("%q passes for a version", not)
+		}
+	}
+}
+
+// Whatever a program states as its release: one of the shapes the builds make stays as it is and fits its field, anything
+// else is treated as in any other report, and the rest of the report is never treated differently.
+func TestOwnReportAnyRelease(t *testing.T) {
+	s := NewScrubber("studio-mini")
+	digits := func(t *rapid.T, most int) string {
+		return rapid.StringMatching(fmt.Sprintf(`[0-9]{1,%d}`, most)).Draw(t, "digits")
+	}
+	maybe := func(t *rapid.T, s string) string {
+		if rapid.Bool().Draw(t, "with "+s) {
+			return s
+		}
+		return ""
+	}
+	built := func(t *rapid.T) string {
+		minute := "-" + time.Unix(rapid.Int64Range(1.7e9, 4e9).Draw(t, "time"), 0).UTC().Format("200601021504")
+		if channel := rapid.SampledFrom([]string{"", "", "web-dev-", "master-"}).Draw(t, "channel"); channel != "" {
+			return channel + rapid.StringMatching(`[0-9a-f]{12}`).Draw(t, "commit") + minute
+		}
+		return "v" + digits(t, 3) + "." + digits(t, 3) + "." + digits(t, 3) + maybe(t, "-beta."+digits(t, 3)) +
+			maybe(t, "-"+digits(t, 6)+"-g"+rapid.StringMatching(`[0-9a-f]{7,14}`).Draw(t, "hash")) + maybe(t, "-dirty") + maybe(t, minute)
+	}
+	seen := map[bool]int{}
+	rapid.Check(t, func(t *rapid.T) {
+		release := built(t)
+		switch at := rapid.IntRange(0, len(release)).Draw(t, "at"); rapid.SampledFrom([]string{"as built", "added", "cut", "changed", "anything"}).Draw(t, "how") {
+		case "as built":
+			if !madeByABuild(release) {
+				t.Fatalf("this test takes %q for no version", release)
+			}
+		case "added":
+			release = release[:at] + rapid.SampledFrom([]string{"0", "f", "Z", "-", ".", " ", "\n", "sk", "-studio-mini", "13800138000"}).Draw(t, "more") + release[at:]
+		case "cut":
+			release = release[:at]
+		case "changed":
+			release = release[:at] + rapid.StringMatching(`[0-9a-zA-Z.\- _]`).Draw(t, "other") + release[min(at+1, len(release)):]
+		case "anything":
+			release = rapid.String().Draw(t, "release")
+		}
+		own := wire.ErrorReport{Release: release, Build: release, Commit: release, Message: "at " + release, Tags: map[string]string{"release": release}}
+		any := own
+		any.Tags = maps.Clone(own.Tags)
+		s.OwnReport(&own)
+		s.Report(&any)
+		if BuiltVersion(release) != madeByABuild(release) {
+			t.Fatalf("%q: a version %v, by the parts %v", release, BuiltVersion(release), madeByABuild(release))
+		}
+		if made := madeByABuild(release); made && (own.Release != release || len(release) > FieldMost) {
+			t.Fatalf("%q became %q", release, own.Release)
+		} else if !made && own.Release != any.Release {
+			t.Fatalf("%q is no version and became %q, in any other report %q", release, own.Release, any.Release)
+		} else {
+			seen[made]++
+		}
+		own.Release = any.Release
+		if fmt.Sprint(own) != fmt.Sprint(any) {
+			t.Fatalf("the rest of the report differs:\n%+v\n%+v", own, any)
+		}
+	})
+	if seen[true] == 0 || seen[false] == 0 {
+		t.Errorf("only one kind was tried: %v", seen)
+	}
+}
+
+// madeByABuild reads v part by part, as the build scripts put it together (BuiltVersion does it with one pattern).
+func madeByABuild(v string) bool {
+	parts := strings.Split(v, "-")
+	take := func(ok func(string) bool) bool {
+		if len(parts) == 0 || !ok(parts[0]) {
+			return false
+		}
+		parts = parts[1:]
+		return true
+	}
+	word := func(w string) func(string) bool { return func(p string) bool { return p == w } }
+	number := func(least, most int) func(string) bool {
+		return func(p string) bool {
+			return len(p) >= least && len(p) <= most && strings.Trim(p, "0123456789") == ""
+		}
+	}
+	hash := func(least, most int) func(string) bool {
+		return func(p string) bool {
+			return len(p) >= least && len(p) <= most && strings.Trim(p, "0123456789abcdef") == ""
+		}
+	}
+	minute := func(p string) bool {
+		if !number(12, 12)(p) || p[:2] != "20" {
+			return false
+		}
+		in := func(from, least, most int) bool {
+			n, _ := strconv.Atoi(p[from : from+2])
+			return n >= least && n <= most
+		}
+		return in(4, 1, 12) && in(6, 1, 31) && in(8, 0, 23) && in(10, 0, 59)
+	}
+	if take(word("master")) || len(parts) > 1 && parts[1] == "dev" && take(word("web")) && take(word("dev")) {
+		return take(hash(12, 12)) && take(minute) && len(parts) == 0
+	}
+	if !take(func(p string) bool {
+		n := strings.Split(strings.TrimPrefix(p, "v"), ".")
+		return strings.HasPrefix(p, "v") && len(n) == 3 && number(1, 3)(n[0]) && number(1, 3)(n[1]) && number(1, 3)(n[2])
+	}) {
+		return false
+	}
+	take(func(p string) bool { n, ok := strings.CutPrefix(p, "beta."); return ok && number(1, 3)(n) })
+	if len(parts) > 1 && number(1, 6)(parts[0]) && strings.HasPrefix(parts[1], "g") && hash(7, 14)(parts[1][1:]) {
+		parts = parts[2:]
+	}
+	take(word("dirty"))
+	take(minute)
+	return len(parts) == 0
 }
 
 func TestScrubReportLimits(t *testing.T) {

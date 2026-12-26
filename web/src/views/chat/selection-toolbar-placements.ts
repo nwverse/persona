@@ -3,8 +3,7 @@
 // Falls back to bundled defaults when no snapshot is available or the region has not been adopted yet.
 import type { PublicPlacements } from "../../lib/ui-placements-client";
 import type { UIPlacementFormFactor } from "../../lib/ui-placements-projection";
-import { releasedSelectionToolbarSpec } from "../../lib/ui-placements-released";
-import { resolveRegionPlacements } from "../../lib/ui-placements-resolve";
+import { releasedSpecFromDefaults, resolveRegionPlacements, type ReleasedRegionSpec } from "../../lib/ui-placements-resolve";
 import type { MessageActionID, MessageActionRegion } from "../shell/chat/message-action-model";
 import { uIPlacementRegionID, type UIPlacementVisibility } from "../../lib/ui-placements-wire";
 
@@ -27,6 +26,16 @@ export const selectionToolbarPlacementBinding = {
   region: "core/message.selection-toolbar" satisfies MessageActionRegion,
   entries: SELECTION_TOOLBAR_DEFAULTS,
 } as const;
+
+// Kept here, not in lib/ui-placements-released.ts, which would bring this file onto the first screen.
+export function releasedSelectionToolbarSpec(): ReleasedRegionSpec<SelectionToolbarEntryID> {
+  return releasedSpecFromDefaults(
+    SELECTION_TOOLBAR_REGION,
+    "truncate",
+    SELECTION_TOOLBAR_ENTRY_IDS,
+    SELECTION_TOOLBAR_DEFAULTS,
+  );
+}
 
 export interface ResolvedSelectionToolbarPlacements {
   /** True when `core/message.selection-toolbar` has live adopted Web placements. */
