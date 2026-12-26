@@ -1,5 +1,9 @@
 # Lessons: extension settings lifecycle
 
+- A successful first sync does not guarantee continuous coverage (#41996). Token Usage records when
+  the last successful read started for each computer. The hub's 24-hour series includes a partial
+  ten-minute step, so allow for that step when deciding whether to request the week again.
+
 - Check compact token counts against the shared fixtures and a real budget ratio (#41765).
   Trimming zeros from a formatted number turned 10K out of 100K into 1K out of 1K while the
   percentage still said 10%. Let the formatter omit unused decimal places.
