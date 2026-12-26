@@ -6,7 +6,7 @@ import { coreDetailRow } from "../features/tasks/todo-reads";
 import { t } from "../i18n";
 import type { TaskDetailRow } from "../features/tasks/types";
 import type { PlanTask } from "./feed";
-import { GLANCE_QUIET_MS, todoGlance, type TaskGlance, type TodoGlanceFacts } from "./task-glance";
+import { GLANCE_QUIET_MS, glanceWhoEngine, todoGlance, type TaskGlance, type TodoGlanceFacts } from "./task-glance";
 import type { Todo } from "./todos";
 import type { Session } from "./types";
 
@@ -246,4 +246,127 @@ it("an unconfirmed criterion reads the same in the side panel and on the Tasks p
     const tasks = (await import(`../i18n/locales/${language}/tasks-core.json`)).default as Record<string, string>;
     expect(review.acceptance_open, language).toBe(tasks.criterion_unchecked);
   }
+});
+
+describe("planned role, runtime, model, and reasoning effort on unstarted tasks (#42252)", () => {
+  it("extracts role, runtime, model, and reasoning effort from a resolved plan task", () => {
+    const rich = {
+      title: "Refund API",
+      prompt: "",
+      machine: "m1",
+      cwd: "/srv/order-service",
+      tier: "dev",
+      launcher: "codex",
+      resolved: {
+        runtime: "codex",
+        model: "gpt-5.4",
+        effort: "medium",
+        preset: "dev",
+        sources: { model: "preset", effort: "preset" },
+      },
+    } as PlanTask;
+    const who = panel({ plan_id: "p1" }, { planned: rich }).who;
+    expect(who).toEqual({
+      role: "@dev",
+      runtime: "Codex",
+      model: "GPT-5.4",
+      effort: "Medium",
+      machine: "Mac Studio",
+      offline: undefined,
+      folder: "order-service",
+      more: 0,
+      planned: "will",
+    });
+    expect(glanceWhoEngine(who!)).toBe("@dev · Codex · GPT-5.4 (Medium)");
+  });
+
+  it("formats partial fields cleanly without stray separators or empty parentheses", () => {
+    expect(glanceWhoEngine({ role: "@dev", runtime: "Codex", model: "GPT-5.4" })).toBe("@dev · Codex · GPT-5.4");
+    expect(glanceWhoEngine({ runtime: "Codex", model: "GPT-5.4", effort: "High" })).toBe("Codex · GPT-5.4 (High)");
+    expect(glanceWhoEngine({ role: "@fast", runtime: "Codex", effort: "Low" })).toBe("@fast · Codex (Low)");
+    expect(glanceWhoEngine({ role: "@dev", runtime: "Codex" })).toBe("@dev · Codex");
+    expect(glanceWhoEngine({ runtime: "Codex" })).toBe("Codex");
+    expect(glanceWhoEngine({ runtime: "Codex", model: "", effort: "" })).toBe("Codex");
+    expect(glanceWhoEngine({ runtime: "Codex", model: "GPT-5.4 (Medium)", effort: "Medium" })).toBe("Codex · GPT-5.4 (Medium)");
+  });
+
+  it("omits launcher-default or placeholder models and efforts instead of guessing", () => {
+    const launcherDefault = {
+      title: "Refund API",
+      prompt: "",
+      machine: "m1",
+      cwd: "/srv/order-service",
+      launcher: "codex",
+      resolved: {
+        runtime: "codex",
+        model: "gpt-5.4",
+        effort: "high",
+        sources: { model: "launcher_default", effort: "launcher_default" },
+      },
+    } as PlanTask;
+    const who = panel({ plan_id: "p1" }, { planned: launcherDefault }).who;
+    expect(who).toMatchObject({ runtime: "Codex", model: undefined });
+    expect(who?.role).toBeUndefined();
+    expect(who?.effort).toBeUndefined();
+    expect(glanceWhoEngine(who!)).toBe("Codex");
+
+    const placeholders = {
+      title: "Refund API",
+      prompt: "",
+      machine: "m1",
+      cwd: "/srv/order-service",
+      launcher: "codex",
+      model: "default",
+      effort: "auto",
+    } as PlanTask;
+    const whoPlaceholders = panel({ plan_id: "p1" }, { planned: placeholders }).who;
+    expect(whoPlaceholders?.model).toBeUndefined();
+    expect(whoPlaceholders?.effort).toBeUndefined();
+    expect(glanceWhoEngine(whoPlaceholders!)).toBe("Codex");
+  });
+
+  it("merges cached plan details with planned_run on Core task detail and falls back cleanly for older hubs", () => {
+    const rich = {
+      title: "Refund API",
+      prompt: "",
+      machine: "m1",
+      cwd: "/srv/order-service",
+      tier: "fast",
+      effort: "low",
+      resolved: {
+        runtime: "codex",
+        model: "gpt-5.4",
+        effort: "low",
+        preset: "fast",
+        sources: { model: "preset", effort: "preset" },
+      },
+    } as PlanTask;
+    const fromCoreWithPlan = page(
+      { phase: "waiting", wait: { kind: "dependency", blocked_by: [{ id: "t0", title: "Setup" }] } as never, planned_run: { machine_id: "m1" as never, runtime: "codex" as never } },
+      { planned: rich },
+    );
+    expect(fromCoreWithPlan.who).toMatchObject({
+      role: "@fast",
+      runtime: "Codex",
+      model: "GPT-5.4",
+      effort: "Low",
+      planned: "will",
+    });
+
+    const olderHub = page({ planned_run: { machine_id: "m1" as never, runtime: "codex" as never } });
+    expect(olderHub.who).toMatchObject({ runtime: "Codex", model: undefined, planned: "will" });
+    expect(olderHub.who?.role).toBeUndefined();
+    expect(olderHub.who?.effort).toBeUndefined();
+    expect(glanceWhoEngine(olderHub.who!)).toBe("Codex");
+  });
+
+  it("provides complete task-glance planned-who copy across en, zh-Hans, and ja", async () => {
+    for (const language of ["en", "zh-Hans", "ja"]) {
+      const catalog = (await import(`../i18n/locales/${language}/task-glance.json`)).default as Record<string, string>;
+      expect(catalog.who_will, language).toContain("{who}");
+      expect(catalog.who_was, language).toContain("{who}");
+      expect(catalog.who_with_effort, language).toContain("{target}");
+      expect(catalog.who_with_effort, language).toContain("{effort}");
+    }
+  });
 });

@@ -1142,4 +1142,52 @@ describe("close guard in task panel details footer", () => {
     const buttons = [...details()!.querySelectorAll("button")].map((button) => button.textContent?.trim());
     expect(buttons).not.toContain(t("todos.complete"));
   });
+
+  it("shows planned role, runtime, model, and effort on an unstarted task drawer card (#42252)", async () => {
+    servedTodo = {
+      id: "example-task",
+      title: "Waiting task",
+      origin: "example-conversation",
+      plan_id: "plan-planned-42252",
+      created_at: at,
+      updated_at: at,
+      agents: [],
+      wait: { kind: "todo_handoff", waiting_on: "Prerequisite", handoff_todo_id: "dep-1", since: at } as Todo["wait"],
+    };
+    servedPlans = {
+      "plan-planned-42252": {
+        id: "plan-planned-42252",
+        conversation: "example-conversation",
+        state: "started",
+        created_at: at,
+        tasks: [{
+          title: "Waiting task",
+          prompt: "Ship feature",
+          machine: "example-computer",
+          cwd: "/srv/persona",
+          todo_id: "example-task",
+          tier: "dev",
+          launcher: "codex",
+          resolved: {
+            runtime: "codex",
+            model: "gpt-5.4",
+            effort: "medium",
+            preset: "dev",
+            sources: { model: "preset", effort: "preset" },
+          },
+        }],
+      } as TaskPlan,
+    };
+    await act(async () => {
+      applyCompleteSessions([]);
+      await refreshTodos();
+      await loadFeed("example-conversation");
+    });
+    act(() => {
+      openPanel({ kind: "task", todo: "example-task" });
+      root.render(<StrictMode><SidePanel /><Toasts /></StrictMode>);
+    });
+    await expect.poll(() => host.querySelector('[data-testid="task-glance-who"] p')?.textContent, { timeout: 5_000 })
+      .toBe(t("task-glance.who_will", { who: "@dev · Codex · GPT-5.4 (Medium)" }));
+  });
 });

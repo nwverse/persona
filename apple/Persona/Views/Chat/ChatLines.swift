@@ -181,7 +181,10 @@ struct ChatLines {
         // Agent chats and leader conversations keep their existing renderer; only Main needs a second projection and
         // the receipt index used to find it. Do not scan another whole transcript for every other chat.
         guard main else {
-            let grouped = Self.groupBackgroundActivity(placed, enabled: foldBackground, open: openSupervision, openAll: openAllSupervision)
+            let grouped = Self.groupBackgroundActivity(placed, enabled: foldBackground || timelinePolicy != nil,
+                                                       open: openSupervision, openAll: openAllSupervision,
+                                                       timelinePolicy: timelinePolicy,
+                                                       timelineEntries: timelineEntries)
             return Projection(timeline: showTimeline ? unfold(grouped, streaming: streaming) : [], activity: [], intervals: [])
         }
         let all = blocks.flatMap(Self.transcriptItems)
@@ -210,7 +213,10 @@ struct ChatLines {
             activity.append(line)
             if let interval = Self.activityInterval(trace: trace, all: all) { intervals.append(interval) }
         }
-        let timelineGrouped = Self.groupBackgroundActivity(timeline, enabled: foldBackground, open: openSupervision, openAll: openAllSupervision)
+        let timelineGrouped = Self.groupBackgroundActivity(timeline, enabled: foldBackground || timelinePolicy != nil,
+                                                           open: openSupervision, openAll: openAllSupervision,
+                                                           timelinePolicy: timelinePolicy,
+                                                           timelineEntries: timelineEntries)
         let activityGrouped = Self.groupBackgroundActivity(activity, enabled: foldBackground, open: openSupervision, openAll: openAllSupervision)
         return Projection(timeline: showTimeline ? unfold(timelineGrouped, streaming: streaming) : [],
                           activity: showActivity ? unfold(activityGrouped) : [], intervals: intervals)
@@ -254,6 +260,10 @@ struct ChatLines {
     var activePending: BackgroundFoldPending? = nil
     /// Session-memory expansion state of server background folds, keyed by `fold.id`.
     var backgroundFoldStates: [String: BackgroundFoldLoadState] = [:]
+    /// Active read-only timeline fold policy when contract §2.3 gates pass; nil preserves legacy background folding.
+    var timelinePolicy: UIPlacementTimelinePolicy? = nil
+    /// Authoritative server `timeline_entries` display metadata for the loaded conversation window.
+    var timelineEntries: [TimelineEntryMeta] = []
 
     /// Whether a chat folds background rounds: an assistant chat that is the main conversation or one of the hub's
     /// leader conversations, with the switch on.
@@ -357,13 +367,35 @@ struct ChatLines {
             let supervisionVisible = Supervision.visible(evidence, results: results, live: running, showReply: showsReply,
                                                          needsAttention: needsAttention, replyFallback: !(main && source == nil),
                                                          keepsFormalReply: keepsFormalReply)
-            let policy = foldBackground
+            let policy = (foldBackground || timelinePolicy != nil)
                 ? BackgroundFoldPolicy.evaluate(evidence, results: results, source: source, pending: activePending)
                 : BackgroundFoldPolicy.Evaluation(failVisible: false, forceFold: false, category: nil)
             let attentionHere = lastAnswerID != nil && evidence.contains { $0.id == lastAnswerID }
             let visible: Bool
+            var resolvedCategory: BackgroundFoldCategory? = source?.kind == "reaction" ? .notice : policy.category
+            var resolvedTimelineClass: TimelineEntryClass?
             if source?.kind == "reaction" {
                 visible = running || attentionHere || !SilentReaction.completed(evidence, results: results, pending: activePending)
+            } else if let timelinePolicy {
+                if running || policy.failVisible || attentionHere
+                    || (keepsFormalReply && Supervision.hasVisibleFormalReply(evidence, results: results)) {
+                    // Running/incomplete turns, active pending cards, failures, owner content and formal replies
+                    // always remain independently visible outside any background group.
+                    visible = true
+                } else if let meta = Self.matchingTimelineMeta(for: evidence, in: timelineEntries) {
+                    switch timelinePolicy.assess(meta) {
+                    case .inside(let classId):
+                        visible = false
+                        resolvedTimelineClass = classId
+                        resolvedCategory = BackgroundFoldCategory(timelineClass: classId) ?? policy.category ?? .supervision
+                    case .outside:
+                        visible = true
+                    }
+                } else {
+                    // Fail closed when no authoritative timeline_entries metadata certifies this round (e.g., partial
+                    // fragments or disk-cached pages without metadata): keep the round independently visible.
+                    visible = true
+                }
             } else if foldBackground {
                 if running || policy.failVisible || attentionHere {
                     // Running live tail, active cards, owner signals and terminal errors stay expanded (fail-visible).
@@ -380,8 +412,10 @@ struct ChatLines {
             if visible {
                 out += trace
             } else {
-                var line = ChatLine.supervision(id: "sv-" + first.id, lines: trace, live: running, source: source)
-                line.backgroundCategory = source?.kind == "reaction" ? .notice : (policy.category ?? .supervision)
+                let foldedTrace = timelinePolicy != nil ? trace.map(Self.hidingPrompt) : trace
+                var line = ChatLine.supervision(id: "sv-" + first.id, lines: foldedTrace, live: running, source: source)
+                line.backgroundCategory = resolvedCategory ?? .supervision
+                line.timelineClass = resolvedTimelineClass
                 if !running { line.backgroundSummary = Self.backgroundSummary(evidence, results: results, source: source) }
                 if collaborationRoles, source == nil, let input = trace.lazy.compactMap(\.supervisionActivity).first {
                     let stopped = evidence.last(where: { $0.role == "assistant" || isTurnInterrupt($0) }).map {
@@ -399,7 +433,7 @@ struct ChatLines {
         for (index, block) in blocks.enumerated() {
             let items = Self.transcriptItems(block)
             var lines = flatLines([block], live: liveID, streaming: streaming, following: blocks.dropFirst(index + 1).first)
-            if foldBackground { lines = lines.map(Self.hidingPrompt) }
+            if foldBackground && timelinePolicy == nil { lines = lines.map(Self.hidingPrompt) }
             if case .row(let row) = block, case .backgroundFold = row {
                 flush()
                 out += lines
@@ -423,7 +457,7 @@ struct ChatLines {
                         (Injected.of($0)?.isSupervision == true || (collaborationRoles && MessageSource.of($0)?.isCollaborationRole == true))
                 }) {
                     round = []
-                } else if foldBackground {
+                } else if foldBackground || timelinePolicy != nil {
                     // A turn can hold several inputs (a message queued while it ran joins it): each input decides
                     // where its own lines go, so a queued message of the user's never joins a background round.
                     for line in lines {
@@ -957,12 +991,12 @@ struct ChatLines {
             if case .row(.thinking) = line.content, processLayout?.shows(.thinking) == false { continue }
             if case .supervision(let id, let trace, _, let source) = line.content {
                 out.append(line)
-                if openSupervision.contains(id) != openAllSupervision {
+                if openSupervision.contains(id) != defaultSupervisionOpen {
                     out += expandedRound(trace, source: source, activity: line.supervisionActivity, streaming: streaming)
                 }
             } else if case .backgroundGroup(let id, let members, _, _) = line.content {
                 out.append(line)
-                if openSupervision.contains(id) != openAllSupervision {
+                if openSupervision.contains(id) != defaultSupervisionOpen {
                     for member in members {
                         switch member {
                         case .round(let round):
@@ -984,7 +1018,7 @@ struct ChatLines {
                 }
             } else if case .backgroundFold(let item) = line.content {
                 out.append(line)
-                if openSupervision.contains(line.id) != openAllSupervision {
+                if openSupervision.contains(line.id) != defaultSupervisionOpen {
                     out += backgroundFoldChildren(item, streaming: streaming)
                 }
             } else {
@@ -1022,6 +1056,8 @@ struct ChatLines {
                 var builder = self
                 builder.foldSupervision = false
                 builder.foldBackground = false
+                builder.timelinePolicy = nil
+                builder.timelineEntries = []
                 builder.main = false
                 builder.childPlaces = []
                 builder.childSessions = [:]
@@ -1054,14 +1090,118 @@ struct ChatLines {
         }
     }
 
+    private var defaultSupervisionOpen: Bool {
+        openAllSupervision || timelinePolicy?.initialDisclosure == .expanded
+    }
+
+    /// Finds the authoritative transcript `TimelineEntryMeta` overlapping a candidate round's sequence span.
+    private static func matchingTimelineMeta(for evidence: [Item],
+                                             in entries: [TimelineEntryMeta]) -> TimelineEntryMeta? {
+        guard !entries.isEmpty, let minSeq = evidence.map(\.seq).min(),
+              let maxSeq = evidence.map({ max($0.seq, $0.fold?.throughSeq ?? $0.seq) }).max() else { return nil }
+        let low = Int64(minSeq)
+        let high = Int64(maxSeq)
+        // Prefer any locked_outside/protected/unknown record overlapping the span so fail-visible always wins.
+        var matchedMovable: TimelineEntryMeta?
+        for entry in entries where entry.anchor.sourceKind == .transcript {
+            let start = entry.anchor.seq ?? entry.anchor.throughSeq
+            let end = entry.anchor.throughSeq ?? entry.anchor.seq
+            guard let start, let end, start <= high && end >= low else { continue }
+            if entry.eligibility != .movable || entry.lockReason != nil
+                || entry.classId == .protected || entry.classId == .unknownValue {
+                return entry
+            }
+            if matchedMovable == nil { matchedMovable = entry }
+        }
+        return matchedMovable
+    }
+
+    /// Finds the authoritative feed `TimelineEntryMeta` matching `item.id`. Fails closed on locked/protected/unknown.
+    private static func matchingFeedTimelineMeta(for item: FeedItem,
+                                                 in entries: [TimelineEntryMeta]) -> TimelineEntryMeta? {
+        guard !entries.isEmpty else { return nil }
+        var matchedMovable: TimelineEntryMeta?
+        for entry in entries where entry.anchor.sourceKind == .feed && entry.anchor.itemId?.rawValue == item.id {
+            if entry.eligibility != .movable || entry.lockReason != nil
+                || entry.classId == .protected || entry.classId == .unknownValue {
+                return entry
+            }
+            if matchedMovable == nil { matchedMovable = entry }
+        }
+        return matchedMovable
+    }
+
     /// Coalesces consecutive non-user background activity between real user exchanges (and at the end) into one compact
     /// summary row with total count and category breakdown. Server background folds always group; client background
     /// rounds and automated inbox/routed feed receipts group when default background folding is on. Expanded group
     /// children (`inFoldedRound`) are carried along untouched.
     static func groupBackgroundActivity(_ lines: [ChatLine], enabled: Bool, open: Set<String> = [],
-                                        openAll: Bool = false) -> [ChatLine] {
+                                        openAll: Bool = false,
+                                        timelinePolicy: UIPlacementTimelinePolicy? = nil,
+                                        timelineEntries: [TimelineEntryMeta] = []) -> [ChatLine] {
+        let defaultOpen = openAll || timelinePolicy?.initialDisclosure == .expanded
         func isAutomatedFeed(_ item: FeedItem) -> Bool {
             item.sentByPersona && !item.relayedAnswer
+        }
+        func feedCategory(_ item: FeedItem) -> BackgroundFoldCategory {
+            item.inboxForwardStatus != nil || (item.text ?? "").hasPrefix("Inbox auto-forward (")
+                ? .autoForward : .autoRouted
+        }
+        func lineTimelineClass(_ line: ChatLine) -> TimelineEntryClass? {
+            switch line.content {
+            case .supervision:
+                return line.timelineClass ?? line.backgroundCategory?.timelineClass
+            case .backgroundFold(let item):
+                if let policy = timelinePolicy,
+                   let meta = matchingTimelineMeta(for: [item], in: timelineEntries) {
+                    return policy.assess(meta).classId
+                }
+                let categories = (item.fold?.categories ?? []).filter { $0.count > 0 }
+                if categories.count == 1, let only = categories.first {
+                    return BackgroundFoldCategory(kind: only.kind).timelineClass
+                }
+                return nil
+            case .feed(let item):
+                if let policy = timelinePolicy {
+                    return matchingFeedTimelineMeta(for: item, in: timelineEntries)
+                        .flatMap { policy.assess($0).classId }
+                }
+                return feedCategory(item).timelineClass
+            case .backgroundGroup(_, let members, _, _):
+                var shared: TimelineEntryClass?
+                for member in members {
+                    let memberClass: TimelineEntryClass?
+                    switch member {
+                    case .round(let r):
+                        memberClass = r.timelineClass ?? r.backgroundCategory?.timelineClass
+                    case .feed(let item):
+                        if let policy = timelinePolicy {
+                            memberClass = matchingFeedTimelineMeta(for: item, in: timelineEntries)
+                                .flatMap { policy.assess($0).classId }
+                        } else {
+                            memberClass = feedCategory(item).timelineClass
+                        }
+                    case .serverFold(let item):
+                        if let policy = timelinePolicy,
+                           let meta = matchingTimelineMeta(for: [item], in: timelineEntries) {
+                            memberClass = policy.assess(meta).classId
+                        } else {
+                            let categories = (item.fold?.categories ?? []).filter { $0.count > 0 }
+                            memberClass = categories.count == 1
+                                ? BackgroundFoldCategory(kind: categories[0].kind).timelineClass : nil
+                        }
+                    }
+                    guard let memberClass else { return nil }
+                    if let existing = shared {
+                        if existing != memberClass { return nil }
+                    } else {
+                        shared = memberClass
+                    }
+                }
+                return shared
+            default:
+                return nil
+            }
         }
         func isGroupable(_ line: ChatLine) -> Bool {
             guard !line.inFoldedRound else { return false }
@@ -1069,8 +1209,26 @@ struct ChatLines {
             case .backgroundGroup: return true
             case .backgroundFold: return true
             case .supervision: return enabled && line.backgroundCategory != nil
-            case .feed(let item): return enabled && isAutomatedFeed(item)
+            case .feed(let item):
+                guard enabled && isAutomatedFeed(item) else { return false }
+                if let timelinePolicy {
+                    guard let meta = matchingFeedTimelineMeta(for: item, in: timelineEntries),
+                          case .inside = timelinePolicy.assess(meta) else { return false }
+                    return true
+                }
+                return true
             default: return false
+            }
+        }
+        func canJoin(_ candidate: ChatLine, run: [ChatLine]) -> Bool {
+            guard let first = run.first else { return true }
+            guard let grouping = timelinePolicy?.grouping else { return true }
+            switch grouping {
+            case .adjacent: return true
+            case .sameClass:
+                guard let a = lineTimelineClass(first), let b = lineTimelineClass(candidate) else { return false }
+                return a == b
+            case .single, .unknown: return false
             }
         }
         func members(of lines: [ChatLine]) -> [BackgroundFoldMember] {
@@ -1101,7 +1259,7 @@ struct ChatLines {
         while index < lines.count {
             let line = lines[index]
             if case .backgroundGroup(let id, _, _, _) = line.content,
-               open.contains(id) != openAll {
+               open.contains(id) != defaultOpen {
                 // An open group's children follow it in the list; leave that unit intact.
                 out.append(line)
                 index += 1
@@ -1117,7 +1275,7 @@ struct ChatLines {
                 continue
             }
             var run: [ChatLine] = []
-            while index < lines.count, isGroupable(lines[index]) {
+            while index < lines.count, isGroupable(lines[index]), canJoin(lines[index], run: run) {
                 run.append(lines[index])
                 index += 1
             }
@@ -1134,7 +1292,7 @@ struct ChatLines {
             let merged = members(of: run)
             let resolvedLive = merged.contains(where: isLive)
             let summary = BackgroundFoldSummary.make(members: merged, live: resolvedLive)
-            func isOpen(_ id: String) -> Bool { open.contains(id) != openAll }
+            func isOpen(_ id: String) -> Bool { open.contains(id) != defaultOpen }
             // Keep an existing group's id when a feed receipt beside it joins it, so the open state stays on the
             // same header and pass 1 expands the same id on every render.
             let existingIDs = run.compactMap { line -> String? in

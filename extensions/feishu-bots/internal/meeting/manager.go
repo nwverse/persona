@@ -387,6 +387,11 @@ func MatchesTitle(cfg store.MeetingConfig, title string) bool {
 	return false
 }
 
+// JoinOptions carries optional per-meeting overrides when joining a live meeting.
+type JoinOptions struct {
+	SummaryChatID string
+}
+
 // JoinByInvite handles vc.bot.meeting_invited_v1 for one bot (owner-only when OwnerOpenID is set).
 func (m *Manager) JoinByInvite(ctx context.Context, bot store.BotConfig, client *feishu.Client, ev feishu.MeetingInvitedEvent) (store.MeetingRecord, error) {
 	if !bot.Meeting.AcceptInvites {
@@ -395,19 +400,32 @@ func (m *Manager) JoinByInvite(ctx context.Context, bot store.BotConfig, client 
 	if bot.OwnerOpenID != "" && ev.Inviter.OpenID != "" && ev.Inviter.OpenID != bot.OwnerOpenID {
 		return store.MeetingRecord{}, fmt.Errorf("meeting invite ignored: inviter %s is not owner", ev.Inviter.OpenID)
 	}
-	return m.join(ctx, bot, client, ev.CallID, feishu.ExtractMeetingNo(ev.MeetingNo), "", ev.Topic, ev.MeetingID, ev.InviterName, ev.Inviter.OpenID)
+	return m.join(ctx, bot, client, ev.CallID, feishu.ExtractMeetingNo(ev.MeetingNo), "", ev.Topic, ev.MeetingID, ev.InviterName, ev.Inviter.OpenID, "")
 }
 
 // JoinByNumber joins a live meeting by 9-digit meeting number (manual MCP tool or calendar auto-join).
 func (m *Manager) JoinByNumber(ctx context.Context, bot store.BotConfig, client *feishu.Client, meetingNo, password, topic string) (store.MeetingRecord, error) {
+	return m.JoinByNumberWithOptions(ctx, bot, client, meetingNo, password, topic, JoinOptions{})
+}
+
+// JoinByNumberWithOptions joins a live meeting by 9-digit meeting number with optional per-meeting overrides.
+func (m *Manager) JoinByNumberWithOptions(ctx context.Context, bot store.BotConfig, client *feishu.Client, meetingNo, password, topic string, opts JoinOptions) (store.MeetingRecord, error) {
 	no := feishu.ExtractMeetingNo(meetingNo)
 	if no == "" {
 		return store.MeetingRecord{}, fmt.Errorf("invalid Feishu meeting number %q (expected 9 digits)", meetingNo)
 	}
-	return m.join(ctx, bot, client, "", no, password, topic, "", "", "")
+	summaryChatID := strings.TrimSpace(opts.SummaryChatID)
+	if summaryChatID != "" && !feishu.ValidChatID(summaryChatID) {
+		return store.MeetingRecord{}, fmt.Errorf("invalid Feishu summary_chat_id %q (expected oc_...)", opts.SummaryChatID)
+	}
+	return m.join(ctx, bot, client, "", no, password, topic, "", "", "", summaryChatID)
 }
 
-func (m *Manager) join(ctx context.Context, bot store.BotConfig, client *feishu.Client, callID, meetingNo, password, topic, hintMeetingID, inviterName, inviterOpenID string) (store.MeetingRecord, error) {
+func (m *Manager) join(ctx context.Context, bot store.BotConfig, client *feishu.Client, callID, meetingNo, password, topic, hintMeetingID, inviterName, inviterOpenID, summaryChatID string) (store.MeetingRecord, error) {
+	summaryChatID = strings.TrimSpace(summaryChatID)
+	if summaryChatID != "" && !feishu.ValidChatID(summaryChatID) {
+		return store.MeetingRecord{}, fmt.Errorf("invalid Feishu summary_chat_id %q (expected oc_...)", summaryChatID)
+	}
 	lockKey := meetingNo
 	if lockKey == "" {
 		lockKey = hintMeetingID
@@ -426,6 +444,9 @@ func (m *Manager) join(ctx context.Context, bot store.BotConfig, client *feishu.
 	if lockKey != "" {
 		if holder := m.activeByMeeting[lockKey]; holder != nil {
 			m.mu.Unlock()
+			if summaryChatID != "" {
+				m.backfillSessionSummaryChatID(holder, summaryChatID)
+			}
 			rec := holder.recordSnapshot()
 			return rec, fmt.Errorf("meeting %s is already attended by bot %q (single-bot arbitration)", lockKey, holder.bot.ID)
 		}
@@ -452,12 +473,13 @@ func (m *Manager) join(ctx context.Context, bot store.BotConfig, client *feishu.
 
 	meetingID, err := client.BotJoinMeeting(ctx, callID, meetingNo, password)
 	rec := store.MeetingRecord{
-		ID:        store.NewID("mt"),
-		BotID:     bot.ID,
-		MeetingID: meetingID,
-		MeetingNo: meetingNo,
-		Topic:     topic,
-		JoinedAt:  m.now().UTC(),
+		ID:            store.NewID("mt"),
+		BotID:         bot.ID,
+		MeetingID:     meetingID,
+		MeetingNo:     meetingNo,
+		Topic:         topic,
+		SummaryChatID: summaryChatID,
+		JoinedAt:      m.now().UTC(),
 	}
 	if err != nil {
 		releaseReservation()
@@ -514,6 +536,49 @@ func (m *Manager) join(ctx context.Context, bot store.BotConfig, client *feishu.
 
 	go m.watchLoop(sctx, m.currentShutdownContext(), sess, maxMeetingDuration, false)
 	return rec, nil
+}
+
+// backfillSummaryChatID idempotently populates SummaryChatID on an active meeting
+// session if it did not previously have one, and persists the updated record.
+func (m *Manager) backfillSummaryChatID(meetingKey, summaryChatID string) {
+	summaryChatID = strings.TrimSpace(summaryChatID)
+	if meetingKey == "" || !feishu.ValidChatID(summaryChatID) {
+		return
+	}
+	m.mu.Lock()
+	sess := m.activeByMeeting[meetingKey]
+	m.mu.Unlock()
+	if sess == nil {
+		return
+	}
+	m.backfillSessionSummaryChatID(sess, summaryChatID)
+}
+
+func (m *Manager) backfillSessionSummaryChatID(sess *activeSession, summaryChatID string) {
+	summaryChatID = strings.TrimSpace(summaryChatID)
+	if sess == nil || !feishu.ValidChatID(summaryChatID) {
+		return
+	}
+	sess.persistMu.Lock()
+	defer sess.persistMu.Unlock()
+
+	var (
+		shouldSave bool
+		recCopy    store.MeetingRecord
+	)
+	sess.mu.Lock()
+	if !sess.finalized && !sess.detached && strings.TrimSpace(sess.record.SummaryChatID) == "" {
+		sess.record.SummaryChatID = summaryChatID
+		recCopy = sess.record
+		shouldSave = true
+	}
+	sess.mu.Unlock()
+
+	if shouldSave && m.store != nil {
+		if err := m.store.SaveMeeting(recCopy); err != nil {
+			m.logf("feishu-bots [%s]: persist backfilled summary_chat_id for meeting %s failed: %v", sess.bot.ID, recCopy.ID, err)
+		}
+	}
 }
 
 // RecoverActiveMeetings scans persisted MeetingRecord entries stuck in status "active"
@@ -2064,7 +2129,16 @@ func (m *Manager) generateAndDeliverSummary(
 	if err != nil {
 		return "", fmt.Errorf("WaitForAnswer: %w", err)
 	}
-	if bot.OwnerOpenID != "" && client != nil {
+	targetChatID := ""
+	for _, candidate := range []string{strings.TrimSpace(rec.SummaryChatID), strings.TrimSpace(bot.Meeting.SummaryChatID)} {
+		if candidate != "" && feishu.ValidChatID(candidate) {
+			targetChatID = candidate
+			break
+		}
+	}
+	ownerOpenID := strings.TrimSpace(bot.OwnerOpenID)
+
+	if (targetChatID != "" || ownerOpenID != "") && client != nil {
 		// Best-effort post-meeting participant lookup fills in silent attendees who
 		// never spoke in captions. Failures (permission, 404, ended-state) degrade
 		// silently without blocking delivery or polluting rec.Error.
@@ -2085,8 +2159,22 @@ func (m *Manager) generateAndDeliverSummary(
 		}
 		cardMarkdown := feishu.RenderCardMentions(ans, dir.resolvedMap(botOpenID))
 		card := feishu.BuildMarkdownCard("会议纪要 · "+rec.Topic, "green", cardMarkdown)
-		if _, serr := client.SendMessage(sctx, "open_id", bot.OwnerOpenID, "interactive", card, "mt-sum-"+rec.ID); serr != nil {
-			m.logf("feishu-bots [%s]: meeting %s send summary card to owner failed: %v", bot.ID, rec.MeetingID, serr)
+		if targetChatID != "" {
+			if _, serr := client.SendMessage(sctx, "chat_id", targetChatID, "interactive", card, "mt-sum-"+rec.ID); serr != nil {
+				safeErr := proactive.SanitizeOutbound(serr.Error())
+				m.logf("feishu-bots [%s]: meeting %s send summary card to group %s failed (%s); falling back to owner DM", bot.ID, rec.MeetingID, targetChatID, safeErr)
+				if ownerOpenID != "" {
+					fallbackMarkdown := fmt.Sprintf("> ⚠️ 群聊 `%s` 投递会议纪要失败，已自动降级为私聊发送。\n\n%s", targetChatID, cardMarkdown)
+					fallbackCard := feishu.BuildMarkdownCard("会议纪要 · "+rec.Topic, "green", fallbackMarkdown)
+					if _, ferr := client.SendMessage(sctx, "open_id", ownerOpenID, "interactive", fallbackCard, "mt-sum-"+rec.ID+"-fb"); ferr != nil {
+						m.logf("feishu-bots [%s]: meeting %s fallback send summary card to owner failed: %s", bot.ID, rec.MeetingID, proactive.SanitizeOutbound(ferr.Error()))
+					}
+				}
+			}
+		} else if ownerOpenID != "" {
+			if _, serr := client.SendMessage(sctx, "open_id", ownerOpenID, "interactive", card, "mt-sum-"+rec.ID); serr != nil {
+				m.logf("feishu-bots [%s]: meeting %s send summary card to owner failed: %s", bot.ID, rec.MeetingID, proactive.SanitizeOutbound(serr.Error()))
+			}
 		}
 	}
 	return ans, nil

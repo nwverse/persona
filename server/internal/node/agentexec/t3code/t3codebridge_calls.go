@@ -345,33 +345,23 @@ func (b *t3codeBridge) projectFor(cwd string) (t3codeProject, bool) {
 	if cwd == "" {
 		return t3codeProject{}, false
 	}
-	cwd = filepath.Clean(cwd)
 	b.mu.Lock()
-	defer b.mu.Unlock()
-	var best t3codeProject
+	projects := make([]t3codeProject, 0, len(b.projects))
 	for _, p := range b.projects {
-		root := strings.TrimSpace(p.WorkspaceRoot)
-		if root == "" {
-			continue
-		}
-		root = filepath.Clean(root)
-		if cwd != root && !strings.HasPrefix(cwd, root+string(filepath.Separator)) {
-			continue
-		}
-		if len(root) > len(filepath.Clean(best.WorkspaceRoot)) || best.ID == "" {
-			best = p
-		}
+		projects = append(projects, p)
 	}
-	return best, best.ID != ""
+	b.mu.Unlock()
+	return matchT3CodeProject(projects, filepath.Clean(cwd), false)
 }
 
-// startThread starts a thread in the T3 project that holds cwd, with its first message (launch).
+// startThread starts a thread in the T3 project that holds cwd (directly or via a Git linked worktree), with its first
+// message (launch).
 func (b *t3codeBridge) startThread(ctx context.Context, cwd, prompt string, pics []t3codePicture, asked t3codeAsked) (any, error) {
-	p, found := b.projectFor(cwd)
+	p, wtPath, found := b.resolveWorkspace(ctx, cwd)
 	if !found {
 		return nil, errT3CodeOutsideProjects()
 	}
-	th, err := b.launch(ctx, p, prompt, pics, asked)
+	th, err := b.launch(ctx, p, wtPath, prompt, pics, asked)
 	if err != nil {
 		return nil, err
 	}
@@ -381,6 +371,7 @@ func (b *t3codeBridge) startThread(ctx context.Context, cwd, prompt string, pics
 	b.threadOf[sid] = th.ThreadID
 	b.threads[th.ThreadID] = th
 	b.rememberEffortLocked(th)
+	b.rememberWorktreeLocked(th)
 	b.mu.Unlock()
 	b.wakeSoon()
 	return agentjson.Object{"session": row}, nil
@@ -393,25 +384,30 @@ func errT3CodeOutsideProjects() error {
 }
 
 // launch starts a thread in project p with its first message, with the provider, model, thinking effort and mode
-// picked for what its start asked (startFor) and the project's root as its workspace, and answers the thread as the
-// bridge knows it until T3 Code lists it. A start with no mode picked goes through `t3 thread start` (with its pictures,
-// T3 Code's MCP tools) and gets T3 Code's default mode for that project; one with a mode is launched in that mode
+// picked for what its start asked (startFor) and either worktreePath (via existing_worktree) or the project's root as
+// its workspace, and answers the thread as the bridge knows it until T3 Code lists it. A start with no mode picked and
+// no linked worktree goes through `t3 thread start` (with its pictures, T3 Code's MCP tools) and gets T3 Code's
+// default mode for that project; one with a mode or linked worktree is launched through t3_thread_launch
 // (launchInMode). When the caller gave an explicit title it is kept as-is; otherwise the thread launches under
 // t3codeLaunchTitle and T3 Code is asked to name it (t3codebridge_titles.go).
-func (b *t3codeBridge) launch(ctx context.Context, p t3codeProject, prompt string, pics []t3codePicture, asked t3codeAsked) (t3codeThreadListed, error) {
+func (b *t3codeBridge) launch(ctx context.Context, p t3codeProject, worktreePath, prompt string, pics []t3codePicture, asked t3codeAsked) (t3codeThreadListed, error) {
+	if worktreePath != "" && !b.workspaceAtLaunch {
+		return t3codeThreadListed{}, errT3CodeWorktreeUnsupported()
+	}
 	st, err := b.startFor(ctx, p, asked)
 	if err != nil {
 		return t3codeThreadListed{}, err
 	}
 	explicit := st.title != ""
 	st.generateTitle = !explicit && b.namesAtLaunch
+	st.worktreePath = worktreePath
 	var launched t3codeLaunched
 	switch {
 	case len(pics) > 0:
 		if launched, err = b.launchPictures(ctx, p, prompt, pics, st); err != nil {
 			return t3codeThreadListed{}, err
 		}
-	case st.runtimeMode != "":
+	case st.runtimeMode != "" || st.worktreePath != "":
 		if launched, err = b.launchInMode(ctx, p, prompt, st); err != nil {
 			return t3codeThreadListed{}, err
 		}
@@ -454,16 +450,16 @@ func (st t3codeStart) thread(launched t3codeLaunched, p t3codeProject, prompt st
 	}
 	th := t3codeThreadListed{ThreadID: launched.ThreadID, ProjectID: p.ID, Title: st.launchTitle(prompt), Status: status,
 		UpdatedAt: time.Now().UTC().Format(time.RFC3339Nano), RuntimeMode: st.runtimeMode, InteractionMode: st.interactionMode,
-		effort: st.effort}
+		effort: st.effort, worktreePath: st.worktreePath}
 	if st.sel != nil {
 		th.ProviderInstanceID, th.Model = st.sel.InstanceID, st.sel.Model
 	}
 	return th
 }
 
-// launchInMode launches a thread in project p whose first message is prompt, in st's mode, through t3_thread_launch:
-// with the bridge's own session when that mode is within its ceiling (approval-required), else with a full-access
-// session signed in for this start and revoked after.
+// launchInMode launches a thread in project p whose first message is prompt, in st's mode (and linked worktree when
+// set), through t3_thread_launch: with the bridge's own session when that mode is within its ceiling
+// (approval-required), else with a full-access session signed in for this start and revoked after.
 func (b *t3codeBridge) launchInMode(ctx context.Context, p t3codeProject, prompt string, st t3codeStart) (t3codeLaunched, error) {
 	var launched t3codeLaunched
 	args := st.launchArgs(p, prompt)
@@ -478,8 +474,8 @@ func (b *t3codeBridge) launchInMode(ctx context.Context, p t3codeProject, prompt
 }
 
 // launchArgs are t3_thread_launch's arguments for a thread in project p whose first message is text (may be empty): its
-// launch title, T3 Code asked to name it when st says so, st's provider, model and options, and st's modes when it has
-// them.
+// launch title, T3 Code asked to name it when st says so, st's provider, model and options, st's modes when it has
+// them, and st's existing_worktree workspaceStrategy when launching in a linked worktree.
 func (st t3codeStart) launchArgs(p t3codeProject, text string) agentjson.Object {
 	args := agentjson.Object{"projectId": p.ID, "title": st.launchTitle(text)}
 	if st.generateTitle {
@@ -497,6 +493,9 @@ func (st t3codeStart) launchArgs(p t3codeProject, text string) agentjson.Object 
 	}
 	if st.runtimeMode != "" {
 		args["runtimeMode"], args["interactionMode"] = st.runtimeMode, st.interactionMode
+	}
+	if st.worktreePath != "" {
+		args["workspaceStrategy"] = agentjson.Object{"type": "existing_worktree", "worktreePath": st.worktreePath}
 	}
 	return args
 }

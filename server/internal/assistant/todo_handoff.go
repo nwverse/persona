@@ -248,9 +248,6 @@ func (s *Service) recordTaskHandoff(ctx context.Context, h *preparedHandoff) err
 			WaitReading: v.captureParkReading(Parked{Reason: reason, Evidence: &ParkEvidence{Kind: parkTodoHandoff, Target: h.Target.TodoID}}, nil)}
 		v.State = reviewParked
 		v.Reviews = append(v.Reviews, r)
-		if len(v.Reviews) > 20 {
-			v.Reviews = v.Reviews[len(v.Reviews)-20:]
-		}
 		return true
 	})
 	if err != nil {
