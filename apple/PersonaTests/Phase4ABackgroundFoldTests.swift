@@ -661,7 +661,7 @@ struct Phase4ABackgroundFoldTests {
         #expect(initial.timelineEntries?.count == 1)
 
         // Pagination anchor uses the server fold's start seq (10) so no items are skipped or duplicated.
-        let store = ChatStore()
+        let store = ChatStore(key: SessionKey(machineID: "test", sessionID: UUID().uuidString))
         _ = store.apply(initial.items, span: initial.span, backlog: true, hasMore: initial.hasMore)
         store.recordTimelineEntries(initial.timelineEntries, replace: true)
         let oldestSeq = try #require(store.items.first?.seq)
@@ -817,19 +817,19 @@ struct Phase4ABackgroundFoldTests {
             enabled: true, timelinePolicy: policy, timelineEntries: feedEntriesAll
         )
         #expect(groupedFeed.count == 3) // [group(feed-ok, feed-ok-2), feed(locked), feed(uncertified)]
-        if case .backgroundGroup(_, let members, _, _) = groupedFeed[0] {
+        if case .backgroundGroup(_, let members, _, _) = groupedFeed[0].content {
             #expect(members.count == 2)
         } else { Issue.record("expected movable certified feed receipts to group") }
-        if case .feed(let second) = groupedFeed[1] {
+        if case .feed(let second) = groupedFeed[1].content {
             #expect(second.id == "feed-fallback")
         } else { Issue.record("expected locked feed receipt to remain outside") }
-        if case .feed(let third) = groupedFeed[2] {
+        if case .feed(let third) = groupedFeed[2].content {
             #expect(third.id == "feed-uncertified")
         } else { Issue.record("expected uncertified feed receipt to remain outside") }
     }
 
     @Test func replySpeechBehaviorRemainsUnchangedRegardlessOfTimelineAdoption() async throws {
-        let store = ChatStore()
+        let store = ChatStore(key: SessionKey(machineID: "test", sessionID: UUID().uuidString))
         let user = Item(id: "u1#0", seq: 1, role: "user", kind: .text, text: "Status?")
         let answer = Item(id: "a2#0", seq: 2, role: "assistant", kind: .text, text: "All green.")
         _ = store.apply([user, answer], span: ItemSpan(history: "h1", from: 1, to: 2), backlog: true, hasMore: false)
