@@ -10,6 +10,8 @@ import {
   parseUIPlacementPlanSourceKind,
   parseUIPlacementRejectCode,
   parseUIPlacementResolvedSource,
+  parseUIPlacementTimelineClassID,
+  parseUIPlacementTimelinePosition,
   parseUIPlacementVisibility,
   uIPlacementID,
   uIPlacementScope,
@@ -93,10 +95,30 @@ describe("optional UI placements", () => {
     const snapshot = legacy[0].input;
     for (const sample of planFixture) {
       expect(parseUIPlacementPlanSourceKind(sample.expected.plan.source.kind)).toBe(sample.expected.plan.source.kind);
+      const keys = new Set<string>();
       for (const change of sample.expected.plan.changes) {
         expect(parseUIPlacementLeaf(change.leaf)).toBe(change.leaf);
         expect(parseUIPlacementPlanChangeState(change.state)).toBe(change.state);
+        expect(keys.has(change.key)).toBe(false);
+        keys.add(change.key);
+        if (change.leaf === "variant") {
+          expect(change.target.variant).toBeDefined();
+          expect(change.target.entry_variant).toBeUndefined();
+        }
+        if (change.leaf === "entry_variant") {
+          expect(change.target.entry_variant).toBeDefined();
+          expect(change.target.variant).toBeUndefined();
+        }
       }
+      for (const change of sample.expected.plan.timeline_changes ?? []) {
+        expect(parseUIPlacementTimelineClassID(change.class_id)).toBe(change.class_id);
+        if (change.current !== undefined) expect(parseUIPlacementTimelinePosition(change.current)).toBe(change.current);
+        expect(parseUIPlacementTimelinePosition(change.target)).toBe(change.target);
+        expect(parseUIPlacementPlanChangeState(change.state)).toBe(change.state);
+        expect(keys.has(change.key)).toBe(false);
+        keys.add(change.key);
+      }
+      expect(parseUIPlacementLeaf("timeline_position")).toEqual({ unknown: "timeline_position" });
       expect(parseUIPlacementRejectCode(sample.expected.rejection.code)).toBe("plan_conflict");
       expect(sample.expected.rejection.reread).toBe(true);
       expect(canReplayPlacementEdits(snapshot, snapshot, sample.input.patch.operations)).toBe(false);

@@ -436,30 +436,29 @@ type UIPlacementTarget struct {
 
 // UIPlacementLeaf: A confirmed or planned leaf. Binding adopts the recommended group and host applicability, and
 // seeds visibility when the entry has none. Order, slot and entry_variant are addressed by entry in legacy
-// confirmations; plan changes address region-level order, limit, variant and indent without an entry ID and use
-// timeline_position for timeline changes.
+// confirmations; plan changes address region-level order, limit, variant and indent without an entry ID. Timeline
+// changes use UIPlacementTimelinePlanChange instead.
 // A value this side does not know keeps its raw string and is not Valid.
 type UIPlacementLeaf string
 
 const (
-	UIPlacementLeafBinding          UIPlacementLeaf = "binding"
-	UIPlacementLeafVisibility       UIPlacementLeaf = "visibility"
-	UIPlacementLeafOrder            UIPlacementLeaf = "order"
-	UIPlacementLeafLimit            UIPlacementLeaf = "limit"
-	UIPlacementLeafVariant          UIPlacementLeaf = "variant"
-	UIPlacementLeafSlot             UIPlacementLeaf = "slot"
-	UIPlacementLeafEntryVariant     UIPlacementLeaf = "entry_variant"
-	UIPlacementLeafIndent           UIPlacementLeaf = "indent"
-	UIPlacementLeafTimelinePosition UIPlacementLeaf = "timeline_position"
+	UIPlacementLeafBinding      UIPlacementLeaf = "binding"
+	UIPlacementLeafVisibility   UIPlacementLeaf = "visibility"
+	UIPlacementLeafOrder        UIPlacementLeaf = "order"
+	UIPlacementLeafLimit        UIPlacementLeaf = "limit"
+	UIPlacementLeafVariant      UIPlacementLeaf = "variant"
+	UIPlacementLeafSlot         UIPlacementLeaf = "slot"
+	UIPlacementLeafEntryVariant UIPlacementLeaf = "entry_variant"
+	UIPlacementLeafIndent       UIPlacementLeaf = "indent"
 )
 
 // UIPlacementLeafs are the values of UIPlacementLeaf, in order.
-var UIPlacementLeafs = []UIPlacementLeaf{UIPlacementLeafBinding, UIPlacementLeafVisibility, UIPlacementLeafOrder, UIPlacementLeafLimit, UIPlacementLeafVariant, UIPlacementLeafSlot, UIPlacementLeafEntryVariant, UIPlacementLeafIndent, UIPlacementLeafTimelinePosition}
+var UIPlacementLeafs = []UIPlacementLeaf{UIPlacementLeafBinding, UIPlacementLeafVisibility, UIPlacementLeafOrder, UIPlacementLeafLimit, UIPlacementLeafVariant, UIPlacementLeafSlot, UIPlacementLeafEntryVariant, UIPlacementLeafIndent}
 
 // Valid reports whether v is one of UIPlacementLeafs.
 func (v UIPlacementLeaf) Valid() bool {
 	switch v {
-	case UIPlacementLeafBinding, UIPlacementLeafVisibility, UIPlacementLeafOrder, UIPlacementLeafLimit, UIPlacementLeafVariant, UIPlacementLeafSlot, UIPlacementLeafEntryVariant, UIPlacementLeafIndent, UIPlacementLeafTimelinePosition:
+	case UIPlacementLeafBinding, UIPlacementLeafVisibility, UIPlacementLeafOrder, UIPlacementLeafLimit, UIPlacementLeafVariant, UIPlacementLeafSlot, UIPlacementLeafEntryVariant, UIPlacementLeafIndent:
 		return true
 	}
 	return false
@@ -746,12 +745,13 @@ type UIPlacementPlanSource struct {
 type UIPlacementPlanValue struct {
 	Visibility UIPlacementVisibility `json:"visibility,omitempty"`
 	Slot       UIPlacementSlotID     `json:"slot,omitempty"`
-	// The region variant ID or entry variant ID when leaf is variant or entry_variant.
-	Variant  string                      `json:"variant,omitempty"`
-	Order    []UIPlacementID             `json:"order,omitempty"`
-	Limit    *int                        `json:"limit,omitempty"`
-	Indent   *UIPlacementIndent          `json:"indent,omitempty"`
-	Position UIPlacementTimelinePosition `json:"position,omitempty"`
+	// The region variant ID when leaf is variant.
+	Variant UIPlacementVariantID `json:"variant,omitempty"`
+	// The entry variant ID when leaf is binding or entry_variant.
+	EntryVariant UIPlacementEntryVariantID `json:"entry_variant,omitempty"`
+	Order        []UIPlacementID           `json:"order,omitempty"`
+	Limit        *int                      `json:"limit,omitempty"`
+	Indent       *UIPlacementIndent        `json:"indent,omitempty"`
 }
 
 // UIPlacementPlanChangeState: whether applying a planned change adopts a new item, updates the accepted baseline,
@@ -791,15 +791,27 @@ type UIPlacementPlanChange struct {
 	State      UIPlacementPlanChangeState `json:"state"`
 }
 
+// UIPlacementTimelinePlanChange: one selectable timeline class position change in a server-computed diff plan.
+// Clients treat key as an opaque string.
+type UIPlacementTimelinePlanChange struct {
+	Key        string                      `json:"key"`
+	ClassID    UIPlacementTimelineClassID  `json:"class_id"`
+	WriteScope UIPlacementScope            `json:"write_scope"`
+	Current    UIPlacementTimelinePosition `json:"current,omitempty"`
+	Target     UIPlacementTimelinePosition `json:"target"`
+	State      UIPlacementPlanChangeState  `json:"state"`
+}
+
 // UIPlacementPlan: A stateless server-computed diff plan for one client scope against the current recommendation or a
-// named preset.
+// named preset. Keys across changes and timeline_changes must be unique within a plan.
 type UIPlacementPlan struct {
-	Owner      UIPlacementOwnerRef     `json:"owner"`
-	Revision   UIPlacementRevision     `json:"revision"`
-	Scope      UIPlacementScope        `json:"scope"`
-	Source     UIPlacementPlanSource   `json:"source"`
-	PlanDigest string                  `json:"plan_digest"`
-	Changes    []UIPlacementPlanChange `json:"changes"`
+	Owner           UIPlacementOwnerRef             `json:"owner"`
+	Revision        UIPlacementRevision             `json:"revision"`
+	Scope           UIPlacementScope                `json:"scope"`
+	Source          UIPlacementPlanSource           `json:"source"`
+	PlanDigest      string                          `json:"plan_digest"`
+	Changes         []UIPlacementPlanChange         `json:"changes"`
+	TimelineChanges []UIPlacementTimelinePlanChange `json:"timeline_changes,omitempty"`
 }
 
 type UIPlacementPatch struct {
@@ -899,6 +911,7 @@ var uiPlacementsDefs = map[string]func() any{
 	"UIPlacementPlanSource":             func() any { return new(UIPlacementPlanSource) },
 	"UIPlacementPlanValue":              func() any { return new(UIPlacementPlanValue) },
 	"UIPlacementPlanChange":             func() any { return new(UIPlacementPlanChange) },
+	"UIPlacementTimelinePlanChange":     func() any { return new(UIPlacementTimelinePlanChange) },
 	"UIPlacementPlan":                   func() any { return new(UIPlacementPlan) },
 	"UIPlacementPatch":                  func() any { return new(UIPlacementPatch) },
 	"UIPlacementProtectedUndo":          func() any { return new(UIPlacementProtectedUndo) },

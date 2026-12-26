@@ -70,8 +70,13 @@ function mergeDirectoryRichRow(base: Record<string, Object>, incoming: Record<st
   return out;
 }
 
-function publicPlacementPath(view: string): string {
-  return '/api/v1/navigation/placements' + (view ? '?view=' + segment(view) : '');
+function publicPlacementPath(view: string, resolvedHost: string = ''): string {
+  const params: string[] = [];
+  if (view) {
+    params.push('view=' + segment(view));
+    if (resolvedHost) params.push('resolved=' + segment(resolvedHost));
+  }
+  return '/api/v1/navigation/placements' + (params.length > 0 ? '?' + params.join('&') : '');
 }
 
 function completeSessionRow(row: Record<string, Object>): boolean {
@@ -148,8 +153,8 @@ export class HubRepository {
       this.inFlightGets.delete(drop[i]);
     }
   }
-  publicUIPlacements(view: string): Promise<Record<string, Object>> {
-    return this.call(publicPlacementPath(view));
+  publicUIPlacements(view: string, resolvedHost: string = ''): Promise<Record<string, Object>> {
+    return this.call(publicPlacementPath(view, resolvedHost));
   }
   async patchPublicUIPlacements(patch: UIPlacementPatch, view: string): Promise<Record<string, Object>> {
     return this.patchUIPlacements(publicPlacementPath(view), patch);
