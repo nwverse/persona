@@ -17,12 +17,17 @@ import (
 // Entry counts are scanned like disk use: a request gets the latest completed snapshot in O(1) and never repeats a
 // scan that is already running. The first snapshot starts in the background; until it completes, KBStats says so
 // explicitly because its numeric fields still have their zero values and zero must not be mistaken for a real count.
-// Once ready, refreshes are driven by Store.CountsVersion() for in-process mutations and a lightweight periodic
-// 8-directory stat check for external filesystem changes, avoiding per-minute full-store rescans in steady state.
+// Once ready, in-process refreshes are driven by Store.CountsVersion(). For external changes on POSIX filesystems,
+// a lightweight periodic 8-directory stat check detects direct child additions, removals, and renames within
+// kbStatsCountsEvery, while kbStatsCountsMaxAge caps steady-state snapshot age so external in-place edits to nested
+// files (such as <kind>/<id>/meta.json) and ReadOnly instances sharing a directory still converge with bounded delay.
 const (
 	// kbStatsCountsEvery is how often an unchanged entry-count snapshot checks the top-level kind directories
-	// for external filesystem additions or removals.
+	// for external direct-child additions, removals, or renames.
 	kbStatsCountsEvery = time.Minute
+	// kbStatsCountsMaxAge caps how long a completed snapshot is reused without a full recount, bounding
+	// staleness from external in-place edits to nested metadata files and ReadOnly shared-directory observers.
+	kbStatsCountsMaxAge = 30 * time.Minute
 	// kbStatsCountsRetry is the cooldown before retrying a failed count scan.
 	kbStatsCountsRetry = 30 * time.Second
 	// kbStatsCountsBusyRetry is the shorter cooldown when another archive step holds the heavy-disk lock.
@@ -94,11 +99,14 @@ type kbCountsSnapshot struct {
 	maxYield  time.Duration
 }
 
-func (u *kbCountsSnapshot) dirtyLocked(store *kb.Store) bool {
+func (u *kbCountsSnapshot) dirtyLocked(store *kb.Store, now time.Time) bool {
 	if store == nil || u.store != store || u.dir != store.Dir || u.at.IsZero() || !u.ready {
 		return true
 	}
-	return store.CountsVersion() != u.version
+	if store.CountsVersion() != u.version {
+		return true
+	}
+	return now.Sub(u.at) >= kbStatsCountsMaxAge || now.Before(u.at)
 }
 
 func (u *kbCountsSnapshot) dirCheckDueLocked(now time.Time) bool {
@@ -120,7 +128,7 @@ func (u *kbCountsSnapshot) snapshot(store *kb.Store, now time.Time) (counts assi
 	if store != nil && u.dir == store.Dir && u.ready {
 		counts, ready = u.counts, true
 	}
-	needRefresh = !u.refreshing && !u.coolingLocked(now) && (u.dirtyLocked(store) || u.dirCheckDueLocked(now))
+	needRefresh = !u.refreshing && !u.coolingLocked(now) && (u.dirtyLocked(store, now) || u.dirCheckDueLocked(now))
 	return counts, ready, needRefresh
 }
 
@@ -163,7 +171,7 @@ func (c *Component) maybeRefreshKBCounts(parent context.Context, e *kb.Engine, n
 		u.mu.Unlock()
 		return nil
 	}
-	dirty := u.dirtyLocked(store)
+	dirty := u.dirtyLocked(store, now)
 	dirCheckDue := !dirty && u.dirCheckDueLocked(now)
 	if !dirty && !dirCheckDue {
 		u.mu.Unlock()
@@ -187,7 +195,7 @@ func (c *Component) maybeRefreshKBCounts(parent context.Context, e *kb.Engine, n
 			u.mu.Unlock()
 			return nil
 		}
-		if !u.dirtyLocked(store) && u.version == savedVer && savedDirStamp.matches(curDirStamp) {
+		if !u.dirtyLocked(store, now) && u.version == savedVer && savedDirStamp.matches(curDirStamp) {
 			u.checkedAt = now
 			u.mu.Unlock()
 			return nil

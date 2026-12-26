@@ -57,6 +57,7 @@ type anchorSummaryCache struct {
 	lru        *list.List
 	inFlight   map[string]*anchorSummaryFlight
 	parses     atomic.Int64
+	parseFn    func(path, source string) (*historyAnchorsSummary, bool, anchorFileStamp, error) // test hook; nil uses parseHistoryAnchorsSummary
 }
 
 var defaultAnchorSummaryCache = newAnchorSummaryCache(defaultAnchorSummaryCacheEntries)
@@ -200,7 +201,11 @@ func (c *anchorSummaryCache) load(path, source string) (*historyAnchorsSummary, 
 	}()
 
 	c.parses.Add(1)
-	summary, cleanJournal, openStamp, parseErr = parseHistoryAnchorsSummary(cleanPath, source)
+	parse := c.parseFn
+	if parse == nil {
+		parse = parseHistoryAnchorsSummary
+	}
+	summary, cleanJournal, openStamp, parseErr = parse(cleanPath, source)
 	if errors.Is(parseErr, fs.ErrNotExist) {
 		summary = &historyAnchorsSummary{Source: source, Format: historyAnchorFormat}
 		parseErr = nil

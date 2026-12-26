@@ -501,7 +501,9 @@ func appendSynced(path string, raw []byte) (res appendFileResult, err error) {
 			res.newSize = infoAfter.Size()
 			res.modTime = infoAfter.ModTime()
 			res.postStamp = anchorStampFromInfo(infoAfter)
-			res.postOK = true
+			sameFile := res.preStamp.hasInode == res.postStamp.hasInode &&
+				(!res.preStamp.hasInode || (res.preStamp.dev == res.postStamp.dev && res.preStamp.ino == res.postStamp.ino))
+			res.postOK = sameFile && res.newSize == res.appendOff+int64(len(raw))
 		}
 	}
 	if cerr := f.Close(); werr == nil {
