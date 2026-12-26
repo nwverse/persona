@@ -35,14 +35,14 @@ func ReadScene(ctx context.Context, provider interface{ MemorySourcesGeneration(
 		return memoryapp.Merged{}
 	}
 	gen := provider.MemorySourcesGeneration()
-	if pool.Generation() != nil && *pool.Generation() != gen {
+	configured := memoryapp.SceneConfigured(provider)
+	if configured || pool.Generation() != nil && *pool.Generation() != gen {
 		pool = memoryapp.Merged{}
 	}
 	params := scene.Request(auto)
 	if !SceneQueryAllowed(params.Query, params.Space) {
 		return pool
 	}
-	configured := memoryapp.SceneConfigured(provider)
 	timeout := 350 * time.Millisecond
 	if configured {
 		if params.Query == "" {

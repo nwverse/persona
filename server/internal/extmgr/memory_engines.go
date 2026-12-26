@@ -21,9 +21,9 @@ const (
 	memoryEngineTimeoutMax = 5000
 )
 
-// memoryEngineConfig is owner-managed manager.json policy. A nil config
+// memoryEngineConfig is owner-managed manager.json policy. A missing primary
 // keeps implicit v1 discovery. A configured plan is an explicit allowlist
-// in priority order, with at most one designated writer.
+// in priority order, with one optional writer.
 type memoryEngineConfig struct {
 	Primary      *memoryEngineBinding  `json:"primary,omitempty"`
 	Supplemental []memoryEngineBinding `json:"supplemental,omitempty"`
@@ -41,10 +41,9 @@ type memoryEngineBinding struct {
 	Contribution      string `json:"contribution"`
 	Dataset           string `json:"dataset"`
 	memoryInstallation
-	Spaces          []string `json:"spaces"` // The empty string explicitly grants the main space.
-	ShareQuery      bool     `json:"share_query,omitempty"`
-	AllowRemote     bool     `json:"allow_remote,omitempty"`
-	AllowLegacyPool bool     `json:"allow_legacy_pool,omitempty"`
+	Spaces      []string `json:"spaces"` // The empty string explicitly grants the main space.
+	ShareQuery  bool     `json:"share_query,omitempty"`
+	AllowRemote bool     `json:"allow_remote,omitempty"`
 	// Write records the owner's choice for a dataset. Retain additionally
 	// requires the explicit owner namespace and permitted visibility.
 	Write           bool     `json:"write,omitempty"`
@@ -126,6 +125,9 @@ func (t *memorySourcesTracker) replaceEngines(c *memoryEngineConfig) {
 		st.cancel()
 	}
 	clear(t.entries)
+	if c != nil && c.Primary == nil {
+		c = nil
+	}
 	t.engines = c
 	t.targetedPending = false
 	memorySourcesChanged()
@@ -139,10 +141,7 @@ type memoryEngineTarget struct {
 // MemorySceneConfigured lets internal callers enable scoped recall even for
 // scenes that used only the legacy pool by default.
 func (h *Manager) MemorySceneConfigured() bool {
-	if !h.startedNow() || h.extensions == nil {
-		return false
-	}
-	return h.extensions.memory.engineConfig() != nil
+	return h.PrimaryMemoryConfigured()
 }
 
 func (h *Manager) LocalPrimaryMemory() bool {

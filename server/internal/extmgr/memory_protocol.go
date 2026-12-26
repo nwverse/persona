@@ -9,16 +9,12 @@ import (
 
 	"github.com/nwverse/persona/sdk/go/ext"
 	"github.com/nwverse/persona/sdk/go/wire"
-	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extension/host"
 	"github.com/nwverse/persona/server/internal/extension/negotiation"
 	"github.com/nwverse/persona/server/internal/extwire"
-	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 const memoryContractVersion = 2
-
-var errMemoryLegacyContract = errors.New("the memory source only answers the legacy read")
 
 type memoryProcessCaller struct {
 	proc       *host.Proc
@@ -35,7 +31,12 @@ func (t *memorySourcesTracker) processCaller(hp *hubExtension, id string, ctx co
 		if caller == nil {
 			return nil, 0, nil, host.ErrNotRunning
 		}
-		return caller, t.procGeneration(hp), nil, nil
+		var capabilities negotiation.Set
+		if hp != nil && hp.proc != nil {
+			result, _ := hp.proc.Result()
+			capabilities = result.HostCapabilities
+		}
+		return caller, t.procGeneration(hp), capabilities, nil
 	}
 	if hp == nil || hp.proc == nil {
 		return nil, 0, nil, host.ErrNotRunning
@@ -95,13 +96,6 @@ func (c memoryV2Caller) Call(ctx context.Context, method string, params, out any
 		IncludeAssistantOnly: c.includeAssistantOnly,
 	}, out)
 	if err != nil {
-		var remote *rpc.Error
-		if p.After == "" && errors.As(err, &remote) &&
-			(remote.Code == extension.CodeUnsupported || remote.Code == extension.CodeUnknownMethod ||
-				strings.Contains(strings.ToLower(remote.Message), "unknown field") &&
-					(strings.Contains(remote.Message, "contract_version") || strings.Contains(remote.Message, "dataset_id"))) {
-			return errMemoryLegacyContract
-		}
 		return err
 	}
 	raw := *out.(*json.RawMessage)
@@ -115,42 +109,31 @@ func (c memoryV2Caller) Call(ctx context.Context, method string, params, out any
 	if err := json.Unmarshal(raw, &ack); err != nil {
 		return errors.New("invalid memory contract response")
 	}
-	if p.After == "" && ack.Version == 0 && ack.Dataset == "" {
-		return errMemoryLegacyContract
-	}
 	if ack.Version != memoryContractVersion || ack.Dataset != c.dataset {
 		return errors.New("memory response does not match its negotiated contract or dataset")
 	}
 	return nil
 }
 
-func readMemoryEngine(ctx context.Context, caller memoryCaller, capabilities negotiation.Set, legacy bool, b MemoryReadBounds, binding memoryEngineBinding, scene memorySceneRead, r *MemorySourceRead) (tried, downgraded bool) {
+func readMemoryEngine(ctx context.Context, caller memoryCaller, capabilities negotiation.Set, b MemoryReadBounds, binding memoryEngineBinding, scene memorySceneRead, r *MemorySourceRead) bool {
 	n := capabilities.Negotiate(negotiation.Request{
 		Capability: negotiation.MemoryEntriesContract, Contribution: binding.Contribution, Method: extwire.MethodMemoryEntries,
 		MaxVersion: memoryContractVersion, MaxDeadlineMS: b.CallTimeout.Milliseconds(),
 	})
-	if !legacy && n.Version == memoryContractVersion {
-		if n.DeadlineMS > 0 {
-			b.CallTimeout = min(b.CallTimeout, time.Duration(n.DeadlineMS)*time.Millisecond)
-		}
-		p := scene.MemoryEntriesParams
-		p.Contribution = binding.Contribution
-		if !binding.ShareQuery {
-			p.Query, p.Projects = "", nil
-		}
-		v2 := memoryV2Caller{memoryCaller: caller, dataset: binding.Dataset, answerMost: b.AnswerMost, includeAssistantOnly: scene.includeAssistantOnly}
-		r.Pages, r.Err = readMemoryQuery(ctx, v2, &p, b, &r.Drops)
-		if !errors.Is(r.Err, errMemoryLegacyContract) {
-			r.SceneMatched = r.Err == nil && strings.TrimSpace(p.Query) != ""
-			return true, false
-		}
-		r.Drops = nil
-		downgraded = true
-	}
-	if !binding.AllowLegacyPool {
+	if n.Version != memoryContractVersion {
 		r.Err = errMemoryReadNotGranted
-		return false, downgraded
+		return false
 	}
-	r.Pages, r.Err = readMemoryPagesCollect(ctx, caller, binding.Contribution, b, &r.Drops)
-	return true, downgraded
+	if n.DeadlineMS > 0 {
+		b.CallTimeout = min(b.CallTimeout, time.Duration(n.DeadlineMS)*time.Millisecond)
+	}
+	p := scene.MemoryEntriesParams
+	p.Contribution = binding.Contribution
+	if !binding.ShareQuery {
+		p.Query, p.Projects = "", nil
+	}
+	v2 := memoryV2Caller{memoryCaller: caller, dataset: binding.Dataset, answerMost: b.AnswerMost, includeAssistantOnly: scene.includeAssistantOnly}
+	r.Pages, r.Err = readMemoryQuery(ctx, v2, &p, b, &r.Drops)
+	r.SceneMatched = r.Err == nil && strings.TrimSpace(p.Query) != ""
+	return true
 }

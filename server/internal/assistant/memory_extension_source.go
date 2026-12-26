@@ -83,11 +83,17 @@ func (c *memoryExtensionCache) cache() *memrecall.BatchCache[memoryExtensionBatc
 
 // MemoryExtensionEntries is the merged batch for the current generation, waiting at most three seconds on cold start.
 func (c *memoryExtensionCache) MemoryExtensionEntries(ctx context.Context, _ bool) (memoryExtensionBatch, error) {
+	if c.MemorySceneConfigured() {
+		return memoryExtensionBatch{}, nil
+	}
 	return c.cache().Get(ctx, 3*time.Second, errMemorySourcesSlow)
 }
 
 // CachedMemoryExtensionEntries returns the current generation's cached batch without waiting (principle 7).
 func (c *memoryExtensionCache) CachedMemoryExtensionEntries(ctx context.Context) memoryExtensionBatch {
+	if c.MemorySceneConfigured() {
+		return memoryExtensionBatch{}
+	}
 	return c.cache().Cached(ctx)
 }
 

@@ -214,11 +214,11 @@ as `owner`, `worker`, `space:<id>` or `guest:<id>`. A guest uses its current non
 Guest reads never fall back to the owner's main space. A single bound knowledge project or topic supplies
 `topic` when query sharing is allowed. The main conversation has no topic filter. A topic never grants access.
 
-A primary cannot populate the shared standing cache. To keep a legacy provider for standing and Inbox,
-pin its installation, permission digest and dataset as a supplemental binding, grant the main space
-and enable `allow_legacy_pool`. Revocation invalidates cached entries. Dispatch checks eligibility before
-and after the provider responds. Only automatic main facts skip conversational filler and queries over
-2,048 bytes. All configured reads reject credential requests and private query text.
+Without a primary, enabled memory extensions supply the usual standing, Inbox, dispatch and recall entries.
+Selecting a primary disables legacy reads, including optional recall and tension briefs. Only scoped engines
+can answer queries. If they fail, local rules and lexical search remain available. Revocation invalidates cached entries.
+Dispatch checks eligibility before and after the provider responds. Only automatic main facts skip
+conversational filler and queries over 2,048 bytes. All configured reads reject credential requests and private query text.
 
 ## Why files
 

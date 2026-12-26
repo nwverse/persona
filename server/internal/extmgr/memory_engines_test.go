@@ -125,12 +125,12 @@ func memoryTestBinding(t *testing.T, h *Manager, id string) memoryEngineBinding 
 	}
 	return memoryEngineBinding{Extension: id, Contribution: id, Dataset: "sample",
 		memoryInstallation: memoryInstallation{p.Record.InstalledAt, p.Record.GrantedDigest},
-		Spaces:             []string{""}, AllowLegacyPool: true, MaxBytes: 128, TimeoutMS: 1000}
+		Spaces:             []string{""}, MaxBytes: 128, TimeoutMS: 1000}
 }
 
 func TestMemoryEngineRollingUpgrade(t *testing.T) {
 	for _, tc := range []struct{ mode, text string }{
-		{"v1", "legacy pool"}, {"v2", "scoped v2 pool"}, {"downgrade", "legacy pool"},
+		{"v1", ""}, {"v2", "scoped v2 pool"}, {"downgrade", ""},
 	} {
 		t.Run(tc.mode, func(t *testing.T) {
 			h, _ := extensionTestHub(t)
@@ -157,28 +157,25 @@ func TestMemoryEngineRollingUpgrade(t *testing.T) {
 				t.Fatalf("scoped grant populated the shared pool: %+v", reads)
 			}
 			p := wire.MemoryEntriesParams{Query: "private question", Projects: []string{"private-project"}}
-			assertMemoryText(t, h.MemorySceneReads(ctx, b, p), tc.text)
-			assertMemoryText(t, h.PrimaryMemorySceneReads(ctx, b, p, false), tc.text)
-			privateText := tc.text
-			if tc.mode == "v2" {
-				privateText = "assistant-only v2 pool"
+			for i, reads := range [][]MemorySourceRead{h.MemorySceneReads(ctx, b, p), h.PrimaryMemorySceneReads(ctx, b, p, false), h.PrimaryMemorySceneReads(ctx, b, p, true), h.MemorySceneReads(ctx, b, p)} {
+				if tc.mode != "v2" {
+					if len(reads) != 1 || reads[0].Err == nil || len(reads[0].Pages) != 0 {
+						t.Fatalf("unexpected legacy fallback: %+v", reads)
+					}
+					continue
+				}
+				if i == 2 {
+					assertMemoryText(t, reads, "assistant-only v2 pool")
+				} else {
+					assertMemoryText(t, reads, tc.text)
+				}
 			}
-			assertMemoryText(t, h.PrimaryMemorySceneReads(ctx, b, p, true), privateText)
-			assertMemoryText(t, h.MemorySceneReads(ctx, b, p), tc.text)
 			p.Space = "ungranted"
 			if reads := h.MemorySceneReads(ctx, b, p); len(reads) != 1 || !errors.Is(reads[0].Err, errMemoryReadNotGranted) {
 				t.Fatalf("ungranted scene: %+v", reads)
 			}
-			strict := binding
-			strict.AllowLegacyPool = false
-			h.extensions.memory.replaceEngines(&memoryEngineConfig{Primary: &strict, MaxBytes: strict.MaxBytes})
-			p.Space = ""
-			reads := h.MemorySceneReads(ctx, b, p)
-			if tc.mode == "v2" {
-				assertMemoryText(t, reads, tc.text)
-			} else if len(reads) != 1 || !errors.Is(reads[0].Err, errMemoryReadNotGranted) || len(reads[0].Pages) != 0 {
-				t.Fatalf("legacy read without a pool grant: %+v", reads)
-			}
+			h.extensions.memory.replaceEngines(nil)
+			assertMemoryText(t, h.MemorySourceReads(ctx, b), "legacy pool")
 		})
 	}
 }
@@ -260,13 +257,22 @@ func TestMemoryEngineSingleDatasetWriter(t *testing.T) {
 	}
 }
 
+func scopedMemoryAnswer(out any, entries ...wire.MemoryEntry) error {
+	raw, err := json.Marshal(map[string]any{"contract_version": 2, "dataset_id": "sample", "tagged": true, "has_more": false, "entries": entries})
+	*out.(*json.RawMessage) = raw
+	return err
+}
+
 func TestMemoryEngineGrantDisableAndUninstallCancelReads(t *testing.T) {
 	for _, change := range []string{"grant", "disable", "uninstall", "generation"} {
 		t.Run(change, func(t *testing.T) {
 			h, _ := extensionTestHub(t)
 			const id = "qa-memory"
-			pkg := memoryEnginePackage(t, id, "v1")
+			pkg := memoryEnginePackage(t, id, "v2")
 			installForTest(t, h, pkg)
+			if err := h.extensions.get(id).proc.Wait(t.Context()); err != nil {
+				t.Fatal(err)
+			}
 			m := &h.extensions.memory
 			binding := memoryTestBinding(t, h, id)
 			binding.TimeoutMS = 4000
@@ -349,7 +355,10 @@ func TestPrimaryMemorySearchBudgetFollowsProviderRank(t *testing.T) {
 func TestMemoryEnginePriorityAndBudgetIgnoreCompletionOrder(t *testing.T) {
 	h, _ := extensionTestHub(t)
 	for _, id := range []string{"qa-primary", "qa-overlay"} {
-		installForTest(t, h, memoryEnginePackage(t, id, "v1"))
+		installForTest(t, h, memoryEnginePackage(t, id, "v2"))
+		if err := h.extensions.get(id).proc.Wait(t.Context()); err != nil {
+			t.Fatal(err)
+		}
 	}
 	primary, overlay := memoryTestBinding(t, h, "qa-primary"), memoryTestBinding(t, h, "qa-overlay")
 	primary.MaxBytes, overlay.MaxBytes = 8, 8
@@ -378,9 +387,7 @@ func TestMemoryEnginePriorityAndBudgetIgnoreCompletionOrder(t *testing.T) {
 				}
 				defer close(overlayAnswered)
 			}
-			raw, err := json.Marshal(wire.MemoryEntriesResult{Tagged: true, Entries: entries})
-			*out.(*json.RawMessage) = raw
-			return err
+			return scopedMemoryAnswer(out, entries...)
 		})
 	}
 	bounds := memoryTestBounds()
@@ -396,7 +403,10 @@ func TestMemoryEnginePriorityAndBudgetIgnoreCompletionOrder(t *testing.T) {
 func TestMemoryEngineTimeoutBackoffAndHalfOpen(t *testing.T) {
 	h, _ := extensionTestHub(t)
 	for _, id := range []string{"qa-primary", "qa-overlay"} {
-		installForTest(t, h, memoryEnginePackage(t, id, "v1"))
+		installForTest(t, h, memoryEnginePackage(t, id, "v2"))
+		if err := h.extensions.get(id).proc.Wait(t.Context()); err != nil {
+			t.Fatal(err)
+		}
 	}
 	primary, overlay := memoryTestBinding(t, h, "qa-primary"), memoryTestBinding(t, h, "qa-overlay")
 	primary.TimeoutMS = 40
@@ -410,7 +420,7 @@ func TestMemoryEngineTimeoutBackoffAndHalfOpen(t *testing.T) {
 	m.caller = func(id string) memoryCaller {
 		return memoryEngineCaller(func(ctx context.Context, _ string, _, out any) error {
 			if id == overlay.Extension {
-				return fixtureMemoryAnswer(out, "available")
+				return scopedMemoryAnswer(out, wire.MemoryEntry{ID: "same-id", Text: "available", Status: "active"})
 			}
 			switch primaryCalls.Add(1) {
 			case 1, 2:
@@ -426,7 +436,7 @@ func TestMemoryEngineTimeoutBackoffAndHalfOpen(t *testing.T) {
 					return ctx.Err()
 				}
 			}
-			return fixtureMemoryAnswer(out, "recovered")
+			return scopedMemoryAnswer(out, wire.MemoryEntry{ID: "same-id", Text: "recovered", Status: "active"})
 		})
 	}
 	bounds := memoryTestBounds()
@@ -528,35 +538,45 @@ func TestMemoryEngineRejectsUnexpectedDataset(t *testing.T) {
 		*out.(*json.RawMessage) = json.RawMessage(`{"contract_version":2,"dataset_id":"foreign","entries":[],"has_more":false,"tagged":true}`)
 		return nil
 	})
-	binding := memoryEngineBinding{Contribution: "memory", Dataset: "allowed", AllowLegacyPool: true}
+	binding := memoryEngineBinding{Contribution: "memory", Dataset: "allowed"}
 	var read MemorySourceRead
-	readMemoryEngine(t.Context(), caller, capabilities, false, memoryTestBounds(), binding, memorySceneRead{}, &read)
+	readMemoryEngine(t.Context(), caller, capabilities, memoryTestBounds(), binding, memorySceneRead{}, &read)
 	if read.Err == nil || len(read.Pages) != 0 || calls != 1 {
 		t.Fatalf("wrong dataset admitted or downgraded: %+v, calls=%d", read, calls)
 	}
 }
 
-func TestSupplementalStandingGrant(t *testing.T) {
+func TestPrimaryExcludesLegacyMemoryReads(t *testing.T) {
 	h, _ := extensionTestHub(t)
-	for _, id := range []string{"qa-primary", "qa-secondary"} {
-		installForTest(t, h, memoryEnginePackage(t, id, "v1"))
-		if err := h.extensions.get(id).proc.Wait(t.Context()); err != nil {
+	ctx, b := t.Context(), memoryTestBounds()
+	for id, mode := range map[string]string{"qa-primary": "v2", "qa-secondary": "v1"} {
+		installForTest(t, h, memoryEnginePackage(t, id, mode))
+		if err := h.extensions.get(id).proc.Wait(ctx); err != nil {
 			t.Fatal(err)
 		}
 	}
 	primary := memoryTestBinding(t, h, "qa-primary")
 	other := memoryTestBinding(t, h, "qa-secondary")
-	for _, grant := range []bool{false, true} {
-		other.AllowLegacyPool = grant
-		h.extensions.memory.replaceEngines(&memoryEngineConfig{Primary: &primary, Supplemental: []memoryEngineBinding{other}, MaxBytes: 256})
-		rows := h.MemorySourceReads(t.Context(), memoryTestBounds())
-		if grant {
-			assertMemoryText(t, rows, "legacy pool")
-			if rows[0].Extension != other.Extension {
-				t.Fatal("primary in standing pool")
-			}
-		} else if len(rows) != 0 {
-			t.Fatal(rows)
+	m := &h.extensions.memory
+	cfg := &memoryEngineConfig{Supplemental: []memoryEngineBinding{other}, MaxBytes: 256}
+	m.replaceEngines(cfg)
+	if rows := h.MemorySourceReads(ctx, b); len(rows) != 2 {
+		t.Fatalf("missing automatic discovery: %+v", rows)
+	} else {
+		assertMemoryText(t, rows[1:], "legacy pool")
+	}
+	m.replaceEngines(&memoryEngineConfig{Primary: &primary, Supplemental: cfg.Supplemental, MaxBytes: 256})
+	if rows := h.MemorySourceReads(ctx, b); len(rows) != 0 {
+		t.Fatal(rows)
+	}
+	rows := h.MemorySceneReads(ctx, b, wire.MemoryEntriesParams{Query: "delivery"})
+	if len(rows) != 2 || !errors.Is(rows[1].Err, errMemoryReadNotGranted) || len(rows[1].Pages) != 0 {
+		t.Fatalf("unscoped read: %+v", rows)
+	}
+	assertMemoryText(t, rows[:1], "scoped v2 pool")
+	for _, method := range []string{extension.MemorySourceRecallMethod, extension.MemorySourceTensionBriefMethod} {
+		if _, err := h.extensions.memoryMethodTargets(other.Extension, method); !errors.Is(err, ErrMemoryProviderMissing) {
+			t.Fatalf("legacy method %s: %v", method, err)
 		}
 	}
 }

@@ -116,7 +116,7 @@ type memoryMethodTarget struct {
 // memoryMethodTargets lists enabled, running contributions. src.On already covers enablement, installation health and
 // the contribution switch; a non-nil caller adds the running-process requirement.
 func (ps *extensions) memoryMethodTargets(provider, method string) ([]memoryMethodTarget, error) {
-	if ps == nil || ps.reg == nil {
+	if ps == nil || ps.reg == nil || (method != extension.MemorySourceLedgerFeedbackMethod && ps.memory.engineConfig() != nil) {
 		return nil, ErrMemoryProviderMissing
 	}
 	var targets []memoryMethodTarget

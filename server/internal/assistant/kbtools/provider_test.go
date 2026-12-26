@@ -33,8 +33,11 @@ func TestMemoryScenePreservesPoolMetadata(t *testing.T) {
 
 func TestSceneQueryPrivacyBeforeDispatch(t *testing.T) {
 	r := &kbtoolstest.SceneReader{Configured: true}
-	for _, query := range []string{"my API key", "my passphrase", "medical diagnosis"} {
-		kbtools.ReadScene(t.Context(), r, memoryapp.Scene{}.WithQuery(query), false, memoryapp.Merged{})
+	pool := memoryapp.CachedPool([]memoryapp.Entry{{}}, true, nil, 0, nil, nil)
+	for _, query := range []string{"my API key", "my passphrase", "medical diagnosis", "API_KEY", "pass-word"} {
+		if got := kbtools.ReadScene(t.Context(), r, memoryapp.Scene{}.WithQuery(query), false, pool); len(got.Entries()) != 0 {
+			t.Fatal("private query restored the legacy pool")
+		}
 	}
 	if len(r.Asked) != 0 {
 		t.Fatal("private query reached an engine")
@@ -84,7 +87,6 @@ func (r *expiringReader) MemorySceneReads(ctx context.Context, _ extmgr.MemoryRe
 }
 func TestSceneDeadlineKeepsOnlyLivePool(t *testing.T) {
 	r := &expiringReader{}
-	r.Configured = true
 	pool := memoryapp.CachedPool([]memoryapp.Entry{{}}, true, nil, 42, nil, new(uint64))
 	read := func(ctx context.Context) int {
 		return kbtools.ReadScene(ctx, r, memoryapp.Scene{}.WithQuery("delivery"), true, pool).Budget()
@@ -92,11 +94,16 @@ func TestSceneDeadlineKeepsOnlyLivePool(t *testing.T) {
 	if read(t.Context()) != 42 {
 		t.Error("timeout lost current pool")
 	}
+	r.Configured = true
+	if read(t.Context()) != 0 {
+		t.Error("primary timeout restored the legacy pool")
+	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	if read(ctx) != 0 {
 		t.Error("cancelled parent")
 	}
+	r.Configured = false
 	r.revoke = true
 	if read(t.Context()) != 0 {
 		t.Error("revoked pool")

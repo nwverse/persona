@@ -779,17 +779,17 @@ func TestMemorySceneProviderAndTool(t *testing.T) {
 	if err != nil || !strings.Contains(got, "verify assumptions") || strings.Contains(got, "outside project") || strings.Contains(got, "private example") {
 		t.Fatal(err, got)
 	}
-	s.handOffMemory(t.Context(), PlanTask{Title: "checkpoint", Origin: "qa-main", OwnerStarted: true}, p.MachineID)
-	if len(r.Asked) != 2 {
-		t.Fatal("handoff queried a legacy provider")
-	}
+	task := PlanTask{Title: entryQAMain.Text, Origin: "qa-main", OwnerStarted: true}
+	s.handOffMemory(t.Context(), task, p.MachineID)
 	r.Configured = true
-	s.handOffMemory(t.Context(), PlanTask{Title: "checkpoint", Origin: "qa-main", OwnerStarted: true}, p.MachineID)
-	if len(r.Asked) != 3 || r.Budget <= 350*time.Millisecond || r.Budget > 1500*time.Millisecond ||
+	if local := s.handOffMemory(t.Context(), task, p.MachineID); !slices.Contains(entryIDList(local.Entries), string(entryQAMain.ID)) || len(r.Asked) != 2 {
+		t.Fatalf("handoff: %+v, reads: %v", local.Entries, r.Asked)
+	}
+	if !strings.Contains(s.Context(t.Context(), p).Text, "verify assumptions") || len(r.Asked) != 3 || r.Budget <= 350*time.Millisecond || r.Budget > 1500*time.Millisecond ||
 		r.Asked[0].Space != "qa-plain" || r.Asked[0].Domain != "work" || r.Asked[0].Query != "checkpoint" || !slices.Contains(r.Asked[0].Layers, "stance") ||
 		!slices.Equal(r.Asked[1].Projects, []string{"demo"}) || !slices.Equal(r.Asked[1].Layers, []string{"stance"}) ||
-		r.Asked[2].Space != "" || r.Asked[2].Query != "checkpoint" {
-		t.Fatalf("unexpected scene reads for recall, decisions query, and worker handoff: %+v", r.Asked)
+		r.Asked[2].Space != "qa-plain" || r.Asked[2].Query != "checkpoint" {
+		t.Fatalf("unexpected scene reads for legacy and scoped recall: %+v", r.Asked)
 	}
 }
 
