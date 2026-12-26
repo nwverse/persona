@@ -266,7 +266,7 @@ func TestHubModeChosenWhileReadinessIsProbed(t *testing.T) {
 	// Another contribution chosen: no answer stands; the upload waits for the probe and takes its answer.
 	gate := make(chan struct{})
 	h.tr.set(func(f *fakeTranscriber) { f.infoHook = func() { <-gate } })
-	h.s.transcriptionReady.Choose("another")
+	h.s.transcriptionReady.Reset()
 	go h.s.transcriptionReadyNow()
 	uploaded := make(chan map[string]any, 1)
 	go func() { uploaded <- h.hubUpload(meetingOther, 1, nil) }()

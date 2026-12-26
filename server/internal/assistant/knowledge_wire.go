@@ -113,7 +113,9 @@ func (h knowledgeHost) RecordingOn() bool                                       
 func (h knowledgeHost) RecordingRoutes(func(http.ResponseWriter, *http.Request) *kb.Engine) {}
 func (h knowledgeHost) RecordingTextDaysNow() int                                           { return h.s.recordingTextDaysNow() }
 func (h knowledgeHost) RecordingWait(d time.Duration)                                       { h.s.recordingWait(d) }
-func (h knowledgeHost) TranscriptionReadyCached() bool                                      { return h.s.transcriptionReadyCached() }
+func (h knowledgeHost) TranscriptionReadyCached() bool {
+	return h.s.transcriptionReady.CachedMeeting(h.s.transcriptionSource())
+}
 func (h knowledgeHost) TaskLessonRoutes(engine func(http.ResponseWriter, *http.Request) *kb.Engine) {
 	h.s.taskLessonRoutes(engine)
 }

@@ -210,7 +210,7 @@ func (s *Service) SetExtensions(e ExtensionTools) {
 	if started, ok := e.(interface{ Started() <-chan struct{} }); ok && s.repoExt != nil {
 		s.repoStarted = started.Started()
 	}
-	s.transcriptionReadinessReset()
+	s.transcriptionReady.Reset()
 	s.setMemorySources(e) // the memory extensions' entries (memory_extension_source.go)
 	s.approvalDurable().SetExtensions(e)
 }

@@ -61,6 +61,9 @@ func (h *Manager) notifyRecordingRuntimeChanged() {
 	if h.opts.ModuleAliasesChanged != nil {
 		h.opts.ModuleAliasesChanged()
 	}
+	if h.opts.TranscriptionChanged != nil {
+		h.opts.TranscriptionChanged() // a meeting can be transcribed only while recording runs
+	}
 }
 
 type recordingProxyRun struct {
@@ -258,9 +261,6 @@ func (h *Manager) activateRecordingRun(hp *hubExtension, runID string) {
 	}
 	runtime.SetCandidateReady(runID, generation, true)
 	h.notifyRecordingRuntimeChanged()
-	if onReady := h.opts.TranscriptionChanged; onReady != nil {
-		onReady()
-	}
 	runCtx, cancelRun, ok := hp.proc.BindRun(context.Background())
 	if !ok {
 		cancelRun()

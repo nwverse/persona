@@ -231,7 +231,7 @@ func TestTranscriptionReadinessWithAndWithoutRecording(t *testing.T) {
 				}
 				if recording { // the recording extension stops; nothing else changes
 					s.backgroundComponents.recordingRuntime.SetCandidateReady("run", 1, false)
-					if !shows(true, false) || s.transcriptionReadyNow() || s.transcriptionReadyCached() {
+					if !shows(true, false) || s.transcriptionReadyNow() {
 						t.Fatal("a meeting is ready without recording, or dictation is not")
 					}
 				}
@@ -413,7 +413,7 @@ func TestMeetingTranscriptionReadinessWakesOnChange(t *testing.T) {
 	f.hook = func(context.Context, string) { calls <- struct{}{} }
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
-	go func() { defer close(done); s.transcriptionReadyLoop(ctx) }()
+	go func() { defer close(done); s.transcriptionReady.Loop(ctx, s.transcriptionSource()) }()
 	t.Cleanup(func() {
 		cancel()
 		select {

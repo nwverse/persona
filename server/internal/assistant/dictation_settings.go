@@ -5,8 +5,6 @@ import (
 	"encoding/json"
 	"slices"
 	"strings"
-
-	"github.com/nwverse/persona/server/internal/assistant/exttranscribe"
 )
 
 func dictationModeOf(v Settings) string {
@@ -71,25 +69,4 @@ func dictationChoice(v Settings) string {
 		install = *v.DictationTranscriptionInstall
 	}
 	return ref + "|" + install
-}
-
-// dictationAsker is what the readiness of a contribution chosen for dictation alone is asked with. A dictation that
-// follows the meetings' choice has none of its own to ask.
-func (s *Service) dictationAsker() exttranscribe.Asker {
-	return s.transcriptionAsker(func(v Settings) exttranscribe.Choice {
-		ref, chosen := s.dictationRefOf(v)
-		return exttranscribe.Choice{Key: dictationChoice(v), Ref: ref, Chosen: chosen && dictationExtensionOf(v) != ""}
-	})
-}
-
-// dictationReadyNow is dictation_transcription_ready: whether dictation's contribution can transcribe, whatever the
-// recording extension does. It never waits for the contribution.
-func (s *Service) dictationReadyNow(v Settings) bool {
-	if _, chosen := s.dictationRefOf(v); !chosen {
-		return false
-	}
-	if dictationExtensionOf(v) == "" {
-		return s.transcriptionReady.Look(s.runCtx(), s.meetingAsker())
-	}
-	return s.dictationReady.Look(s.runCtx(), s.dictationAsker())
 }

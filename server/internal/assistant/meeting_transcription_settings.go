@@ -86,77 +86,68 @@ func (s *Service) transcriptionChoice(v Settings) string {
 	return choice
 }
 
-// meetingAsker is what the readiness of the contribution chosen for meetings is asked with (exttranscribe.Readiness).
-func (s *Service) meetingAsker() exttranscribe.Asker {
-	return s.transcriptionAsker(func(v Settings) exttranscribe.Choice {
-		ref, chosen := s.transcriptionRefOf(v)
-		return exttranscribe.Choice{Key: s.transcriptionChoice(v), Ref: ref, Chosen: chosen}
-	})
+// transcriptionChoices are the contributions v chooses for meetings and for dictation. Dictation that names none of its
+// own has the meetings' one.
+func (s *Service) transcriptionChoices(v Settings) exttranscribe.Choices {
+	ref, chosen := s.transcriptionRefOf(v)
+	meetings := exttranscribe.Choice{Key: s.transcriptionChoice(v), Ref: ref, Chosen: chosen}
+	if dictationExtensionOf(v) == "" {
+		return exttranscribe.Choices{Meetings: meetings, Dictation: meetings}
+	}
+	ref, chosen = s.dictationRefOf(v)
+	return exttranscribe.Choices{Meetings: meetings, Dictation: exttranscribe.Choice{Key: dictationChoice(v), Ref: ref, Chosen: chosen}}
 }
 
-func (s *Service) transcriptionAsker(choice func(Settings) exttranscribe.Choice) exttranscribe.Asker {
-	return exttranscribe.Asker{
+// transcriptionSource is what the readiness of both is asked with (exttranscribe.Ready).
+func (s *Service) transcriptionSource() exttranscribe.Source {
+	return exttranscribe.Source{
 		Transcribers: func() exttranscribe.Transcribers { return s.trans },
-		Choice: func(ctx context.Context) (exttranscribe.Choice, bool) {
+		Choices: func(ctx context.Context) (exttranscribe.Choices, bool) {
 			v, ok := s.settingsLastGood(ctx)
 			if !ok {
-				return exttranscribe.Choice{}, false
+				return exttranscribe.Choices{}, false
 			}
-			return choice(v), true
+			return s.transcriptionChoices(v), true
 		},
-		Timeout:  transcriptionInfoTimeout,
-		Announce: func() { broadcastSettingsChanged(s.runCtx(), s) },
+		Recording: s.recordingOn,
+		Timeout:   transcriptionInfoTimeout,
+		Tell: func() {
+			s.prefs.profileFlight.Invalidate() // the reads this leads to never join one begun before
+			broadcastSettingsChanged(s.runCtx(), s)
+		},
 	}
 }
 
-// transcriptionReadinessChanged: the extensions' registry changed: the answers are asked again (and stand meanwhile).
-func (s *Service) transcriptionReadinessChanged() {
-	s.transcriptionReady.Changed()
-	s.dictationReady.Changed()
-}
-
-// transcriptionReadinessReset: the transcribers changed (SetExtensions): no answer stands until one is asked.
-func (s *Service) transcriptionReadinessReset() {
-	s.transcriptionReady.Reset()
-	s.dictationReady.Reset()
-}
+// transcriptionReadinessChanged: the extensions' registry or the recording extension changed: the answers are asked again
+// (and stand meanwhile).
+func (s *Service) transcriptionReadinessChanged() { s.transcriptionReady.Changed() }
 
 // transcriptionSettingsChanged: the settings changed; only another choice of contribution drops an answer.
 func (s *Service) transcriptionSettingsChanged(ctx context.Context) {
 	if v, ok := s.settingsLastGood(ctx); ok {
-		s.transcriptionReady.Choose(s.transcriptionChoice(v))
-		s.dictationReady.Choose(dictationChoice(v))
+		s.transcriptionReady.Choose(s.transcriptionChoices(v))
 	}
 }
 
-// The meeting_transcription_ready answers: the chosen contribution can transcribe, and the recording extension runs to
-// use it. Dictation needs no recording (dictationReadyNow). transcriptionReadyLook never waits (a page);
-// transcriptionReadyNow asks first when the answer is not fresh.
-func (s *Service) transcriptionReadyLook() bool {
-	return s.recordingOn() && s.transcriptionReady.Look(s.runCtx(), s.meetingAsker())
+// readTranscriptionReady is meeting_transcription_ready and dictation_transcription_ready for a client that reads the
+// assistant, whose settings are v. Clients are told when what they read is no longer so.
+func (s *Service) readTranscriptionReady(v Settings) (meeting, dictation bool) {
+	src := s.transcriptionSource()
+	return s.transcriptionReady.ReadMeeting(s.runCtx(), src),
+		s.transcriptionReady.ReadDictation(s.runCtx(), src, s.transcriptionChoices(v))
 }
 
+// transcriptionReadyNow is meeting_transcription_ready, asked first when the answer is not fresh.
 func (s *Service) transcriptionReadyNow() bool {
-	return s.recordingOn() && s.transcriptionReady.Refresh(s.runCtx(), s.meetingAsker())
-}
-
-// transcriptionReadyCached is the answer as it stands, without a probe: the knowledge base asks it under its locks
-// (the first upload naming the hub), after the upload's handler waited for one (transcriptionReadyAwait).
-func (s *Service) transcriptionReadyCached() bool {
-	return s.recordingOn() && s.transcriptionReady.Cached()
+	return s.transcriptionReady.RefreshMeeting(s.runCtx(), s.transcriptionSource())
 }
 
 // transcriptionReadyAwait is transcriptionReadyNow for a mode decided now (a meeting upload): while no answer stands
-// (none yet, or the choice just changed) it waits for the probe in flight, or its own, at most a probe's time.
+// (none yet, or the choice just changed) it waits for the ask in flight, or its own, at most an ask's time.
 func (s *Service) transcriptionReadyAwait() bool {
 	ctx, cancel := context.WithTimeout(s.runCtx(), transcriptionInfoTimeout+time.Second)
 	defer cancel()
-	return s.recordingOn() && s.transcriptionReady.Await(ctx, s.meetingAsker())
-}
-
-func (s *Service) transcriptionReadyLoop(ctx context.Context) {
-	go s.dictationReady.Loop(ctx, s.dictationAsker())
-	s.transcriptionReady.Loop(ctx, s.meetingAsker())
+	return s.transcriptionReady.AwaitMeeting(ctx, s.transcriptionSource())
 }
 
 func (s *Service) getMeetingTranscriptionDefault(ctx context.Context) (string, error) {

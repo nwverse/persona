@@ -11,63 +11,242 @@ import (
 )
 
 const (
-	// readinessFresh is how old an answer may be before a look asks again, and the shortest wait between two asks that
-	// nothing prompted.
+	// readinessFresh is how old an answer may be before a page's read asks again.
 	readinessFresh = 30 * time.Second
-	// readinessIdle is how long a ready answer stands while nobody looks.
+	// readinessIdle is how long an answer stands at most while nobody reads it.
 	readinessIdle = 10 * time.Minute
-	// readinessRetry is how soon the loop looks again when an ask of somebody else's was in flight.
+	// readinessRetry is how soon the loop asks again after a first answer that the contribution cannot: an extension
+	// whose settings were saved or that was upgraded needs a moment to start.
 	readinessRetry = time.Second
+	// readinessWait is how long a page's read waits for the ask it started. The answer usually takes a millisecond.
+	readinessWait = 200 * time.Millisecond
 )
 
-// Choice is the contribution an answer is for.
+// Choice is a contribution the owner chose.
 type Choice struct {
 	Key    string // tells it from another choice: the contribution, with the installation it is pinned to
 	Ref    string // the contribution, as Transcribers takes it
 	Chosen bool   // it may transcribe: it is still the installation the owner named
 }
 
-// Asker is what a Readiness takes from the assistant to ask. Each func is called at each ask.
-type Asker struct {
+// Choices are the owner's two. Dictation that names no contribution of its own has the meetings' choice.
+type Choices struct{ Meetings, Dictation Choice }
+
+func (c Choices) dictationFollows() bool { return c.Dictation.Key == c.Meetings.Key }
+
+// Source is what Ready takes from the assistant. Each func is called at each use.
+type Source struct {
 	Transcribers func() Transcribers
-	// Choice is the owner's choice now; false while the settings cannot be read.
-	Choice func(ctx context.Context) (Choice, bool)
-	// Timeout is how long the contribution may take to answer.
+	// Choices are the owner's now; false while the settings cannot be read.
+	Choices func(ctx context.Context) (Choices, bool)
+	// Recording is whether the recording extension runs.
+	Recording func() bool
+	// Timeout is how long a contribution may take to answer.
 	Timeout time.Duration
-	// Announce tells the open pages to read the assistant again: another answer was published than the last one.
-	Announce func()
+	// Tell has the open pages read the assistant again.
+	Tell func()
 }
 
-// Readiness caches whether the contribution the owner chose can transcribe live. That is all it says: whether a meeting
-// may use it now also takes a running recording extension, which the assistant adds. The zero value is ready to use.
+// Ready is whether hub transcription can be used now: for a meeting (Meeting: the contribution chosen for meetings can
+// transcribe live, and the recording extension runs to use it) and for dictation (Dictation: its contribution can,
+// whatever the recording extension does). The zero value is ready to use.
 //
-// The question is the contribution's info. The bundled extensions answer it from their own settings, without a call to
-// the paid service behind them. It is asked:
-//   - when the extensions or the choice change;
-//   - when somebody looks and the answer is older than readinessFresh;
-//   - else every readinessIdle, or sooner after an answer that it cannot: after readinessFresh, then after as long as it
-//     has been unable, up to readinessIdle, so that a service that comes back is noticed on a page left open.
+// The contributions' answers are cached. The question is a contribution's info, which the bundled extensions answer from
+// their own settings, without a call to the paid service behind them. It is asked:
+//   - when the extensions, the owner's choice or the recording extension change;
+//   - when a page reads and the answer is older than readinessFresh. Any number of reads make one ask;
+//   - else every readinessIdle, or sooner after an answer that it cannot: after readinessRetry, then after as long as it
+//     has been unable, up to readinessIdle, so that one that comes back is noticed on a page left open.
+//
+// A page that read an answer is told when it is no longer so (shown).
+type Ready struct {
+	meetings  readiness // of the contribution chosen for meetings
+	dictation readiness // of the one chosen for dictation alone
+
+	shownMeeting, shownDictation shown
+}
+
+// Changed: the extensions' registry or the recording extension changed. The answers are asked again and stand meanwhile.
+func (r *Ready) Changed() {
+	r.meetings.changed()
+	r.dictation.changed()
+}
+
+// Reset: the transcribers changed. No answer stands until one is asked.
+func (r *Ready) Reset() {
+	r.meetings.reset()
+	r.dictation.reset()
+}
+
+// Choose: the owner's choices are now. Another one than an answer's drops the answer.
+func (r *Ready) Choose(now Choices) {
+	r.meetings.choose(now.Meetings.Key)
+	r.dictation.choose(now.Dictation.Key)
+}
+
+// Loop asks when something changed and when an answer has stood long enough, until ctx ends.
+func (r *Ready) Loop(ctx context.Context, src Source) {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		r.dictation.loop(ctx, r.dictationAsker(src))
+	}()
+	r.meetings.loop(ctx, r.meetingAsker(src))
+	<-done
+}
+
+// ReadMeeting is the meeting answer for a page. The page is told when it is no longer so.
+func (r *Ready) ReadMeeting(ctx context.Context, src Source) bool {
+	if src.Recording() {
+		r.meetings.look(ctx, r.meetingAsker(src))
+	}
+	return r.shownMeeting.read(func() bool { return r.CachedMeeting(src) })
+}
+
+// ReadDictation is the dictation answer for a page whose settings hold choices now. The page is told when it is no
+// longer so.
+func (r *Ready) ReadDictation(ctx context.Context, src Source, now Choices) bool {
+	switch {
+	case !now.Dictation.Chosen:
+	case now.dictationFollows():
+		r.meetings.look(ctx, r.meetingAsker(src))
+	default:
+		r.dictation.look(ctx, r.dictationAsker(src))
+	}
+	return r.shownDictation.read(func() bool { return r.cachedDictation(now) })
+}
+
+// CachedMeeting is the meeting answer as it stands. Nothing is asked.
+func (r *Ready) CachedMeeting(src Source) bool { return src.Recording() && r.meetings.ready.Load() }
+
+func (r *Ready) cachedDictation(now Choices) bool {
+	if now.dictationFollows() {
+		return now.Dictation.Chosen && r.meetings.ready.Load()
+	}
+	return now.Dictation.Chosen && r.dictation.ready.Load()
+}
+
+// RefreshMeeting is the meeting answer, asked first when it is not fresh and no ask is in flight.
+func (r *Ready) RefreshMeeting(ctx context.Context, src Source) bool {
+	if src.Recording() {
+		r.meetings.ask(ctx, r.meetingAsker(src), readinessFresh)
+	}
+	return r.CachedMeeting(src)
+}
+
+// AwaitMeeting is RefreshMeeting for something decided now: while no answer stands (none yet, or the choice just
+// changed) it waits for the ask in flight, or its own, until ctx ends.
+func (r *Ready) AwaitMeeting(ctx context.Context, src Source) bool {
+	if src.Recording() {
+		r.meetings.await(ctx, r.meetingAsker(src))
+	}
+	return r.CachedMeeting(src)
+}
+
+func (r *Ready) meetingAsker(src Source) asker {
+	return r.asker(src, func(now Choices) Choice { return now.Meetings })
+}
+
+// dictationAsker asks nothing while dictation follows the meetings' choice.
+func (r *Ready) dictationAsker(src Source) asker {
+	return r.asker(src, func(now Choices) Choice {
+		if now.dictationFollows() {
+			return Choice{Key: now.Dictation.Key}
+		}
+		return now.Dictation
+	})
+}
+
+func (r *Ready) asker(src Source, pick func(Choices) Choice) asker {
+	return asker{
+		transcribers: src.Transcribers,
+		choice: func(ctx context.Context) Choice {
+			now, _ := src.Choices(ctx) // none is chosen while they cannot be read
+			return pick(now)
+		},
+		timeout:  src.Timeout,
+		answered: func() { r.tell(src) },
+	}
+}
+
+// tell has the pages read again when one of them read an answer that is no longer so. It runs after every answer: also
+// one that is as before, because recording may have started or stopped since.
+func (r *Ready) tell(src Source) {
+	ctx, cancel := context.WithTimeout(context.Background(), src.Timeout)
+	defer cancel()
+	now, ok := src.Choices(ctx)
+	if !ok {
+		return // the next ask, soon after one that could not read them, looks again
+	}
+	meeting := r.shownMeeting.over(func() bool { return r.CachedMeeting(src) })
+	dictation := r.shownDictation.over(func() bool { return r.cachedDictation(now) })
+	if meeting || dictation {
+		src.Tell()
+	}
+}
+
+// shown remembers which of the two answers pages have read since they were last told to read again.
+type shown struct {
+	mu  sync.Mutex
+	was [2]bool // false read, true read
+}
+
+// read is now's answer, read by a page. now runs under the lock, so that an answer that changes meanwhile is seen here or
+// finds the read in over.
+func (s *shown) read(now func() bool) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	v := now()
+	if v {
+		s.was[1] = true
+	} else {
+		s.was[0] = true
+	}
+	return v
+}
+
+// over is whether a page read another answer than now's. All pages are to be told then, so what they read is forgotten.
+func (s *shown) over(now func() bool) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	other := s.was[1]
+	if now() {
+		other = s.was[0]
+	}
+	if other {
+		s.was = [2]bool{}
+	}
+	return other
+}
+
+// asker is what a readiness asks with.
+type asker struct {
+	transcribers func() Transcribers
+	choice       func(ctx context.Context) Choice
+	timeout      time.Duration
+	answered     func() // an answer was published
+}
+
+// readiness caches whether one contribution can transcribe live.
 //
 // An answer is for one choice: another one, or other transcribers, drops it before an ask in flight can publish an old
 // result. A change of the registry only has it asked again, and the answer stands meanwhile, so an unrelated change never
 // makes a ready hub look unavailable. A slow ask does not hold up readers of the cache.
-type Readiness struct {
+type readiness struct {
 	ready     atomic.Bool
 	probe     sync.Mutex // held by the one ask in flight
 	mu        sync.Mutex
 	at        time.Time // when the answer was published (zero: none stands)
 	unable    time.Time // when the first of the present answers that it cannot was published (zero: it can)
 	stale     bool      // asked again at the next look or turn of the loop; the answer stands meanwhile
-	told      bool      // the answer last announced
 	choice    string    // the choice the answer is for (or will be, once at is set)
 	gen       uint64    // counts the answers dropped
-	changes   uint64    // counts the changes of the registry
+	changes   uint64    // counts the changes
 	wake      chan struct{}
 	published chan struct{} // closed when an answer is published
 }
 
-// Changed: the extensions' registry changed. The answer is asked again and stands meanwhile.
-func (c *Readiness) Changed() {
+func (c *readiness) changed() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.changes++
@@ -75,15 +254,13 @@ func (c *Readiness) Changed() {
 	c.wakeLocked()
 }
 
-// Reset: the transcribers changed. No answer stands until one is asked.
-func (c *Readiness) Reset() {
+func (c *readiness) reset() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.dropLocked(c.choice)
 }
 
-// Choose: the owner's choice is key now. Another one than the answer's drops the answer.
-func (c *Readiness) Choose(key string) {
+func (c *readiness) choose(key string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if key != c.choice {
@@ -92,7 +269,7 @@ func (c *Readiness) Choose(key string) {
 }
 
 // dropLocked drops the answer: none stands for choice until an ask publishes one (an older ask never does).
-func (c *Readiness) dropLocked(choice string) {
+func (c *readiness) dropLocked(choice string) {
 	c.gen++
 	c.at, c.unable, c.stale, c.choice = time.Time{}, time.Time{}, false, choice
 	c.ready.Store(false)
@@ -100,44 +277,42 @@ func (c *Readiness) dropLocked(choice string) {
 }
 
 // wakeLocked has the loop look at once.
-func (c *Readiness) wakeLocked() {
+func (c *readiness) wakeLocked() {
 	select {
 	case c.wakeChanLocked() <- struct{}{}:
 	default:
 	}
 }
 
-func (c *Readiness) wakeChanLocked() chan struct{} {
+func (c *readiness) wakeChanLocked() chan struct{} {
 	if c.wake == nil {
 		c.wake = make(chan struct{}, 1)
 	}
 	return c.wake
 }
 
-// Cached is the answer as it stands. Nothing is asked.
-func (c *Readiness) Cached() bool { return c.ready.Load() }
-
-// Look is the answer as it stands, for a page: it never waits. An answer that is not fresh is asked again behind it, and
-// the pages are told when it comes out otherwise.
-func (c *Readiness) Look(ctx context.Context, by Asker) bool {
+// look asks for a page when the answer is not fresh. It waits readinessWait at most; the ask goes on behind it.
+func (c *readiness) look(ctx context.Context, by asker) {
 	c.mu.Lock()
 	due := c.stale || c.at.IsZero() || time.Since(c.at) >= readinessFresh
 	c.mu.Unlock()
-	if due && by.Transcribers() != nil {
-		go c.Refresh(ctx, by)
+	if !due || by.transcribers() == nil {
+		return
 	}
-	return c.ready.Load()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		c.ask(ctx, by, readinessFresh)
+	}()
+	timer := time.NewTimer(readinessWait)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+	}
 }
 
-// Refresh is the answer, asked first when it is not fresh and no ask is in flight.
-func (c *Readiness) Refresh(ctx context.Context, by Asker) bool {
-	c.ask(ctx, by, readinessFresh)
-	return c.ready.Load()
-}
-
-// Await is Refresh for something decided now: while no answer stands (none yet, or the choice just changed) it waits for
-// the ask in flight, or its own, until ctx ends.
-func (c *Readiness) Await(ctx context.Context, by Asker) bool {
+func (c *readiness) await(ctx context.Context, by asker) {
 	for {
 		c.ask(ctx, by, readinessFresh)
 		c.mu.Lock()
@@ -148,7 +323,7 @@ func (c *Readiness) Await(ctx context.Context, by Asker) bool {
 		published := c.published
 		c.mu.Unlock()
 		if stands || ctx.Err() != nil {
-			return c.ready.Load()
+			return
 		}
 		select {
 		case <-published:
@@ -157,16 +332,16 @@ func (c *Readiness) Await(ctx context.Context, by Asker) bool {
 	}
 }
 
-// Loop asks when something changed and when the answer has stood long enough (Readiness), until ctx ends.
-func (c *Readiness) Loop(ctx context.Context, by Asker) {
+func (c *readiness) loop(ctx context.Context, by asker) {
 	timer := time.NewTimer(0)
 	defer timer.Stop()
 	for {
 		c.ask(ctx, by, 0)
 		c.mu.Lock()
+		// readinessRetry also while somebody else's ask is in flight.
 		wait, wake := readinessRetry, c.wakeChanLocked()
 		if !c.at.IsZero() && !c.stale {
-			wait = max(wait, time.Until(c.at.Add(c.standsLocked())))
+			wait = max(wait, time.Until(c.at.Add(c.standsForLocked())))
 		}
 		c.mu.Unlock()
 		timer.Reset(wait)
@@ -179,17 +354,17 @@ func (c *Readiness) Loop(ctx context.Context, by Asker) {
 	}
 }
 
-// standsLocked is how long the answer stands while nobody looks and nothing changes.
-func (c *Readiness) standsLocked() time.Duration {
+// standsForLocked is how long the answer stands while nobody reads it and nothing changes.
+func (c *readiness) standsForLocked() time.Duration {
 	if c.unable.IsZero() {
 		return readinessIdle
 	}
-	return min(max(c.at.Sub(c.unable), readinessFresh), readinessIdle)
+	return min(max(c.at.Sub(c.unable), readinessRetry), readinessIdle)
 }
 
-// ask publishes an answer unless the one that stands is younger than fresh (0: than standsLocked says) or another ask is
-// in flight.
-func (c *Readiness) ask(ctx context.Context, by Asker, fresh time.Duration) {
+// ask publishes an answer unless the one that stands is younger than fresh (0: than standsForLocked says) or another ask
+// is in flight.
+func (c *readiness) ask(ctx context.Context, by asker, fresh time.Duration) {
 	if !c.probe.TryLock() {
 		return
 	}
@@ -198,7 +373,7 @@ func (c *Readiness) ask(ctx context.Context, by Asker, fresh time.Duration) {
 		c.mu.Lock()
 		most := fresh
 		if most == 0 {
-			most = c.standsLocked()
+			most = c.standsForLocked()
 		}
 		at, stale, gen, changes := c.at, c.stale, c.gen, c.changes
 		c.mu.Unlock()
@@ -221,34 +396,29 @@ func (c *Readiness) ask(ctx context.Context, by Asker, fresh time.Duration) {
 		} else if c.unable.IsZero() {
 			c.unable = c.at
 		}
-		c.ready.Store(ready)
-		announce := c.told != ready
-		c.told = ready
-		if announce {
-			c.wakeLocked() // how long the loop waits depends on the answer, and a look may have asked
+		if c.ready.Swap(ready) != ready {
+			c.wakeLocked() // how long the loop waits depends on the answer, and a page may have asked
 		}
 		if c.published != nil {
 			close(c.published)
 			c.published = nil
 		}
 		c.mu.Unlock()
-		if announce && by.Announce != nil {
-			by.Announce()
-		}
+		by.answered()
 	}
 }
 
 // ask asks the owner's choice whether it can transcribe live (docs/assistant/meeting-minutes.md "Which one transcribes":
 // protocol 1 with live and no setup), and says which choice that was.
-func (by Asker) ask(ctx context.Context) (ready bool, choice string) {
-	trans := by.Transcribers()
+func (by asker) ask(ctx context.Context) (ready bool, choice string) {
+	trans := by.transcribers()
 	if trans == nil {
 		return false, ""
 	}
-	ctx, cancel := context.WithTimeout(ctx, by.Timeout)
+	ctx, cancel := context.WithTimeout(ctx, by.timeout)
 	defer cancel()
-	now, ok := by.Choice(ctx)
-	if !ok || !now.Chosen {
+	now := by.choice(ctx)
+	if !now.Chosen {
 		return false, now.Key
 	}
 	info, err := trans.TranscriptionInfo(ctx, now.Ref)
