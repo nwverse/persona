@@ -66,6 +66,28 @@ struct MathMarkdownTests {
         #expect(MathMarkdown.rewrite("| a | b |\n|---|---|\n| $p\\|q$ | c |") == "| a | b |\n|---|---|\n| \(img("p\\|q")) | c |")
     }
 
+    /// A table under a list item's text or in a quote: the parser takes a paragraph's line wherever it stands, a delimiter row
+    /// only in the paragraph's own item and quote. Each of these was put to cmark-gfm, as were 250,000 random documents.
+    @Test func aTableIsWhereTheParserSeesOne() {
+        let row = "| $p|q$ | c |"
+        for text in ["- note\n| a | b |\n|---|---|\n" + row, "> note\n| a | b |\n|---|---|\n" + row, "- note\n" + row + "\n|---|---|---|",
+                     "- note\n  | a | b |\n|---|---|\n" + row, "| a | b |\n|---|---|\n10. so " + row, "a | b\n|---|---|---|\n" + row + "\n|---|---|---|",
+                     "> note\n  " + row + "\n> |---|---|---|", "note\n    " + row] {
+            #expect(MathMarkdown.rewrite(text) == text.replacingOccurrences(of: "$p|q$", with: img("p|q")), "no table: \(text)")
+        }
+        for table in ["- note\n" + row + "\n  |---|---|---|", "- note\n  " + row + "\n  |---|---|---|", "> note\n" + row + "\n> |---|---|---|",
+                      "1. note\n\n   | a | b |\n   |---|---|\n   " + row, "- a\n  - | a | b |\n    |---|---|\n    " + row, "note\n" + row + "\n|---|---|---|"] {
+            #expect(MathMarkdown.rewrite(table) == table, "a table: \(table)")
+        }
+    }
+
+    /// Indented code is measured from the item it is in, and never starts in a paragraph.
+    @Test func aFormulaInANestedItemIsNotCode() {
+        #expect(MathMarkdown.rewrite("- a\n  - b\n    - c $x$") == "- a\n  - b\n    - c " + img("x"))
+        #expect(MathMarkdown.rewrite("10. a\n    b $x$\n\n    c $y$") == "10. a\n    b \(img("x"))\n\n    c " + img("y"))
+        for code in ["    a $x$", "- a\n\n      b $x$", ">     a $x$", "text\n\n\ta $x$", "-     a $x$"] { #expect(MathMarkdown.rewrite(code) == code, "\(code)") }
+    }
+
     @Test func aPipeOutsideATableIsPartOfTheFormula() {
         #expect(MathMarkdown.rewrite("so $|x|$ holds") == "so \(img("|x|")) holds")
         #expect(MathMarkdown.rewrite("$|x|$") == "```math\n|x|\n```")

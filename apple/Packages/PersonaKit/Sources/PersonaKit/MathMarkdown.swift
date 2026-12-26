@@ -16,7 +16,8 @@ public nonisolated enum MathMarkdown {
         var out: [String] = []
         var fence: MarkdownFence?
         var block: (end: String, lines: [String])?
-        var table: Table?
+        var blocks = Blocks()
+        var inTable = false
         let lines = md.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
         for (n, line) in lines.enumerated() {
             let t = line.trimmingCharacters(in: .whitespaces)
@@ -37,29 +38,33 @@ public nonisolated enum MathMarkdown {
             }
             if let f = MarkdownFence.opening(t) {
                 fence = f
-                table = nil
+                blocks.interrupt()
+                inTable = false
                 out.append(line)
                 continue
             }
-            if isIndentedCode(line) {
-                table = nil
+            let read = blocks.read(line, inTable: inTable)
+            if read.kind == .code {
+                inTable = false
                 out.append(line)
                 continue
             }
-            table = table.flatMap { goesOn($0, line, t) ? $0 : nil } ?? (n + 1 < lines.count ? opens(t, lines[n + 1]) : nil)
+            inTable = read.kind == .row || read.kind == .paragraph && n + 1 < lines.count && blocks.isHeader(read.text, over: lines[n + 1])
             if t == "$$" || t == "\\[" {
                 block = (t == "$$" ? "$$" : "\\]", [])
-                table = nil
+                blocks.interrupt()
+                inTable = false
                 continue
             }
             let displayed = display(t)
-            if table != nil, t.contains("|"), displayed == nil || !t.hasPrefix("$$") && !t.hasPrefix("\\[") {
+            if inTable, t.contains("|"), displayed == nil || !t.hasPrefix("$$") && !t.hasPrefix("\\[") {
                 out.append(row(line))
                 continue
             }
             if let tex = displayed {
                 out += ["```" + Self.fence, tex, "```"]
-                table = nil
+                blocks.interrupt()
+                inTable = false
                 continue
             }
             out.append(inline(line))
@@ -151,34 +156,131 @@ public nonisolated enum MathMarkdown {
 
     // MARK: - Tables
 
-    /// A table: how many quote markers deep, and whether its header is on a list item's own line.
-    private struct Table {
-        var depth: Int
-        var inItem: Bool
-    }
+    /// Which quotes and list items the lines are in, as the app's parser (cmark-gfm) keeps them. It says where a paragraph goes
+    /// on, and so which of its lines is a table's header: the last one, when the line under it is a delimiter row in the same
+    /// quote and item. A paragraph's line may leave the marker or the indent out, a table's may not.
+    private struct Blocks {
+        enum Kind { case blank, code, row, paragraph, other }
+        private enum Container: Equatable {
+            case quote
+            /// How far its text is indented.
+            case item(Int)
+        }
 
-    private static func isIndentedCode(_ line: String) -> Bool { line.hasPrefix("    ") || line.hasPrefix("\t") }
+        private var open: [Container] = []
+        private var inParagraph = false
+        /// The paragraph had a delimiter row of another width: the parser looks for no table in it again.
+        private var isPlain = false
 
-    /// The table whose header row is `t`: over a delimiter row of as many cells, in the same quote, after a list item's marker
-    /// or not; nil when it is not one.
-    private static func opens(_ t: String, _ next: String) -> Table? {
-        guard next.contains("|"), t.contains("|") else { return nil }
-        let (depth, head) = CJKEmphasis.unquoted(t), (under, divider) = CJKEmphasis.unquoted(next.trimmingCharacters(in: .whitespaces))
-        let item = CJKEmphasis.listContent(head)
-        // Under a list item's text the delimiter row is indented with it; under anything else that much is code, or none is a
-        // new paragraph's line.
-        guard depth == under, depth > 0 || (item == nil ? !isIndentedCode(next) : next.first?.isWhitespace == true),
-              AnswerParts.isDelimiterRow(divider), AnswerParts.atxLevel(head) == nil,
-              AnswerParts.cells(item ?? head) == AnswerParts.cells(divider) else { return nil }
-        return Table(depth: depth, inItem: item != nil)
-    }
+        /// What `line` is, and its text without the markers before it.
+        mutating func read(_ line: String, inTable: Bool) -> (kind: Kind, text: String) {
+            var at = Cursor(line)
+            let kept = at.enter(open)
+            if at.isBlank {
+                if kept < open.count, open[kept] == .quote { open.removeLast(open.count - kept) }
+                inParagraph = false
+                return (.blank, "")
+            }
+            var opened: [Container] = []
+            while at.indent < 4, let next = at.opens(interrupting: inParagraph && kept == open.count && opened.isEmpty) { opened.append(next) }
+            let text = at.rest, stays = kept == open.count && opened.isEmpty
+            let ends = at.indent < 4 && (AnswerParts.atxLevel(text) != nil || AnswerParts.isThematicBreak(text))
+            if inParagraph, opened.isEmpty, !ends {
+                // The parser keeps the indent of a line outside the paragraph's quote or item, and reads it as a cell.
+                return (.paragraph, kept < open.count && at.indent > 0 && text.hasPrefix("|") ? "|" + text : text)
+            }
+            open = open.prefix(kept) + opened
+            inParagraph = false
+            if at.indent >= 4 { return (.code, text) }
+            if ends { return (.other, text) }
+            if inTable, stays { return (.row, text) }
+            inParagraph = !text.isEmpty
+            isPlain = false
+            return (inParagraph ? .paragraph : .other, text)
+        }
 
-    /// Whether `table` goes on with `line` (trimmed: `t`): until a blank line, one that starts another block, or one that is out
-    /// of its list item.
-    private static func goesOn(_ table: Table, _ line: String, _ t: String) -> Bool {
-        let (quotes, rest) = CJKEmphasis.unquoted(t)
-        return quotes == table.depth && !rest.isEmpty && (!table.inItem || table.depth > 0 || line.first?.isWhitespace == true) && AnswerParts.atxLevel(rest) == nil && !AnswerParts.isThematicBreak(rest)
-            && CJKEmphasis.listContent(rest) == nil
+        /// Whether `text`, a paragraph's last line until now, is a table's header with `next` under it.
+        mutating func isHeader(_ text: String, over next: String) -> Bool {
+            guard !isPlain, next.contains("|") else { return false }
+            var at = Cursor(next)
+            guard at.enter(open) == open.count, at.indent < 4, AnswerParts.isDelimiterRow(at.rest) else { return false }
+            guard AnswerParts.cells(text) == AnswerParts.cells(at.rest) else {
+                isPlain = true
+                return false
+            }
+            inParagraph = false
+            return true
+        }
+
+        /// Something else starts: a fence or display math.
+        mutating func interrupt() { inParagraph = false }
+
+        /// Goes through a line's start, marker by marker.
+        private struct Cursor {
+            private var left: Substring
+            /// The columns of white space before `left`.
+            private(set) var indent = 0
+            private var column = 0
+
+            init(_ line: String) {
+                left = Substring(line)
+                skip()
+            }
+
+            var rest: String { left.trimmingCharacters(in: .whitespaces) }
+            var isBlank: Bool { left.isEmpty }
+
+            private mutating func skip() {
+                while let c = left.first, c == " " || c == "\t" {
+                    let width = c == " " ? 1 : 4 - column % 4
+                    indent += width
+                    column += width
+                    left = left.dropFirst()
+                }
+            }
+
+            private mutating func pass(_ marker: Int) {
+                left = left.dropFirst(marker)
+                column += marker
+                indent = 0
+                skip()
+            }
+
+            /// How many of `containers` the line goes on in.
+            mutating func enter(_ containers: [Container]) -> Int {
+                for (n, container) in containers.enumerated() {
+                    switch container {
+                    case .quote:
+                        guard indent < 4, left.first == ">" else { return n }
+                        pass(1)
+                        indent = max(0, indent - 1)
+                    case .item(let width):
+                        guard isBlank || indent >= width else { return n }
+                        indent = max(0, indent - width)
+                    }
+                }
+                return containers.count
+            }
+
+            /// The quote or list item that starts here. `interrupting`: over a paragraph, which only an item with text in it ends,
+            /// and a number only when it is 1.
+            mutating func opens(interrupting: Bool) -> Container? {
+                if left.first == ">" {
+                    pass(1)
+                    indent = max(0, indent - 1)
+                    return .quote
+                }
+                guard !AnswerParts.isThematicBreak(rest), let content = CJKEmphasis.listContent(rest) else { return nil }
+                let digits = left.prefix { $0.isASCII && $0.isNumber }
+                if interrupting, content.isEmpty || !digits.isEmpty && Int(digits) != 1 { return nil }
+                let before = indent, marker = digits.count + 1
+                pass(marker)
+                // More than four spaces after the marker are code in the item.
+                let gap = isBlank || indent > 4 ? 1 : indent
+                indent = max(0, indent - gap)
+                return .item(before + marker + gap)
+            }
+        }
     }
 
     /// A table's row, each cell rewritten on its own. A cell ends at every `|` without a backslash right before it, in code
