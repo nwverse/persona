@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
+	"pgregory.net/rapid"
 )
 
 // channel.ReplyRefused says no to exactly the cards whose plain yes the core's own checks turn down when it comes from
@@ -138,4 +139,75 @@ func TestOrdinaryWordsPastARefusedCardReachNoEarlierQuestion(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRapidRefusedCardReplySelection(t *testing.T) {
+	dialog := &screen.Dialog{Question: "Pick a colour", Options: []screen.Option{{Key: "k1", Label: "red"}, {Key: "k2", Label: "blue"}}}
+	question := proto.Interaction{Kind: proto.IxQuestion, Questions: []proto.Question{{Question: "Next step?"}}}
+	app := proto.Interaction{Kind: proto.IxPermission, ToolName: proto.SecretHandoffTool, Summary: "Hand over a secret"}
+	terminal := proto.Interaction{Kind: proto.IxScreen, TerminalOnly: true, Dialog: dialog}
+	rapid.Check(t, func(rt *rapid.T) {
+		chat := &askChat{now: time.Unix(1000, 0), pending: map[string]time.Time{}, away: map[string]bool{}}
+		ask := func(id string, ix *proto.Interaction) {
+			chat.now = chat.now.Add(time.Minute)
+			ix.ID, ix.CreatedAt = id, chat.now
+			chat.pending[id] = ix.CreatedAt
+			channelpace.AskInChannel(t.Context(), chat, "examplechat", *ix)
+		}
+		ask("earlier", &question)
+		isTerminal := rapid.Bool().Draw(rt, "terminal")
+		refused := app
+		if isTerminal {
+			refused = terminal
+		}
+		ask("refused", &refused)
+		later := rapid.Bool().Draw(rt, "later question")
+		if later {
+			ask("later", &question)
+		}
+		state := "active"
+		if !later {
+			state = rapid.SampledFrom([]string{"active", "away", "ended"}).Draw(rt, "refused state")
+		}
+		if state != "active" {
+			delete(chat.pending, "refused")
+			if state == "away" {
+				chat.away["refused"] = true
+				channelpace.InteractionAway(t.Context(), chat, refused)
+			} else {
+				channelpace.InteractionEnded(t.Context(), chat, refused, false)
+			}
+		}
+		text := rapid.SampledFrom([]string{"how is the build?", "9", "allow", "deny", "1", "2"}).Draw(rt, "text")
+		picture := rapid.Bool().Draw(rt, "picture")
+		m := channel.Message{Text: text}
+		if picture {
+			m.Images = []channel.Blob{{}}
+		}
+		reads := !isTerminal && (text == "allow" || text == "deny") || isTerminal && (text == "1" || text == "2")
+		answerID, handled := "", false
+		switch {
+		case later:
+			answerID, handled = "later", true
+		case state != "active" && !reads:
+			answerID, handled = "earlier", true
+		case state == "active":
+			handled = reads
+		default:
+			handled = !picture
+		}
+		before := len(chat.answered)
+		taken, err := channelpace.AnswerAsk(t.Context(), chat, channelpace.NewBinding("examplechat", "", 0, 0, 0), m, text, "act", func(string) {}, nil)
+		if err != nil || taken != handled {
+			rt.Fatalf("%s/%s, text %q, picture %v: handled %v, err %v; want %v", state, refused.ToolName, text, picture, taken, err, handled)
+		}
+		answered := chat.answered[before:]
+		if answerID == "" {
+			if len(answered) != 0 {
+				rt.Fatalf("%s, text %q, picture %v: unexpectedly answered %v", state, text, picture, answered)
+			}
+		} else if len(answered) != 1 || !strings.HasPrefix(answered[0], answerID+" ") {
+			rt.Fatalf("%s, text %q: answered %v; want %s", state, text, answered, answerID)
+		}
+	})
 }

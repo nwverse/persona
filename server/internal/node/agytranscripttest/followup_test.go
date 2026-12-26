@@ -421,13 +421,13 @@ func TestAgyDirectReadSteeredClearsWakeAndCompactStateFixes(t *testing.T) {
 		if err := f.call("session.items", map[string]any{"session_id": subSID, "limit": 50}, &page); err != nil {
 			t.Fatalf("session.items: %v", err)
 		}
-		if !strings.HasSuffix(page.History, ":projection-v3") {
-			t.Fatalf("history token = %q, want :projection-v3 suffix", page.History)
+		if !strings.HasSuffix(page.History, ":projection-v4") {
+			t.Fatalf("history token = %q, want :projection-v4 suffix", page.History)
 		}
 		if idx := itemIndex(page.Items, func(it proto.Item) bool { return it.Role == "assistant" && it.Text == "Done." }); idx < 0 {
 			t.Fatalf("assistant items did not strip leaked Swarm hint: %+v", page.Items)
 		}
-		preFixHistory := strings.Replace(page.History, ":projection-v3", ":projection-v2", 1)
+		preFixHistory := strings.Replace(page.History, ":projection-v4", ":projection-v3", 1)
 		var watchRes struct{}
 		if err := f.call("session.watch", map[string]any{"session_id": subSID, "since_seq": page.ToSeq, "history": preFixHistory}, &watchRes); err != nil {
 			t.Fatalf("session.watch: %v", err)
@@ -596,5 +596,41 @@ func TestAgyMetaFastPathInvalidatesOnInPlaceSteeredAndRetrySidecarUpdates(t *tes
 				t.Fatalf("after %s: turns = %d, want 1 (stale cached metadata returned)", tc.name, got)
 			}
 		})
+	}
+}
+
+func TestAgyDirectReadNotFoundContinuation(t *testing.T) {
+	at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	ts := func(n int) string { return at.Add(time.Duration(n) * time.Second).Format(time.RFC3339) }
+	f := newDirectAgyFixture(t, "44444444-5555-4666-8777-888888888845")
+	f.writeTranscript(
+		`{"step_index":0,"type":"USER_INPUT","status":"DONE","created_at":"`+ts(0)+`","content":"Run example."}`,
+		`{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"`+ts(1)+`","tool_calls":[{"name":"run_command","args":{"cmd":"echo demo"}}],"content":"⚠ NOT_FOUND (code 404): Requested entity was not found."}`,
+		`{"step_index":2,"type":"GENERIC","status":"DONE","created_at":"`+ts(2)+`","content":"ok"}`,
+		`{"step_index":3,"type":"ERROR_MESSAGE","status":"DONE","created_at":"`+ts(3)+`","content":"NOT_FOUND (code 404): Requested entity was not found."}`,
+		`{"step_index":4,"type":"USER_INPUT","status":"DONE","created_at":"`+ts(4)+`","content":"<USER_REQUEST>\n<persona-context>Continue from the last tool result. Do not repeat completed actions.</persona-context>\n</USER_REQUEST>"}`,
+		`{"step_index":5,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"`+ts(5)+`","content":"Recovered."}`,
+		`{"step_index":6,"type":"USER_INPUT","status":"DONE","created_at":"`+ts(6)+`","content":"Run example."}`,
+	)
+	raw := retryMarkerJSON(-1, 1, "Run example.", at, at.Add(3500*time.Millisecond), at.Add(5*time.Second))
+	f.writeRetries(strings.Replace(raw, `"base":`, `"recovery":"continue","base":`, 1))
+	items := f.items()
+	var inputs, calls, results, answers int
+	for _, item := range items {
+		switch {
+		case item.Text == "Run example.":
+			inputs++
+		case item.Kind == "tool_use":
+			calls++
+		case item.Kind == "tool_result":
+			results++
+		case item.Text == "Recovered.":
+			answers++
+		case strings.Contains(item.Text, "NOT_FOUND") || strings.Contains(item.Text, "Continue from"):
+			t.Errorf("internal recovery text leaked: %+v", item)
+		}
+	}
+	if inputs != 2 || calls != 1 || results != 1 || answers != 1 {
+		t.Fatalf("lost tool history or deliberate resend: %+v", items)
 	}
 }
