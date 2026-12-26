@@ -13,7 +13,7 @@ import { searchV2Settings, V2_EXTRA_SEARCH } from "./registry";
 const owners: readonly [tab: Tab, route: SettingsV2Route, anchors: readonly string[]][] = [
   ["general", { category: "general" }, [
     "general-basics", "language", "account-language", "reply-motion", "starred-messages", "needs-you-auto-open",
-    "main-chat-return-position", "start-page", "open-on", "settings-translation", "translate-auto", "translate-model",
+    "main-chat-return-position", "start-page", "open-on", "settings-translation", "translate-allow", "translate-auto", "translate-model",
     "translate-reply-display", "templates", "about-persona",
   ]],
   ["general", { category: "appearance" }, ["recent-chats", "sidebar-usage", "sidebar-usage-alert", "usage", "sidebar-pages"]],
