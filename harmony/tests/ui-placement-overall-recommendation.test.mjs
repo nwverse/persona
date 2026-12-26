@@ -329,22 +329,28 @@ function readResponse(read, revision, protectedUndo) {
   return response;
 }
 
-test('applyRecommendationAdoption submits one atomic patch and retains the protected-undo receipt', async () => {
+test('applyRecommendationAdoption submits one atomic patch and rereads the protected-undo marker', async () => {
   const initial = fixture();
   const writes = [];
+  let serverState = readResponse(initial, 'rev-1');
   let gets = 0;
   const reads = new UIPlacementReads(() => {});
-  const get = async () => { gets++; return readResponse(initial, gets === 1 ? 'rev-1' : 'rev-2'); };
+  const get = async () => { gets++; return serverState; };
   const write = async request => {
     writes.push(request);
-    if (request.operations[0].op === 'undo_grouped_adoption') return readResponse(initial, 'rev-3');
-    return readResponse(initial, 'rev-2', { revision: 'rev-2', scopes: [SCOPE] });
+    if (request.operations[0].op === 'undo_grouped_adoption') {
+      serverState = readResponse(initial, 'rev-3');
+      return serverState;
+    }
+    serverState = readResponse(initial, 'rev-2', { revision: 'rev-2', scopes: [SCOPE] });
+    return serverState;
   };
   await reads.connect(hello(), OWNER.hub_scope, get, write);
   const plan = planOverallLayoutAdoption(initial, 'compact', [region()]);
   const selected = [...new Set(plan.changes.map(row => row.key))];
   const outcome = await reads.applyRecommendationAdoption('compact', selected, [region()]);
   assert.equal(outcome, 'applied');
+  assert.equal(gets, 2);
   assert.equal(writes.length, 1);
   assert.equal(writes[0].preset_id, undefined);
   assert.equal(writes[0].operations[0].op, 'adopt_recommendation');
@@ -352,6 +358,7 @@ test('applyRecommendationAdoption submits one atomic patch and retains the prote
 
   const undo = await reads.undoProtected();
   assert.equal(undo, 'undone');
+  assert.equal(gets, 3);
   assert.equal(writes.length, 2);
   assert.deepEqual(writes[1], {
     owner: OWNER, revision: 'rev-2', operations: [{ op: 'undo_grouped_adoption', revision: 'rev-2' }],

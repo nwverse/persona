@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -69,7 +70,7 @@ var listUserProcessArgv = userProcessArgv
 // paneForegroundProcesser is an optional host capability (herdr) that returns raw foreground process entries
 // including full argv and how the host's Linux PID namespace relates to this node's.
 type paneForegroundProcesser interface {
-	PaneForegroundProcesses(ctx context.Context, pane host.PaneRef) ([]herdr.Process, pidNSState, string, error)
+	PaneForegroundProcesses(ctx context.Context, pane host.PaneRef) ([]herdr.Process, classic.PIDNSState, string, error)
 }
 
 // liveClaudeProc identifies a running Claude Code process for a session.
@@ -377,14 +378,14 @@ func rawHerdrProcessIsClaude(p herdr.Process) bool {
 	return claude.RawHerdrProcessIsClaude(p, isClaudeCmd)
 }
 
-func (n *Node) paneForegroundProcesses(ctx context.Context, pane string) ([]herdr.Process, pidNSState, string, error) {
+func (n *Node) paneForegroundProcesses(ctx context.Context, pane string) ([]herdr.Process, classic.PIDNSState, string, error) {
 	h, ref, err := n.paneHost(pane)
 	if err != nil {
-		return nil, pidNSUnknown, "", err
+		return nil, classic.PIDNSUnknown, "", err
 	}
 	fp, ok := h.(paneForegroundProcesser)
 	if !ok {
-		return nil, pidNSUnknown, "", host.ErrUnsupported
+		return nil, classic.PIDNSUnknown, "", host.ErrUnsupported
 	}
 	return fp.PaneForegroundProcesses(ctx, ref)
 }
@@ -672,9 +673,9 @@ func (p modePort) ProcessAlive(pid int, start string) bool { return processAlive
 
 func (p modePort) ProcStartMark(pid int) string { return procStartMark(pid) }
 
-func (p modePort) ProcHasOpenFile(pid int, path string) bool { return procHasOpenFile(pid, path) }
+func (p modePort) ProcHasOpenFile(pid int, path string) bool { return hostproc.HasOpenFile(pid, path) }
 
-func (p modePort) ProcPIDNSOf(pid int) string { return procPIDNSOf(pid) }
+func (p modePort) ProcPIDNSOf(pid int) string { return hostproc.ProcPIDNSOf(pid) }
 
 func (p modePort) TranslateNSPID(nsPID int, targetNS string) int {
 	return translateNSPID(nsPID, targetNS)

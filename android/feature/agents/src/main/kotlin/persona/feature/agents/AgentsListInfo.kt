@@ -69,7 +69,7 @@ internal fun agentNeedsYouRows(
 ): List<NeedsYouRow> {
     if (settings.query.isNotEmpty() || (settings.quick != AgentQuickFilter.All && settings.quick != AgentQuickFilter.NeedsYou)) return emptyList()
     val shown = { machine: String -> settings.machineFilter.isEmpty() || machine == settings.machineFilter }
-    val excluded = sessions.filter { it.isCoveredBotHome(settings.coveredBotHomes) }.mapTo(HashSet(), Session::key)
+    val excluded = sessions.filter { it.isCoveredBotHome(settings.allCoveredBotHomes) }.mapTo(HashSet(), Session::key)
     val visibleSessions = sessions.filter { shown(it.machineId) && !closed(it.key) && it.key !in excluded }
     val cards = needsYouCards(pending.filter {
         shown(it.machineId) && !closed(it.sessionKey) && it.sessionKey !in excluded && it.homeKey !in excluded

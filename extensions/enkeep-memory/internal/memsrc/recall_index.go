@@ -3,6 +3,7 @@ package memsrc
 import (
 	"math/bits"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -62,6 +63,10 @@ type RecallSource struct {
 	CounterCount   int
 	AgainstCount   int
 	HardRedline    string // optional hard-redline text for the Jaccard conflict gate
+
+	// HasOrdinaryUserEvidence reports whether at least one direct owner
+	// evidence row comes from a non-noise session.
+	HasOrdinaryUserEvidence bool
 }
 
 // RecallIndexOptions tunes the bounded projection.
@@ -597,15 +602,22 @@ func compactWorkflowText(s RecallSource, steps []string) string {
 	return b.String()
 }
 
+// IsNoiseSessionClass reports whether c is one of the automated or meta-dev
+// session classes blocked when no ordinary-session direct owner evidence exists.
+func IsNoiseSessionClass(c string) bool {
+	switch strings.ToLower(strings.TrimSpace(c)) {
+	case "dispatched_task", "meta_dev", "scheduled":
+		return true
+	}
+	return false
+}
+
 func workflowNoiseBlacklisted(s RecallSource) (string, bool) {
 	if isBlacklistedOrigin(s.Origin) {
 		return "noise_origin", true
 	}
-	for _, c := range s.SessionClasses {
-		cl := strings.ToLower(strings.TrimSpace(c))
-		if cl == "dispatched_task" || cl == "meta_dev" || cl == "scheduled" {
-			return "noise_session_class", true
-		}
+	if !s.HasOrdinaryUserEvidence && slices.ContainsFunc(s.SessionClasses, IsNoiseSessionClass) {
+		return "noise_session_class", true
 	}
 	for _, f := range s.Flags {
 		lf := strings.ToLower(f)
