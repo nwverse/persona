@@ -8,6 +8,7 @@ import { DerivedClickPopoverOption } from "../../settings/DerivedClickPopoverOpt
 import {
   groupComposerWorkbenchItems,
   supportsWorkbenchReorder,
+  targetRegionIdForEntry,
   type ComposerDestination,
   type ComposerInspectorSlotId,
   type ResolvedWorkbenchItem,
@@ -115,7 +116,7 @@ export function RegionLimitStepper({ resolved, controller, popover = false }: {
     </button>
   );
   return (
-    <div className="uil-stepper" role="group" aria-label={t(labelKey)}>
+    <div className="uil-stepper" role="group" aria-label={t(labelKey)} aria-busy={controller.status.isSaving(region.id) || undefined}>
       {step("dec", lower)}
       <span className="uil-step-val whitespace-nowrap" data-limit-value={popover ? undefined : value} data-limit-region={region.id} data-rpop-limit-value={popover ? value : undefined}>
         {label}
@@ -133,10 +134,10 @@ export function RegionEditorBody({
   externalRetainedItemIds,
   onFilterInteraction,
 }: RegionEditorBodyProps) {
-  const { navigation, layout, sidebar, status, adoption, overallAdoption, edits } = controller;
+  const { navigation, layout, sidebar, status, edits } = controller;
   const { deckFilter, setDeckFilter, focusedItemId, syncCanvasToRegion, selectControl, jumpToManagement } = navigation;
   const { assistantName } = layout;
-  const { canWritePlacements, canResetEntry } = status;
+  const { canWritePlacements, canResetEntry, isSaving } = status;
   const {
     handleVisibilityChange: commitVisibilityChange,
     handleEntryDestinationChange: commitEntryDestinationChange,
@@ -162,21 +163,6 @@ export function RegionEditorBody({
     ? resolved.items.filter((entry) => entry.item.id !== "core/message.background-activity")
     : resolved.items;
   const variants = visibleRegionVariants(resolved);
-  const serverRegionSummary = !onlyHidden ? adoption.serverRegionsById?.get(region.id) : undefined;
-  const adoptionBannerSummary = serverRegionSummary
-    ? {
-        totalCount: serverRegionSummary.totalChanges,
-        safeCount: serverRegionSummary.safeCount,
-        overrideCount: serverRegionSummary.overrideCount + serverRegionSummary.dormantCount,
-      }
-    : undefined;
-  const canShowAdoptionBanner = Boolean(
-    adoptionBannerSummary &&
-    adoptionBannerSummary.safeCount > 0 &&
-    layout.publicWritable &&
-    !overallAdoption?.dismissed,
-  );
-
   const hiddenCount = items.filter((e) => e.visibility === "hidden").length;
   const showOnlyHidden = onlyHidden || (compact && deckFilter === "hidden");
 
@@ -378,6 +364,7 @@ export function RegionEditorBody({
         className="uil-linear-row uil-linear-row-compact"
         data-deck-row={item.id}
         data-entry-source={source}
+        aria-busy={isSaving(targetRegionIdForEntry(region.id, item), item.id) || undefined}
         data-entry-rich={isRichRow ? "true" : undefined}
         data-slot-group={groupId}
         data-focused={isFocused ? "true" : undefined}
@@ -614,6 +601,7 @@ export function RegionEditorBody({
           className="uil-linear-row uil-linear-row-rich"
           data-deck-row={item.id}
           data-entry-source={source}
+          aria-busy={isSaving(targetRegionIdForEntry(region.id, item), item.id) || undefined}
           data-entry-rich="true"
           data-focused={isFocused ? "true" : undefined}
           data-dragging={isDragging ? "true" : undefined}
@@ -783,6 +771,7 @@ export function RegionEditorBody({
         className="uil-linear-row"
         data-deck-row={item.id}
         data-entry-source={source}
+        aria-busy={isSaving(targetRegionIdForEntry(region.id, item), item.id) || undefined}
         data-focused={isFocused ? "true" : undefined}
         data-dragging={isDragging ? "true" : undefined}
         data-drop-pos={dropPos}
@@ -924,59 +913,6 @@ export function RegionEditorBody({
 
   return (
     <>
-      {/* Restrained single-region grouped recommendation update banner (shown only when safe updates exist and version is not dismissed) */}
-      {canShowAdoptionBanner && adoptionBannerSummary && (
-        <div
-          className="uil-adopt-banner"
-          data-testid="uil-region-adopt-banner"
-          data-adopt-region={region.id}
-        >
-          <div className="uil-adopt-banner-copy">
-            <Icon name="spark" size={13} stroke={1.9} className="shrink-0 text-accent-ink" />
-            <div className="uil-adopt-banner-text">
-              <span className="uil-adopt-banner-title">
-                {t("settings-ui-layout.adopt_banner_title", { count: adoptionBannerSummary.totalCount })}
-              </span>
-              <span className="uil-adopt-banner-meta">
-                {adoptionBannerSummary.safeCount > 0 && (
-                  <span>{t("settings-ui-layout.adopt_banner_safe", { count: adoptionBannerSummary.safeCount })}</span>
-                )}
-                {adoptionBannerSummary.safeCount > 0 && adoptionBannerSummary.overrideCount > 0 && (
-                  <span aria-hidden="true">·</span>
-                )}
-                {adoptionBannerSummary.overrideCount > 0 && (
-                  <span>{t("settings-ui-layout.adopt_banner_custom_kept", { count: adoptionBannerSummary.overrideCount })}</span>
-                )}
-              </span>
-            </div>
-          </div>
-          <div className="uil-adopt-banner-actions">
-            <button
-              type="button"
-              className="uil-adopt-review-btn"
-              data-testid="uil-region-adopt-trigger"
-              data-adopt-trigger={region.id}
-              disabled={!canWritePlacements || status.busy}
-              onClick={() => adoption.expand(region.id)}
-            >
-              {t("settings-ui-layout.adopt_review_btn")}
-            </button>
-            {overallAdoption?.dismiss && (
-              <button
-                type="button"
-                className="uil-subtle-btn uil-adopt-dismiss-btn"
-                data-testid="uil-region-adopt-dismiss"
-                data-adopt-dismiss={region.id}
-                disabled={status.busy}
-                onClick={overallAdoption.dismiss}
-              >
-                {t("settings-ui-layout.overall_adopt_dismiss_btn")}
-              </button>
-            )}
-          </div>
-        </div>
-      )}
-
       {/* Compact 1-row visual style thumbnails */}
       {!onlyHidden && variants.length > 0 && (
         <div
@@ -984,7 +920,7 @@ export function RegionEditorBody({
           data-testid={compact ? "uil-variants-section" : `uil-variants-${region.id}`}
         >
           <div className="uil-block-label">{t("settings-ui-layout.style_section")}</div>
-          <div className="uil-style-strip">
+          <div className="uil-style-strip" aria-busy={isSaving(region.id) || undefined}>
             {variants.map(({ id, titleKey, descKey, thumb }) => {
               const selected = variant === id;
               return (

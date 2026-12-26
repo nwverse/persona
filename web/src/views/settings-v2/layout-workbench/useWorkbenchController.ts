@@ -40,7 +40,6 @@ import { MESSAGE_BACKGROUND_ACTIVITY, MESSAGE_PROCESS_BLOCKS_REGION } from "../.
 import { OVERVIEW_SECTION_BY_PLACEMENT_ID, type WorkbenchRegionDef } from "../interface-layout-catalog";
 import { captureTargetBeforeCopy, layoutHistoryStore } from "../interface-layout-history";
 import {
-  applyOptimisticPlacementEdits,
   buildAdoptAndReorderOps,
   buildAdoptEntryOps,
   buildEntryDestinationOps,
@@ -81,7 +80,7 @@ import { useWorkbenchRestore } from "./useWorkbenchRestore";
 import { useWorkbenchSidebar } from "./useWorkbenchSidebar";
 
 export function useWorkbenchController(props: InterfaceLayoutPageProps = {}) {
-  const [pendingPreview, setPendingPreview] = useState<PendingPublicPreview | null>(null);
+  const [pendingPreviews, setPendingPreviews] = useState<readonly PendingPublicPreview[]>([]);
   const [pendingAdoptionRegionId, setPendingAdoptionRegionId] = useState<string | null>(null);
   const [regionAdoptConflictNotice, setRegionAdoptConflictNotice] = useState<string | null>(null);
   const [overallAdoptOpen, setOverallAdoptOpen] = useState(false);
@@ -106,10 +105,11 @@ export function useWorkbenchController(props: InterfaceLayoutPageProps = {}) {
     regionId: string;
     scope: UIPlacementScope;
     indent: UIPlacementIndent;
+    preview: PendingPublicPreview;
   } | null>(null);
   const navigation = useWorkbenchNavigation(props);
-  const layout = useWorkbenchLayout(navigation, pendingPreview);
-  const persistence = useWorkbenchPersistence(layout, setPendingPreview);
+  const layout = useWorkbenchLayout(navigation, pendingPreviews);
+  const persistence = useWorkbenchPersistence(layout, setPendingPreviews);
   const sidebar = useWorkbenchSidebar(layout.sidebarPrefs, persistence.applyLocalEdit);
   const restore = useWorkbenchRestore(layout, persistence, navigation.toolbar);
   const {
@@ -121,8 +121,9 @@ export function useWorkbenchController(props: InterfaceLayoutPageProps = {}) {
   const { closeMenu, setConfirmClearHistory } = navigation.toolbar;
   const { pendingCopyTarget, setPendingCopyTarget } = navigation;
   const restoring = restoringAll || restoringHistoryId !== null || retryingSource !== null;
-  const canWritePlacements = publicWritable && !saving && !restoring && !protectedUndoing;
-  const canWritePrivate = privateWritable && !privateSaving && !restoring;
+  // A running save does not lock the controls: later edits queue behind it (usePlacementSaveQueue).
+  const canWritePlacements = publicWritable && !restoring && !protectedUndoing;
+  const canWritePrivate = privateWritable && !restoring;
   const canResetRegion = ({ region, modified }: ResolvedWorkbenchRegion) =>
     modified && (region.owner === "navigation" || canWritePlacements);
   const canResetIndent = (resolved: ResolvedWorkbenchRegion) =>
@@ -152,10 +153,10 @@ export function useWorkbenchController(props: InterfaceLayoutPageProps = {}) {
       // core/message.background-activity is a single global two-state toggle bridged to assistant.main_background_folded (#36137).
       const scope = entry.item.id === MESSAGE_BACKGROUND_ACTIVITY ? ("global" as const) : undefined;
       if (entry.source === "adoptable") {
-        void runPlacementPatch(buildAdoptEntryOps(snapshot, region_id, id, visibility), { scope, undoLabel });
+        void runPlacementPatch(buildAdoptEntryOps(snapshot, region_id, id, visibility), { scope, undoLabel, singleEdit: true });
         return;
       }
-      void runPlacementPatch([{ op: "set_visibility", target: { region_id, id }, visibility }], { scope, undoLabel });
+      void runPlacementPatch([{ op: "set_visibility", target: { region_id, id }, visibility }], { scope, undoLabel, singleEdit: true });
     },
     [runPlacementPatch, snapshot],
   );
@@ -182,6 +183,7 @@ export function useWorkbenchController(props: InterfaceLayoutPageProps = {}) {
       if (!ops.length) return;
       void runPlacementPatch(ops, {
         undoLabel: t("settings-ui-layout.undo_saved_item", { item: t(entry.item.titleKey) }),
+        singleEdit: true,
       });
     },
     [effectiveScope, runPlacementPatch, snapshot],
@@ -194,6 +196,7 @@ export function useWorkbenchController(props: InterfaceLayoutPageProps = {}) {
       if (!ops.length) return;
       void runPlacementPatch(ops, {
         undoLabel: t("settings-ui-layout.undo_saved_item", { item: t(entry.item.titleKey) }),
+        singleEdit: true,
       });
     },
     [runPlacementPatch, snapshot],
@@ -201,10 +204,10 @@ export function useWorkbenchController(props: InterfaceLayoutPageProps = {}) {
 
   const handleResetEntry = useCallback(
     (region: WorkbenchRegionDef, entry: ResolvedWorkbenchItem) => {
-      if (!snapshot) return;
+      if (!displaySnapshot) return;
       const isGlobalBackground = entry.item.id === MESSAGE_BACKGROUND_ACTIVITY;
       const targetScope = isGlobalBackground ? uIPlacementScope("global") : effectiveScope;
-      const ops = buildResetEntryOps(targetRegionIdForEntry(region.id, entry.item), uIPlacementID(entry.item.id), snapshot, targetScope);
+      const ops = buildResetEntryOps(targetRegionIdForEntry(region.id, entry.item), uIPlacementID(entry.item.id), displaySnapshot, targetScope);
       if (!ops.length) return;
       const label = t("settings-ui-layout.reset_entry_done", { item: t(entry.item.titleKey) });
       void runPlacementPatch(ops, {
@@ -213,7 +216,7 @@ export function useWorkbenchController(props: InterfaceLayoutPageProps = {}) {
         undoLabel: label,
       });
     },
-    [effectiveScope, runPlacementPatch, snapshot],
+    [effectiveScope, runPlacementPatch, displaySnapshot],
   );
 
   const handleReorder = useCallback(
@@ -231,7 +234,7 @@ export function useWorkbenchController(props: InterfaceLayoutPageProps = {}) {
       // When moving a live entry within live entries, emit pure move_before without adopting unrelated entries.
       if (liveIdx >= 0 && liveNextIdx >= 0 && liveNextIdx < liveIds.length) {
         const ops = buildReorderOps(regionId, liveIds, liveIds[liveIdx]!, liveIds[liveNextIdx]!, pos);
-        if (ops.length) void runPlacementPatch(ops, { undoLabel });
+        if (ops.length) void runPlacementPatch(ops, { undoLabel, singleEdit: true });
         return;
       }
       const { order, adoptable } = reorderableOrderOf(resolved);
@@ -239,7 +242,7 @@ export function useWorkbenchController(props: InterfaceLayoutPageProps = {}) {
       const nextIdx = idx + direction;
       if (idx < 0 || nextIdx < 0 || nextIdx >= order.length || !snapshot) return;
       const ops = buildAdoptAndReorderOps(snapshot, regionId, order, adoptable, order[idx]!, order[nextIdx]!, pos);
-      if (ops.length) void runPlacementPatch(ops, { undoLabel });
+      if (ops.length) void runPlacementPatch(ops, { undoLabel, singleEdit: true });
     },
     [runPlacementPatch, snapshot],
   );
@@ -255,13 +258,13 @@ export function useWorkbenchController(props: InterfaceLayoutPageProps = {}) {
         : t("settings-ui-layout.undo_saved_generic");
       if (resolved.liveEntryIds.includes(fromPid) && resolved.liveEntryIds.includes(toPid)) {
         const ops = buildReorderOps(regionId, resolved.liveEntryIds, fromPid, toPid, pos);
-        if (ops.length) void runPlacementPatch(ops, { undoLabel });
+        if (ops.length) void runPlacementPatch(ops, { undoLabel, singleEdit: true });
         return;
       }
       const { order, adoptable } = reorderableOrderOf(resolved);
       if (!snapshot) return;
       const ops = buildAdoptAndReorderOps(snapshot, regionId, order, adoptable, fromPid, toPid, pos);
-      if (ops.length) void runPlacementPatch(ops, { undoLabel });
+      if (ops.length) void runPlacementPatch(ops, { undoLabel, singleEdit: true });
     },
     [runPlacementPatch, snapshot],
   );
@@ -280,7 +283,7 @@ export function useWorkbenchController(props: InterfaceLayoutPageProps = {}) {
       const undoLabel = entry
         ? t("settings-ui-layout.undo_moved_item", { item: t(entry.item.titleKey) })
         : t("settings-ui-layout.undo_saved_generic");
-      void runPlacementPatch(ops, { undoLabel });
+      void runPlacementPatch(ops, { undoLabel, singleEdit: true });
     },
     [canWritePlacements, effectiveScope, regionsById, runPlacementPatch, snapshot],
   );
@@ -342,6 +345,7 @@ export function useWorkbenchController(props: InterfaceLayoutPageProps = {}) {
       if (!snapshot || !resolved) return;
       void runPlacementPatch(buildLimitOps(snapshot, resolved, limit, effectiveScope), {
         undoLabel: t("settings-ui-layout.undo_saved_area", { area: t(region.titleKey) }),
+        singleEdit: true,
       });
     },
     [effectiveScope, regionsById, runPlacementPatch, snapshot],
@@ -349,8 +353,10 @@ export function useWorkbenchController(props: InterfaceLayoutPageProps = {}) {
 
   const cancelIndentDebounce = useCallback(() => {
     if (indentDebounceRef.current) {
-      clearTimeout(indentDebounceRef.current.timer);
+      const { timer, preview } = indentDebounceRef.current;
+      clearTimeout(timer);
       indentDebounceRef.current = null;
+      setPendingPreviews((list) => list.filter((item) => item !== preview));
     }
   }, []);
 
@@ -368,6 +374,9 @@ export function useWorkbenchController(props: InterfaceLayoutPageProps = {}) {
     [runPlacementPatch],
   );
 
+  // The debounce outlives the render that started it: save on top of whatever was edited since.
+  const runPlacementPatchRef = useRef(runPlacementPatch);
+  runPlacementPatchRef.current = runPlacementPatch;
   const handleIndentChange = useCallback(
     (region: WorkbenchRegionDef, patch: UIPlacementIndent) => {
       if (!snapshot || !publicWritable || restoring) return;
@@ -379,38 +388,32 @@ export function useWorkbenchController(props: InterfaceLayoutPageProps = {}) {
           : { ...patch };
       cancelIndentDebounce();
       const op = buildSetIndentOp(regionId, merged);
-      setPendingPreview({
-        baseSnapshot: snapshot,
-        scope: effectiveScope,
-        snapshot: applyOptimisticPlacementEdits(snapshot, effectiveScope, [op]),
-      });
+      const preview: PendingPublicPreview = { scope: effectiveScope, operations: [op] };
+      setPendingPreviews((list) => [...list, preview]);
       const timer = setTimeout(() => {
-        indentDebounceRef.current = null;
-        void runPlacementPatch([op], {
+        cancelIndentDebounce();
+        void runPlacementPatchRef.current([op], {
           undoLabel: t("settings-ui-layout.undo_saved_area", { area: t(region.titleKey) }),
         });
       }, 180);
-      indentDebounceRef.current = { timer, regionId: region.id, scope: effectiveScope, indent: merged };
+      indentDebounceRef.current = { timer, regionId: region.id, scope: effectiveScope, indent: merged, preview };
     },
-    [cancelIndentDebounce, effectiveScope, publicWritable, restoring, runPlacementPatch, snapshot],
+    [cancelIndentDebounce, effectiveScope, publicWritable, restoring, snapshot],
   );
 
   const handleResetIndent = useCallback(
     (region: WorkbenchRegionDef) => {
-      if (!snapshot || !canWritePlacements) return;
+      if (!displaySnapshot || !canWritePlacements) return;
       cancelIndentDebounce();
-      const ops = buildResetIndentOps(uIPlacementRegionID(region.id), snapshot, effectiveScope);
-      if (!ops.length) {
-        setPendingPreview(null);
-        return;
-      }
+      const ops = buildResetIndentOps(uIPlacementRegionID(region.id), displaySnapshot, effectiveScope);
+      if (!ops.length) return;
       const label = t("settings-ui-layout.reset_indent_done");
       void runPlacementPatch(ops, {
         successToast: label,
         undoLabel: label,
       });
     },
-    [canWritePlacements, cancelIndentDebounce, effectiveScope, runPlacementPatch, snapshot],
+    [canWritePlacements, cancelIndentDebounce, effectiveScope, runPlacementPatch, displaySnapshot],
   );
 
   // Overview cards single-writer handlers (exclusively delegates to overview-cards.ts / `/navigation.overview`, zero ui_placements writes).
@@ -490,7 +493,7 @@ export function useWorkbenchController(props: InterfaceLayoutPageProps = {}) {
         toast(t("settings-ui-layout.reset_slot_done", { area: t(region.titleKey) }), "ok");
         return;
       }
-      if (!snapshot) return;
+      if (!displaySnapshot) return;
       cancelIndentDebounce();
       const byTarget = new Map<ReturnType<typeof uIPlacementRegionID>, Set<string>>();
       byTarget.set(uIPlacementRegionID(region.id), new Set());
@@ -505,7 +508,7 @@ export function useWorkbenchController(props: InterfaceLayoutPageProps = {}) {
         set.add(entry.item.id);
       }
       const ops = [...byTarget.entries()].flatMap(([targetRid, recognized]) =>
-        buildResetRegionOps(targetRid, snapshot, effectiveScope, recognized),
+        buildResetRegionOps(targetRid, displaySnapshot, effectiveScope, recognized),
       );
       if (!ops.length) return;
       const label = t("settings-ui-layout.reset_slot_done", { area: t(region.titleKey) });
@@ -514,7 +517,7 @@ export function useWorkbenchController(props: InterfaceLayoutPageProps = {}) {
         undoLabel: label,
       });
     },
-    [effectiveScope, applyLocalEdit, cancelIndentDebounce, runPlacementPatch, snapshot],
+    [effectiveScope, applyLocalEdit, cancelIndentDebounce, runPlacementPatch, displaySnapshot],
   );
 
   const copyDiffPlan = useMemo<CopyScopeDiffPlan | null>(() => {
@@ -523,6 +526,16 @@ export function useWorkbenchController(props: InterfaceLayoutPageProps = {}) {
   }, [effectiveScope, pendingCopyTarget, resolvedRegions, snapshot]);
 
   const useServerPlan = capabilities.planV1;
+  const serverPlanScopeSupported = useMemo(() => {
+    const sep = effectiveScope.indexOf(":");
+    if (sep <= 0) return false;
+    const host = effectiveScope.slice(0, sep);
+    const form = effectiveScope.slice(sep + 1);
+    return (
+      (host === "web" || host === "ios" || host === "macos" || host === "android" || host === "harmony") &&
+      (form === "compact" || form === "regular")
+    );
+  }, [effectiveScope]);
   const planOwnerKey = snapshot
     ? `${snapshot.layout.owner.hub_scope}:${snapshot.layout.owner.manager_id}`
     : "";
@@ -530,7 +543,7 @@ export function useWorkbenchController(props: InterfaceLayoutPageProps = {}) {
   const snapshotDigest = snapshot?.recommendation.digest ?? "";
 
   useEffect(() => {
-    if (!useServerPlan || !publicWritable || !snapshot) {
+    if (!useServerPlan || !serverPlanScopeSupported || !publicWritable || !snapshot) {
       setServerRecPlan(null);
       setServerRecPlanLoading(false);
       setServerRecPlanError(null);
@@ -558,6 +571,7 @@ export function useWorkbenchController(props: InterfaceLayoutPageProps = {}) {
     return () => controller.abort();
   }, [
     useServerPlan,
+    serverPlanScopeSupported,
     publicWritable,
     planOwnerKey,
     snapshotRevision,
@@ -567,7 +581,7 @@ export function useWorkbenchController(props: InterfaceLayoutPageProps = {}) {
   ]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
-    if (!useServerPlan || !pendingPresetId || !publicWritable || !snapshot) {
+    if (!useServerPlan || !serverPlanScopeSupported || !pendingPresetId || !publicWritable || !snapshot) {
       setServerPresetPlan(null);
       setServerPresetLoading(false);
       setServerPresetError(null);
@@ -595,6 +609,7 @@ export function useWorkbenchController(props: InterfaceLayoutPageProps = {}) {
     return () => controller.abort();
   }, [
     useServerPlan,
+    serverPlanScopeSupported,
     pendingPresetId,
     publicWritable,
     planOwnerKey,
@@ -786,15 +801,21 @@ export function useWorkbenchController(props: InterfaceLayoutPageProps = {}) {
     [runPlacementPatch, snapshot],
   );
 
+  const savingSingleEdit = pendingPreviews.find((preview) => preview.singleEdit)?.singleEdit;
+  const protectedUndo = snapshot?.protected_undo;
   const protectedUndoAvailable =
-    snapshot?.protected_undo && snapshot.protected_undo.revision === snapshot.layout.revision
-      ? snapshot.protected_undo
+    protectedUndo && protectedUndo.revision === snapshot?.layout.revision
+      && !persistence.singleEditRevisions.has(protectedUndo.revision)
+      // The layout can be reread before the save that changed it has answered. Judge a new marker once it has.
+      && (!savingSingleEdit || savingSingleEdit.undoBefore === protectedUndo.revision)
+      ? protectedUndo
       : undefined;
 
   const activePresetId = pendingPresetId ?? COMPACT_FOCUS_PRESET_ID;
-  // Without `ui_placements_plan_v1`, hide presets cleanly while preserving all single-item edits.
+  // Without `ui_placements_plan_v1` (or on shared non-host scopes), hide presets cleanly while preserving single-item edits.
   const presetAvailable =
     useServerPlan &&
+    serverPlanScopeSupported &&
     !layout.readOnlyReason &&
     Boolean(snapshot?.recommendation.presets?.some((item) => item.id === activePresetId));
 
@@ -911,13 +932,13 @@ export function useWorkbenchController(props: InterfaceLayoutPageProps = {}) {
       if (entry.source === "adoptable") {
         void runPrivatePlacementPatch(
           buildAdoptEntryOps(privateSnapshot, COMPOSER_SAVED_PROMPTS_REGION, entry.id, visibility),
-          { undoLabel },
+          { undoLabel, singleEdit: true },
         );
         return;
       }
       void runPrivatePlacementPatch(
         [{ op: "set_visibility", target: { region_id: COMPOSER_SAVED_PROMPTS_REGION, id: entry.id }, visibility }],
-        { undoLabel },
+        { undoLabel, singleEdit: true },
       );
     },
     [privateSnapshot, runPrivatePlacementPatch],
@@ -1094,13 +1115,13 @@ export function useWorkbenchController(props: InterfaceLayoutPageProps = {}) {
   );
 
   const handleResetTimelineScope = useCallback(() => {
-    if (!snapshot || !canWritePlacements) return;
-    const ops = buildResetTimelineScopeOps(snapshot, effectiveScope);
+    if (!displaySnapshot || !canWritePlacements) return;
+    const ops = buildResetTimelineScopeOps(displaySnapshot, effectiveScope);
     if (!ops.length) return;
     void runPlacementPatch(ops, {
       successToast: t("settings-ui-layout.tl_reset_scope_done", { scope: scopeLabelFor(effectiveScope) }),
     });
-  }, [canWritePlacements, effectiveScope, runPlacementPatch, snapshot]);
+  }, [canWritePlacements, effectiveScope, runPlacementPatch, displaySnapshot]);
 
   const handleResetPrivateSavedPrompts = useCallback(() => {
     if (!privateSnapshot) return;
@@ -1121,6 +1142,8 @@ export function useWorkbenchController(props: InterfaceLayoutPageProps = {}) {
     status: {
       canWritePlacements, canWritePrivate, canResetRegion, canResetIndent, canResetEntry,
       canResetPrivate: canWritePrivate && privateResolved.modified,
+      isSaving: persistence.isSaving,
+      isPrivateSaving: persistence.isPrivateSaving,
       busy: saving || privateSaving || restoring || persistence.undoing || protectedUndoing,
       conflictNotice: persistence.conflictNotice,
       dismissConflict: () => persistence.setConflictNotice(null),

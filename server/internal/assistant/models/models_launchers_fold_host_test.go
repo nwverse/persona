@@ -283,4 +283,92 @@ func TestDiscoveredSingleModelGatewayFoldsWithoutUnconfiguredTier(t *testing.T) 
 	if got := rowsText(res.Models); !slices.Equal(got, want) {
 		t.Fatalf("got\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 	}
+	// An unmanaged shell launcher keeps tierDescriptions's "Custom model" rather than inventing a gateway label.
+	if res.Models[1].Description != "Custom model" {
+		t.Fatalf("shell launcher description = %q, want %q", res.Models[1].Description, "Custom model")
+	}
+}
+
+// A managed non-Anthropic gateway launcher shows its own display name on Claude tier-slot rows (matching sibling models
+// appended by withProviderModels) and adopts the configured display name when Claude Code reported only a raw ID.
+// Native Anthropic / official Claude launchers keep their own descriptions and default rows untouched.
+func TestManagedGatewayTierRowsUseGatewayDescriptionAndSavedName(t *testing.T) {
+	ctx := context.Background()
+	s, f, _ := modelService(t)
+	putLaunchers(t, s,
+		StoredLauncher{
+			DisplayName: "RelayGate",
+			ManagedLauncher: proto.ManagedLauncher{
+				Name:    "relaygate",
+				BaseURL: "https://relay.example.com/v1",
+				Model:   "claude-opus-5-5",
+				Models: []proto.ProviderModel{
+					{ID: "claude-opus-5-5", Name: "Opus 5.5"},
+					{ID: "claude-fable-5-2", Name: "Fable 5.2"},
+					{ID: "deepseek-v4-flash", Name: "DeepSeek V4.1 Flash"},
+					{ID: "gpt-6.3-astra", Name: "GPT 6.3 Astra"},
+				},
+			},
+		},
+		StoredLauncher{
+			DisplayName: "Anthropic Official",
+			ManagedLauncher: proto.ManagedLauncher{
+				Name:    "official",
+				BaseURL: "https://api.anthropic.com",
+				Model:   "claude-opus-5-5",
+			},
+		},
+	)
+	f.agentModels = map[string][]proto.AgentModel{
+		"relaygate": {
+			{ID: "default", Name: "Default (recommended)", Description: "Use the default model", Resolved: "claude-opus-5-5", Default: true},
+			{ID: "opus", Name: "Opus 5.5", Description: "Custom Opus model (claude-opus-5-5)", Resolved: "claude-opus-5-5", Efforts: []string{"low", "high"}},
+			{ID: "fable", Name: "Fable 5.2", Description: "Custom Fable model (claude-fable-5-2)", Resolved: "claude-fable-5-2"},
+			{ID: "haiku", Name: "deepseek-v4-flash", Description: "Custom Haiku model", Resolved: "deepseek-v4-flash"},
+		},
+		"official": {
+			{ID: "default", Name: "Default (recommended)", Description: "Use the default model", Resolved: "claude-opus-5-5", Default: true},
+			{ID: "opus", Name: "Opus", Description: "Best for everyday, complex tasks", Resolved: "claude-opus-5-5"},
+			{ID: "haiku", Name: "Sonnet 5.5", Description: "Custom Haiku model (claude-sonnet-5-5)", Resolved: "claude-sonnet-5-5"},
+		},
+	}
+
+	gw, err := s.AskLauncherModels(i18n.With(ctx, i18n.En), "server", "relaygate", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byID := map[string]proto.AgentModel{}
+	for _, m := range gw.Models {
+		byID[m.ID] = m
+	}
+	if d := byID["default"]; d.Description != "Use the default model" || d.Name != "Default (recommended)" {
+		t.Errorf("default row changed: %+v", d)
+	}
+	if m := byID["opus"]; m.Name != "Opus 5.5" || m.Description != "RelayGate" {
+		t.Errorf("opus row = %+v, want Name=Opus 5.5 Description=RelayGate", m)
+	}
+	if m := byID["fable"]; m.Name != "Fable 5.2" || m.Description != "RelayGate" {
+		t.Errorf("fable row = %+v, want Name=Fable 5.2 Description=RelayGate", m)
+	}
+	if m := byID["haiku"]; m.Name != "DeepSeek V4.1 Flash" || m.Description != "RelayGate" {
+		t.Errorf("haiku row = %+v, want Name=DeepSeek V4.1 Flash Description=RelayGate", m)
+	}
+	if m := byID["gpt-6.3-astra"]; m.Name != "GPT 6.3 Astra" || m.Description != "RelayGate" {
+		t.Errorf("appended sibling row = %+v, want Name=GPT 6.3 Astra Description=RelayGate", m)
+	}
+
+	off, err := s.AskLauncherModels(i18n.With(ctx, i18n.En), "server", "official", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	offByID := map[string]proto.AgentModel{}
+	for _, m := range off.Models {
+		offByID[m.ID] = m
+	}
+	if m := offByID["opus"]; m.Name != "Opus 5.5" || m.Description != "Best for everyday, complex tasks" {
+		t.Errorf("official opus row = %+v", m)
+	}
+	if m := offByID["haiku"]; m.Description != "Custom Sonnet model (claude-sonnet-5-5)" {
+		t.Errorf("official haiku row = %+v, want tierDescriptions fallback", m)
+	}
 }

@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/runtimepkg"
@@ -97,7 +98,6 @@ func TestRuntimeBotmuxSentinelPreviews(t *testing.T) {
 		t.Errorf("empty update: got %q / %q", s.LastText, s.Subagents[1].LastText)
 	}
 }
-
 func TestRuntimeBotmuxSentinelNewOwner(t *testing.T) {
 	rh, h, _ := runtimePush(t, 0)
 	rh.event(h, "runtime.sessions", json.RawMessage(`{"sessions":[{"session_id":"sample","last_text":"first owner's words","subagents":[{"id":"child","last_text":"earlier child"}]}]}`))
@@ -109,7 +109,6 @@ func TestRuntimeBotmuxSentinelNewOwner(t *testing.T) {
 		t.Errorf("new owner's preview: got owner %q, text %q, children %+v", s.SourceInstanceID, s.LastText, s.Subagents)
 	}
 }
-
 func TestRuntimeBotmuxSentinelPaneMerges(t *testing.T) {
 	for name, merge := range map[string]func(*Node, *proto.Session){"opencode": (*Node).mergeOpencodeRow, "pi": (*Node).mergePiRow} {
 		t.Run(name, func(t *testing.T) {
@@ -132,7 +131,6 @@ func TestRuntimeBotmuxSentinelPaneMerges(t *testing.T) {
 		})
 	}
 }
-
 func TestRuntimeSessionsAreListedAndPushed(t *testing.T) {
 	n, hub := runtimeNode(t)
 	host := dialRuntime(t, n, dshHello())
@@ -340,7 +338,7 @@ func TestRuntimeModesCapability(t *testing.T) {
 		{true, "orca", "", "session-1" + subagentSep + "a1", "claude", false},
 		{false, "dsh", "dsh", "session-1", "dsh", false},
 	} {
-		if got := runtimeModes(c.declared, c.rt, c.rtAgent, proto.Session{SessionID: c.id, Agent: c.agent}); got != c.want {
+		if got := runtimereg.Modes(c.declared, c.rt, c.rtAgent, proto.Session{SessionID: c.id, Agent: c.agent}, subagentSep, paseoRuntimeID); got != c.want {
 			t.Errorf("%+v: modes %v", c, got)
 		}
 	}

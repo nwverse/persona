@@ -16,8 +16,11 @@ import { agentRowKey, agentRowLabel, agentRowMark, agentRowStopped, agentRowTone
 import type { NeedsYouItem, RunningTask } from "../../lib/assistant-entries";
 import { field, hasDeferredPlanTasks, startFailure, useFeed, type FeedItem, type TaskPlan } from "../../lib/feed";
 import { removeTask, retryKey, retryTask } from "../../lib/feed-actions";
-import { backgroundWorkLine, type BackgroundWork } from "../../lib/background-work";
-import { acceptedAtRest, askOptions, awaitsReview, dockAgents, type DockAgent, heldDelivery, isRemovable, mostUrgentAgent, openAsk, orphanedLine, personalVerificationAsk, type SessionLookup, stoppedReason, todoSupervisorLabel, TODO_STATUS_INFO, waitingLine, type Todo, type TodoStatus } from "../../lib/todos";
+import { type BackgroundWork } from "../../lib/background-work";
+import { backgroundWorkLine } from "../../lib/background-work-line";
+import { acceptedAtRest, askOptions, awaitsReview, dockAgents, type DockAgent, heldDelivery, mostUrgentAgent, openAsk, type SessionLookup, todoSupervisorLabel, TODO_STATUS_INFO, type Todo, type TodoStatus } from "../../lib/todos";
+import { isRemovable, orphanedLine, waitingLine } from "../../lib/todo-lines";
+import { personalVerificationAsk, stoppedReason } from "../../lib/todos-ask";
 import { updateTodo, updateTodoReply } from "../../lib/todo-writes";
 import { sayStillRunning } from "../../lib/still-running";
 import { ApiError, errorText } from "../../lib/api";

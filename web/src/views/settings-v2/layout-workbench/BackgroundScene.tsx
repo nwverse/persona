@@ -404,8 +404,8 @@ export function TimelineWorkbenchScene({
   inspectorOpen = true,
 }: TimelineWorkbenchSceneProps) {
   const { layout, status, navigation, edits, timelineTakeover } = controller;
-  const { snapshot, displaySnapshot, effectiveScope, assistantName, shownManagerId } = layout;
-  const { canWritePlacements, busy } = status;
+  const { displaySnapshot, effectiveScope, assistantName, shownManagerId } = layout;
+  const { canWritePlacements, busy, isSaving } = status;
   const { jumpToManagement } = navigation;
   const {
     handleSetTimelinePosition,
@@ -687,7 +687,7 @@ export function TimelineWorkbenchScene({
 
               <div className="uil-tl-card-body uil-tl-strategy-rows">
                 {/* Initial Disclosure */}
-                <div className="uil-tl-strategy-row" data-timeline-scene-leaf="initial_disclosure">
+                <div className="uil-tl-strategy-row" data-timeline-scene-leaf="initial_disclosure" aria-busy={isSaving("timeline", "initial_disclosure") || undefined}>
                   <div className="uil-tl-strategy-meta">
                     <span className="uil-tl-row-label">{t("settings-ui-layout.tl_leaf_disclosure")}</span>
                     <span
@@ -714,7 +714,7 @@ export function TimelineWorkbenchScene({
                             className="uil-seg-btn"
                             data-active={checked ? "true" : undefined}
                             data-timeline-disclosure-opt={opt}
-                            disabled={!canWritePlacements || busy}
+                            disabled={!canWritePlacements}
                             onClick={() => {
                               if (!checked) handleSetTimelineScene({ initial_disclosure: opt });
                             }}
@@ -731,7 +731,7 @@ export function TimelineWorkbenchScene({
                         data-testid="uil-tl-reset-disclosure"
                         aria-label={t("settings-ui-layout.tl_reset_leaf_aria", { leaf: t("settings-ui-layout.tl_leaf_disclosure") })}
                         title={t("settings-ui-layout.tl_reset_leaf")}
-                        disabled={!canWritePlacements || busy}
+                        disabled={!canWritePlacements}
                         onClick={() => handleClearTimelineOverride("initial_disclosure")}
                       >
                         <Icon name="rotateLeft" size={12} stroke={1.9} />
@@ -741,7 +741,7 @@ export function TimelineWorkbenchScene({
                 </div>
 
                 {/* Grouping Mode */}
-                <div className="uil-tl-strategy-row" data-timeline-scene-leaf="grouping">
+                <div className="uil-tl-strategy-row" data-timeline-scene-leaf="grouping" aria-busy={isSaving("timeline", "grouping") || undefined}>
                   <div className="uil-tl-strategy-meta">
                     <span className="uil-tl-row-label">{t("settings-ui-layout.tl_leaf_grouping")}</span>
                     <span
@@ -768,7 +768,7 @@ export function TimelineWorkbenchScene({
                             className="uil-seg-btn"
                             data-active={checked ? "true" : undefined}
                             data-timeline-grouping-opt={opt}
-                            disabled={!canWritePlacements || busy}
+                            disabled={!canWritePlacements}
                             onClick={() => {
                               if (!checked) handleSetTimelineScene({ grouping: opt });
                             }}
@@ -785,7 +785,7 @@ export function TimelineWorkbenchScene({
                         data-testid="uil-tl-reset-grouping"
                         aria-label={t("settings-ui-layout.tl_reset_leaf_aria", { leaf: t("settings-ui-layout.tl_leaf_grouping") })}
                         title={t("settings-ui-layout.tl_reset_leaf")}
-                        disabled={!canWritePlacements || busy}
+                        disabled={!canWritePlacements}
                         onClick={() => handleClearTimelineOverride("grouping")}
                       >
                         <Icon name="rotateLeft" size={12} stroke={1.9} />
@@ -795,7 +795,7 @@ export function TimelineWorkbenchScene({
                 </div>
 
                 {/* Visual Style */}
-                <div className="uil-tl-strategy-row" data-timeline-scene-leaf="style">
+                <div className="uil-tl-strategy-row" data-timeline-scene-leaf="style" aria-busy={isSaving("timeline", "style") || undefined}>
                   <div className="uil-tl-strategy-meta">
                     <span className="uil-tl-row-label">{t("settings-ui-layout.tl_leaf_style")}</span>
                     <span
@@ -822,7 +822,7 @@ export function TimelineWorkbenchScene({
                             className="uil-seg-btn"
                             data-active={checked ? "true" : undefined}
                             data-timeline-style-opt={opt}
-                            disabled={!canWritePlacements || busy}
+                            disabled={!canWritePlacements}
                             onClick={() => {
                               if (!checked) handleSetTimelineScene({ style: opt });
                             }}
@@ -839,7 +839,7 @@ export function TimelineWorkbenchScene({
                         data-testid="uil-tl-reset-style"
                         aria-label={t("settings-ui-layout.tl_reset_leaf_aria", { leaf: t("settings-ui-layout.tl_leaf_style") })}
                         title={t("settings-ui-layout.tl_reset_leaf")}
-                        disabled={!canWritePlacements || busy}
+                        disabled={!canWritePlacements}
                         onClick={() => handleClearTimelineOverride("style")}
                       >
                         <Icon name="rotateLeft" size={12} stroke={1.9} />
@@ -923,6 +923,7 @@ export function TimelineWorkbenchScene({
                               role="listitem"
                               className="uil-tl-class-row"
                               data-timeline-class-row={entry.classId}
+                              aria-busy={isSaving("timeline", entry.classId) || undefined}
                               data-timeline-position={pos}
                               data-focused={isFocused ? "true" : undefined}
                               onClick={() => setFocusedClassId(entry.classId)}
@@ -962,7 +963,7 @@ export function TimelineWorkbenchScene({
                                     className="uil-seg-btn"
                                     data-active={pos === "inside" ? "true" : undefined}
                                     data-tl-pos-btn={`${entry.classId}:inside`}
-                                    disabled={!canWritePlacements || busy}
+                                    disabled={!canWritePlacements}
                                     onClick={(e) => {
                                       e.stopPropagation();
                                       setPos("inside");
@@ -977,7 +978,7 @@ export function TimelineWorkbenchScene({
                                     className="uil-seg-btn"
                                     data-active={pos === "outside" ? "true" : undefined}
                                     data-tl-pos-btn={`${entry.classId}:outside`}
-                                    disabled={!canWritePlacements || busy}
+                                    disabled={!canWritePlacements}
                                     onClick={(e) => {
                                       e.stopPropagation();
                                       setPos("outside");
@@ -994,7 +995,7 @@ export function TimelineWorkbenchScene({
                                     data-tl-reset-class={entry.classId}
                                     aria-label={t("settings-ui-layout.tl_reset_leaf_aria", { leaf: title })}
                                     title={t("settings-ui-layout.tl_reset_leaf")}
-                                    disabled={!canWritePlacements || busy}
+                                    disabled={!canWritePlacements}
                                     onClick={(e) => {
                                       e.stopPropagation();
                                       handleClearTimelineOverride("position", entry.classId);

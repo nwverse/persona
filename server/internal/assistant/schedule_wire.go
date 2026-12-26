@@ -239,7 +239,7 @@ func (h scheduleHost) SpaceDisabled(space string) bool {
 	return space == SpaceHealth && !h.s.healthOn()
 }
 func (h scheduleHost) HealthWorkoutsDisabled() bool {
-	return !h.s.legacyHealthOn() && !h.s.healthClaimed(context.Background())
+	return !h.s.healthClaimed(context.Background())
 }
 
 func (h scheduleHost) ScheduleConclusionRelay(ctx context.Context) (string, *bool) {
@@ -615,7 +615,7 @@ func (s *Service) transientTriageOn(ctx context.Context) bool {
 
 // exitRedact: text, leaving the assistant from conversation sid in space, must not show on the lock screen.
 func (s *Service) exitRedact(ctx context.Context, text, sid, space string) bool {
-	return s.exitPolicy(ctx, text, sid, space).Redact
+	return s.exitPolicy(ctx, text, sid, space).Redacts()
 }
 
 // humanSentHas and humanSentFirst: a person sent this line of session (humanSends.has, humanSends.hasFirst).

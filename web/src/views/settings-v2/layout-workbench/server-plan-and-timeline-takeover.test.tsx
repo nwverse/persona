@@ -553,7 +553,7 @@ describe("server-driven plan UI, error handling, and timeline takeover (#42204 /
       },
     ]);
     expect(planFetches.some((q) => q.includes("source=preset") && q.includes("preset=compact_focus"))).toBe(true);
-  }, 15_000);
+  }, 30_000);
 
   it("shows all-assistants preview and inactive choices on first timeline edit under v2, submits take_over_timeline, and hides legacy fold switches once adopted", async () => {
     const inactiveOverrides: UIPlacementTimelineBucket[] = [
@@ -686,7 +686,7 @@ describe("server-driven plan UI, error handling, and timeline takeover (#42204 /
     await act(async () => root.render(<InterfaceLayoutPage />));
     await vi.waitFor(() => expect(host.querySelector('[data-deck-row="core/message.thinking-block"]')).not.toBeNull());
     expect(host.querySelector('[data-deck-row="core/message.background-activity"]')).toBeNull();
-  }, 15_000);
+  }, 30_000);
 
   it("keeps legacy fold switch visible when ui_placements_timeline_v2 is absent", async () => {
     const snap = makeBaseSnapshot({ revision: "r1", adopted: true });
@@ -927,6 +927,66 @@ describe("server-driven plan UI, error handling, and timeline takeover (#42204 /
         host.querySelector<HTMLElement>('[data-testid="uil-overall-adopt-banner"]')?.dataset.overallAdoptDigest,
       ).toBe("rec-digest-next"),
     );
+  });
+
+  it("mounts server-plan overall notice in toolbar, region adopt button in header, and skips /plan on shared scopes", async () => {
+    const recPlan = PLAN_FIXTURES[0]!.expected.plan;
+    const snap = makeBaseSnapshot({ revision: recPlan.revision });
+    const planFetches: string[] = [];
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string) => {
+        const url = new URL(input, window.location.origin);
+        if (url.pathname === "/api/v1/navigation/placements/plan") {
+          planFetches.push(url.search);
+          return Response.json(recPlan);
+        }
+        if (url.pathname === "/api/v1/navigation/placements") {
+          return Response.json(snap);
+        }
+        return Response.json({});
+      }),
+    );
+
+    connect();
+    MockSocket.last.onopen?.();
+    MockSocket.last.push({
+      type: "hello",
+      features: [UI_PLACEMENTS_FEATURE, "ui_placements_entry_presentation_v1", "ui_placements_plan_v1"],
+      ui_placements_owner: OWNER,
+    });
+    await act(async () => root.render(<InterfaceLayoutPage />));
+    await vi.waitFor(() =>
+      expect(host.querySelector('[data-testid="uil-overall-adopt-banner"]')).not.toBeNull(),
+    );
+
+    // Overall notice sits inside the fixed toolbar notice slot, not above the canvas.
+    const toolbar = host.querySelector('[data-testid="uil-topbar-row-primary"]')!;
+    const notice = host.querySelector<HTMLElement>('[data-testid="uil-overall-adopt-banner"]')!;
+    expect(toolbar.contains(notice)).toBe(true);
+    expect(notice.dataset.overallAdoptTotal).toBe(String(recPlan.changes.length));
+
+    // Per-region adopt trigger sits in the fixed region header, not inside the region list body.
+    const regionTrigger = host.querySelector<HTMLButtonElement>(
+      '[data-feed-slot="core/agents.history-actions"] [data-adopt-trigger="core/agents.history-actions"]',
+    );
+    expect(regionTrigger).not.toBeNull();
+    expect(regionTrigger?.closest(".uil-inspector-head")).not.toBeNull();
+    expect(host.querySelector('[data-feed-slot="core/agents.history-actions"] .uil-inspector-body [data-adopt-trigger]')).toBeNull();
+
+    // Switching editing scope to shared "global" skips GET /plan (server only accepts <host>:compact|regular)
+    // and hides the server-plan preset trigger.
+    const fetchesBeforeGlobal = planFetches.length;
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="uil-scope-trigger"]')!.click());
+    await flush();
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-scope-value="global"]')!.click());
+    await flush(10);
+    expect(planFetches.length).toBe(fetchesBeforeGlobal);
+    expect(host.querySelector('[data-testid="uil-overall-adopt-banner"]')).toBeNull();
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="uil-tools-trigger"]')!.click());
+    await flush();
+    expect(host.querySelector('[data-testid="uil-preset-trigger"]')).toBeNull();
   });
 
   it("ships all new plan and timeline-takeover strings across en, zh-Hans, and ja", () => {

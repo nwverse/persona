@@ -105,7 +105,7 @@ struct HealthReadOnlyHistoryView: View {
             if let exportFile = history.exportFile(for: history.dataset) {
                 ShareLink(
                     item: exportFile,
-                    preview: SharePreview(exportFile.suggestedFilename, icon: Image(systemName: Theme.Icon.share))
+                    preview: SharePreview(exportFile.suggestedFilename, icon: Theme.Icon.image(Theme.Icon.share))
                 ) {
                     Label {
                         Text(exportLabel(for: history.dataset)).lineLimit(1)
@@ -129,7 +129,7 @@ struct HealthReadOnlyHistoryView: View {
                     if let exportFile = history.exportFile(for: ds) {
                         ShareLink(
                             item: exportFile,
-                            preview: SharePreview(exportFile.suggestedFilename, icon: Image(systemName: Theme.Icon.share))
+                            preview: SharePreview(exportFile.suggestedFilename, icon: Theme.Icon.image(Theme.Icon.share))
                         ) {
                             Label {
                                 Text(exportLabel(for: ds)).lineLimit(1)

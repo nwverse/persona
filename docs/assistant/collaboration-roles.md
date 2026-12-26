@@ -128,6 +128,18 @@ switched: they are there to differ. With no such Agent the stage does not start:
 "no_readonly_agent"`, and the reason line says that instead of asking for a decision the owner cannot see
 (`server/internal/assistant/models/readonly_elsewhere.go`).
 
+**A stage that did not start goes to the task's supervisor**, within half a minute and also after a restart
+(`server/internal/assistant/rolepipeline/auto_hand_over.go`). It is the owner's own hand-over, made by the manager: the
+message says that no Agent could take the stage, why, and that this is not a failed review. The supervisor answers with
+`task_review(verdict="stage")`. A supervisor is told once of a stage in a round, however often the message has to be
+tried. The hand-over holds for the supervisor the task has: another one is told in turn, and with none, or one that may
+not be told (supervision off, a runtime without it), the stage waits for the owner again, with the reason it had. It also
+stays with the owner once they took it back, when their own retry is refused too. The manager does not hand over a stage
+that an Agent has or may have (`agent_not_taken`), an Agent's own blocked report, or a writing stage from before the
+reason was kept. While the task is closed, cannot be read, waits, or has an open decision or hold, no message goes out. A
+supervisor that cannot be reached is tried again after one to five minutes, and until then the pipeline shows as waiting
+for the owner.
+
 Upgrading an open single-Agent task by hand is a low-frequency secondary action: with the Labs switch on, its `⋯`
 menu offers **Run as a role pipeline…**, which opens a dialog with the stage composer. If the task already has a
 running Agent, the dialog explains that Stage 1 goes to that same Agent by default unless an Ensemble Agent is
@@ -165,6 +177,16 @@ commit the implementing stage reported. A receipt is accepted only when the stag
 non-final stage advances the pipeline and the next stage's prompt is sent to the agent already working the task. The
 final review's `pass` moves the pipeline to `pending_review`; nothing is inferred from an agent merely stopping.
 
+The task's supervisor hands in the result itself for a stage that never started (no Agent on the computer could take
+it, `not_started` on its blocked attempt), or for a pipeline that was handed to it: `task_review(verdict="stage",
+stage={stage_index, round, verdict, reviewed, head?, artifact_ref?, findings?})`. Only the conversation that supervises
+the task now may, only for the current stage and round, and under the stage's own contract; a stage an Agent has is
+reported by that Agent. `reviewed` says what was looked at and becomes the attempt's summary, and the attempt names the
+`supervisor` instead of passing for the stage role's work. A parallel stage is answered as a whole, and counts as never
+started when none of its seats got an Agent. The owner's open decision, hold or wait comes first, and so does a stage
+Agent that still works, a personal one with a turn under way included. A refusal changes nothing, and the same result sent again is recorded once. While its supervisor
+has a pipeline, the pipeline no longer holds back the task's own review.
+
 A review's `changes` sends the work back to the previous stage, at most `max_rework_rounds` times, carrying the review's
 findings, the commit and the summary. At the cap, or on a blocked report, the pipeline moves to `needs_user`.
 `task_review(verdict="rework")` on an active read-only review or verify stage follows the same orchestration path: it
@@ -185,7 +207,11 @@ The same transitions are available over REST for apps and tests:
 | `POST /api/v1/todos/{id}/pipeline/cancel` | stop it |
 
 Every write is compare-and-set on the row's revision, so a receipt based on a stale view is refused (`pipeline_conflict`)
-and retried once. The document survives a Manager restart because the row is the state. Pipeline summaries include a `revision` field
+and retried once. A read-only stage that is refused before anything starts, because no Agent there can be held to read-only or the one
+chosen for it cannot, answers 409 `pipeline_stage_not_started` with that reason and whether trying again can help. The
+blocked card (`human_reason`) says the same; the refusal's own words stay in the technical details. When the computer
+itself refuses the start for that reason, the request has been answered already, so only the card says it. Every other
+refusal, and a search for another Agent that was cut short, stays a 503. The document survives a Manager restart because the row is the state. Pipeline summaries include a `revision` field
 additive to the Task wire contract (N-1 compatible: older managers omit it and clients fall back to `updated_at` and
 field comparison); `effective_state` also includes the additive `blocked` value.
 

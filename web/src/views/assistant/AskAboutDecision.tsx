@@ -12,7 +12,8 @@ import { ownerHeaders, sameManager, shownManager } from "../../lib/manager-choic
 import { adoptedConversation, adoptConversation } from "../../lib/outbox";
 import { navigate } from "../../lib/router";
 import { getState } from "../../lib/store";
-import { askOptions, taskReviewDecisionAsk, type Todo, type TodoAsk } from "../../lib/todos";
+import { askOptions, type Todo, type TodoAsk } from "../../lib/todos";
+import { taskReviewDecisionAsk } from "../../lib/todo-lines";
 import type { AssistantInfo } from "../../lib/types";
 import { hasFinePointer } from "../../lib/viewport";
 import { toast } from "../../ui/atoms";
