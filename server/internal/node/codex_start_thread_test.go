@@ -1308,6 +1308,18 @@ func TestCodexStartRefusedItsFirstMessageLeavesNothing(t *testing.T) {
 		{"its rollout is cut off", func(t *testing.T, _ *fakeHerdr, _ *remoteFixture, rollout string) {
 			appendLine(t, rollout, `{"type":"event_`)
 		}, proto.CodeAgentStartStalled, 0, false, false},
+		{"Codex lists a turn that its rollout does not have", func(_ *testing.T, _ *fakeHerdr, rf *remoteFixture, _ string) {
+			before := rf.response
+			rf.response = func(method string, p map[string]any) (any, bool) {
+				if method == "thread/turns/list" {
+					return map[string]any{"data": []any{map[string]any{"id": "turn-0", "status": "completed"}}}, true
+				}
+				return before(method, p)
+			}
+		}, proto.CodeAgentStartStalled, 0, false, false},
+		{"Codex does not say whether it has a turn", func(_ *testing.T, _ *fakeHerdr, rf *remoteFixture, _ string) {
+			rf.drop = "thread/turns/list"
+		}, proto.CodeAgentStartStalled, 0, false, false},
 		{"its tab cannot be closed", func(_ *testing.T, f *fakeHerdr, _ *remoteFixture, _ string) {
 			f.reply("tab.close", herdrFail{Code: "unavailable", Message: "terminal unavailable"})
 		}, proto.CodeAgentStartStalled, 1, false, true},

@@ -1,6 +1,9 @@
 package codexstart
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -33,5 +36,30 @@ func TestUnusedNeedsAWholeRolloutWithoutAMessageOrATurn(t *testing.T) {
 	}
 	if Unused(filepath.Join(t.TempDir(), "gone.jsonl"), nil) || Unused("", nil) {
 		t.Error("a rollout that is not there tells that nobody used the thread")
+	}
+}
+
+// Codex says that a thread has a turn, or that it never had a message; anything else is no word that it is unused.
+func TestHasTurnUnlessCodexSaysNot(t *testing.T) {
+	refusal := errors.New("thread is not materialized yet")
+	for _, tc := range []struct {
+		name, reply string
+		err         error
+		want        bool
+	}{
+		{"a turn", `{"data":[{"id":"turn-1","status":"completed"}]}`, nil, true},
+		{"none", `{"data":[]}`, nil, false},
+		{"refused before the first message", `{}`, refusal, false},
+		{"no answer", `{}`, context.DeadlineExceeded, true},
+	} {
+		got := HasTurn("thread-1", func(_ context.Context, method string, params, reply any) error {
+			if p := params.(map[string]any); method != "thread/turns/list" || p["threadId"] != "thread-1" {
+				t.Fatalf("%s: asked %s %v", tc.name, method, p)
+			}
+			return errors.Join(json.Unmarshal([]byte(tc.reply), reply), tc.err)
+		}, func(err error) bool { return errors.Is(err, refusal) })
+		if got != tc.want {
+			t.Errorf("%s: a turn %v", tc.name, got)
+		}
 	}
 }

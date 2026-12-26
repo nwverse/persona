@@ -3,6 +3,7 @@ package codexstart
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"os"
@@ -71,6 +72,19 @@ func Unused(path string, open RolloutOpener) bool {
 		}
 	}
 	return made && sc.Err() == nil
+}
+
+// HasTurn asks Codex itself whether a thread has a turn: a paginated one keeps them in a database too, and may go on in
+// another rollout than the one that began it. Codex refuses to list the turns of a thread that never had a message. No
+// answer at all means that nobody knows, so it may have one.
+func HasTurn(thread string, call func(ctx context.Context, method string, params, reply any) error, refused func(error) bool) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	var page struct {
+		Data []json.RawMessage `json:"data"`
+	}
+	err := call(ctx, "thread/turns/list", map[string]any{"threadId": thread, "limit": 1}, &page)
+	return err != nil && !refused(err) || len(page.Data) > 0
 }
 
 // ThreadStart reports when a rollout's thread began (its session_meta) and the
