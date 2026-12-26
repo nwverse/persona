@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"slices"
 	"strings"
+	"unicode"
 )
 
 // ModeBaseline keeps the last observed mode per session for one runtime connection. It is confined to that
@@ -161,6 +162,24 @@ func CleanEarlier(t string, ids []string, validID func(string) bool) []string {
 			break
 		}
 		if id != t && validID(id) && !slices.Contains(out, id) {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+// BackgroundHeldMost is the most task ids one row's background_held keeps.
+const BackgroundHeldMost = 64
+
+// CleanBackgroundHeld returns ids without blanks, invalid task ids, duplicates, or entries past BackgroundHeldMost;
+// never nil, as a row that said [] holds none.
+func CleanBackgroundHeld(ids []string) []string {
+	out := make([]string, 0, min(len(ids), BackgroundHeldMost))
+	for _, id := range ids {
+		if len(out) == BackgroundHeldMost {
+			break
+		}
+		if id = strings.TrimSpace(id); id != "" && len(id) <= 128 && !strings.ContainsFunc(id, unicode.IsSpace) && !slices.Contains(out, id) {
 			out = append(out, id)
 		}
 	}

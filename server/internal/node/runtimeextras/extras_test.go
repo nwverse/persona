@@ -2,8 +2,16 @@ package runtimeextras
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"reflect"
+	"slices"
+	"strings"
 	"testing"
+	"time"
+
+	"github.com/nwverse/persona/server/internal/localpath"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func TestObservedModes(t *testing.T) {
@@ -61,5 +69,223 @@ func TestResumeArgvs(t *testing.T) {
 	}
 	if !Resumable("good", []string{"pi"}, validID) || Resumable("other", []string{"pi"}, validID) {
 		t.Fatal("Resumable did not apply the node's session-id rule")
+	}
+}
+
+func TestCleanBackgroundHeldAndRowExtras(t *testing.T) {
+	if got := CleanBackgroundHeld(nil); got == nil || len(got) != 0 {
+		t.Fatalf("nil -> %#v, want empty slice", got)
+	}
+	if got := CleanBackgroundHeld([]string{" b1 ", "", "b1", "has space", "b2"}); !slices.Equal(got, []string{"b1", "b2"}) {
+		t.Fatalf("got %q", got)
+	}
+	many := make([]string, BackgroundHeldMost+5)
+	for i := range many {
+		many[i] = "b" + strings.Repeat("x", i+1)
+	}
+	if got := CleanBackgroundHeld(many); len(got) != BackgroundHeldMost {
+		t.Fatalf("kept %d, want %d", len(got), BackgroundHeldMost)
+	}
+	const tr = `"0e000000-0000-4000-8000-0000000000ff"`
+	isID := func(s string) bool { return s != "" && !strings.Contains(s, " ") }
+	namesTr := func(id, v string) bool { return isID(id) && isID(v) }
+	_, _, _, _, _, _, _, held, ok := ParseSessionRowExtras([]byte(`{"sessions":[`+
+		`{"session_id":"t3code-a","transcript":`+tr+`,"background_held":["b1"]},`+
+		`{"session_id":"t3code-b","transcript":`+tr+`,"background_held":[]},`+
+		`{"session_id":"t3code-c","transcript":`+tr+`},`+
+		`{"session_id":"t3code-d","background_held":["b2"]}]}`), 4, isID, isID,
+		func([]string) map[string]bool { return nil }, namesTr,
+		func(string, string) bool { return false }, func(string, string) (string, bool) { return "", false }, CleanBackgroundHeld)
+	if !ok {
+		t.Fatal("ParseSessionRowExtras returned ok=false")
+	}
+	if !slices.Equal(held["t3code-a"], []string{"b1"}) {
+		t.Errorf("a: %q", held["t3code-a"])
+	}
+	if b, has := held["t3code-b"]; !has || b == nil || len(b) != 0 {
+		t.Errorf("b: %#v %v, want empty non-nil list", b, has)
+	}
+	for _, id := range []string{"t3code-c", "t3code-d"} {
+		if _, has := held[id]; has {
+			t.Errorf("%s is in held: %q", id, held[id])
+		}
+	}
+}
+
+func TestLineageOutermostEnvWriteCLIsAndBackgroundHelpers(t *testing.T) {
+	parents := map[int]int{40: 30, 30: 20, 20: 10, 10: 1}
+	parent := func(pid int) (int, error) { return parents[pid], nil }
+	line := Lineage(40, 64, parent)
+	if !slices.Equal(line, []int{40, 30, 20, 10}) {
+		t.Fatalf("Lineage = %v", line)
+	}
+	if !StrictDescendant(40, 10, 64, parent) || StrictDescendant(10, 10, 64, parent) || StrictDescendant(10, 40, 64, parent) {
+		t.Fatal("StrictDescendant mismatch")
+	}
+	envs := map[int]map[string]string{40: {"CODEX_THREAD_ID": "inner"}, 20: {"CODEX_THREAD_ID": "outer"}}
+	if got := OutermostEnv(line, "CODEX_THREAD_ID", func(pid int) map[string]string { return envs[pid] }); got != "outer" {
+		t.Fatalf("OutermostEnv = %q, want outer", got)
+	}
+	if id, ok := FirstMapMatch(line, map[int]string{30: "mid", 10: "root"}); !ok || id != "mid" {
+		t.Fatalf("FirstMapMatch = %q %v", id, ok)
+	}
+	bin := filepath.Join(t.TempDir(), "bin")
+	_ = os.MkdirAll(bin, 0o755)
+	_ = os.WriteFile(filepath.Join(bin, "keep"), []byte("#!/bin/sh\necho keep\n"), 0o755)
+	WriteCLIs(bin, "/opt/personad", map[string]string{"ex": "example"}, func(s string) string { return s })
+	if b, err := os.ReadFile(filepath.Join(bin, "ex")); err != nil || !strings.Contains(string(b), "tool --cli example") {
+		t.Fatalf("WriteCLIs ex = %q %v", b, err)
+	}
+	WriteCLIs(bin, "/opt/personad", nil, func(s string) string { return s })
+	if _, err := os.Stat(filepath.Join(bin, "ex")); !os.IsNotExist(err) {
+		t.Fatalf("stale wrapper stayed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(bin, "keep")); err != nil {
+		t.Fatalf("unrelated file removed: %v", err)
+	}
+	at := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+	s := &proto.Session{Status: proto.StatusIdle, Background: []proto.BackgroundTask{
+		{ID: "t1", Kind: proto.BackgroundTaskKindShell, StartedAt: at.Add(-time.Minute)},
+		{ID: "t2", Kind: proto.BackgroundTaskKindMonitor, StartedAt: at.Add(-time.Minute)},
+	}}
+	gone := UnheldBackgroundEndTimes(s, []string{"t2"}, at, func([]proto.BackgroundTask) time.Time { return time.Time{} })
+	if len(gone) != 1 || !gone["t1"].Equal(at) {
+		t.Fatalf("UnheldBackgroundEndTimes = %v", gone)
+	}
+	merged := MergeUniqueBackground(s.Background, []proto.BackgroundTask{{ID: "t1"}, {ID: "t3"}})
+	if len(merged) != 3 || merged[2].ID != "t3" {
+		t.Fatalf("MergeUniqueBackground = %+v", merged)
+	}
+}
+
+func TestRuntimeFileRuleScopeHardening(t *testing.T) {
+	home := t.TempDir()
+	base := t.TempDir()
+	workDir := filepath.Join(base, "work")
+	outsideDir := filepath.Join(base, "outside")
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(outsideDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	outsideFile := filepath.Join(outsideDir, "secret.txt")
+	if err := os.WriteFile(outsideFile, []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	liveEscape := filepath.Join(workDir, "escape.txt")
+	if err := os.Symlink(outsideFile, liveEscape); err != nil {
+		t.Fatal(err)
+	}
+	danglingEscape := filepath.Join(workDir, "dangling.txt")
+	if err := os.Symlink(filepath.Join(outsideDir, "new-secret.txt"), danglingEscape); err != nil {
+		t.Fatal(err)
+	}
+	linkedWorkspace := filepath.Join(base, "linked-work")
+	if err := os.Symlink(workDir, linkedWorkspace); err != nil {
+		t.Fatal(err)
+	}
+	healthDir := filepath.Join(home, ".persona", "health")
+	if err := os.MkdirAll(healthDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	healthLink := filepath.Join(workDir, "health-link")
+	if err := os.Symlink(healthDir, healthLink); err != nil {
+		t.Fatal(err)
+	}
+	rootLink := filepath.Join(workDir, "root-link")
+	if err := os.Symlink(string(os.PathSeparator), rootLink); err != nil {
+		t.Fatal(err)
+	}
+	raw := func(field, p string) json.RawMessage {
+		b, _ := json.Marshal(map[string]string{field: p})
+		return b
+	}
+	realPath := func(p string) string { return localpath.ResolveExisting(p, filepath.EvalSymlinks) }
+	for _, tc := range []struct {
+		name  string
+		input json.RawMessage
+		want  string
+	}{
+		{"dotdot root escape", raw("file_path", "/tmp/.."), ""},
+		{"dotdot parent escape", raw("file_path", workDir+"/.."), ""},
+		{"existing directory path", raw("file_path", workDir), ""},
+		{"dotdot mid-segment", raw("file_path", workDir+"/../outside/secret.txt"), ""},
+		{"dotdot symlink parent escape", raw("file_path", linkedWorkspace+"/../outside/secret.txt"), ""},
+		{"dotdot windows backslash", raw("file_path", `C:\work\..\secret.txt`), ""},
+		{"trailing slash", raw("file_path", workDir+"/"), ""},
+		{"trailing dot segment", raw("file_path", workDir+"/sub/."), ""},
+		{"trailing backslash", raw("file_path", `C:\work\`), ""},
+		{"bare dot", raw("file_path", "."), ""},
+		{"bare tilde", raw("file_path", "~"), ""},
+		{"bare tilde slash", raw("file_path", "~/"), ""},
+		{"bare home dir", raw("file_path", home), ""},
+		{"file directly in home dir", raw("file_path", filepath.Join(home, "direct.txt")), ""},
+		{"posix root file", raw("file_path", "/foo.txt"), ""},
+		{"windows drive root file", raw("file_path", `C:\foo.txt`), ""},
+		{"windows drive root slash file", raw("file_path", "C:/foo.txt"), ""},
+		{"windows unc share root file", raw("file_path", `\\server\share\foo.txt`), ""},
+		{"direct live file symlink escape", raw("file_path", liveEscape), ""},
+		{"direct dangling file symlink escape", raw("file_path", danglingEscape), ""},
+		{"space target direct", raw("file_path", filepath.Join(healthDir, "labs.md")), ""},
+		{"space target via symlink dir", raw("file_path", filepath.Join(healthLink, "labs.md")), ""},
+		{"symlink dir pointing to filesystem root", raw("file_path", filepath.Join(rootLink, "foo.txt")), ""},
+		{
+			"legitimate symlinked workspace preserves lexical key",
+			raw("file_path", filepath.Join(linkedWorkspace, "note.md")),
+			"//" + strings.TrimPrefix(filepath.ToSlash(linkedWorkspace), "/") + "/**",
+		},
+		{
+			"windows non-root directory allowed",
+			raw("file_path", `C:\work\sub\note.md`),
+			"//C:/work/sub/**",
+		},
+		{
+			"notebook_path supported",
+			raw("notebook_path", filepath.Join(workDir, "analysis.ipynb")),
+			"//" + strings.TrimPrefix(filepath.ToSlash(workDir), "/") + "/**",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := FileRuleScope(tc.input, home, IsTruncatedCommandNote, realPath); got != tc.want {
+				t.Fatalf("FileRuleScope(%s) = %q, want %q", tc.input, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestQueuedAfterReply(t *testing.T) {
+	queued, replied := int64(-1), false
+	steps := []struct {
+		typ, meta, sidechain string
+		at                   int64
+		queued               int64
+		replied              bool
+	}{
+		{`"user"`, "", "", 0, -1, false},          // a prompt
+		{`"user"`, "true", "", 10, -1, false},     // its context: no reply yet
+		{`"assistant"`, "", "", 20, -1, true},     // the reply
+		{`"assistant"`, "", "true", 30, -1, true}, // a subagent's line changes nothing
+		{`"system"`, "", "", 40, -1, true},        // bookkeeping
+		{`"user"`, "true", "", 50, 50, true},      // queued after the reply
+		{`"user"`, "true", "", 60, 50, true},      // more of it: still from the first
+		{`"system"`, "", "", 70, 50, true},        // bookkeeping chained after it
+		{`"user"`, "", "", 80, -1, false},         // the next prompt answers nothing yet
+		{`"assistant"`, "", "", 90, -1, true},     // its reply
+		{`"user"`, "", "", 100, -1, false},        // a tool's result
+		{`"user"`, "true", "", 110, -1, false},    // meta after it: a reply would answer both
+	}
+	for i, s := range steps {
+		e := map[string]json.RawMessage{"type": json.RawMessage(s.typ)}
+		if s.meta != "" {
+			e["isMeta"] = json.RawMessage(s.meta)
+		}
+		if s.sidechain != "" {
+			e["isSidechain"] = json.RawMessage(s.sidechain)
+		}
+		queued, replied = QueuedAfterReply(e, s.at, queued, replied)
+		if queued != s.queued || replied != s.replied {
+			t.Fatalf("step %d: queued %d replied %v, want %d %v", i, queued, replied, s.queued, s.replied)
+		}
 	}
 }

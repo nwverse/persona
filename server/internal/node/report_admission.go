@@ -27,9 +27,11 @@ func (n *Node) submitWorkerReport(ctx context.Context, c net.Conn, req sockReque
 		return reportRefused()
 	}
 	session := n.cliAgentCaller(req)
-	if session == "" && req.CodexThreadID == "" && c != nil {
-		if pid, err := peerPID(c); err == nil {
-			session, req.Pane = n.runtimeClaudeCaller(lineage(pid, parentPID), true), ""
+	if line := n.peerLineage(c); len(line) > 0 {
+		if t3, inT3 := n.t3codeCodexCaller(line, parentPID, req); inT3 {
+			session, req.Pane = t3, ""
+		} else if session == "" && req.CodexThreadID == "" {
+			session, req.Pane = n.runtimeClaudeCaller(line, true), ""
 		}
 	}
 	if session == "" {
@@ -113,6 +115,9 @@ func (n *Node) forwardBoundReport(ctx context.Context, raw any) ([]byte, error) 
 		return json.Marshal(reportRefused())
 	}
 	session := n.cliAgentCaller(r)
+	if r.CodexThreadID != "" && runtimeSessionID(r.SessionID) {
+		session, _ = n.t3codeCodexRowOf(r.CodexThreadID)
+	}
 	todo, err := nodeclient.BoundReportTodo(r.Args)
 	if err != nil {
 		return json.Marshal(reportRefused())

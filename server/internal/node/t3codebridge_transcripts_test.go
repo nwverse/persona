@@ -3,6 +3,7 @@
 package node
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -15,7 +16,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec/t3code"
+	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -375,4 +378,166 @@ INSERT INTO orchestration_v2_projection_runs VALUES ('run:thr-1', 'thr-1', '2026
 		return r["t3code-thr-1"].Status == proto.StatusDone && !r["t3code-thr-1"].AsksRead &&
 			r["t3code-thr-2"].Status == proto.StatusIdle && r["t3code-thr-3"].AsksRead
 	})
+}
+
+func TestT3CodeCodexThreadCallsAndSecurityInvariants(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("no peer process here")
+	}
+	const codexThread, otherThread, t3Thread = "019ae000-0000-7000-8000-0000000000d1", "019ae000-0000-7000-8000-0000000000d2", "t3code-thr-codex"
+	n, hub := runtimeNode(t)
+	home := t.TempDir()
+	t.Setenv("T3CODE_HOME", home)
+	t.Setenv("PERSONA_HOME", t.TempDir())
+	if _, err := ensureLaunchKey(nodeclient.LaunchKeyPath()); err != nil {
+		t.Fatal(err)
+	}
+	writeServer := func(pid int) {
+		st, _ := json.Marshal(map[string]any{"version": 1, "pid": pid, "port": 1, "origin": "http://127.0.0.1:1"})
+		if os.MkdirAll(filepath.Join(home, "userdata"), 0o755) != nil || os.WriteFile(filepath.Join(home, "userdata", "server-runtime.json"), st, 0o600) != nil {
+			t.Fatal("writing T3 server state")
+		}
+	}
+	writeServer(os.Getppid())
+	n.codices = newCodexRegistry()
+	n.codices.threads[codexThread], n.codices.threads[otherThread] = codexSource{thread: codexThread, home: "/codex"}, codexSource{thread: otherThread, home: "/codex"}
+	hostEnd, bridgeEnd := net.Pipe()
+	go n.runtimeHost.serveConn(context.Background(), hostEnd, "", "")
+	bridge := runtimeOn(t, bridgeEnd, map[string]any{"runtime": t3codeRuntimeID, "name": "T3 Code", "agent": "codex", "version": "test", "caps": map[string]any{"send": true, "start": true}})
+	_ = bridge.peer.Notify("runtime.sessions", map[string]any{"sessions": []map[string]any{{"session_id": t3Thread, "codex_thread": codexThread, "agent": "codex", "cwd": "/w/app", "status": "working"}}})
+	waitFor(t, "T3 Codex thread claimed", func() bool { row, _ := n.t3codeCodexRowOf(codexThread); return row == t3Thread })
+	ask, refused := mcpRelayChecked(t, n, hub)
+	self := os.Getpid()
+	curEnv := map[int]map[string]string{self: {"CODEX_THREAD_ID": codexThread}}
+	curArgv := map[int][]string{self: {"/usr/local/bin/codex", "app-server", "-c", "thread_unload_delay_secs=0"}}
+	curExe := map[int]string{os.Getppid(): "/bin/t3", self: "/usr/local/bin/codex"}
+	swap(t, &paneEnvOfPID, func(pid int) map[string]string { return curEnv[pid] })
+	swap(t, &processArgv, func(pid int) ([]string, error) { return curArgv[pid], nil })
+	swap(t, &processExecutable, func(pid int) string { return curExe[pid] })
+
+	// 1. Real Unix socket: callerTools, verified/A2A/secret/artifact/resource tools, report.submit, mcp.tools, mcp.call.
+	for _, name := range []string{"todo_decisions", "task_spawn", "task_plan", "task_review", "report_to_supervisor",
+		"a2a_report", "a2a_get", "a2a_send", "secret_store", "onepassword_vaults", "web_publish", "resource_status"} {
+		if got := ask(map[string]any{"kind": "cli.call", "name": name, "codex_thread_id": codexThread, "args": map[string]any{}}); got["session_id"] != t3Thread || got["assistant"] != false {
+			t.Fatalf("cli.call %s = %v, want %s", name, got, t3Thread)
+		}
+	}
+	for _, req := range []map[string]any{
+		{"kind": nodeclient.ReportSubmit, "name": "report_to_supervisor", "codex_thread_id": codexThread, "args": map[string]any{"kind": "done", "text": "ok"}},
+		{"kind": "mcp.tools", "codex_thread_id": codexThread},
+		{"kind": "mcp.call", "name": "todo_decisions", "codex_thread_id": codexThread, "args": map[string]any{}},
+		{"kind": "mcp.call", "name": "a2a_get", "codex_thread_id": codexThread, "args": map[string]any{}},
+	} {
+		if got := ask(req); got["session_id"] != t3Thread || (req["kind"] != "mcp.tools" && got["assistant"] != false) {
+			t.Fatalf("%v = %v, want %s", req["kind"], got, t3Thread)
+		}
+	}
+
+	// 2. forwardBoundReport replay: live, exited with todo, and moved row refused.
+	signBound := func(todo string) nodeclient.Request {
+		r := nodeclient.Request{Kind: nodeclient.BoundReport, Name: "report_to_supervisor", SessionID: t3Thread, CodexThreadID: codexThread,
+			Args: nodeclient.BoundReportArgs(json.RawMessage(`{"kind":"done","text":"replay"}`), "op-1", todo, time.Now())}
+		tag, err := n.reportTag(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Input, _ = json.Marshal(tag)
+		return r
+	}
+	if b, err := n.forwardBoundReport(t.Context(), signBound("")); err != nil || strings.Contains(string(b), `"is_error":true`) {
+		t.Fatalf("forwardBoundReport live = %s %v", b, err)
+	}
+	n.state.put(t3Thread, sessionState{TodoCreationID: "todo-1"})
+	h := n.runtimes.owner[t3Thread]
+	h.setCodexThreads(map[string]string{})
+	if b, err := n.forwardBoundReport(t.Context(), signBound("todo-1")); err != nil || strings.Contains(string(b), `"is_error":true`) {
+		t.Fatalf("forwardBoundReport exited with todo = %s %v", b, err)
+	}
+	setOwner := func(id string, owner *runtimeConn) {
+		n.runtimes.mu.Lock()
+		if owner == nil {
+			delete(n.runtimes.owner, id)
+		} else {
+			n.runtimes.owner[id] = owner
+		}
+		n.runtimes.mu.Unlock()
+	}
+	h.setCodexThreads(map[string]string{"t3code-other": codexThread})
+	setOwner("t3code-other", h)
+	if b, err := n.forwardBoundReport(t.Context(), signBound("")); err != nil || !strings.Contains(string(b), `"is_error":true`) {
+		t.Fatalf("forwardBoundReport moved row = %s %v, want refused", b, err)
+	}
+	setOwner("t3code-other", nil)
+	h.setCodexThreads(map[string]string{t3Thread: codexThread})
+
+	// 3. Socket rejections under T3 Codex lineage: mismatched req, ambiguous rows, assistant row.
+	for _, req := range []map[string]any{
+		{"kind": "cli.call", "name": "todo_decisions", "codex_thread_id": otherThread, "args": map[string]any{}},
+		{"kind": nodeclient.ReportSubmit, "name": "report_to_supervisor", "codex_thread_id": otherThread, "args": map[string]any{"kind": "done", "text": "x"}},
+	} {
+		if line := refused(req); !strings.Contains(line, `"is_error":true`) {
+			t.Fatalf("mismatched %v succeeded: %s", req["kind"], line)
+		}
+	}
+	setOwner("t3code-dup", h)
+	h.setCodexThreads(map[string]string{t3Thread: codexThread, "t3code-dup": codexThread})
+	for _, name := range []string{"todo_decisions", "a2a_get"} {
+		if line := refused(map[string]any{"kind": "cli.call", "name": name, "codex_thread_id": codexThread, "args": map[string]any{}}); !strings.Contains(line, `"is_error":true`) {
+			t.Fatalf("ambiguous %s fell back instead of refusing: %s", name, line)
+		}
+	}
+	setOwner("t3code-dup", nil)
+	h.setCodexThreads(map[string]string{t3Thread: codexThread})
+	n.state.put(t3Thread, sessionState{RuntimeAssistant: true, Cwd: identity.AssistantDir(n.home)})
+	if line := refused(map[string]any{"kind": "cli.call", "name": "a2a_get", "codex_thread_id": codexThread, "args": map[string]any{}}); !strings.Contains(line, `"is_error":true`) {
+		t.Fatalf("assistant T3 row succeeded: %s", line)
+	}
+	n.state.delete(t3Thread)
+
+	// 4. Lineage matrix: Linux __process-launcher, child env override, daemon/superseded bridge, non-Codex T3 children, external process.
+	srv := os.Getpid()
+	const launcher, proc, shell, cli = 101, 102, 103, 104
+	writeServer(srv)
+	parents := map[int]int{cli: shell, shell: proc, proc: launcher, launcher: srv}
+	parent := func(pid int) (int, error) { return cmp.Or(parents[pid], 1), nil }
+	curEnv = map[int]map[string]string{shell: {"CODEX_THREAD_ID": codexThread}, cli: {"CODEX_THREAD_ID": codexThread}}
+	curArgv = map[int][]string{launcher: {"t3", "__process-launcher"}, proc: {"/usr/local/bin/codex", "app-server"}}
+	curExe = map[int]string{srv: "/bin/t3", launcher: "/bin/t3", proc: "/usr/local/bin/codex"}
+	if got := n.a2aAgentCallerOf(cli, parent, sockRequest{Name: "a2a_get", CodexThreadID: codexThread}, ""); got != t3Thread {
+		t.Fatalf("linux launcher = %q, want %s", got, t3Thread)
+	}
+	curEnv[cli] = map[string]string{"CODEX_THREAD_ID": otherThread}
+	if got := n.a2aAgentCallerOf(cli, parent, sockRequest{Name: "a2a_get", CodexThreadID: otherThread}, ""); got != "" {
+		t.Fatalf("child env override = %q, want empty", got)
+	}
+	curEnv[cli] = map[string]string{"CODEX_THREAD_ID": codexThread}
+	for _, cfg := range []struct {
+		name, daemon string
+		superseded   bool
+	}{{"remote daemon", "remote", false}, {"superseded", "", true}} {
+		h.mu.Lock()
+		h.daemon, h.superseded = cfg.daemon, cfg.superseded
+		h.mu.Unlock()
+		if got := n.a2aAgentCallerOf(cli, parent, sockRequest{Name: "a2a_get", CodexThreadID: codexThread}, ""); got != "" {
+			t.Fatalf("%s T3 bridge = %q, want empty", cfg.name, got)
+		}
+	}
+	h.mu.Lock()
+	h.daemon, h.superseded = "", false
+	h.mu.Unlock()
+	for name, mutate := range map[string]func(){
+		"t3 claude child":   func() { curArgv[proc], curExe[proc] = []string{"/usr/local/bin/claude"}, "/usr/local/bin/claude" },
+		"t3 terminal child": func() { curArgv[proc], curExe[proc] = []string{"/bin/zsh", "-l"}, "/bin/zsh" },
+		"spoofed launcher":  func() { curExe[launcher] = "/tmp/fake/t3" },
+		"external process":  func() { parents[proc] = 999 },
+	} {
+		parents[proc], curArgv[proc], curExe[proc], curExe[launcher] = launcher, []string{"/usr/local/bin/codex", "app-server"}, "/usr/local/bin/codex", "/bin/t3"
+		mutate()
+		if got := n.a2aAgentCallerOf(cli, parent, sockRequest{Name: "a2a_get", CodexThreadID: codexThread}, ""); got == t3Thread {
+			t.Fatalf("%s resolved to %s", name, t3Thread)
+		}
+		if got := n.a2aAgentCallerOf(cli, parent, sockRequest{Name: "a2a_get", CodexThreadID: codexThread, SessionID: t3Thread}, t3Thread); got != "" {
+			t.Fatalf("%s claimed %s and got %q", name, t3Thread, got)
+		}
+	}
 }
