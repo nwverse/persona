@@ -1053,11 +1053,40 @@ class UIPlacementsReaderTest {
         assertNoRequests()
     }
 
+    @Test fun resolvedQueryIsNegotiatedOnlyOnPublicGetWithEntryPresentation() = withHub(
+        presentation = true,
+        extraFeatures = listOf("ui_placements_resolved_v1"),
+    ) {
+        val getQuery = "?view=ui_placements_entry_presentation_v1&resolved=android"
+        val patchQuery = "?view=ui_placements_entry_presentation_v1"
+        request("GET", getQuery)
+        val initial = ready()
+        assertTrue(initial.resolvedSupported)
+
+        patchReply.set(receipt("saved"))
+        getReply.set(MockResponse().setBody(body(owner, "saved")))
+        assertEquals(UIPlacementEditResult.Saved, reader.edit(initial, visibilityEdit()))
+        request("PATCH", patchQuery)
+        request("GET", getQuery)
+        assertTrue(ready().resolvedSupported)
+        assertNoRequests()
+    }
+
+    @Test fun resolvedFeatureWithoutEntryPresentationDoesNotSendResolvedParam() = withHub(
+        presentation = false,
+        extraFeatures = listOf("ui_placements_resolved_v1"),
+    ) {
+        request("GET")
+        assertEquals(false, ready().resolvedSupported)
+        assertNoRequests()
+    }
+
     private fun withHub(
         capable: Boolean = true,
         privateManager: String? = null,
         announceOwner: Boolean = capable,
         presentation: Boolean = false,
+        extraFeatures: List<String> = emptyList(),
         block: suspend LiveHub.() -> Unit,
     ) = runBlocking(RequestManager("shown-assistant")) {
         val requests = Channel<RecordedRequest>(Channel.UNLIMITED)
@@ -1069,6 +1098,7 @@ class UIPlacementsReaderTest {
         val features = JsonCodec.encodeToString(buildList {
             if (capable) add("ui_placements_v1")
             if (presentation) add("ui_placements_entry_presentation_v1")
+            addAll(extraFeatures)
         })
         val ownerField = if (announceOwner) ""","ui_placements_owner":${ownerJson(owner)}""" else ""
         MockWebServer().use { server ->

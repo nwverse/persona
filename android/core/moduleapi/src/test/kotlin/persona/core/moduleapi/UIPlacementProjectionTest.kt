@@ -362,4 +362,104 @@ class UIPlacementProjectionTest {
         assertEquals(UIPlacementVisibility.Hidden, receiptAfterReset.project(bgRegion, UIPlacementFormFactor.Regular).entries.single().visibility)
     }
 
+    @Test fun replaysSharedResolvedFixtureForAndroidIncludingMountsAndCountRules() {
+        val resolveCases = JsonCodec.parseToJsonElement(
+            File(System.getProperty("persona.repo.root"), "spec/fixtures/ui-placements/resolve.json").readText(),
+        ).jsonObject.getValue("cases").jsonArray.map { it.jsonObject }
+        val androidFixture = resolveCases.single {
+            it.getValue("input").jsonObject.getValue("host").jsonPrimitive.content == "android"
+        }
+        val resolvedBuckets = androidFixture.getValue("expected").jsonObject.getValue("resolved").jsonArray.map {
+            JsonCodec.decodeFromJsonElement(
+                persona.core.contracts.generated.UIPlacementResolvedBucket.serializer(),
+                it,
+            )
+        }
+        val snapshot = UIPlacementSnapshot(
+            layout = UIPlacementLayout(revision = UIPlacementRevision("r1")),
+            recommendation = UIPlacementRecommendation(digest = "d1"),
+            resolved = resolvedBuckets,
+            entryPresentation = true,
+            resolvedSupported = true,
+        )
+        val copy = UIPlacementID("core/message.copy")
+        val promote = UIPlacementID("core/message.promote-side-question")
+        val quickRegion = UIPlacementRegion(
+            id = UIPlacementRegionID("core/message.actions"),
+            entries = linkedSetOf(copy, promote),
+            mount = persona.core.contracts.generated.UIPlacementMountID("quick_actions"),
+        )
+        val quickProjection = snapshot.project(quickRegion, UIPlacementFormFactor.Compact)
+        assertEquals(persona.core.contracts.generated.UIPlacementCountRule.Overflow, quickProjection.countRule)
+        assertEquals(4, quickProjection.limit)
+        assertEquals(listOf(copy), quickProjection.entries.map { it.id })
+        assertEquals(UIPlacementVisibility.Pinned, quickProjection.entries.single().visibility)
+
+        val menuRegion = UIPlacementRegion(
+            id = UIPlacementRegionID("core/message.actions"),
+            entries = linkedSetOf(copy, promote),
+            mount = persona.core.contracts.generated.UIPlacementMountID("context_menu"),
+        )
+        val menuProjection = snapshot.project(menuRegion, UIPlacementFormFactor.Regular)
+        assertEquals(persona.core.contracts.generated.UIPlacementCountRule.None, menuProjection.countRule)
+        assertEquals(null, menuProjection.limit)
+        assertEquals(listOf(copy, promote), menuProjection.entries.map { it.id })
+        assertEquals(
+            listOf(UIPlacementVisibility.Pinned, UIPlacementVisibility.Hidden),
+            menuProjection.entries.map { it.visibility },
+        )
+    }
+
+    @Test fun fallbackMergesShippedReleasedDefaultsWithEffectiveWithoutActivatingDormantChoices() {
+        val form = UIPlacementFormFactor.Compact
+        val shipped = UIPlacementRegion(
+            id = region.id,
+            entries = linkedSetOf(find, links, voice),
+            nativeVisibility = mapOf(
+                find to UIPlacementVisibility.Pinned,
+                links to UIPlacementVisibility.More,
+                voice to UIPlacementVisibility.Hidden,
+            ),
+        )
+        val effectiveBucket = UIPlacementBucket(
+            scope = form.clientScope,
+            regionId = region.id,
+            entries = listOf(
+                // Adopted override for `find` moves it to More; `links` is unadopted and stays at released More;
+                // `voice` has a dormant choice with no binding and must NOT activate.
+                UIPlacementEntry(find, UIPlacementBinding(hosts = listOf("android")), UIPlacementVisibility.More),
+                UIPlacementEntry(voice, binding = null, visibility = UIPlacementVisibility.Pinned),
+            ),
+            limit = 2,
+        )
+        val snapshot = UIPlacementSnapshot(
+            layout = UIPlacementLayout(revision = UIPlacementRevision("r1")),
+            recommendation = UIPlacementRecommendation(digest = "d1"),
+            effective = listOf(effectiveBucket),
+            resolved = null,
+        )
+        val projection = snapshot.project(shipped, form)
+        assertEquals(listOf(find, links, voice), projection.entries.map { it.id })
+        assertEquals(UIPlacementVisibility.More, projection.entries[0].visibility)
+        assertEquals(UIPlacementVisibility.More, projection.entries[1].visibility)
+        assertEquals(UIPlacementVisibility.Hidden, projection.entries[2].visibility)
+        assertEquals(2, projection.limit)
+    }
+
+    @Test fun applyLimitHonorsDeclaredCountRules() {
+        val items = listOf("a", "b", "c", "d")
+        fun projection(rule: persona.core.contracts.generated.UIPlacementCountRule, limit: Int?) =
+            UIPlacementProjection(emptyList(), limit, null, emptyList(), emptyMap(), countRule = rule)
+
+        assertEquals(listOf("a", "b"), projection(persona.core.contracts.generated.UIPlacementCountRule.Overflow, 2).applyLimit(items, room = 4))
+        assertEquals(emptyList<String>(), projection(persona.core.contracts.generated.UIPlacementCountRule.Overflow, 0).applyLimit(items, room = 4))
+        assertEquals(listOf("a", "b"), projection(persona.core.contracts.generated.UIPlacementCountRule.Truncate, 2).applyLimit(items, room = 4))
+        assertEquals(emptyList<String>(), projection(persona.core.contracts.generated.UIPlacementCountRule.Truncate, 0).applyLimit(items, room = 4))
+        assertEquals(listOf("a", "b", "c", "d"), projection(persona.core.contracts.generated.UIPlacementCountRule.None, 1).applyLimit(items, room = 4))
+        assertEquals(listOf("a", "b", "c", "d"), projection(persona.core.contracts.generated.UIPlacementCountRule.Content, 0).applyLimit(items, room = 4))
+        assertEquals(listOf("a", "b", "c", "d"), projection(persona.core.contracts.generated.UIPlacementCountRule.Content, 1).applyLimit(items, room = 4))
+        assertEquals(listOf("a", "b", "c", "d"), projection(persona.core.contracts.generated.UIPlacementCountRule.ProtectedTotal, 0).applyLimit(items, room = 4))
+        assertEquals(listOf("a", "b", "c"), projection(persona.core.contracts.generated.UIPlacementCountRule.ProtectedTotal, 3).applyLimit(items, room = 4))
+    }
+
 }

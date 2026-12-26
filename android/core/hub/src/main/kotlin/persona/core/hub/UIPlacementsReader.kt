@@ -31,6 +31,7 @@ import persona.core.contracts.UIPlacementEditResult
 import persona.core.contracts.UIPlacementEditor
 import persona.core.contracts.UIPlacementEditorState
 import persona.core.contracts.UIPlacementEntryPresentationFeature
+import persona.core.contracts.UIPlacementResolvedFeature
 import persona.core.contracts.UIPlacementSnapshot
 import persona.core.contracts.UIPlacementsChangedEvent
 import persona.core.contracts.UIPlacementsFeature
@@ -224,6 +225,10 @@ class UIPlacementsReader internal constructor(
                 val acceptedSnapshot = preview.copy(
                     layout = receipt.layout,
                     protectedUndo = receipt.protectedUndo,
+                    // Clear server-computed effective/resolved while the immediate preview awaits the authoritative
+                    // GET so projection recomputes from the updated layout + released defaults.
+                    effective = null,
+                    resolved = null,
                 )
                 if (acceptPreview(acceptedSnapshot)) UIPlacementEditResult.Saved else UIPlacementEditResult.Failed
             } catch (failure: IOException) {
@@ -246,7 +251,10 @@ class UIPlacementsReader internal constructor(
 
         private suspend fun readLatest() {
             val loaded = try {
-                read(socket, owner)?.copy(entryPresentation = socket.entryPresentation(owner))
+                read(socket, owner)?.copy(
+                    entryPresentation = socket.entryPresentation(owner),
+                    resolvedSupported = socket.resolvedSupported(owner),
+                )
             } catch (failure: IOException) {
                 if ((failure as? HubFailure)?.status == 404 && current) {
                     authoritative = false
@@ -301,6 +309,10 @@ private fun HubFailure?.layoutEditResult(): UIPlacementEditResult {
 private fun SocketHello.entryPresentation(owner: UIPlacementOwnerRef) =
     owner.kind == UIPlacementOwnerKind.HubPublic && UIPlacementsFeature in hello.features && UIPlacementEntryPresentationFeature in hello.features
 
+/** `resolved=android` is only valid on public GET alongside `view=ui_placements_entry_presentation_v1`. */
+private fun SocketHello.resolvedSupported(owner: UIPlacementOwnerRef) =
+    entryPresentation(owner) && UIPlacementResolvedFeature in hello.features
+
 private fun UIPlacementPatch.requiresEntryPresentation() = operations.any { operation ->
     when (operation) {
         is UIPlacementSetSlot, is UIPlacementSetEntryVariant -> true
@@ -324,7 +336,8 @@ private suspend inline fun <reified T> OkHttpHubConnection.placementRequest(
         HttpUrl.Builder().scheme("https").host("example.com").addPathSegments("api/v1/managers")
             .addPathSegment(owner.managerId.raw).addPathSegments("navigation/placements").build().encodedPath
     } else if (socket.entryPresentation(owner)) {
-        "/api/v1/navigation/placements?view=$UIPlacementEntryPresentationFeature"
+        val resolvedSuffix = if (patch == null && socket.resolvedSupported(owner)) "&resolved=android" else ""
+        "/api/v1/navigation/placements?view=$UIPlacementEntryPresentationFeature$resolvedSuffix"
     } else "/api/v1/navigation/placements"
     request(
         path,
