@@ -90,7 +90,7 @@ whose comments say the rules follow the Lark bot), and Siri (in the App). `/agen
 | `voice_in` | Boolean | Receive voice (the channel supplies transcribed text) |
 | `format` | `markdown` / `plain` | The format of answers delivered to the user. The hub always sends Markdown; the channel converts it to what the IM understands (WeChat removes images, strikethrough… keeps bold and code; Lark cards unchanged); for `plain` channels, the hub's instructions to Persona request "plain text, conclusion first" |
 | `max_text` | Character count; 0 is unlimited | The hub splits the answer accordingly, never in the middle of a code block (`channel.Split`) |
-| `asks` | `none` / `text` / `buttons` | Agent questions and approvals: for `text`, the hub renders text and reads the user's next message as an answer (`channel.AskText`, `channel.ReadAnswer`; rules in "Questions and approvals"); for `buttons`, the channel draws them itself (Lark cards), and the hub tells it what to ask and when to withdraw |
+| `asks` | `none` / `text` / `buttons` | Agent questions and approvals: for `text`, the hub renders text and reads the user's next message as an answer (`channel.AskText`, `channel.ReadAnswer`; rules in "Questions and approvals"); for `buttons`, the channel draws them itself (Lark cards), and the hub tells it what to ask and when to withdraw. An extension channel gets the buttons in `channel.send`'s `ask` ("Questions with buttons"); that is the interface only, and the hub does not send questions to extension channels that declare `buttons` yet |
 | `push` | Boolean | Whether it can proactively send to the user (rather than reply to a message): pushes, sync, and questions all need it |
 | `reply_only` | Boolean | Only replies to incoming messages or triggers and cannot send unsolicited proactive messages without `reply_to` (cannot be combined with `push`); `POST /api/v1/channels/{id}/test` checks connectivity instead of calling `channel.send` |
 | `typing` | Boolean | Whether it has "typing": the hub calls it every 5 seconds during a turn |
@@ -145,7 +145,7 @@ While the assistant process is restarting or disconnected from hub, **receivers 
 3. **Commands**: treat a leading `/` as a command first; the pipeline implements `/help`, `/new [first message]`, `/main`, `/stop`, `/status` uniformly. Channels can add their own (the Lark bot's `/list`, `/agents`, `/start`).
    Send unknown commands into the chat unchanged (they might belong to the chat, such as `/compact`).
    On a routed thread or topic, `/new` starts it over (its next message opens a new chat) and `/stop` and `/status` act on its chat. The channel keeps its `target`.
-4. **Answer a question**: if this channel has a pending text question (`asks: text`) still in hub's pending list (`interactions.list`), this message is its answer. Drop questions already answered elsewhere and treat this as an ordinary message.
+4. **Answer a question**: if this channel has a pending text question (`asks: text`) still in hub's pending list (`interactions.list`), this message is its answer. Questions answered elsewhere are dropped. For ten minutes, a reply that reads as the answer to one of them, while only earlier questions wait, is told once that it was handled and which question still waits; the next reply answers that one. A terminal's question whose card is put away while its screen cannot be read stays for the card to come back; a reply that reads as its answer is told so meanwhile, and goes to no earlier question. Either reply with a picture or a file is an ordinary message, and answers nothing.
 5. **Target**: if replying to a target-bound message (`threads`), send to that target; otherwise send to the channel's `target`. If main chat doesn't exist yet, create a chat and set it as main chat; a chat created by `new` becomes the target afterward.
    With no saved mode, a thread-capable channel accepts its opaque `thread` key or a complete structured topic.
    The thread's first message starts a conversation. A saved `thread_mode` selects the routing policy, and
@@ -188,7 +188,7 @@ While the assistant process is restarting or disconnected from hub, **receivers 
 
 - **Which channel receives them**: a channel "drives" the chat if it is the channel's target, has a run waiting on it, or has a thread binding from the last 24 hours (`threads`), and `asks` is on;
   with `all_asks` on, all Agents' questions are sent. Questions from other Agents on the computers still only appear in the App.
-- **`asks: buttons`** (Lark bot): the assistant draws cards, and button answers use the same hub `resolve` (`interactions.resolve`).
+- **`asks: buttons`** (the Lark bot; extension channels have the interface, "Questions with buttons", and are not sent any yet): the assistant draws cards, and button answers use the same hub `resolve` (`interactions.resolve`).
 - **`asks: text`** (WeChat, future Telegram): the assistant renders text (`channel.AskText`), and the user's next message is the answer (`channel.ReadAnswer`). The one exception is the assistant's `ask_user` raised with `wait: false` (`channel.Ask.Later`): no turn waits on it, so only a reply that names one of its options answers it, and other words are an ordinary message (`docs/assistant/assistant.md`, "Asking without holding the turn"). The rules:
 
   | Card | How to answer |
@@ -198,10 +198,12 @@ While the assistant process is restarting or disconnected from hub, **receivers 
   | Question | Option number, ordinal (`第二个`, `第2个`, `二`—"second", "second item", "two"; "second", "2nd", "2番目", `最后一个`—"last") or option name (ignoring case, spaces, and punctuation; `用 SQLite 吧` ("use SQLite"), "I'd go with sqlite", "SQLiteで" are recognized when the only words besides the option name are filler such as `用`, `吧`, "go with", "で"; option-name prefixes work too: "Postgres" matches "PostgreSQL", English matches from a word start, so "all" doesn't match "Small fix"). Multiple choices use commas, the Chinese list separator `、`, `和` ("and"), "and", slashes, or spaces. Unmatched or uncertain text is always passed unchanged as the answer for the Agent to interpret: added conditions or requirements (`SQLite，加密`—"SQLite, encrypted"; `备份后删除`—"delete after backup"; "approve but rename it"), negations (`不要 SQLite`—"not SQLite"), questions ("SQLite?", `第二个？`—"the second?"), quantities only (`全部` / "all"; `1个`, `一个`—"one item"—don't mean the first), and a bare number when another option is named that number (answering "3" when options are 1 / 3 / 5). Implemented in `channel.MatchOption`, shared with voice answers; multiple questions are asked one by one |
   | Terminal dialog | Option number |
   | Something to fill in on the phone, a form, or a terminal screen whose options can't be read | Say "This needs to be handled in the App" |
+  | A card the hub refuses a channel's yes to (`channel.ReplyRefused`): a password hand-off, a password run that puts it in the environment, a send into a group in your name, an exact batch, an outgoing message with wording warnings to acknowledge or no usable default sender | Say "This needs to be handled in the App"; a reply neither allows nor denies it. While it waits, a yes, a no or an option number is told so and reaches no earlier question; other words are an ordinary message |
+  | A card only the place that asked takes the answer to (`terminal_only`) | Show what it asks and where to answer it; a reply that reads as its answer is told so in the same way |
 
   With several pending questions, a reply answers the most recently sent one. If the channel can't send proactively yet (WeChat: the owner hasn't sent a message, so there is no `context_token`), don't record it as "asked in the channel"; it can still be answered in the App.
-- **Answered elsewhere** (App, watch, notification buttons, computer, another channel): change `buttons` cards to "✓ Answered: …", withdrawn / expired ones to "Ended"; remove `text` questions from the waiting list,
-  so the next reply becomes an ordinary message (sent text can't be withdrawn; don't send another interruption).
+- **Answered elsewhere** (App, watch, notification buttons, computer, another channel): change `buttons` cards to "✓ Answered: …", withdrawn / expired ones to "Ended"; remove `text` questions from the waiting list
+  (sent text can't be withdrawn; don't send another interruption). A reply to one within ten minutes is told that it was handled; any other is an ordinary message.
 
 ### Push and sync
 
@@ -290,14 +292,34 @@ keep their assigned computers.
 
 | Method | Parameters | Returns |
 | --- | --- | --- |
-| `channel.send` | `{contribution, ref, text, kind, reply_to?, images?}`: `text` is Markdown (already split by `max_text`), `kind` is `answer` / `note` / `ask` / `push`; `images` (`[{mime, data}]`, only with `images_out`) are pictures to send after the text, and `text` may then be empty | `{message_id?}`; if sending is impossible (no conversation it can send to yet), return error code `cannot_send` |
+| `channel.send` | `{contribution, ref, text, kind, reply_to?, images?, ask?}`: `text` is Markdown (already split by `max_text`), `kind` is `answer` / `note` / `ask` / `push`; `images` (`[{mime, data}]`, only with `images_out`) are pictures to send after the text, and `text` may then be empty; `ask` (only with `asks: buttons`) is a question's buttons ("Questions with buttons") | `{message_id?}`; if sending is impossible (no conversation it can send to yet), return error code `cannot_send` |
 | `channel.typing` | `{contribution, on}` | `{}` (called only with `typing`) |
-| `channel.edit` | `{contribution, message_id, text}` | `{}` (called only with `progress`) |
+| `channel.edit` | `{contribution, message_id, text}`: replace the text; on a message sent with `ask`, also remove its buttons | `{}` (called only with `progress` or `asks: buttons`) |
 
 Errors beyond the error code include only `message`, never content or secrets. If hub's `channel.send` fails (other than `cannot_send`), retry 3 times after 1, 2, and 4 seconds, with the same `ref`.
 
+**Questions with buttons** (#42421). `ask` is `{token, actions}`, under a message of kind `ask` whose `text` asks the question in full:
+
+- `token` (at most 64 characters) is the hub's name for the card. It is opaque to the extension, only matches a press to its card, and grants nothing.
+- `actions` are 1 to 6 buttons in the order to draw them, each a `MessagingAction` (`id`, `title`, `destructive?`, `confirm?`; `messaging.schema.json`). A title has at most 20 characters and may be a shortened option. An action with `confirm` asks the owner to confirm with that sentence before it counts; the buttons that step draws are at most 6 too. The limit is the same for every channel, since some chat apps draw no more.
+- Answer with the message's `message_id`. The hub takes the card down with `channel.edit`: `text` replaces the message and says how the question ended, and the buttons go.
+- The hub decides which buttons a question gets (`channelpace.ButtonAsk`). The extension only draws them. `text` is what a text channel gets:
+
+  | Card | Buttons |
+  | --- | --- |
+  | Question with one choice, up to 5 options | Each option, Dismiss |
+  | Tool permission | Allow, Deny, and Always allow (confirmed) where the hub keeps it |
+  | Permission with a choice of sender | Each usable sender, Deny |
+  | Plan | Approve with automatic file edits, approve and run (confirmed), Send back |
+  | Terminal dialog | Each option that wants no typing |
+  | Several questions or choices, a free answer, more buttons than fit | None: answered by typing |
+  | A card the hub refuses from a channel (`channel.ReplyRefused`), a payment, an irreversible decision, one that needs the owner in person, a secret, a form, an extension's page, an owner action whose text is cut | None: the text says to use the App |
+
+
+This is the interface. No question is sent this way until the hub is wired to it, so an extension that needs questions today declares `asks: text`. A message without buttons has no `ask` field and is unchanged.
+
 **Conformance tests**: `channel/conformance.Check(t, manifest, run, init)`, in addition to process-extension protocol checks: each channel in the manifest returns "sent" or `cannot_send` from `channel.send`;
-the same `ref` twice returns the same result (sent only once); `channel.typing` is accepted; requests without `ref` aren't; unknown channels return `no_contribution`, unknown methods `unknown_method`.
+the same `ref` twice returns the same result (sent only once); `channel.typing` is accepted; requests without `ref` aren't; a channel with `asks: buttons` takes a question with buttons, answers its `message_id` and accepts its `channel.edit`; unknown channels return `no_contribution`, unknown methods `unknown_method`.
 The WeChat extension runs the SDK's channel conformance tests in its own repository.
 
 ### Writing a channel extension

@@ -23,6 +23,7 @@ const {
 const {
   UI_PLACEMENTS_FEATURE,
   UI_PLACEMENTS_PLAN_FEATURE,
+  UI_PLACEMENTS_TIMELINE_V1_FEATURE,
 } = await import('../entry/src/main/ets/core/UIPlacementsLegacyCompat.ts');
 const { UIPlacementReads } = await import('../entry/src/main/ets/core/UIPlacementReads.ts');
 const { layoutSectionTitleKey } = await import('../entry/src/main/ets/core/LayoutSections.ts');
@@ -257,7 +258,13 @@ test('local planning algorithms are removed from UIPlacementProjection.ts and se
   assert.equal(component.includes('plan.plan_digest)\n'), false);
   assert.match(component, /overallTimelineGroup/);
   assert.match(component, /timeline_changes/);
+  assert.match(component, /timelineClassLabelKey\(change\.class_id\)/);
+  assert.equal(component.includes('private timelineClassLabel('), false, 'must reuse timelineClassLabelKey from TimelineEdits');
   assert.equal(component.includes('classId.replace('), false, 'raw English classId must never be shown directly');
+
+  const hubRepo = readFileSync(new URL('../entry/src/main/ets/models/HubRepository.ets', import.meta.url), 'utf8');
+  assert.match(hubRepo, /function publicPlacementPlanPath\(scope: string, source: UIPlacementPlanSource, view: string = '', timeline: boolean = false\)/);
+  assert.match(hubRepo, /if \(timeline\) params\.push\('timeline=1'\);/);
 
   assert.equal(layoutSectionTitleKey('header'), 'conversation_layout_header');
   assert.equal(layoutSectionTitleKey('messages'), 'conversation_layout_messages');
@@ -272,4 +279,110 @@ test('local planning algorithms are removed from UIPlacementProjection.ts and se
     }
   }
   assert.equal(secondaryCount, 13);
+});
+
+test('#42223 contract: plan fetch forwards timeline=1, no-op apply_plan receipt succeeds, and 413/500/503 map cleanly', async () => {
+  const planCalls = [];
+  const patchCalls = [];
+  let gets = 0;
+  let status;
+  const reads = new UIPlacementReads(() => {}, (next) => { status = next; });
+  await reads.connect(
+    hello([UI_PLACEMENTS_FEATURE, 'ui_placements_entry_presentation_v1', UI_PLACEMENTS_TIMELINE_V1_FEATURE, UI_PLACEMENTS_PLAN_FEATURE]),
+    OWNER.hub_scope,
+    async (view, resolvedHost, timeline) => {
+      gets++;
+      assert.equal(timeline, true);
+      return readResponse('rev-1');
+    },
+    async (patch, view, timeline) => {
+      patchCalls.push({ patch, view, timeline });
+      // #42223 returns 200 OK with unchanged revision on server-side no-op apply_plan.
+      return readResponse('rev-1');
+    },
+    async (scope, source, view, timeline) => {
+      planCalls.push({ scope, source, view, timeline });
+      return recommendationPlan();
+    },
+  );
+
+  const plan = await reads.fetchPlan('compact', { kind: 'recommendation' });
+  assert.ok(plan);
+  assert.equal(planCalls.length, 1);
+  assert.equal(planCalls[0].view, 'ui_placements_entry_presentation_v1');
+  assert.equal(planCalls[0].timeline, true);
+
+  assert.equal(await reads.applyRecommendationAdoption(plan, ['opaque-k-new']), 'applied');
+  assert.equal(patchCalls.length, 1);
+  assert.equal(patchCalls[0].timeline, true);
+  assert.equal('preset_id' in patchCalls[0].patch, false, '#42223 rejects non-empty preset_id on apply_plan');
+  assert.equal(gets, 2);
+  assert.equal(status, 'ready');
+
+  // 413 / too_large maps to 'invalid' (recommendation limit notice) instead of unconfirmed failure.
+  const tooLargeReads = new UIPlacementReads(() => {}, (next) => { status = next; });
+  await tooLargeReads.connect(
+    hello(),
+    OWNER.hub_scope,
+    async () => readResponse('rev-1'),
+    async () => { throw Object.assign(new Error('too large'), { status: 413, code: 'too_large' }); },
+    async () => recommendationPlan(),
+  );
+  const bigPlan = await tooLargeReads.fetchPlan('compact', { kind: 'recommendation' });
+  assert.equal(await tooLargeReads.applyRecommendationAdoption(bigPlan, ['opaque-k-new']), 'invalid');
+
+  // Unknown 500 error maps to 'failed' (unconfirmed).
+  const failedReads = new UIPlacementReads(() => {}, (next) => { status = next; });
+  await failedReads.connect(
+    hello(),
+    OWNER.hub_scope,
+    async () => readResponse('rev-1'),
+    async () => { throw Object.assign(new Error('boom'), { status: 500 }); },
+    async () => recommendationPlan(),
+  );
+  const failPlan = await failedReads.fetchPlan('compact', { kind: 'recommendation' });
+  assert.equal(await failedReads.applyRecommendationAdoption(failPlan, ['opaque-k-new']), 'failed');
+  assert.equal(status, 'failed');
+
+  // Older Hub without ui_placements_plan_v1 blocks raw apply_plan via patch() fail-closed while single-item edits still work.
+  let legacySingleWrites = 0;
+  const legacyReads = new UIPlacementReads(() => {});
+  let legacyState = readResponse('rev-1');
+  await legacyReads.connect(
+    hello([UI_PLACEMENTS_FEATURE]),
+    OWNER.hub_scope,
+    async () => legacyState,
+    async (patch) => {
+      legacySingleWrites++;
+      assert.notEqual(patch.operations[0].op, 'apply_plan');
+      legacyState = readResponse('rev-2');
+      return legacyState;
+    },
+    async () => recommendationPlan(),
+  );
+  const blockedPlanPatch = {
+    owner: OWNER,
+    revision: 'rev-1',
+    operations: [{
+      op: 'apply_plan',
+      revision: 'rev-1',
+      plan_digest: 'plan-digest-rec-1',
+      scope: SCOPE,
+      source: { kind: 'recommendation' },
+      selected: ['opaque-k-new'],
+    }],
+  };
+  assert.equal(await legacyReads.patch(blockedPlanPatch), false);
+  assert.equal(legacySingleWrites, 0);
+  const singleEditOk = await legacyReads.patch({
+    owner: OWNER,
+    revision: 'rev-1',
+    operations: [{
+      op: 'set_visibility',
+      target: { scope: SCOPE, region_id: 'core/conversation.header', id: 'core/conversation.topics' },
+      visibility: 'more',
+    }],
+  });
+  assert.equal(singleEditOk, true);
+  assert.equal(legacySingleWrites, 1);
 });

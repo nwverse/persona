@@ -4253,7 +4253,8 @@ test('mismatched native bytes require review while a fresh row can resume and st
   await until('only unknown remains', () => fx.row()?.queued?.length === 1)
   assert.deepEqual(fx.row().queued, ['Review'])
   await assert.rejects(call('session.queue.send_now'), { code: 'echo_unconfirmed' })
-  await assert.rejects(call('session.send', { text: 'Review', client_msg_id: 'old' }), { code: 'echo_unconfirmed' })
+  await assert.rejects(call('session.send', { text: 'Review', client_msg_id: 'old' }),
+    { code: 'echo_unconfirmed', data: { delivered: 'unknown' } })
   await queue('Retained', 'tail', { images: [photo] })
   const expected_queue = ['Review', 'Retained']
   await assert.rejects(call('session.queue.edit', { keep: [1], expected_queue, expected_unconfirmed: [1] }), { code: 'queue_changed' })
@@ -7454,4 +7455,229 @@ test('queued sandboxed turn and Send Now report write_sandboxed only once replac
   assert.equal(fx.n.last('runtime.assistant_pids')?.write_sandboxed?.[fx.pid], true)
   history.input('SendNow sandboxed', 'sb-3'); history.reply('Done'); history.respond(4)
   await until('queue drained', () => fx.runtime.idle(), SLOW)
+})
+
+// agy takes one request for the turn and one for each message that joins it. A model error can end the turn with one
+// of them unanswered for good (#41373).
+const STREAM_ERROR = 'API error (attempt 7): stream error: stream ID 431; INTERNAL_ERROR; received from peer'
+
+async function failedJoinedTurn(t, { options, asks = false, error = STREAM_ERROR, native = {}, joinedAt = -60_000, before = () => {} } = {}) {
+  const logs = []
+  const held = await heldQueue(t, { bgWaitGraceMs: 150, log: line => logs.push(line), ...options })
+  const { fx, history, call } = held
+  if (asks) {
+    fx.n.resolve = () => new Promise(() => {}) // the card stays open
+    fx.setControl({ askPermission: true })
+  }
+  assert.deepEqual(await call('session.send', { assistant: true, text: 'Also check the tests.', client_msg_id: 'more', steer: true }), { ok: true })
+  await until('the message joins the turn', () => history.prompts().length === 2 && (!asks || fx.n.asked.length === 1), SLOW)
+  const path = join(fx.agyDir, 'brain', SESSION, '.system_generated', 'logs', 'transcript_full.jsonl')
+  const count = () => readFileSync(path, 'utf8').split('\n').filter(Boolean).length
+  const step = value => appendJsonLine(path, { step_index: count(), source: 'MODEL', status: 'DONE', created_at: new Date().toISOString(), ...value })
+  const db = new DatabaseSync(join(fx.agyDir, 'conversation_summaries.db'), { timeout: 5_000 })
+  t.after(() => db.close())
+  db.exec('CREATE TABLE IF NOT EXISTS conversation_summaries (conversation_id TEXT PRIMARY KEY, status TEXT, not_fully_idle INTEGER, killed INTEGER, step_count INTEGER, title TEXT, workspace_uris TEXT, last_modified_time TEXT)')
+  const summary = ({ status = 'CASCADE_RUN_STATUS_IDLE', busy = 0, behind = 0 } = {}) =>
+    db.prepare('INSERT OR REPLACE INTO conversation_summaries VALUES (?, ?, ?, 0, ?, ?, ?, ?)')
+      .run(SESSION, status, busy, count() - behind, 'Chat', JSON.stringify([`file://${fx.dir}`]), new Date().toISOString())
+  step({ type: 'PLANNER_RESPONSE', content: 'Looking.' })
+  before({ ...held, step })
+  if (error) step({ type: 'ERROR_MESSAGE', source: 'SYSTEM', content: error, error, error_code: 2 })
+  if (joinedAt !== null) step({ type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'Also check the tests.', created_at: new Date(Date.now() + joinedAt).toISOString() })
+  summary(native)
+  const ended = () => logs.filter(line => line.includes('"agy_joined_turn_failed"')).length
+  const shown = () => (({ status, turn_error, turn_error_kind, turn_error_code, queued }) => ({ status, turn_error, turn_error_kind, turn_error_code, queued }))(fx.row())
+  const cancels = () => fx.calls().filter(c => c.method === 'session/cancel').length
+  return { ...held, logs, step, summary, ended, shown, cancels }
+}
+
+for (const [what, error] of [
+  ['a broken stream', STREAM_ERROR],
+  ['a used up quota', 'API error (attempt 1): RESOURCE_EXHAUSTED: You have exhausted your capacity on this model. Your quota will reset after 3h.'],
+  ['a lost sign-in', 'API error (attempt 1): 401 UNAUTHENTICATED: Request had invalid authentication credentials.'],
+]) {
+  for (const [which, answered] of [['the first request', [0]], ['the second request', [1]], ['no request', []]]) {
+    test(`${what} ends a turn that a message joined when agy answers ${which}`, async t => {
+      const both = await failedJoinedTurn(t, { error })
+      both.history.respond(0)
+      both.history.respond(1)
+      await until('both requests answered', () => both.fx.runtime.idle() && both.fx.row()?.status !== 'working', SLOW)
+      const expected = both.shown()
+      assert.ok(expected.turn_error.includes(error.slice(0, 40)), expected.turn_error)
+      const one = await failedJoinedTurn(t, { error })
+      for (const index of answered) one.history.respond(index)
+      await until('the turn ends', () => one.fx.runtime.idle() && one.fx.row()?.status !== 'working', SLOW)
+      assert.deepEqual(one.shown(), expected)
+      assert.equal(one.ended(), 1)
+      assert.equal(one.cancels(), 0, 'agy is not told to stop')
+      assert.deepEqual(one.logs.filter(line => line.includes('"agy_acp_error"')), [], 'giving a request up is no error of agy')
+      assert.deepEqual(one.history.prompts(), ['Opening turn', 'Also check the tests.'], 'nothing is sent again')
+    })
+  }
+}
+
+test('a message recorded before the error ends with the turn too, and a restart keeps the error', async t => {
+  const one = await failedJoinedTurn(t, { joinedAt: null, before: ({ step }) => {
+    step({ type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'Also check the tests.' })
+    step({ type: 'PLANNER_RESPONSE', content: 'Checking.' })
+  } })
+  one.history.respond(0)
+  await until('the turn ends', () => one.fx.runtime.idle() && one.fx.row()?.status !== 'working', SLOW)
+  const expected = one.shown()
+  assert.equal(expected.turn_error, STREAM_ERROR)
+  await one.fx.restart()
+  assert.deepEqual(one.shown(), expected)
+  assert.equal(one.history.prompts().length, 2)
+})
+
+for (const [what, options] of [
+  ['agy still works', { native: { status: 'CASCADE_RUN_STATUS_RUNNING' } }],
+  ['agy is not fully idle', { native: { busy: 1 } }],
+  ['agy has steps it did not write yet', { native: { behind: 1 } }],
+  ['the message is newer than the error', { joinedAt: 60_000 }],
+  ['the message is not in the record', { joinedAt: null }],
+  ['the turn did not end with an error', { error: '' }],
+  ['a background command runs', { before: ({ step }) => step({ type: 'GENERIC', source: 'SYSTEM', status: 'RUNNING',
+    content: `Created At: ${new Date().toISOString()}\nTool is running as a background task with task id: ${SESSION}/task-1\nTask Description: Tests\nTask logs are available at: /tmp/task-1.log` }) }],
+]) {
+  test(`a joined turn goes on while ${what}`, async t => {
+    const one = await failedJoinedTurn(t, options)
+    one.history.respond(0)
+    await new Promise(r => setTimeout(r, 900))
+    assert.equal(one.ended(), 0)
+    assert.equal(one.fx.row().status, 'working')
+  })
+}
+
+for (const [what, value] of [
+  ['works again', { type: 'PLANNER_RESPONSE', content: 'Trying again.', tool_calls: [{ name: 'view_file', args: {} }] }],
+  ['still writes something down', { type: 'SYSTEM_MESSAGE', source: 'SYSTEM', content: 'Background command finished.' }],
+]) {
+  test(`a joined turn goes on while agy ${what} after the error`, async t => {
+    const one = await failedJoinedTurn(t, { options: { bgWaitGraceMs: 1_000 } })
+    one.history.respond(0)
+    for (let i = 0; i < 2; i++) {
+      await new Promise(r => setTimeout(r, 700)) // longer than the wait in all, shorter each time
+      one.step(value)
+      one.summary()
+    }
+    await new Promise(r => setTimeout(r, 500))
+    assert.equal(one.ended(), 0)
+    assert.equal(one.fx.row().status, 'working')
+  })
+}
+
+test('a joined turn goes on while agy streams text after the error', async t => {
+  const one = await failedJoinedTurn(t, { options: { bgWaitGraceMs: 700 } })
+  one.history.respond(0)
+  for (let i = 0; i < 8; i++) {
+    one.fx.pushUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Trying again. ' } })
+    await new Promise(r => setTimeout(r, 200))
+  }
+  assert.equal(one.ended(), 0)
+  assert.equal(one.fx.row().status, 'working')
+  await until('the turn ends once agy is quiet', () => one.fx.runtime.idle() && one.ended() === 1, SLOW)
+})
+
+test('a joined turn goes on while agy waits for a permission', async t => {
+  const one = await failedJoinedTurn(t, { asks: true })
+  one.history.respond(0)
+  await new Promise(r => setTimeout(r, 900))
+  assert.equal(one.ended(), 0)
+  assert.equal(one.fx.row().status, 'blocked')
+})
+
+// Once the foreground has settled behind a background command, the runtime waits for no answer of the turn any more.
+// An error in the work that follows ends at the limit of the foreground, as in a turn that no message joined.
+for (const [what, answered] of [['both requests', [0, 1]], ['no request', []]]) {
+  test(`a joined turn that fails after a background command ends at the limit when agy answers ${what}`, async t => {
+    const task = `${SESSION}/task-1`
+    const one = await failedJoinedTurn(t, { error: '', options: { foregroundLimitMs: 2_000 }, before: ({ step }) => {
+      step({ type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'run_command', args: { CommandLine: 'sleep 60' } }] })
+      step({ type: 'GENERIC', source: 'SYSTEM', status: 'RUNNING',
+        content: `Created At: ${new Date().toISOString()}\nTool is running as a background task with task id: ${task}\nTask Description: Tests` })
+    } })
+    const say = (text, more) => {
+      one.step({ type: 'PLANNER_RESPONSE', content: text, ...more })
+      one.fx.pushUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } })
+    }
+    say('The tests are running.')
+    await until('the reply settles behind the command', () => one.fx.row()?.status === 'done' && one.fx.row().background?.length === 1, SLOW)
+    const at = new Date().toISOString()
+    one.step({ type: 'SYSTEM_MESSAGE', source: 'SYSTEM',
+      content: `<SYSTEM_MESSAGE>\n[Message] timestamp=${at} sender=${task} priority=MESSAGE_PRIORITY_HIGH content=Task id "${task}" finished with result: OK\n</SYSTEM_MESSAGE>` })
+    say('The tests ended. Reading the log.', { tool_calls: [{ name: 'view_file', args: {} }] })
+    await until('the end of the command wakes agy', () => one.fx.row()?.status === 'working', SLOW)
+    one.step({ type: 'ERROR_MESSAGE', source: 'SYSTEM', content: STREAM_ERROR, error: STREAM_ERROR, error_code: 2 })
+    one.summary()
+    for (const index of answered) one.history.respond(index)
+    await until('the limit ends the turn', () => one.fx.row()?.status === 'idle' && one.fx.row().turn_error, SLOW)
+    assert.equal(one.ended(), 0)
+    await one.call('session.send', { assistant: true, text: 'Continue', client_msg_id: 'go-on' })
+    await until('the next message reaches agy', () => one.history.prompts().length === 3, SLOW)
+    assert.equal(one.history.prompts()[2], 'Continue')
+  })
+}
+
+test('an error that agy records after the limit of a joined turn is not looked at on every poll', async t => {
+  const one = await failedJoinedTurn(t, { error: '', native: { status: 'CASCADE_RUN_STATUS_RUNNING' }, options: { foregroundLimitMs: 700 } })
+  const unconfirmed = () => one.fx.row()?.turn_error_code === 'foreground_unconfirmed'
+  await until('the limit ends the turn', unconfirmed, SLOW)
+  one.step({ type: 'ERROR_MESSAGE', source: 'SYSTEM', content: STREAM_ERROR, error: STREAM_ERROR, error_code: 2 })
+  one.summary()
+  await new Promise(r => setTimeout(r, 900))
+  assert.equal(one.ended(), 0)
+  assert.ok(unconfirmed())
+})
+
+test('stopping a joined turn that failed stays a stop', async t => {
+  const one = await failedJoinedTurn(t, { native: { status: 'CASCADE_RUN_STATUS_RUNNING' } })
+  one.history.respond(0)
+  await one.call('session.interrupt', {})
+  one.summary()
+  await until('the stop ends the turn', () => one.fx.runtime.idle(), SLOW)
+  assert.equal(one.ended(), 0)
+  assert.equal(one.cancels(), 1)
+})
+
+test('the next message goes on in the same conversation behind the joined one, and a late answer changes nothing', async t => {
+  const { fx, history, call, step, summary, shown, ended } = await failedJoinedTurn(t)
+  history.respond(0)
+  await until('the turn ends', () => fx.runtime.idle() && fx.row()?.status !== 'working', SLOW)
+  const over = shown()
+  const before = fx.calls().length
+  await call('session.send', { assistant: true, text: 'Continue', client_msg_id: 'go-on' })
+  await until('the next turn reaches agy', () => history.prompts().length === 3, SLOW)
+  assert.deepEqual(fx.calls().slice(before).filter(c => ['session/new', 'session/load', 'session/resume'].includes(c.method)), [], 'the session agy has in memory goes on')
+  assert.equal(new Set(fx.calls().filter(c => c.method === 'session/prompt').map(c => c.params.sessionId)).size, 1)
+  step({ type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'Continue' })
+  summary({ status: 'CASCADE_RUN_STATUS_RUNNING' })
+  await until('the new turn runs', () => fx.row()?.status === 'working', SLOW)
+  history.respond(1) // the answer the failed turn never got
+  await new Promise(r => setTimeout(r, 600))
+  assert.equal(fx.row().status, 'working', 'a late answer does not end the new turn')
+  assert.equal(fx.row().turn_error, undefined)
+  step({ type: 'PLANNER_RESPONSE', content: 'The tests pass.' })
+  summary()
+  history.respond(2)
+  await until('the new turn is done', () => fx.runtime.idle() && fx.row()?.last_text === 'The tests pass.', SLOW)
+  assert.equal(fx.row().turn_error, undefined)
+  assert.equal(ended(), 1)
+  assert.equal(over.turn_error, STREAM_ERROR)
+  const { items } = await call('session.items', { limit: 50 })
+  assert.deepEqual(items.filter(i => i.kind === 'text').map(i => [i.role, i.text.replace(/^API Error: /, '')]), [
+    ['user', 'Opening turn'], ['assistant', 'Looking.'], ['assistant', STREAM_ERROR],
+    ['user', 'Also check the tests.'], ['user', 'Continue'], ['assistant', 'The tests pass.'],
+  ])
+})
+
+test('a late answer to a joined turn that is over leaves it as it is', async t => {
+  const one = await failedJoinedTurn(t)
+  one.history.respond(0)
+  await until('the turn ends', () => one.fx.runtime.idle() && one.fx.row()?.status !== 'working', SLOW)
+  const over = one.shown()
+  one.history.respond(1)
+  await new Promise(r => setTimeout(r, 600))
+  assert.deepEqual(one.shown(), over)
+  assert.ok(one.fx.runtime.idle())
 })

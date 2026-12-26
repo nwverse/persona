@@ -4,17 +4,31 @@ import type { UIPlacementAccess, UIPlacementRead } from './UIPlacementsLegacyCom
 import { applyServerPlanPatch, harmonyPlacementScope, planTotalChangeCount,
   protectedUndoPatch } from './UIPlacementProjection';
 import type { UIPlacementFormFactor } from './UIPlacementProjection';
-import type { UIPlacementConfirmation, UIPlacementLayout, UIPlacementOp, UIPlacementPatch, UIPlacementPlan, UIPlacementPlanSource,
-  UIPlacementRecommendation } from '../models/UIPlacementsWire';
+import type { UIPlacementConfirmation, UIPlacementLayout, UIPlacementOp, UIPlacementPatch, UIPlacementPlan,
+  UIPlacementPlanSource } from '../models/UIPlacementsWire';
 
-type FetchPlacement = (view: string, resolvedHost?: string) => Promise<Record<string, Object> | undefined>;
-type PatchPlacement = (patch: UIPlacementPatch, view: string) => Promise<Record<string, Object> | undefined>;
-type FetchPlacementPlan = (scope: string, source: UIPlacementPlanSource, view: string) => Promise<Record<string, Object> | undefined>;
+type FetchPlacement = (view: string, resolvedHost?: string, timeline?: boolean) => Promise<Record<string, Object> | undefined>;
+type PatchPlacement = (patch: UIPlacementPatch, view: string, timeline?: boolean) => Promise<Record<string, Object> | undefined>;
+type FetchPlacementPlan = (scope: string, source: UIPlacementPlanSource, view: string, timeline?: boolean) => Promise<Record<string, Object> | undefined>;
 type PlacementWriteOutcome = 'ready' | 'conflict' | 'failed';
 // 'blocked' is a precondition failure (no live writable read or stale revision); 'unavailable' covers
 // legacy/offline Hubs and 503/404/405/501 replies. Both stay fail-closed without replaying the batch.
-type PlacementSubmitOutcome = PlacementWriteOutcome | 'blocked' | 'unavailable';
+type PlacementSubmitOutcome = PlacementWriteOutcome | 'blocked' | 'unavailable' | 'too_large';
 export type UIPlacementEditorStatus = PlacementWriteOutcome | 'legacy' | 'offline' | 'loading' | 'unavailable' | 'saving';
+
+/** Localized notice key for a placement editor status (empty when ready). */
+export function placementEditorNoticeKey(status: UIPlacementEditorStatus): string {
+  switch (status) {
+    case 'loading': return 'conversation_layout_checking';
+    case 'saving': return 'saving';
+    case 'legacy': return 'conversation_layout_legacy';
+    case 'offline':
+    case 'unavailable': return 'conversation_layout_offline';
+    case 'conflict': return 'conversation_layout_conflict';
+    case 'failed': return 'conversation_layout_unconfirmed';
+    case 'ready': return '';
+  }
+}
 export type UIPlacementOverallOutcome = 'applied' | 'noop' | 'invalid' | 'conflict' | 'unavailable' | 'failed';
 export type UIPlacementUndoOutcome = 'undone' | 'noop' | 'conflict' | 'unavailable' | 'failed';
 
@@ -42,6 +56,8 @@ function cacheKey(access: UIPlacementAccess): string {
     access.view ?? '',
     access.resolvedHost ?? '',
     access.planSupported ? '1' : '',
+    access.timeline ? '1' : '',
+    access.timelineV2 ? '2' : '',
   ]);
 }
 
@@ -54,6 +70,24 @@ function requiresPresentation(operation: UIPlacementOp): boolean {
       item.leaf === 'slot' || item.leaf === 'entry_variant');
     default: return false;
   }
+}
+
+function requiresTimelineV2(operation: UIPlacementOp): boolean {
+  switch (operation.op) {
+    case 'take_over_timeline':
+    case 'set_timeline_position':
+    case 'set_timeline_scene':
+    case 'clear_timeline_override': return true;
+    default: return false;
+  }
+}
+
+function requiresPlan(operation: UIPlacementOp): boolean {
+  return operation.op === 'apply_plan';
+}
+
+function isApplyPlanRequest(request: UIPlacementPatch): boolean {
+  return request.operations.length === 1 && request.operations[0].op === 'apply_plan';
 }
 
 export class UIPlacementReads {
@@ -85,6 +119,8 @@ export class UIPlacementReads {
       view: access.owner.kind === 'hub_public' ? access.view : '',
       resolvedHost: access.owner.kind === 'hub_public' && access.view ? access.resolvedHost : undefined,
       planSupported: access.owner.kind === 'hub_public' && access.planSupported === true,
+      timeline: access.owner.kind === 'hub_public' && access.timeline === true,
+      timelineV2: access.owner.kind === 'hub_public' && access.timelineV2 === true,
       reading: false, writing: false, invalidated: false };
     this.active = connection;
     if (connection.available) await this.refresh(connection);
@@ -115,6 +151,8 @@ export class UIPlacementReads {
       view: connection.view,
       resolvedHost: connection.resolvedHost,
       planSupported: connection.planSupported,
+      timeline: connection.timeline,
+      timelineV2: connection.timelineV2,
       reading: false, writing: false, invalidated: false };
     this.active = replacement;
     if (available) await this.refresh(replacement);
@@ -144,7 +182,7 @@ export class UIPlacementReads {
     }
     const scope = harmonyPlacementScope(formFactor);
     try {
-      const raw = await connection.fetchPlan(scope, source, connection.view ?? '');
+      const raw = await connection.fetchPlan(scope, source, connection.view ?? '', connection.timeline);
       if (this.active !== connection || !connection.available) return undefined;
       return decodePlacementPlan(raw, connection.owner, scope, source);
     } catch {
@@ -170,7 +208,9 @@ export class UIPlacementReads {
     if (planTotalChangeCount(plan) === 0) return 'noop';
     const request = applyServerPlanPatch(read, plan, selectedKeys);
     if (!request) return 'invalid';
-    return this.mapSubmitOutcome(await this.submit(request), 'applied');
+    const outcome = await this.submit(request);
+    if (outcome === 'too_large') return 'invalid';
+    return this.mapSubmitOutcome(outcome, 'applied');
   }
 
   // Single-step protected undo. The request carries only undo_grouped_adoption with the marker revision
@@ -199,19 +239,25 @@ export class UIPlacementReads {
     const read = connection?.current;
     if (!connection?.available || !connection.write || !read || connection.reading || connection.writing ||
       !samePlacementOwner(read.layout.owner, request.owner) ||
-      read.layout.revision !== request.revision || (!connection.view && request.operations.some(requiresPresentation))) {
+      read.layout.revision !== request.revision ||
+      (!connection.view && request.operations.some(requiresPresentation)) ||
+      (!connection.timelineV2 && request.operations.some(requiresTimelineV2)) ||
+      (!connection.planSupported && request.operations.some(requiresPlan))) {
       return 'blocked';
     }
 
     connection.writing = true;
     this.publishStatus('saving');
     let outcome: PlacementWriteOutcome = 'ready';
+    let tooLarge = false;
     try {
-      const receipt = await connection.write(request, connection.view ?? '');
+      const receipt = await connection.write(request, connection.view ?? '', connection.timeline);
       if (this.active !== connection || !connection.available) return 'blocked';
       const layout = decodePlacementLayout(receipt, connection.owner);
       if (layout && layout.revision !== request.revision) {
-        this.publishReceiptPreview(connection, receipt, layout, read.recommendation);
+        this.publishReceiptPreview(connection, receipt, layout, read);
+      } else if (layout && isApplyPlanRequest(request)) {
+        // #42223 returns 200 OK with the unchanged revision when an apply_plan submission is a server-side no-op.
       } else {
         outcome = 'failed';
       }
@@ -223,7 +269,12 @@ export class UIPlacementReads {
         this.publishStatus(failure.status === 503 ? 'unavailable' : 'legacy');
         return 'unavailable';
       }
-      outcome = failure?.status === 409 || conflictCodes.includes(failure?.code ?? '') ? 'conflict' : 'failed';
+      if (failure?.status === 413 || failure?.code === 'too_large') {
+        tooLarge = true;
+        outcome = 'failed';
+      } else {
+        outcome = failure?.status === 409 || conflictCodes.includes(failure?.code ?? '') ? 'conflict' : 'failed';
+      }
     } finally {
       connection.writing = false;
     }
@@ -233,12 +284,12 @@ export class UIPlacementReads {
     await this.refresh(connection, outcome);
     if (outcome === 'ready') return 'ready';
     if (this.active !== connection || !connection.available) return 'blocked';
-    return outcome;
+    return tooLarge ? 'too_large' : outcome;
   }
 
   private publishReceiptPreview(connection: PlacementConnection, receipt: Record<string, Object> | undefined,
-    layout: UIPlacementLayout, recommendation: UIPlacementRecommendation): void {
-    const preview: UIPlacementRead = { layout, recommendation };
+    layout: UIPlacementLayout, previous: UIPlacementRead): void {
+    const preview: UIPlacementRead = { layout, recommendation: previous.recommendation };
     // A receipt previews the new layout and undo marker until the authoritative GET completes;
     // it never overwrites connection.current or the authoritative cache.
     const protectedUndo = decodePlacementProtectedUndo(
@@ -246,6 +297,8 @@ export class UIPlacementReads {
     if (protectedUndo) preview.protectedUndo = protectedUndo;
     if (connection.view) preview.entryPresentation = true;
     if (connection.planSupported) preview.planSupported = true;
+    if (connection.timeline && previous.effectiveTimeline) preview.effectiveTimeline = previous.effectiveTimeline;
+    if (connection.timelineV2) preview.timelineV2 = true;
     this.publish(preview);
   }
 
@@ -255,6 +308,9 @@ export class UIPlacementReads {
     if (!connection.resolvedHost) delete value.resolved;
     if (connection.planSupported) value.planSupported = true;
     else delete value.planSupported;
+    if (connection.timelineV2) value.timelineV2 = true;
+    else delete value.timelineV2;
+    if (!connection.timeline) delete value.effectiveTimeline;
     connection.current = value;
     if (connection.owner.kind === 'hub_public') this.publicCache.set(cacheKey(connection), value);
     this.publish(value);
@@ -273,7 +329,7 @@ export class UIPlacementReads {
         let value: UIPlacementRead | undefined;
         let fallback: UIPlacementEditorStatus = 'unavailable';
         try {
-          value = decodePlacementRead(await connection.read(connection.view ?? '', connection.resolvedHost), connection.owner);
+          value = decodePlacementRead(await connection.read(connection.view ?? '', connection.resolvedHost, connection.timeline), connection.owner);
         } catch (error) {
           const status = (error as PlacementFailure | undefined)?.status;
           if (status === 404 || status === 405 || status === 501) fallback = 'legacy';

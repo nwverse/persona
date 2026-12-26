@@ -1,6 +1,7 @@
 package memsrc
 
 import (
+	"context"
 	"math/bits"
 	"regexp"
 	"slices"
@@ -186,6 +187,16 @@ func ProjectRecallSource(src RecallSource, opts RecallIndexOptions, day string) 
 // BuildRecallIndex projects sources through all six hard gates. It never
 // touches the cold layer or state.json.
 func BuildRecallIndex(sources []RecallSource, opts RecallIndexOptions) *RecallIndex {
+	return BuildRecallIndexCtx(nil, sources, opts)
+}
+
+// BuildRecallIndexCtx behaves like BuildRecallIndex while checking ctx in
+// batches so shutdown can abort an in-flight background build promptly.
+// Returns nil when ctx is canceled before completion.
+func BuildRecallIndexCtx(ctx context.Context, sources []RecallSource, opts RecallIndexOptions) *RecallIndex {
+	if ctx != nil && ctx.Err() != nil {
+		return nil
+	}
 	if opts.WorkflowHardCap <= 0 {
 		opts.WorkflowHardCap = 60
 	}
@@ -222,7 +233,10 @@ func BuildRecallIndex(sources []RecallSource, opts RecallIndexOptions) *RecallIn
 		RecallKindEntityFact:    {},
 		RecallKindPersonProfile: {},
 	}
-	for _, src := range sources {
+	for i, src := range sources {
+		if i&255 == 0 && ctx != nil && ctx.Err() != nil {
+			return nil
+		}
 		kind := deriveSourceKind(src)
 		if src.Tombstoned || src.Rejected {
 			// Count each rejected source exactly once, attributed to its kind.
@@ -257,6 +271,9 @@ func BuildRecallIndex(sources []RecallSource, opts RecallIndexOptions) *RecallIn
 				idx.stats.OtherRejected[reason]++
 			}
 		}
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return nil
 	}
 
 	// Capacity gate (gate 6): rank then truncate. Focus mode prioritizes the

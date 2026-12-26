@@ -70,19 +70,21 @@ function mergeDirectoryRichRow(base: Record<string, Object>, incoming: Record<st
   return out;
 }
 
-function publicPlacementPath(view: string, resolvedHost: string = ''): string {
+function publicPlacementPath(view: string, resolvedHost: string = '', timeline: boolean = false): string {
   const params: string[] = [];
   if (view) {
     params.push('view=' + segment(view));
     if (resolvedHost) params.push('resolved=' + segment(resolvedHost));
   }
+  if (timeline) params.push('timeline=1');
   return '/api/v1/navigation/placements' + (params.length > 0 ? '?' + params.join('&') : '');
 }
 
-function publicPlacementPlanPath(scope: string, source: UIPlacementPlanSource, view: string = ''): string {
+function publicPlacementPlanPath(scope: string, source: UIPlacementPlanSource, view: string = '', timeline: boolean = false): string {
   const params: string[] = ['scope=' + segment(scope), 'source=' + segment(source.kind)];
   if (source.kind === 'preset' && source.preset_id) params.push('preset=' + segment(source.preset_id));
   if (view) params.push('view=' + segment(view));
+  if (timeline) params.push('timeline=1');
   return '/api/v1/navigation/placements/plan?' + params.join('&');
 }
 
@@ -160,14 +162,14 @@ export class HubRepository {
       this.inFlightGets.delete(drop[i]);
     }
   }
-  publicUIPlacements(view: string, resolvedHost: string = ''): Promise<Record<string, Object>> {
-    return this.call(publicPlacementPath(view, resolvedHost));
+  publicUIPlacements(view: string, resolvedHost: string = '', timeline: boolean = false): Promise<Record<string, Object>> {
+    return this.call(publicPlacementPath(view, resolvedHost, timeline));
   }
-  publicUIPlacementPlan(scope: string, source: UIPlacementPlanSource, view: string = ''): Promise<Record<string, Object>> {
-    return this.call(publicPlacementPlanPath(scope, source, view));
+  publicUIPlacementPlan(scope: string, source: UIPlacementPlanSource, view: string = '', timeline: boolean = false): Promise<Record<string, Object>> {
+    return this.call(publicPlacementPlanPath(scope, source, view, timeline));
   }
-  async patchPublicUIPlacements(patch: UIPlacementPatch, view: string): Promise<Record<string, Object>> {
-    return this.patchUIPlacements(publicPlacementPath(view), patch);
+  async patchPublicUIPlacements(patch: UIPlacementPatch, view: string, timeline: boolean = false): Promise<Record<string, Object>> {
+    return this.patchUIPlacements(publicPlacementPath(view, '', timeline), patch);
   }
   privateUIPlacements(manager: string): Promise<Record<string, Object>> {
     return this.call('/api/v1/managers/' + segment(manager) + '/navigation/placements');

@@ -9,12 +9,17 @@ import type { SecondaryPlacementGroup, SecondaryPlacementSection, SidebarConvers
 import { isSidebarDerivedNavEnabled } from '../core/LabsSettings';
 import { layoutSectionTitleKey } from '../core/LayoutSections';
 import type { LayoutSection } from '../core/LayoutSections';
+import { harmonyTimelineEditor, resolveTimelineTakeoverOutcome, timelineClassLabelKey, timelineClearOverridePatch,
+  timelineInactiveChoiceLabelKeys, timelinePositionEditPatch, timelineTakeoverStillCurrent } from '../core/TimelineEdits';
+import type { HarmonyTimelineClassRow, HarmonyTimelineEditor, HarmonyTimelineInactiveChoice,
+  HarmonyTimelinePositionChoice } from '../core/TimelineEdits';
 import {
   applyServerPlanPatch,
   COMPACT_FOCUS_PRESET_ID,
   defaultSelectedPlanKeys,
   formatPlanValue,
   groupPlanChangesByRegion,
+  harmonyPlacementScope,
   overallRecommendationDismissKey,
   placementEditorWritable,
   placementMovePatch,
@@ -31,8 +36,16 @@ import type {
   UIPlacementFormFactor,
   UIPlacementRow,
 } from '../core/UIPlacementProjection';
-import type { UIPlacementPlan, UIPlacementPlanChange, UIPlacementTimelineClassID, UIPlacementTimelinePlanChange } from '../models/UIPlacementsWire';
-import type { UIPlacementEditorStatus, UIPlacementOverallOutcome } from '../core/UIPlacementReads';
+import { placementEditorNoticeKey } from '../core/UIPlacementReads';
+import type { UIPlacementOverallOutcome } from '../core/UIPlacementReads';
+import type {
+  UIPlacementPatch,
+  UIPlacementPlan,
+  UIPlacementPlanChange,
+  UIPlacementScope,
+  UIPlacementTimelinePlanChange,
+  UIPlacementTimelinePosition,
+} from '../models/UIPlacementsWire';
 import { Colors } from '../design/Colors';
 import { ButtonStyles, SelectStyles } from '../design/Controls';
 import { PhoneSettingsRow } from '../design/PhoneStyle';
@@ -56,6 +69,12 @@ function groupLabel(group: SecondaryPlacementGroup): string {
   return group === 'tasks' ? 'conversation_layout_tasks' : group;
 }
 
+interface PendingTimelineEdit {
+  readonly classId: HarmonyTimelineClassRow['classId'];
+  readonly position: UIPlacementTimelinePosition;
+  readonly summary: string;
+}
+
 @ComponentV2
 export struct ConversationLayoutSettings {
   @Require @Param model: ClientModel;
@@ -76,9 +95,18 @@ export struct ConversationLayoutSettings {
   @Local private undoingProtected: boolean = false;
   @Local private serverRecommendationPlan: UIPlacementPlan | undefined = undefined;
   @Local private serverPresetPlan: UIPlacementPlan | undefined = undefined;
+  @Local private timelineTakeoverOpen: boolean = false;
+  @Local private timelineKeepInactive: boolean = false;
+  @Local private timelinePendingEdit: PendingTimelineEdit | undefined = undefined;
+  @Local private timelineApplying: boolean = false;
+  @Local private timelineTakeoverError: string = '';
+  @Local private timelineTakeoverInset: number = 0;
   private overallRevision: string = '';
   private overallPlanDigest: string = '';
   private planLoadGeneration: number = 0;
+  private timelineTakeoverScope: UIPlacementScope = '';
+  private timelineTakeoverRevision: string = '';
+  private timelineTakeoverDigest: string = '';
   private styleOwner: string = '';
   private get promptStore(): SavedPromptsStore { return savedPromptsFor(this.model); }
 
@@ -122,28 +150,16 @@ export struct ConversationLayoutSettings {
     const revision = read.layout.revision;
     const formFactor = this.formFactor;
     void this.model.fetchUIPlacementPlan(formFactor, { kind: 'recommendation' }).then((plan: UIPlacementPlan | undefined): void => {
-      if (this.planLoadGeneration !== gen || this.model.publicPlacementRead?.layout.revision !== revision) return;
+      if (this.planLoadGeneration !== gen || this.formFactor !== formFactor ||
+        this.model.publicPlacementRead?.layout.revision !== revision) return;
       this.serverRecommendationPlan = plan;
     });
     void this.model.fetchUIPlacementPlan(formFactor, { kind: 'preset', preset_id: COMPACT_FOCUS_PRESET_ID }).then((plan: UIPlacementPlan | undefined): void => {
-      if (this.planLoadGeneration !== gen || this.model.publicPlacementRead?.layout.revision !== revision) return;
+      if (this.planLoadGeneration !== gen || this.formFactor !== formFactor ||
+        this.model.publicPlacementRead?.layout.revision !== revision) return;
       this.serverPresetPlan = plan;
     });
   }
-
-  private noticeKey(status: UIPlacementEditorStatus): string {
-    switch (status) {
-      case 'loading': return 'conversation_layout_checking';
-      case 'saving': return 'saving';
-      case 'legacy': return 'conversation_layout_legacy';
-      case 'offline':
-      case 'unavailable': return 'conversation_layout_offline';
-      case 'conflict': return 'conversation_layout_conflict';
-      case 'failed': return 'conversation_layout_unconfirmed';
-      case 'ready': return '';
-    }
-  }
-
   private choices(row: UIPlacementRow): UIPlacementChoice[] {
     if (row.id === 'core/navigation.conversation-row-direction-badge') {
       return row.canRestore ? ['pinned', 'hidden', 'restore'] : ['pinned', 'hidden'];
@@ -202,6 +218,28 @@ export struct ConversationLayoutSettings {
     }
   }
 
+  @Monitor('environment.safeBottomPx')
+  measureTimelineTakeoverSheet(): void {
+    if (this.timelineTakeoverOpen) {
+      this.timelineTakeoverInset = nativeSheetInset(
+        this.getUIContext(), 'settings.timeline-takeover.sheet', this.environment.safeBottomPx);
+    }
+  }
+
+  @Computed get timelineEditor(): HarmonyTimelineEditor | undefined {
+    return harmonyTimelineEditor(this.model.publicPlacementRead, this.formFactor, this.model.publicPlacementEditorStatus);
+  }
+
+  @Monitor('active', 'model', 'model.connected', 'formFactor', 'model.publicPlacementRead')
+  closeTimelineTakeoverOnChange(): void {
+    if (!this.timelineTakeoverOpen || this.timelineApplying) return;
+    if (!this.active || !this.model.connected ||
+      !timelineTakeoverStillCurrent(this.timelineEditor, this.timelineTakeoverScope,
+        this.timelineTakeoverRevision, this.timelineTakeoverDigest)) {
+      this.resetTimelineTakeover();
+    }
+  }
+
   private modelStyleLabel(choice: ComposerModelVariant): string {
     return tr(choice === 'full' ? 'conversation_layout_model_full' : 'conversation_layout_model_compact');
   }
@@ -233,7 +271,10 @@ export struct ConversationLayoutSettings {
   @Computed get overallRecommendationPlan(): UIPlacementPlan | undefined {
     const read = this.model.publicPlacementRead;
     const plan = this.serverRecommendationPlan;
-    if (!read || read.planSupported !== true || !plan || plan.revision !== read.layout.revision) return undefined;
+    if (!read || read.planSupported !== true || !plan ||
+      plan.revision !== read.layout.revision || plan.scope !== harmonyPlacementScope(this.formFactor)) {
+      return undefined;
+    }
     return plan;
   }
 
@@ -278,7 +319,21 @@ export struct ConversationLayoutSettings {
     this.overallOpen = true;
   }
 
+  private resetTimelineTakeover(): void {
+    this.timelineTakeoverOpen = false;
+    this.timelinePendingEdit = undefined;
+    this.timelineKeepInactive = false;
+    this.timelineTakeoverError = '';
+    this.timelineTakeoverScope = '';
+    this.timelineTakeoverRevision = '';
+    this.timelineTakeoverDigest = '';
+  }
+
   private onCancel(): void {
+    if (this.timelineTakeoverOpen) {
+      if (!this.timelineApplying) this.resetTimelineTakeover();
+      return;
+    }
     this.overallOpen = false;
   }
 
@@ -300,6 +355,10 @@ export struct ConversationLayoutSettings {
   }
 
   private async onConfirm(): Promise<void> {
+    if (this.timelineTakeoverOpen) {
+      await this.confirmTimelineTakeover();
+      return;
+    }
     const plan = this.overallRecommendationPlan;
     if (!plan || this.overallApplying || this.overallSelected.length === 0) {
       this.overallError = 'conversation_layout_recommendation_empty';
@@ -353,23 +412,6 @@ export struct ConversationLayoutSettings {
       case 'inside': return tr('conversation_layout_background_fold');
       case 'outside': return tr('agent_expand');
       default: return value;
-    }
-  }
-
-  private timelineClassLabel(classId: UIPlacementTimelineClassID): string {
-    switch (classId) {
-      case 'supervision': return tr('bg_cat_supervision');
-      case 'conversation_relay': return tr('bg_cat_conversation');
-      case 'patrol_followup': return tr('bg_cat_patrol');
-      case 'scheduled_task': return tr('bg_cat_scheduled_task');
-      case 'settled_dispatch': return tr('bg_cat_internal_review');
-      case 'settled_approval': return tr('bg_cat_settled_approval');
-      case 'inbox_auto_forward': return tr('bg_cat_auto_forward');
-      case 'extension_info': return tr('bg_cat_extension');
-      case 'task_done_notice': return tr('bg_cat_notice');
-      case 'auto_rollover': return tr('bg_cat_auto_section');
-      // Temporary localized fallback until #42278 merges; reuse timelineClassLabelKey from TimelineEdits once #42278 lands.
-      default: return tr('background_activity');
     }
   }
 
@@ -558,7 +600,9 @@ export struct ConversationLayoutSettings {
   @Builder styleSheet() {
     Scroll() {
       Column({ space: Tokens.gap }) {
-        if (this.noticeKey(this.model.publicPlacementEditorStatus)) this.detail(this.noticeKey(this.model.publicPlacementEditorStatus))
+        if (placementEditorNoticeKey(this.model.publicPlacementEditorStatus)) {
+          this.detail(placementEditorNoticeKey(this.model.publicPlacementEditorStatus))
+        }
         if (this.modelStyle && this.modelRow) {
           this.modelSample(this.pendingStyle ?? this.modelStyle.variant)
           this.detail('conversation_layout_model_hint')
@@ -667,7 +711,10 @@ export struct ConversationLayoutSettings {
   @Computed get compactFocus(): UIPlacementPlan | undefined {
     const read = this.model.publicPlacementRead;
     const plan = this.serverPresetPlan;
-    if (!read || read.planSupported !== true || !plan || plan.revision !== read.layout.revision) return undefined;
+    if (!read || read.planSupported !== true || !plan ||
+      plan.revision !== read.layout.revision || plan.scope !== harmonyPlacementScope(this.formFactor)) {
+      return undefined;
+    }
     return plan;
   }
 
@@ -705,14 +752,199 @@ export struct ConversationLayoutSettings {
     }.width('100%').alignItems(HorizontalAlign.Start)
   }
 
+  private timelinePositionChoices(row: HarmonyTimelineClassRow): HarmonyTimelinePositionChoice[] {
+    return row.canRestore ? ['inside', 'outside', 'restore'] : ['inside', 'outside'];
+  }
+
+  private timelinePositionLabel(choice: HarmonyTimelinePositionChoice): string {
+    switch (choice) {
+      case 'inside': return tr('timeline_editor_position_inside');
+      case 'outside': return tr('timeline_editor_position_outside');
+      case 'restore': return tr('conversation_layout_restore');
+    }
+  }
+
+  private timelineInactiveChoiceLabel(choice: HarmonyTimelineInactiveChoice): string {
+    return timelineInactiveChoiceLabelKeys(choice).map((key: string) => tr(key)).join(' · ');
+  }
+
+  private timelineInactiveChoiceKey(choice: HarmonyTimelineInactiveChoice): string {
+    return choice.scope + ':' + choice.kind + ':' + (choice.classId ?? '') + ':' +
+      (choice.position ?? choice.disclosure ?? choice.grouping ?? choice.style ?? '');
+  }
+
+  private requestTimelinePosition(row: HarmonyTimelineClassRow, index: number, key: string): void {
+    if (!this.active || key !== this.editorKey() || this.model.viewerRole !== 'full') return;
+    const editor = this.timelineEditor;
+    const read = this.model.publicPlacementRead;
+    if (!editor || !read || !editor.canEdit) return;
+    const current = editor.rows.find((candidate: HarmonyTimelineClassRow) => candidate.classId === row.classId);
+    const choice = this.timelinePositionChoices(row)[index];
+    if (!current || !choice || choice === current.position) return;
+    if (choice === 'restore') {
+      const patch = timelineClearOverridePatch(read, this.formFactor, current.classId);
+      if (patch) void this.model.editTimelinePlacement(patch);
+      return;
+    }
+    if (editor.needsTakeover) {
+      this.timelinePendingEdit = {
+        classId: current.classId,
+        position: choice,
+        summary: tr(current.labelKey) + ' · ' + this.timelinePositionLabel(choice),
+      };
+      this.timelineKeepInactive = false;
+      this.timelineTakeoverError = '';
+      this.timelineTakeoverScope = editor.scope;
+      this.timelineTakeoverRevision = editor.revision;
+      this.timelineTakeoverDigest = editor.recommendationDigest;
+      this.timelineTakeoverOpen = true;
+      return;
+    }
+    const patch = timelinePositionEditPatch(read, this.formFactor, current.classId, choice);
+    if (patch) void this.model.editTimelinePlacement(patch);
+  }
+
+  private async confirmTimelineTakeover(): Promise<void> {
+    if (this.timelineApplying) return;
+    const editor = this.timelineEditor;
+    const read = this.model.publicPlacementRead;
+    const pending = this.timelinePendingEdit;
+    if (!this.active || !this.model.connected || !editor || !read || !pending ||
+      !timelineTakeoverStillCurrent(editor, this.timelineTakeoverScope,
+        this.timelineTakeoverRevision, this.timelineTakeoverDigest)) {
+      this.resetTimelineTakeover();
+      return;
+    }
+    if (this.model.viewerRole !== 'full' || !editor.canEdit) {
+      this.timelineTakeoverError = placementEditorNoticeKey(this.model.publicPlacementEditorStatus);
+      return;
+    }
+    const keepInactive = editor.inactiveChoices.length > 0 ? this.timelineKeepInactive : undefined;
+    const patch: UIPlacementPatch | undefined = timelinePositionEditPatch(
+      read, this.formFactor, pending.classId, pending.position, keepInactive);
+    if (!patch) {
+      this.resetTimelineTakeover();
+      return;
+    }
+    this.timelineApplying = true;
+    this.timelineTakeoverError = '';
+    let saved = false;
+    try {
+      saved = await this.model.editTimelinePlacement(patch);
+    } finally {
+      this.timelineApplying = false;
+    }
+    const outcome = resolveTimelineTakeoverOutcome(
+      saved,
+      this.active && this.model.connected ? this.timelineEditor : undefined,
+      this.timelineTakeoverScope,
+      this.timelineTakeoverRevision,
+      this.timelineTakeoverDigest,
+      this.model.publicPlacementEditorStatus,
+    );
+    if (outcome.close) {
+      this.resetTimelineTakeover();
+    } else {
+      this.timelineTakeoverError = outcome.errorKey;
+    }
+  }
+
+  @Builder timelineClassRow(row: HarmonyTimelineClassRow, key: string) {
+    Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.SpaceBetween, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center }) {
+      this.rowTitle(tr(row.labelKey))
+      Select(this.timelinePositionChoices(row).map((choice: HarmonyTimelinePositionChoice): SelectOption => ({
+        value: this.timelinePositionLabel(choice),
+      })))
+        .attributeModifier(SelectStyles.inline)
+        .selected(Math.max(0, this.timelinePositionChoices(row).indexOf(row.position)))
+        .value(this.timelinePositionLabel(row.position))
+        .enabled(this.active && this.model.viewerRole === 'full' && row.canEdit)
+        .accessibilityText(tr(row.labelKey) + ' · ' + this.timelinePositionLabel(row.position))
+        .onSelect((index: number) => this.requestTimelinePosition(row, index, key))
+        .id('settings.conversation-layout.timeline.' + row.classId)
+    }.width('100%').padding(Tokens.inset)
+  }
+
+  @Builder timelineTakeoverSheet() {
+    Scroll() {
+      Column({ space: Tokens.gap }) {
+        this.detail('timeline_takeover_all_assistants_notice')
+        if (this.timelinePendingEdit) {
+          Column() {
+            Text(this.timelinePendingEdit.summary)
+              .fontSize(Tokens.typeSize('cardTitle', this.environment.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('cardTitle')).maxFontScale(Tokens.typeMaxScale('cardTitle'))
+              .fontColor(Colors.ink).width('100%').padding(Tokens.inset)
+          }.backgroundColor(Colors.surface).borderRadius(Tokens.card).width('100%')
+        }
+        if (this.timelineEditor && this.timelineEditor.inactiveChoices.length > 0) {
+          this.sectionHeading('timeline_takeover_inactive_heading')
+          Column() {
+            ForEach(this.timelineEditor.inactiveChoices, (choice: HarmonyTimelineInactiveChoice, index: number) => {
+              if (index > 0) Divider().strokeWidth(Tokens.divider).color(Colors.divider)
+              Text(this.timelineInactiveChoiceLabel(choice))
+                .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
+                .fontColor(Colors.secondary).width('100%').padding(Tokens.inset)
+            }, (choice: HarmonyTimelineInactiveChoice) => this.timelineInactiveChoiceKey(choice))
+          }.backgroundColor(Colors.surface).borderRadius(Tokens.card).width('100%')
+          Row({ space: Tokens.gap }) {
+            this.rowTitle(tr('timeline_takeover_keep_inactive'))
+            Blank().layoutWeight(1)
+            Checkbox({ name: 'settings.timeline-takeover.keep-inactive' })
+              .select(this.timelineKeepInactive)
+              .selectedColor(Colors.action)
+              .enabled(!this.timelineApplying)
+              .accessibilityText(tr('timeline_takeover_keep_inactive'))
+              .onChange((selected: boolean) => { this.timelineKeepInactive = selected; })
+              .id('settings.timeline-takeover.keep-inactive')
+          }.width('100%').padding(Tokens.inset).backgroundColor(Colors.surface).borderRadius(Tokens.card)
+        }
+        if (this.timelineTakeoverError) this.detail(this.timelineTakeoverError)
+        Button(tr('timeline_takeover_confirm'))
+          .attributeModifier(ButtonStyles.primary)
+          .width('100%')
+          .enabled(!this.timelineApplying)
+          .onClick(() => { void this.onConfirm(); })
+          .id('settings.timeline-takeover.confirm')
+      }.width('100%').padding({ left: Tokens.page, right: Tokens.page, bottom: Tokens.page + this.timelineTakeoverInset })
+    }.width('100%').id('settings.timeline-takeover.sheet').onAreaChange(() => this.measureTimelineTakeoverSheet())
+  }
+
   @Builder backgroundActivitySection() {
     Column({ space: Tokens.gap }) {
       this.sectionHeading('background_activity')
-      Column() {
-        this.backgroundActivityRow()
-      }.backgroundColor(Colors.surface).borderRadius(Tokens.card).width('100%')
-      this.detail('conversation_layout_background_activity_hint')
+      if (this.timelineEditor) {
+        if (this.timelineEditor.needsTakeover) this.detail('timeline_takeover_all_assistants_notice')
+        Column() {
+          ForEach(this.timelineEditor.rows, (row: HarmonyTimelineClassRow, index: number) => {
+            if (index > 0) Divider().strokeWidth(Tokens.divider).color(Colors.divider)
+            this.timelineClassRow(row, this.editorKey())
+          }, (row: HarmonyTimelineClassRow) => this.editorKey() + ':' + row.classId + ':' +
+            row.position + ':' + String(row.canEdit) + ':' + String(row.canRestore))
+        }.backgroundColor(Colors.surface).borderRadius(Tokens.card).width('100%')
+      } else {
+        Column() {
+          this.backgroundActivityRow()
+        }.backgroundColor(Colors.surface).borderRadius(Tokens.card).width('100%')
+        this.detail('conversation_layout_background_activity_hint')
+      }
     }.width('100%').alignItems(HorizontalAlign.Start)
+      .bindSheet($$this.timelineTakeoverOpen, this.timelineTakeoverSheet(), {
+        title: { title: tr('timeline_takeover_title') }, height: SheetSize.MEDIUM, showClose: true,
+        onAppear: () => this.measureTimelineTakeoverSheet(),
+        onWillDismiss: (dismiss: DismissSheetAction): void => {
+          if (!this.timelineApplying) {
+            this.onCancel();
+            dismiss.dismiss();
+          }
+        },
+        onDisappear: (): void => {
+          if (!this.timelineTakeoverOpen && !this.timelineApplying) {
+            this.resetTimelineTakeover();
+          }
+        }
+      })
   }
 
   @Builder placementRows(section: LayoutSection) {
@@ -809,8 +1041,8 @@ export struct ConversationLayoutSettings {
     } else if (this.promptStore.state === 'ready') {
       this.detail('conversation_layout_no_prompts')
     }
-    if (this.noticeKey(this.model.privatePlacementEditorStatus)) {
-      this.detail(this.noticeKey(this.model.privatePlacementEditorStatus))
+    if (placementEditorNoticeKey(this.model.privatePlacementEditorStatus)) {
+      this.detail(placementEditorNoticeKey(this.model.privatePlacementEditorStatus))
     }
     if (this.promptStore.state === 'failed') {
       Text(this.promptStore.error)
@@ -913,10 +1145,10 @@ export struct ConversationLayoutSettings {
         .select(this.overallSelected.includes(change.key))
         .selectedColor(Colors.action).unselectedColor(Colors.secondary)
         .enabled(!this.overallApplying)
-        .accessibilityText(this.timelineClassLabel(change.class_id))
+        .accessibilityText(tr(timelineClassLabelKey(change.class_id)))
         .onChange((selected: boolean) => this.toggleOverallChange(change.key, selected))
       Column({ space: Tokens.fine }) {
-        Text(this.timelineClassLabel(change.class_id))
+        Text(tr(timelineClassLabelKey(change.class_id)))
           .fontSize(Tokens.typeSize('cardTitle', this.environment.isCompactSlab))
           .minFontScale(Tokens.typeMinScale('cardTitle')).maxFontScale(Tokens.typeMaxScale('cardTitle'))
           .fontColor(Colors.ink).width('100%')
@@ -986,7 +1218,9 @@ export struct ConversationLayoutSettings {
         this.placementRows('sidebarConversations')
         this.areaHeading('conversation_layout_chat')
         this.detail(this.formFactor === 'compact' ? 'conversation_layout_scope_compact' : 'conversation_layout_scope_regular')
-        if (this.noticeKey(this.model.publicPlacementEditorStatus)) this.detail(this.noticeKey(this.model.publicPlacementEditorStatus))
+        if (placementEditorNoticeKey(this.model.publicPlacementEditorStatus)) {
+          this.detail(placementEditorNoticeKey(this.model.publicPlacementEditorStatus))
+        }
         if (this.model.publicPlacementEditorStatus === 'unavailable') {
           Button(tr('retry'))
             .attributeModifier(ButtonStyles.quiet)

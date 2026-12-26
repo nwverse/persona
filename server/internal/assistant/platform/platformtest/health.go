@@ -2,7 +2,9 @@ package platformtest
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"slices"
 	"strings"
@@ -13,70 +15,157 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/healthhost"
-	"github.com/nwverse/persona/server/internal/moduleswitch"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// HealthLayer is a deterministic healthhost.Layer double: it records the core's calls and returns canned results
-// or failures, so the core's seams can be tested without a database or the compiled-in module. It runs in every build,
-// persona_core_only included, where the real module is absent.
-type HealthLayer struct {
-	ItemIDs    []string
-	ItemsErr   error
-	ItemsCalls int
-	ReceiveErr error
-	Received   []assistantwire.StrengthWorkout
-	Report     assistantwire.StrengthReportPrompt
-	ReportOK   bool
-	ReportErr  error
-	ReportIDs  []string
+// ClaimedHealthProvider is a deterministic healthhost.ProviderSource + ExtensionTools test double
+// representing a verified, enabled, active claimed official Health extension installation.
+type ClaimedHealthProvider struct {
+	Status *healthhost.ProviderStatus
 }
 
-func (f *HealthLayer) Items(context.Context) ([]string, error) {
-	f.ItemsCalls++
-	return f.ItemIDs, f.ItemsErr
+func (p ClaimedHealthProvider) ModuleProviderStatus(context.Context) (healthhost.ProviderStatus, error) {
+	if p.Status != nil {
+		return *p.Status, nil
+	}
+	return healthhost.ProviderStatus{
+		Authority: healthhost.AuthorityClaimed,
+		Epoch:     1,
+		Matched:   true,
+		Enabled:   true,
+		Active:    true,
+		Provider: &healthhost.Provider{
+			Extension:              healthhost.ProviderID,
+			StorageKey:             "test-health-storage",
+			SpaceID:                "test-health-space",
+			InstallationGeneration: 1,
+		},
+	}, nil
 }
 
-func (f *HealthLayer) CardAction(context.Context, healthhost.CardAction) (healthhost.CardResult, error) {
-	return healthhost.CardResult{}, nil
+func (ClaimedHealthProvider) ConnectorTool(string) bool { return false }
+func (ClaimedHealthProvider) AgentTools(context.Context, bool) ([]proto.Tool, []proto.Tool) {
+	return nil, nil
 }
-
-func (f *HealthLayer) WorkoutReceived(_ context.Context, w assistantwire.StrengthWorkout) error {
-	f.Received = append(f.Received, w)
-	return f.ReceiveErr
-}
-
-func (f *HealthLayer) WorkoutReport(_ context.Context, id, _ string) (assistantwire.StrengthReportPrompt, bool, error) {
-	f.ReportIDs = append(f.ReportIDs, id)
-	return f.Report, f.ReportOK, f.ReportErr
-}
-
-func (f *HealthLayer) StrengthAtlasChanged(context.Context) {}
-
-func (f *HealthLayer) Routes(func(string, http.HandlerFunc)) {}
-
-func (f *HealthLayer) Tool(context.Context, healthhost.ToolCall) (string, error) { return "", nil }
-
-func (f *HealthLayer) ReminderLoop(context.Context) {}
-
-func (f *HealthLayer) OfflineCacheFallback(context.Context, assistantwire.HealthOfflineFallbackRequest) (proto.ToolResult, bool) {
+func (ClaimedHealthProvider) CallTool(context.Context, string, string, string, json.RawMessage, bool) (proto.ToolResult, bool) {
 	return proto.ToolResult{}, false
 }
+func (ClaimedHealthProvider) ToolAccess(string) (bool, bool) { return false, false }
+func (ClaimedHealthProvider) AssistantSummary(context.Context, string, string) (string, bool) {
+	return "", false
+}
+func (ClaimedHealthProvider) AssistantLark(context.Context) (proto.AssistantLark, error) {
+	return proto.AssistantLark{}, nil
+}
+func (ClaimedHealthProvider) AnswerComputerElicit(context.Context, string, json.RawMessage) (map[string]any, error) {
+	return nil, nil
+}
+func (ClaimedHealthProvider) RecordNodeSent(context.Context, string, json.RawMessage) (any, error) {
+	return nil, nil
+}
+func (ClaimedHealthProvider) MailAttachment(context.Context, proto.MailAttachmentRequest) (proto.MailAttachment, error) {
+	return proto.MailAttachment{}, nil
+}
 
-func (f *HealthLayer) CredentialRevoked(context.Context, string) {}
+// ClaimedHealthCompatExt extends ClaimedHealthProvider with an in-memory healthhost.CompatTransport
+// handling workout receipt deduplication, workout report lookup, and Tell Health receipt routing.
+type ClaimedHealthCompatExt struct {
+	ClaimedHealthProvider
+	mu            sync.Mutex
+	workouts      map[string]bool
+	WorkoutReport func(id, lang string) (string, string, bool)
+	TellMux       *http.ServeMux
+}
 
-var _ healthhost.Layer = (*HealthLayer)(nil)
+func NewClaimedHealthCompatExt() *ClaimedHealthCompatExt {
+	return &ClaimedHealthCompatExt{workouts: map[string]bool{}}
+}
 
-// NeedsHealthModule skips t when the build has no Health module (persona_without_health, persona_core_only).
-func NeedsHealthModule(t testing.TB) {
-	t.Helper()
-	if !healthhost.InBuild(moduleswitch.Set{}) {
-		t.Skip("the Health module is not in this build (persona_without_health, persona_core_only)")
+func (e *ClaimedHealthCompatExt) ServeInternalHTTP(w http.ResponseWriter, r *http.Request, _, path string, _ http.Header) error {
+	switch {
+	case r.Method == http.MethodGet && strings.HasPrefix(path, "/__health_compat/v1/assistant/health/workouts/"):
+		id := strings.ToLower(strings.TrimPrefix(path, "/__health_compat/v1/assistant/health/workouts/"))
+		e.mu.Lock()
+		found := e.workouts[id]
+		e.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if found {
+			_, _ = w.Write([]byte(`{"found":true}`))
+		} else {
+			_, _ = w.Write([]byte(`{"found":false}`))
+		}
+		return nil
+	case r.Method == http.MethodPost && path == "/__health_compat/v1/assistant/health/workouts":
+		raw, _ := io.ReadAll(r.Body)
+		var req struct {
+			Report json.RawMessage `json:"report"`
+		}
+		var rep struct {
+			ID string `json:"id"`
+		}
+		_ = json.Unmarshal(raw, &req)
+		_ = json.Unmarshal(req.Report, &rep)
+		id := strings.ToLower(rep.ID)
+		e.mu.Lock()
+		dup := e.workouts[id]
+		e.workouts[id] = true
+		e.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if dup {
+			_, _ = w.Write([]byte(`{"duplicate":true}`))
+		} else {
+			_, _ = w.Write([]byte(`{"duplicate":false}`))
+		}
+		return nil
+	case r.Method == http.MethodPost && path == "/__health_compat/v1/workouts/report":
+		raw, _ := io.ReadAll(r.Body)
+		var req struct {
+			WorkoutID string `json:"workout_id"`
+			Locale    string `json:"locale"`
+		}
+		_ = json.Unmarshal(raw, &req)
+		w.Header().Set("Content-Type", "application/json")
+		if e.WorkoutReport != nil {
+			if prompt, startDay, ok := e.WorkoutReport(req.WorkoutID, req.Locale); ok {
+				_ = json.NewEncoder(w).Encode(map[string]any{"found": true, "prompt": prompt, "start_day": startDay})
+				return nil
+			}
+		}
+		_, _ = w.Write([]byte(`{"found":false}`))
+		return nil
+	case r.Method == http.MethodPost && path == "/__health_compat/v1/assistant/health/tell" && e.TellMux != nil:
+		clone := r.Clone(r.Context())
+		clone.URL.Path = "/api/v1/assistant/health/tell"
+		e.TellMux.ServeHTTP(w, clone)
+		return nil
+	case r.Method == http.MethodPost && (path == "/__health_compat/v1/tools/intake" || path == "/__health_compat/v1/tools/strength"):
+		var req struct {
+			Action string `json:"action"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.Action) == "" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"code":"invalid_params","error":"missing tool action"}`))
+			return nil
+		}
+		fallthrough
+	default:
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+		return nil
 	}
 }
 
-// HealthIntakeRows keeps intake entries in memory (the module's tests keep the same one, with the Postgres store's
-// commit ordering tested there on the real SQL).
+// RoutesMux adapts an *http.ServeMux to platform.Routes for component route tests.
+type RoutesMuxAdapter struct{ mux *http.ServeMux }
+
+func RoutesMux(mux *http.ServeMux) RoutesMuxAdapter { return RoutesMuxAdapter{mux: mux} }
+
+func (r RoutesMuxAdapter) Handle(pattern string, fn http.HandlerFunc) { r.mux.HandleFunc(pattern, fn) }
+
+var _ healthhost.CompatTransport = (*ClaimedHealthCompatExt)(nil)
+
+// HealthIntakeRows keeps intake entries in memory for test stores.
 type HealthIntakeRows struct {
 	intakeMu   sync.Mutex
 	rows       map[string]db.HealthIntakeRow
@@ -153,8 +242,6 @@ func (m *HealthIntakeRows) HealthIntakeChanges(_ context.Context, after int64, l
 	slices.SortFunc(out, func(a, b db.HealthIntakeRow) int { return int(a.Seq - b.Seq) })
 	return out[:min(limit, len(out))], nil
 }
-
-var _ healthhost.IntakeStore = (*HealthIntakeRows)(nil)
 
 // HealthTellReceipts keeps background health messages and their delivery state in memory.
 type HealthTellReceipts struct {

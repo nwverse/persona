@@ -268,12 +268,6 @@ type okrFactIndex struct {
 	BatchDigest   string                `json:"batch_digest"`
 }
 
-// okrFactContractProvider optionally supplies the versioned FactSpec for a structured_report schema. The manager
-// workspace port may implement it; until it does, structured reports fail closed instead of reducing unknown data.
-type okrFactContractProvider interface {
-	FactContract(ctx context.Context, direction string, schemaVersion string) (okrwire.FactSpec, bool, error)
-}
-
 type okrActivePointer struct {
 	DirectionID okrwire.DirectionID `json:"direction_id"`
 	TenureID    okrwire.TenureID    `json:"tenure_id"`
@@ -901,6 +895,18 @@ func (s *okrStore) prepareCycleSave(ctx context.Context, in okrwire.CycleSaveReq
 		seriesIDs[series[i].ID] = struct{}{}
 	}
 
+	var measurement *okrwire.MeasurementDefinition
+	if raw := in.NormalizeMeasurement(); raw != nil {
+		normalized := *raw
+		if normalized.FactSpec.Version == "" {
+			normalized.FactSpec.Version = normalized.Version
+		}
+		if err := okr.ValidateMeasurementDefinition(normalized, metrics, series); err != nil {
+			return okrCyclePreparation{}, okrInvalidf("%v", err)
+		}
+		measurement = &normalized
+	}
+
 	existing, existingRecord, err := s.cycle(ctx, direction, tenure, string(cycle.ID))
 	if err != nil {
 		return okrCyclePreparation{}, err
@@ -923,11 +929,12 @@ func (s *okrStore) prepareCycleSave(ctx context.Context, in okrwire.CycleSaveReq
 	now = now.UTC()
 	cycle.Revision = expected + 1
 	snapshot := okrwire.CycleSnapshot{
-		Cycle:     cycle,
-		Metrics:   metrics,
-		Series:    series,
-		Revision:  cycle.Revision,
-		UpdatedAt: now,
+		Cycle:       cycle,
+		Metrics:     metrics,
+		Series:      series,
+		Measurement: measurement,
+		Revision:    cycle.Revision,
+		UpdatedAt:   now,
 	}
 	if snapshot.Metrics == nil {
 		snapshot.Metrics = []okrwire.MetricSpec{}

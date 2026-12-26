@@ -732,6 +732,7 @@ go server/internal/db core
 go server/internal/db/dbtest core
 go server/internal/db/lockhealth core
 go server/internal/db/settingmap core
+go server/internal/db/todohistory core
 go server/internal/deeplink core
 go server/internal/depguard core
 go server/internal/devicecontrol core
@@ -811,9 +812,9 @@ go server/internal/hub/hubttft core
 go server/internal/hub/inboxdelta core
 go server/internal/hub/inboxdelta/deltatest core
 go server/internal/hub/jsoncut core
-go server/internal/hub/keptentry core
 go server/internal/hub/lookupload core
 go server/internal/hub/machinecards core
+go server/internal/hub/machinecards/keptentry core
 go server/internal/hub/machineremove core
 go server/internal/hub/peercount core
 go server/internal/hub/personas core
@@ -831,6 +832,7 @@ go server/internal/hub/routeowner core
 go server/internal/hub/routeowner/routeownertest core
 go server/internal/hub/routeowner/setuproutestest core
 go server/internal/hub/sessioncache core
+go server/internal/hub/setupservice core
 go server/internal/hub/startplan core
 go server/internal/hub/startplan/startplantest core
 go server/internal/hub/storeguard core

@@ -14,7 +14,7 @@ import type {
   TodoDecisionAsk,
   TodoDecisionOption,
 } from "./todo-board-wire";
-import { ApiError, enc } from "./api";
+import { enc } from "./api";
 import { parseAPIError, retryable, unrecoverableError } from "./api-errors";
 import { activityOf, stateOf } from "./format";
 import { foldedState, homeSessionKey, sessionKey } from "./child-sessions";
@@ -335,35 +335,6 @@ export interface Todo {
   child_summary?: TodoChildSummary;
 }
 
-/** The Web's two item types, including explicit aliases accepted on reads. */
-export function explicitTodoItemType(itemType: Todo["item_type"]): "personal" | "task" | undefined {
-  switch (itemType) {
-    case "personal":
-    case "quick":
-    case "concern":
-      return "personal";
-    case "task":
-    case "goal":
-      return "task";
-  }
-}
-
-/** The hub's item type wins, followed by its audience and the task fields sent by older hubs. A Core summary row is a
- *  task (personal to-dos come from their own module), except an expired ask the owner rows carry (`todo_ask_…`). */
-export function isAgentTask(todo: Pick<Todo, "id" | "item_type" | "audience" | "agents" | "supervision" | "origin" | "plan_id" | "brief" | "start_error" | "phase">): boolean {
-  const explicit = explicitTodoItemType(todo.item_type);
-  if (explicit) return explicit === "task";
-  if (todo.audience === "autonomous") return true;
-  if (todo.audience === "human") return false;
-  if (todo.phase !== undefined && !todo.id.startsWith("todo_ask_")) return true;
-  return Boolean(todo.agents?.length || todo.supervision || todo.origin || todo.plan_id || todo.brief || todo.start_error);
-}
-
-/** Its start waits for a computer or a workspace: the hub's view says so, or a Core summary row's idle reason. */
-export function queuedStart(todo: Pick<Todo, "view" | "idle">): boolean {
-  return todo.view ? todo.view.reason === "queued" : todo.idle?.reason === "queued";
-}
-
 /** A previous non-dismissed Agent round proves that a later start error is a follow-up diagnostic. */
 function hasPriorAgentRound(agents: Todo["agents"]): boolean {
   return (agents ?? []).some((agent) => agent.session_id && !agent.dismissed_at && !agent.start_error);
@@ -401,14 +372,6 @@ export function isSupersededFailedStart(todo: Pick<Todo, "view" | "failed_start_
 export function isClosedForHistory(todo: Todo): boolean {
   const failedStart = Boolean(todo.start_error) || failedToStart(todo);
   return (Boolean(todo.done_at) && (!failedStart || isCancelled(todo))) || isSupersededFailedStart(todo);
-}
-
-/** "Nobody is working on this" and why ("closed after an error"), for an open to-do the hub found orphaned; undefined
- *  for every other. A reason this page does not know leaves the lead alone. */
-export function orphanedLine(todo: Pick<Todo, "orphaned" | "done_at">): { lead: string; reason: string } | undefined {
-  if (!todo.orphaned || todo.done_at) return undefined;
-  const reason = todo.orphaned.reason;
-  return { lead: t("lib-todos.orphaned"), reason: reason === "error" || reason === "offline" || reason === "closed" ? t(`lib-todos.orphaned_${reason}`) : "" };
 }
 
 /**
@@ -450,24 +413,8 @@ export interface TodoAsk extends TodoDecisionAsk {
   visual_evidence?: TodoDecisionVisualEvidence;
 }
 
-/** True when an ask carries any renderable visual evidence (screenshots, metrics, or links). */
-export function hasVisualEvidence(ask?: Pick<TodoAsk, "visual_evidence"> | null): boolean {
-  const ve = ask?.visual_evidence;
-  if (!ve) return false;
-  return Boolean(
-    ve.screenshots?.length
-    || ve.metrics?.some((m) => m && typeof m.metric === "string" && m.metric.trim())
-    || ve.links?.some((l) => l && typeof l.url === "string" && l.url.trim()),
-  );
-}
-
 /** The fixed answers of a decision the web app knows (`TodoAsk.responses`); views/assistant/DecisionRow lists them. */
 export type AskResponse = "decide_yourself" | "not_what_i_asked" | "explain_first";
-
-/** Compact actions cannot accept a writable continuation without showing its execution permissions. */
-export function hasExecutionOffer(ask?: TodoAsk | null): boolean {
-  return ask?.outcome === "decide" && Array.isArray(ask.options) && ask.options.some((option) => option?.execution_permission);
-}
 
 /** A decision normally needs at least two choices. Even a single execution option needs its permission preview. */
 export function askOptions(ask: TodoAsk): TodoDecisionOption[] {
@@ -499,31 +446,6 @@ export function heldForBriefing(todo: Todo): boolean {
   return view?.section !== "needs_you" || view.reason !== "owner_decides";
 }
 
-/** The current Pass round of a task its supervisor explicitly asked the owner to verify. */
-export function personalVerificationAsk(todo: Todo): TodoAsk | undefined {
-  const ask = openAsk(todo);
-  return reviewState(todo) === "user_check" && ask && !ask.outcome ? ask : undefined;
-}
-
-/** The open decision a supervisor raised for the owner through task_review. */
-export function taskReviewDecisionAsk(todo: Todo): TodoAsk | undefined {
-  const ask = openAsk(todo);
-  return !todo.done_at && !activeDecisionLater(todo) && reviewState(todo) === "needs_user" && !decisionDismissed(todo) &&
-    ask?.outcome === "decide" && !ask.questions?.length ? ask : undefined;
-}
-
-/** What the ask's button does; none for a decision that recommends nothing: nothing for one tap to take, so it is
- *  answered in its conversation (or on its Lark card). */
-export function askTake(ask: TodoAsk): AskTake | undefined {
-  if (ask.outcome === "decide") return ask.recommend || hasExecutionOffer(ask) ? "take" : undefined;
-  return ask.outcome ? "ack" : "accept";
-}
-
-/** The tone of an ask's verdict: a decision waits on the user, what cannot be done is red, done (or deployed) is green. */
-export function askTone(ask: TodoAsk): "attention" | "red" | "green" {
-  return ask.outcome === "decide" ? "attention" : ask.outcome === "cannot" ? "red" : "green";
-}
-
 /** A chat thread a todo is bound to: the channel, the chat and the thread in it name it; the title is only a label. */
 export interface TodoThread {
   channel: string;
@@ -549,18 +471,6 @@ export interface TodoCheck {
   at: string;
   work_since?: string;
   delivery_verification?: DeliveryVerification;
-}
-
-/** Why a stopped task is still open, from its completion check (#3180): the reason ("" when the judge gave none) while
- *  the task is neither working nor done and its check, newer than its latest reopen, found it not done; else undefined
- *  (no check, or one that says done or unsure). `state` is the row's task state. */
-export function stoppedReason(todo: Pick<Todo, "check" | "done_at" | "reopened_at"> | undefined, state: string | undefined): string | undefined {
-  const check = todo?.check;
-  if (!todo || !check?.verdict || todo.done_at) return undefined;
-  if (state === "working" || state === "done" || state === "accepted" || state === "cancelled") return undefined;
-  if (check.verdict === "done" || check.verdict === "unsure") return undefined;
-  if (todo.reopened_at && !(Date.parse(check.at) >= Date.parse(todo.reopened_at))) return undefined;
-  return check.reason?.trim() ?? "";
 }
 
 /** An open task whose work is finished but held short of live (stopped at a PR, merged, off by default); else null. */
@@ -637,11 +547,6 @@ export const TODO_STATUS_INFO: Record<TodoStatus, { label: string; tone: TodoTon
   queued: { label: stateName("queued"), tone: "idle" },
   failed: { label: stateName("failed"), tone: "red" },
 };
-
-/** Nothing of the task runs (it ended, stopped, or never started): the user may remove it (#1142). */
-export function isRemovable(status: TodoStatus): boolean {
-  return status !== "working" && status !== "needs_you";
-}
 
 export type SessionLookup = ((mid: string, sid: string) => Session | undefined) & {
   /** Exact pending-card lookup, present when the caller supplied its current interaction list. */
@@ -1011,18 +916,6 @@ export function agentWaits(s: Session): boolean {
   return st !== "needs_you" && st !== "unread" && w?.phase === "blocked" && (w.on === "agent" || w.on === "external" || w.on === "transient");
 }
 
-/** What a waiting task waits for, in one line: the first waiting agent's own words for it (#3274). */
-export function waitingLine(todo: Todo, lookup?: SessionLookup): string | undefined {
-  for (const a of todo.agents ?? []) {
-    if (a.released_at) continue;
-    const s = lookup?.(a.machine_id, a.session_id);
-    if (!s || !agentWaits(s)) continue;
-    const line = (s.work?.phase === "blocked" ? s.work.line || s.work.wait : undefined)?.trim();
-    if (line) return line;
-  }
-  return undefined;
-}
-
 /** The agent stopped on a model API error (the hub's turn_error): cut off, not finished (#1516).
  *  A deferred work-card decision settles that turn's failure for the owner. */
 export function interruptedAgent(s?: Session): boolean {
@@ -1096,12 +989,6 @@ export function todoDueBy(todo: Todo): number | undefined {
   const end = new Date(day);
   end.setDate(end.getDate() + 1);
   return end.getTime() - 1000;
-}
-
-/** An open todo whose due moment has passed. */
-export function isOverdue(todo: Todo, now = Date.now()): boolean {
-  const by = todoDueBy(todo);
-  return !todo.done_at && by !== undefined && by < now;
 }
 
 /** A todo's due date as the list and the detail show it ("Thu, Nov 12, 18:00", or the day alone; the year only when it
@@ -1364,43 +1251,11 @@ export interface TodoPatch {
   item_type?: "personal" | "task";
 }
 
-export async function linkAgentToTodo(todoId: string, mid: string, sid: string): Promise<void> {
-  const id = enc(todoId);
-  // Dynamic import keeps the route-negotiation helper (and its protocol-match tables) out of the first-screen graph:
-  // this binding runs only from link/unlink dialogs and menus, never at startup.
-  const { apiTaskTwin, taskOwnerHeaders } = await import("./task-twin");
-  await apiTaskTwin(`/tasks/${id}/agents/${enc(mid)}/${enc(sid)}`, `/todos/${id}/agents/${enc(mid)}/${enc(sid)}`, {
-    method: "PUT", headers: taskOwnerHeaders(id),
-  });
-}
-
 export async function unlinkAgentFromTodo(todoId: string, mid: string, sid: string): Promise<void> {
   const id = enc(todoId);
   const { apiTaskTwin, taskOwnerHeaders } = await import("./task-twin");
   await apiTaskTwin(`/tasks/${id}/agents/${enc(mid)}/${enc(sid)}`, `/todos/${id}/agents/${enc(mid)}/${enc(sid)}`, {
     method: "DELETE", headers: taskOwnerHeaders(id),
-  });
-}
-
-export async function linkSpaceToTodo(
-  todoId: string,
-  mid: string,
-  space: string,
-): Promise<{ ok: boolean; linked: number }> {
-  const id = enc(todoId);
-  const { apiTaskTwin, taskOwnerHeaders } = await import("./task-twin");
-  return await apiTaskTwin<{ ok: boolean; linked: number }>(`/tasks/${id}/spaces/${enc(mid)}/${enc(space)}`, `/todos/${id}/spaces/${enc(mid)}/${enc(space)}`, {
-    method: "PUT",
-    headers: taskOwnerHeaders(id),
-  });
-}
-
-export async function unlinkSpaceFromTodo(todoId: string, mid: string, space: string): Promise<void> {
-  const id = enc(todoId);
-  const { apiTaskTwin, taskOwnerHeaders } = await import("./task-twin");
-  await apiTaskTwin(`/tasks/${id}/spaces/${enc(mid)}/${enc(space)}`, `/todos/${id}/spaces/${enc(mid)}/${enc(space)}`, {
-    method: "DELETE",
-    headers: taskOwnerHeaders(id),
   });
 }
 
@@ -1430,19 +1285,6 @@ export function openTodoFromTag(
 ) {
   nav(standalone ? { name: "todos", id: todoId, standalone: true } : { name: "todos", id: todoId });
   onNavigate?.();
-}
-
-/**
- * Check if an error from the spaces (or decisions, #1618) endpoints is a legacy hub 404 (route does not exist).
- * In Persona hub, jsonRouteErrors produces code === "not_found" and error === "Not Found"
- * for unregistered routes. Handlers themselves return specific messages like "todo not found"
- * or a localized "todo does not exist". Only a route-level 404 (code === "not_found" and error === "Not Found", or non-JSON 404)
- * marks the hub as legacy; other 404s are ordinary business failures (#881 review).
- */
-export function isLegacySpacesRouteError(e: unknown): boolean {
-  if (!(e instanceof ApiError) || e.status !== 404) return false;
-  if (!e.isJson) return true;
-  return e.body?.code === "not_found" && e.body?.error === "Not Found";
 }
 
 /**
