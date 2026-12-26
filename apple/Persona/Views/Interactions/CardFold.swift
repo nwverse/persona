@@ -6,14 +6,16 @@ import SwiftUI
 
 /// A pending card's form as one scroll area over its answers (#6605), as a question card keeps Submit since #4839: what
 /// is asked (the tool, the command, the plan) scrolls in the room the panel's cap (`cardFormCap`) leaves over the answers,
-/// and the answers (Allow / Deny, Yes / No, a plan's buttons) sit under it, in view without scrolling. Words taller than
-/// that room first give up lines of their long part (`CardBodyStack`: a command or a plan folded by `CardFold`); only
-/// past its fewest lines do they scroll. A long command once scrolled in its own area inside the card, and the card in
-/// the cards' area too: two scrolls, the answers last.
-struct CardForm<Words: View, Answers: View>: View {
+/// and the answers (Allow / Deny, Yes / No, a plan's buttons) sit under it, in view without scrolling. When `cardLocked`
+/// is true (#42000), `answers` is disabled centrally while `words` (scrolling, selection, Show Full Text / Details) and
+/// any non-answer `bar` controls stay usable. Words taller than that room first give up lines of their long part
+/// (`CardBodyStack`: a command or a plan folded by `CardFold`); only past its fewest lines do they scroll.
+struct CardForm<Words: View, Answers: View, Bar: View>: View {
     @Environment(\.cardFormCap) private var formCap
+    @Environment(\.cardLocked) private var cardLocked
     @ViewBuilder var words: () -> Words
     @ViewBuilder var answers: () -> Answers
+    @ViewBuilder var bar: () -> Bar
     @State private var wordsHeight: CGFloat = 0
     @State private var answersHeight: CGFloat = 0
 
@@ -27,8 +29,12 @@ struct CardForm<Words: View, Answers: View>: View {
             }
             .scrollBounceBehavior(.basedOnSize)
             .frame(height: cap.isFinite ? min(wordsHeight == 0 ? cap : wordsHeight, cap) : nil)
-            VStack(alignment: .leading, spacing: Theme.Space.m) { answers() }
-                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { answersHeight = $0 }
+            VStack(alignment: .leading, spacing: Theme.Space.m) {
+                Group { answers() }
+                    .disabled(cardLocked)
+                bar()
+            }
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { answersHeight = $0 }
         }
     }
 
@@ -37,6 +43,12 @@ struct CardForm<Words: View, Answers: View>: View {
     private var wordsCap: CGFloat {
         guard formCap > 0, formCap.isFinite else { return .infinity }
         return max(formCap - answersHeight - Theme.Space.m, Theme.Size.tapTarget)
+    }
+}
+
+extension CardForm where Bar == EmptyView {
+    init(@ViewBuilder words: @escaping () -> Words, @ViewBuilder answers: @escaping () -> Answers) {
+        self.init(words: words, answers: answers, bar: { EmptyView() })
     }
 }
 

@@ -8,6 +8,7 @@ import SwiftUI
 /// Hand back to the computer is the panel's, under the body, as on every card. In both of the app's styles.
 struct HeldMessageForm: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.cardLocked) private var cardLocked
     var interaction: Interaction
     var held: HeldMessage
     /// The key whose answer is out.
@@ -95,6 +96,7 @@ struct HeldMessageForm: View {
 
     /// The option by its key: the hub read the dialog, and checks the screen before pressing it.
     private func send(_ key: String) {
+        guard !cardLocked else { return }
         Haptics.tap()
         sending = key
         Task {

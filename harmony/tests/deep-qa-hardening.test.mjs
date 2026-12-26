@@ -339,3 +339,24 @@ test('Batch D (waves 138-143): inbox/health bottom scrims, todo dark contrast, k
   assert.match(healthSrc, /health\.composer\.scrim/);
   assert.match(healthSrc, /SymbolGlyph\(Symbols\.expand\)/);
 });
+
+test('Batch E (waves 144-150): iOS settings chrome & borderless icons, pairing row header, foldable 1.35x fontScale hardening', () => {
+  const phoneStyleSrc = fs.readFileSync(path.join(etsRoot, 'design/PhoneStyle.ets'), 'utf8');
+  assert.match(phoneStyleSrc, /@Param elevated: boolean = false/);
+  assert.match(phoneStyleSrc, /this\.elevated \? Colors\.sheetControl/);
+
+  const settingsV2Src = fs.readFileSync(path.join(etsRoot, 'components/SettingsV2View.ets'), 'utf8');
+  assert.match(settingsV2Src, /\.backgroundColor\(Colors\.action\)/);
+  assert.match(settingsV2Src, /Colors\.styleID === 'beautiful' \? categoryWash\(cat\.id\) : Color\.Transparent/);
+  assert.match(settingsV2Src, /\.contentEndOffset\(36\)/);
+
+  const pairFormSrc = fs.readFileSync(path.join(etsRoot, 'components/PhonePairingForm.ets'), 'utf8');
+  assert.match(pairFormSrc, /@Builder\s+header\(\) \{\s*Row\(\{ space: Tokens\.spaceS \}\)/);
+  assert.match(pairFormSrc, /\.scrollBar\(BarState\.Off\)/);
+
+  const foldSrc = fs.readFileSync(path.join(etsRoot, 'components/FoldInspectorPanel.ets'), 'utf8');
+  assert.match(foldSrc, /this\.showShortcutHints && !this\.isCompactPane && this\.env\.fontScale < 1\.3/);
+
+  const paletteSrc = fs.readFileSync(path.join(etsRoot, 'components/QuickCommandSheet.ets'), 'utf8');
+  assert.match(paletteSrc, /quick\.palette\.hint/);
+});
