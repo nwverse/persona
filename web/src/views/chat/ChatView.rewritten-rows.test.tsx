@@ -34,7 +34,7 @@ let hub: FeedItem[] = [];
 
 beforeEach(() => {
   vi.useFakeTimers({ now: Date.parse(at(3_000)) });
-  // the hub keeps all of its cards; a read gives those that are new since the last one
+  // a read of the feed gives what is in `hub`
   vi.stubGlobal("fetch", vi.fn(async (input: string) => {
     const url = new URL(input, "http://localhost"), since = url.searchParams.get("since");
     const body = JSON.stringify(url.pathname.endsWith("/feed") ? { items: hub.filter((card) => !since || card.at > since), watermark: hub.at(-1)?.at ?? at(0), next_cursor: "" } : {});
@@ -64,6 +64,7 @@ async function open(sid: string, items: Item[]) {
   await act(async () => { root.render(<><ChatView mid="m" sid={sid} assistant /><Sidebar /></>); await vi.advanceTimersByTimeAsync(500); });
   const page = () => [(getFeedState().feeds[sid] ?? []).map((card) => card.id), needsYou];
   expect(page()).toEqual([["task", "draft"], 1]);
+  hub = []; // nothing changes on the hub from here on, and a real one sends again only what did: the page has to keep its cards
   return { show, page, close: () => act(() => root.unmount()) };
 }
 
