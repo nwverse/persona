@@ -83,7 +83,7 @@ it("discards the real surviving id when the old queue snapshot arrives after the
 
 it("does not discard the local message when the delete is refused with queue_taken", async () => {
   const t = setup();
-  t.editQueue.mockRejectedValueOnce(new ApiError(409, "queue_taken", { error: "queue_taken" }));
+  t.editQueue.mockRejectedValueOnce(new ApiError(409, "queue_taken", { code: "queue_taken" }));
   await t.render(["SS", "SS"]);
   t.clickDelete(1);
   await t.flush();

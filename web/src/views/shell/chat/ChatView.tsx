@@ -2175,7 +2175,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       const echoed = resumeMessageHandoff(mid, sid, id, entry?.raw);
       if (echoed) echoes.push(echoed);
     }
-    if (echoes.length) live.catchUp?.(() => echoes.every((echoed) => echoed()));
+    if (echoes.length) live.catchUp?.(() => echoes.every((echoed) => echoed()), { canRead: () => true });
     if (atEnd.current) follow(true);
   }, [pending, ownQueued, withdrawnQueuedIds, mid, sid, follow, live.catchUp]);
   const dragging = useRef(false);

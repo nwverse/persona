@@ -617,6 +617,54 @@ describe("ChatView catches up when the main chat's live delivery goes quiet", ()
     expect(afterReads).toHaveLength(0);
   });
 
+  async function unrelatedProgress() {
+    await act(async () => hub.push({
+      type: "items", machine_id: MID, session_id: SID, history: "h1", from_seq: 11, to_seq: 12,
+      items: [{ ...answer, text: "Finishing earlier work" }],
+    }));
+    await settle(2100);
+  }
+
+  it.each(["send", "queued send", "dequeue"])("recovers a missing %s after unrelated live progress", async (kind) => {
+    const prefix = [question, answer];
+    const { newestReads, setPage } = await mountMain("idle", prefix);
+    const echo = await acceptSend({ queued: kind !== "send" });
+    if (kind === "dequeue") {
+      const row = store.getSession(MID, SID)!;
+      for (const queued of [[sent], []]) {
+        await act(async () => {
+          hub.apply({ session: { state: "working", queued } });
+          hub.push({ type: "sessions", machine_id: MID, sessions: [{ ...row, status: "working", state: "working", queued }] });
+        });
+        await settle();
+        if (queued.length) {
+          await settle(2100);
+          expect(newestReads).toHaveLength(1);
+        }
+      }
+    }
+    await unrelatedProgress();
+    expect(newestReads).toHaveLength(1);
+    const reply: Item = { ...answer, id: "a#14", seq: 14, text: "Recovered answer", ts: echo.ts };
+    setPage([...prefix, hub.tie(echo), reply]);
+    await settle(4200);
+    expect(host.querySelector('[data-user-bubble][data-items="u#13"]')?.textContent).toContain(sent);
+    expect(host.textContent).toContain(reply.text);
+    await settle(125_000);
+    expect(newestReads).toHaveLength(2);
+  });
+
+  it("keeps an unconfirmed send visible after unrelated live progress", async () => {
+    const { newestReads } = await mountMain("idle", [question, answer]);
+    await acceptSend();
+    await unrelatedProgress();
+    await settle(61_000);
+    expect(host.querySelector("[data-outbox]")?.textContent).toContain(sent);
+    expect(host.querySelector('[data-in-doubt="unknown"]')).not.toBeNull();
+    expect(host.querySelector('[data-user-bubble][data-items="u#13"]')).toBeNull();
+    expect(newestReads.length).toBeGreaterThan(1);
+  });
+
   it("recovers the persisted echo after a send returns 200 without any live delivery", async () => {
     const prefix = [question, answer];
     const { newestReads, afterReads, setPage } = await mountMain("idle", prefix);
