@@ -23,6 +23,9 @@ import { WORKBENCH_REGIONS } from "../interface-layout-catalog";
 import { InterfaceLayoutPage } from "../InterfaceLayoutPage";
 import { useWorkbenchController, type WorkbenchController } from "./useWorkbenchController";
 
+// Each test mounts the whole page, some of them twice: more than the default five seconds on a busy machine.
+vi.setConfig({ testTimeout: 30_000 });
+
 const KEY = "persona.ui-layout.advanced-options";
 const REGULAR = uIPlacementScope("web:regular");
 const GLOBAL = uIPlacementScope("global");
@@ -73,7 +76,11 @@ const frames = async () => { for (let i = 0; i < 4; i++) await act(async () => {
 const find = (selector: string) => document.querySelector<HTMLElement>(selector);
 const byId = (id: string) => find(`[data-testid="${id}"]`);
 const canvas = (id: string) => find(`[data-uil-slot] [data-ui-placement="${id}"], [data-uil-slot][data-ui-placement="${id}"]`);
-const row = (id: string) => find(`[data-deck-row="${id}"]`);
+/** Every control on the canvas and in the lists, read in one pass. */
+const shownIds = () => ({
+  canvas: new Set([...document.querySelectorAll<HTMLElement>("[data-uil-slot] [data-ui-placement]")].map((el) => el.dataset.uiPlacement)),
+  lists: new Set([...document.querySelectorAll<HTMLElement>("[data-deck-row]")].map((el) => el.dataset.deckRow)),
+});
 const advancedSwitch = () => byId("uil-advanced-toggle") as HTMLButtonElement;
 const isOn = () => advancedSwitch().getAttribute("aria-checked") === "true";
 const click = async (element: Element | null) => { expect(element).not.toBeNull(); await act(async () => (element as HTMLElement).click()); await flush(); };
@@ -191,37 +198,34 @@ describe("the switch", () => {
 });
 
 describe("what the workbench shows", () => {
-  it("leaves the advanced controls out of the canvas, lists, filters and counts, and shows them all when on", async () => {
+  it("leaves the advanced controls out of the canvas and lists, and shows them all when on", async () => {
     await mount();
     await click(byId("uil-show-hidden-toggle"));
-    for (const id of ADVANCED_IDS) {
-      expect(canvas(id), `canvas ${id}`).toBeNull();
-      expect(row(id), `list ${id}`).toBeNull();
-    }
+    const off = shownIds();
+    expect(ADVANCED_IDS.filter((id) => off.canvas.has(id) || off.lists.has(id))).toEqual([]);
     expect(find(`[data-uil-slot="${TRAY}"]`)).toBeNull();
     expect(find(`[data-feed-slot="${TRAY}"]`)).toBeNull();
     // Their neighbours stay.
     for (const id of ["core/message.background-activity", "core/conversation.topics-bar", "core/navigation.conversation-recent-section"]) {
-      expect(canvas(id), id).not.toBeNull();
-      expect(row(id), id).not.toBeNull();
+      expect(off.canvas.has(id) && off.lists.has(id), id).toBe(true);
     }
-    const off = { hidden: hiddenCount(), all: filterText("all"), modified: filterText("modified"), listed: filterText("hidden") };
-    await click(find('[data-feed-filter="modified"]'));
-    const modifiedOff = [...document.querySelectorAll<HTMLElement>("[data-feed-slot]")].map((el) => el.dataset.feedSlot);
-    expect(modifiedOff).toEqual(["core/conversation.header"]);
-    await click(find('[data-feed-filter="all"]'));
-
     await click(advancedSwitch());
-    for (const id of ADVANCED_IDS) {
-      // The tray's bar is the tray itself: it has a row, and its capsules stand for it on the canvas.
-      if (id !== "core/conversation.task-tray-bar") expect(canvas(id), `canvas ${id}`).not.toBeNull();
-      expect(row(id), `list ${id}`).not.toBeNull();
-    }
+    const on = shownIds();
+    // The tray's bar is the tray itself: it has a row, and its capsules stand for it on the canvas.
+    expect(ADVANCED_IDS.filter((id) => !on.canvas.has(id))).toEqual(["core/conversation.task-tray-bar"]);
+    expect(ADVANCED_IDS.filter((id) => !on.lists.has(id))).toEqual([]);
+  });
+
+  it("leaves them out of the filters and counts too", async () => {
+    await mount();
+    const counts = () => ({ hud: hiddenCount(), hidden: numberIn(filterText("hidden")), modified: numberIn(filterText("modified")), all: numberIn(filterText("all")) });
+    const off = counts();
+    await click(advancedSwitch());
     // Three advanced controls are hidden, in three regions; the tray adds one region to the list.
-    expect(hiddenCount()).toBe(off.hidden + 3);
-    expect(numberIn(filterText("hidden"))).toBe(numberIn(off.listed) + 3);
-    expect(numberIn(filterText("modified"))).toBe(numberIn(off.modified) + 3);
-    expect(numberIn(filterText("all"))).toBe(numberIn(off.all) + 1);
+    expect(counts()).toEqual({ hud: off.hud + 3, hidden: off.hidden + 3, modified: off.modified + 3, all: off.all + 1 });
+    await click(advancedSwitch());
+    await click(find('[data-feed-filter="modified"]'));
+    expect([...document.querySelectorAll<HTMLElement>("[data-feed-slot]")].map((el) => el.dataset.feedSlot)).toEqual(["core/conversation.header"]);
   });
 
   it("keeps a plain reply that cannot be selected", async () => {
