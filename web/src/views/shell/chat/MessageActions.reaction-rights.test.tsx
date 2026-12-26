@@ -63,7 +63,13 @@ async function openMenu() {
   await settle();
 }
 const menu = () => document.querySelector<HTMLElement>('[role="menu"]');
-const canReact = () => Boolean(menu()?.querySelector("[data-menu-top-slot] form"));
+/** Its quick reactions are there; without them the menu has no empty place for them either. */
+const canReact = () => {
+  const slot = menu()?.querySelector("[data-menu-top-slot]");
+  const form = slot?.querySelector("form");
+  expect(Boolean(slot)).toBe(Boolean(form));
+  return Boolean(form);
+};
 /** The hub changes what the person may do in the chat on `mid`, and says so. */
 async function allow(mid: string, may: boolean) {
   hub.rights[mid] = may;
