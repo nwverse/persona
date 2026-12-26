@@ -249,12 +249,12 @@ struct TasksKernelSessionTests {
         TasksKernelScopeKey(group: group, hubURL: hub, tokenFingerprint: token, scope: .manager(TaskManagerID(manager)))
     }
 
-    private func hub(held path: String? = nil, by gate: Gate = Gate(), kept: PersonalTodosKept) async -> (MockHTTP, TasksKernelSession) {
+    private func hub(held path: String? = nil, by gate: Gate = Gate(), kept: PersonalTodosKept, waitsForDisk: Duration = .milliseconds(500)) async -> (MockHTTP, TasksKernelSession) {
         let mock = MockHTTP()
         await mock.on("GET", "/api/v1/managers", json: Self.fullRosterJSON)
         await mock.on("GET", "/api/v1/tasks", headers: ["X-Persona-Tasks-Revision": "rev-a"], json: Self.coreListJSON)
         await mock.on("GET", "/api/v1/modules/personal-todos/items", json: Self.personalListJSON)
-        let session = TasksKernelSession(kept: kept)
+        let session = TasksKernelSession(kept: kept, waitsForDisk: waitsForDisk)
         session.configure(.init(makeTransport: { _ in TaskTransport(baseURL: URL(string: "https://hub.example")!) { req in
             if req.url?.path == path { await gate.pass() }
             return try await mock.handle(req)
@@ -512,7 +512,7 @@ struct TasksKernelSessionTests {
         let folder = folder()
         defer { try? FileManager.default.removeItem(at: folder) }
         _ = await keptBefore(folder, scope())
-        let kept = PersonalTodosKept(folder: folder), (mock, session) = await hub(kept: kept)
+        let kept = PersonalTodosKept(folder: folder), (mock, session) = await hub(kept: kept, waitsForDisk: .seconds(20)) // however busy the machine
         await mock.on("GET", "/api/v1/managers") { _ in throw URLError(.notConnectedToInternet) }
         kept.warm() // as the page opens, and the answer that there is no connection comes at once
         await session.activate(scopeKey: scope(), helloFeatures: Self.features, first: .personal)

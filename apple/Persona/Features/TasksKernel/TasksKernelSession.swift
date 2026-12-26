@@ -74,10 +74,13 @@ final class TasksKernelSession {
     @ObservationIgnored private var calendarGeneration = 0
     @ObservationIgnored private var workspaceHydrateGeneration = 0
 
-    init(kept: PersonalTodosKept? = nil) { self.kept = kept ?? .shared }
-
     /// The longest a page waits for the phone's own copy before it says that the assistant cannot be asked.
-    nonisolated static let waitsForDisk: Duration = .milliseconds(500)
+    @ObservationIgnored private let waitsForDisk: Duration
+
+    init(kept: PersonalTodosKept? = nil, waitsForDisk: Duration = .milliseconds(500)) {
+        self.kept = kept ?? .shared
+        self.waitsForDisk = waitsForDisk
+    }
 
     var isConfigured: Bool { deps != nil }
 
@@ -211,7 +214,7 @@ final class TasksKernelSession {
 
         // Nothing to show but why it cannot be asked: the copy may still be on its way from the disk.
         if nextPersonalAccess != .available, nextPersonalAccess != .unavailable, personalStore == nil, keptStore(for: scopeKey) == nil {
-            await kept.warmed(within: Self.waitsForDisk)
+            await kept.warmed(within: waitsForDisk)
             guard current() else { return }
         }
 
@@ -245,6 +248,7 @@ final class TasksKernelSession {
             if nextPersonalAccess == .unavailable || personalStore?.list.value == nil {
                 // Off, or nothing to show.
                 if nextPersonalAccess == .unavailable { kept.forget(scopeKey) }
+                personalStore?.onRead = nil // an answer still out is not kept, also when the module is on again by then
                 personalStore = nil
             } else {
                 // Not confirmed (the assistant is away, the roster could not be read): the list stays, and says so.
