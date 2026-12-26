@@ -774,6 +774,14 @@ class ManualWorkflowTests(unittest.TestCase):
             self.assertEqual(res_noop.returncode, 0, (res_noop.stdout, res_noop.stderr))
             self.assertIn('Prefetch: 0/', res_noop.stdout)
 
+    def test_ui_governance_requires_a_nonempty_unittest_summary_per_suite(self):
+        root = Path(__file__).resolve().parents[2]
+        workflow = yaml.load((root / '.github/workflows/scripts-tests.yml').read_text(), Loader=yaml.BaseLoader)
+        step = workflow['jobs']['ui-governance-ts']['steps'][-1]['run']
+        verdict = step.split('run_suite() {', 1)[1].split('failed=1', 1)[0]
+        self.assertIn(r"""ran="$(sed -En 's/^Ran ([0-9]+) tests? in .*/\1/p' "$log")" || ran=""", verdict)
+        self.assertIn('if [ "$rc" -ne 0 ] || [[ ! "$ran" =~ ^[1-9][0-9]*$ ]] ||', verdict)
+
     def test_standalone_scripts_checkout_can_merge_base_origin_main(self):
         root = Path(__file__).resolve().parents[2]
         workflow = yaml.load((root / '.github/workflows/scripts-tests.yml').read_text(), Loader=yaml.BaseLoader)

@@ -64,7 +64,7 @@ ci_run_step() {
             hosted = (*normal, "core-node", "core-managers", "core-other")
             for expanded in (False, True):
                 if expanded:
-                    for module in ("office", "screen-share", "phone-extra", "lark"):
+                    for module in ("office", "screen-share", "phone-extra", "lark", "captures"):
                         (modules / module).mkdir()
                     for extension in ("github", "imessage", "mail", "recording"):
                         (root / "server/extensions" / extension).mkdir()
@@ -80,6 +80,11 @@ ci_run_step() {
                     self.assertTrue(all(n == 1 for n in together.values()))
                     where = {label: lane for lane, label, *_ in remote}
                     self.assertEqual(where["Core-only and module-less builds"], "node")
+                    captures = "Builds without the captures module"
+                    self.assertEqual(where.get(captures), "node" if expanded else None)
+                    if expanded:
+                        cmd, = [cmd for _, label, _, _, cmd in remote if label == captures]
+                        self.assertIn('cd server && t=persona_without_captures && go build -tags "$t" ./... && go test ', cmd)
                     mail_step = "Builds without the mail module"
                     self.assertEqual(where.get(mail_step), "node" if expanded else None)
                     if expanded:
