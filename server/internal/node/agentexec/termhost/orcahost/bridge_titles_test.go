@@ -480,7 +480,9 @@ func TestOrcaBotChatMarksFollowResetRenameAndStop(t *testing.T) {
 	hostDone, bridgeDone := make(chan error, 1), make(chan error, 1)
 	go func() { hostDone <- hostPeer.Serve(ctx, hostConn) }()
 	bridge := orcahost.NewBridge(&orcart.Client{MetaPath: o.Fake.MetaPath}, bridgeConn, &bookBridgeLocal{book: orca.OpenBook("")}, t.Logf)
-	go func() { bridgeDone <- bridge.Run(ctx, "test", "inst", 30*time.Millisecond, 30*time.Millisecond, 50*time.Millisecond) }()
+	go func() {
+		bridgeDone <- bridge.Run(ctx, "test", "inst", 30*time.Millisecond, 30*time.Millisecond, 50*time.Millisecond)
+	}()
 	t.Cleanup(func() {
 		cancel()
 		_ = bridgeConn.Close()
