@@ -725,6 +725,36 @@ export function itemPlan(item: FeedItem): TaskPlan | undefined {
   return p && p.id === item.ref && p.conversation === item.conversation && Array.isArray(p.tasks) ? p : undefined;
 }
 
+/** Whether a plan of the conversation lists the to-do of `task` item `it`: the plan's own item draws its card. */
+export function plannedTaskItem(it: FeedItem, plans: Readonly<Record<string, TaskPlan>>): boolean {
+  return Object.values(plans).some((p) => p.conversation === it.conversation && p.tasks.some((task) => task.todo_id === it.ref));
+}
+
+/** Whether a Persona chat draws anything for this item (views/assistant/Tasks.tsx FeedLineView, `simplified`). One that
+ *  is known to draw nothing gets no row in the chat: an empty row would hold its place until it is measured. An item of
+ *  a kind not known here has one. */
+export function feedItemDrawn(it: FeedItem, plans: Readonly<Record<string, TaskPlan>> = {}, later: Readonly<Record<string, boolean>> = {}): boolean {
+  switch (it.kind) {
+    case "receipt":
+    case "review":
+    case "report":
+      return false;
+    case "plan":
+      return Boolean((it.ref ? plans[it.ref] : undefined) ?? itemPlan(it));
+    case "task":
+      return it.body?.reason === "handover" || Boolean(it.ref) && !plannedTaskItem(it, plans);
+    case "message":
+      return Boolean(it.ref) && !later[it.id] && Boolean(cardSent(it) || cardFiled(it));
+    case "notice":
+      return feedNotice(it) !== undefined;
+    case "view":
+    case "inbox_suggestion":
+      return Boolean(it.ref);
+    default:
+      return true;
+  }
+}
+
 export function receiveFeedItems(items: FeedItem[]) {
   received(items);
 }

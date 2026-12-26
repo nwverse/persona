@@ -66,7 +66,7 @@ import { splitSkillDraft } from "../../../lib/skill-mentions";
 import { openAsk, unlinkAgentFromTodo, waitsForOwner } from "../../../lib/todos";
 import { recoverUnsentDraft, sendDraft, type CommentImagePicker } from "../../../lib/drafts";
 import { isComposerDraftRecovery, markEdgeAuthRejected } from "../../../lib/composer-outgoing";
-import { backgroundSource, projectChatLines, emptyResponseKey, exchangeSteps, exhaustedEmptyOwnerIds, freshWords, isUserInput, openRecap, parseUserText, retryEmptyAllowed, savedReply, segments, unconfirmedEmptyResponses, withoutEmptyResponses, withoutTrailingEmptyResponse, withSessionTurnError, type ChatLine, type UserMessage } from "../../../lib/turns";
+import { backgroundSource, projectChatLines, emptyResponseKey, exchangeSteps, exhaustedEmptyOwnerIds, freshWords, isSaidOnDivider, isUserInput, openRecap, parseUserText, retryEmptyAllowed, savedReply, segments, unconfirmedEmptyResponses, withoutEmptyResponses, withoutTrailingEmptyResponse, withSessionTurnError, type ChatLine, type UserMessage } from "../../../lib/turns";
 import { collectBlockedReviewIds } from "../../../lib/internal-card-review";
 import { foldsBackgroundRounds, relayNeedsAttention } from "../../../lib/background-fold";
 import { foregroundToolPending, foregroundTurnOf } from "../../../lib/turns";
@@ -278,7 +278,7 @@ import { BASE } from "../../../lib/base";
 import { usageLimitLabel } from "../../../lib/usage-limit";
 import { usePlainMainChat } from "../../../lib/looks";
 import { plainChatLines, plainFeed } from "../../../lib/plain-chat";
-import { displayLines, feedClearFloorAt, getFeedState, hasRestartNotice, loadedFrom, loadBeforeClearFeed, loadFeed, loadToday, onFeedClearFloor, preloadRoutedAnswer, retainFeedConversation, routeTodoId, sendRouted, setFeedClearFloor, setRoute, startOfDay, useEarlierFeed, useFeed, type DisplayLine, type FeedItem } from "../../../lib/feed";
+import { displayLines, feedClearFloorAt, feedItemDrawn, getFeedState, hasRestartNotice, loadedFrom, loadBeforeClearFeed, loadFeed, loadToday, onFeedClearFloor, preloadRoutedAnswer, retainFeedConversation, routeTodoId, sendRouted, setFeedClearFloor, setRoute, startOfDay, useEarlierFeed, useFeed, type DisplayLine, type FeedItem } from "../../../lib/feed";
 import { useBackgroundActivityFolded, useMessageDisplayMode } from "./message-display-mode";
 import { useSessionFullLog } from "./use-session-full-log";
 import { splitBackgroundActivity } from "../../../lib/quiet-activity";
@@ -3455,6 +3455,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // The low-frequency ··· escape hatch is only meaningful where the default fold actually applies.
   const foldLogToggle = useMemo(() => (foldPolicyOn ? { fullLog, onToggle: toggleFullLog } : undefined), [foldPolicyOn, fullLog, toggleFullLog]);
   const assistantPlans = useFeed((s) => (assistant ? s.plans : undefined));
+  const assistantLater = useFeed((s) => (assistant ? s.later : undefined));
   // Live to-do settlement status lets the background fold keep running/failed/attention dispatches visible (#36137).
   const assistantTodos = useStore((s) => s.todos);
   const activePending = useMemo<ActivePendingSignals | undefined>(() => {
@@ -4925,7 +4926,10 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       node: <OutboxBubbles mid={mid} sid={sid} entries={list} canRetry={!refusedNoRow} settledAt={outboxSettledAt} settledSeen={outboxSettledSeen} hasCurrentTerminal={hasCurrentTerminal} online={online} />,
     });
   };
+  // What is known to draw nothing gets no row: the window would reserve a place for it.
+  const itemDrawn = (item: FeedItem) => feedItemDrawn(item, assistantPlans, assistantLater);
   const pushLineRow = (key: string, line: ChatLine, node: ReactNode, extra?: Partial<VirtualTranscriptRow>) => {
+    if (isSaidOnDivider(line)) return;
     if (line.kind === "segment") {
       const identity = line.id;
       transcriptRows.push({
@@ -5838,11 +5842,11 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
                         ),
                       });
                     } else if (d.kind === "handoff_run") {
-                      transcriptRows.push({ key: d.id, kind: "handoff_run", estimate: 80, node: <HandoffFeedRun key={d.id} items={d.items} renderOther={renderSimplifiedFeedLine} /> });
+                      if (d.items.some(itemDrawn)) transcriptRows.push({ key: d.id, kind: "handoff_run", estimate: 80, node: <HandoffFeedRun key={d.id} items={d.items} renderOther={renderSimplifiedFeedLine} /> });
                     } else if (d.kind === "inbox_forward_run") {
                       transcriptRows.push({ key: d.id, kind: "inbox_forward_run", estimate: 80, node: <InboxForwardFeedRun key={d.id} items={d.items} /> });
                     } else if (d.kind === "feed") {
-                      transcriptRows.push({ key: d.id, kind: "feed", estimate: 64, node: <FeedLineView key={d.id} item={d.item} simplified /> });
+                      if (itemDrawn(d.item)) transcriptRows.push({ key: d.id, kind: "feed", estimate: 64, node: <FeedLineView key={d.id} item={d.item} simplified /> });
                     } else if (d.kind === "quick") {
                       transcriptRows.push({ key: d.id, kind: "quick", estimate: 80, node: <QuickResultCard key={d.id} result={d.result} /> });
                     } else if (d.kind === "day") {

@@ -54,6 +54,22 @@ function estimateNewSegment(seg: Segment, collaborationRoles?: boolean): number 
 
 /** The transcript's flex gap (`gap-3.5` = 0.875rem = 14px). */
 export const TRANSCRIPT_ROW_GAP = 14;
+
+/** How long a row that lost its content, or has not drawn any yet, may go on without a height before it counts as empty
+ *  and gives its place up. A card swapped for one that is still loading has nothing for a moment. */
+const EMPTY_ROW_MS = 300;
+const UNDRAWN_ROW_MS = 1_000;
+
+/** The slot of a row of this height. An empty row takes the gap after it back too, so the rows around it stand one gap
+ *  apart, as if it were not there. */
+const slotOf = (height: number) => (height > 0 ? height : -TRANSCRIPT_ROW_GAP);
+
+/** Whether a row without a height still has something on its way: a picture, an opening fold, a part that says it is busy. */
+function stillArriving(row: HTMLElement): boolean {
+  if (row.querySelector('[aria-busy="true"]')) return true;
+  for (const image of row.querySelectorAll("img")) if (!image.complete) return true;
+  return row.getAnimations?.({ subtree: true }).some((animation) => animation.playState === "running") ?? false;
+}
 export interface VirtualRowSizeChange {
   el: HTMLElement;
   index: number;
@@ -170,6 +186,8 @@ export function VirtualTranscriptRows({
   const [pinVersion, setPinVersion] = useState(0);
   const lastHeightRef = useRef(new WeakMap<Element, number>());
   const measuredKeyRef = useRef(new WeakMap<Element, string>());
+  const emptyRowsRef = useRef(new WeakSet<Element>());
+  const emptyTimersRef = useRef(new Map<Element, ReturnType<typeof setTimeout>>());
   const observerRef = useRef<ResizeObserver | null>(null);
   const [scrollMargin, setScrollMargin] = useState(0);
   const virtualizerRef = useRef<ReturnType<typeof useVirtualizer<HTMLElement, HTMLDivElement>> | null>(null);
@@ -235,7 +253,7 @@ export function VirtualTranscriptRows({
     const row = rowsRef.current[index];
     if (!row) return 0;
     const cached = preview.get(row.key) ?? getMeasuredHeight(keysRef.current[index]!);
-    if (cached !== undefined) return cached;
+    if (cached !== undefined) return slotOf(cached);
     if (row.segment) {
       // Short chats and measured rows never need to rebuild a segment's work groups for an estimate.
       return Math.max(1, row.estimate ?? estimateSegmentHeight(row.segment.seg, row.segment.collaborationRoles));
@@ -295,10 +313,10 @@ export function VirtualTranscriptRows({
   }, [scroller, rows.length]);
 
   const applyRowHeight = useCallback((index: number, el: HTMLElement, height: number, key: string, report = true) => {
-    if (!(height > 0) || !Number.isFinite(height)) return;
     const row = rowsRef.current[index];
+    const slot = slotOf(height);
     const previousSlot = lastHeightRef.current.get(el);
-    lastHeightRef.current.set(el, height);
+    lastHeightRef.current.set(el, slot);
     measuredKeyRef.current.set(el, key);
     if (row) setMeasuredHeight(rowHeightKey(row, measurementRef.current), height);
     let was: number | undefined;
@@ -307,16 +325,52 @@ export function VirtualTranscriptRows({
       const current = virtualizerRef.current;
       if (current) current.getTotalSize();
       was = current?.measurementsCache[index]?.size;
-      if (was !== undefined && Math.abs(was - height) < 0.5) was = undefined;
-    } else if (Math.abs(previousSlot - height) >= 0.5) {
+      if (was !== undefined && Math.abs(was - slot) < 0.5) was = undefined;
+    } else if (Math.abs(previousSlot - slot) >= 0.5) {
       was = previousSlot;
     }
     // Update the virtualizer's slot cache first: ChatView's compensation reads unmounted rows' offsets
     // (`offsetOfLine`) for semantic anchors, and those must already include this row's new height. The virtualizer
     // reserves the new size while ChatView alone compensates for the change.
-    virtualizerRef.current?.resizeItem(index, height);
-    if (report && was !== undefined && !transfer?.active) onSizeRef.current?.({ el, index, lineId: row?.lineId, was, now: height });
+    virtualizerRef.current?.resizeItem(index, slot);
+    if (report && was !== undefined && !transfer?.active) onSizeRef.current?.({ el, index, lineId: row?.lineId, was, now: slot });
   }, [transfer]);
+
+  /** Takes a mounted row's size. One without a height gives up its place only when it stays so: a card that closed, not
+   *  one still loading. A row without a width either is not laid out (a hidden chat) and says nothing. */
+  const noteRowSize = useCallback((index: number, el: HTMLElement, size: { width: number; height: number }, key: string, report = true) => {
+    if (size.height > 0 && Number.isFinite(size.height)) {
+      emptyRowsRef.current.delete(el);
+      clearTimeout(emptyTimersRef.current.get(el));
+      emptyTimersRef.current.delete(el);
+      applyRowHeight(index, el, size.height, key, report);
+      return;
+    }
+    if (size.height !== 0 || !(size.width > 0)) return;
+    if (emptyRowsRef.current.has(el)) {
+      // still empty at another width or fold
+      if (measuredKeyRef.current.get(el) !== key) applyRowHeight(index, el, 0, key, report);
+      return;
+    }
+    if (emptyTimersRef.current.has(el)) return;
+    const wait = lastHeightRef.current.has(el) ? EMPTY_ROW_MS : UNDRAWN_ROW_MS;
+    const settle = () => {
+      emptyTimersRef.current.delete(el);
+      const now = el.isConnected ? el.getBoundingClientRect() : undefined;
+      if (!now || now.height > 0 || now.width === 0) return;
+      if (stillArriving(el)) {
+        emptyTimersRef.current.set(el, setTimeout(settle, wait));
+        return;
+      }
+      for (const [at, node] of elementsRef.current) {
+        if (node !== el) continue;
+        emptyRowsRef.current.add(el);
+        applyRowHeight(at, el, 0, itemKeyFor(rowsRef.current[at], keysRef.current[at]));
+        return;
+      }
+    };
+    emptyTimersRef.current.set(el, setTimeout(settle, wait));
+  }, [applyRowHeight]);
 
   const observeElement = useCallback((index: number, el: HTMLElement | null) => {
     const win = typeof window !== "undefined" ? window : undefined;
@@ -327,8 +381,9 @@ export function VirtualTranscriptRows({
           for (const [i, node] of elementsRef.current) {
             if (node !== target) continue;
             const key = itemKeyFor(rowsRef.current[i], keysRef.current[i]);
-            const height = entry.borderBoxSize?.[0]?.blockSize ?? entry.contentRect?.height ?? target.getBoundingClientRect().height;
-            applyRowHeight(i, target, height, key);
+            const box = entry.borderBoxSize?.[0];
+            const rect = box ? undefined : entry.contentRect ?? target.getBoundingClientRect();
+            noteRowSize(i, target, { width: box?.inlineSize ?? rect!.width, height: box?.blockSize ?? rect!.height }, key);
             break;
           }
         }
@@ -345,7 +400,7 @@ export function VirtualTranscriptRows({
       if (old) observerRef.current?.unobserve(old);
       elementsRef.current.delete(index);
     }
-  }, [applyRowHeight]);
+  }, [noteRowSize]);
 
   // Imperative bridge for ChatView navigation/reveal/anchor code.
   const controller = useMemo<VirtualTranscriptController>(() => {
@@ -443,8 +498,7 @@ export function VirtualTranscriptRows({
       if (!el.isConnected) continue;
       const key = itemKeyFor(rowsRef.current[index], keysRef.current[index]);
       if (measuredKeyRef.current.get(el) === key) continue;
-      const height = el.getBoundingClientRect().height;
-      if (height > 0) applyRowHeight(index, el, height, key, !shifted);
+      noteRowSize(index, el, el.getBoundingClientRect(), key, !shifted);
     }
     if (transfer?.active && scroller) {
       const slot = controller.offsetOfLine(transfer.line);
@@ -478,6 +532,8 @@ export function VirtualTranscriptRows({
     observerRef.current?.disconnect();
     observerRef.current = null;
     elementsRef.current.clear();
+    for (const timer of emptyTimersRef.current.values()) clearTimeout(timer);
+    emptyTimersRef.current.clear();
   }, []);
 
   if (!rows.length) return null;
