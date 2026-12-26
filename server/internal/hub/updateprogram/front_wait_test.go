@@ -16,6 +16,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/hubedge"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/update"
 )
 
 type frontLog struct {
@@ -42,7 +43,7 @@ func TestFrontWaitSaysWhatItWaitsForWithoutFlooding(t *testing.T) {
 			l.try("studio", "native_idle_proof_missing")
 			<-time.After(30 * time.Second)
 		}
-		if len(l.lines) != 3 || !strings.Contains(l.lines[0], "computer <studio> cannot confirm being idle (native_idle_proof_missing)") {
+		if len(l.lines) != 3 || !strings.Contains(l.lines[0], "computer <studio> does not confirm that it is idle: native_idle_proof_missing") {
 			t.Fatalf("three hours for one reason: %q", l.lines)
 		}
 		l.try("laptop", "device_offline")
@@ -112,8 +113,71 @@ func TestFrontWaitTakesTheEdgesOwnWords(t *testing.T) {
 	if v := l.View(); v.MachineID != "" || v.Machine != "" || v.Reason != "slot a did not answer idle check within 5s" {
 		t.Fatalf("the view says %+v", v)
 	}
-	if last := l.lines[len(l.lines)-1]; !strings.Contains(last, "the computers cannot confirm being idle (slot a did not answer") {
+	if last := l.lines[len(l.lines)-1]; !strings.Contains(last, "the idle check says: slot a did not answer") {
 		t.Fatalf("the log says %q", last)
+	}
+}
+
+// A failed upgrade check keeps the front process waiting too, and no computer is to blame.
+func TestFrontWaitForTheUpgradeCheckNamesNoComputer(t *testing.T) {
+	l := newFrontLog()
+	_ = l.Watch(func() error { return IdleRefusal("studio", "device_offline") })()
+	l.refused(hubedge.ErrNotReady)
+	if v := l.View(); v.MachineID != "" || v.Reason != frontNotReady || !strings.Contains(l.lines[0], "personad upgrade check") {
+		t.Fatalf("the view says %+v, the log %q", v, l.lines)
+	}
+}
+
+// After a restart of the hub the wait goes on, and its own check refuses before the edge is asked: that names the
+// computer too. What a check answered an update before is forgotten.
+func TestResumedWaitNamesTheComputer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		l := newFrontLog()
+		_ = l.Watch(func() error { return IdleRefusal("laptop", "device_offline") })() // an update that asked before
+		attempt := RefreshAttempt(t.Context(), true, "", "", "a", update.Build{}, nil,
+			l.Watch(func() error { return BusyRefusal([]BusyItem{{MachineID: "studio", Code: BusyConversationTurn}}) }), func() {},
+			func(context.Context, string) error { return nil })
+		ctx, stop := context.WithCancel(t.Context())
+		tries := 0
+		_ = WaitForRefresh(ctx, time.Second, true, func(context.Context) error { return nil },
+			func() (Confirmation, func(), bool) { return Confirmation{}, func() {}, true },
+			func(c Confirmation, _ bool) (bool, error) {
+				if tries++; tries == 1 { // the edge's own refusal: nothing was checked for this try
+					return true, hubedge.ErrBusy
+				}
+				stop()
+				return attempt(c, true)
+			}, l.FrontWait)
+		if len(l.lines) != 2 || strings.Contains(strings.Join(l.lines, ""), "laptop") || !strings.Contains(l.lines[1], "<studio>") {
+			t.Fatalf("the log says %q", l.lines)
+		}
+	})
+}
+
+type fakeSlot struct{ idle, release func() error }
+
+func (s *fakeSlot) SetIdle(f func() error)         { s.idle = f }
+func (s *fakeSlot) SetReleaseCheck(f func() error) { s.release = f }
+
+func TestWatchSlotRemembersBothChecks(t *testing.T) {
+	for _, which := range []string{"idle", "release"} {
+		l, slot := newFrontLog(), &fakeSlot{}
+		fail := func(reason string) func() error { return func() error { return IdleRefusal("studio", reason) } }
+		l.WatchSlot(slot, fail("idle"), fail("release"))
+		err := map[string]func() error{"idle": slot.idle, "release": slot.release}[which]()
+		l.refused(fmt.Errorf("%w: %s", hubedge.ErrBusy, err))
+		if v := l.View(); v.MachineID != "studio" || v.Reason != which {
+			t.Errorf("%s: %+v", which, v)
+		}
+	}
+}
+
+// The event goes to every app, whoever is signed in there; the wait is for the hub's owner.
+func TestUpdateEventLeavesTheFrontWaitOut(t *testing.T) {
+	l := newFrontLog()
+	l.try("studio", "device_offline")
+	if v := PublicUpdateView(StatusView{FrontProcessWait: l.View()}, i18n.En); v.FrontProcessWait != nil {
+		t.Fatalf("the event carries %+v", v.FrontProcessWait)
 	}
 }
 
@@ -148,6 +212,8 @@ func TestDoctorSaysWhatTheFrontProcessWaitsFor(t *testing.T) {
 			[]string{"Front process", "2026-12-26 09:30", "Studio", "Not responding to the idle check"}},
 		"no name":              {200, wait(`"machine_id":"m1","reason":"device_offline"`), []string{"m1", "Offline or reconnecting"}},
 		"work":                 {200, wait(`"machine_id":"m1","machine":"Studio","reason":"conversation_turn"`), []string{"Work in progress"}},
+		"an old Persona":       {200, wait(`"machine_id":"m1","machine":"Studio","reason":"native_idle_unsupported"`), []string{"Studio", "too old"}},
+		"the upgrade check":    {200, wait(`"reason":"upgrade_check_failed"`), []string{"personad upgrade check"}},
 		"no computer":          {200, wait(`"reason":"slot a did not answer"`), []string{"the computers", "Idle state could not be confirmed"}},
 		"nothing waits":        {200, `{"version":"v1"}`, nil},
 		"an older hub":         {404, `{"error":"x"}`, nil},
