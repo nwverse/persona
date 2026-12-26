@@ -37,8 +37,9 @@ export function getMeasuredHeight(key: string): number | undefined {
   return value;
 }
 
+/** 0 is a height too: that of a row found to draw nothing. */
 export function setMeasuredHeight(key: string, height: number): void {
-  if (!key || !Number.isFinite(height) || height <= 0) return;
+  if (!key || !Number.isFinite(height) || height < 0) return;
   // Keep fractional CSS pixels. Rounding each row accumulates a visible error on prepend.
   if (measured.has(key)) measured.delete(key);
   measured.set(key, height);
@@ -47,6 +48,11 @@ export function setMeasuredHeight(key: string, height: number): void {
     if (oldest === undefined) break;
     measured.delete(oldest);
   }
+}
+
+/** Forget the height under this key. */
+export function forgetMeasuredHeight(key: string): void {
+  measured.delete(key);
 }
 
 /** Tests: forget every measured height. */

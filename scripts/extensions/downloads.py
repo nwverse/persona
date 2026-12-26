@@ -21,10 +21,33 @@ MAX_ATTEMPTS = 6
 MAX_WORKERS = 2
 MIN_REQUEST_INTERVAL = 0.45
 MAX_RETRY_AFTER = 120.0
+UNAVAILABLE_PREFIX = "GitHub package downloads unavailable for "
 
 
 class NotPublic(ValueError):
     """Only an HTTP 404 on the anonymous package page; no other failure means the package is private."""
+
+
+def _transport_error_class(error):
+    if isinstance(error, urllib.error.URLError) and isinstance(error.reason, BaseException):
+        return f"{type(error).__name__}/{type(error.reason).__name__}"
+    return type(error).__name__
+
+
+def _failure_reason(extension_id, error):
+    message = str(error) or type(error).__name__
+    prefix = UNAVAILABLE_PREFIX + extension_id
+    if message.startswith(prefix):
+        tail = message[len(prefix):]
+        if not tail or tail[0] in (" ", ":"):
+            rest = tail.strip()
+            if rest.startswith("(") and rest.endswith(")"):
+                rest = rest[1:-1].strip()
+            elif rest.startswith(":"):
+                rest = rest[1:].strip()
+            if rest:
+                return rest
+    return message
 
 
 class DownloadParser(html.parser.HTMLParser):
@@ -148,10 +171,15 @@ def read_downloads(extension_id, pacer=None, sleeper=time.sleep):
                 return parse_downloads(data.decode("utf-8"))
         except urllib.error.HTTPError as error:
             if error.code == 404:
-                raise NotPublic("GitHub package downloads unavailable for " + extension_id +
-                                " (HTTP 404: the package is missing or not public)") from None
+                raise NotPublic(
+                    f"{UNAVAILABLE_PREFIX}{extension_id} "
+                    "(HTTP 404: package may be private or not yet public)"
+                ) from None
             if error.code not in (429, 500, 502, 503, 504) or attempt == MAX_ATTEMPTS - 1:
-                raise ValueError("GitHub package downloads unavailable for " + extension_id) from None
+                detail = f"HTTP {error.code}"
+                if error.code in (429, 500, 502, 503, 504) and attempt > 0:
+                    detail = f"{detail} after {attempt + 1} attempts"
+                raise ValueError(f"{UNAVAILABLE_PREFIX}{extension_id} ({detail})") from None
             delay = retry_delay(error, attempt)
             print(
                 f"downloads: retrying {extension_id} after HTTP {error.code} in {delay:.1f}s "
@@ -162,17 +190,21 @@ def read_downloads(extension_id, pacer=None, sleeper=time.sleep):
                 pacer.backoff(delay)
             else:
                 sleeper(delay)
-        except (urllib.error.URLError, TimeoutError, OSError):
+        except (urllib.error.URLError, TimeoutError, OSError) as error:
+            error_class = _transport_error_class(error)
             if attempt == MAX_ATTEMPTS - 1:
-                raise ValueError("GitHub package downloads unavailable for " + extension_id) from None
+                detail = f"transport error ({error_class})"
+                if attempt > 0:
+                    detail = f"{detail} after {attempt + 1} attempts"
+                raise ValueError(f"{UNAVAILABLE_PREFIX}{extension_id}: {detail}") from None
             delay = retry_delay(None, attempt)
             print(
-                f"downloads: retrying {extension_id} after transport error in {delay:.1f}s "
+                f"downloads: retrying {extension_id} after transport error ({error_class}) in {delay:.1f}s "
                 f"(attempt {attempt + 1}/{MAX_ATTEMPTS})",
                 file=sys.stderr,
             )
             sleeper(delay)
-    raise ValueError("GitHub package downloads unavailable for " + extension_id)
+    raise ValueError(UNAVAILABLE_PREFIX + extension_id)
 
 
 def snapshot(extension_ids, reader=read_downloads, first_release_ids=()):
@@ -184,6 +216,7 @@ def snapshot(extension_ids, reader=read_downloads, first_release_ids=()):
     ids = sorted(extension_ids)
     if len(set(ids)) != len(ids):
         raise ValueError("duplicate extension ids in downloads snapshot")
+    allowed_not_public = set(first_release_ids)
     if reader is read_downloads:
         pacer = Pacer(min_interval=MIN_REQUEST_INTERVAL)
         worker = lambda ext_id: read_downloads(ext_id, pacer=pacer)
@@ -192,18 +225,34 @@ def snapshot(extension_ids, reader=read_downloads, first_release_ids=()):
 
     def count(extension_id):
         try:
-            return worker(extension_id)
+            value = worker(extension_id)
         except NotPublic:
-            if extension_id not in first_release_ids:
+            if extension_id not in allowed_not_public:
                 raise
             return NotPublic
+        if type(value) is not int or value < 0:
+            raise ValueError("downloads must be nonnegative integers")
+        return value
 
+    results = {}
+    failures = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
-        results = dict(zip(ids, pool.map(count, ids)))
+        futures = {extension_id: pool.submit(count, extension_id) for extension_id in ids}
+        for extension_id in ids:
+            try:
+                results[extension_id] = futures[extension_id].result()
+            except ValueError as error:
+                failures.append((extension_id, error))
+    if len(failures) == 1:
+        raise failures[0][1]
+    if failures:
+        summary = "; ".join(
+            f"{extension_id} ({_failure_reason(extension_id, error)})"
+            for extension_id, error in failures
+        )
+        raise ValueError(f"{UNAVAILABLE_PREFIX}{len(failures)} extensions: {summary}") from None
     not_public = [extension_id for extension_id in ids if results[extension_id] is NotPublic]
     counts = {extension_id: value for extension_id, value in results.items() if value is not NotPublic}
-    if any(type(value) is not int or value < 0 for value in counts.values()):
-        raise ValueError("downloads must be nonnegative integers")
     timestamp = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
     return {"downloads_updated_at": timestamp, "downloads": counts, "not_public": not_public}
 
