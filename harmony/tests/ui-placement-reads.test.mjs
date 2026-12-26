@@ -44,12 +44,17 @@ test('first paint uses bundled defaults while the first read is pending', async 
   assert.deepEqual(current, response());
 });
 
-test('the negotiated view follows reads and receipts, and never leaks into a downgraded connection', async () => {
+test('the negotiated view follows reads, writes and post-write rereads, and never leaks into a downgraded connection', async () => {
   let current;
+  let serverRevision = layout.revision;
   const requests = [];
   const reads = new UIPlacementReads(value => { current = value; });
-  const get = async view => { requests.push(['GET', view]); return response(); };
-  const write = async (request, view) => { requests.push(['PATCH', view]); return response(owner, 'saved'); };
+  const get = async view => { requests.push(['GET', view]); return response(owner, serverRevision); };
+  const write = async (request, view) => {
+    requests.push(['PATCH', view]);
+    serverRevision = 'saved';
+    return response(owner, serverRevision);
+  };
   const target = { scope: 'harmony:compact', region_id: 'core/composer.actions', id: 'core/composer.model' };
   const set = { op: 'set_entry_variant', target, variant: 'compact' };
   await reads.connect(hello(owner, [presentation]), owner.hub_scope, get, write);
@@ -62,13 +67,17 @@ test('the negotiated view follows reads and receipts, and never leaks into a dow
   await reads.invalidate(event);
   await reads.connect(hello(), owner.hub_scope, unavailable, write);
   assert.ok(!current?.entryPresentation);
+  serverRevision = layout.revision;
   await reads.connect(hello(), owner.hub_scope, get, write);
   for (const operation of [set, { op: 'set_slot', target, slot: 'in-composer' },
     { op: 'clear_override', target, leaf: 'entry_variant' }, { op: 'clear_override', target, leaf: 'slot' }]) {
     assert.equal(await reads.patch({ ...patch(), operations: [...patch().operations, operation] }), false);
   }
   assert.ok(await reads.patch(patch()));
-  assert.deepEqual(requests, [['GET', presentation], ['PATCH', presentation], ['GET', presentation], ['GET', ''], ['PATCH', '']]);
+  assert.deepEqual(requests, [
+    ['GET', presentation], ['PATCH', presentation], ['GET', presentation], ['GET', presentation],
+    ['GET', ''], ['PATCH', ''], ['GET', ''],
+  ]);
 });
 
 test('older and unverified Hubs do not probe the route or reuse a snapshot', async () => {
@@ -169,10 +178,18 @@ test('a late completion after a Hub switch neither publishes nor populates the c
   assert.equal(current, undefined);
 });
 
-test('a pending PATCH leaves the last canonical layout visible and publishes only the matching new receipt', async () => {
-  let current, status, finishPatch, writes = 0, gets = 0;
+test('a pending PATCH keeps the last canonical layout, previews the receipt, and actively rereads authoritative state', async () => {
+  let current, status, finishPatch, finishReread, writes = 0, gets = 0;
   const reads = new UIPlacementReads(value => { current = value; }, value => { status = value; });
-  const get = async () => { gets++; return response(); };
+  const authoritative = {
+    layout: response(owner, 'committed').layout,
+    recommendation: { ...recommendation, digest: 'authoritative-digest' },
+  };
+  const get = async () => {
+    gets++;
+    if (gets === 1) return response();
+    return new Promise(resolve => { finishReread = resolve; });
+  };
   const write = request => {
     writes++;
     assert.deepEqual(request, patch());
@@ -191,10 +208,15 @@ test('a pending PATCH leaves the last canonical layout visible and publishes onl
   await reads.patch(patch());
   assert.equal(writes, 1);
   finishPatch({ layout: response(owner, 'committed').layout });
-  await saving;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(gets, 2, 'write success triggers an active reread even without any invalidation event');
+  assert.equal(current.layout.revision, 'committed', 'instant preview stays visible while the reread is in flight');
+  assert.equal(current.recommendation.digest, recommendation.digest, 'preview retains prior recommendation until GET settles');
+  assert.equal(await reads.patch(patch('committed')), false, 'concurrent writes stay blocked until the reread completes');
+  finishReread(authoritative);
+  assert.equal(await saving, true);
   assert.equal(status, 'ready');
-  assert.deepEqual(current, response(owner, 'committed'));
-  assert.equal(gets, 1, 'a complete receipt can update the projection directly');
+  assert.deepEqual(current, authoritative, 'authoritative GET replaces the preview');
 });
 
 test('409 and placement conflict codes reread once and require a fresh user action', async () => {
@@ -272,4 +294,191 @@ test('an invalidation during a write reads after settlement, and a receipt from 
   assert.deepEqual(current, response(otherHub));
   await reads.connect(hello(owner, []), owner.hub_scope, get, write);
   assert.equal(current.layout.revision, 'remote-after-save', 'late receipt must not poison the reconnect cache');
+});
+
+test('lost invalidation still converges via active reread with the same owner and view (public and private)', async () => {
+  let current;
+  const views = [];
+  const reads = new UIPlacementReads(value => { current = value; });
+  let serverRev = layout.revision;
+  let serverDigest = recommendation.digest;
+  await reads.connect(
+    hello(owner, [feature, presentation]),
+    owner.hub_scope,
+    async view => {
+      views.push(['GET', view]);
+      return {
+        layout: { ...layout, owner, revision: serverRev },
+        recommendation: { ...recommendation, digest: serverDigest },
+      };
+    },
+    async (_request, view) => {
+      views.push(['PATCH', view]);
+      serverRev = 'committed-no-notify';
+      serverDigest = 'fresh-digest';
+      // Receipt omits authoritative recommendation changes; no ui_placements_changed event is ever sent.
+      return { layout: { ...layout, owner, revision: serverRev } };
+    },
+  );
+  assert.equal(await reads.patch(patch()), true);
+  assert.equal(current.layout.revision, 'committed-no-notify');
+  assert.equal(current.recommendation.digest, 'fresh-digest');
+  assert.equal(current.entryPresentation, true);
+  assert.deepEqual(views, [['GET', presentation], ['PATCH', presentation], ['GET', presentation]]);
+
+  const privateOwner = { kind: 'assistant_private', hub_scope: owner.hub_scope, manager_id: 'assistant-b' };
+  const privateViews = [];
+  let privateCurrent;
+  let privateRev = 'priv-1';
+  const privateReads = new UIPlacementReads(value => { privateCurrent = value; });
+  await privateReads.connectOwner(
+    { owner: privateOwner, available: true, view: presentation },
+    async view => {
+      privateViews.push(['GET', view]);
+      return { layout: { ...layout, owner: privateOwner, revision: privateRev }, recommendation };
+    },
+    async (_request, view) => {
+      privateViews.push(['PATCH', view]);
+      privateRev = 'priv-2';
+      return { layout: { ...layout, owner: privateOwner, revision: privateRev } };
+    },
+  );
+  assert.equal(await privateReads.patch(patch('priv-1', privateOwner)), true);
+  assert.equal(privateCurrent.layout.revision, 'priv-2');
+  assert.deepEqual(privateViews, [['GET', ''], ['PATCH', ''], ['GET', '']]);
+});
+
+test('out-of-order invalidations and late reads during post-write reread keep newest canonical state', async () => {
+  const seen = [];
+  let current, status, gets = 0;
+  let resolveSecondGet, resolveThirdGet;
+  const reads = new UIPlacementReads(value => { current = value; if (value) seen.push(value.layout.revision); }, value => { status = value; });
+  const get = async () => {
+    gets++;
+    if (gets === 1) return response(owner, layout.revision);
+    if (gets === 2) return new Promise(resolve => { resolveSecondGet = resolve; });
+    if (gets === 3) return new Promise(resolve => { resolveThirdGet = resolve; });
+    return response(owner, 'delayed-check');
+  };
+  const write = async () => ({ layout: response(owner, 'local-preview').layout });
+  await reads.connect(hello(), owner.hub_scope, get, write);
+
+  const saving = reads.patch(patch());
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(gets, 2);
+  assert.equal(current.layout.revision, 'local-preview', 'preview stays visible while post-write GET is pending');
+
+  // An invalidation arrives while post-write GET #1 is in flight (out-of-order newer remote commit).
+  await reads.invalidate({ ...event, revision: 'newer-remote' });
+  resolveSecondGet(response(owner, 'stale-reread'));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(gets, 3, 'invalidation during reread queues a fresh authoritative GET');
+  assert.equal(current.layout.revision, 'local-preview', 'superseded GET does not flicker over the preview');
+
+  resolveThirdGet(response(owner, 'newest-authoritative'));
+  assert.equal(await saving, true);
+  assert.equal(status, 'ready');
+  assert.equal(current.layout.revision, 'newest-authoritative');
+  assert.equal(seen.includes('stale-reread'), false, 'superseded GET must never be published');
+
+  // A delayed out-of-order notification carrying an older revision still triggers a clean reread.
+  await reads.invalidate({ ...event, revision: layout.revision });
+  assert.equal(gets, 4);
+  assert.equal(current.layout.revision, 'delayed-check');
+});
+
+test('carrier bounce out-of-order GET after post-write reread cannot overwrite newer connection state', async () => {
+  let current, gets = 0;
+  let resolveStalePostWriteGet;
+  const reads = new UIPlacementReads(value => { current = value; });
+  const get = async () => {
+    gets++;
+    if (gets === 1) return response(owner, layout.revision);
+    if (gets === 2) return new Promise(resolve => { resolveStalePostWriteGet = resolve; });
+    return response(owner, 'reconnected-latest');
+  };
+  const write = async () => ({ layout: response(owner, 'preview-before-bounce').layout });
+  await reads.connect(hello(), owner.hub_scope, get, write);
+
+  const saving = reads.patch(patch());
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(gets, 2);
+  assert.equal(current.layout.revision, 'preview-before-bounce');
+
+  // Carrier drops and comes back before the old post-write GET resolves.
+  await reads.setCarrierAvailable(owner.manager_id, false);
+  await reads.setCarrierAvailable(owner.manager_id, true);
+  assert.equal(gets, 3);
+  assert.equal(current.layout.revision, 'reconnected-latest');
+
+  // The slow pre-bounce post-write GET resolves late and must be ignored, while the committed save stays reported saved.
+  resolveStalePostWriteGet(response(owner, 'stale-pre-bounce'));
+  assert.equal(await saving, true, 'valid receipt already confirmed the save');
+  assert.equal(current.layout.revision, 'reconnected-latest');
+
+  // Cache holds the reconnected authoritative snapshot, never the stale pre-bounce GET.
+  await reads.connect(hello(owner, []), owner.hub_scope, unavailable, write);
+  assert.equal(current.layout.revision, 'reconnected-latest');
+});
+
+test('disconnect, hub switch, and 503 during post-write reread never poison cache and fail closed', async () => {
+  // 1. disconnect() while post-write GET is in flight.
+  let current, status, resolveReread, gets = 0;
+  const reads = new UIPlacementReads(value => { current = value; }, value => { status = value; });
+  const get = async () => {
+    gets++;
+    if (gets === 1) return response(owner, 'initial-auth');
+    return new Promise(resolve => { resolveReread = resolve; });
+  };
+  const write = async () => ({ layout: response(owner, 'preview-rev').layout });
+  await reads.connect(hello(), owner.hub_scope, get, write);
+  const saving = reads.patch(patch('initial-auth'));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(current.layout.revision, 'preview-rev');
+  reads.disconnect();
+  assert.equal(status, 'offline');
+  resolveReread(response(owner, 'late-after-disconnect'));
+  assert.equal(await saving, true, 'a committed receipt reports saved even if the reread disconnects');
+  await reads.connect(hello(owner, []), owner.hub_scope, unavailable, write);
+  assert.equal(current.layout.revision, 'initial-auth', 'preview and late GET after disconnect never poison the cache');
+
+  // 2. Hub switch while post-write GET is in flight.
+  gets = 0;
+  await reads.connect(hello(), owner.hub_scope, get, write);
+  const savingSwitch = reads.patch(patch('initial-auth'));
+  await new Promise(resolve => setImmediate(resolve));
+  const otherHub = { ...owner, hub_scope: 'other-hub' };
+  await reads.connect(hello(otherHub), otherHub.hub_scope, async () => response(otherHub, 'other-hub-rev'));
+  resolveReread(response(owner, 'late-old-hub'));
+  assert.equal(await savingSwitch, true, 'valid receipt remains saved even after switching Hubs during reread');
+  assert.deepEqual(current, response(otherHub, 'other-hub-rev'));
+  await reads.connect(hello(owner, []), owner.hub_scope, unavailable, write);
+  assert.equal(current.layout.revision, 'initial-auth', 'old Hub cache remains untouched');
+
+  // 3. 503 during post-write GET reports saved (valid receipt), surfaces unavailable status, and blocks further writes until retry succeeds.
+  let rereadAttempts = 0;
+  let writeCount = 0;
+  const rereadReads = new UIPlacementReads(value => { current = value; }, value => { status = value; });
+  await rereadReads.connect(
+    hello(),
+    owner.hub_scope,
+    async () => {
+      rereadAttempts++;
+      if (rereadAttempts === 1) return response(owner, 'rev-1');
+      if (rereadAttempts === 2) return unavailable();
+      return response(owner, 'rev-2-recovered');
+    },
+    async () => {
+      writeCount++;
+      return { layout: response(owner, 'rev-2-preview').layout };
+    },
+  );
+  assert.equal(await rereadReads.patch(patch('rev-1')), true, 'valid receipt confirms the save even when the follow-up reread returns 503');
+  assert.equal(status, 'unavailable');
+  assert.equal(current.layout.revision, 'rev-2-preview', 'instant preview stays visible until authoritative reread succeeds');
+  assert.equal(await rereadReads.patch(patch('rev-2-preview')), false, 'further writes stay blocked until reread recovers');
+  assert.equal(writeCount, 1);
+  await rereadReads.retry();
+  assert.equal(status, 'ready');
+  assert.equal(current.layout.revision, 'rev-2-recovered');
 });

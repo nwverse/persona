@@ -175,9 +175,9 @@ func TuiMode(screenText string) string {
 	return ""
 }
 
-// DefaultManagedSettingsFiles returns the platform-default managed-settings.json
+// defaultManagedSettingsFiles returns the platform-default managed-settings.json
 // files an administrator's Claude Code policy may live in.
-func DefaultManagedSettingsFiles() []string {
+func defaultManagedSettingsFiles() []string {
 	files := []string{
 		"/etc/claude-code/managed-settings.json",
 		"/Library/Application Support/ClaudeCode/managed-settings.json",
@@ -188,9 +188,9 @@ func DefaultManagedSettingsFiles() []string {
 	return files
 }
 
-// DefaultManagedSettingsDirs returns the platform-default managed-settings.d
+// defaultManagedSettingsDirs returns the platform-default managed-settings.d
 // drop-in directory groups.
-func DefaultManagedSettingsDirs() [][]string {
+func defaultManagedSettingsDirs() [][]string {
 	return [][]string{
 		{"/Library/Application Support/ClaudeCode/managed-settings.d"},
 		{"/etc/claude-code/managed-settings.d"},
@@ -379,9 +379,9 @@ func SetClaudeProcessWindow(s *proto.Session, env map[string]string) {
 	}
 }
 
-// SettleDownstreamArchived marks a resting session archived in its downstream
+// settleDownstreamArchived marks a resting session archived in its downstream
 // harness as archived and idle, clearing pending question and fork markers.
-func SettleDownstreamArchived(s *proto.Session) {
+func settleDownstreamArchived(s *proto.Session) {
 	if s.Status == proto.StatusDone {
 		s.Status = proto.StatusIdle
 	}
@@ -395,8 +395,8 @@ func SettleDownstreamArchived(s *proto.Session) {
 	}
 }
 
-// Untitled fills a session's missing title from its first user prompt.
-func Untitled(s *proto.Session, m BgMetaView) {
+// untitled fills a session's missing title from its first user prompt.
+func untitled(s *proto.Session, m BgMetaView) {
 	if s.Title != "" || m == nil {
 		return
 	}

@@ -221,10 +221,33 @@ type RolePipelineReceipt struct {
 	SeatRole CollaborationRoleSlug `json:"seat_role,omitempty"`
 	// NotStarted: why the manager could not start the stage at all. Never read from a request.
 	NotStarted string `json:"-"`
+	// Supervisor: the task's supervising conversation, when it hands in the result instead of the stage's Agent. Never
+	// read from a request.
+	Supervisor RolePipelineSessionID `json:"-"`
 }
 
-// RolePipelineNoReadonlyAgent says that no Agent on the computer that enforces read-only could start the stage.
-const RolePipelineNoReadonlyAgent = "no_readonly_agent"
+// RolePipelineStageResult is what a task's supervisor hands in for a stage that did not start, or that was handed to it.
+type RolePipelineStageResult struct {
+	StageIndex int `json:"stage_index"`
+	// Round is the stage's round, 1 at first and one more after each rework: a result of an earlier round is refused.
+	Round   int    `json:"round"`
+	Verdict string `json:"verdict"`
+	// Reviewed says what the supervisor looked at. It is kept as the result's summary.
+	Reviewed    string   `json:"reviewed"`
+	Head        string   `json:"head,omitempty"`
+	ArtifactRef string   `json:"artifact_ref,omitempty"`
+	Findings    []string `json:"findings,omitempty"`
+}
+
+// Why a stage could not be started at all (RolePipelineAttempt.NotStarted).
+const (
+	// RolePipelineNoReadonlyAgent: no Agent on the computer that enforces read-only could start the stage.
+	RolePipelineNoReadonlyAgent = "no_readonly_agent"
+	// RolePipelineStartRefused: any other refusal before an Agent had the stage.
+	RolePipelineStartRefused = "start_refused"
+	// RolePipelineAgentNotTaken: an Agent is there, but failed its check after it started or did not get the message.
+	RolePipelineAgentNotTaken = "agent_not_taken"
+)
 
 // NoReadonlyAgentError is the refusal of read-only work that was tried on every Agent of its computer.
 type NoReadonlyAgentError struct {
@@ -248,9 +271,12 @@ type RolePipelineAttempt struct {
 	Findings        []string              `json:"findings,omitempty"`
 	Accepted        bool                  `json:"accepted"`
 	Reason          string                `json:"reason,omitempty"`
-	// NotStarted: why the manager could not start the stage at all (RolePipelineNoReadonlyAgent), on a blocked one.
-	NotStarted string    `json:"not_started,omitempty"`
-	At         time.Time `json:"at"`
+	// NotStarted: why the manager could not start the stage at all (RolePipelineNoReadonlyAgent, RolePipelineStartRefused,
+	// RolePipelineAgentNotTaken), on a blocked one.
+	NotStarted string `json:"not_started,omitempty"`
+	// Supervisor: the supervising conversation that handed in this result; empty when the stage's own Agent did.
+	Supervisor RolePipelineSessionID `json:"supervisor,omitempty"`
+	At         time.Time             `json:"at"`
 }
 
 // RolePipelineRework is one bounded round back to a prior stage, carrying the review's findings and the evidence

@@ -31,6 +31,7 @@ const owners: readonly [tab: Tab, route: SettingsV2Route, anchors: readonly stri
     // relay-replies was retired into the unified default background fold (#35466); old deep links still resolve via
     // compat-routes, but it is no longer a current searchable anchor.
     "recent-task-chats", "next-suggestions", "dashboards", "start-requested", "workspace-preference", "workspace-cleanup-retention", "workspace-naming", "task-trust", "task-attention",
+    "reply-wake-default",
     "agents", "wait-until", "inbox-todo-forward", "advanced-automation", "main-supervises", "auto-supervision-mode", "supervision-triage",
     "supervision-digest", "delivery-gate", "orchestration-policy", "prompt-runtime-slim", "prompt-context-dedup", "prompt-worker-slim", "schedule-conclusion-relay", "schedule-launcher-fallback",
     "claude-interactive", "main-auto-rotate", "auto-fresh-segment", "triage", "triage-decide",
@@ -73,10 +74,9 @@ const owners: readonly [tab: Tab, route: SettingsV2Route, anchors: readonly stri
     "shortcuts-all", "shortcuts-terminal", ...[...SHORTCUTS, ...LOCAL_SHORTCUTS].map((shortcut) => `shortcut-${shortcut.id}`),
   ]],
   ["labs", { category: "labs" }, [
-    "labs", "health-workspace-lab", "verify-drawer-lab", "review-report-lab", "readable-work-rows-lab", "session-insights-lab",
+    "labs", "verify-drawer-lab", "review-report-lab", "readable-work-rows-lab", "session-insights-lab",
     "meeting-auto-join-lab",
     "online-meetings-lab",
-    "health-dashboard-lab",
     "task-detail-tabs-lab",
     "collaboration-workspace-lab",
     "configuration-assistant-main-context-menu-main_context_menu",

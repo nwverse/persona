@@ -762,6 +762,14 @@ struct ChatView: View {
         // the terminal): the cover goes, and the page showing again takes the bar away (`VoiceCalls.returnTo`).
         .onChange(of: model.voice?.isReturning(to: key) ?? false) { _, back in if back { closeCovers() } }
         .onChange(of: status) { _, st in if !st.isActive { Task { await loadGit() } } }
+        .onChange(of: activeTimelinePolicy?.fingerprint ?? "") { _, _ in
+            guard style == .assistant, !backgroundActivity, store.loadedOnce else { return }
+            let reloadKey = shownKey
+            Task { await model.reload(reloadKey) }
+            if activeTimelinePolicy != nil {
+                TasksStore.shared.refreshTimelineMeta(reloadKey.sessionID, api: model.api(reloadKey.group))
+            }
+        }
         .stackSegment()
     }
 
@@ -926,6 +934,9 @@ struct ChatView: View {
         .environment(\.jumpToCardLine, actions.jumpToCardLine)
         #if os(iOS)
         .environment(\.starredChat, starredChatContext)
+        .modifier(ReactionHost(hub: model.link(shownKey.group), key: shownKey, manager: feedManager,
+                               history: store.history, enabled: style == .assistant && viewing == nil &&
+                                   !backgroundActivity && !editBranches.viewingHistory && editBranches.activeEdit == nil))
         #endif
         #if os(iOS)
         .tabActiveTask(id: directionLinkRequest) {
@@ -1203,7 +1214,10 @@ struct ChatView: View {
                                        engineHistoryKey: engineHistoryKey, engineHistoryVersion: engineHistoryVersion,
                                        askedModel: askedModel, replyModelAgent: replyModelAgent,
                                        activeModelFallback: activeModelFallback,
-                                       backgroundFolds: backgroundFoldStateStem, activePending: activePendingStem)
+                                       backgroundFolds: backgroundFoldStateStem, activePending: activePendingStem,
+                                       timelinePolicyFingerprint: activeTimelinePolicy?.fingerprint ?? "",
+                                       timelineEntriesVersion: store.timelineEntriesVersion,
+                                       feedTimelineEntriesVersion: TasksStore.shared.timelineEntriesVersion(for: shownKey.sessionID))
         let scope = readingScope
         if scratch.linesKey == key, scratch.reading.scope == scope { return scratch.lines }
         var blocks = store.blocks
@@ -1217,6 +1231,8 @@ struct ChatView: View {
         builder.collaborationRoles = key.collaborationRoles
         builder.backgroundFoldStates = store.backgroundFoldStates
         builder.activePending = pendingBackgroundFold
+        builder.timelinePolicy = activeTimelinePolicy
+        builder.timelineEntries = store.timelineEntries
         var seen = model.childIndex.seen
         builder.childPlaces = ChildSessions.places(kids, seen: &seen)
         model.childIndex.seen = seen
@@ -1290,9 +1306,12 @@ struct ChatView: View {
                 // of hiding them as though a full task card still rendered them (#3711).
                 lines = ChatLines.mergeFeed(lines, feed, earliest: feedEarliest, compactBackgroundSources: key.compactBackgroundSources)
                 lines = ChatLines.daySections(ChatLines.quickResults(lines))
-                if foldsBackground {
-                    lines = ChatLines.groupBackgroundActivity(lines, enabled: true, open: openSupervision,
-                                                              openAll: Self.debugOpenSupervision)
+                if foldsBackground || activeTimelinePolicy != nil {
+                    lines = ChatLines.groupBackgroundActivity(lines, enabled: foldsBackground || activeTimelinePolicy != nil,
+                                                              open: openSupervision,
+                                                              openAll: Self.debugOpenSupervision,
+                                                              timelinePolicy: activeTimelinePolicy,
+                                                              timelineEntries: store.timelineEntries + TasksStore.shared.timelineEntries(for: shownKey.sessionID))
                 }
             }
         }
@@ -1333,6 +1352,13 @@ struct ChatView: View {
         ChatLines.foldsBackground(assistant: style == .assistant, conversation: shownKey.sessionID,
                                   main: model.assistantMain?.sessionID, on: model.backgroundFolded(for: shownKey.group),
                                   leaders: Set(model.assistantLeaders))
+    }
+
+    /// Read-only timeline policy when contract §2.3 gates pass; nil outside main/leader chats, in Background Activity
+    /// drawer, or when viewing branch history so existing logic remains untouched.
+    private var activeTimelinePolicy: UIPlacementTimelinePolicy? {
+        guard !backgroundActivity, style == .assistant, !editBranches.viewingHistory else { return nil }
+        return model.timelineFoldPolicy(for: shownKey)
     }
 
     private var latestReplyNeedsAttention: Bool {
@@ -2031,9 +2057,7 @@ struct ChatView: View {
             CollaborationRoleLine(collaboration: collaboration, parent: shownKey, pinKey: line.id)
         case .row(let r):
             if let activity = line.supervisionActivity {
-                SupervisionActivityCard(activity: activity, parent: shownKey, pinKey: "source-" + line.id)
-                    .messageActionBar(id: activity.item.id, text: activity.rawText, isUser: false, date: activity.item.ts,
-                                      from: MessageSource(kind: "supervision").displayLabel, starItem: activity.item)
+                SupervisionActivityMessage(activity: activity, parent: shownKey, pinKey: "source-" + line.id)
             } else if r.errorCandidate != nil, let card = turnErrorCard(line, raw: r.errorCandidate?.text) {
                 card
             } else if minimalReplies, r.isAnswer {
@@ -3612,14 +3636,17 @@ struct ChatView: View {
             guard store.hasMore, let first = store.items.first(where: { $0.seq > (store.clearFloorSeq ?? -1) }) else { break }
             store.isLoadingOlder = true
             do {
+                let foldQuery = model.historyFoldQuery(for: key)
                 let page = try await api.items(key, beforeSeq: first.seq, turns: ChatUserNavigation.initialCount,
-                                               foldBackground: model.requestsBackgroundFolds(key))
+                                               foldBackground: foldQuery.foldBackground,
+                                               timelineMeta: foldQuery.timelineMeta, foldClasses: foldQuery.foldClasses)
                 store.isLoadingOlder = false
                 guard jumpRun.generation == generation, !Task.isCancelled, shownKey == key, store.history == history,
                       model.api(key.group)?.config == api.config,
                       page.history == nil || page.history == history else { return }
                 guard let earlier = page.items.first, earlier.seq < first.seq else { break }
                 store.prepend(page.items, hasMore: page.hasMore)
+                store.recordTimelineEntries(page.timelineEntries)
                 loadedOlder = true
             } catch {
                 store.isLoadingOlder = false
@@ -7207,16 +7234,7 @@ struct ChatView: View {
             withAnimation(Theme.Motion.reduced ? nil : Theme.Motion.state) { model.composerContexts[key] = quotes }
             model.composerFocus = key // ready to type the reply, as in Telegram
         }
-        // A message that led with comments puts them back over the box as cards, the words in it (iOS; the web does the same).
-        let putIntoComposer: (String) -> Void = { [model, key] text in
-            if let split = MessageComments.inBubble(text) {
-                model.composerComments[key] = split.comments
-                model.drafts[key] = [split.quote.map { $0.components(separatedBy: "\n").map { "> " + $0 }.joined(separator: "\n") }, split.rest]
-                    .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n\n")
-            } else {
-                model.drafts[key] = text
-            }
-        }
+        let putIntoComposer: (String) -> Void = { [model, key] in model.putIntoComposer(key, $0) }
         menu.edit = putIntoComposer
         menu.viewingHistory = { [editBranches, model, key] in editBranches.viewingHistory || model.latest(key)?.unlisted == true }
         let eligibility: (Item, [Item], ChatStore) -> RewindEditEligibility = { [model, key] item, items, chatStore in
@@ -7491,7 +7509,8 @@ struct ChatView: View {
         let drafts = pickedDrafts(questions: pick.include)
         guard !drafts.isEmpty else { return }
         menu.forwarding = ForwardDraft(pieces: drafts.flatMap(\.pieces), loadImage: drafts[0].loadImage,
-                                       share: drafts.count == 1 ? drafts[0].share : nil)
+                                       // A picked row has only the start of a message the page cut: no card of that.
+                                       share: drafts.count == 1 && drafts[0].pieces.allSatisfy { $0.full == nil } ? drafts[0].share : nil)
     }
 
     /// Copy (#9468): the picked messages (and their questions) as text, each its whole, who wrote it over it; then
@@ -10221,6 +10240,8 @@ struct ChatLine: Identifiable {
     var backgroundSummary: String?
     /// Full-fold category of a collapsed background round (`ChatLines.backgroundCategory`), used by the unified group.
     var backgroundCategory: BackgroundFoldCategory?
+    /// Authoritative timeline class resolved from `timeline_entries`, used for `same_class` grouping without lossy category mapping.
+    var timelineClass: TimelineEntryClass?
     /// The server background fold this child line was expanded from, so inner work folds stay in session memory.
     var backgroundFoldParentID: String?
     var supervisionActivity: SupervisionActivity?
@@ -11715,6 +11736,9 @@ final class ChatScratch {
         var activeModelFallback: ModelRefusal? = nil
         var backgroundFolds: String = ""
         var activePending: String = ""
+        var timelinePolicyFingerprint: String = ""
+        var timelineEntriesVersion: Int = 0
+        var feedTimelineEntriesVersion: Int = 0
     }
     #if canImport(PersonaAgentSwitch)
     /// Next oldest `engine_history` window to load on scroll-up (`EngineTimeline.next`), kept unobserved in scratch.

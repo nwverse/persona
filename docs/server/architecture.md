@@ -2301,13 +2301,15 @@ freezes and the rolling-upgrade gates — is recorded in
   contribution's replay mode, and gets the sentences back (#8485, `docs/extensions/extensions.md` "Transcription for
   extensions"); with it, the job dial that a meeting's passes (through the recording module's host) and dictation use
   too. `extension_transcribe.go`, `meeting_transcribe_ext.go` and `meeting_transcribe_job.go` moved with the codemod
-  (`server/scripts/assistant_extract/exttranscribe.map` has the replay command and the hand edits). It holds no state:
+  (`server/scripts/assistant_extract/exttranscribe.map` has the replay command and the hand edits). `Ready`
+  (`readiness.go`) says whether transcription can be used now, for a meeting and for dictation; the `Service` keeps it as
+  `transcriptionReady`. The component itself holds no state:
   the jobs running now stay the `Service`'s `extTr`, which its `Host` hands over, and the `Service`'s `extTr` and
   `trans` keep their names with the component's `Jobs` and `Transcribers` types, so the `Service` gains no field. The
   root makes it at each use through `s.extTranscribe()` (`extensions.go`), and `kernel/assembly` supplies its `Host`
   over `platform.Base`. The `Host` asks in its own words: the jobs, the
   contributions, and the contribution a job dials now (the meetings' choice's reference, so `Settings` stays out of
-  it). The info probe's timeout is handed to `New` from `meeting_transcription_settings.go`, and the strict params
+  it). The info probe's timeout is `InfoTimeout`, which the root hands to `New`, and the strict params
   decode is a copy of `conversations_rpc.go`'s in `shared.go`. `bus.go` reaches `Request` through the
   `transcriptionRequest` entry in `extensions.go`; `recording_host.go` and the dictation socket's Host (`sockets.go`)
   dial through the component directly. archguard's bus guard reads the

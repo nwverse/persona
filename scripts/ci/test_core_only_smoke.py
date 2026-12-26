@@ -53,16 +53,26 @@ class CoreOnlySmokeDiscoveryTests(unittest.TestCase):
                 "computer-use",
                 "engines-extra",
                 "github",
-                "health",
                 "imessage",
                 "lark",
                 "mail",
+                "message-reactions",
                 "office",
                 "phone-extra",
-                "recording",
                 "screen-share",
                 "voice",
                 "volc",
+            },
+        )
+        self.assertEqual(
+            set(smoke.opt_in_ids()),
+            {
+                "execution-pools",
+                "external-review",
+                "health",
+                "personal-todos",
+                "recording",
+                "task-workspace",
             },
         )
 
@@ -96,6 +106,10 @@ class CoreOnlySmokeDiscoveryTests(unittest.TestCase):
         self.assertIn("imessage", compiled)
         self.assertIn("volc", compiled)
 
+    def test_module_e2e_health_reflects_retired_builtin_module(self):
+        self.assertEqual(module_e2e.SERVER["health"], {})
+        self.assertNotIn("health", module_e2e.WEB)
+
     def test_standard_modules_rejects_unparsed_register_standard_call(self):
         with tempfile.TemporaryDirectory() as work:
             server = Path(work)
@@ -108,6 +122,40 @@ class CoreOnlySmokeDiscoveryTests(unittest.TestCase):
             )
             with self.assertRaises(smoke.Failed):
                 smoke.module_extensions(server)
+
+    def test_opt_in_ids_combines_modapi_and_settings_and_rejects_unresolvable_entries(self):
+        with tempfile.TemporaryDirectory() as work:
+            server = Path(work)
+            (server / "internal/modapi").mkdir(parents=True)
+            (server / "internal/assistant/settings").mkdir(parents=True)
+            (server / "internal/modules/all").mkdir(parents=True)
+            (server / "internal/modapi/modapi.go").write_text(
+                'package modapi\nfunc OptInModules() []string { return []string{"health"} }\n',
+                encoding="utf-8",
+            )
+            (server / "internal/modules/all/externalreview.go").write_text(
+                "//go:build !persona_without_external_review && !persona_core_only\n"
+                "package all\nfunc init() { modules = append(modules, externalReviewMetadata{}) }\n",
+                encoding="utf-8",
+            )
+            (server / "internal/assistant/settings/module_switch.go").write_text(
+                'package settings\nconst (\n\tweeklyAlias = "weekly-review"\n\texternalReviewID = "external-review"\n)\n'
+                "func ModuleOptIns(extra []string) []string {\n"
+                "\tout := append([]string{weeklyAlias, externalReviewID}, modapi.OptInModules()...)\n"
+                "\treturn out\n}\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(smoke.opt_in_ids(server), ["external-review", "health"])
+
+            (server / "internal/assistant/settings/module_switch.go").write_text(
+                "package settings\n"
+                "func ModuleOptIns(extra []string) []string {\n"
+                "\tout := append([]string{unknownHelper()}, modapi.OptInModules()...)\n"
+                "\treturn out\n}\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(smoke.Failed):
+                smoke.opt_in_ids(server)
 
 
 if __name__ == "__main__":

@@ -226,7 +226,7 @@ func ReadOrcaInput(text string) (proto.Item, bool) {
 		if line.kept != "" {
 			return proto.Item{Text: line.kept, Source: orcaNotice()}, true
 		}
-		return proto.Item{}, true
+		return proto.Item{From: line.from, Source: line.source}, true
 	}
 	in := line.said[0].orcaInput
 	for _, next := range line.said[1:] {
@@ -286,8 +286,10 @@ func orcaMarkerLine(line string) bool {
 
 // orcaLine is a user line of an Orca chat taken apart.
 type orcaLine struct {
-	kept string     // context with no end mark, as written, up to the next thing Orca marks
-	said []orcaSaid // the messages in order; none when the line held only context
+	kept   string               // context with no end mark, as written, up to the next thing Orca marks
+	said   []orcaSaid           // the messages in order; none when the line held only context or an empty-body envelope
+	from   string               // writer named by an empty-body envelope (e.g. a picture-only message)
+	source *proto.MessageSource // source named by an empty-body envelope
 }
 
 // orcaSaid is one message of a line. typed: the owner's words as typed in Orca, a prompt like any other, which may
@@ -681,8 +683,17 @@ func readOrcaLine(text string) (orcaLine, bool) {
 	case ok:
 		if from.Source != nil && len(line.said) == 1 && line.said[0].Source == nil && line.said[0].From == "" {
 			line = orcaSays(orcaInput{Text: line.said[0].Text, Source: from.Source})
+		} else if from.Source != nil && len(line.said) == 0 {
+			line.from, line.source = "", from.Source
+		} else if from.From != "" && len(line.said) == 0 && line.from == "" && line.source == nil {
+			line.from = from.From
 		}
 	case s == "":
+		if from.Source != nil {
+			line.source = from.Source
+		} else if from.From != "" {
+			line.from = from.From
+		}
 	case orcaMarks(s) || read && (strings.HasPrefix(s, "[Orca") || strings.HasPrefix(s, "Only [Orca") || strings.HasPrefix(s, "<<<")):
 		return orcaWhole(whole, from), true // a mark that does not read: whose words follow is not known
 	case !read:
@@ -978,7 +989,7 @@ func orcaChat(chat []string, after string) (orcaLine, bool) {
 		words = other // nothing but a file: its line is all there is to show
 	}
 	if len(words) == 0 {
-		return orcaLine{}, true
+		return orcaLine{from: orcaWriter(chat[1], chat[2])}, true
 	}
 	return orcaSays(orcaInput{Text: strings.Join(words, "\n\n"), From: orcaWriter(chat[1], chat[2])}), true
 }
@@ -1042,6 +1053,16 @@ func orcaMails(s string) (orcaLine, bool) {
 		}
 		if in := orcaMail(s[at:rules[i].start]); in.Text != "" {
 			out.said = append(out.said, orcaSaid{orcaInput: in})
+		} else if in.Source != nil && out.from == "" && out.source == nil {
+			out.source = in.Source
+		} else if in.From != "" {
+			if out.source != nil {
+				out.source, out.from = nil, in.From
+			} else if out.from == "" {
+				out.from = in.From
+			} else if out.from != in.From {
+				out.from = FromSession
+			}
 		}
 		if at = rules[i].end; orcaMailEnd(strings.TrimLeft(s[at:], "\n")) {
 			return out, true

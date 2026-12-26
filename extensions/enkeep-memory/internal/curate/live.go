@@ -122,6 +122,29 @@ func (l *Live) Snapshot() *Snapshot {
 	return l.snap
 }
 
+// ProfileForSnapshot keeps a published or persisted summary in its original
+// language for in-flight readers. After a language change, rebuild once from
+// the same immutable projection without waiting for a store lock or model.
+func (c *Curator) ProfileForSnapshot(s *Snapshot) *profile.Summary {
+	// An untagged empty summary explicitly suppresses profile entries in a
+	// time-sliced export. It has no localized projection to rebuild.
+	if s.Profile == nil || (s.Profile.Lang == "" && s.Profile.SourceCount == 0) {
+		return s.Profile
+	}
+	lang := c.language()
+	if s.Profile.Lang == lang {
+		return s.Profile
+	}
+	next := *s
+	next.Profile = profile.BuildWith(s.State, c.ProfileInput, c.now(), lang)
+	c.Live.mu.Lock()
+	if c.Live.snap == s {
+		c.Live.snap = &next
+	}
+	c.Live.mu.Unlock()
+	return next.Profile
+}
+
 // SetReadRefused records the latest non-zero read-refused skip count for pass ("daily" or "fast").
 // A later round with 0 skips does not overwrite a previously recorded non-zero count in status views.
 func (l *Live) SetReadRefused(pass, day string, skipped int) {

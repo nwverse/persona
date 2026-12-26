@@ -6,6 +6,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/identity"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/larkgate"
 	"github.com/nwverse/persona/server/internal/node/secgate/inboxpolicy"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -285,16 +286,16 @@ var (
 // before configured allows, bypass-safe bot send/reply, and phone confirmation: none of those is an Inbox confirmation.
 func inboxLarkOutbound(cfg proto.AssistantLark, v larkVerdict, command string) bool {
 	for _, c := range v.Calls {
-		if !larkCallRead(cfg.Gates, c) {
+		if !larkgate.LarkCallRead(cfg.Gates, c) {
 			return true
 		}
 	}
 	if v.CliWrite || v.Unknown {
 		return true
 	}
-	if _, write := gateWrite(cfg.Gates, command); write {
+	if _, write := larkgate.GateWrite(cfg.Gates, command); write {
 		return true
 	}
 	// A command substitution or unparsed fragment associated with a gated call cannot be shown to be read-only.
-	return (v.Unsure || v.Unparsed) && (len(v.Calls) > 0 || larkCLIRe.MatchString(command))
+	return (v.Unsure || v.Unparsed) && (len(v.Calls) > 0 || larkgate.LarkCLIRe.MatchString(command))
 }

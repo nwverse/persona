@@ -4,17 +4,19 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/modapi"
+	"github.com/nwverse/persona/server/internal/modules/task-workspace/okr"
 	"github.com/nwverse/persona/server/internal/modules/task-workspace/okr/okrwire"
 )
 
 // Manual collection admission lives in the okr_state collection so its
 // compare-and-swap revisions and the ledger batch share the same store. The
-// prefixes are scoped to one direction tenure; request ids are opaque and
-// never select a task, script or destination.
+// prefixes are scoped to one direction storage scope; request ids are opaque
+// and never select a task, script or destination.
 const (
 	okrManualPrefix     = "m/"
 	okrManualIDMaxLen   = 128
@@ -30,29 +32,6 @@ type manualCollectionRequest struct {
 	Reason      string    `json:"reason,omitempty"`
 	UpdatedAt   time.Time `json:"updated_at"`
 }
-
-// okrCollectorDirectory is the canonical node directory the reviewed program
-// runs in. It always exists on a POSIX node; the program itself decides what
-// collector input to read and never inherits the hub environment.
-const okrCollectorDirectory = "/"
-
-// okrCollectorBinary is the trusted, node-local report producer. The module
-// fixes this contract; the owner reviews the exact scope through the approval
-// card. A missing producer exits non-zero and therefore never commits a
-// measurement.
-const okrCollectorBinary = "/usr/local/lib/persona/okr-collector"
-
-// okrCollectorSource is the immutable reviewed program. It execs the trusted
-// collector with the binding's cycle context and requires its json_v1 report
-// on stdout. No model, network or hub credential is involved.
-const okrCollectorSource = `#!/bin/sh
-set -eu
-if [ ! -x "` + okrCollectorBinary + `" ]; then
-	echo "okr collector is not installed on this node" >&2
-	exit 127
-fi
-exec "` + okrCollectorBinary + `" "$@"
-`
 
 func okrManualKey(direction, tenure, requestID string) string {
 	return okrManualPrefix + okrIDHash(direction) + "/" + okrIDHash(tenure) + "/" + okrIDHash(requestID)
@@ -79,29 +58,63 @@ func validManualRequestID(id string) bool {
 	return true
 }
 
-// okrCollectorSpec is the fixed reviewed scope for every binding. The pinned
-// machine is resolved by the manager from its configured executor; the module
-// cannot name another destination.
-func okrCollectorSpec() modapi.CollectorSpec {
+// okrCollectorSpecFor builds the owned-schedule CollectorSpec from one drafted
+// MeasurementDefinition and its canonical rendered Manifest text. The owner
+// card shows the complete Manifest and complete script source, and pins script,
+// manifest, cadence and triggers into one immutable approval digest.
+func okrCollectorSpecFor(def okrwire.MeasurementDefinition, manifest string) modapi.CollectorSpec {
 	return modapi.CollectorSpec{
-		AllowManual: true,
-		// The owner review card shows this single event source and binds it to
-		// the immutable grant; manual approval alone never implies it.
-		EventSource: mergeCollectionEvent,
-		Directory:   okrCollectorDirectory,
+		MachineID:    modapi.MachineID(def.Script.MachineID),
+		Directory:    def.Script.Directory,
+		EveryMinutes: int(def.ExpectedCadence / time.Minute),
+		Manifest:     manifest,
+		AllowManual:  true,
+		EventSource:  mergeCollectionEvent,
 		Program: modapi.ScheduledScript{
-			Interpreter:    "/bin/sh",
-			Source:         okrCollectorSource,
-			Directory:      okrCollectorDirectory,
-			TimeoutSeconds: 120,
+			Interpreter:    def.Script.Interpreter,
+			Source:         def.Script.Source,
+			Args:           slices.Clone(def.Script.Args),
+			Directory:      def.Script.Directory,
+			TimeoutSeconds: def.Script.TimeoutSeconds,
 			Output:         modapi.ScriptJSON,
 		},
 	}
 }
 
-// authorizeCollection presents the owner card for the fixed collector scope
-// on the bound task. Collection permission and the live tenure are required
-// first; a live consumer alone never grants script execution.
+// resolveCollectionScope checks that the direction currently exists, has not
+// ended, and has a live lead seat, then resolves the direction's authoritative
+// storage scope using the same resolveTenure rule as the default board. An
+// explicit tenure that matches neither the live manager tenure nor the resolved
+// storage scope is rejected fail-closed.
+func (s *okrStore) resolveCollectionScope(ctx context.Context, direction, requestedTenure string) (string, error) {
+	if direction == "" {
+		return "", okrInvalidf("direction id is required")
+	}
+	if s.directions == nil {
+		return "", errOKRForbidden
+	}
+	dir, err := s.directions.Direction(ctx, modapi.WorkspaceDirectionID(direction))
+	if err != nil {
+		return "", err
+	}
+	if string(dir.ID) != direction || !dir.EndedAt.IsZero() || dir.TenureID == "" {
+		return "", errOKRForbidden
+	}
+	scopeTenure, err := s.resolveTenure(ctx, direction, "")
+	if err != nil {
+		return "", err
+	}
+	requested := strings.TrimSpace(requestedTenure)
+	if requested != "" && requested != string(dir.TenureID) && requested != scopeTenure {
+		return "", errOKRForbidden
+	}
+	return scopeTenure, nil
+}
+
+// authorizeCollection presents the owner card for the active cycle's drafted
+// measurement definition on the direction's owned task. Collection permission,
+// a live active direction, an active cycle and a valid measurement definition
+// are required first.
 func (s *okrStore) authorizeCollection(ctx context.Context, direction, requestedTenure string) (okrwire.CollectionBindingView, error) {
 	if err := s.ready(); err != nil {
 		return okrwire.CollectionBindingView{}, err
@@ -109,29 +122,53 @@ func (s *okrStore) authorizeCollection(ctx context.Context, direction, requested
 	if s.owned == nil {
 		return okrwire.CollectionBindingView{}, modapi.ErrScheduleUnavailable
 	}
-	tenure, err := s.resolveTenure(ctx, direction, requestedTenure)
+	scopeTenure, err := s.resolveCollectionScope(ctx, direction, requestedTenure)
 	if err != nil {
 		return okrwire.CollectionBindingView{}, err
 	}
-	if _, _, err := s.admitCollectionWithCycle(ctx, direction, tenure); err != nil {
-		return okrwire.CollectionBindingView{}, err
-	}
-	key := collectionKey(direction, tenure)
-	if _, err := s.owned.AuthorizeCollector(ctx, key, okrCollectorSpec()); err != nil {
-		return okrwire.CollectionBindingView{}, err
-	}
-	// Fix the reviewed source contract and the cycle population manifest into
-	// the binding only after the owner approves the collector scope.
-	ticket, view, err := s.admitCollectionWithCycle(ctx, direction, tenure)
+	_, view, err := s.admitCollectionWithCycle(ctx, direction, scopeTenure)
 	if err != nil {
 		return okrwire.CollectionBindingView{}, err
 	}
-	if err := s.stampCollectionProof(ctx, ticket.binding, view); err != nil {
+	if view.snapshot.Measurement == nil {
+		return okrwire.CollectionBindingView{}, okrInvalidf("active cycle %q has no drafted measurement definition", view.cycle)
+	}
+	def := *view.snapshot.Measurement
+	if def.FactSpec.Version == "" {
+		def.FactSpec.Version = def.Version
+	}
+	if err := okr.ValidateMeasurementDefinition(def, view.snapshot.Metrics, view.snapshot.Series); err != nil {
+		return okrwire.CollectionBindingView{}, okrInvalidf("%v", err)
+	}
+	manifest, err := okr.RenderMeasurementManifest(def)
+	if err != nil {
+		return okrwire.CollectionBindingView{}, okrInvalidf("%v", err)
+	}
+
+	key := directionCollectionKey(direction)
+	if _, err := s.owned.AuthorizeCollector(ctx, key, okrCollectorSpecFor(def, manifest)); err != nil {
+		return okrwire.CollectionBindingView{}, err
+	}
+	// Fix the approved measurement contract digest and cycle population manifest
+	// into the direction-owned binding only after the owner approves the card.
+	ticket, latestView, err := s.admitCollectionWithCycle(ctx, direction, scopeTenure)
+	if err != nil {
+		return okrwire.CollectionBindingView{}, err
+	}
+	if latestView.snapshot.Measurement == nil {
+		return okrwire.CollectionBindingView{}, errOKRConflict
+	}
+	latestManifest, err := okr.RenderMeasurementManifest(*latestView.snapshot.Measurement)
+	if err != nil || latestManifest != manifest ||
+		okrMeasurementContractDigest(latestView.snapshot.Measurement.Script, latestManifest) != okrMeasurementContractDigest(def.Script, manifest) {
+		return okrwire.CollectionBindingView{}, errOKRConflict
+	}
+	if err := s.stampCollectionProof(ctx, ticket.binding, latestView, manifest); err != nil {
 		return okrwire.CollectionBindingView{}, err
 	}
 	board, err := s.board(ctx, okrwire.DirectionQuery{
 		DirectionID: okrwire.DirectionID(direction),
-		TenureID:    okrwire.TenureID(tenure),
+		TenureID:    okrwire.TenureID(scopeTenure),
 	})
 	if err != nil {
 		return okrwire.CollectionBindingView{}, err
@@ -142,9 +179,9 @@ func (s *okrStore) authorizeCollection(ctx context.Context, direction, requested
 	return *board.CollectionBinding, nil
 }
 
-// runCollection admits one idempotent manual request and drives the owned
-// task synchronously. The scheduler callback moves the request to execution;
-// the artifact consumer commits it atomically with the receipt.
+// runCollection admits one idempotent manual request and drives the direction's
+// owned task synchronously. The scheduler callback moves the request to
+// execution; the artifact consumer commits it atomically with the receipt.
 func (s *okrStore) runCollection(ctx context.Context, direction, requestedTenure, requestID string) (okrwire.CollectionRunResult, error) {
 	if err := s.ready(); err != nil {
 		return okrwire.CollectionRunResult{}, err
@@ -155,42 +192,42 @@ func (s *okrStore) runCollection(ctx context.Context, direction, requestedTenure
 	if !validManualRequestID(requestID) {
 		return okrwire.CollectionRunResult{}, okrInvalidf("request_id is required and must be at most %d characters", okrManualIDMaxLen)
 	}
-	tenure, err := s.resolveTenure(ctx, direction, requestedTenure)
+	scopeTenure, err := s.resolveCollectionScope(ctx, direction, requestedTenure)
 	if err != nil {
 		return okrwire.CollectionRunResult{}, err
 	}
-	ticket, view, err := s.admitCollectionWithCycle(ctx, direction, tenure)
+	ticket, view, err := s.admitCollectionWithCycle(ctx, direction, scopeTenure)
 	if err != nil {
 		return okrwire.CollectionRunResult{}, err
 	}
-	if err := s.verifyCollectionProof(ticket.binding, view); err != nil {
+	if err := s.verifyCollectionProof(ticket, view); err != nil {
 		return okrwire.CollectionRunResult{}, err
 	}
 	if !ticket.collector.Approved || !ticket.collector.AllowManual {
 		return okrwire.CollectionRunResult{}, errOKRForbidden
 	}
-	key := collectionKey(direction, tenure)
+	key := directionCollectionKey(direction)
 
-	existing, err := s.loadManualRequest(ctx, direction, tenure, requestID)
+	existing, err := s.loadManualRequest(ctx, direction, scopeTenure, requestID)
 	if err != nil {
 		return okrwire.CollectionRunResult{}, err
 	}
 	if existing != nil {
-		return s.manualRunResult(ctx, direction, tenure, *existing), nil
+		return s.manualRunResult(ctx, direction, scopeTenure, *existing), nil
 	}
 
 	// Coalesce a concurrent click with a different identity while one
 	// request is still admitted. The scheduler lock is the second gate.
-	if active, err := s.latestActiveManualRequest(ctx, direction, tenure); err != nil {
+	if active, err := s.latestActiveManualRequest(ctx, direction, scopeTenure); err != nil {
 		return okrwire.CollectionRunResult{}, err
 	} else if active != nil {
-		return s.manualRunResult(ctx, direction, tenure, *active), nil
+		return s.manualRunResult(ctx, direction, scopeTenure, *active), nil
 	}
 
 	now := s.now().UTC()
 	request := manualCollectionRequest{
 		DirectionID: direction,
-		TenureID:    tenure,
+		TenureID:    scopeTenure,
 		RequestID:   requestID,
 		State:       modapi.ManualStateAccepted,
 		UpdatedAt:   now,
@@ -200,14 +237,14 @@ func (s *okrStore) runCollection(ctx context.Context, direction, requestedTenure
 			return okrwire.CollectionRunResult{}, err
 		}
 		// A racing click with the same id won; replay its durable state.
-		current, loadErr := s.loadManualRequest(ctx, direction, tenure, requestID)
+		current, loadErr := s.loadManualRequest(ctx, direction, scopeTenure, requestID)
 		if loadErr != nil {
 			return okrwire.CollectionRunResult{}, loadErr
 		}
 		if current == nil {
 			return okrwire.CollectionRunResult{}, errOKRConflict
 		}
-		return s.manualRunResult(ctx, direction, tenure, *current), nil
+		return s.manualRunResult(ctx, direction, scopeTenure, *current), nil
 	}
 
 	run, runErr := s.owned.RunOwnedManual(ctx, key, requestID)
@@ -216,7 +253,7 @@ func (s *okrStore) runCollection(ctx context.Context, direction, requestedTenure
 		case errors.Is(runErr, modapi.ErrOwnedRunBusy):
 			// Another occurrence owns the task; close this admission as
 			// failed without claiming an execution or a measurement.
-			_ = s.terminalizeManualRequest(ctx, direction, tenure, requestID,
+			_ = s.terminalizeManualRequest(ctx, direction, scopeTenure, requestID,
 				modapi.ManualStateFailed, okrManualBusyReason)
 			return okrwire.CollectionRunResult{
 				RequestID: okrwire.ManualRequestID(requestID), State: modapi.ManualStateFailed, Reason: okrManualBusyReason,
@@ -225,21 +262,21 @@ func (s *okrStore) runCollection(ctx context.Context, direction, requestedTenure
 			// The node outcome is unknown; the request stays closed as unknown
 			// and the same identity is never executed twice.
 			reason := manualFailureReason(runErr)
-			_ = s.terminalizeManualRequest(ctx, direction, tenure, requestID,
+			_ = s.terminalizeManualRequest(ctx, direction, scopeTenure, requestID,
 				modapi.ManualStateUnknown, reason)
 			return okrwire.CollectionRunResult{
 				RequestID: okrwire.ManualRequestID(requestID), State: modapi.ManualStateUnknown, Reason: reason,
 			}, nil
 		case errors.Is(runErr, modapi.ErrScheduleNotEligible) || errors.Is(runErr, errOKRForbidden):
-			// Stale view, revoked grant, unloaded slot or expired tenure.
-			_ = s.terminalizeManualRequest(ctx, direction, tenure, requestID,
+			// Stale view, revoked grant, unloaded slot or ended direction.
+			_ = s.terminalizeManualRequest(ctx, direction, scopeTenure, requestID,
 				modapi.ManualStateFailed, "not_eligible")
 			return okrwire.CollectionRunResult{
 				RequestID: okrwire.ManualRequestID(requestID), State: modapi.ManualStateFailed, Reason: "not_eligible",
 			}, nil
 		default:
 			reason := manualFailureReason(runErr)
-			_ = s.terminalizeManualRequest(ctx, direction, tenure, requestID,
+			_ = s.terminalizeManualRequest(ctx, direction, scopeTenure, requestID,
 				modapi.ManualStateFailed, reason)
 			return okrwire.CollectionRunResult{
 				RequestID: okrwire.ManualRequestID(requestID), State: modapi.ManualStateFailed, Reason: reason,
@@ -247,14 +284,14 @@ func (s *okrStore) runCollection(ctx context.Context, direction, requestedTenure
 		}
 	}
 
-	committed, err := s.loadManualRequest(ctx, direction, tenure, requestID)
+	committed, err := s.loadManualRequest(ctx, direction, scopeTenure, requestID)
 	if err != nil {
 		return okrwire.CollectionRunResult{}, err
 	}
 	if committed == nil {
 		return okrwire.CollectionRunResult{RequestID: okrwire.ManualRequestID(requestID), State: modapi.ManualStateUnknown}, nil
 	}
-	return s.manualRunResult(ctx, direction, tenure, *committed), nil
+	return s.manualRunResult(ctx, direction, scopeTenure, *committed), nil
 }
 
 func manualFailureReason(err error) string {
@@ -347,9 +384,9 @@ func (s *okrStore) latestActiveManualRequest(ctx context.Context, direction, ten
 // markManualExecution transitions accepted -> execution after the scheduler
 // has passed every authority check and before the node RPC. A retry carrying
 // the same stable run id is idempotent; any terminal state refuses execution.
-func (s *okrStore) markManualExecution(ctx context.Context, b collectionBinding, occurrence modapi.ScheduleOccurrence) error {
+func (s *okrStore) markManualExecution(ctx context.Context, direction, scopeTenure string, occurrence modapi.ScheduleOccurrence) error {
 	requestID := string(occurrence.RequestID)
-	request, err := s.loadManualRequest(ctx, b.Direction, b.Tenure, requestID)
+	request, err := s.loadManualRequest(ctx, direction, scopeTenure, requestID)
 	if err != nil {
 		return err
 	}
@@ -370,7 +407,7 @@ func (s *okrStore) markManualExecution(ctx context.Context, b collectionBinding,
 	request.RunID = string(occurrence.RunID)
 	request.UpdatedAt = s.now().UTC()
 	for attempt := 0; attempt < 3; attempt++ {
-		record, err := s.get(ctx, okrStateCollection, okrManualKey(b.Direction, b.Tenure, requestID))
+		record, err := s.get(ctx, okrStateCollection, okrManualKey(direction, scopeTenure, requestID))
 		if err != nil {
 			return err
 		}
@@ -378,15 +415,15 @@ func (s *okrStore) markManualExecution(ctx context.Context, b collectionBinding,
 			return modapi.ErrScheduleNotEligible
 		}
 		expected := revisionOf(record)
-		op, err := okrPut(okrStateCollection, okrManualKey(b.Direction, b.Tenure, requestID), expected,
-			okrManualSortKey(b.Direction, b.Tenure, requestID, request.UpdatedAt), request)
+		op, err := okrPut(okrStateCollection, okrManualKey(direction, scopeTenure, requestID), expected,
+			okrManualSortKey(direction, scopeTenure, requestID, request.UpdatedAt), request)
 		if err != nil {
 			return err
 		}
 		if err := s.commit(ctx, []modapi.RecordOperation{op}); err != nil {
 			if errors.Is(err, errOKRConflict) {
 				// Another writer advanced the same request; reload and decide.
-				current, loadErr := s.loadManualRequest(ctx, b.Direction, b.Tenure, requestID)
+				current, loadErr := s.loadManualRequest(ctx, direction, scopeTenure, requestID)
 				if loadErr != nil {
 					return loadErr
 				}
@@ -497,13 +534,20 @@ func (s *okrStore) DispatchArtifact(ctx context.Context, occurrence modapi.Sched
 	if err != nil {
 		return err
 	}
-	ticket, cycleView, err := s.admitCollectionWithCycle(ctx, binding.Direction, binding.Tenure)
+	if binding.Direction == "" || binding.Tenure != "" || occurrence.OwnerKey != directionCollectionKey(binding.Direction) {
+		return modapi.ErrScheduleNotEligible
+	}
+	scopeTenure, err := s.resolveTenure(ctx, binding.Direction, "")
 	if err != nil {
 		return err
 	}
-	// The pre-run proof must still match at receipt time; the ledger batch
-	// re-checks the binding, controls, pointer and cycle revisions as well.
-	if err := s.verifyCollectionProof(ticket.binding, cycleView); err != nil {
+	ticket, cycleView, err := s.admitCollectionWithCycle(ctx, binding.Direction, scopeTenure)
+	if err != nil {
+		return err
+	}
+	// The pre-run proof and approved manifest must still match at receipt time;
+	// the ledger batch re-checks the binding, controls, pointer and cycle revisions.
+	if err := s.verifyCollectionProof(ticket, cycleView); err != nil {
 		return err
 	}
 
@@ -513,7 +557,7 @@ func (s *okrStore) DispatchArtifact(ctx context.Context, occurrence modapi.Sched
 	var admission *boundAdmissionCommit
 	if occurrence.RequestID != "" {
 		requestID := string(occurrence.RequestID)
-		request, loadErr := s.loadManualRequest(ctx, binding.Direction, binding.Tenure, requestID)
+		request, loadErr := s.loadManualRequest(ctx, binding.Direction, scopeTenure, requestID)
 		if loadErr != nil {
 			return loadErr
 		}
@@ -521,7 +565,7 @@ func (s *okrStore) DispatchArtifact(ctx context.Context, occurrence modapi.Sched
 			request.RunID != string(occurrence.RunID) {
 			return modapi.ErrScheduleNotEligible
 		}
-		requestRecord, getErr := s.get(ctx, okrStateCollection, okrManualKey(binding.Direction, binding.Tenure, requestID))
+		requestRecord, getErr := s.get(ctx, okrStateCollection, okrManualKey(binding.Direction, scopeTenure, requestID))
 		if getErr != nil {
 			return getErr
 		}
@@ -533,7 +577,7 @@ func (s *okrStore) DispatchArtifact(ctx context.Context, occurrence modapi.Sched
 			return err
 		}
 	} else if occurrence.EventKey != "" {
-		eventAdmission, loadErr := s.loadMergeEvent(ctx, binding.Direction, binding.Tenure, occurrence.EventKey)
+		eventAdmission, loadErr := s.loadMergeEvent(ctx, binding.Direction, scopeTenure, occurrence.EventKey)
 		if loadErr != nil {
 			return loadErr
 		}
@@ -547,7 +591,7 @@ func (s *okrStore) DispatchArtifact(ctx context.Context, occurrence modapi.Sched
 			}
 			// The receipt replay below is idempotent and writes no new evidence.
 		} else {
-			admission, err = s.commitMergeEvent(ctx, binding, occurrence, ticket)
+			admission, err = s.commitMergeEvent(ctx, binding.Direction, scopeTenure, occurrence, ticket)
 			if err != nil {
 				return err
 			}

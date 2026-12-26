@@ -18,9 +18,5 @@ func (n *Node) machineStorageCleanup(ctx context.Context, params json.RawMessage
 	if err := json.Unmarshal(params, &p); err != nil {
 		return nil, &rpc.Error{Code: machineops.StorageCodeBadRequest, Message: err.Error()}
 	}
-	return machineops.RunStorageCleanup(ctx, n.defaultStorageDeps(), p)
-}
-
-func (n *Node) defaultStorageDeps() machineops.CleanupDeps {
-	return machineops.NewCleanupDeps(n.home, n.dir, n.logger)
+	return machineops.RunStorageCleanup(ctx, machineops.NewCleanupDeps(n.home, n.dir, n.logger), p)
 }

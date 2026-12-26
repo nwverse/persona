@@ -3,11 +3,15 @@ package extmgr
 import (
 	"context"
 	"errors"
+	"fmt"
 	"maps"
 	"net/http"
+	"strings"
 	"sync"
+	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -28,18 +32,75 @@ type writeApprovalSettings struct {
 	// Skip records the extensions (keyed by Record.StorageKey()) whose non-outward mcp_tools writes skip per-call
 	// approval cards. Absent or false means approval is required on every call.
 	Skip map[string]bool `json:"skip,omitempty"`
+	// SkipGenerations binds each opted-in StorageKey to the installation generation (writeApprovalInstallToken) that
+	// received consent. Kept additive beside Skip for rolling upgrades; when present, a reinstalled package with a
+	// different generation fails closed (false) even if an earlier write raced with uninstall/reinstall.
+	SkipGenerations map[string]string `json:"skip_generations,omitempty"`
 }
 
 type extensionWriteApprovals struct {
-	mu       sync.Mutex
-	save     sync.Mutex // serializes store writes of the latest snapshot
-	loaded   bool
-	settings writeApprovalSettings
+	mu         sync.Mutex
+	save       sync.Mutex // serializes store writes of the latest snapshot
+	loaded     bool
+	settings   writeApprovalSettings
+	beforeSave func() // test hook invoked inside save.Lock just before PutSetting
 }
 
 func (s writeApprovalSettings) clone() writeApprovalSettings {
 	s.Skip = maps.Clone(s.Skip)
+	s.SkipGenerations = maps.Clone(s.SkipGenerations)
 	return s
+}
+
+// canonicalStoredTime normalizes t to UTC microsecond precision, matching Postgres timestamptz columns
+// (plugins.installed_at / plugins.updated_at). A zero timestamp stays "".
+func canonicalStoredTime(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	return t.UTC().Truncate(time.Microsecond).Format(time.RFC3339Nano)
+}
+
+// writeApprovalInstallToken identifies the installation slot of p (persisted in SkipGenerations). It survives in-place
+// upgrades and config updates (which preserve InstalledAt) while changing on uninstall + reinstall.
+func writeApprovalInstallToken(p *extension.Extension) string {
+	if p == nil {
+		return ""
+	}
+	return strings.Join([]string{
+		p.Record.StorageKey(),
+		canonicalStoredTime(p.Record.InstalledAt),
+	}, "\x00")
+}
+
+// writeApprovalInstallGeneration identifies one concrete persisted package generation of p for persona_settings
+// approval-card staleness checks, using database-stored microsecond timestamp precision so durable cards remain valid
+// across a manager restart and Postgres reload while rejecting uninstall/reinstall, upgrade/rollback, or revision changes.
+func writeApprovalInstallGeneration(p *extension.Extension) string {
+	if p == nil {
+		return ""
+	}
+	return strings.Join([]string{
+		p.Record.StorageKey(),
+		p.Record.Source,
+		p.Record.Version,
+		canonicalStoredTime(p.Record.InstalledAt),
+		canonicalStoredTime(p.Record.UpdatedAt),
+	}, "\x00")
+}
+
+func (s writeApprovalSettings) skipEnabledFor(p *extension.Extension) bool {
+	if p == nil {
+		return false
+	}
+	key := p.Record.StorageKey()
+	if !s.Skip[key] {
+		return false
+	}
+	if pinned, ok := s.SkipGenerations[key]; ok && pinned != "" && pinned != writeApprovalInstallToken(p) {
+		return false
+	}
+	return true
 }
 
 // hasSkippableWriteTools reports whether p's full manifest declares at least one mcp_tools item that is write-capable
@@ -88,33 +149,100 @@ func (ps *extensions) skipWriteApproval(ctx context.Context, p *extension.Extens
 		ps.logf("extensions: loading write-approval settings: %v", err)
 		return false
 	}
-	key := p.Record.StorageKey()
 	wa := &ps.writeApprovals
 	wa.mu.Lock()
 	defer wa.mu.Unlock()
-	return wa.settings.Skip[key]
+	return wa.settings.skipEnabledFor(p)
 }
 
 // setWriteApproval persists the owner's skip choice for p and records an extension audit entry.
 func (ps *extensions) setWriteApproval(ctx context.Context, p *extension.Extension, skip bool, who string) error {
+	return ps.setWriteApprovalGuarded(ctx, p, skip, who, "", false, false)
+}
+
+// setWriteApprovalForGeneration atomically verifies under the write-approval save lock that the extension identified by
+// id still matches expectedGeneration and expectedBefore before persisting skip bound to that installation generation.
+// If the extension was uninstalled, reinstalled, upgraded, or toggled concurrently, nothing is written and approval.ErrStale
+// is returned. Even if an uninstall/reinstall races with the store write itself, SkipGenerations pins the persisted
+// entry to expectedInstallToken so the new package generation still reads false.
+func (ps *extensions) setWriteApprovalForGeneration(
+	ctx context.Context,
+	id string,
+	expectedGeneration string,
+	expectedBefore bool,
+	skip bool,
+	who string,
+	settingKey string,
+) error {
+	if ps == nil || ps.reg == nil {
+		return fmt.Errorf("%s changed since the card was shown; nothing saved: get it again (%w)", settingKey, approval.ErrStale)
+	}
+	return ps.setWriteApprovalGuarded(ctx, nil, skip, who, id, true, expectedBefore, expectedGeneration, settingKey)
+}
+
+func (ps *extensions) setWriteApprovalGuarded(
+	ctx context.Context,
+	p *extension.Extension,
+	skip bool,
+	who string,
+	guardID string,
+	guarded bool,
+	expectedBefore bool,
+	guardArgs ...string,
+) error {
 	if err := ps.loadWriteApprovals(ctx); err != nil {
 		return err
 	}
-	key := p.Record.StorageKey()
+	var expectedGeneration, settingKey string
+	if guarded && len(guardArgs) >= 2 {
+		expectedGeneration, settingKey = guardArgs[0], guardArgs[1]
+	}
 	wa := &ps.writeApprovals
 	wa.save.Lock()
+	target := p
+	if guarded {
+		live := ps.reg.Snapshot(guardID)
+		if live == nil || live.ReadOnly() || live.Record.Source == extension.SourceDev || !hasSkippableWriteTools(live) || writeApprovalInstallGeneration(live) != expectedGeneration {
+			wa.save.Unlock()
+			return fmt.Errorf("%s changed since the card was shown; nothing saved: get it again (%w)", settingKey, approval.ErrStale)
+		}
+		target = live
+	}
+	key := target.Record.StorageKey()
+	token := writeApprovalInstallToken(target)
 	wa.mu.Lock()
+	if guarded && wa.settings.skipEnabledFor(target) != expectedBefore {
+		wa.mu.Unlock()
+		wa.save.Unlock()
+		return fmt.Errorf("%s changed since the card was shown; nothing saved: get it again (%w)", settingKey, approval.ErrStale)
+	}
 	candidate := wa.settings.clone()
 	if skip {
 		if candidate.Skip == nil {
 			candidate.Skip = map[string]bool{}
 		}
 		candidate.Skip[key] = true
+		if candidate.SkipGenerations == nil {
+			candidate.SkipGenerations = map[string]string{}
+		}
+		candidate.SkipGenerations[key] = token
 	} else {
 		delete(candidate.Skip, key)
+		delete(candidate.SkipGenerations, key)
 	}
 	out := candidate.clone()
+	beforeSave := wa.beforeSave
 	wa.mu.Unlock()
+	if beforeSave != nil {
+		beforeSave()
+	}
+	if guarded {
+		live := ps.reg.Snapshot(guardID)
+		if live == nil || live.ReadOnly() || live.Record.Source == extension.SourceDev || !hasSkippableWriteTools(live) || writeApprovalInstallGeneration(live) != expectedGeneration {
+			wa.save.Unlock()
+			return fmt.Errorf("%s changed since the card was shown; nothing saved: get it again (%w)", settingKey, approval.ErrStale)
+		}
+	}
 	if ps.h != nil && ps.h.store != nil {
 		if err := ps.h.store.PutSetting(ctx, extensionWriteApprovalKey, out); err != nil {
 			wa.save.Unlock()
@@ -126,9 +254,9 @@ func (ps *extensions) setWriteApproval(ctx context.Context, p *extension.Extensi
 	wa.mu.Unlock()
 	wa.save.Unlock()
 	if ps.h != nil {
-		ps.h.audit(ctx, p.Record.ID, auditExtensionWriteApproval, who, map[string]any{"skip": skip})
+		ps.h.audit(ctx, target.Record.ID, auditExtensionWriteApproval, who, map[string]any{"skip": skip})
 	}
-	ps.logf("extension %s: skip_write_approval=%v (by %s)", p.Record.ID, skip, who)
+	ps.logf("extension %s: skip_write_approval=%v (by %s)", target.Record.ID, skip, who)
 	return nil
 }
 
@@ -146,13 +274,15 @@ func (ps *extensions) forgetWriteApproval(ctx context.Context, key string) {
 	wa.save.Lock()
 	defer wa.save.Unlock()
 	wa.mu.Lock()
-	_, ok := wa.settings.Skip[key]
-	if !ok {
+	_, okSkip := wa.settings.Skip[key]
+	_, okGen := wa.settings.SkipGenerations[key]
+	if !okSkip && !okGen {
 		wa.mu.Unlock()
 		return
 	}
 	candidate := wa.settings.clone()
 	delete(candidate.Skip, key)
+	delete(candidate.SkipGenerations, key)
 	out := candidate.clone()
 	wa.mu.Unlock()
 	if ps.h != nil && ps.h.store != nil {

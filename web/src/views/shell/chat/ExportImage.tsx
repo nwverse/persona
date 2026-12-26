@@ -17,7 +17,7 @@ import { forwardDraftOf } from "../../../lib/forward-draft";
 import { managerOf, useRoster } from "../../../lib/managers";
 import { useComposition } from "../../../lib/ime";
 import { agentLabel } from "../../../lib/mentions";
-import { exportMessages, exportSubtitle, pageHeight, pagePlan, type ExportMessage, type Slice } from "../../../lib/pick-export";
+import { exportMessages, exportSubtitle, pageHeight, pagePlan, singleImageScale, type ExportMessage, type Slice } from "../../../lib/pick-export";
 import type { ShareImageSelectionSource, ShareImageSource } from "../../../lib/share-image";
 import {
   anonymizeSpeaker,
@@ -247,6 +247,9 @@ export function ExportImage({ open = true, source, onClose }: ExportImageProps) 
   const [stats, setStats] = useState<ShareDomStats>(EMPTY_STATS);
   const [pageCount, setPageCount] = useState(1);
   const [exporting, setExporting] = useState<"copy" | "download" | null>(null);
+
+  const [download, setDownload] = useState<string[] | "failed" | null>(null);
+  const pendingDownload = useRef<AbortController | null>(null);
 
   const modalRef = useRef<HTMLDivElement>(null);
   const stageScrollRef = useRef<HTMLDivElement>(null);
@@ -672,6 +675,7 @@ export function ExportImage({ open = true, source, onClose }: ExportImageProps) 
       removedTextOps,
     });
 
+    setDownload(null);
     target.replaceChildren(...Array.from(working.childNodes));
     setStats(nextStats);
     recomputePagination();
@@ -1032,15 +1036,26 @@ export function ExportImage({ open = true, source, onClose }: ExportImageProps) 
     }
   };
 
+  // A prepared PNG belongs only to this preview. Editing a mask or closing the studio also
+  // cancels a pending download so a late render cannot offer the old, possibly unmasked image.
+  useLayoutEffect(() => {
+    setDownload(null);
+    return () => pendingDownload.current?.abort();
+  }, [open, prefs, blocks, syncPreview, resolvedScheme]);
+
+  useLayoutEffect(() => () => {
+    if (Array.isArray(download)) download.forEach((url) => URL.revokeObjectURL(url));
+  }, [download]);
+
   // ── Export PNG via html-to-image (single page or auto-paginated) ──
-  const captureBlobs = useCallback(async (): Promise<Blob[]> => {
+  const captureBlobs = useCallback(async (signal?: AbortSignal): Promise<Blob[]> => {
     const liveSheet = sheetRef.current;
     const liveBody = previewBodyRef.current;
     if (!liveSheet || !liveBody) throw new Error(t("chat-exportimage.failed"));
 
-    const { toBlob, getFontEmbedCSS } = await import("html-to-image");
+    const { toBlob, getFontEmbedCSS } = await captureStep(import("html-to-image"), signal);
     if (liveBody.querySelector("img")) {
-      await settle(liveBody);
+      await captureStep(settle(liveBody), signal);
       recomputePagination();
     }
     const captureHost = document.createElement("div");
@@ -1100,14 +1115,16 @@ export function ExportImage({ open = true, source, onClose }: ExportImageProps) 
         }
       }
 
-      await Promise.all(pageNodes.map(settle));
-      const fontEmbedCSS = pageNodes[0] ? await getFontEmbedCSS(pageNodes[0]) : "";
+      await captureStep(Promise.all(pageNodes.map(settle)), signal);
+      const fontEmbedCSS = pageNodes[0] ? await captureStep(getFontEmbedCSS(pageNodes[0]), signal) : "";
       // The card's color (--c-card is the theme's --surface) under the captured page's own scheme.
       const fallbackBg = pageNodes[0] ? getComputedStyle(pageNodes[0]).getPropertyValue("--surface").trim() : "";
       const out: Blob[] = [];
       for (const node of pageNodes) {
-        const blob = await toBlob(node, { pixelRatio: scale, backgroundColor: fallbackBg || undefined, fontEmbedCSS, filter: keep });
-        if (!blob) throw new Error(t("chat-exportimage.failed"));
+        const pixelRatio = prefs.paging === "single" ? singleImageScale(metrics.canvasWidth, node.offsetHeight, scale) : scale;
+        const options = { pixelRatio, backgroundColor: fallbackBg || undefined, fontEmbedCSS, filter: keep };
+        const blob = await captureStep(toBlob(node, options), signal);
+        if (!blob?.size || blob.type !== "image/png") throw new Error(t("chat-exportimage.failed"));
         out.push(blob);
       }
       return out;
@@ -1151,24 +1168,30 @@ export function ExportImage({ open = true, source, onClose }: ExportImageProps) 
 
   const handleDownload = async () => {
     if (exporting || !messages || failed) return;
+    // A second click can start the same download within the new user gesture, without waiting for a render.
+    if (Array.isArray(download)) {
+      requestPngDownloads(download);
+      return;
+    }
+    const controller = new AbortController();
+    pendingDownload.current = controller;
     setExporting("download");
+    setDownload(null);
+    const urls: string[] = [];
     try {
-      const blobs = await captureBlobs();
-      blobs.forEach((blob, i) => {
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement("a");
-        a.href = url;
-        a.download = blobs.length > 1 ? `Persona-${i + 1}.png` : "Persona-share.png";
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-        window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-      });
-    } catch (e) {
-      toast(errorText(e), "error");
+      const blobs = await captureBlobs(controller.signal);
+      if (controller.signal.aborted) return;
+      for (const blob of blobs) urls.push(URL.createObjectURL(blob));
+      setDownload(urls);
+    } catch {
+      urls.forEach((url) => URL.revokeObjectURL(url));
+      if (!controller.signal.aborted) setDownload("failed");
+      return;
     } finally {
+      pendingDownload.current = null;
       setExporting(null);
     }
+    requestPngDownloads(urls);
   };
 
   const handleCopyRedactedText = async () => {
@@ -2131,6 +2154,27 @@ export function ExportImage({ open = true, source, onClose }: ExportImageProps) 
 
               {/* Footer actions */}
               <div className="share-panel-foot">
+                {download === "failed" && (
+                  <p role="alert" className="text-submeta text-ink">
+                    {prefs.paging === "single" ? t("chat-exportimage.single_failed") : t("chat-exportimage.download_failed")}
+                  </p>
+                )}
+                {Array.isArray(download) && (
+                  <div role="status" className={cx("flex gap-2 text-submeta text-ink-2", download.length === 1 ? "items-center" : "flex-col")}>
+                    <div className="flex shrink-0 gap-2 overflow-x-auto">
+                      {download.map((url, i) => (
+                        <img
+                          key={url}
+                          className="h-14 w-12 shrink-0 rounded-control border border-line object-cover object-left-top"
+                          src={url}
+                          alt={pngName(i, download.length)}
+                          loading="lazy"
+                        />
+                      ))}
+                    </div>
+                    <span>{t("chat-exportimage.png_ready")}</span>
+                  </div>
+                )}
                 <div className="share-foot-primary-row">
                   <button
                     type="button"
@@ -2146,14 +2190,17 @@ export function ExportImage({ open = true, source, onClose }: ExportImageProps) 
                     type="button"
                     className="share-btn share-btn-primary"
                     disabled={!messages || Boolean(failed) || exporting !== null}
+                    aria-busy={exporting === "download"}
                     data-testid="export-download"
                     onClick={() => void handleDownload()}
                   >
                     {exporting === "download" ? <Spinner size={13} /> : <Icon name="download" size={14} />}
-                    <span>
-                      {pageCount > 1
-                        ? t("chat-exportimage.download_n", { count: pageCount })
-                        : t("chat-exportimage.download")}
+                    <span aria-live="polite">
+                      {exporting === "download"
+                        ? t("chat-exportimage.preparing")
+                        : pageCount > 1
+                          ? t("chat-exportimage.download_n", { count: pageCount })
+                          : t("chat-exportimage.download")}
                     </span>
                   </button>
                 </div>
@@ -2313,6 +2360,45 @@ export function disposeShareImageHost(): void {
 export function keep(node: HTMLElement): boolean {
   if (node instanceof HTMLElement && node.closest("[data-html-card-actions], [data-table-copy], .share-live-brush-overlay, .share-delete-hover-overlay, [data-share-delete-hover], [data-share-page-break], [data-share-resize-handle], [data-share-resize-badge]")) return false;
   return !(node instanceof HTMLButtonElement && node.closest("pre, [data-code-bar], [data-mermaid]"));
+}
+
+function pngName(index: number, count: number): string {
+  return count > 1 ? `Persona-${index + 1}.png` : "Persona-share.png";
+}
+
+// A scripted download can be declined without an exception. The thumbnails use the
+// actual PNGs so people can still save them with the browser's own image menu.
+function requestPngDownloads(urls: readonly string[]) {
+  urls.forEach((url, i) => {
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = pngName(i, urls.length);
+    document.body.appendChild(a);
+    try {
+      a.click();
+    } catch {
+      // The image remains available in the dialog.
+    } finally {
+      a.remove();
+    }
+  });
+}
+
+// Font loading and image decoding can stay pending indefinitely. Bound each step separately
+// so a multi-page export that is making progress still has time to finish.
+async function captureStep<T>(work: Promise<T>, signal?: AbortSignal): Promise<T> {
+  let stop!: () => void;
+  const stopped = new Promise<never>((_, reject) => {
+    stop = () => reject(new Error("PNG capture stopped"));
+  });
+  const timer = window.setTimeout(stop, 30_000);
+  signal?.addEventListener("abort", stop);
+  try {
+    return await Promise.race([work, stopped]);
+  } finally {
+    window.clearTimeout(timer);
+    signal?.removeEventListener("abort", stop);
+  }
 }
 
 /** Until what loads later has: fonts, pictures, diagrams (at most 6 s), then two frames. */

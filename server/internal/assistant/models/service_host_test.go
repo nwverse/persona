@@ -31,6 +31,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/compat"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/extension"
@@ -643,6 +644,11 @@ func (h *serviceHost) SameMachine(a, b string) bool {
 }
 
 func (h *serviceHost) MachinePending(context.Context, string) bool { return false }
+
+// LogicalIndex: no conversation of these tests ever switched.
+func (h *serviceHost) LogicalIndex() ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error) {
+	return nil, nil, nil
+}
 
 func (h *serviceHost) SecretRefs() LauncherSecrets {
 	h.mu.Lock()

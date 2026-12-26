@@ -380,20 +380,25 @@ nonisolated struct AgentsHighlights: Codable, Equatable, Sendable {
         }
     }
 
-    /// Filters highlighted groups by whitespace-separated search terms across title, path, branch, space, repo,
-    /// linked to-do, reason arg, and machine ID.
-    static func filterGroups(_ groups: [Group], query: String, hubGroup: String = "", live: (SessionKey) -> Session?) -> [Group] {
+    /// Filters highlighted groups by omitted bot Home Chats (when not searching) and whitespace-separated search terms
+    /// across title, bot name, path, branch, space, repo, linked to-do, reason arg, and machine ID.
+    static func filterGroups(_ groups: [Group], query: String, hubGroup: String = "",
+                             excluding: Set<SessionKey> = [], live: (SessionKey) -> Session?) -> [Group] {
         let terms = query.trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
             .split(whereSeparator: \.isWhitespace)
             .map(String.init)
-        guard !terms.isEmpty else { return groups }
+        let filtering = !terms.isEmpty
+        if !filtering && excluding.isEmpty { return groups }
         var out: [Group] = []
         for group in groups {
             let matching = group.items.filter { item in
+                if !filtering && excluding.contains(item.sessionKey(group: hubGroup)) { return false }
+                guard filtering else { return true }
                 let session = resolveSession(for: item, hubGroup: hubGroup, live: live)
                 let haystack = [
                     session.title,
+                    session.bot?.name ?? "",
                     session.cwd,
                     session.branch ?? "",
                     session.spaceName ?? "",

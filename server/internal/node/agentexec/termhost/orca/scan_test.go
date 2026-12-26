@@ -22,20 +22,20 @@ const psTreeFixture = `
 `
 
 func TestPtyOwnerNestedPtys(t *testing.T) {
-	tree := ParsePSTree(psTreeFixture)
-	if q := PtyOwner(tree, 30059); q != 26485 {
+	tree := parsePSTree(psTreeFixture)
+	if q := ptyOwner(tree, 30059); q != 26485 {
 		t.Errorf("owner of the pane's claude: %d, want Orca's terminal host 26485", q)
 	}
-	if q := PtyOwner(tree, 22675); q != 22651 {
+	if q := ptyOwner(tree, 22675); q != 22651 {
 		t.Errorf("owner of tmux's claude: %d, want the tmux server 22651", q)
 	}
-	if q := PtyOwner(tree, 99999); q != 0 {
+	if q := ptyOwner(tree, 99999); q != 0 {
 		t.Errorf("an unknown process has owner %d", q)
 	}
 }
 
 func TestParsePSEnvDropsNestedPtys(t *testing.T) {
-	tree := ParsePSTree(psTreeFixture)
+	tree := parsePSTree(psTreeFixture)
 	cands := ParsePSArgs(strings.Join([]string{
 		"30059 S+   04:00:00 claude --resume 3029711c",
 		"22675 S+   00:05:00 claude -p do-triage-a",
@@ -43,7 +43,7 @@ func TestParsePSEnvDropsNestedPtys(t *testing.T) {
 	}, "\n"), time.Now())
 	owners := map[int]int{}
 	for pid := range cands {
-		owners[pid] = PtyOwner(tree, pid)
+		owners[pid] = ptyOwner(tree, pid)
 	}
 	env := strings.Join([]string{
 		"30059 claude --resume 3029711c ORCA_PANE_KEY=tab1:leaf1 TMUX=/tmp/x,0,1",

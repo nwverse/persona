@@ -178,6 +178,8 @@ func (b *Bridge) holdAnswer(key string, a *orcaItemAsk, m orcawire.BotAnswer, at
 
 // changeItem changes a, unless its item stopped waiting on the question meanwhile, and has the node keep it.
 func (b *Bridge) changeItem(key string, a *orcaItemAsk, change func()) {
+	b.bots.keeping.Lock()
+	defer b.bots.keeping.Unlock()
 	b.bots.mu.Lock()
 	known := b.bots.asks[key] == a
 	if known {
@@ -185,7 +187,7 @@ func (b *Bridge) changeItem(key string, a *orcaItemAsk, change func()) {
 	}
 	b.bots.mu.Unlock()
 	if known {
-		b.keepItems()
+		b.keepItemsLocked()
 	}
 }
 
@@ -194,6 +196,10 @@ func (b *Bridge) changeItem(key string, a *orcaItemAsk, change func()) {
 func (b *Bridge) keepItems() {
 	b.bots.keeping.Lock()
 	defer b.bots.keeping.Unlock()
+	b.keepItemsLocked()
+}
+
+func (b *Bridge) keepItemsLocked() {
 	kept := []orcawire.BotQuestion{}
 	b.bots.mu.Lock()
 	for key, a := range b.bots.asks {

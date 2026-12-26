@@ -129,9 +129,11 @@ function makeSnapshot(opts?: {
   withSecondEntry?: boolean;
   withAdoptableShare?: boolean;
   variantChoices?: string[];
+  headerLimit?: number | null;
 }): PublicPlacements {
   const rev = opts?.revision ?? "rev-1";
   const baselineVariant = opts?.variantChoices?.includes("default") ? { variant: uIPlacementVariantID("default") } : {};
+  const limitField = opts?.headerLimit === null ? {} : { limit: opts?.headerLimit ?? 4 };
   const headerRegularEntries = [
     { id: TASKS_ID, visibility: "pinned" as const, binding: { hosts: ["web"] as ("web")[] } },
     ...(opts?.withSecondEntry
@@ -160,14 +162,14 @@ function makeSnapshot(opts?: {
           region_id: uIPlacementRegionID("core/conversation.header"),
           scope: uIPlacementScope("global"),
           entries: headerRegularEntries,
-          limit: 4,
+          ...limitField,
           ...baselineVariant,
         },
         {
           region_id: uIPlacementRegionID("core/conversation.header"),
           scope: uIPlacementScope("compact"),
           entries: headerCompactEntries,
-          limit: 4,
+          ...limitField,
         },
       ],
       overrides: opts?.headerRegularOverrides ?? [],
@@ -179,14 +181,14 @@ function makeSnapshot(opts?: {
           region_id: uIPlacementRegionID("core/conversation.header"),
           scope: uIPlacementScope("global"),
           entries: recRegularEntries,
-          limit: 4,
+          ...limitField,
           ...baselineVariant,
         },
         {
           region_id: uIPlacementRegionID("core/conversation.header"),
           scope: uIPlacementScope("compact"),
           entries: headerCompactEntries,
-          limit: 4,
+          ...limitField,
         },
       ],
       ...(opts?.variantChoices
@@ -348,6 +350,17 @@ function assertValidWireOp(op: UIPlacementOp) {
     return;
   }
   if (op.op === "adopt_timeline_baseline") {
+    expect(op.revision.length).toBeGreaterThan(0);
+    expect(op.recommendation_digest.length).toBeGreaterThan(0);
+    return;
+  }
+  if (op.op === "apply_plan") {
+    expect(op.revision.length).toBeGreaterThan(0);
+    expect(op.plan_digest.length).toBeGreaterThan(0);
+    expect(op.selected.length).toBeGreaterThan(0);
+    return;
+  }
+  if (op.op === "take_over_timeline") {
     expect(op.revision.length).toBeGreaterThan(0);
     expect(op.recommendation_digest.length).toBeGreaterThan(0);
     return;
@@ -1058,12 +1071,16 @@ describe("InterfaceLayoutPage runtime behavior", () => {
   });
 
   it("adopts chat width only on regular Web and previews the saved header action", async () => {
-    const initial = makeSnapshot();
+    const initial = makeSnapshot({ headerLimit: null });
     const id = uIPlacementID(CONVERSATION_CHAT_WIDTH);
     const region = { scope: uIPlacementScope("web:regular"), region_id: uIPlacementRegionID("core/conversation.header") };
     const bucket: UIPlacementBucket = { ...region, entries: [{ id, visibility: "hidden", binding: { hosts: ["web"] } }] };
     initial.recommendation.baseline.push(bucket);
-    const saved = makeSnapshot({ revision: "rev-2", headerRegularOverrides: [{ ...region, entries: [{ id, visibility: "pinned" }] }] });
+    const saved = makeSnapshot({
+      revision: "rev-2",
+      headerLimit: null,
+      headerRegularOverrides: [{ ...region, entries: [{ id, visibility: "pinned" }] }],
+    });
     saved.recommendation = initial.recommendation;
     saved.layout.baseline.push(bucket);
     const seeded = await seedLivePlacements(initial, () => {
@@ -1089,6 +1106,29 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     await flush();
     expect(host.querySelector(preview)).toBeNull();
     expect(host.querySelector(row)).toBeNull();
+
+    // When a limit of 4 is configured on regular Web (which already has 5 pinned defaults ahead of it),
+    // the pinned Chat width action spills into More and remains reachable from the header More menu.
+    const limitedSaved = makeSnapshot({
+      revision: "rev-3",
+      headerLimit: 4,
+      headerRegularOverrides: [{ ...region, entries: [{ id, visibility: "pinned" }] }],
+    });
+    limitedSaved.recommendation.baseline.push(bucket);
+    limitedSaved.layout.baseline.push(bucket);
+    act(() => root.unmount());
+    resetStore();
+    root = createRoot(host);
+    await seedLivePlacements(limitedSaved);
+    await act(async () => root.render(<InterfaceLayoutPage />));
+    await flush();
+    const limitedHeader = host.querySelector<HTMLElement>('[data-testid="uil-preview-chat-header"]')!;
+    expect(host.querySelector(preview)).toBeNull();
+    expect(limitedHeader.dataset.headerOverflowIds?.split(",")).toContain(CONVERSATION_CHAT_WIDTH);
+    const moreBtn = limitedHeader.querySelector<HTMLButtonElement>('[data-ui-placement="protected/header.more"] button')!;
+    await act(async () => moreBtn.click());
+    const moreLabels = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].map((el) => el.textContent);
+    expect(moreLabels).toContain("Chat width");
   });
 
   it("supports adoptable recommendations, keyboard ArrowDown reorder, and real sidebar-pages.ts grouped nav with zero double write", async () => {
@@ -4851,6 +4891,55 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     await flush();
     const selectedBar = deck.querySelector<HTMLElement>('[data-testid="uil-inspector-selected-item"]')!;
     expect(selectedBar.textContent).toContain(t("settings-ui-layout.item_header_tasks_desc"));
+  });
+
+  it("hides limit controls on Web for surfaces without a More menu while keeping Harmony and Agents directory limits", async () => {
+    const snapshot = makeSnapshot({ withSecondEntry: true });
+    for (const regionId of [
+      "core/conversation.task-tray",
+      "core/inbox.list-toolbar",
+      "core/tasks.board-toolbar",
+      "core/overview.header",
+    ]) {
+      snapshot.layout.overrides.push({
+        region_id: uIPlacementRegionID(regionId),
+        scope: uIPlacementScope("web:regular"),
+        limit: 1,
+      });
+    }
+    const { patches } = await seedLivePlacements(snapshot);
+    await act(async () => root.render(<InterfaceLayoutPage />));
+    await flush(12);
+
+    // Web scope: the four no-More regions show no limit stepper and never clear saved limits.
+    for (const regionId of [
+      "core/conversation.task-tray",
+      "core/inbox.list-toolbar",
+      "core/tasks.board-toolbar",
+      "core/overview.header",
+    ]) {
+      expect(host.querySelector(`[data-testid="uil-limit-${regionId}"]`), `${regionId}@web:regular`).toBeNull();
+    }
+    expect(host.querySelector('[data-testid="uil-limit-core/agents.directory-actions"]')).not.toBeNull();
+    expect(patches).toHaveLength(0);
+    // Saved limit overrides remain intact in the snapshot and are not cleared or rewritten.
+    expect(snapshot.layout.overrides.filter((b) => b.limit === 1)).toHaveLength(4);
+
+    // Switch editing scope to HarmonyOS compact: inbox.list-toolbar and tasks.board-toolbar retain limit controls.
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-testid="uil-scope-trigger"]')!.click();
+    });
+    await flush();
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-scope-value="harmony:compact"]')!.click();
+    });
+    await flush(10);
+
+    expect(host.querySelector('[data-testid="uil-limit-core/inbox.list-toolbar"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="uil-limit-core/tasks.board-toolbar"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="uil-limit-core/conversation.task-tray"]')).toBeNull();
+    expect(host.querySelector('[data-testid="uil-limit-core/overview.header"]')).toBeNull();
+    expect(patches).toHaveLength(0);
   });
 
 });

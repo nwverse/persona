@@ -45,6 +45,43 @@ Preloads expose fixed operations, not arbitrary IPC, WebSocket messages, paths, 
 
 **Compatibility rule:** the desktop application may update more slowly than the hub-hosted web it loads. Version 1 therefore only adds capabilities. The web checks for an additive method or field before using it and keeps its browser fallback when an older desktop does not provide it. `openLocalSettings` is such an optional addition: without it, the Settings entry stays absent. A removed or incompatible method, parameter, return value or meaning requires incrementing `version` and an explicit migration, never silently changing the version-1 contract.
 
+The optional version-1 `switchHub(url)` bridge serves Assistant and Agents users who move between configured
+Persona servers (#42370). The existing switcher, Settings server list and sign-in list use it when available;
+custom navigation callbacks, browsers and older desktop shells keep their existing navigation behavior. No menu
+entry, layout or single-server default changes. Older Hub pages are not intercepted: their `will-navigate`
+behavior stays unchanged.
+
+The main process authorizes only the current window's attached main frame inside its Hub origin and path. It
+accepts bounded HTTP(S) addresses without credentials, normalizes the base path and carries only a nonempty,
+valid JSON-array `#hubs=` parameter. Query parameters, tokens and other fragment keys are dropped. Switching to
+the identical base address is a no-op. A native warning in English, Simplified Chinese or Japanese asks before
+ending an active call or meeting recording; Cancel leaves the existing window alive.
+
+Switches run serially inside one native `BaseWindow`. `HubViewManager` retains up to three Hub
+`WebContentsView` instances, each with its persistent `hubPartition`, TLS pin, page routes, Admin window,
+HTML sandbox, route controller and local terminal IPC. A retained Hub becomes foreground without navigation or
+reload, preserving DOM state, scroll position and live page connections. Detached sandbox views hide with their
+Hub and restore their requested visibility when it returns. Resize and fullscreen transitions fit the foreground
+view to the host content bounds. Liquid Glass uses transparent view backings as well as a transparent host;
+default surfaces use opaque theme colors. No new controls or single-Hub layout changes are introduced.
+
+A new Hub loads in a hidden provisional view. Only a successful load and save commits it to the foreground;
+failure disposes the candidate and leaves the current page and saved connection untouched. At capacity, the
+least recently foreground idle background view is suspended. The foreground and pages reporting live calls or
+recordings are protected; if no idle slot exists the switch is refused. Suspension closes in-memory resources
+without deleting the persistent login partition, so returning loads the Hub with its saved sign-in.
+
+Hub bridge channels bind to each `webContents.ipc`, with exact sender, attached main-frame and Hub path checks.
+Foreground pages own focus-bound actions, dictation, local transcription, file menus and display capture.
+Presence, theme, surface style, zoom and fullscreen changes reach retained views. Dock badges, notch island,
+tray live state and ringing remain foreground-owned in this first step; aggregation and background call
+continuation belong to later steps. The existing active-call/recording switch warning remains.
+
+Saved multi-address candidates are indexed by primary address in `desktop-state.json`'s optional `hubRoutes`
+map; legacy `hub` and active `hubRoute` fields remain readable and writable. Setup updates both, and switching
+consults the target's saved route before loading. No new runtime path is added. Local setup connection attempts
+and bridge switches cannot overlap.
+
 On macOS, the optional `terminalLocal` capability lets the Agents terminal read output from the local Node after the Hub authorizes the existing subscription. The main process checks ownership and POSIX permissions on the account's `~/.persona/node.sock` path and rejects symlinks. `prepare` checks the canonical machine ID with `ping` before opening the output socket and returns `not_local` for any other machine. `confirm` checks the socket proof against the Hub's commitment. Each handle binds the output to the exact subscription ID in main. `read` returns bounded batches with `epoch`, `seq`, `full`, `cols`, `rows` and `data`. `close` is idempotent. Reloading, leaving the Hub path, a renderer crash or closing the window releases the document's handles.
 
 The Hub WebSocket remains the path for subscription, input, resize and replay. This bridge requires the canonical machine ID and the standard local service path. An unavailable or incompatible local service leaves the normal Hub transport available. The bridge is an additive shell capability that a Hub-hosted renderer can opt into.

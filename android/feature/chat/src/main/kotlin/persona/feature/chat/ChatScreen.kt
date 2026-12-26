@@ -888,7 +888,7 @@ private fun ChatPage(inputs: ChatPageInputs) {
     val actions = remember(key) { ChatPageActions() }
     val chromeOverlay = flags.headerOverlay.value || flags.modeOverlay.value || flags.pillOverlay.value || flags.composerOverlay.value
     val requestFolds = rememberRequestFolds()
-    val pageTrays = rememberChatPageTrays(key, chrome, renderStyle, connection)
+    val pageTrays = rememberChatPageTrays(key, chrome, renderStyle, connection, session)
     val pageRequests = rememberChatPageRequests(
         key, chrome, renderStyle, composerService, snapshot, sessionList, machines, allRequests, allMessages, session,
     )
@@ -1044,11 +1044,12 @@ private fun ChatPage(inputs: ChatPageInputs) {
         childCards.list, modeChanges = pageModeChanges.changes, modeChangesUntil = pageModeChanges.until,
         collaborationRoles = chrome.collaborationRolesEnabled,
         pendingInteractions = allRequests,
+        timelinePolicy = pageTrays.timelinePolicy,
     )
-    // Opt latest / before_seq reads into fold_background=1 for default-folded main and direction conversations (#35466).
-    // Any real on/off change re-reads with the new hint so the placeholder window is rebuilt in both directions.
-    LaunchedEffect(key, pageTrays.foldsBackground) {
-        repository.setBackgroundFoldRequest(key, pageTrays.foldsBackground)
+    // Opt latest / before_seq reads into timeline fold_classes (when adopted + capable) or legacy fold_background=1
+    // for main and direction conversations (#35466, #37328). Any real policy change re-reads and rebuilds the window.
+    LaunchedEffect(key, pageTrays.backgroundFoldRequest) {
+        repository.setBackgroundFoldPolicy(key, pageTrays.backgroundFoldRequest)
     }
     val earlierEngines = rememberEarlierEngines(
         repository, key, windows, sourceSnapshot,

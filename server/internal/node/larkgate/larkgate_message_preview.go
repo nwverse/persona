@@ -206,14 +206,14 @@ func LarkCLIMessageParts(c LarkCall) (body, target string, ok bool) {
 		}
 	}
 	for _, name := range []string{"--text", "--markdown"} {
-		if v := FlagValue(c.Args, name); v != "" {
+		if v := flagValue(c.Args, name); v != "" {
 			if body != "" {
 				return "", "", false // two bodies: ambiguous
 			}
 			body = v
 		}
 	}
-	if content := FlagValue(c.Args, "--content"); content != "" {
+	if content := flagValue(c.Args, "--content"); content != "" {
 		if body != "" {
 			return "", "", false
 		}
@@ -226,8 +226,8 @@ func LarkCLIMessageParts(c LarkCall) (body, target string, ok bool) {
 		return "", "", false
 	}
 	if send {
-		target = FlagValue(c.Args, "--chat-id")
-		if user := FlagValue(c.Args, "--user-id"); user != "" {
+		target = flagValue(c.Args, "--chat-id")
+		if user := flagValue(c.Args, "--user-id"); user != "" {
 			if target != "" {
 				return "", "", false
 			}
@@ -236,7 +236,7 @@ func LarkCLIMessageParts(c LarkCall) (body, target string, ok bool) {
 		if target == "" {
 			return "", "", false
 		}
-	} else if FlagValue(c.Args, "--message-id") == "" {
+	} else if flagValue(c.Args, "--message-id") == "" {
 		return "", "", false
 	}
 	return body, target, body != ""

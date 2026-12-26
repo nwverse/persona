@@ -7,6 +7,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -61,7 +62,7 @@ func TestLauncherEnvUnreportedProvidersNoEffort(t *testing.T) {
 func TestLauncherEnvClearIncludesReportedOutputLimit(t *testing.T) {
 	reported := proto.ManagedLauncher{Name: "p", Kind: "api", BaseURL: "https://gw.example.com", Model: "r",
 		Models: []proto.ProviderModel{{ID: "r", ContextWindow: 1000000, MaxOutputTokens: 100000}}}
-	if c, _ := managedNode(reported).launcherEnv("p")["clear"].([]string); !slices.Contains(c, maxOutputEnv) {
+	if c, _ := managedNode(reported).launcherEnv("p")["clear"].([]string); !slices.Contains(c, modelswitch.MaxOutputEnv) {
 		t.Errorf("launcher.env clear: %q", c)
 	}
 }
@@ -80,7 +81,7 @@ func TestLauncherEnvEffortAndLaunchArgv(t *testing.T) {
 		args []string
 		want bool
 	}{{nil, false}, {[]string{"--model", "deep"}, true}} {
-		argv := launchArgv("claude", c.args, nil, launchEffort("high", ids, sessionModel(c.args, nil, launchEnv)), "flat", nil, "")
+		argv := launchArgv("claude", c.args, nil, modelswitch.LaunchEffort("high", ids, modelswitch.SessionModel(c.args, nil, launchEnv)), "flat", nil, "")
 		if got := slices.Contains(argv, "--effort"); got != c.want {
 			t.Errorf("argv %q: --effort %v, want %v", argv, got, c.want)
 		}
@@ -103,7 +104,7 @@ func TestLauncherEnvSessionOutputLimits(t *testing.T) {
 	env, _ := out["env"].([]string)
 	clear, _ := out["clear"].([]string)
 	limits, _ := out["max_output_tokens"].(map[string]int)
-	if envValue(env, maxOutputEnv) != "40000" || envValue(env, outputMarkEnv) != "40000" || !slices.Contains(clear, maxOutputEnv) ||
+	if envValue(env, modelswitch.MaxOutputEnv) != "40000" || envValue(env, modelswitch.OutputMarkEnv) != "40000" || !slices.Contains(clear, modelswitch.MaxOutputEnv) ||
 		!maps.Equal(limits, map[string]int{"wide": 128000, "mid": 40000, "short": 16000, "narrow": 16000}) {
 		t.Fatalf("launcher.env: %q / %q / %v", env, clear, limits)
 	}

@@ -3,14 +3,9 @@ package persona.core.contracts.api
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
-/** Reactions bind a positional proof to its segment on the wire. Saved messages use the bare digest. */
+/** Reactions only require a proof for positional items. */
 val StarredSource.isVerifiedReactionSource: Boolean
-    get() {
-        if (!isPositional) return true
-        val prefix = segmentPrefix.find(itemId)?.value.orEmpty()
-        val proof = sourceFingerprint ?: return false
-        return proof.startsWith(prefix) && proof.removePrefix(prefix).isSourceDigest()
-    }
+    get() = verifiedSource(allowStableFingerprint = true)
 
 @Serializable
 data class MessageReaction(

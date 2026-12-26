@@ -38,7 +38,7 @@ import { Button, cx, EASE, IconButton, Loading, Menu, Pill, toast, useMenu } fro
 import { askConfirm } from "../ui/confirm";
 import { Icon } from "../ui/icons";
 import { NARROW, useMedia } from "../ui/media-query";
-import { Empty } from "./assistant/parts";
+import { Empty } from "./assistant/empty";
 import { lazyDialog, lazyOverlay } from "./LazyOverlay";
 import type { PendingComputer } from "./machines/AddComputer";
 import {

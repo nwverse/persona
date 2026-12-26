@@ -83,20 +83,18 @@ func TestAssistantPrepareExtensionGuidesIndexedAndDigestStability(t *testing.T) 
 		},
 	})
 
-	// Verify CLAUDE.md and AGENTS.md received the compact indexed text with zero split/remainder.
-	gotClaude, err := os.ReadFile(filepath.Join(cwd, "CLAUDE.md"))
-	if err != nil {
-		t.Fatal(err)
+	// Verify shared CLAUDE.md/AGENTS.md keep the constant stub and prepared files hold the compact indexed text.
+	for _, name := range []string{"CLAUDE.md", "AGENTS.md"} {
+		gotStub, err := os.ReadFile(filepath.Join(cwd, name))
+		if err != nil || string(gotStub) != nodeassistant.SharedAssistantStub {
+			t.Fatalf("%s = %q (%v), want constant stub", name, gotStub, err)
+		}
 	}
-	if string(gotClaude) != indexedClaude {
-		t.Fatalf("CLAUDE.md mismatch: got %d bytes, want %d", len(gotClaude), len(indexedClaude))
+	if gotClaude, ok := nodeassistant.ReadPreparedInstructions(cwd, false); !ok || gotClaude != indexedClaude {
+		t.Fatalf("prepared claude mismatch: ok=%v got %d bytes, want %d", ok, len(gotClaude), len(indexedClaude))
 	}
-	gotAgents, err := os.ReadFile(filepath.Join(cwd, "AGENTS.md"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(gotAgents) != indexedAgents {
-		t.Fatalf("AGENTS.md mismatch: got %d bytes, want %d", len(gotAgents), len(indexedAgents))
+	if gotAgents, ok := nodeassistant.ReadPreparedInstructions(cwd, true); !ok || gotAgents != indexedAgents {
+		t.Fatalf("prepared agents mismatch: ok=%v got %d bytes, want %d", ok, len(gotAgents), len(indexedAgents))
 	}
 	for _, nonClaude := range []bool{false, true} {
 		rem, err := nodeassistant.AssistantInstructionRemainder(cwd, nonClaude)
@@ -117,8 +115,8 @@ func TestAssistantPrepareExtensionGuidesIndexedAndDigestStability(t *testing.T) 
 		}
 	}
 
-	// Prefix cache protection: updating only the materialized guide bodies keeps instructionsDigest identical.
-	digestBefore := nodeassistant.InstructionsDigest(cwd)
+	// Prefix cache protection: updating only the materialized guide bodies keeps prepared instructions identical.
+	preparedBefore, _ := nodeassistant.ReadPreparedInstructions(cwd, false)
 	prepareAssistant(t, n, map[string]any{
 		"dir":       ".persona/assistant",
 		"claude_md": fullMD,
@@ -133,9 +131,9 @@ func TestAssistantPrepareExtensionGuidesIndexedAndDigestStability(t *testing.T) 
 			},
 		},
 	})
-	digestAfter := nodeassistant.InstructionsDigest(cwd)
-	if digestBefore != digestAfter {
-		t.Fatalf("instructionsDigest changed on materialized body update: %s -> %s", digestBefore, digestAfter)
+	preparedAfter, _ := nodeassistant.ReadPreparedInstructions(cwd, false)
+	if preparedBefore != preparedAfter {
+		t.Fatalf("prepared instructions changed on materialized body update")
 	}
 	for _, rt := range []string{".claude", ".agents"} {
 		ref0, err := os.ReadFile(filepath.Join(cwd, rt, "skills", nodeassistant.ExtGuidesSkillDir, nodeassistant.ExtGuidesRefSubdir, "ext-00.md"))
@@ -200,9 +198,9 @@ func TestAssistantPrepareExtensionGuidesFallbackOnConflictsSymlinksAndTraversal(
 			},
 		})
 
-		gotMD, _ := os.ReadFile(filepath.Join(cwd, "CLAUDE.md"))
-		if string(gotMD) != "FULL INLINE FALLBACK" {
-			t.Fatalf("expected inline fallback, got %q", string(gotMD))
+		gotMD, _ := nodeassistant.ReadPreparedInstructions(cwd, false)
+		if gotMD != "FULL INLINE FALLBACK" {
+			t.Fatalf("expected inline fallback, got %q", gotMD)
 		}
 		gotUser, _ := os.ReadFile(userFile)
 		if string(gotUser) != "user owned guide" {
@@ -235,9 +233,9 @@ func TestAssistantPrepareExtensionGuidesFallbackOnConflictsSymlinksAndTraversal(
 			},
 		})
 
-		gotMD, _ := os.ReadFile(filepath.Join(cwd, "CLAUDE.md"))
-		if string(gotMD) != "FULL FALLBACK B" {
-			t.Fatalf("expected inline fallback on unmanaged file conflict, got %q", string(gotMD))
+		gotMD, _ := nodeassistant.ReadPreparedInstructions(cwd, false)
+		if gotMD != "FULL FALLBACK B" {
+			t.Fatalf("expected inline fallback on unmanaged file conflict, got %q", gotMD)
 		}
 		gotUser, _ := os.ReadFile(userFile)
 		if string(gotUser) != "handcrafted ext-b" {
@@ -272,9 +270,9 @@ func TestAssistantPrepareExtensionGuidesFallbackOnConflictsSymlinksAndTraversal(
 			},
 		})
 
-		gotMD, _ := os.ReadFile(filepath.Join(cwd, "CLAUDE.md"))
-		if string(gotMD) != "FULL INLINE SYMLINK FALLBACK" {
-			t.Fatalf("expected inline fallback on symlink, got %q", string(gotMD))
+		gotMD, _ := nodeassistant.ReadPreparedInstructions(cwd, false)
+		if gotMD != "FULL INLINE SYMLINK FALLBACK" {
+			t.Fatalf("expected inline fallback on symlink, got %q", gotMD)
 		}
 		gotOutside, _ := os.ReadFile(outside)
 		if string(gotOutside) != "outside user content" {
@@ -293,9 +291,9 @@ func TestAssistantPrepareExtensionGuidesFallbackOnConflictsSymlinksAndTraversal(
 					ClaudeMD: "INDEXED",
 				},
 			})
-			gotMD, _ := os.ReadFile(filepath.Join(cwd, "CLAUDE.md"))
-			if string(gotMD) != "FULL INLINE TRAVERSAL FALLBACK" {
-				t.Fatalf("badName %q did not fall back to inline: %q", badName, string(gotMD))
+			gotMD, _ := nodeassistant.ReadPreparedInstructions(cwd, false)
+			if gotMD != "FULL INLINE TRAVERSAL FALLBACK" {
+				t.Fatalf("badName %q did not fall back to inline: %q", badName, gotMD)
 			}
 		}
 	})

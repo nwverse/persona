@@ -14,16 +14,16 @@ nonisolated enum DirectionOKRFormat {
     private static let shortDateStyle = Date.FormatStyle(date: .abbreviated, time: .omitted)
 
     /// Formats the series' current value, returning `"—"` whenever measurement data is absent
-    /// (`measurement_trust == "missing"` or `target_status == "no_measurement"`) so baseline/zero
-    /// fallbacks from the server are never shown as real observations.
+    /// (server omitted `current`, `measurement_trust == "missing"`, `target_status == "no_measurement"`,
+    /// or a definition-migration / untrusted fallback with no backing observation).
     static func currentValue(for series: DirectionOKRSeriesState?, unit: String?) -> String {
-        guard let series, series.hasCurrentMeasurement else { return "—" }
-        return value(series.current, unit: unit)
+        guard let series, series.hasCurrentMeasurement, let current = series.current else { return "—" }
+        return value(current, unit: unit)
     }
 
     static func signedDelta(for series: DirectionOKRSeriesState?, unit: String?) -> String {
-        guard let series, series.hasCurrentMeasurement else { return "—" }
-        return signedDelta(series.netChange, unit: unit)
+        guard let series, series.hasCurrentMeasurement, let netChange = series.netChange else { return "—" }
+        return signedDelta(netChange, unit: unit)
     }
 
     static func percent(for series: DirectionOKRSeriesState?) -> String? {
@@ -528,8 +528,11 @@ private struct DirectionOKRMetricRow: View, Equatable {
         let primary = metricBoard.primarySeries
         let hasMeasurement = primary?.hasCurrentMeasurement == true
         let targetLabel = primary.flatMap { DirectionOKRFormat.targetStatusLabel($0.targetStatus) }
-        let freshnessLabel = primary.flatMap {
-            DirectionOKRFormat.freshnessLabel(freshness: $0.freshnessState, trust: $0.measurementTrust)
+        let freshnessLabel = primary.flatMap { series -> String? in
+            if let label = DirectionOKRFormat.freshnessLabel(freshness: series.freshnessState, trust: series.measurementTrust) {
+                return label
+            }
+            return series.hasCurrentMeasurement ? nil : String(localized: "No Data [Direction OKR]")
         }
 
         VStack(alignment: .leading, spacing: Theme.Space.xs) {
@@ -584,6 +587,15 @@ private struct DirectionOKRMetricRow: View, Equatable {
                                 freshness: primary.freshnessState,
                                 trust: primary.measurementTrust
                             ),
+                            compact: true
+                        )
+                    }
+
+                    if let baseline = spec.baseline {
+                        Chip(
+                            text: String(localized: "Baseline \(DirectionOKRFormat.value(baseline, unit: spec.unit)) [Direction OKR]"),
+                            look: .neutral,
+                            shrinks: true,
                             compact: true
                         )
                     }

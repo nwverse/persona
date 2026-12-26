@@ -23,9 +23,9 @@ import (
 func Scan() (map[string][]Proc, error) {
 	switch runtime.GOOS {
 	case "linux":
-		return ScanLinux()
+		return scanLinux()
 	case "windows":
-		return nil, ErrScanUnsupported
+		return nil, errScanUnsupported
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -43,7 +43,7 @@ func Scan() (map[string][]Proc, error) {
 	if err != nil {
 		return nil, fmt.Errorf("ps -A: %w", err)
 	}
-	tree := ParsePSTree(string(t))
+	tree := parsePSTree(string(t))
 	owners := map[int]int{}
 	pids := make([]string, 0, 2*len(cands))
 	for pid := range cands {
@@ -51,7 +51,7 @@ func Scan() (map[string][]Proc, error) {
 		p.birth = procinfo.StartMark(pid)
 		cands[pid] = p
 		pids = append(pids, strconv.Itoa(pid))
-		if q := PtyOwner(tree, pid); q > 0 {
+		if q := ptyOwner(tree, pid); q > 0 {
 			owners[pid] = q
 			pids = append(pids, strconv.Itoa(q))
 		}
@@ -65,21 +65,18 @@ func Scan() (map[string][]Proc, error) {
 	return ParsePSEnv(string(b), cands, owners), nil
 }
 
-// ErrScanUnsupported is returned on a platform whose scan lives in the node adapter (Windows).
-var ErrScanUnsupported = fmt.Errorf("orca scan: platform scanner is not in the execution package")
+// errScanUnsupported is returned on a platform whose scan lives in the node adapter (Windows).
+var errScanUnsupported = fmt.Errorf("orca scan: platform scanner is not in the execution package")
 
-// PSNode is a process in `ps -A -o pid=,ppid=,tty=`: its parent and its controlling terminal ("??" for none).
-type PSNode struct {
+// psNode is a process in `ps -A -o pid=,ppid=,tty=`: its parent and its controlling terminal ("??" for none).
+type psNode struct {
 	ppid int
 	tty  string
 }
 
-// NewPSNode builds a process-tree node.
-func NewPSNode(ppid int, tty string) PSNode { return PSNode{ppid: ppid, tty: tty} }
-
-// ParsePSTree parses `ps -A -o pid=,ppid=,tty=`.
-func ParsePSTree(s string) map[int]PSNode {
-	out := map[int]PSNode{}
+// parsePSTree parses `ps -A -o pid=,ppid=,tty=`.
+func parsePSTree(s string) map[int]psNode {
+	out := map[int]psNode{}
 	for line := range strings.SplitSeq(s, "\n") {
 		f := strings.Fields(line)
 		if len(f) < 3 {
@@ -88,16 +85,16 @@ func ParsePSTree(s string) map[int]PSNode {
 		pid, err1 := strconv.Atoi(f[0])
 		ppid, err2 := strconv.Atoi(f[1])
 		if err1 == nil && err2 == nil {
-			out[pid] = PSNode{ppid: ppid, tty: f[2]}
+			out[pid] = psNode{ppid: ppid, tty: f[2]}
 		}
 	}
 	return out
 }
 
-// PtyOwner is the process that owns pid's pty: the first ancestor on another terminal (or none). For an agent in an
+// ptyOwner is the process that owns pid's pty: the first ancestor on another terminal (or none). For an agent in an
 // Orca pane that is Orca's terminal host; for one inside tmux, zellij, screen, script or any other pty a program in
 // the pane made, it is that program, which inherited the pane's ORCA_PANE_KEY (#5463). 0 when the chain is broken.
-func PtyOwner(tree map[int]PSNode, pid int) int {
+func ptyOwner(tree map[int]psNode, pid int) int {
 	tty := tree[pid].tty
 	if tty == "" || tty == "??" {
 		return 0
@@ -133,7 +130,7 @@ func ParsePSArgs(s string, now time.Time) map[int]Proc {
 		if !strings.Contains(stat, "+") || strings.HasPrefix(stat, "T") {
 			continue
 		}
-		agent := AgentOfCmdWithAgy(f[3:])
+		agent := agentOfCmdWithAgy(f[3:])
 		if agent == "" {
 			continue
 		}
@@ -201,13 +198,13 @@ func ParsePSEnv(s string, cands map[int]Proc, owners map[int]int) map[string][]P
 		}
 		out[pane] = append(out[pane], p)
 	}
-	SortProcs(out)
+	sortProcs(out)
 	return out
 }
 
-// ScanLinux is Scan from /proc: a process is in front when its process group is its terminal's foreground group
+// scanLinux is Scan from /proc: a process is in front when its process group is its terminal's foreground group
 // (stat's pgrp = tpgid).
-func ScanLinux() (map[string][]Proc, error) {
+func scanLinux() (map[string][]Proc, error) {
 	entries, err := os.ReadDir("/proc")
 	if err != nil {
 		return nil, err
@@ -223,18 +220,18 @@ func ScanLinux() (map[string][]Proc, error) {
 		if err != nil {
 			continue
 		}
-		agent := AgentOfCmdWithAgy(strings.Split(strings.TrimRight(string(cmd), "\x00"), "\x00"))
+		agent := agentOfCmdWithAgy(strings.Split(strings.TrimRight(string(cmd), "\x00"), "\x00"))
 		if agent == "" {
 			continue
 		}
 		stat, err := os.ReadFile(dir + "/stat")
-		if err != nil || !ProcInFront(string(stat)) {
+		if err != nil || !procInFront(string(stat)) {
 			continue
 		}
 		env, _ := os.ReadFile(dir + "/environ")
 		if pane := PaneOf(string(env)); pane != "" {
 			// A nested pty (tmux, zellij, script…) a program in the pane made: its owner carries the pane key too.
-			q := PtyOwnerLinux(pid)
+			q := ptyOwnerLinux(pid)
 			if q == 0 {
 				continue
 			}
@@ -251,12 +248,12 @@ func ScanLinux() (map[string][]Proc, error) {
 			out[pane] = append(out[pane], p)
 		}
 	}
-	SortProcs(out)
+	sortProcs(out)
 	return out, nil
 }
 
-// StatPPIDTTY reads /proc/<pid>/stat's ppid and tty_nr.
-func StatPPIDTTY(pid int) (ppid int, tty string, ok bool) {
+// statPPIDTTY reads /proc/<pid>/stat's ppid and tty_nr.
+func statPPIDTTY(pid int) (ppid int, tty string, ok bool) {
 	b, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
 	if err != nil {
 		return 0, "", false
@@ -274,18 +271,18 @@ func StatPPIDTTY(pid int) (ppid int, tty string, ok bool) {
 	return ppid, f[4], err == nil
 }
 
-// PtyOwnerLinux is PtyOwner from /proc: the first ancestor of pid on another terminal, 0 when the chain is broken.
-func PtyOwnerLinux(pid int) int {
-	_, tty, ok := StatPPIDTTY(pid)
+// ptyOwnerLinux is ptyOwner from /proc: the first ancestor of pid on another terminal, 0 when the chain is broken.
+func ptyOwnerLinux(pid int) int {
+	_, tty, ok := statPPIDTTY(pid)
 	if !ok || tty == "0" {
 		return 0
 	}
 	for cur, i := pid, 0; i < 64; i++ {
-		p, _, ok := StatPPIDTTY(cur)
+		p, _, ok := statPPIDTTY(cur)
 		if !ok || p <= 0 || p == cur {
 			return 0
 		}
-		_, t, ok := StatPPIDTTY(p)
+		_, t, ok := statPPIDTTY(p)
 		if !ok {
 			return 0
 		}
@@ -297,5 +294,5 @@ func PtyOwnerLinux(pid int) int {
 	return 0
 }
 
-// ProcInFront reads /proc/<pid>/stat: not stopped, and its process group is the terminal's foreground group.
-func ProcInFront(stat string) bool { return termhost.OrcaProcInFront(stat) }
+// procInFront reads /proc/<pid>/stat: not stopped, and its process group is the terminal's foreground group.
+func procInFront(stat string) bool { return termhost.OrcaProcInFront(stat) }

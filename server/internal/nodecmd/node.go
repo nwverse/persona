@@ -21,6 +21,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/terminaldetectors"
+	machinelocal "github.com/nwverse/persona/server/internal/node/machineops/local"
 	"github.com/nwverse/persona/server/internal/node/modelrunreg"
 	"github.com/nwverse/persona/server/internal/node/netdiag"
 	"github.com/nwverse/persona/server/internal/nodeupdate"
@@ -665,7 +666,7 @@ func resetMachineUID() error {
 	if err != nil {
 		return err
 	}
-	uid, err := node.ResetMachineUID(identity.DataDir(home))
+	uid, err := machinelocal.ResetMachineUID(identity.DataDir(home))
 	if err != nil {
 		return err
 	}

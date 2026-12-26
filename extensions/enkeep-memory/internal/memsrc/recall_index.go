@@ -1,8 +1,10 @@
 package memsrc
 
 import (
+	"context"
 	"math/bits"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -62,6 +64,10 @@ type RecallSource struct {
 	CounterCount   int
 	AgainstCount   int
 	HardRedline    string // optional hard-redline text for the Jaccard conflict gate
+
+	// HasOrdinaryUserEvidence reports whether at least one direct owner
+	// evidence row comes from a non-noise session.
+	HasOrdinaryUserEvidence bool
 }
 
 // RecallIndexOptions tunes the bounded projection.
@@ -181,6 +187,16 @@ func ProjectRecallSource(src RecallSource, opts RecallIndexOptions, day string) 
 // BuildRecallIndex projects sources through all six hard gates. It never
 // touches the cold layer or state.json.
 func BuildRecallIndex(sources []RecallSource, opts RecallIndexOptions) *RecallIndex {
+	return BuildRecallIndexCtx(nil, sources, opts)
+}
+
+// BuildRecallIndexCtx behaves like BuildRecallIndex while checking ctx in
+// batches so shutdown can abort an in-flight background build promptly.
+// Returns nil when ctx is canceled before completion.
+func BuildRecallIndexCtx(ctx context.Context, sources []RecallSource, opts RecallIndexOptions) *RecallIndex {
+	if ctx != nil && ctx.Err() != nil {
+		return nil
+	}
 	if opts.WorkflowHardCap <= 0 {
 		opts.WorkflowHardCap = 60
 	}
@@ -217,7 +233,10 @@ func BuildRecallIndex(sources []RecallSource, opts RecallIndexOptions) *RecallIn
 		RecallKindEntityFact:    {},
 		RecallKindPersonProfile: {},
 	}
-	for _, src := range sources {
+	for i, src := range sources {
+		if i&255 == 0 && ctx != nil && ctx.Err() != nil {
+			return nil
+		}
 		kind := deriveSourceKind(src)
 		if src.Tombstoned || src.Rejected {
 			// Count each rejected source exactly once, attributed to its kind.
@@ -252,6 +271,9 @@ func BuildRecallIndex(sources []RecallSource, opts RecallIndexOptions) *RecallIn
 				idx.stats.OtherRejected[reason]++
 			}
 		}
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return nil
 	}
 
 	// Capacity gate (gate 6): rank then truncate. Focus mode prioritizes the
@@ -597,15 +619,22 @@ func compactWorkflowText(s RecallSource, steps []string) string {
 	return b.String()
 }
 
+// IsNoiseSessionClass reports whether c is one of the automated or meta-dev
+// session classes blocked when no ordinary-session direct owner evidence exists.
+func IsNoiseSessionClass(c string) bool {
+	switch strings.ToLower(strings.TrimSpace(c)) {
+	case "dispatched_task", "meta_dev", "scheduled":
+		return true
+	}
+	return false
+}
+
 func workflowNoiseBlacklisted(s RecallSource) (string, bool) {
 	if isBlacklistedOrigin(s.Origin) {
 		return "noise_origin", true
 	}
-	for _, c := range s.SessionClasses {
-		cl := strings.ToLower(strings.TrimSpace(c))
-		if cl == "dispatched_task" || cl == "meta_dev" || cl == "scheduled" {
-			return "noise_session_class", true
-		}
+	if !s.HasOrdinaryUserEvidence && slices.ContainsFunc(s.SessionClasses, IsNoiseSessionClass) {
+		return "noise_session_class", true
 	}
 	for _, f := range s.Flags {
 		lf := strings.ToLower(f)

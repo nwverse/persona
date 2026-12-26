@@ -41,16 +41,6 @@ func (h *reportClaimHost) ClaimToolSource() any                                {
 func (h *reportClaimHost) ClaimConversationEvent(context.Context, string, assistantwire.AssistantViewEvent) {
 }
 func (h *reportClaimHost) ClaimCardShown(context.Context, assistantwire.StrengthCard) {}
-func (h *reportClaimHost) LegacyHealthOn(context.Context) bool                        { return false }
-func (h *reportClaimHost) LegacyTool(context.Context, healthhost.ToolCall) (string, error) {
-	return "", nil
-}
-func (h *reportClaimHost) LegacyWorkoutReport(context.Context, string, string) (assistantwire.StrengthReportPrompt, bool, error) {
-	return assistantwire.StrengthReportPrompt{}, false, nil
-}
-func (h *reportClaimHost) LegacyCardAction(context.Context, healthhost.CardAction) (healthhost.CardResult, error) {
-	return healthhost.CardResult{}, nil
-}
 
 // TestParseReportStartDayNegativeOffset pins the civil day in the owner zone:
 // UTC-midnight parsing shifted America/Los_Angeles reports to the previous day.

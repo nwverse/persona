@@ -5,10 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/archiveread"
+	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
-	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -111,21 +112,30 @@ func (s *Service) currentConnectionListed(machine string) bool {
 // older nodes). Any live hit, unlisted connection, offline node, timeout, or RPC
 // failure returns sessionStateUnknown.
 func (s *Service) probeUnlistedSession(ctx context.Context, machine, id string, matchPrefix bool) sessionPresence {
+	p, _, _, _, _ := s.probeUnlistedSessionOutcome(ctx, machine, id, matchPrefix, 0)
+	return p
+}
+
+func (s *Service) probeUnlistedSessionOutcome(ctx context.Context, machine, id string, matchPrefix bool, maxBudget time.Duration) (sessionPresence, bool, []proto.Session, bool, bool) {
 	id = strings.TrimSpace(id)
 	if machine == "" || id == "" {
-		return sessionPresenceUnknown
+		return sessionPresenceUnknown, false, nil, false, false
 	}
 	physical := s.logicalHistory().PhysicalDevices()
 	if physical != nil && !logicalhistory.PhysicalSessionUnlisted(physical, machine, id) {
-		return sessionPresenceUnknown
+		return sessionPresenceUnknown, false, nil, false, false
 	}
 	// Never decide absence from the display cache alone: Shown.Listed can hold a
 	// retained pre-reconnect snapshot or lag behind a slow list push. Probe the
 	// live node authoritatively within logicalhistory.PhysicalSessionProbeBudget (8s).
-	probeCtx, cancel := context.WithTimeout(ctx, logicalhistory.PhysicalSessionProbeBudget)
+	budget := logicalhistory.PhysicalSessionProbeBudget
+	if maxBudget > 0 && maxBudget < budget {
+		budget = maxBudget
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
 	if probeCtx.Err() != nil {
-		return sessionPresenceUnknown
+		return sessionPresenceUnknown, false, nil, false, false
 	}
 	// Prefer the non-blocking sessions.exists probe. When physical Devices is
 	// attached, check node capability announcement (matching physicalSessionMissing);
@@ -137,64 +147,19 @@ func (s *Service) probeUnlistedSession(ctx context.Context, machine, id string, 
 			tryExists = true
 		}
 	}
-	if tryExists {
-		params, _ := json.Marshal(map[string]string{"session_id": id})
-		var raw json.RawMessage
-		var err error
-		if physical != nil {
-			raw, err = physical.CallNode(probeCtx, machine, devicewire.MethodSessionsExists, params)
-		} else {
-			err = s.call(context.WithValue(probeCtx, logicalSourceKey{}, true), machine, devicewire.MethodSessionsExists, map[string]any{"session_id": id}, &raw)
-		}
-		if err == nil {
-			var answer struct {
-				Exists *bool `json:"exists"`
-			}
-			if probeCtx.Err() != nil || json.Unmarshal(raw, &answer) != nil || answer.Exists == nil {
-				return sessionPresenceUnknown
-			}
-			if *answer.Exists {
-				return sessionPresenceUnknown
-			}
-			return sessionPresenceMissing
-		}
-		if !archiveread.IsUnknownNodeMethod(err, devicewire.MethodSessionsExists) {
-			return sessionPresenceUnknown
-		}
-	}
-	if probeCtx.Err() != nil {
-		return sessionPresenceUnknown
-	}
 	// A node without session_exists_v1 (or one answering unknown method despite its
 	// announcement) keeps the full sessions.list fallback.
-	var raw json.RawMessage
-	var err error
-	if physical != nil {
-		raw, err = physical.CallNode(probeCtx, machine, DeviceSessionsList, json.RawMessage(`{}`))
-	} else {
-		err = s.call(context.WithValue(probeCtx, logicalSourceKey{}, true), machine, DeviceSessionsList, map[string]any{}, &raw)
-	}
-	if err != nil || probeCtx.Err() != nil {
-		return sessionPresenceUnknown
-	}
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &fields); err != nil {
-		return sessionPresenceUnknown
-	}
-	rawSessions, ok := fields["sessions"]
-	if !ok {
-		return sessionPresenceUnknown
-	}
-	var sessions []proto.Session
-	if len(rawSessions) > 0 && string(rawSessions) != "null" {
-		if err := json.Unmarshal(rawSessions, &sessions); err != nil {
-			return sessionPresenceUnknown
+	call := func(callCtx context.Context, method string, params json.RawMessage) (json.RawMessage, error) {
+		if physical != nil {
+			return physical.CallNode(callCtx, machine, method, params)
 		}
+		var raw json.RawMessage
+		err := s.call(context.WithValue(callCtx, logicalSourceKey{}, true), machine, method, params, &raw)
+		return raw, err
 	}
-	for _, row := range sessions {
-		if sessionNamesID(row, id) || (matchPrefix && strings.HasPrefix(row.SessionID, id)) {
-			return sessionPresenceUnknown
-		}
+	missing, trip, fb, fbComplete, hasFB := fleetinventory.ProbeNodeSession(probeCtx, id, matchPrefix, tryExists, call, archiveread.IsUnknownNodeMethod)
+	if missing {
+		return sessionPresenceMissing, trip, fb, fbComplete, hasFB
 	}
-	return sessionPresenceMissing
+	return sessionPresenceUnknown, trip, fb, fbComplete, hasFB
 }

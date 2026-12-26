@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -12,8 +13,8 @@ const (
 	sortBatchMost   = 8
 )
 
-// Classifier is the asynchronous classification seam. Implementations arrive with the later model/archive migration;
-// no model call is made during Create and no conversation is started.
+// Classifier is the asynchronous classification seam (modelClassifier in production). No model call is made during
+// Create and no conversation is started. An error wrapping errClassifierUnavailable is not a failed try.
 type Classifier interface {
 	Classify(ctx context.Context, capture Capture) (Classification, error)
 }
@@ -30,6 +31,7 @@ type Service struct {
 	scope      Scope
 	store      RecordStore
 	classifier Classifier
+	notifier   SortedNotifier
 	targets    CaptureTargets
 	now        func() time.Time
 	newID      func() (CaptureID, error)
@@ -64,6 +66,11 @@ func WithCaptureIDs(newID func() (CaptureID, error)) Option {
 // WithClassifier installs the asynchronous classifier used by Run or ClassifyPending.
 func WithClassifier(classifier Classifier) Option {
 	return func(s *Service) { s.classifier = classifier }
+}
+
+// WithNotifier tells the owner about each capture sorted from now on.
+func WithNotifier(notifier SortedNotifier) Option {
+	return func(s *Service) { s.notifier = notifier }
 }
 
 // WithCaptureTargets installs the optional trusted track-directory check for space hints.
@@ -173,10 +180,10 @@ func (s *Service) Kick() {
 	}
 }
 
-// Run classifies pending rows until ctx ends. Create never calls Classify directly, so a slow model or unavailable
-// classifier cannot delay the durable receipt.
+// Run classifies pending rows and sends their notices until ctx ends. Create never calls Classify directly, so a slow
+// model or unavailable classifier cannot delay the durable receipt.
 func (s *Service) Run(ctx context.Context) {
-	if !s.Available() || s.classifier == nil {
+	if !s.Available() || s.classifier == nil && s.notifier == nil {
 		return
 	}
 	ticker := time.NewTicker(s.poll)
@@ -197,6 +204,12 @@ func (s *Service) Run(ctx context.Context) {
 				break
 			}
 		}
+		for {
+			sent, err := s.DeliverNotices(ctx, sortBatchMost)
+			if err != nil || sent < sortBatchMost {
+				break // a notice that failed waits for the next poll
+			}
+		}
 	}
 }
 
@@ -210,6 +223,9 @@ type ClassificationBatch struct {
 
 // ClassifyPending runs at most limit pending rows. It is separate from Create so a worker, test or future scheduler
 // can own execution without changing the acknowledgement contract.
+//
+// Filing a sorted capture would follow SaveClassification here. Where captures are filed is not decided yet (#42443), so
+// a sorted capture stays in the list for the owner.
 func (s *Service) ClassifyPending(ctx context.Context, limit int) (ClassificationBatch, error) {
 	if !s.Available() || s.classifier == nil || limit <= 0 {
 		return ClassificationBatch{}, nil
@@ -231,6 +247,9 @@ func (s *Service) ClassifyPending(ctx context.Context, limit int) (Classificatio
 			if ctx.Err() != nil {
 				return batch, ctx.Err()
 			}
+			if errors.Is(classifyErr, errClassifierUnavailable) {
+				return batch, nil // the rest would meet the same model
+			}
 			if err := s.store.FailClassification(ctx, s.scope, row.ID, s.now().UTC()); err != nil {
 				return batch, err
 			}
@@ -240,7 +259,7 @@ func (s *Service) ClassifyPending(ctx context.Context, limit int) (Classificatio
 		result.Tagged = true
 		result.Categories = normalizeCategories(result.Categories)
 		result.Title = clipRunes(oneLine(result.Title), 200)
-		changed, err := s.store.SaveClassification(ctx, s.scope, row.ID, result, s.now().UTC())
+		changed, err := s.store.SaveClassification(ctx, s.scope, row.ID, result, s.notifier != nil, s.now().UTC())
 		if err != nil {
 			return batch, err
 		}
@@ -249,6 +268,35 @@ func (s *Service) ClassifyPending(ctx context.Context, limit int) (Classificatio
 		}
 	}
 	return batch, nil
+}
+
+// DeliverNotices sends at most limit waiting notices and answers how many were accepted. A failed one is kept and tried
+// again on a later round, up to maxNoticeAttempts.
+func (s *Service) DeliverNotices(ctx context.Context, limit int) (int, error) {
+	if !s.Available() || s.notifier == nil || limit <= 0 {
+		return 0, nil
+	}
+	rows, err := s.store.PendingNotices(ctx, s.scope, limit)
+	if err != nil {
+		return 0, err
+	}
+	sent := 0
+	for _, row := range rows {
+		notifyErr := s.notifier.NotifySorted(ctx, row)
+		if ctx.Err() != nil {
+			return sent, ctx.Err()
+		}
+		if errors.Is(notifyErr, errNoticeUnavailable) {
+			return sent, nil
+		}
+		if err := s.store.SettleNotice(ctx, s.scope, row.ID, notifyErr == nil); err != nil {
+			return sent, err
+		}
+		if notifyErr == nil {
+			sent++
+		}
+	}
+	return sent, nil
 }
 
 func normalizeCategories(input []Category) []Category {

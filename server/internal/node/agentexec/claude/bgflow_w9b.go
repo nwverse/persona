@@ -106,21 +106,6 @@ func NewBgPluginCaps(input, settings, permissions, classicPassedOver, interrupt 
 	}
 }
 
-// Input reports whether the plugin accepts user input for the session.
-func (c BgPluginCaps) Input() bool { return c.input }
-
-// Settings reports whether the plugin supports model/effort switching.
-func (c BgPluginCaps) Settings() bool { return c.settings }
-
-// Permissions reports whether the plugin is authorized for permission bridging.
-func (c BgPluginCaps) Permissions() bool { return c.permissions }
-
-// ClassicPassedOver reports whether classic hooks were passed over for the plugin.
-func (c BgPluginCaps) ClassicPassedOver() bool { return c.classicPassedOver }
-
-// Interrupt reports whether the plugin can interrupt a busy turn.
-func (c BgPluginCaps) Interrupt() bool { return c.interrupt }
-
 // BgFlow is the moved outside/bg Claude orchestration: source classification,
 // pane ownership, permission-mode reading, delivery/interrupt confirmation and
 // the session projection. It shows effects through BgHost only.
@@ -297,11 +282,11 @@ func (p BgProc) Tmux() string { return p.tmux }
 // Dir is the sessions directory the status file lives in.
 func (p BgProc) Dir() string { return p.dir }
 
-// OutsideCapabilities decides the capability set and read-only reason for a
+// outsideCapabilities decides the capability set and read-only reason for a
 // Claude outside Persona's panes. Read is always granted; send is granted only
 // when the peer inbox is one the node can reach. It is the pure decision core
 // of the outside capability projection.
-func OutsideCapabilities(c BgProc) (*proto.SessionCapabilities, string) {
+func outsideCapabilities(c BgProc) (*proto.SessionCapabilities, string) {
 	caps := &proto.SessionCapabilities{
 		Read:         true,
 		Modes:        proto.CanModes(false),
@@ -377,19 +362,10 @@ type PaneGraceSeen struct {
 	last  time.Time
 }
 
-// NewPaneGraceSeen records the first sight of a process.
-func NewPaneGraceSeen(start string, now time.Time) PaneGraceSeen {
+// newPaneGraceSeen records the first sight of a process.
+func newPaneGraceSeen(start string, now time.Time) PaneGraceSeen {
 	return PaneGraceSeen{start: start, first: now}
 }
-
-// Start is the process start token.
-func (e PaneGraceSeen) Start() string { return e.start }
-
-// First is when the process was first seen.
-func (e PaneGraceSeen) First() time.Time { return e.first }
-
-// Last is when the process was last seen.
-func (e PaneGraceSeen) Last() time.Time { return e.last }
 
 // ObservePaneGrace applies one claude-in-pane sighting to the per-pid book and
 // reports whether the first sight is still inside grace. Entries not looked at
@@ -404,7 +380,7 @@ func ObservePaneGrace(m map[int]PaneGraceSeen, pid int, procStart string, now ti
 	}
 	e, ok := m[pid]
 	if !ok || e.start != procStart { // first seen, or the pid now belongs to another process
-		e = NewPaneGraceSeen(procStart, now)
+		e = newPaneGraceSeen(procStart, now)
 	}
 	e.last = now
 	m[pid] = e
@@ -434,8 +410,8 @@ type BgSendOutcome struct {
 	cause      error
 }
 
-// NewBgSendOutcome builds an outcome.
-func NewBgSendOutcome(handled bool, kind, code, message string, pid int, cause error) BgSendOutcome {
+// newBgSendOutcome builds an outcome.
+func newBgSendOutcome(handled bool, kind, code, message string, pid int, cause error) BgSendOutcome {
 	return BgSendOutcome{handled: handled, kind: kind, code: code, message: message, pid: pid, cause: cause}
 }
 
@@ -496,22 +472,16 @@ func (f *BgFlow) peerVoice(ctx context.Context, executable string) peer.Voice {
 	return peer.NewVoice(false, held.From, peer.RelayMachineOf(ctx), held.FromSession, executable)
 }
 
-// SendOutside sends text to a session a Claude outside Persona's panes has open,
-// through its plugin or peer inbox. The node adapter translates the outcome into
-// the exact rpc errors (including map payloads) the callers observe.
-func (f *BgFlow) SendOutside(ctx context.Context, id, text string, images []proto.Image, wait, grace, forget time.Duration) BgSendOutcome {
-	return f.SendOutsidePriority(ctx, id, text, images, "", wait, grace, forget)
-}
-
-// SendOutsidePriority is SendOutside with a priority the caller established from
-// the transcript's full items. An empty priority uses the quick-metadata question
-// check below.
+// SendOutsidePriority sends text to a session a Claude outside Persona's panes
+// has open, through its plugin or peer inbox, with a priority the caller
+// established from the transcript's full items (an empty priority uses the
+// quick-metadata question check below).
 func (f *BgFlow) SendOutsidePriority(ctx context.Context, id, text string, images []proto.Image, forced string, wait, grace, forget time.Duration) BgSendOutcome {
 	c, ok := f.OutsideClaude(id, grace, forget)
 	if !ok {
 		return BgSendOutcome{}
 	}
-	pane := f.OutsidePane(c)
+	pane := f.outsidePane(c)
 	slash := strings.HasPrefix(strings.TrimSpace(text), "/")
 	if slash && (!CCPluginSafeSlash(text) || !f.h.HasOwnerDelivery(ctx) || forced != "" || pane != "" || len(images) > 0) {
 		// Commands require native plugin owner input; the peer inbox and outside tmux route do not run them.
@@ -523,7 +493,7 @@ func (f *BgFlow) SendOutsidePriority(ctx context.Context, id, text string, image
 	if len(images) > 0 {
 		paths, err := f.h.SaveImages(images)
 		if err != nil {
-			return NewBgSendOutcome(true, BgOutcomeUncertain, "", "", 0, err)
+			return newBgSendOutcome(true, BgOutcomeUncertain, "", "", 0, err)
 		}
 		text = AttachImages(text, paths)
 	}
@@ -550,12 +520,12 @@ func (f *BgFlow) SendOutsidePriority(ctx context.Context, id, text string, image
 				f.h.MarkSendQueued(ctx) // it runs when the turn ends
 			}
 			if now, ok := f.OutsideClaude(id, grace, forget); ok && MapBgStatus(now.status) == proto.StatusBlocked {
-				if w, ok := ctx.Value(ComputerWaitKey{}).(*bool); ok {
+				if w, ok := ctx.Value(computerWaitKey{}).(*bool); ok {
 					*w = true
 				}
 			}
 			f.h.SetOwnerDelivery(ctx, true, "")
-			return NewBgSendOutcome(true, BgOutcomeOK, "", "", 0, nil)
+			return newBgSendOutcome(true, BgOutcomeOK, "", "", 0, nil)
 		} else {
 			f.h.SetOwnerDelivery(ctx, false, why)
 		}
@@ -567,7 +537,7 @@ func (f *BgFlow) SendOutsidePriority(ctx context.Context, id, text string, image
 	p, has := peer.NewPeer(c.pid, c.messagingSocketPath, c.peerProtocol, c.dir)
 	if !has {
 		if pane != "" {
-			return NewBgSendOutcome(true, BgOutcomeRefusal, peer.CodeUnsupported, peer.MsgNoInbox, 0, nil)
+			return newBgSendOutcome(true, BgOutcomeRefusal, peer.CodeUnsupported, peer.MsgNoInbox, 0, nil)
 		}
 		return BgSendOutcome{}
 	}
@@ -577,20 +547,20 @@ func (f *BgFlow) SendOutsidePriority(ctx context.Context, id, text string, image
 	var pe *peer.SendError
 	if errors.As(err, &pe) {
 		log.Printf("send %s: claude %d's inbox refused: %v", id, c.pid, err)
-		return NewBgSendOutcome(true, BgOutcomeRefusal, pe.Code(), pe.Message(), c.pid, err).withPidPayload()
+		return newBgSendOutcome(true, BgOutcomeRefusal, pe.Code(), pe.Message(), c.pid, err).withPidPayload()
 	}
 	if peer.Taken(ctx, func() string { return f.h.TranscriptPath(id) }, offset, text, wait) {
 		log.Printf("send %s: claude %d (%s) took it through its inbox (%s)", id, c.pid, c.entrypoint, priority)
 		if now, ok := f.OutsideClaude(id, grace, forget); ok && priority == peer.Next && MapBgStatus(now.status) == proto.StatusBlocked {
-			if w, ok := ctx.Value(ComputerWaitKey{}).(*bool); ok {
+			if w, ok := ctx.Value(computerWaitKey{}).(*bool); ok {
 				*w = true
 			}
 		}
-		return NewBgSendOutcome(true, BgOutcomeOK, "", "", 0, nil)
+		return newBgSendOutcome(true, BgOutcomeOK, "", "", 0, nil)
 	}
 	if err != nil {
 		log.Printf("send %s: claude %d's inbox: %v", id, c.pid, err)
-		return NewBgSendOutcome(true, BgOutcomeUncertain, "", "", 0, err)
+		return newBgSendOutcome(true, BgOutcomeUncertain, "", "", 0, err)
 	}
 	if !p.Voice().Owner() {
 		// Keep the hold notice with the record so the pane-less held card shows the reason and is projected once known.
@@ -598,10 +568,10 @@ func (f *BgFlow) SendOutsidePriority(ctx context.Context, id, text string, image
 	}
 	if peer.HeldSeen(f.h.TranscriptPath(id), offset) {
 		log.Printf("send %s: written to claude %d's inbox, not taken within %s: it holds it for approval at the computer", id, c.pid, wait)
-		return NewBgSendOutcome(true, BgOutcomeHeld, "", "", 0, nil)
+		return newBgSendOutcome(true, BgOutcomeHeld, "", "", 0, nil)
 	}
 	log.Printf("send %s: written to claude %d's inbox, not taken within %s (held or dropped there)", id, c.pid, wait)
-	return NewBgSendOutcome(true, BgOutcomeUnconfirmed, "", "", 0, nil)
+	return newBgSendOutcome(true, BgOutcomeUnconfirmed, "", "", 0, nil)
 }
 
 // InterruptOutside stops the turn through the inbox at priority now. handled is
@@ -609,18 +579,18 @@ func (f *BgFlow) SendOutsidePriority(ctx context.Context, id, text string, image
 // rest is a handled no-op.
 func (f *BgFlow) InterruptOutside(ctx context.Context, id string, wait, grace, forget time.Duration) BgSendOutcome {
 	c, ok := f.OutsideClaude(id, grace, forget)
-	if !ok || f.OutsidePane(c) != "" {
+	if !ok || f.outsidePane(c) != "" {
 		return BgSendOutcome{}
 	}
 	if f.h.HasOwnerDelivery(ctx) && c.status == "busy" && f.h.CcPluginInterrupt(ctx, c, id) {
-		return NewBgSendOutcome(true, BgOutcomeOK, "", "", 0, nil)
+		return newBgSendOutcome(true, BgOutcomeOK, "", "", 0, nil)
 	}
 	p, has := peer.NewPeer(c.pid, c.messagingSocketPath, c.peerProtocol, c.dir)
 	if !has {
-		return NewBgSendOutcome(true, BgOutcomeRefusal, peer.CodeUnsupported, peer.MsgNoInbox, 0, nil)
+		return newBgSendOutcome(true, BgOutcomeRefusal, peer.CodeUnsupported, peer.MsgNoInbox, 0, nil)
 	}
 	if c.status != "busy" && c.status != "waiting" {
-		return NewBgSendOutcome(true, BgOutcomeOK, "", "", 0, nil) // at rest: nothing to stop, nothing sent
+		return newBgSendOutcome(true, BgOutcomeOK, "", "", 0, nil) // at rest: nothing to stop, nothing sent
 	}
 	var offset int64
 	if st, err := os.Stat(f.h.TranscriptPath(id)); err == nil {
@@ -636,23 +606,23 @@ func (f *BgFlow) InterruptOutside(ctx context.Context, id string, wait, grace, f
 	err := f.h.PeerSendAt(ctx, p, id, stop, peer.Now)
 	var pe *peer.SendError
 	if errors.As(err, &pe) {
-		return NewBgSendOutcome(true, BgOutcomeRefusal, pe.Code(), pe.Message(), c.pid, err).withPidPayload()
+		return newBgSendOutcome(true, BgOutcomeRefusal, pe.Code(), pe.Message(), c.pid, err).withPidPayload()
 	}
 	if peer.Taken(ctx, func() string { return f.h.TranscriptPath(id) }, offset, stop, wait) {
 		log.Printf("interrupt %s: claude %d took the stop through its inbox", id, c.pid)
-		return NewBgSendOutcome(true, BgOutcomeOK, "", "", 0, nil)
+		return newBgSendOutcome(true, BgOutcomeOK, "", "", 0, nil)
 	}
 	if err != nil {
-		return NewBgSendOutcome(true, BgOutcomeUncertain, "", "", 0, err)
+		return newBgSendOutcome(true, BgOutcomeUncertain, "", "", 0, err)
 	}
 	if peer.HeldSeen(f.h.TranscriptPath(id), offset) {
-		return NewBgSendOutcome(true, BgOutcomeHeld, "", "", 0, nil)
+		return newBgSendOutcome(true, BgOutcomeHeld, "", "", 0, nil)
 	}
-	return NewBgSendOutcome(true, BgOutcomeUnconfirmed, "", "", 0, nil)
+	return newBgSendOutcome(true, BgOutcomeUnconfirmed, "", "", 0, nil)
 }
 
 func bgCommandRefusal() BgSendOutcome {
-	return NewBgSendOutcome(true, BgOutcomeRefusal, peer.CodeCommand, peer.MsgCommand, 0, nil)
+	return newBgSendOutcome(true, BgOutcomeRefusal, peer.CodeCommand, peer.MsgCommand, 0, nil)
 }
 
 func (o BgSendOutcome) withPidPayload() BgSendOutcome {

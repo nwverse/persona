@@ -69,6 +69,7 @@ func evidenceOf(t *Todo) *todoEvidence {
 	}
 	if t.Brief != nil {
 		e.conversations = append(e.conversations, briefConversationsOf(t.Brief.briefRecord, t.Brief.Log)...)
+		e.conversations = append(e.conversations, t.Brief.history.Conversations...)
 	}
 	return e
 }

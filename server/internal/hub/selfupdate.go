@@ -108,12 +108,15 @@ type updater struct {
 	// Hooks the tests replace: run another binary in this process, start the watchdog, find the running binary,
 	// alert the phones.
 	exec func(path string) error
+	// clientPolicy is the rules clients are admitted by; nil means the compiled ones.
+	clientPolicy *hubPolicy
 	// handover asks the edge to switch to target, the update to build (a slot only, else nil); nil once this slot is
 	// released, else why the new one did not come up.
 	handover func(ctx context.Context, target string, build int64) error
 	// edgeConfirmed tells the edge the update this slot is the result of is confirmed (a slot only, else nil).
 	edgeConfirmed func()
 	edgeRefresh   func(context.Context, string) error
+	frontWait     *updateprogram.FrontWait // for the edge's replacement
 	startWatch    func(prev, pendingPath string) error
 	target        func() (string, error)
 	// self is the binary this hub runs as (runningBinary): persona-hub goes on as the persona-hub the update
@@ -195,7 +198,7 @@ func newUpdater(h *Hub) *updater {
 		devRun:          update.DevelopmentRequest,
 		exec:            execHubBinary,
 		startWatch:      updateprogram.StartWatchdog, target: ServerBinary, self: updateprogram.RunningBinary, services: systemServices(), confirmIn: updateConfirmIn, idleEvery: updateIdleEvery,
-		manualIdle: updateManualIdle, state: "idle",
+		manualIdle: updateManualIdle, state: "idle", frontWait: updateprogram.NewFrontWait(h.machineName, h.logf),
 		notify: func(title, body string) {
 			h.push.send(map[string]any{"aps": map[string]any{
 				"alert": map[string]any{"title": title, "body": body}, "sound": "default", "thread-id": "hub_update",
@@ -206,8 +209,7 @@ func newUpdater(h *Hub) *updater {
 	transport.Proxy = u.proxyFor
 	if h.slot != nil {
 		u.exec = u.slotExec
-		h.slot.SetIdle(u.canHandoverIdle)
-		h.slot.SetReleaseCheck(func() error { return h.verifyIdleRoster(true) })
+		u.frontWait.WatchSlot(h.slot, u.canHandoverIdle, func() error { return h.verifyIdleRoster(true) })
 		u.handover = func(ctx context.Context, target string, build int64) error {
 			return hubedge.RunChildHandoverSwitch(ctx, h.slot, target, build, !u.forceRequested(), h.cfg != nil && h.cfg.Assistant.StartsBuiltin(),
 				func() bool { return h.bus.handover.IsHolding(busAssistant) },
@@ -294,10 +296,11 @@ func newPreHubBoot(b update.Build, logger *log.Logger, slot *hubedge.Slot) *upda
 		execFn = func(path string) error { return execPreHubSlot(slot, logger, path) }
 	}
 	return updateprogram.NewBoot(updateprogram.BootOptions{
-		Dir:   update.Dir(),
-		Build: b.Number,
-		Logf:  logger.Printf,
-		Exec:  execFn,
+		Dir:     update.Dir(),
+		Build:   b.Number,
+		Standby: slot != nil && slot.Standby,
+		Logf:    logger.Printf,
+		Exec:    execFn,
 	})
 }
 
@@ -651,10 +654,6 @@ func (u *updater) recordWithProofLocked(ctx context.Context, r updateRecord, pro
 	return u.saveLocked(ctx)
 }
 
-func (u *updater) markRolledBack(p update.Pending, reason string) {
-	updateprogram.MarkRolledBack(u.dir, p, reason, u.h.logf)
-}
-
 // recordRolledBack puts an update that went back into the history and the bad builds, once the database is there.
 func (u *updater) recordRolledBack(ctx context.Context) {
 	var rb update.RolledBack
@@ -869,8 +868,8 @@ func (u *updater) refreshEdgeWhenIdle(ctx context.Context, resume bool) {
 	if u.h.slot != nil {
 		slot = u.h.slot.Name
 	}
-	attempt := updateprogram.RefreshAttempt(ctx, resume, u.dir, ControlPath(), slot, u.h.build, u.self, u.canHandoverIdle, u.edgeConfirmed, u.edgeRefresh)
-	if err := updateprogram.WaitForRefresh(ctx, u.idleEvery, resume, u.load, u.reserveEdgeRefresh, attempt); err != nil && ctx.Err() == nil {
+	attempt := updateprogram.RefreshAttempt(ctx, resume, u.dir, ControlPath(), slot, u.h.build, u.self, u.frontWait.Watch(u.canHandoverIdle), u.edgeConfirmed, u.edgeRefresh)
+	if err := updateprogram.WaitForRefresh(ctx, u.idleEvery, resume, u.load, u.reserveEdgeRefresh, attempt, u.frontWait); err != nil && ctx.Err() == nil {
 		u.h.logf("update: edge refresh: %v", err)
 	}
 }
@@ -1011,7 +1010,7 @@ func (u *updater) viewLocked(l i18n.Lang, managers []updatelayers.ManagerInput, 
 		DevelopmentProgress: u.developmentProgress, DevelopmentStarted: u.developmentStarted,
 		BackupConfig: u.developmentBackupConfigLocked, ConfigPresent: u.h.cfg != nil, ConfigDir: configDir(u.h.cfg),
 		Release: u.release, Blocked: u.blocked, Upgrade: u.upgradeStatus, UpgradeBridge: u.upgradeBridge,
-		UpgradeProblem: u.upgradeProblem,
+		UpgradeProblem: u.upgradeProblem, FrontWait: u.frontWait.View(),
 		Layers: func() *assistantwire.RedactedUpdateLayers {
 			rl := updatelayers.Redact(u.layersLocked(time.Now(), managers, nodes))
 			return &rl
@@ -1035,8 +1034,18 @@ type imageView = updateprogram.ImageView
 
 var errUpgradeRecovery = updateprogram.ErrUpgradeRecovery
 
-func (client requestClient) incompatibility(minAppBuild, minClientProtocol int) (string, error) {
-	return updateprogram.ClientIncompatibility(minAppBuild, minClientProtocol, updateprogram.BuildInfo{
+type hubPolicy = installupgrade.HubPolicy
+
+// admissionPolicy is the rules this Hub admits clients by: always its own, never a candidate's.
+func (h *Hub) admissionPolicy() hubPolicy {
+	if h.upd != nil && h.upd.clientPolicy != nil {
+		return *h.upd.clientPolicy
+	}
+	return installupgrade.RunningHubPolicy()
+}
+
+func (client requestClient) incompatibility(policy hubPolicy) (string, error) {
+	return updateprogram.ClientIncompatibility(policy, updateprogram.BuildInfo{
 		Platform: client.Platform, Channel: client.Channel, Build: client.Build,
 		ClientProtocol: client.ClientProtocol, MinHubProtocol: client.MinHubProtocol,
 	})

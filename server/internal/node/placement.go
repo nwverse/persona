@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	light "github.com/nwverse/persona/server/internal/node/agentexec/light"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
@@ -737,12 +738,12 @@ func (n *Node) setAgentsAtGen(agents []host.Agent, epoch, gen uint64, heard map[
 			}
 			if j, ok := parked[id]; ok {
 				// its claude sent the session to the background: the pane shows Claude's agents view, or the job
-				if bg := j.shownIn(a); bg != "" {
+				if bg := j.ShownIn(a.Title, validID); bg != "" {
 					if !liveTaken(m, bg) {
 						m[bg] = a
 					}
 				} else if !liveTaken(m, id) {
-					m[id], onList[id] = onAgentsList(a), true
+					m[id], onList[id] = claude.OnAgentsList(a), true
 				}
 				continue
 			}
@@ -819,12 +820,12 @@ func (n *Node) setAgentsAtGen(agents []host.Agent, epoch, gen uint64, heard map[
 			id = remembered
 		}
 		if j, ok := parked[id]; ok { // the same, as the pane's own claude tells it
-			if bg := j.shownIn(a); bg != "" {
+			if bg := j.ShownIn(a.Title, validID); bg != "" {
 				if !liveTaken(m, bg) {
 					m[bg] = a
 				}
 			} else if !liveTaken(m, id) {
-				m[id], onList[id] = onAgentsList(a), true
+				m[id], onList[id] = claude.OnAgentsList(a), true
 			}
 			continue
 		}
@@ -985,8 +986,12 @@ func (n *Node) setAgentsAtGen(agents []host.Agent, epoch, gen uint64, heard map[
 			continue
 		}
 		live[a.PaneID] = true
+		cursorUpgrade, cursorRebind := false, false
+		if a.Agent == cursorAgent {
+			cursorUpgrade, cursorRebind = cursor.ClassifyPaneTransition(was[a.PaneID], n.panes[a.PaneID], id)
+		}
 		if old := was[a.PaneID]; old != "" && old != id &&
-			(!validID(old) && light.IsPiFamily(a.Agent) || a.Agent == cursorAgent && !cursor.EIsCursorSessionID(old) && cursor.EIsCursorSessionID(id)) {
+			(!validID(old) && light.IsPiFamily(a.Agent) || cursorUpgrade) {
 			prevBound := n.panes[a.PaneID]
 			n.idAlias[old] = paneAlias{id: id, pane: a.PaneID}
 			// The pane is the session's now: herdr's restore and a later send find the real id (herdrresume.go stays
@@ -1044,7 +1049,7 @@ func (n *Node) setAgentsAtGen(agents []host.Agent, epoch, gen uint64, heard map[
 				}
 				n.launches[a.PaneID] = l
 			}
-		} else if a.Agent == cursorAgent && cursor.EIsCursorSessionID(id) && n.panes[a.PaneID] != id {
+		} else if cursorRebind {
 			// Keep n.panes and persisted pane binding pointing at the pane's current Cursor conversation (first link
 			// or /new / /resume). Never carry over task/model/history metadata from a different prior conversation.
 			prevBound := n.panes[a.PaneID]

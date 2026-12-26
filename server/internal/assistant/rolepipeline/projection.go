@@ -338,7 +338,7 @@ func StartRequest(spec *assistantwire.RolePipelinePlanSpec, roles []assistantwir
 // BlocksReview reports whether a running pipeline has not passed its final contract yet, and why. An agent that
 // stops in the middle of a stage is not a finished task, and must not wake the supervisor for task_review.
 func BlocksReview(p *assistantwire.RolePipeline) (bool, string) {
-	if p == nil || FinalPassed(p) {
+	if p == nil || FinalPassed(p) || handedOffActive(p) { // its supervisor has it, and judges the task as a whole
 		return false, ""
 	}
 	if p.State != assistantwire.RolePipelineRunning && p.State != assistantwire.RolePipelineStateRework && p.State != assistantwire.RolePipelineReady {
@@ -843,10 +843,12 @@ func HandoffDraft(p *assistantwire.RolePipeline, stage assistantwire.RolePipelin
 		return d, prev, true
 	}
 	mode := confirmed
+	hasPriorWriter := !prev.ReadOnly
 	if mode == "" {
 		if !prev.ReadOnly {
 			mode = WriterMode(prior)
 		} else if ss, ok := WriterFor(p, prev); ok {
+			hasPriorWriter = true
 			writerLaunch := launchFor(ss)
 			mode = WriterMode(writerLaunch)
 			// Only inherit full/bypassPermissions on rework when provenance proves the
@@ -872,6 +874,11 @@ func HandoffDraft(p *assistantwire.RolePipeline, stage assistantwire.RolePipelin
 		if stage.Worktree && (confirmed != "" || !prev.ReadOnly && prev.At.IsZero() && len(p.StageSessions) > 0) {
 			prev.Worktree = true
 		}
+	} else if planCap != "" {
+		d.Capability = planCap
+	} else if hasPriorWriter {
+		// A prior writer whose authority could not be proven stays workspace-bound (fail-closed).
+		d.Capability = "workspace"
 	}
 	if mode == proto.ModePlan {
 		return d, prev, !prev.ReadOnly && prior.Capability == planCap && prior.EffectiveLegacyMode() == mode
@@ -882,8 +889,6 @@ func HandoffDraft(p *assistantwire.RolePipeline, stage assistantwire.RolePipelin
 // WorkerDraft carries only explicit swap dimensions. Ordinary starts use the live role.
 func WorkerDraft(p *assistantwire.RolePipeline, stage assistantwire.RolePipelineStage, machine, cwd string) assistantwire.LaunchDraftInput {
 	d := assistantwire.LaunchDraftInput{Machine: machine, Workdir: cwd, Preset: string(stage.Role), Todo: string(p.TodoID), ReadonlyWork: stage.ReadOnly}
-	// An unconfirmed writer without a prior task grant stays workspace-bound.
-	d.Capability = "workspace"
 	if stage.ReadOnly {
 		d.Capability, d.LegacyPermissionMode = "readonly", "plan"
 	}

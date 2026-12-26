@@ -182,6 +182,24 @@ func (t *codexPreparedThread) attachArgs(argv []string) []string {
 	return codexstart.AttachArgs(argv, t.server.spec.Endpoint, t.raw)
 }
 
+// sendFirst sends a new thread its first message, once, over the connection that made it, whichever others list the
+// thread by now. That connection gone, any other that has the thread is asked as for every message; while there is none,
+// the message waits (codexstart.SendFirst). began: when the start did.
+func (t *codexPreparedThread) sendFirst(ctx context.Context, text string, began time.Time) error {
+	n, own := t.server.n, withSessionRoute(ctx, proto.SessionRouteRef{Kind: proto.SessionRouteAppServer, ID: remoteRouteID(t.server)})
+	return codexstart.SendFirst(ctx, began, func() (nobody bool, err error) {
+		if err = n.sendCodex(own, t.public, text, nil); rpcCode(err) != codeRouteUnavailable {
+			return false, err
+		}
+		if _, _, err = n.codexOwner(t.public); errors.Is(err, errCodexNoOwner) {
+			if src, ok := n.codexSource(t.public); !ok || !codexDesktopChat(src) { // the Codex App may have it
+				return true, codexOwnerRefusal(err, "")
+			}
+		}
+		return false, n.sendCodex(ctx, t.public, text, nil)
+	})
+}
+
 func (t *codexPreparedThread) discard() {
 	c := t.server
 	c.mu.Lock()
