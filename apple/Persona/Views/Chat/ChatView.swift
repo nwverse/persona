@@ -2031,9 +2031,7 @@ struct ChatView: View {
             CollaborationRoleLine(collaboration: collaboration, parent: shownKey, pinKey: line.id)
         case .row(let r):
             if let activity = line.supervisionActivity {
-                SupervisionActivityCard(activity: activity, parent: shownKey, pinKey: "source-" + line.id)
-                    .messageActionBar(id: activity.item.id, text: activity.rawText, isUser: false, date: activity.item.ts,
-                                      from: MessageSource(kind: "supervision").displayLabel, starItem: activity.item)
+                SupervisionActivityMessage(activity: activity, parent: shownKey, pinKey: "source-" + line.id)
             } else if r.errorCandidate != nil, let card = turnErrorCard(line, raw: r.errorCandidate?.text) {
                 card
             } else if minimalReplies, case .assistant = r {

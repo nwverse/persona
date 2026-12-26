@@ -75,12 +75,17 @@ final class MessageMenu {
     private(set) var rewindKey: SessionKey?
     private(set) var offersRewind = true
 
-    /// What the chat shows now. A rewind asked about for another conversation closes.
+    /// What the chat shows now. A rewind asked about for another conversation closes, and so does a message lifted there:
+    /// its bar would act on this one.
     func shows(_ key: SessionKey, viewing: Subagent?, readOnly: Bool) {
         let target = viewing == nil && !readOnly ? key : nil
         if target != rewindKey { (rewindPoint, rewinding) = (nil, nil) }
         let shown = [key.group, key.machineID, key.sessionID, viewing?.id ?? ""]
-        if shown != self.shown { stopReading() } // what waited for the rest of a message was asked for in the last one
+        if shown != self.shown {
+            stopReading() // what waited for the rest of a message was asked for in the last one
+            more = nil
+            close()
+        }
         self.shown = shown
         (rewindKey, offersRewind) = (target, target != nil)
     }
@@ -132,6 +137,7 @@ final class MessageMenu {
     }
 
     private func confirmCopy() {
+        stopReading()
         Haptics.success()
         #if os(iOS)
         say(Toast(String(localized: "Copied to clipboard"), style: .success, duration: .milliseconds(1_200)))
@@ -209,10 +215,11 @@ final class MessageMenu {
 
     /// Runs `act` with all of a message's words, never with the start of one the page cut: at once, or once the rest is
     /// read. Until then the lifted message's bar says so, or a toast where nothing is lifted, and why when it can't be.
+    /// Only the last thing asked for runs.
     func withWhole(_ bar: MessageBarInfo, then act: @escaping (MessageBarInfo) -> Void) {
+        stopReading()
         guard let rest = bar.rest else { return act(bar) }
         if lift?.bar.id == bar.id { return readLift(then: act) }
-        reading?.cancel()
         #if os(iOS)
         say(Toast(String(localized: "Loading the whole message…"), duration: .seconds(60)))
         #endif
@@ -220,6 +227,7 @@ final class MessageMenu {
             let result: Result<String, Error>
             do { result = .success(try await rest.read()) } catch { result = .failure(error) }
             guard !Task.isCancelled, let self else { return }
+            reading = nil
             #if os(iOS)
             clearCopyToast()
             #endif
@@ -261,7 +269,8 @@ final class MessageMenu {
         }
     }
 
-    private func stopReading() {
+    /// Something else was asked for: what waits for the rest of a message does not run any more.
+    func stopReading() {
         waiting = nil
         guard let reading else { return }
         reading.cancel()
@@ -541,6 +550,7 @@ private struct MessageLongPress<P: View>: ViewModifier {
 
     private func lift(_ menu: MessageMenu) {
         guard let bar else { return }
+        menu.stopReading()
         let f = place.frames
         let press = CGPoint(x: menu.anchor.x - f.row.minX, y: menu.anchor.y - f.row.minY)
         // Drawn over the page, outside the chat, in the environment it had in the chat (`MessageLift.environment`).
@@ -953,6 +963,15 @@ struct MessageActionBar: View {
                 case .selectText: action.dimmed = dimmed
                 default: break
                 }
+                return action
+            }
+        }
+        // A shortcut tapped while an earlier one still reads its message takes its place, whatever it does.
+        if pinned {
+            all = all.map { action in
+                var action = action
+                let perform = action.perform
+                action.perform = { menu.stopReading(); perform() }
                 return action
             }
         }

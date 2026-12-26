@@ -317,4 +317,142 @@ struct MessageSourceTests {
             #expect(got == expected)
         }
     }
+
+    /// The chat moves on, to another conversation or a sub-Agent, while a lifted message loads: it closes, and what was
+    /// tapped never runs on the new one.
+    @Test(arguments: [false, true]) func aLiftedMessageClosesWhenTheChatMovesOn(toSubagent: Bool) async throws {
+        let menu = MessageMenu(), hub = Hub()
+        let here = SessionKey(machineID: "box", sessionID: "a"), there = SessionKey(machineID: "box", sessionID: "b")
+        let agent = Subagent(id: "x", sessionID: "a@x", type: "Explore", description: "Look", toolUseID: "t", running: true)
+        var quoted: [String] = []
+        menu.shows(here, viewing: nil, readOnly: false)
+        let window = onScreen(menu, hub, compact: nil)
+        defer { window.isHidden = true }
+        try await press(window, menu)
+        try await until(window) { hub.asked > 0 }
+        menu.quote = { text, _, _, _ in quoted.append(text) }
+        try tap(.quote, menu)
+        menu.shows(here, viewing: nil, readOnly: false) // the same page again
+        #expect(menu.lift != nil)
+        menu.shows(toSubagent ? here : there, viewing: toSubagent ? agent : nil, readOnly: false)
+        #expect(menu.lift == nil && menu.selected == nil)
+        hub.answer(.success(whole))
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(quoted.isEmpty && menu.lift == nil)
+    }
+
+    private func cutBar(_ hub: Hub, id: String = "other#0") -> MessageBarInfo {
+        MessageBarInfo(id: id, text: "First line", isUser: false, pending: false,
+                       rest: MessageRest(read: { try await hub.read() }, words: { $0 }))
+    }
+
+    /// Another message lifted while a swipe or a shortcut still reads its own: the earlier one does not run over it.
+    @Test func liftingAMessageDropsAnEarlierRowAction() async throws {
+        let menu = MessageMenu(), earlier = Hub(), hub = Hub()
+        var got: [String] = []
+        menu.withWhole(cutBar(earlier)) { got.append($0.text) }
+        for _ in 0..<40 where earlier.answers.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        try #require(earlier.asked == 1)
+        let window = onScreen(menu, hub, compact: nil)
+        defer { window.isHidden = true }
+        try await press(window, menu)
+        try await until(window) { hub.asked > 0 }
+        #expect(menu.copyToast == nil) // nothing is loading for it any more
+        earlier.answer(.success(whole))
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(got.isEmpty && menu.lift?.reading == .reading)
+        hub.answer(.success(whole))
+        try await until(window) { menu.lift?.bar.rest == nil }
+        #expect(menu.lift?.reading == .read(whole))
+    }
+
+    /// Only the last action asked for runs, also when that one has all of its words at hand: Quote as a swipe asks for it,
+    /// and shortcuts, which on a whole message run at once.
+    @Test(arguments: [nil, .copy, .shareImage] as [MessageFooterPlacement?])
+    func anActionOnAWholeMessageDropsAnEarlierRowAction(_ shortcut: MessageFooterPlacement?) async throws {
+        let menu = MessageMenu(), hub = Hub()
+        var ran: [String] = []
+        menu.withWhole(cutBar(hub)) { _ in ran.append("earlier") }
+        for _ in 0..<40 where hub.answers.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        try #require(hub.asked == 1)
+        let short = MessageBarInfo(id: "short#0", text: "Short", isUser: false, pending: false)
+        if let shortcut {
+            let base = UIPlacementBucket(scope: .init("global"), regionId: MessageFooterPlacement.region.id,
+                                         entries: [.init(id: shortcut.id, binding: .init(hosts: ["ios"]), visibility: .hidden)])
+            let phone = UIPlacementBucket(scope: .init("ios:compact"), regionId: MessageFooterPlacement.region.id,
+                                          entries: [.init(id: shortcut.id, visibility: .pinned)])
+            let placement = UIPlacementProjection(layout: .init(baseline: [base], overrides: [phone]),
+                                                  recommendation: .init(baseline: [base]), scope: .iPhone,
+                                                  region: MessageFooterPlacement.region)
+            try #require(MessageActionBar.actions(for: short, menu: menu, placement: placement, pinned: true).first).perform()
+            #expect(shortcut == .copy ? UIPasteboard.general.string == "Short" : menu.sharing?.text == "Short")
+            if shortcut == .copy { #expect(menu.copyToast?.style == .success) }
+        } else {
+            menu.withWhole(short) { ran.append($0.text) }
+        }
+        let expected = shortcut == nil ? ["Short"] : []
+        #expect(ran == expected)
+        hub.answer(.success(whole))
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(ran == expected)
+    }
+
+    /// SwiftUI makes its accessibility elements only while something asks for them.
+    private func automation(_ on: Bool) throws {
+        let handle = try #require(dlopen("/usr/lib/libAccessibility.dylib", RTLD_NOW))
+        let set = try #require(dlsym(handle, "_AXSSetAutomationEnabled"))
+        typealias Enable = @convention(c) (Int32) -> Void
+        unsafeBitCast(set, to: Enable.self)(on ? 1 : 0)
+    }
+
+    /// With collaboration roles on, a supervision message is a card: its Quote in the chat has all of the message too.
+    @Test func quoteOnACutSupervisionCardHasAllOfIt() async throws {
+        try automation(true)
+        defer { try? automation(false) }
+        let folder = FileManager.default.temporaryDirectory.appending(path: "supervision-card-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let hub = FakeHub(), model = AppModel(stateFolder: folder)
+        model.linkHooksForTests = (transport: hub.client.transport!, socket: { SyncSocket() })
+        model.connectOnly(.demo)
+        model.forgetRestoredForTests()
+        model.apiForTests = hub.client
+        model.linksUpForTests = true
+        let group = try #require(model.hub?.group)
+        let key = SessionKey(group: group, machineID: "box", sessionID: "conv-sup")
+        let session = #"{"machine_id":"box","session_id":"conv-sup","title":"Main","status":"idle","state":"idle","assistant":true,"manager":"assistant","cwd":"/tmp"}"#
+        hub.on("GET", "/api/v1/assistant", json: """
+        {"manager":"assistant","machine_id":"box","launcher":"runner","cwd":"/tmp","main":"conv-sup","collaboration_roles":true,"conversations":[\(session)]}
+        """)
+        hub.on("GET", "/api/v1/sessions/box/conv-sup/items", json: """
+        {"items":[{"id":"sup#0","seq":1,"role":"user","kind":"text","text":"First line: two tasks need a look","full_size":90000,"source":{"kind":"supervision","title":"Retry loop"}}],"history":"h1","has_more":false}
+        """)
+        hub.on("GET", "/api/v1/sessions/box/conv-sup/items/sup%230/full", json: """
+        {"id":"sup#0","seq":1,"role":"user","kind":"text","text":"First line: two tasks need a look\\n\(Self.ending)"}
+        """)
+        model.applySessions([MachineRef(group: group, id: "box"): [try JSON.decoder.decode(Session.self, from: Data(session.utf8))]])
+        await model.refreshAssistant()
+        try #require(model.collaborationRolesEnabled(for: key))
+        await model.loadInitial(key)
+        try #require(model.chat(key).items.first?.fullSize == 90_000)
+
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = UIHostingController(rootView: NavigationStack { ChatView(key: key) }.environment(model))
+        window.isHidden = false
+        defer { window.isHidden = true }
+        func elements() -> [RuntimeCLI.Element] {
+            RuntimeCLI.elements(matching: [:]).filter { RuntimeCLI.view(of: $0.object)?.window === window }
+        }
+        let name = String(localized: "Quote")
+        func quote() -> UIAccessibilityCustomAction? {
+            elements().lazy.compactMap { ($0.object.accessibilityCustomActions ?? []).first { $0.name == name } }.first
+        }
+        try await until(window) { quote() != nil }
+        #expect(elements().contains { $0.id == "supervision-role-activity" }) // the card, not a source message
+        let action = try #require(quote())
+        _ = action.actionHandler?(action)
+        try await until(window) { model.composerContexts[key]?.isEmpty == false }
+        let words = try #require(model.composerContexts[key]?.first?.text)
+        #expect(words.contains("First line") && words.contains(Self.ending))
+    }
 }
