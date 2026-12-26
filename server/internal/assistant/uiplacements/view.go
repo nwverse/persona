@@ -395,15 +395,25 @@ func resolveRegion(layout Layout, recommendation Recommendation, region Released
 	}
 
 	// Released order is the base; active adopted entries permute only within their occupied positions.
-	// Unadopted, dormant (unbound), and unknown entries stay fixed and never disturb other positions.
-	for _, layer := range baseLayers {
-		entryIDs := make([]Key, 0, len(layer.entries))
-		for _, entry := range layer.entries {
-			if activeSet[entry.key] {
-				entryIDs = append(entryIDs, entry.key)
+	// Accumulate first-seen active IDs across baseline layers then override layers (mirroring combine's
+	// membership pass while excluding unbound/dormant/unknown entries), permute once, and then apply
+	// each layer's explicit order filtered to active entries.
+	seen := make(map[Key]bool, len(activeSet))
+	firstSeen := make([]Key, 0, len(activeSet))
+	collectFirstSeen := func(layers []Bucket) {
+		for _, layer := range layers {
+			for _, entry := range layer.entries {
+				if activeSet[entry.key] && !seen[entry.key] {
+					seen[entry.key] = true
+					firstSeen = append(firstSeen, entry.key)
+				}
 			}
 		}
-		permuteResolved(entries, entryIDs)
+	}
+	collectFirstSeen(baseLayers)
+	collectFirstSeen(overrideLayers)
+	permuteResolved(entries, firstSeen)
+	for _, layer := range baseLayers {
 		permuteResolved(entries, filterActiveOrder(layer.order, activeSet))
 	}
 	for _, layer := range overrideLayers {

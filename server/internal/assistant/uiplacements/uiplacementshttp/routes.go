@@ -51,6 +51,7 @@ type handler struct {
 	// When nil, ?resolved=<host> stays rejected and ui_placements_resolved_v1 is not active.
 	released    uiplacementsadapt.ReleasedSource
 	planCatalog PlanCatalogSource
+	bots        BotsListed // the default of Android's Bots section (bots_default.go)
 	usagePool   func(context.Context) context.Context
 }
 
@@ -400,6 +401,9 @@ func (h handler) get(w http.ResponseWriter, r *http.Request, st Store, owner ass
 	// settings layer serves its last-good value.
 	if h.backgroundActivity != nil && owner.Kind == assistantwire.UIPlacementOwnerKindHubPublic {
 		_ = h.backgroundActivity.Reconcile(ctx, &state)
+	}
+	if owner.Kind == assistantwire.UIPlacementOwnerKindHubPublic && h.bots.now() {
+		showBots(&state)
 	}
 	apierr.WriteJSON(w, state)
 }

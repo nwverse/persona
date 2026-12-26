@@ -281,5 +281,6 @@ func (s *Service) restoreInbox(ctx context.Context, ids []string) {
 		}
 		b.stored(&it)
 		b.publishItem(it.ID, &it)
+		b.observeCardFiling(&it)
 	}
 }

@@ -3,6 +3,7 @@ import { act, type ComponentProps } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PublicPlacements } from "../lib/ui-placements-client";
+import type { PlacementsWithResolved } from "../lib/ui-placements-resolve";
 import {
   uIPlacementEntryVariantID,
   uIPlacementID,
@@ -10,6 +11,7 @@ import {
   uIPlacementRegionID,
   uIPlacementRevision,
   uIPlacementScope,
+  uIPlacementVariantID,
   type UIPlacementBucket,
   type UIPlacementVisibility,
 } from "../lib/ui-placements-wire";
@@ -637,6 +639,176 @@ describe("sidebar placement pure projections", () => {
     );
     expect(projectSidebarConversations(enabledRegular, "regular", 5).showCreateDirection).toBe(true);
     expect(projectSidebarConversations(enabledRegular, "compact", 5).showCreateDirection).toBe(false);
+  });
+
+  it("keeps unadopted New chat and Display options when editing only style, limit, origin icon, or partial entries, while honoring explicit hide", () => {
+    const base = makeSnapshot();
+
+    // 1. Style-only edit (three-column / compact) with no entries in bucket.
+    for (const variant of ["three-column", "compact"] as const) {
+      const styleOnly: PublicPlacements = {
+        ...base,
+        effective: [{
+          scope: uIPlacementScope("web:regular"),
+          region_id: uIPlacementRegionID(SIDEBAR_CONVERSATIONS_REGION),
+          variant: uIPlacementVariantID(variant),
+        }],
+      };
+      const projected = projectSidebarConversations(styleOnly, "regular", 5);
+      expect(projected.variant).toBe(variant);
+      expect(projected.actions).toEqual([NAV_CONVERSATION_DISPLAY, NAV_CONVERSATION_CREATE]);
+      expect(projected.showDisplay).toBe(true);
+      expect(projected.showCreate).toBe(true);
+    }
+
+    // 2. Limit-only edit with no entries in bucket.
+    const limitOnly: PublicPlacements = {
+      ...base,
+      effective: [{
+        scope: uIPlacementScope("web:regular"),
+        region_id: uIPlacementRegionID(SIDEBAR_CONVERSATIONS_REGION),
+        limit: 3,
+      }],
+    };
+    const projectedLimit = projectSidebarConversations(limitOnly, "regular", 5);
+    expect(projectedLimit.recentLimit).toBe(3);
+    expect(projectedLimit.actions).toEqual([NAV_CONVERSATION_DISPLAY, NAV_CONVERSATION_CREATE]);
+    expect(projectedLimit.showDisplay).toBe(true);
+    expect(projectedLimit.showCreate).toBe(true);
+
+    // 3. Hiding only the origin icon in a partial bucket.
+    const originOnly: PublicPlacements = {
+      ...base,
+      effective: [{
+        scope: uIPlacementScope("web:regular"),
+        region_id: uIPlacementRegionID(SIDEBAR_CONVERSATIONS_REGION),
+        entries: [webEntry(NAV_CONVERSATION_ROW_ORIGIN, "hidden")],
+      }],
+    };
+    const projectedOrigin = projectSidebarConversations(originOnly, "regular", 5);
+    expect(projectedOrigin.rowDisplay.originMark).toBe(false);
+    expect(projectedOrigin.actions).toEqual([NAV_CONVERSATION_DISPLAY, NAV_CONVERSATION_CREATE]);
+    expect(projectedOrigin.showDisplay).toBe(true);
+    expect(projectedOrigin.showCreate).toBe(true);
+
+    // 4. Partial entries + limit 3 (mirrors compact_focus / #36814 scenario).
+    const partialWithLimit: PublicPlacements = {
+      ...base,
+      effective: [{
+        scope: uIPlacementScope("web:regular"),
+        region_id: uIPlacementRegionID(SIDEBAR_CONVERSATIONS_REGION),
+        limit: 3,
+        entries: [
+          webEntry(NAV_CONVERSATION_STATUS_COUNTS, "hidden"),
+          webEntry(NAV_CONVERSATION_HOVER_CARD, "hidden"),
+          webEntry(NAV_CONVERSATION_VIEW_ALL, "hidden"),
+        ],
+      }],
+    };
+    const projectedPartial = projectSidebarConversations(partialWithLimit, "regular", 5);
+    expect(projectedPartial.actions).toEqual([NAV_CONVERSATION_DISPLAY, NAV_CONVERSATION_CREATE]);
+    expect(projectedPartial.showDisplay).toBe(true);
+    expect(projectedPartial.showCreate).toBe(true);
+    expect(projectedPartial.showStatusCounts).toBe(false);
+    expect(projectedPartial.showHoverCard).toBe(false);
+    expect(projectedPartial.showViewAll).toBe(false);
+    expect(projectedPartial.recentLimit).toBe(3);
+
+    // 5. Explicit hidden choice still removes the hidden action while keeping the sibling visible.
+    const hideCreate: PublicPlacements = {
+      ...base,
+      effective: [{
+        scope: uIPlacementScope("web:regular"),
+        region_id: uIPlacementRegionID(SIDEBAR_CONVERSATIONS_REGION),
+        entries: [webEntry(NAV_CONVERSATION_CREATE, "hidden")],
+      }],
+    };
+    const projectedHideCreate = projectSidebarConversations(hideCreate, "regular", 5);
+    expect(projectedHideCreate.actions).toEqual([NAV_CONVERSATION_DISPLAY]);
+    expect(projectedHideCreate.showDisplay).toBe(true);
+    expect(projectedHideCreate.showCreate).toBe(false);
+
+    const hideDisplay: PublicPlacements = {
+      ...base,
+      effective: [{
+        scope: uIPlacementScope("web:regular"),
+        region_id: uIPlacementRegionID(SIDEBAR_CONVERSATIONS_REGION),
+        entries: [webEntry(NAV_CONVERSATION_DISPLAY, "hidden")],
+      }],
+    };
+    const projectedHideDisplay = projectSidebarConversations(hideDisplay, "regular", 5);
+    expect(projectedHideDisplay.actions).toEqual([NAV_CONVERSATION_CREATE]);
+    expect(projectedHideDisplay.showDisplay).toBe(false);
+    expect(projectedHideDisplay.showCreate).toBe(true);
+  });
+
+  it("prefers server-computed resolved regions across sidebar header, conversations, agents, and footer", () => {
+    const withResolved: PlacementsWithResolved = {
+      ...makeSnapshot(),
+      resolved: [
+        {
+          scope: uIPlacementScope("web:regular"),
+          region_id: uIPlacementRegionID(SIDEBAR_HEADER_REGION),
+          count_rule: "overflow",
+          limit: 2,
+          entries: [
+            { id: uIPlacementID(NAV_OPEN_SPLIT), visibility: "pinned", variant: uIPlacementEntryVariantID("icon-label"), source: "override" },
+            { id: uIPlacementID(NAV_SEARCH_CHATS), visibility: "pinned", source: "released" },
+            { id: uIPlacementID(NAV_THEME), visibility: "hidden", source: "override" },
+            { id: uIPlacementID(NAV_FULLSCREEN), visibility: "pinned", source: "override" },
+          ],
+        },
+        {
+          scope: uIPlacementScope("web:regular"),
+          region_id: uIPlacementRegionID(SIDEBAR_CONVERSATIONS_REGION),
+          count_rule: "content",
+          limit: 3,
+          variant: uIPlacementVariantID("three-column"),
+          entries: [
+            { id: uIPlacementID(NAV_CONVERSATION_CREATE), visibility: "pinned", source: "override" },
+            { id: uIPlacementID(NAV_CONVERSATION_DISPLAY), visibility: "pinned", source: "released" },
+            { id: uIPlacementID(NAV_CONVERSATION_ROW_ORIGIN), visibility: "hidden", source: "override" },
+          ],
+        },
+        {
+          scope: uIPlacementScope("web:regular"),
+          region_id: uIPlacementRegionID(SIDEBAR_AGENTS_REGION),
+          count_rule: "none",
+          entries: [
+            { id: uIPlacementID(NAV_SIDEBAR_HISTORY), visibility: "hidden", source: "override" },
+          ],
+        },
+        {
+          scope: uIPlacementScope("web:regular"),
+          region_id: uIPlacementRegionID(SIDEBAR_FOOTER_REGION),
+          count_rule: "none",
+          entries: [
+            { id: uIPlacementID(NAV_SIDEBAR_USAGE), visibility: "pinned", variant: uIPlacementEntryVariantID("compact"), source: "override" },
+          ],
+        },
+      ],
+    };
+
+    const header = projectSidebarHeader(withResolved, "regular");
+    expect(header.barOrder).toEqual([NAV_OPEN_SPLIT, NAV_SEARCH_CHATS]);
+    expect(header.variants[NAV_OPEN_SPLIT]).toBe("icon-label");
+    expect(header.showThemeInMenu).toBe(false);
+    expect(header.fullscreenPinned).toBe(true);
+
+    const conv = projectSidebarConversations(withResolved, "regular", 5);
+    expect(conv.actions).toEqual([NAV_CONVERSATION_CREATE, NAV_CONVERSATION_DISPLAY]);
+    expect(conv.recentLimit).toBe(3);
+    expect(conv.variant).toBe("three-column");
+    expect(conv.rowDisplay.originMark).toBe(false);
+
+    const agents = projectSidebarAgents(withResolved, "regular");
+    expect(agents.showHistory).toBe(false);
+    expect(agents.showTerminal).toBe(true);
+
+    const footer = projectSidebarFooter(withResolved, "regular");
+    expect(footer.showSpaces).toBe(true);
+    expect(footer.showUsage).toBe(true);
+    expect(footer.usageVariant).toBe("compact");
   });
 });
 
@@ -1941,5 +2113,78 @@ describe("Sidebar and AssistantSwitcherMenu runtime placement wiring", () => {
         cancelBtn!.click();
       });
     }
+  });
+
+  it("renders visible and clickable New chat and Display options in Sidebar under partial style, limit, and origin-icon edits, and hides on explicit hidden", () => {
+    const scenarios: Array<{ label: string; bucket: UIPlacementBucket }> = [
+      {
+        label: "style-only",
+        bucket: {
+          scope: uIPlacementScope("web:regular"),
+          region_id: uIPlacementRegionID(SIDEBAR_CONVERSATIONS_REGION),
+          variant: uIPlacementVariantID("three-column"),
+        },
+      },
+      {
+        label: "limit-only",
+        bucket: {
+          scope: uIPlacementScope("web:regular"),
+          region_id: uIPlacementRegionID(SIDEBAR_CONVERSATIONS_REGION),
+          limit: 3,
+        },
+      },
+      {
+        label: "origin-icon-hidden",
+        bucket: {
+          scope: uIPlacementScope("web:regular"),
+          region_id: uIPlacementRegionID(SIDEBAR_CONVERSATIONS_REGION),
+          entries: [webEntry(NAV_CONVERSATION_ROW_ORIGIN, "hidden")],
+        },
+      },
+      {
+        label: "partial-entries-with-limit-3",
+        bucket: {
+          scope: uIPlacementScope("web:regular"),
+          region_id: uIPlacementRegionID(SIDEBAR_CONVERSATIONS_REGION),
+          limit: 3,
+          entries: [
+            webEntry(NAV_CONVERSATION_STATUS_COUNTS, "hidden"),
+            webEntry(NAV_CONVERSATION_HOVER_CARD, "hidden"),
+            webEntry(NAV_CONVERSATION_VIEW_ALL, "hidden"),
+          ],
+        },
+      },
+    ];
+
+    for (const scenario of scenarios) {
+      placementsState.value = { ...makeSnapshot(), effective: [scenario.bucket] };
+      act(() => {
+        root.render(<Sidebar route={{ name: "persona" }} onSearch={() => {}} onNewAgent={() => {}} />);
+      });
+      const createEl = host.querySelector<HTMLElement>(`[data-ui-placement="${NAV_CONVERSATION_CREATE}"]`);
+      const displayEl = host.querySelector<HTMLButtonElement>(`[data-ui-placement="${NAV_CONVERSATION_DISPLAY}"]`);
+      expect(createEl, `${scenario.label}: New chat visible`).not.toBeNull();
+      expect(displayEl, `${scenario.label}: Display options visible`).not.toBeNull();
+      expect(displayEl!.disabled, `${scenario.label}: Display options enabled`).toBe(false);
+      // Clicking Display options opens its menu cleanly.
+      act(() => displayEl!.click());
+      expect(document.querySelector('[role="menu"]'), `${scenario.label}: Display options menu opens`).not.toBeNull();
+      act(() => displayEl!.click());
+    }
+
+    // Explicit hidden removes New chat while keeping Display options visible.
+    placementsState.value = {
+      ...makeSnapshot(),
+      effective: [{
+        scope: uIPlacementScope("web:regular"),
+        region_id: uIPlacementRegionID(SIDEBAR_CONVERSATIONS_REGION),
+        entries: [webEntry(NAV_CONVERSATION_CREATE, "hidden")],
+      }],
+    };
+    act(() => {
+      root.render(<Sidebar route={{ name: "persona" }} onSearch={() => {}} onNewAgent={() => {}} />);
+    });
+    expect(host.querySelector(`[data-ui-placement="${NAV_CONVERSATION_CREATE}"]`)).toBeNull();
+    expect(host.querySelector(`[data-ui-placement="${NAV_CONVERSATION_DISPLAY}"]`)).not.toBeNull();
   });
 });

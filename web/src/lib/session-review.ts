@@ -3,7 +3,8 @@
 // that is under way (kept per session in this browser), and the review as the message the agent gets. Drawn by
 // views/session/ReviewPanel.tsx.
 import { api, enc } from "./api";
-import { codeQuote, type DiffScope } from "./comments";
+import { type DiffScope } from "./comments";
+import { codeQuote } from "./comments-code";
 import type { Hunk, Thread } from "./code-view";
 import { hunkRows } from "./hunk-rows";
 import { withQuoteBlock, type DraftQuote } from "./drafts";

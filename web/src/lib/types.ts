@@ -209,6 +209,8 @@ export interface SessionCapabilities {
   model_queue?: boolean;
   queue_edit?: boolean;
   queue_send_now?: boolean;
+  /** Set, possibly empty, where only these messages can be taken back, each by its id (interactive Claude Code). */
+  queue_withdraw?: { client_msg_id: string; text: string }[];
   approve?: boolean;
   /** This session can receive replies to its native async questions. */
   answer_questions?: boolean;

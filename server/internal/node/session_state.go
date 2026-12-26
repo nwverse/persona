@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/compaction/discussion"
 	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
@@ -112,6 +113,7 @@ type sessionState struct {
 	StyleInstructions       string                        `json:"style_instructions,omitempty"`    // the tone card it runs with; never a guest's
 	SessionProfile          string                        `json:"session_profile,omitempty"`       // manager-attested session profile ("router")
 	SystemPrompt            string                        `json:"system_prompt,omitempty"`         // manager-attested router custom prompt; never a guest's
+	Opening                 *nodeassistant.OpeningRecord  `json:"opening_freeze,omitempty"`        // frozen per-conversation opening record; never a guest's or visitor's
 	RouterPreassignedID     string                        `json:"router_preassigned_id,omitempty"` // preassigned router session id when runtime chose a different final id
 	StartedAt               time.Time                     `json:"started_at"`
 	ExternalResume          bool                          `json:"external_resume,omitempty"`
@@ -331,7 +333,7 @@ func (s *stateFile) merge(m map[string]sessionState) {
 					s.revokedGuestRooms[revRoomID] = revokedGuest{kind: cmp.Or(specificGuestKind(prevRoom.kind, effKind), guestMeeting), cwd: cmp.Or(prevRoom.cwd, strings.TrimSpace(v.Cwd))}
 				}
 			}
-			if s.pendingTaint.Reconcile(id, &v.ContentTaint, &v.contentTaintCleared) || s.pendingBoundary.Reconcile(id, &v.BoundaryConstraints) {
+			if tainted, bounded := s.pendingTaint.Reconcile(id, &v.ContentTaint, &v.contentTaintCleared), s.pendingBoundary.Reconcile(id, &v.BoundaryConstraints); tainted || bounded {
 				overrides = append(overrides, pendingWrite{id: id, v: v})
 			}
 			s.storeLocked(id, v)
@@ -391,7 +393,7 @@ func (s *stateFile) merge(m map[string]sessionState) {
 				cur.RevokedGuestRoomID = cmp.Or(cur.RevokedGuestRoomID, v.RevokedGuestRoomID)
 			}
 			cur.RemoteAgent = cur.RemoteAgent || v.RemoteAgent
-			if s.pendingTaint.Reconcile(id, &cur.ContentTaint, &cur.contentTaintCleared) || s.pendingBoundary.Reconcile(id, &cur.BoundaryConstraints) {
+			if tainted, bounded := s.pendingTaint.Reconcile(id, &cur.ContentTaint, &cur.contentTaintCleared), s.pendingBoundary.Reconcile(id, &cur.BoundaryConstraints); tainted || bounded {
 				overrides = append(overrides, pendingWrite{id: id, v: cur})
 			}
 			s.storeLocked(id, cur)
@@ -425,6 +427,11 @@ func (v *sessionState) keepLaunchMetadata(previous sessionState) {
 		v.ContentTaint = proto.MergeContentTaint(v.ContentTaint, previous.ContentTaint)
 	}
 	v.BoundaryConstraints = proto.MergeBoundaryConstraints(v.BoundaryConstraints, previous.BoundaryConstraints)
+	if v.Guest == nil && !v.Visitor {
+		v.Opening = nodeassistant.MergeOpening(previous.Opening, v.Opening)
+	} else {
+		v.Opening = nil
+	}
 	nodekit.PreserveRouterState(&v.SessionProfile, &v.SystemPrompt, &v.RouterPreassignedID, &v.StartOpID, previous.SessionProfile, previous.SystemPrompt, previous.RouterPreassignedID, previous.StartOpID)
 }
 
@@ -439,7 +446,7 @@ func (s *stateFile) mutateOrPend(id string, onMissing func(), onPresent func(*se
 		return
 	}
 	onPresent(&v)
-	s.storeLocked(id, v)
+	v = s.storeLocked(id, v)
 	persist := s.persist
 	s.mu.Unlock()
 	if persist != nil {
@@ -576,7 +583,7 @@ func (s *stateFile) setUltracode(id string, rec ultracodeRecord) bool {
 		return false
 	}
 	v.Ultracode = &rec
-	s.storeLocked(id, v)
+	v = s.storeLocked(id, v)
 	persist := s.persist
 	s.mu.Unlock()
 	if persist != nil {
@@ -643,7 +650,7 @@ func (s *stateFile) restoreLaunch(id string, prev sessionState, had bool, launch
 		v.Launcher, v.Model, v.ModelFingerprint = launcher, "", ""
 	}
 	v.PendingSwitch = nil
-	s.storeLocked(id, v)
+	v = s.storeLocked(id, v)
 	persist := s.persist
 	s.mu.Unlock()
 	if persist != nil {
@@ -669,7 +676,7 @@ func (s *stateFile) adoptSwitch(id string, v sessionState) {
 		cur.ModelSource = v.ModelSource
 		cur.Launcher, cur.Model, cur.ModelFingerprint, cur.ModelEffort = v.Launcher, v.Model, v.ModelFingerprint, v.ModelEffort
 		cur.Cwd, cur.StartedAt, cur.PlanThen, cur.Pane, cur.PendingSwitch = v.Cwd, v.StartedAt, v.PlanThen, v.Pane, v.PendingSwitch
-		cur.DispatchReadonly = cur.DispatchReadonly || v.DispatchReadonly
+		cur.DispatchReadonly, cur.BoundaryConstraints = cur.DispatchReadonly || v.DispatchReadonly, proto.MergeBoundaryConstraints(cur.BoundaryConstraints, v.BoundaryConstraints)
 		runtimeextras.MergeReadonlyBinding(&cur.EnforceReadonlyRuntime, &cur.EnforceReadonlyOSSandbox, v.EnforceReadonlyRuntime, v.EnforceReadonlyOSSandbox)
 		cur.PendingModel = v.PendingModel
 		cur.EngineHistory, cur.PendingHandoff = v.EngineHistory, v.PendingHandoff // a switch to another engine (engine_switch.go)
@@ -684,7 +691,7 @@ func (s *stateFile) adoptSwitch(id string, v sessionState) {
 		}
 		v = cur
 	}
-	s.storeLocked(id, v)
+	v = s.storeLocked(id, v)
 	persist := s.persist
 	s.mu.Unlock()
 	if persist != nil {
@@ -755,8 +762,7 @@ func (s *stateFile) updateRecordLocked(id string, initial *sessionState, change 
 	if ok && s.Sessions[id].Visitor {
 		v.Visitor = true
 	}
-	s.storeLocked(id, v)
-	return v, s.persist, true
+	return s.storeLocked(id, v), s.persist, true
 }
 
 // putBack puts session id's record back as it was (prev) before a start that did not come up wrote over it: a switch
@@ -927,8 +933,9 @@ func (s *stateFile) hasGuestRoomID(roomID string) (sessionState, bool) {
 	return sessionState{}, false
 }
 
-// storeLocked writes v as session id's record (mu held), keeping guestRooms right.
-func (s *stateFile) storeLocked(id string, v sessionState) {
+// storeLocked writes v, with what was pending for it, as session id's record (mu held), keeping guestRooms right.
+// It returns the record it stored: persist that one, not v.
+func (s *stateFile) storeLocked(id string, v sessionState) sessionState {
 	old := s.Sessions[id]
 	v.paneRun = nil
 	if v.Pane != "" && old.Pane == v.Pane && old.StartedAt.Equal(v.StartedAt) && old.Incarnation == v.Incarnation {
@@ -942,14 +949,20 @@ func (s *stateFile) storeLocked(id string, v sessionState) {
 	}
 	s.pendingBoundary.Reconcile(id, &v.BoundaryConstraints)
 	s.Sessions[id] = v
+	return v
 }
 
-// dropLocked removes session id's record (mu held), keeping guestRooms right.
-func (s *stateFile) dropLocked(id string) {
-	if s.Sessions[id].GuestRoomID != "" {
+// dropLocked removes session id's record (mu held), keeping guestRooms right. It returns the record with what was
+// pending for it, to persist as a tombstone; the pending entry stays, for reads of the id now without a record.
+func (s *stateFile) dropLocked(id string) sessionState {
+	old := s.Sessions[id]
+	if old.GuestRoomID != "" {
 		s.guestRooms = nil
 	}
 	delete(s.Sessions, id)
+	old.ContentTaint = proto.MergeContentTaint(old.ContentTaint, s.pendingTaint.Get(id))
+	old.BoundaryConstraints = proto.MergeBoundaryConstraints(old.BoundaryConstraints, s.pendingBoundary.Get(id))
+	return old
 }
 
 // revokedGuestKind reports whether id was revoked/aborted/deleted as a guest session in this node process.
@@ -1153,7 +1166,7 @@ func (s *stateFile) put(id string, v sessionState) bool {
 		return false
 	}
 	s.indexStartAlias(id, v.LaunchTranscript)
-	s.storeLocked(id, v)
+	v = s.storeLocked(id, v)
 	persist := s.persist
 	s.mu.Unlock()
 	if persist != nil {
@@ -1209,7 +1222,7 @@ func (s *stateFile) revokeGuestWithCwd(id, kind, cwd string) {
 	old := s.Sessions[id]
 	prevRev := s.revokedGuests[id]
 	roomID := cmp.Or(strings.TrimSpace(old.GuestRoomID), strings.TrimSpace(s.provisionalGuestRooms[id]))
-	s.dropLocked(id)
+	old = s.dropLocked(id)
 	delete(s.provisionalGuestRooms, id)
 	effectiveKind := specificGuestKind(kind, old.GuestKind, prevRev.kind)
 	tombstoneKind := cmp.Or(effectiveKind, "revoked")
@@ -1228,13 +1241,9 @@ func (s *stateFile) revokeGuestWithCwd(id, kind, cwd string) {
 	persist := s.persist
 	s.mu.Unlock()
 	if persist != nil {
-		old.Guest = []string{}
-		old.GuestKind = tombstoneKind
-		old.GuestRoomID = ""
+		old.Guest, old.GuestKind, old.GuestRoomID = []string{}, tombstoneKind, ""
 		old.RevokedGuestRoomID = cmp.Or(roomID, strings.TrimSpace(old.RevokedGuestRoomID))
-		if old.Cwd == "" && effectiveCwd != "" {
-			old.Cwd = effectiveCwd
-		}
+		old.Cwd = cmp.Or(old.Cwd, effectiveCwd)
 		if old.StartedAt.IsZero() {
 			old.StartedAt = time.Now().UTC()
 		}
@@ -1255,7 +1264,7 @@ func (s *stateFile) delete(id string) {
 	old, had := s.Sessions[id]
 	prevRev := s.revokedGuests[id]
 	roomID := cmp.Or(strings.TrimSpace(old.GuestRoomID), strings.TrimSpace(s.provisionalGuestRooms[id]))
-	s.dropLocked(id)
+	old = s.dropLocked(id)
 	delete(s.provisionalGuestRooms, id)
 	wasGuest := (had && (old.Guest != nil || old.GuestKind != "" || old.GuestRoomID != "")) || roomID != ""
 	effKind := specificGuestKind(old.GuestKind, prevRev.kind)
@@ -1279,9 +1288,7 @@ func (s *stateFile) delete(id string) {
 	if wasGuest && persist != nil {
 		old.Guest, old.GuestKind, old.GuestRoomID = []string{}, tombstoneKind, ""
 		old.RevokedGuestRoomID = cmp.Or(roomID, strings.TrimSpace(old.RevokedGuestRoomID))
-		if old.Cwd == "" && effectiveCwd != "" {
-			old.Cwd = effectiveCwd
-		}
+		old.Cwd = cmp.Or(old.Cwd, effectiveCwd)
 		persist(id, old)
 	} else if !wasGuest && onDelete != nil {
 		onDelete(id)

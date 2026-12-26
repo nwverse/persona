@@ -12,7 +12,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/identity"
-	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 )
 
 // grantedOfficeProgram is where the office extension's program is in a persona-office skill on this computer.
@@ -172,28 +171,27 @@ func readFileString(t *testing.T, p string) string {
 }
 
 // A running Claude assistant reads its no-ask rules only at start: once they change under it (the built-in's script
-// written, a granted skill come or gone), the next idle message resumes it in a fresh process (instructionsStale); while
+// written, a granted skill come or gone), the next idle message resumes it in a fresh process (noAskStale); while
 // they stay, it is left running.
 func TestAssistantRestartsWhenItsNoAskRulesChange(t *testing.T) {
 	t.Setenv("PERSONA_PLUGIN_SKILLS_DIR", t.TempDir())
 	cwd, skills := t.TempDir(), filepath.Join(t.TempDir(), ".claude", "skills")
-	p := &assistantProc{agent: "claude", cwd: cwd, instructions: nodeassistant.InstructionsDigest(cwd), noAskSkills: skills,
-		noAsk: assistantskills.NoAskKey(skills)}
-	if p.instructionsStale() {
+	p := &assistantProc{agent: "claude", cwd: cwd, noAskSkills: skills, noAsk: assistantskills.NoAskKey(skills)}
+	if p.noAskStale() {
 		t.Fatal("nothing changed, yet stale")
 	}
 	if err := assistantskills.Sync(skills, t.TempDir(), assistantskills.Selection{}, func(string, ...any) {}); err != nil {
 		t.Fatal(err)
 	}
-	if !p.instructionsStale() {
+	if !p.noAskStale() {
 		t.Fatal("its no-ask rules changed under it, yet not stale")
 	}
 	p.noAsk = assistantskills.NoAskKey(skills)
-	if p.instructionsStale() {
+	if p.noAskStale() {
 		t.Fatal("started with the rules of now, yet stale")
 	}
-	codex := &assistantProc{agent: "codex", cwd: cwd, instructions: nodeassistant.InstructionsDigest(cwd), noAskSkills: skills}
-	if codex.instructionsStale() {
+	codex := &assistantProc{agent: "codex", cwd: cwd, noAskSkills: skills}
+	if codex.noAskStale() {
 		t.Fatal("Codex's app-server is left as it is")
 	}
 }

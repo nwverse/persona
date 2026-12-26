@@ -7,7 +7,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { t } from "../../i18n";
-import { api, setToken } from "../../lib/api";
+import { api, ApiError, setToken } from "../../lib/api";
 import { getQuotes, onDraftEvent, setQuotes, withQuoteBlock, type DraftEvent } from "../../lib/drafts";
 import type { Session } from "../../lib/types";
 import { resetSignedURLCache } from "../../lib/url-sign";
@@ -280,10 +280,13 @@ describe("QueuePanel row actions", () => {
     expect(within(0, "[data-queue-delete]").hasAttribute("disabled")).toBe(false);
   });
 
-  it("sends every queued message at one press, with no dialog; its tooltip and description say what happens", async () => {
+  it("sends every queued message at one press from the first row only, with no dialog; its tooltip and description say what happens", async () => {
     vi.mocked(api).mockResolvedValue({});
     render(<QueuePanel session={session} draftKey="qp-send" canEdit />);
-    const send = within(2, "[data-send-now]");
+    expect(host.querySelectorAll("[data-send-now]")).toHaveLength(1);
+    const send = within(0, "[data-send-now]");
+    expect(within(1, "[data-send-now]")).toBeNull();
+    expect(within(2, "[data-send-now]")).toBeNull();
     expect(send.getAttribute("aria-label")).toBe("立即将所有排队消息发送给 Claude，无需等待下一步");
     expect(document.getElementById(send.getAttribute("aria-describedby")!)!.textContent).toContain("Claude 将立即收到这些消息");
     expect(send.title).toBe("立即将所有排队消息发送给 Claude，无需等待下一步\nClaude 将立即收到这些消息，无需等待下一步。正在运行的命令会转至后台继续执行，正在生成的回复则会结合你的消息重新开始。");
@@ -291,6 +294,56 @@ describe("QueuePanel row actions", () => {
     expect(document.querySelector('[role="dialog"]')).toBeNull();
     expect(calls()).toEqual([["/sessions/m/s/queue/send-now", {}]]);
     await settle();
+  });
+
+  it("renders Send now only on the first queued row for single and multi-item queues while keeping non-first row controls (#42243)", async () => {
+    vi.mocked(api).mockResolvedValue({});
+    // 1 queued item: the sole row renders Send now plus edit/delete.
+    render(<QueuePanel session={{ ...session, queued: ["唯一一条"] }} draftKey="qp-42243-single" canEdit />);
+    expect(rows()).toHaveLength(1);
+    expect(host.querySelectorAll("[data-send-now]")).toHaveLength(1);
+    expect(within(0, "[data-send-now]")).not.toBeNull();
+    expect(within(0, "[data-queue-edit]")).not.toBeNull();
+    expect(within(0, "[data-queue-delete]")).not.toBeNull();
+
+    // 3 queued items (Claude, Codex, runtime): only row 0 gets Send now; rows 1 & 2 keep edit/delete/handle.
+    for (const [label, target] of [
+      ["claude", session],
+      ["codex", { ...session, agent: "codex" } as Session],
+      ["runtime", { ...session, agent: "agy", source_kind: "runtime", capabilities: { queue_edit: true, queue_send_now: true } } as Session],
+    ] as const) {
+      render(<QueuePanel session={target} draftKey={`qp-42243-${label}`} canEdit />);
+      expect(texts()).toEqual(["第一条", "第二条", "第三条"]);
+      expect(host.querySelectorAll("[data-send-now]")).toHaveLength(1);
+      expect(within(0, "[data-send-now]")).not.toBeNull();
+      expect(within(1, "[data-send-now]")).toBeNull();
+      expect(within(2, "[data-send-now]")).toBeNull();
+      for (const i of [0, 1, 2]) {
+        expect(within(i, "[data-queue-handle]")).not.toBeNull();
+        expect(within(i, "[data-queue-edit]")).not.toBeNull();
+        expect(within(i, "[data-queue-delete]")).not.toBeNull();
+      }
+    }
+
+    // Reordering row 2 to the head moves Send now to the new first row.
+    render(<QueuePanel session={session} draftKey="qp-42243-reorder" canEdit />);
+    key(within(2, "[data-queue-handle]"), "Home");
+    await settle();
+    expect(texts()).toEqual(["第三条", "第一条", "第二条"]);
+    expect(host.querySelectorAll("[data-send-now]")).toHaveLength(1);
+    expect(within(0, "[data-send-now]")).not.toBeNull();
+    expect(within(1, "[data-send-now]")).toBeNull();
+    expect(within(2, "[data-send-now]")).toBeNull();
+
+    // When queue_edit is false and queue_send_now is true, non-first rows omit the actions container cleanly.
+    const sendOnlyRuntime: Session = {
+      ...session, agent: "agy", source_kind: "runtime", capabilities: { queue_edit: false, queue_send_now: true },
+    };
+    render(<QueuePanel session={sendOnlyRuntime} draftKey="qp-42243-send-only" canEdit />);
+    expect(host.querySelectorAll("[data-send-now]")).toHaveLength(1);
+    expect(within(0, "[data-send-now]")).not.toBeNull();
+    expect(within(1, "[data-queue-actions]")).toBeNull();
+    expect(within(2, "[data-queue-actions]")).toBeNull();
   });
 
   it.each([[true, true], [false, true], [true, false], [false, false]])("respects runtime queue capabilities (edit %s, steer %s)", (queue_edit, queue_send_now) => {
@@ -332,7 +385,8 @@ describe("QueuePanel row actions", () => {
     );
     vi.mocked(api).mockResolvedValue({});
     draw([]);
-    click(within(1, "[data-send-now]"));
+    expect(within(1, "[data-send-now]")).toBeNull();
+    click(within(0, "[data-send-now]"));
     await settle();
     for (const queued of [[], ["First", "Second"]]) {
       draw(queued);
@@ -386,7 +440,8 @@ describe("QueuePanel row actions", () => {
     draw(runtime);
     expect(within(0, "[data-queue-edit]").hasAttribute("disabled")).toBe(true);
     expect(within(0, "[data-send-now]").hasAttribute("disabled")).toBe(false);
-    click(within(1, "[data-send-now]"));
+    expect(within(1, "[data-send-now]")).toBeNull();
+    click(within(0, "[data-send-now]"));
     await settle();
     // A stale snapshot can add the second row before removing the already sent head.
     draw({ ...runtime, queued: ["First", entry.raw] });
@@ -945,6 +1000,7 @@ describe("QueuePanel status, always-visible Send now and photo thumbnails (#1087
 
     const secondActions = rows()[1].querySelector<HTMLElement>("[data-queue-actions]")!;
     expect(secondActions.className).toContain("opacity-0");
+    expect(rows()[1].querySelector("[data-send-now]")).toBeNull();
   });
 
   it("omits the full-layout status header in compact mode", () => {
@@ -1113,6 +1169,77 @@ describe("QueuePanel pull-back lifecycle and cross-session isolation", () => {
       unsubA();
       unsubB();
     }
+  });
+});
+
+// Interactive Claude Code: the row names what can be taken back; the session queue stays empty.
+describe("QueuePanel interactive withdrawal", () => {
+  const typed = { id: "typed", raw: "Same", queued: true, posting: false };
+  const waits = { id: "waits", raw: "Same", queued: true, posting: false };
+  const row = (ids: string[] | undefined): Session => ({
+    ...session, queued: [], capabilities: { queue_edit: false, queue_withdraw: ids?.map((id) => ({ client_msg_id: id, text: "Same" })) },
+  });
+  function draw(optimistic: { id: string; raw: string; queued?: boolean; posting?: boolean }[], ids: string[] | undefined) {
+    const removed = vi.fn(), notify = vi.fn(), restore = vi.fn();
+    render(<QueuePanel session={row(ids)} draftKey="qp-interactive" canEdit persona="Persona" optimistic={optimistic}
+      cancelQueued={() => false} onQueueRemoved={removed} onNotify={notify} onRestoreQueued={restore} />);
+    return { removed, notify, restore };
+  }
+
+  it("offers Edit and Delete only for a message Claude Code was not given", () => {
+    draw([typed, waits], ["waits"]);
+    expect(texts()).toEqual(["Same", "Same"]);
+    expect(rows().map((r) => [Boolean(r.querySelector("[data-queue-edit]")), Boolean(r.querySelector("[data-queue-delete]"))]))
+      .toEqual([[false, false], [true, true]]);
+    expect(host.querySelector("[data-queue-handle]")).toBeNull();
+  });
+
+  it.each(["delete", "edit"])("%s names the message and succeeds only on the answer", async (action) => {
+    let answer!: (r: unknown) => void;
+    vi.mocked(api).mockReturnValueOnce(new Promise((r) => { answer = r; }));
+    const { removed, notify, restore } = draw([typed, waits], ["waits"]);
+    click(within(1, `[data-queue-${action}]`));
+    await settle();
+    expect(calls()).toEqual([["/sessions/m/s/queue/withdraw", { client_msg_id: "waits" }]]);
+    expect([removed, notify, restore].map((f) => f.mock.calls.length)).toEqual([0, 0, 0]);
+    answer({ client_msg_id: "waits", queue: ["Same"], images: [[{ mime: "image/png", data: "AA==" }]] });
+    await settle();
+    expect(removed).toHaveBeenCalledExactlyOnceWith(["waits"]);
+    expect(notify).toHaveBeenCalledExactlyOnceWith(t(action === "delete" ? "chat-queuepanel.deleted" : "chat-queuepanel.pulled_back"), "ok");
+    expect(restore).toHaveBeenCalledTimes(action === "edit" ? 1 : 0);
+    if (action === "edit") expect([restore.mock.calls[0][2].text, restore.mock.calls[0][3].length]).toEqual(["Same", 1]);
+  });
+
+  it.each(["delete", "edit"])("%s of a message given meanwhile says so at once and keeps it", async (action) => {
+    vi.mocked(api).mockRejectedValueOnce(new ApiError(409, "Claude has it", { code: "queue_taken" }));
+    const { removed, notify, restore } = draw([waits], ["waits"]);
+    click(within(0, `[data-queue-${action}]`));
+    await settle();
+    expect(notify).toHaveBeenCalledExactlyOnceWith("Claude has it", "error");
+    expect(texts()).toEqual(["Same"]);
+    expect(removed).not.toHaveBeenCalled();
+    expect(restore).not.toHaveBeenCalled();
+  });
+
+  it.each(["delete", "edit"])("%s claims nothing when the answer names no such message", async (action) => {
+    vi.mocked(api).mockResolvedValueOnce({ queue: ["B", "C"] });
+    const { removed, notify, restore } = draw([waits], ["waits"]);
+    click(within(0, `[data-queue-${action}]`));
+    await settle();
+    expect(notify.mock.calls.map(([, tone]) => tone)).toEqual(["error"]);
+    expect(texts()).toEqual(["Same"]);
+    expect(removed).not.toHaveBeenCalled();
+    expect(restore).not.toHaveBeenCalled();
+  });
+
+  it("asks for a message whose send has not answered, and never settles it locally", async () => {
+    vi.mocked(api).mockRejectedValueOnce(new ApiError(409, "Claude has it", { code: "queue_taken" }));
+    const { removed, notify } = draw([{ ...waits, queued: false, posting: true }], []);
+    click(within(0, "[data-queue-delete]"));
+    await settle();
+    expect(calls()).toEqual([["/sessions/m/s/queue/withdraw", { client_msg_id: "waits" }]]);
+    expect(notify).toHaveBeenCalledExactlyOnceWith("Claude has it", "error");
+    expect(removed).not.toHaveBeenCalled();
   });
 });
 
