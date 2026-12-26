@@ -3,6 +3,7 @@ package maincompact
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -277,37 +278,44 @@ func (b *Book) stateLocked(ref Ref) *state {
 // entry is in flight too, least recently touched first, so the map stays bounded.
 func (b *Book) evictIdleLocked(keep Ref) {
 	for len(b.bySession) > maxTrackedSessions {
-		victim, ok := b.leastRecentlyTouchedLocked(keep, func(st *state) bool { return !st.inFlight && !st.observed })
-		if !ok {
-			victim, ok = b.leastRecentlyTouchedLocked(keep, func(st *state) bool { return !st.inFlight })
+		// One pass keeps the least recently touched entry of each tier: 0 unobserved and not in flight, 1 observed and
+		// not in flight, 2 in flight.
+		var best [3]Ref
+		var at [3]time.Time
+		var found [3]bool
+		for ref, st := range b.bySession {
+			if ref == keep {
+				continue
+			}
+			tier := 2
+			if !st.inFlight {
+				tier = 1
+				if !st.observed {
+					tier = 0
+				}
+			}
+			if !found[tier] || touchedBefore(st.touched, ref, at[tier], best[tier]) {
+				best[tier], at[tier], found[tier] = ref, st.touched, true
+			}
 		}
-		if !ok {
-			victim, ok = b.leastRecentlyTouchedLocked(keep, func(*state) bool { return true })
-		}
-		if !ok {
+		tier := slices.Index(found[:], true)
+		if tier < 0 {
 			return
 		}
-		delete(b.bySession, victim)
+		delete(b.bySession, best[tier])
 	}
 }
 
-// leastRecentlyTouchedLocked is the entry other than keep that eligible accepts and that was touched longest ago (by
-// machine, then session, among equals), and whether there is one.
-func (b *Book) leastRecentlyTouchedLocked(keep Ref, eligible func(*state) bool) (Ref, bool) {
-	var victim Ref
-	var at time.Time
-	found := false
-	for ref, st := range b.bySession {
-		if ref == keep || !eligible(st) {
-			continue
-		}
-		older := st.touched.Before(at) || st.touched.Equal(at) && (ref.machine < victim.machine ||
-			ref.machine == victim.machine && ref.session < victim.session)
-		if !found || older {
-			victim, at, found = ref, st.touched, true
-		}
+// touchedBefore reports whether an entry touched at a with ref goes before one touched at bt with bref: the earlier
+// touch first, then by machine and session.
+func touchedBefore(a time.Time, ref Ref, bt time.Time, bref Ref) bool {
+	if !a.Equal(bt) {
+		return a.Before(bt)
 	}
-	return victim, found
+	if ref.machine != bref.machine {
+		return ref.machine < bref.machine
+	}
+	return ref.session < bref.session
 }
 
 // NoteInput records that new input was accepted for ref so a settled idle check
