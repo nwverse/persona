@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/reqbody"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/assistant/uiplacements/uiplacementsadapt"
+	"github.com/nwverse/persona/server/internal/assistant/uiplacements/usage"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -63,6 +64,27 @@ func WithBackgroundActivityBridge(bridge *BackgroundActivityBridge) RouteOption 
 // WithReleasedCatalog installs the frozen released-behavior provider for ?resolved=<host> reads.
 func WithReleasedCatalog(catalog uiplacementsadapt.ReleasedSource) RouteOption {
 	return func(h *handler) { h.released = catalog }
+}
+
+// WithCapabilities appends the Manager's live UI placement capabilities to caps.
+// ui_placements_resolved_v1 is included only when a non-nil released catalog is injected.
+func WithCapabilities(caps []string, store Store, released uiplacementsadapt.ReleasedSource) []string {
+	if store == nil {
+		return caps
+	}
+	caps = append(caps,
+		assistantwire.CapabilityUIPlacementsV1,
+		assistantwire.CapabilityUIPlacementsEntryPresentationV1,
+		assistantwire.CapabilityUIPlacementsTimelineV1,
+		assistantwire.CapabilityUIPlacementsComposerSlotsV1,
+	)
+	if released != nil {
+		caps = append(caps, assistantwire.CapabilityUIPlacementsResolvedV1)
+	}
+	if _, ok := store.(usage.Database); ok {
+		caps = append(caps, assistantwire.CapabilityUIPlacementsUsageV1)
+	}
+	return caps
 }
 
 // Routes binds each exact resource to this Manager and its independently stored owner records. The variadic options

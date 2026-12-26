@@ -83,6 +83,19 @@ func ValidUIPlacementResolvedQuery(query url.Values) bool {
 	return !requested || len(values) == 1 && UIPlacementHost(values[0]).Valid()
 }
 
+// ValidUIPlacementQueries validates every optional query parameter on the placement routes.
+func ValidUIPlacementQueries(query url.Values) bool {
+	return ValidUIPlacementTimelineQuery(query) && ValidUIPlacementComposerSlotsQuery(query) && ValidUIPlacementResolvedQuery(query)
+}
+
+// UIPlacementQueriesSupported reports whether capabilities cover every optional query parameter in query.
+func UIPlacementQueriesSupported(query url.Values, capabilities []string) bool {
+	return (!query.Has("view") || slices.Contains(capabilities, CapabilityUIPlacementsEntryPresentationV1)) &&
+		(!query.Has(UIPlacementTimelineQuery) || slices.Contains(capabilities, CapabilityUIPlacementsTimelineV1)) &&
+		(!query.Has(UIPlacementComposerSlotsQuery) || slices.Contains(capabilities, CapabilityUIPlacementsComposerSlotsV1)) &&
+		(!query.Has(UIPlacementResolvedQuery) || slices.Contains(capabilities, CapabilityUIPlacementsResolvedV1))
+}
+
 func validOptionalOneQuery(query url.Values, key string) bool {
 	values, requested := query[key]
 	return !requested || len(values) == 1 && values[0] == "1"

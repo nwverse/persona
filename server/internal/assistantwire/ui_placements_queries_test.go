@@ -44,9 +44,18 @@ func TestValidUIPlacementResolvedQuery(t *testing.T) {
 		{UIPlacementResolvedQuery: {"web:regular"}},
 		{UIPlacementResolvedQuery: {"web", "ios"}},
 	} {
-		if ValidUIPlacementResolvedQuery(query) {
+		if ValidUIPlacementResolvedQuery(query) || ValidUIPlacementQueries(query) {
 			t.Errorf("invalid resolved query accepted: %q", query)
 		}
+	}
+	if !ValidUIPlacementQueries(url.Values{UIPlacementTimelineQuery: {"1"}, UIPlacementComposerSlotsQuery: {"1"}, UIPlacementResolvedQuery: {"web"}}) {
+		t.Fatal("valid combined placement queries rejected")
+	}
+	if UIPlacementQueriesSupported(url.Values{UIPlacementResolvedQuery: {"web"}}, []string{CapabilityUIPlacementsV1, CapabilityUIPlacementsEntryPresentationV1}) {
+		t.Fatal("resolved query allowed without ui_placements_resolved_v1")
+	}
+	if !UIPlacementQueriesSupported(url.Values{"view": {CapabilityUIPlacementsEntryPresentationV1}, UIPlacementResolvedQuery: {"web"}}, []string{CapabilityUIPlacementsEntryPresentationV1, CapabilityUIPlacementsResolvedV1}) {
+		t.Fatal("resolved query rejected when capabilities are present")
 	}
 }
 
