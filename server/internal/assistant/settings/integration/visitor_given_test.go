@@ -1,6 +1,7 @@
 package integration_test
 
 import (
+	"cmp"
 	"errors"
 	"slices"
 	"strings"
@@ -180,42 +181,60 @@ func TestVisitorsOnRuntimesThatTakeAnID(t *testing.T) {
 	}
 }
 
-// The owner sets a launcher for visitors and hides it from the pickers: a visitor's conversation still runs on it, and so do
-// its Agents on theirs. A hidden launcher the owner did not set for that is refused as before, whoever names it.
+// The owner hides every launcher from the pickers. A visitor's conversation, and the Agents it starts, still run on the one
+// their setting runs on, its own or the one it follows while it is empty, and move on to its fallbacks. Any other is refused,
+// whoever names it, and what a launcher is checked for is checked all the same. The owner's own starts are as they were.
 func TestVisitorsUseAHiddenLauncherOnlyWhereTheOwnerSetIt(t *testing.T) {
-	const conversations, agents = models.PurposeLarkxGuest, models.PurposeLarkxGuestAgent
-	kiro, opencode, hermes := assistantwire.ModelBinding{Provider: "launcher.kiro"}, assistantwire.ModelBinding{Provider: "launcher.opencode"}, assistantwire.ModelBinding{Provider: "launcher.hermes"}
-	named := func(launcher string) string {
-		return `{"machine":"server","cwd":"/home/u/work/a","prompt":"check"` + map[bool]string{true: `,"launcher":"` + launcher + `"`}[launcher != ""] + `}`
+	const conversations, agents, launcher, outdated = models.PurposeLarkxGuest, models.PurposeLarkxGuestAgent, "_launcher", "_outdated"
+	on := func(first string, fallbacks ...string) models.ModelRecord {
+		r := models.ModelRecord{Revision: 1, Binding: assistantwire.ModelBinding{Provider: "launcher." + first}}
+		if len(fallbacks) > 0 {
+			r.Fallbacks = &[]assistantwire.PurposeFallbackBinding{{Provider: "launcher." + fallbacks[0]}}
+		}
+		return r
 	}
+	type settings = map[string]models.ModelRecord
 	for _, c := range []struct {
 		name     string
-		settings map[string]models.ModelRecord
-		on       string // where the conversation runs ("" refused)
-		agent    string // what its Agent's start names
-		agentOn  string // where that runs ("" refused)
+		settings settings
+		opencode string            // the source of the computer's OpenCode ("": built in)
+		old      bool              // the computer is too old for a visitor's conversation on OpenCode
+		on       string            // where the conversation runs
+		refused  string            // or why it does not
+		agents   map[string]string // where its Agents run, by the launcher their start names ("" none named; to "" refused)
 	}{
-		{"Kiro for conversations", map[string]models.ModelRecord{conversations: {Binding: kiro}}, "kiro", "kiro", ""},
-		{"OpenCode for conversations", map[string]models.ModelRecord{conversations: {Binding: opencode}}, "opencode", "kiro", ""},
-		{"Hermes for their Agents", map[string]models.ModelRecord{conversations: {Binding: opencode}, agents: {Binding: hermes}}, "opencode", "", "hermes"},
-		{"another than the one for their Agents", map[string]models.ModelRecord{conversations: {Binding: opencode}, agents: {Binding: hermes}}, "opencode", "kiro", ""},
-		{"Kiro for the owner's Main chat alone", map[string]models.ModelRecord{"assistant": {Binding: kiro}}, "", "", ""},
+		{name: "Kiro for conversations", settings: settings{conversations: on("kiro")}, on: "kiro", agents: map[string]string{"kiro": "", "opencode": "", "codex": "", "hermes": ""}},
+		{name: "OpenCode for conversations", settings: settings{conversations: on("opencode")}, on: "opencode", agents: map[string]string{"kiro": "", "codex": ""}},
+		{name: "Kiro for the Main chat they follow", settings: settings{"assistant": on("kiro")}, on: "kiro", agents: map[string]string{"kiro": ""}},
+		{name: "OpenCode for the Main chat they follow", settings: settings{"assistant": on("opencode")}, on: "opencode"},
+		{name: "not the Main chat's once they have their own", settings: settings{"assistant": on("opencode"), conversations: on("kiro")}, on: "kiro"},
+		{name: "a fallback", settings: settings{conversations: on("codex", "kiro")}, on: "kiro"},
+		{name: "for their Agents", settings: settings{conversations: on("kiro"), agents: on("hermes")}, on: "kiro", agents: map[string]string{"": "hermes", "hermes": "hermes", "kiro": "", "codex": "", "claude": ""}},
+		{name: "for the owner's new Agents, which theirs follow", settings: settings{conversations: on("kiro"), "agent.new": on("hermes")}, on: "kiro", agents: map[string]string{"": "hermes", "codex": "", "claude": ""}},
+		{name: "OpenCode on a computer that is too old", settings: settings{"assistant": on("opencode")}, old: true, refused: outdated},
+		{name: "the user's own OpenCode server", settings: settings{"assistant": on("opencode")}, opencode: "opencode-4242", refused: launcher},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			w, devices, _ := refusalWorld(t)
-			names := []string{"kiro", "opencode", "hermes"}
+			names := []string{"claude", "codex", "kiro", "opencode", "hermes"}
 			var allowed []proto.DiscoveredOptInEntry
 			w.hub.fleetTestHub.mu.Lock()
-			w.hub.launchers["server"] = slices.DeleteFunc(w.hub.launchers["server"], func(l proto.Launcher) bool { return slices.Contains(names, l.Name) })
+			w.hub.launchers["server"] = nil
 			for _, name := range names {
-				w.hub.launchers["server"] = append(w.hub.launchers["server"], proto.Launcher{Name: name, Source: name, Agent: name, Assistant: name != "hermes", PromptOptional: true})
+				l := proto.Launcher{Name: name, Source: map[string]string{"claude": "path", "codex": "path", "opencode": c.opencode}[name], Agent: name, Assistant: name != "hermes", PromptOptional: true}
+				if l.Source == "" {
+					l.Source = name
+				}
+				if name == "codex" && c.name == "a fallback" {
+					continue // it is not there
+				}
+				w.hub.launchers["server"] = append(w.hub.launchers["server"], l)
 				allowed = append(allowed, proto.DiscoveredOptInEntry{Machine: "server", Launcher: name, Enabled: true})
 			}
 			w.hub.fleetTestHub.mu.Unlock()
 			must(t, w.db.PutSetting(t.Context(), "execution.discovered_opt_in", map[string]any{"initialized": true, "version": 1, "enabled": allowed}))
 			must(t, w.db.PutSetting(t.Context(), models.LaunchersHiddenKey, names))
 			for purpose, r := range c.settings {
-				r.Revision = 1
 				must(t, w.db.PutSetting(t.Context(), models.ModelRecordKey(purpose), r))
 			}
 			w.restart(w.db)
@@ -225,28 +244,44 @@ func TestVisitorsUseAHiddenLauncherOnlyWhereTheOwnerSetIt(t *testing.T) {
 					full = id
 				}
 			}, nil)
-			err := overBusWithDevices(w, piVisitorDevices{devices}).Call(t.Context(), assistantwire.MethodLarkxDMGuest, assistantwire.LarkxDMGuestTurn{RequestID: "req_hidden", MessageID: "om_1", ChatID: "oc_hidden",
+			var on assistant.Devices = piVisitorDevices{devices}
+			if c.old {
+				on = noOpencodeDevices{devices}
+			}
+			err := overBusWithDevices(w, on).Call(t.Context(), assistantwire.MethodLarkxDMGuest, assistantwire.LarkxDMGuestTurn{RequestID: "req_hidden", MessageID: "om_1", ChatID: "oc_hidden",
 				SenderID: "ou_hidden", Question: "How is the project?", Mode: "auto", Review: "rules", FullSession: true, MaxAnswer: 500, IdleHours: 24, ExpiresAt: time.Now().Add(time.Hour)}, nil)
 			w.hub.settle()
-			if c.on == "" {
-				if err == nil || full != "" {
-					t.Fatalf("ran as %q: %v", full, err)
+			if c.refused != "" {
+				var re *rpc.Error
+				if want := i18n.T(i18n.En, "assistant-feishu.larkx_dm_start_refused"+c.refused); full != "" || !errors.As(err, &re) || re.Message != want {
+					t.Fatalf("ran as %q, told %v, want %q", full, err, want)
 				}
 				return
 			}
 			if err != nil || !strings.HasPrefix(full, c.on+"-") || w.keptStart(full) == "" {
 				t.Fatalf("not run on %s: %q, %v", c.on, full, err)
 			}
-			before := len(w.hub.agentStarts())
-			text, denied := w.on("visitor", full, true).Call("agent_start", named(c.agent))
-			w.hub.settle()
-			starts := w.hub.agentStarts()[before:]
-			if c.agentOn == "" {
-				if !denied || len(starts) != 0 {
-					t.Fatalf("a visitor's Agent runs on a launcher the owner hid: %v (%s)", starts, text)
+			start := func(who, launcher string) (string, string) {
+				before := len(w.hub.agentStarts())
+				named := map[bool]string{true: `,"launcher":"` + launcher + `"`}[launcher != ""]
+				text, denied := w.on(who, who, true).Call("agent_start", `{"machine":"server","cwd":"/home/u/work/`+launcher+`","prompt":"check"`+named+`}`)
+				w.hub.settle()
+				starts := w.hub.agentStarts()[before:]
+				if denied || len(starts) == 0 {
+					return "", text
 				}
-			} else if denied || len(starts) != 1 || starts[0]["launcher"] != c.agentOn || starts[0]["visitor_runtime"] != c.agentOn {
-				t.Fatalf("no Agent on %s: %v (%s)", c.agentOn, starts, text)
+				ran, _ := starts[0]["launcher"].(string)
+				return cmp.Or(ran, "claude"), text
+			}
+			for launcher, want := range c.agents {
+				if ran, text := start(full, launcher); ran != want {
+					t.Errorf("a visitor's Agent that names %q runs on %q, want %q: %s", launcher, ran, want, text)
+				}
+			}
+			for _, launcher := range []string{"claude", "kiro"} {
+				if ran, text := start("owner-main", launcher); ran != launcher {
+					t.Errorf("the owner's Agent on %s runs on %q: %s", launcher, ran, text)
+				}
 			}
 		})
 	}
