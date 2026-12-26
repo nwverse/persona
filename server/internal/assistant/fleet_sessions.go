@@ -528,6 +528,8 @@ func (s *Service) publishListAtArchiveMarkLocked(machine string, fixed ...uint64
 		return nil, false, false
 	}
 	tagsKnownBefore := f.rep.tagsKnown()
+	pubCtx := context.Background()
+	pubCfg := s.settings(pubCtx) // first: the decoration then has the profile this read caches (it takes no read of its own)
 	list = s.decorateSessionSnapshot(machine, list, complete, markPublishedStates)
 	f.told.Listed(toldHost{s}, machine, list)
 	var archived archiveread.Part
@@ -543,8 +545,6 @@ func (s *Service) publishListAtArchiveMarkLocked(machine string, fixed ...uint64
 	// A deleted conversation's row is the assistant's, never an archived one: it goes with the rows the apps see.
 	list = s.deletionRows(context.Background(), machine, list, true)
 	// A review's reviewer is no agent of the user's (supervise_autoreview.go): its result is on the task it reviewed. Forked background supervisor round branches and shadowed cross-machine copies are hidden from the published list.
-	pubCtx := context.Background()
-	pubCfg := s.settings(pubCtx)
 	hide := logicalrow.CloneHiddenKeys(s.reviewerSessions())
 	hide = logicalrow.MergeHiddenKeys(hide, s.hiddenBackgroundRoundForks(pubCtx, machine, list))
 	hide = logicalrow.MergeHiddenKeys(hide, s.shadowedAssistantKeys(pubCfg, machine, list))
@@ -722,7 +722,7 @@ func (s *Service) decorateInventory(machine string, list []proto.Session, comple
 	cfg := s.effective(context.Background(), raw) // with the manager's defaults (the assistant's computer), as settings() gives them
 	if complete {
 		list = s.addHeldRows(machine, list, held)
-		if cfgKnown { // before the first profile, offline conversations are not kept in this list
+		if cfgKnown { // before the first profile, offline conversations are not kept in this list (nor their marks pruned)
 			list = s.preserveOfflineConversations(context.Background(), cfg, machine, list)
 		}
 	}
@@ -862,7 +862,7 @@ func (s *Service) decorateInventory(machine string, list []proto.Session, comple
 		r.unknownTags.Mark(machine)
 		r.mu.Unlock()
 	}
-	s.fillStateMarks(machine, list, time.Now(), fleetstate.PublishMode(complete && publish, slices.Contains(opts, completeSessionSnapshot)))
+	s.fillStateMarks(machine, list, time.Now(), fleetstate.PublishMode(complete && publish, cfgKnown && slices.Contains(opts, completeSessionSnapshot)))
 	if !complete {
 		s.foldSubset(machine, list) // a complete list is folded once its archive is applied (archivedInventory)
 		s.decorateConversationWork(machine, list)
