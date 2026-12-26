@@ -95,6 +95,22 @@ func TestUpdateConfirmTellsTheEdge(t *testing.T) {
 	waitFor(t, "idle edge retry", func() bool { return attempts.Load() == 2 })
 }
 
+// A confirmation that finds the marker claimed for going back yields: nothing is recorded, published or told.
+func TestUpdateConfirmYieldsToAClaimedRollback(t *testing.T) {
+	p := newPublisher(t, "v2-202611021700", 202611021700)
+	h, _, target, _ := updatingHub(t, p, "release")
+	h.build = update.Make("v2-202611021700", "release", "202611021700", p.srv.URL+"/dl")
+	h.upd.edgeConfirmed = func() { t.Error("told the edge an update is confirmed while it goes back") }
+	pending := update.Pending{FromBuild: 202611021500, ToBuild: 202611021700, Target: target, Prev: target + ".prev", Online: []string{"box"}}
+	marker := update.PendingPath(h.upd.dir)
+	requireNoError(t, update.Save(marker, pending))
+	h.upd.confirmed.Store(false)
+	requireNoError(t, update.ClaimPending(marker))
+	h.upd.confirm(t.Context(), pending)
+	requireThat(t, !h.upd.confirmed.Load() && h.upd.view().State != "updated", "confirmed a claimed update: %+v", h.upd.view())
+	requireNoError(t, update.ReturnClaim(marker)) // the claim is still the supervisor's
+}
+
 // Only the pending build can restore its prior binaries and record rollback.
 func TestRestoreUpdate(t *testing.T) {
 	dir := t.TempDir()
