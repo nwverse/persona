@@ -85,6 +85,19 @@ public final class UIPlacementReader {
         public let hasVariantOverride: Bool
         public let canRetry: Bool
         public let feedback: Feedback?
+
+        public init(status: Status, visibility: UIPlacementVisibility?, hasOverride: Bool,
+                    visibilities: [UIPlacementVisibility], variants: [UIPlacementEntryVariantID],
+                    hasVariantOverride: Bool, canRetry: Bool = false, feedback: Feedback? = nil) {
+            self.status = status
+            self.visibility = visibility
+            self.hasOverride = hasOverride
+            self.visibilities = visibilities
+            self.variants = variants
+            self.hasVariantOverride = hasVariantOverride
+            self.canRetry = canRetry
+            self.feedback = feedback
+        }
     }
 
     /// The outcome of `applyPreset(_:)`.
