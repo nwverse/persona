@@ -120,7 +120,23 @@ interface Row extends LocalEntry {
 interface CheckedQueue {
   session?: Session;
   rows: QueueEntry[];
+  withdraw: Withdrawal;
 }
+
+/** Edit or Delete on a queued message, until the server confirms it or the deadline from the click passes. */
+interface Withdrawal {
+  id: string;
+  del: boolean;
+  deadline: number;
+  entry: QueueCandidate;
+  /** Edits refused because the queue changed. Each further one starts from a fresh read. */
+  refused?: number;
+}
+
+/** A queue that keeps changing is left to the user after this many refused edits. */
+const MAX_REFUSED = 3;
+
+const couldBe = (raw: string, entry: QueueCandidate) => raw === entry.raw || matchesQueuedEntry(raw, entry);
 
 interface Drag {
   id: string;
@@ -216,7 +232,7 @@ function QueuePanelBody({
   const [busy, setBusy] = useState<string | typeof DELIVER_RELAYS | null>(null);
   // Send now can finish before the first snapshot. The local id follows the row through projection.
   const [sentNow, setSentNow] = useState<Set<string>>(() => new Set());
-  const [withdraw, setWithdraw] = useState<{ id: string; del: boolean; deadline: number; entry: QueueCandidate } | null>(null);
+  const [withdraw, setWithdraw] = useState<Withdrawal | null>(null);
   const mounted = useRef(true);
   const nextToken = useRef(0);
   const inFlight = useRef<number | null>(null);
@@ -392,7 +408,7 @@ function QueuePanelBody({
               method: "POST",
               json: {
                 keep,
-                ...(checked?.session || source.agent === "codex" || source.queued_unconfirmed?.length ? { expected_queue: before.map((row) => row.raw) } : {}),
+                ...(checked?.session || source.capabilities?.queue_expected || source.agent === "codex" || source.queued_unconfirmed?.length ? { expected_queue: before.map((row) => row.raw) } : {}),
                 ...(source.queued_unconfirmed?.length ? { expected_unconfirmed: source.queued_unconfirmed } : {}),
               },
             });
@@ -428,6 +444,8 @@ function QueuePanelBody({
     const mine = keep && !checked?.session ? { order: keep, queue: queueKey } : null;
     if (del && mine) setHeld(mine);
     let removed = false;
+    let again: Withdrawal | undefined;
+    const attempt: Withdrawal = checked?.withdraw ?? { id: row.id, del, deadline: Date.now() + HOLD_MS, entry: row };
     if (!local && keep) targetQueueRemoving?.(row.id, true);
     return run(row.id, async (ctx) => {
       let r: QueueEditResult | undefined;
@@ -436,6 +454,13 @@ function QueuePanelBody({
         try {
           edited = await editQueue(keep, ctx.isMountedRun, checked);
         } catch (error) {
+          // Only a node that checked expected_queue leaves the queue as it was.
+          const refused = (attempt.refused ?? 0) + 1;
+          if (checksQueue && error instanceof ApiError && error.code === "queue_changed" && ctx.isMountedRun()) {
+            if (refused < MAX_REFUSED && Date.now() < attempt.deadline) again = { ...attempt, refused };
+            else ctx.notifyIfSameSession(t("chat-queuepanel.withdraw_retry"), "error");
+            return false;
+          }
           if (!(error instanceof ApiError) || error.code !== "queue_taken") throw error;
           removed = true;
           targetQueueRemoved?.([row.id]);
@@ -477,8 +502,12 @@ function QueuePanelBody({
       if (ok) toBox(!del);
     }).finally(() => {
       if (!removed && !local && keep) targetQueueRemoving?.(row.id, false);
+      if (again && mounted.current) setWithdraw(again);
     });
   };
+  // A node that checks expected_queue refuses an edit made before another message arrived, so only a message that
+  // could be this same row has to show first.
+  const checksQueue = session.capabilities?.queue_expected === true;
   const act = (row: Row, del: boolean) => {
     if (row.i < 0 && !cancelQueued?.(row.id)) {
       const entry = pending.find(p => p.id === row.id) ?? row;
@@ -489,7 +518,7 @@ function QueuePanelBody({
   const confirmedWithdraw = withdraw && ownRows.find((row) => row.id === withdraw.id);
   // A write receipt can precede the runtime queue flag as well as the queue itself.
   const checking = localWithdraw?.queued === true || localWithdraw?.acceptedAt !== undefined;
-  const waitingForPeers = Boolean(confirmedWithdraw && optimistic.length);
+  const waitingForPeers = Boolean(confirmedWithdraw && optimistic.some((p) => !checksQueue || couldBe(confirmedWithdraw.raw, p)));
   const posting = localWithdraw?.posting;
   const activity = activityOf(session);
   const projected = Boolean(confirmedWithdraw);
@@ -503,21 +532,24 @@ function QueuePanelBody({
     setWithdraw(null);
     void remove({ ...localWithdraw, i: -1, own: true }, withdraw.del);
   });
-  const queueAtLookup = useEffectEvent(() => queueKey);
+  // Without the check, a push since the click makes the attempt stale.
+  const queueAtLookup = useEffectEvent((atStart?: string) => checksQueue ? queueKey : atStart ?? queueKey);
   const finishWithdraw = useEffectEvent((source: Session | undefined, originalQueue: string, second: boolean) => {
     if (!withdraw || !mounted.current) return;
-    if (!editable || waitingForPeers || originalQueue !== queueKey || Date.now() >= withdraw.deadline) return retryWithdraw();
+    if (!editable || waitingForPeers || Date.now() >= withdraw.deadline) return retryWithdraw();
+    if (originalQueue !== queueKey) return checksQueue ? "again" : retryWithdraw();
     const { id, del, entry } = withdraw;
     const rows = source ? preview(source, optimistic) : ownRows;
     const i = rows.findIndex(row => row.id === id);
     if (i >= 0) {
       // A partial projection or an extra identical occurrence cannot identify the selected send.
-      if (optimistic.some(p => !rows.some(row => row.id === p.id))) return "wait";
+      const checks = source?.capabilities?.queue_expected ?? checksQueue;
+      if (optimistic.some(p => !rows.some(row => row.id === p.id) && (!checks || couldBe(rows[i].raw, p)))) return "wait";
       const raw = rows[i].raw;
-      const unknown = rows.filter(row => row.raw === raw && row.id.startsWith("server:")).length;
+      const unknown = rows.filter((row, j) => j !== i && row.raw === raw && row.id.startsWith("server:")).length;
       if (unknown > (entry.before?.filter(text => text === raw).length ?? 0)) return retryWithdraw();
       setWithdraw(null);
-      return remove({ ...rows[i], i, own: true }, del, { session: source, rows });
+      return remove({ ...rows[i], i, own: true }, del, { session: source, rows, withdraw });
     }
     if (!source || rows.some(row => row.raw === entry.raw || matchesQueuedEntry(row.raw, entry))) return "wait";
     const state = activityOf(source);
@@ -529,7 +561,7 @@ function QueuePanelBody({
   });
   useEffect(() => {
     if (!withdraw) return;
-    const { deadline } = withdraw;
+    const { deadline, refused } = withdraw;
     const controller = new AbortController();
     const { signal } = controller;
     let recheck: ReturnType<typeof setTimeout> | undefined;
@@ -551,16 +583,17 @@ function QueuePanelBody({
     }
 
     const { machine_id: mid, session_id: sid, manager } = session;
-    const originalQueue = queueAtLookup();
+    const atStart = queueAtLookup();
     // Read and compute keep only after earlier sends have settled. Do not hold the send
     // turn during the grace period between two idle observations.
     const check = (second: boolean) => {
       let deferred = false;
       void inSendOrder(outboxKey(mid, sid), async () => {
         if (signal.aborted || Date.now() >= deadline) return;
+        const originalQueue = queueAtLookup(atStart);
         let fresh: Session | undefined;
         // A projection can be used directly only if this turn starts immediately.
-        if (checking || deferred || second) {
+        if (checking || deferred || second || refused) {
           // A push can take ownership even if the abandoned request never settles.
           fresh = await Promise.race([
             readQueueSession(mid, sid, manager, signal),
@@ -574,6 +607,7 @@ function QueuePanelBody({
         }
         const outcome = finishWithdraw(fresh, originalQueue, second);
         if (outcome === "wait") return;
+        if (outcome === "again") return check(second);
         if (outcome === "recheck") {
           recheck = setTimeout(() => check(true), Math.max(0, (deadline - Date.now()) / 2));
           return;
@@ -725,7 +759,7 @@ function QueuePanelBody({
       explainId={explainId}
       busy={busy === row.id || withdraw?.id === row.id}
       locked={locked}
-      editLocked={locked || (row.i >= 0 && optimistic.length > 0)}
+      editLocked={locked || (row.i >= 0 && optimistic.some((p) => !checksQueue || couldBe(row.raw, p)))}
       dragging={drag?.id === row.id}
       resolveThumbURL={resolveThumbURL}
       resolveDownloadURL={resolveDownloadURL}

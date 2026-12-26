@@ -166,12 +166,12 @@ func (n *Node) assistantQueueProc(id string) (*assistantProc, error) {
 }
 
 // assistantEditQueue leaves the messages listed in keep queued, in that order, and takes the others out (#4342).
-// keep indexes the queue as listed (Session.Queued). Only what has to move is touched: when the kept ones stay in
+// keep indexes the queue as listed (Session.Queued); expected is that list, when the app names it. Only what has to move is touched: when the kept ones stay in
 // their order the others are cancelled; otherwise everything from the first moved one on is cancelled and the kept
 // ones are written again in the new order. A message taken in meanwhile can't be cancelled: it is not written again,
 // and when it was one to take out the answer is a refusal (it went to Persona).
-func (n *Node) assistantEditQueue(ctx context.Context, id string, keep []int) (proto.QueueEdit, error) {
-	return nodeassistant.W122QueueEdit(w122QueueDeps{n}, ctx, id, keep)
+func (n *Node) assistantEditQueue(ctx context.Context, id string, keep []int, expected []string) (proto.QueueEdit, error) {
+	return nodeassistant.W122QueueEdit(w122QueueDeps{n}, ctx, id, keep, expected)
 }
 
 // cancelQueued drops a waiting message from claude's queue: false when it was not waiting any more.
@@ -307,9 +307,9 @@ func (d w122QueueDeps) W122ProcFor(process any) nodeassistant.W122QueueProc {
 	}
 	return w122QueueProcAdapter{p: p}
 }
-func (d w122QueueDeps) W122CodexEdit(ctx context.Context, process any, keep []int) (proto.QueueEdit, error) {
+func (d w122QueueDeps) W122CodexEdit(ctx context.Context, process any, keep []int, expected []string) (proto.QueueEdit, error) {
 	p, _ := process.(*assistantProc)
-	return d.n.assistantCodexEditQueue(ctx, p, keep)
+	return d.n.assistantCodexEditQueue(ctx, p, keep, expected)
 }
 func (d w122QueueDeps) W122WriteAgain(ctx context.Context, process any, item nodeassistant.W122QueueItem) error {
 	p, _ := process.(*assistantProc)

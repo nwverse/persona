@@ -3035,6 +3035,7 @@ func (n *Node) assistantSessionsIn(pass *codexListPass) []proto.Session {
 		if busy {
 			queued = nodeassistant.W122QueueTexts(p.queuedLocked()) // typed while it works and not taken yet (assistant_queue.go)
 		}
+		checksQueue := p.agent == "claude" && (!p.tui || p.tuiNote != "") // interactive Claude Code lists no queue
 		liveTasks := p.backgroundTaskDetailsLocked()
 		procModel := p.model.Model
 		p.mu.Unlock()
@@ -3109,6 +3110,9 @@ func (n *Node) assistantSessionsIn(pass *codexListPass) []proto.Session {
 		if liveCodex && s.Capabilities != nil {
 			s.Capabilities.QueueEdit = proto.Bool(true)
 			s.Capabilities.QueueSendNow = proto.Bool(true)
+		}
+		if s.Capabilities != nil {
+			s.Capabilities.QueueExpected = checksQueue || liveCodex
 		}
 		if s.RequestedModel == nil {
 			requestedModel := procModel
