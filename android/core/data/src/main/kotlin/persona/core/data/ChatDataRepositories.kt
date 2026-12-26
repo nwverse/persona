@@ -140,5 +140,15 @@ internal fun chatScrollSeen(
     // Back can cancel the page while the receipt is in flight. Pin the visible version now and
     // let the pairing finish the write or roll it back, even when the page no longer awaits it.
     val version = session(key)?.agentReadVersion.orEmpty()
-    pairing.async(start = CoroutineStart.UNDISPATCHED) { preferences.markLooked(key, version) }.await()
+    val receipt = pairing.async {
+        try {
+            Result.success(preferences.markLooked(key, version))
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            // The preference store already rolled back. Only a still-open chat needs the error.
+            Result.failure(failure)
+        }
+    }
+    receipt.await().getOrThrow()
 }

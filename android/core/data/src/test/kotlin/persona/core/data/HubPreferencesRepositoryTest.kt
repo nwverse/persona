@@ -199,6 +199,9 @@ class HubPreferencesRepositoryTest {
         refused.completeExceptionally(java.io.IOException("offline"))
         runCurrent()
         assertEquals(1, unread())
+        val failure = runCatching { receipt(row.key) }.exceptionOrNull()
+        assertTrue(failure is java.io.IOException)
+        assertEquals(1, unread())
     }
 
     @Test fun aLookTheHubDidNotRecordIsNotKeptAsRead() = runTest {
