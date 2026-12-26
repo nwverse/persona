@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	taskview "github.com/nwverse/persona/server/internal/assistant/task/projection"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistant/todolist"
 	"github.com/nwverse/persona/server/internal/assistant/todopush"
@@ -168,7 +169,7 @@ func (s *Service) tagTodoRevision(w http.ResponseWriter, revision todoListRevisi
 	if revision != s.trevision.listRevision() {
 		return
 	}
-	views := projection.SnapshotClasses(p.facts, p.views, p.historical)
+	views := taskview.SnapshotClasses(p.facts, p.views, p.historical)
 	tag := s.todoRevisionFor(revision, views, true, prefs, labels)
 	current, known := s.todoRevisionViews()
 	if tag == s.todoRevisionFor(revision, current, known, prefs, labels) && revision == s.trevision.listRevision() {

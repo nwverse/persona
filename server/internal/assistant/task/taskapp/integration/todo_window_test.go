@@ -22,6 +22,8 @@ func TestTodoWindowHistoricalAccess(t *testing.T) {
 		for _, id := range []string{"todo_public", "todo_private", "todo_peer"} {
 			mustSeedSetting(t, d.CreateTodo(ctx, db.TodoRow{ID: id, Origin: apartChat, Title: "Historical example", Notes: "Stored note " + id, ItemType: db.ItemTypeTask, CreatedAt: old, UpdatedAt: old, DoneAt: &old, DoneBy: db.DoneByReview}))
 			mustSeedSetting(t, d.PutTodoSupervision(ctx, db.TodoSupervisionRow{TodoID: id, Supervisor: apartChat, DoneWhen: []string{"Read the report"}, State: "accepted", Reviews: []byte(`[{"verdict":"accepted"}]`), UpdatedAt: old}))
+			_, err := d.SeeTodo(ctx, id, &old)
+			mustSeedSetting(t, err)
 		}
 		var id string
 		mustSeedSetting(t, d.QueryRow(ctx, `INSERT INTO todo_agents(todo_id,machine_id,session_id,linked_at,released_at,cwd) VALUES ('todo_private','box','worker',$1,$1,$2) RETURNING todo_id`, old, identity.HealthDir("/example/home")).Scan(&id))

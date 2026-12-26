@@ -98,6 +98,7 @@ type historicalTodo struct {
 }
 
 type Todo struct {
+	historyHeader                        bool
 	historical                           *historicalTodo
 	assistantwire.TodoCategoryAssignment // legacy To-dos read metadata, filled in only for the owner
 	criterionObservations                []assistantwire.CriterionArtifact
@@ -508,7 +509,7 @@ func (s *Service) loadTodosLocked(ctx context.Context) error {
 	}
 
 	for _, todo := range tmap {
-		if !b.window.Enabled() && !keepFollowUps[todo.ID] && todo.closedForGood() && b.history.Index(todo.ID, *todo.DoneAt) {
+		if !keepFollowUps[todo.ID] && todo.closedForGood() && b.history.Index(todo.ID, *todo.DoneAt) {
 			b.history.SetHandoff(todo.ID, todo.Supervision.handoffOnly())
 			todo.Notes, todo.Supervision = "", todo.Supervision.header()
 		}
@@ -1208,6 +1209,7 @@ func projectBookRows[R any](ctx context.Context, b *todoBook, ids map[string]boo
 	return records.SelectLocked(records.MergeRows(b.todos, extra), ids, keep, func(t *Todo) (R, bool) {
 		row := *t
 		if headerOnly && history.Cold(t.ID) {
+			row.historyHeader = true
 			row.After, row.Spaces, row.Agents = slices.Clone(row.After), slices.Clone(row.Spaces), slices.Clone(row.Agents)
 			if row.Supervision != nil {
 				sv := *row.Supervision
@@ -1583,7 +1585,9 @@ func (s *Service) todoRoutes() {
 				if !paged {
 					limit = 0
 				}
-				err = todolist.FillPage(ctx, list, limit, after, func(r listedTodo) (time.Time, string, bool) { return r.CreatedAt, r.ID, r.historical != nil }, s.historyRows, fillHistoricalTodo)
+				err = todolist.FillPage(ctx, list, limit, after, func(r listedTodo) (time.Time, string, bool) {
+					return r.CreatedAt, r.ID, r.historical != nil || r.historyHeader
+				}, s.historyRows, fillHistoricalTodo)
 				if err != nil {
 					apierr.Write(w, http.StatusServiceUnavailable, errTodosUnavailable)
 					return

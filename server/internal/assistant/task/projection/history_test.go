@@ -31,7 +31,7 @@ func TestTodoWindowViewDigests(t *testing.T) {
 	if first[""].fp != task.HistoryFingerprint([][32]byte{cache[2], cache[1]}) {
 		t.Fatal("order changed the task revision")
 	}
-	if v := todo.SnapshotClasses(facts, views, historical); len(v) != 2 {
+	if v := task.SnapshotClasses(facts, views, historical); len(v) != 2 {
 		t.Fatal("retained historical classes")
 	}
 	facts[2].ID = "changed"

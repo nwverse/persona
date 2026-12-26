@@ -24,7 +24,7 @@ func TestTodoWindowPostgres(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for _, id := range []string{"open", "recent", "exact", "accepted", "cancelled", "requested", "owner", "human", "other", "pending", "failed", "dependency", "shared", "conflict", "handoff", "followup"} {
+	for _, id := range []string{"open", "recent", "exact", "accepted", "cancelled", "requested", "owner", "human", "other", "pending", "failed", "dependency", "shared", "conflict", "handoff", "followup", "unconfirmed"} {
 		row := db.TodoRow{ID: id, Title: "Example task", Notes: "Archived notes", CreatedAt: old, UpdatedAt: old, DoneAt: &old, DoneBy: db.DoneByReview, OwnerRequested: id == "owner", Audience: "autonomous"}
 		state := "accepted"
 		brief := `{"started_by":"leader"}`
@@ -60,6 +60,10 @@ func TestTodoWindowPostgres(t *testing.T) {
 			ledger.InvestigationFindings = []byte(`{"items":[{"disposition":{"follow_up_todo_ids":["followup"]}}]}`)
 		}
 		must(st.PutTodoSupervision(ctx, ledger))
+		if state == "accepted" && id != "unconfirmed" {
+			_, err := st.SeeTodo(ctx, id, &now)
+			must(err)
+		}
 		key := "brief_" + id
 		if id == "shared" {
 			key = "brief_open"
@@ -75,7 +79,7 @@ func TestTodoWindowPostgres(t *testing.T) {
 	must(st.QueryRow(ctx, `INSERT INTO todo_context_handoffs(id,operation_id,todo_id) VALUES ('sample','sample','handoff') RETURNING id`).Scan(&value))
 	ids, err := st.ResidentTodoIDs(ctx, cutoff)
 	must(err)
-	want := []string{"conflict", "dependency", "exact", "failed", "followup", "handoff", "open", "pending", "recent", "shared"}
+	want := []string{"conflict", "dependency", "exact", "failed", "followup", "handoff", "open", "pending", "recent", "shared", "unconfirmed"}
 	slices.Sort(ids)
 	if !slices.Equal(ids, want) {
 		t.Fatalf("resident %v, want %v", ids, want)

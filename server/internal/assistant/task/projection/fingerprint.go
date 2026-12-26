@@ -122,7 +122,30 @@ func ClassifyViews[T any](facts []todoview.Facts, views []assistantwire.TodoSumm
 		}
 	}
 	if len(cold) > 0 {
-		listed[""] = makeRow(cold.HistoryClass(), HistoryFingerprint(fingerprints), time.Time{})
+		listed[""] = makeRow(historyClass(cold), HistoryFingerprint(fingerprints), time.Time{})
 	}
 	return listed, next
+}
+
+func historyClass(views todoview.RevisionViews) todoview.Class {
+	views.Sort()
+	raw, _ := json.Marshal(views)
+	digest := sha256.Sum256(raw)
+	return todoview.HistoryClass(hex.EncodeToString(digest[:]))
+}
+
+// SnapshotClasses uses the same history boundary as the push tracker.
+func SnapshotClasses(facts []todoview.Facts, views []assistantwire.TodoSummary, historical func(int) bool) todoview.RevisionViews {
+	var active, cold todoview.RevisionViews
+	for i, f := range facts {
+		if historical(i) {
+			cold.Add(f.ID, todoview.ClassOf(views[i]))
+		} else {
+			active.Add(f.ID, todoview.ClassOf(views[i]))
+		}
+	}
+	if len(cold) > 0 {
+		active.Add("", historyClass(cold))
+	}
+	return active
 }

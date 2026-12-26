@@ -1,9 +1,6 @@
 package projection
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
 	"slices"
 	"strings"
 	"time"
@@ -78,25 +75,6 @@ func (views RevisionViews) Sort() {
 
 // HistoryClass represents a set of immutable closed rows with one digest.
 // The empty key is reserved for this internal validator, never a task ID.
-func (views RevisionViews) HistoryClass() Class {
-	views.Sort()
-	raw, _ := json.Marshal(views)
-	digest := sha256.Sum256(raw)
-	return Class{view: revisionView{History: hex.EncodeToString(digest[:])}}
-}
-
-// SnapshotClasses uses the same history boundary as the push tracker.
-func SnapshotClasses(facts []Facts, views []assistantwire.TodoSummary, historical func(int) bool) RevisionViews {
-	var active, cold RevisionViews
-	for i, f := range facts {
-		if historical(i) {
-			cold.Add(f.ID, ClassOf(views[i]))
-		} else {
-			active.Add(f.ID, ClassOf(views[i]))
-		}
-	}
-	if len(cold) > 0 {
-		active.Add("", cold.HistoryClass())
-	}
-	return active
+func HistoryClass(digest string) Class {
+	return Class{view: revisionView{History: digest}}
 }

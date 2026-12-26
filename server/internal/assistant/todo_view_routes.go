@@ -88,7 +88,7 @@ func (s *Service) collectTodoReadRows(ctx context.Context, briefs, resultReports
 }
 
 func fillHistoricalTodo(r *listedTodo, t *Todo) bool {
-	if t.StateRevision != r.StateRevision || !t.UpdatedAt.Equal(r.UpdatedAt) || t.historical.link.BriefID != r.historical.link.BriefID {
+	if t.StateRevision != r.StateRevision || !t.UpdatedAt.Equal(r.UpdatedAt) || r.historical != nil && t.historical.link.BriefID != r.historical.link.BriefID {
 		return false
 	}
 	full := formatOwnedTodo(copyTodoLocked(t))
