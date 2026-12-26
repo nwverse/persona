@@ -37,18 +37,14 @@ function resolve(regionId: string, live: string[]) {
 }
 
 describe("limit writes", () => {
-  it("bootstraps an untouched new region once, but keeps existing regions and clear-to-unlimited single-leaf", () => {
+  it("always emits a single limit leaf write without pre-adopting untouched regions", () => {
     const regionId = "core/message.footer";
     const { snapshot, resolved } = resolve(regionId, []);
     const ops = buildLimitOps(snapshot, resolved, 2, uIPlacementScope("web:regular"));
-    expect(ops[0]).toMatchObject({ op: "adopt_recommendation" });
-    // The test recommendation already matches the displayed visibility, so no redundant writes.
-    expect(ops.filter((op) => op.op === "set_visibility")).toHaveLength(0);
-    expect(ops.at(-1)).toEqual({
-      op: "set_limit", target: { region_id: uIPlacementRegionID(regionId) }, limit: 2,
-    });
+    expect(ops).toEqual([
+      { op: "set_limit", target: { region_id: uIPlacementRegionID(regionId) }, limit: 2 },
+    ]);
 
-    // A second write on the now-live region never re-adopts.
     const live = resolveWorkbenchRegion(
       WORKBENCH_REGIONS.find(({ id }) => id === regionId)!,
       snapshot, uIPlacementScope("web:regular"), "regular",
