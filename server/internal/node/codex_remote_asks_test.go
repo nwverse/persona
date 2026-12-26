@@ -229,6 +229,46 @@ func TestCodexRemoteAnswerOutlivesItsConnection(t *testing.T) {
 	}
 }
 
+// Codex numbers its questions from zero again after a restart. The same number on another command is another question: a
+// permission that the owner gave for the first one is never the answer to it.
+func TestCodexRemoteKeptPermissionIsForItsOwnCommandOnly(t *testing.T) {
+	n, hub, f, c, _ := codexRemoteAskFixture(t)
+	n.codexKept = &codexask.KeptAnswers{}
+	yes, no := true, false
+	up := func(ready bool) { c.mu.Lock(); c.ready = ready; c.mu.Unlock() }
+	answer := func(allow *bool, lost bool) {
+		hub.mu.Lock()
+		hub.answer = func(proto.Interaction) proto.Resolution { up(!lost); return proto.Resolution{Allow: allow} }
+		hub.mu.Unlock()
+	}
+	asks := func(item, command string) codexMessage {
+		return codexRemoteAskMessage("item/commandExecution/requestApproval", map[string]any{"threadId": remoteRaw, "itemId": item, "command": command})
+	}
+	answer(&yes, true)
+	c.request(asks("one", "go test ./..."), false)
+	waitFor(t, "the permission that could not go", func() bool {
+		_, ok := n.codexKept.Answer(codexask.RemoteRequest{Request: codexask.Request{ThreadID: remoteRaw}}, codexRequestKey(json.RawMessage("17")), asks("one", "go test ./...").Params)
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return len(c.asks) == 0 && ok
+	})
+	up(true)
+	answer(&no, false)
+	for i, m := range []codexMessage{asks("two", "rm -r build"), asks("one", "rm -r build")} {
+		c.request(m, false)
+		waitFor(t, "the answer to the other command", func() bool { return f.replyCount() == i+1 })
+		f.mu.Lock()
+		reply := string(f.replies[i].Result)
+		f.mu.Unlock()
+		if cards := hub.interactions(); len(cards) != i+2 || !strings.Contains(cards[i+1].Summary, "rm -r build") || !strings.Contains(reply, `"decline"`) {
+			t.Fatalf("%d: Codex was told %s after %d cards", i, reply, len(cards))
+		}
+		c.mu.Lock()
+		delete(c.finished, codexRequestKey(m.ID)) // as a connection to the restarted Codex
+		c.mu.Unlock()
+	}
+}
+
 // Two connections list the thread, as when one app-server is recorded twice. Nobody can tell then which one drives it,
 // but the one that was asked can still pass the answer on.
 func TestCodexRemoteAnswerGoesToTheConnectionThatAsked(t *testing.T) {
