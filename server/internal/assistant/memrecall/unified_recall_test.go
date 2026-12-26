@@ -667,3 +667,126 @@ func TestUnverifiedOrIsolatedLifeSpaceWithoutProjectsFailsClosed(t *testing.T) {
 		}
 	}
 }
+
+func TestUnifiedRecallSuppressLegacyMatrix(t *testing.T) {
+	ownerPrivate := memrecall.NewSpaceOwnership("", "").WithOwnerPersonal(true).WithSpaceKnown(true).WithRole("main")
+	errUnsupported := errors.New("method_undeclared")
+	errTransport := errors.New("synthetic transport failure")
+
+	t.Run("normal with items suppresses legacy", func(t *testing.T) {
+		caller := &fakeRecallCaller{
+			handle: func(context.Context, string, wire.MemoryRecallParams) (wire.MemoryRecallResult, error) {
+				return wire.MemoryRecallResult{
+					Items: []wire.MemoryRecallItem{
+						{ID: "it-1", Text: "Verify canary metrics before rollout.", Status: wire.MemoryRecallItemStatusActive, Domain: wire.MemoryBriefDomainWork},
+					},
+					TotalBytes: 40,
+				}, nil
+			},
+		}
+		in := memrecall.NewUnifiedRecallInput(true, "sess-norm-items", "Check rollout plan", ownerPrivate)
+		out := memrecall.ExecuteUnifiedRecall(t.Context(), caller, memrecall.NewTurnRecallLedger(8), memrecall.NewTurnDedup(), in, nil, nil)
+		if !out.Called() || out.FallbackLegacy() || !out.SuppressLegacy() || len(out.Lines()) != 1 {
+			t.Fatalf("normal with items outcome = %+v, want called=true fallback=false suppress=true lines=1", out)
+		}
+	})
+
+	t.Run("normal with 0 items suppresses legacy", func(t *testing.T) {
+		caller := &fakeRecallCaller{
+			handle: func(context.Context, string, wire.MemoryRecallParams) (wire.MemoryRecallResult, error) {
+				return wire.MemoryRecallResult{Items: []wire.MemoryRecallItem{}, TotalBytes: 0}, nil
+			},
+		}
+		in := memrecall.NewUnifiedRecallInput(true, "sess-norm-zero", "Check rollout plan", ownerPrivate)
+		out := memrecall.ExecuteUnifiedRecall(t.Context(), caller, memrecall.NewTurnRecallLedger(8), memrecall.NewTurnDedup(), in, nil, nil)
+		if !out.Called() || out.FallbackLegacy() || !out.SuppressLegacy() || len(out.Lines()) != 0 {
+			t.Fatalf("normal with 0 items outcome = %+v, want called=true fallback=false suppress=true lines=0", out)
+		}
+	})
+
+	t.Run("normal with all items deduped still suppresses legacy", func(t *testing.T) {
+		caller := &fakeRecallCaller{
+			handle: func(context.Context, string, wire.MemoryRecallParams) (wire.MemoryRecallResult, error) {
+				return wire.MemoryRecallResult{
+					Items: []wire.MemoryRecallItem{
+						{ID: "dup-1", Text: "Already delivered standing rule.", Status: wire.MemoryRecallItemStatusActive, Domain: wire.MemoryBriefDomainWork},
+					},
+					TotalBytes: 32,
+				}, nil
+			},
+		}
+		dedup := memrecall.NewTurnDedup()
+		dedup.Add("memory-extension:dup-1", "already delivered standing rule.")
+		in := memrecall.NewUnifiedRecallInput(true, "sess-norm-dedup", "Check rollout plan", ownerPrivate)
+		out := memrecall.ExecuteUnifiedRecall(t.Context(), caller, memrecall.NewTurnRecallLedger(8), dedup, in, nil, nil)
+		if !out.Called() || out.FallbackLegacy() || !out.SuppressLegacy() || len(out.Lines()) != 0 {
+			t.Fatalf("deduped normal outcome = %+v, want called=true fallback=false suppress=true lines=0", out)
+		}
+	})
+
+	t.Run("timeout falls back to legacy", func(t *testing.T) {
+		caller := &fakeRecallCaller{
+			handle: func(ctx context.Context, _ string, _ wire.MemoryRecallParams) (wire.MemoryRecallResult, error) {
+				<-ctx.Done()
+				return wire.MemoryRecallResult{}, ctx.Err()
+			},
+		}
+		in := memrecall.NewUnifiedRecallInput(true, "sess-timeout-fb", "Check rollout plan", ownerPrivate).WithTimeout(20 * time.Millisecond)
+		out := memrecall.ExecuteUnifiedRecall(t.Context(), caller, memrecall.NewTurnRecallLedger(8), memrecall.NewTurnDedup(), in, nil, nil)
+		if !out.Called() || !out.FallbackLegacy() || !out.Degraded() || out.SuppressLegacy() || len(out.Lines()) != 0 {
+			t.Fatalf("timeout outcome = %+v, want called=true fallback=true degraded=true suppress=false", out)
+		}
+	})
+
+	t.Run("error falls back to legacy", func(t *testing.T) {
+		caller := &fakeRecallCaller{
+			handle: func(context.Context, string, wire.MemoryRecallParams) (wire.MemoryRecallResult, error) {
+				return wire.MemoryRecallResult{}, errTransport
+			},
+		}
+		in := memrecall.NewUnifiedRecallInput(true, "sess-err-fb", "Check rollout plan", ownerPrivate)
+		out := memrecall.ExecuteUnifiedRecall(t.Context(), caller, memrecall.NewTurnRecallLedger(8), memrecall.NewTurnDedup(), in,
+			func(err error) bool { return errors.Is(err, errUnsupported) }, nil)
+		if !out.Called() || !out.FallbackLegacy() || !out.Degraded() || out.SuppressLegacy() || len(out.Lines()) != 0 {
+			t.Fatalf("error outcome = %+v, want called=true fallback=true degraded=true suppress=false", out)
+		}
+	})
+
+	t.Run("unsupported falls back to legacy", func(t *testing.T) {
+		caller := &fakeRecallCaller{
+			handle: func(context.Context, string, wire.MemoryRecallParams) (wire.MemoryRecallResult, error) {
+				return wire.MemoryRecallResult{}, errUnsupported
+			},
+		}
+		in := memrecall.NewUnifiedRecallInput(true, "sess-unsup-fb", "Check rollout plan", ownerPrivate)
+		out := memrecall.ExecuteUnifiedRecall(t.Context(), caller, memrecall.NewTurnRecallLedger(8), memrecall.NewTurnDedup(), in,
+			func(err error) bool { return errors.Is(err, errUnsupported) }, nil)
+		if !out.Called() || !out.FallbackLegacy() || out.Degraded() || out.SuppressLegacy() || len(out.Lines()) != 0 {
+			t.Fatalf("unsupported outcome = %+v, want called=true fallback=true degraded=false suppress=false", out)
+		}
+	})
+
+	t.Run("switch off and nil caller fall back to legacy", func(t *testing.T) {
+		caller := &fakeRecallCaller{}
+		off := memrecall.ExecuteUnifiedRecall(t.Context(), caller, memrecall.NewTurnRecallLedger(8), memrecall.NewTurnDedup(),
+			memrecall.NewUnifiedRecallInput(false, "sess-off", "Check rollout plan", ownerPrivate), nil, nil)
+		if off.Called() || !off.FallbackLegacy() || off.SuppressLegacy() {
+			t.Fatalf("switch off outcome = %+v, want called=false fallback=true suppress=false", off)
+		}
+		nilOut := memrecall.ExecuteUnifiedRecall(t.Context(), nil, memrecall.NewTurnRecallLedger(8), memrecall.NewTurnDedup(),
+			memrecall.NewUnifiedRecallInput(true, "sess-nil", "Check rollout plan", ownerPrivate), nil, nil)
+		if nilOut.Called() || !nilOut.FallbackLegacy() || nilOut.SuppressLegacy() {
+			t.Fatalf("nil caller outcome = %+v, want called=false fallback=true suppress=false", nilOut)
+		}
+	})
+
+	t.Run("skipped non-recallable turns do not suppress legacy", func(t *testing.T) {
+		healthOwn := memrecall.NewSpaceOwnership("health", "health").WithOwnerPersonal(true).WithSpaceKnown(true)
+		caller := &fakeRecallCaller{}
+		out := memrecall.ExecuteUnifiedRecall(t.Context(), caller, memrecall.NewTurnRecallLedger(8), memrecall.NewTurnDedup(),
+			memrecall.NewUnifiedRecallInput(true, "sess-health", "Check clinic schedule", healthOwn), nil, nil)
+		if out.Called() || out.SuppressLegacy() || len(caller.snapshot()) != 0 {
+			t.Fatalf("health skip outcome = %+v, want called=false suppress=false calls=0", out)
+		}
+	})
+}

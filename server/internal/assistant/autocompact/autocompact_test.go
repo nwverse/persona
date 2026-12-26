@@ -260,37 +260,31 @@ func compacted(sid, tag string) []string {
 	return append(calls, "Call box "+assistantwire.DeviceAssistantCompact, started(tag, sid))
 }
 
-func TestNoteInputAndTurnEndedFollowTheRole(t *testing.T) {
+// NoteInput and NoteTurnEnded read nothing: no settings, no role, no host call, so a send never waits on the
+// settings store to note its input. They note every conversation; whether automatic compaction tracks one is decided
+// when compaction is considered, so a noted side conversation is still never compacted.
+func TestNoteInputAndTurnEndedReadNothing(t *testing.T) {
 	ctx := context.Background()
 	f := newFixture(t)
 
 	f.c.NoteInput("", "main")
 	f.c.NoteInput(box, "")
-	wantCalls(t, "input without a machine or a session", f.h.took(), nil)
-
-	f.c.NoteInput(box, "side")
-	wantCalls(t, "input to a side conversation", f.h.took(), []string{"Settings", "Role box side"})
-	if _, in, _ := f.book.Activity(maincompact.NewRef(box, "side")); !in.IsZero() {
-		t.Fatalf("a side conversation's input was noted at %v", in)
+	f.c.NoteTurnEnded(ctx, "", "main")
+	f.c.NoteTurnEnded(ctx, box, "")
+	wantCalls(t, "notes without a machine or a session", f.h.took(), nil)
+	for _, sid := range []string{"main", "side", "lead"} {
+		ref := maincompact.NewRef(box, sid)
+		f.c.NoteInput(box, sid)
+		f.c.NoteTurnEnded(ctx, box, sid)
+		wantCalls(t, sid+"'s input and turn end", f.h.took(), nil)
+		if _, in, end := f.book.Activity(ref); !in.Equal(f.now) || !end.Equal(f.now) {
+			t.Fatalf("%s: input noted at %v and turn end at %v, want both at %v", sid, in, end, f.now)
+		}
 	}
 
-	f.c.NoteInput(box, "main")
-	wantCalls(t, "input to the main conversation", f.h.took(), []string{"Settings", "Role box main"})
-	if _, in, _ := f.book.Activity(maincompact.NewRef(box, "main")); !in.Equal(f.now) {
-		t.Fatalf("the main conversation's input was noted at %v, want %v", in, f.now)
-	}
-
-	f.c.NoteTurnEnded(ctx, box, "side")
-	wantCalls(t, "a side conversation's turn end", f.h.took(), []string{"Settings", "Role box side"})
-	if _, _, end := f.book.Activity(maincompact.NewRef(box, "side")); !end.IsZero() {
-		t.Fatalf("a side conversation's turn end was noted at %v", end)
-	}
-
-	f.c.NoteTurnEnded(ctx, box, "lead")
-	wantCalls(t, "a lead's turn end", f.h.took(), []string{"Settings", "Role box lead"})
-	if _, _, end := f.book.Activity(maincompact.NewRef(box, "lead")); !end.Equal(f.now) {
-		t.Fatalf("a lead's turn end was noted at %v, want %v", end, f.now)
-	}
+	f.setSession(overThreshold("side"))
+	f.c.TurnSettled(ctx, box, "side")
+	wantCalls(t, "a noted side conversation's settled turn", f.h.took(), []string{"Settings", "Role box side"})
 }
 
 type ctxKey struct{}
@@ -566,7 +560,7 @@ func TestObserveSessionsSchedulesSupervisionAndTheDelayedCheck(t *testing.T) {
 		f := newFixture(t)
 		ctx, cancel := context.WithCancel(context.Background())
 		f.c.NoteTurnEnded(ctx, box, "main")
-		wantCalls(t, "the turn end", f.h.took(), []string{"Settings", "Role box main"})
+		wantCalls(t, "the turn end", f.h.took(), nil) // NoteTurnEnded reads nothing
 		row := overThreshold("main")
 		f.c.ObserveSessions(ctx, box, []string{"side", "main"}, []proto.Session{row})
 		wantCalls(t, "a row that grew", f.h.took(), []string{"SettleDelay", "Settings"})
@@ -591,7 +585,7 @@ func TestObserveSessionsSchedulesSupervisionAndTheDelayedCheck(t *testing.T) {
 		f := newFixture(t)
 		ctx := context.Background()
 		f.c.NoteTurnEnded(ctx, box, "main")
-		wantCalls(t, "the turn end", f.h.took(), []string{"Settings", "Role box main"})
+		wantCalls(t, "the turn end", f.h.took(), nil) // NoteTurnEnded reads nothing
 		under := overThreshold("main")
 		under.ContextTokens = 20_000
 		f.c.ObserveSessions(ctx, box, []string{"main"}, []proto.Session{under})
@@ -619,7 +613,7 @@ func TestObserveSessionsSchedulesSupervisionAndTheDelayedCheck(t *testing.T) {
 	t.Run("a conversation the list lacks", func(t *testing.T) {
 		f := newFixture(t)
 		f.c.NoteTurnEnded(context.Background(), box, "main")
-		wantCalls(t, "the turn end", f.h.took(), []string{"Settings", "Role box main"})
+		wantCalls(t, "the turn end", f.h.took(), nil) // NoteTurnEnded reads nothing
 		f.c.ObserveSessions(context.Background(), box, []string{"main"}, []proto.Session{overThreshold("side")})
 		wantCalls(t, "a list without the conversation", f.h.took(), nil)
 		if len(f.pending) != 0 {

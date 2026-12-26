@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -245,7 +246,7 @@ func setClaudeProcessWindow(s *proto.Session, env map[string]string) {
 // Paseo makes of that prompt (runtimetitle.go, #8133).
 func setRuntimeContext(s *proto.Session, m quickMeta) {
 	setContext(s, m)
-	runtimeTitleSource(s, m)
+	runtimereg.TitleSource(s, m.first)
 	if s.ContextTokens == 0 || m.contextWindow > 0 || m.modelFallback != nil {
 		return
 	}

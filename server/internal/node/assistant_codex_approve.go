@@ -11,6 +11,7 @@ import (
 
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/writeboundary"
@@ -227,7 +228,7 @@ func (d w123CodexApproveDeps) ReadOnlyMemory(command, cwd string) bool {
 }
 
 func (d w123CodexApproveDeps) AllUnderMemory(paths []string, cwd string) bool {
-	return allUnder(paths, cwd, d.c.memDir)
+	return sessionassistant.UnderMemory(paths, cwd, d.c.memDir)
 }
 
 func (d w123CodexApproveDeps) TouchSharedMemory(paths []string, grantRoot, cwd string) bool {

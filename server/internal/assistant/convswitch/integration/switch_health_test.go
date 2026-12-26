@@ -437,6 +437,7 @@ type recordedSend struct {
 	SessionID   string
 	ClientMsgID string
 	Text        string
+	Launcher    string
 }
 
 type switchHealthTestHub struct {
@@ -455,6 +456,7 @@ type switchHealthTestHub struct {
 	sendCh      chan recordedSend
 	activateCh  chan string
 	receiptCh   chan struct{}
+	recovery    map[string]assistantwire.LauncherRecovery
 }
 
 func newSwitchHealthTestHub(checkResp proto.LauncherCheck, sessions ...string) *switchHealthTestHub {
@@ -479,6 +481,7 @@ func newSwitchHealthTestHub(checkResp proto.LauncherCheck, sessions ...string) *
 func (h *switchHealthTestHub) Hello(ctx context.Context) (assistant.Hello, error) {
 	hello, err := h.handoffTestHub.Hello(ctx)
 	hello.DoneDelayMS = 1
+	hello.Models.LauncherRecovery = h.recovery
 	return hello, err
 }
 
@@ -553,9 +556,10 @@ func (h *switchHealthTestHub) DeviceCall(ctx context.Context, p assistant.Device
 			SessionID   string `json:"session_id"`
 			ClientMsgID string `json:"client_msg_id"`
 			Text        string `json:"text"`
+			Launcher    string `json:"launcher"`
 		}
 		_ = json.Unmarshal(p.Params, &req)
-		rec := recordedSend{SessionID: req.SessionID, ClientMsgID: req.ClientMsgID, Text: req.Text}
+		rec := recordedSend{SessionID: req.SessionID, ClientMsgID: req.ClientMsgID, Text: req.Text, Launcher: req.Launcher}
 		h.callMu.Lock()
 		h.sends = append(h.sends, rec)
 		h.callMu.Unlock()

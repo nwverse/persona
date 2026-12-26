@@ -88,6 +88,9 @@ func AssistantModelSource(isMain, strict bool, origin string) modelhttp.Source {
 // originInbox is the inbox origin class whose tools differ from ordinary chat.
 const originInbox = "inbox"
 
+// OriginInbox is the inbox origin class used by assistant-package callers.
+const OriginInbox = originInbox
+
 // AssistantOriginToolPolicy is the only origin distinction that changes a process's built-in tools.
 func AssistantOriginToolPolicy(origin string) string {
 	if origin == originInbox {
