@@ -465,3 +465,160 @@ func TestUnlockedRollbackSkipsOnlyRowWithNewerUntrackedCommit(t *testing.T) {
 		t.Fatalf("error=%v registrations=%v persisted=%v", err, book.flying, persisted.Queue)
 	}
 }
+
+func TestCommitScopedUnlockedInvalidatedCommitAllowsLaterRollback(t *testing.T) {
+	testStaleCommitRollback(t, true)
+}
+
+func TestFlushLockedWholeSaveAllowsLaterRollback(t *testing.T) {
+	testStaleCommitRollback(t, false)
+}
+
+func testStaleCommitRollback(t *testing.T, scoped bool) {
+	t.Helper()
+	const conv, head = "conv-a", "assistant.relay"
+	ctx := t.Context()
+	st := newFakeStore()
+	base, pending := testMsg{Text: "base"}, testMsg{Text: "pending"}
+	book, live := openReadyBook(t, st, testDoc{Queue: map[string][]testMsg{conv: {base}}})
+	persisted := cloneTestDoc(live)
+	loaded := true
+	var mu sync.Mutex
+	outer := &interleavedLocker{Mutex: &mu}
+	// Keep the first registration alive across the stale compare and a later
+	// failed write that starts after the whole-state generation has changed.
+	live.Queue[conv] = append(live.Queue[conv], pending)
+	want := slices.Clone(live.Queue[conv])
+	afterFailure := func() {
+		st.onCompare = func(key string, expected int64, value any) (bool, int64, bool, error) {
+			rev, saved, err := st.compare(key, expected, value)
+			if err != nil || !saved {
+				t.Fatalf("initial compare saved=%v err=%v", saved, err)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			persisted.Queue[conv] = []testMsg{base}
+			raw, err := section(&persisted, conv)
+			if err != nil {
+				t.Fatal(err)
+			}
+			replacement := st.putDirect(key, raw)
+			if scoped {
+				book.Invalidate()
+			} else {
+				book.applied(nil, map[string]int64{key: replacement}, map[string]any{key: raw})
+				book.SyncInFlight(&persisted)
+			}
+			st.onCompare = func(string, int64, any) (bool, int64, bool, error) {
+				return true, 0, false, io.ErrUnexpectedEOF
+			}
+			return true, rev, true, nil
+		}
+		if scoped {
+			mu.Lock()
+			want = append(want, testMsg{Text: "scoped"})
+			var followErr error
+			ok, err := CommitScopedUnlocked(ctx, book, &mu, &live, &persisted, &loaded, conv, false, true,
+				func(cand *testDoc) bool {
+					cand.Queue[conv] = append(cand.Queue[conv], testMsg{Text: "scoped"})
+					return true
+				}, mergeTestDocDelta, nil, func(err error) { followErr = err })
+			mu.Unlock()
+			if !ok || err != nil || !errors.Is(followErr, io.ErrUnexpectedEOF) {
+				t.Fatalf("saved=%v err=%v follow-up=%v", ok, err, followErr)
+			}
+		} else {
+			err := book.Flush(ctx, conv, func() (json.RawMessage, bool) {
+				raw, err := section(&live, conv)
+				return raw, err == nil
+			})
+			if !errors.Is(err, io.ErrUnexpectedEOF) {
+				t.Fatalf("flush error=%v", err)
+			}
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		err := book.Unlocked(ctx, &mu, &live, &persisted, &loaded, conv)
+		if !errors.Is(err, io.ErrUnexpectedEOF) || !slices.Equal(persisted.Queue[conv], []testMsg{base}) {
+			t.Fatalf("later rollback error=%v persisted=%v", err, persisted.Queue)
+		}
+	}
+	st.onCompare = func(string, int64, any) (bool, int64, bool, error) {
+		outer.beforeLock = afterFailure
+		return true, 0, false, io.ErrUnexpectedEOF
+	}
+	mu.Lock()
+	err := book.Unlocked(ctx, outer, &live, &persisted, &loaded, conv)
+	mu.Unlock()
+	if !errors.Is(err, io.ErrUnexpectedEOF) || len(book.flying) != 0 {
+		t.Fatalf("outer error=%v registrations=%v", err, book.flying)
+	}
+	st.onCompare = nil
+	var fresh, stored testDoc
+	rev, _, err := book.SettingWithRevision(ctx, head, &fresh)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, saved, err := book.CompareSettingRevision(ctx, head, rev, mergeTestDocDelta(persisted, live, fresh)); err != nil || !saved {
+		t.Fatalf("whole retry saved=%v err=%v", saved, err)
+	}
+	if _, _, err := book.SettingWithRevision(ctx, head, &stored); err != nil || !slices.Equal(stored.Queue[conv], want) {
+		t.Fatalf("stored=%v err=%v", stored.Queue, err)
+	}
+}
+
+func TestCommitScopedUnlockedConflictRefreshesActiveBaselines(t *testing.T) {
+	const conv, head = "conv-a", "assistant.relay"
+	ctx := t.Context()
+	st := newFakeStore()
+	base, local, remote := testMsg{Text: "base"}, testMsg{Text: "local"}, testMsg{Text: "remote"}
+	book, live := openBenchBook(t, st, benchHeadDoc{
+		Queue:            map[string][]testMsg{conv: {base}},
+		SupervisePending: map[string]testMsg{"base": base},
+	})
+	persisted := CloneState(live)
+	book.flyingHead = &inFlight{count: 1, before: mustHeadJSON(t, &persisted, nil)}
+	live.SupervisePending["local"] = local
+	persisted.SupervisePending["local"] = local
+	live.Queue[conv] = append(live.Queue[conv], local)
+	loaded := true
+	var mu sync.Mutex
+	outer := &interleavedLocker{Mutex: &mu}
+	st.onCompare = func(string, int64, any) (bool, int64, bool, error) {
+		outer.beforeLock = func() {
+			mu.Lock()
+			defer mu.Unlock()
+			st.putDirect(head+rowInfix+conv, map[string]any{"queue": []testMsg{base, remote}})
+			st.putDirect(head, map[string]any{"supervise_pending": map[string]testMsg{"remote": remote}})
+			attempts := 0
+			ok, err := CommitScopedUnlocked(ctx, book, &mu, &live, &persisted, &loaded, conv, true, true,
+				func(cand *benchHeadDoc) bool {
+					attempts++
+					// Stop after the reread so a successful retry cannot mask a stale baseline.
+					delete(cand.SupervisePending, "base")
+					return attempts == 1
+				}, mergeBenchDocDelta, nil, nil)
+			if ok || err != nil || attempts != 2 {
+				t.Fatalf("saved=%v err=%v attempts=%d", ok, err, attempts)
+			}
+			var baseline benchHeadDoc
+			if err := applyFlightBaseline(&baseline, conv, book.flying[conv], book.flyingHead, true, nil); err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(baseline.Queue[conv], []testMsg{base, remote}) || !maps.Equal(baseline.SupervisePending, map[string]testMsg{"remote": remote}) {
+				t.Fatalf("reread baseline=%+v", baseline)
+			}
+			book.flyingHead = nil
+		}
+		return true, 0, false, io.ErrUnexpectedEOF
+	}
+	mu.Lock()
+	err := book.Unlocked(ctx, outer, &live, &persisted, &loaded, conv)
+	mu.Unlock()
+	if !errors.Is(err, io.ErrUnexpectedEOF) || len(book.flying) != 0 || !slices.Equal(persisted.Queue[conv], []testMsg{base, remote}) || !maps.Equal(persisted.SupervisePending, map[string]testMsg{"remote": remote}) {
+		t.Fatalf("rollback err=%v persisted=%+v registrations=%v", err, persisted, book.flying)
+	}
+	if !slices.Equal(live.Queue[conv], []testMsg{base, remote, local}) || !maps.Equal(live.SupervisePending, map[string]testMsg{"remote": remote, "local": local}) {
+		t.Fatalf("merged live state=%+v", live)
+	}
+}

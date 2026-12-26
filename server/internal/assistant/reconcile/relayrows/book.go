@@ -582,10 +582,10 @@ func (b *Book) flushLocked(ctx context.Context, key string, committed flushCommi
 		}
 		updated := false
 		b.mu.Lock()
-		if saved {
-			b.recordRowCommitLocked(key)
-		}
 		if b.epoch == ioEpoch && b.invalidateGen == ioInvGen {
+			if saved && b.commitGen == ioVersion {
+				b.recordRowCommitLocked(key)
+			}
 			updated = true
 			if !saved && next == 0 {
 				if b.rows[key].rev == old.rev {
@@ -697,12 +697,12 @@ func (b *Book) flushScopedLocked(ctx context.Context, headKey, convKey string, c
 		}
 		updated := false
 		b.mu.Lock()
-		for key := range canonVals {
-			b.recordRowCommitLocked(key)
-		}
 		if b.epoch == ioEpoch && b.invalidateGen == ioInvGen {
 			updated = true
 			for k, v := range canonVals {
+				if b.commitGen == ioVersion {
+					b.recordRowCommitLocked(k)
+				}
 				b.keep(k, makeRow(revs[k], v))
 			}
 		}

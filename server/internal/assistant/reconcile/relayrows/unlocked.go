@@ -413,6 +413,22 @@ func CommitScopedUnlocked[S any](
 			mu.Lock()
 			muHeld = true
 			legacyExcluded := headChanged && rawHasNonEmptyKeys(curHeadVal, exclude)
+			// Validate the rollback baseline before publishing any reread revisions.
+			localBase := cloneScoped(persisted, conv, headChanged, exclude)
+			var remote S
+			if !legacyExcluded {
+				if err := applyFlightBaseline(&localBase, conv, b.flying[conv], b.flyingHead, headChanged, exclude); err != nil {
+					return false, err
+				}
+				if err := applySection(&remote, conv, curConvVal); err != nil {
+					return false, err
+				}
+				if headChanged {
+					if err := applyHeadSectionExcluding(&remote, curHeadVal, exclude); err != nil {
+						return false, err
+					}
+				}
+			}
 			b.mu.Lock()
 			nowEpoch, nowInvGen := b.epoch, b.invalidateGen
 			prevConvRev := b.rows[convKey].rev
@@ -435,24 +451,28 @@ func CommitScopedUnlocked[S any](
 			convAdvanced := freshConvRev > prevConvRev
 			headAdvanced := headChanged && freshHeadRev > prevHeadRev
 			if convAdvanced || headAdvanced {
-				localBase := cloneScoped(persisted, conv, headChanged, exclude)
 				localTarget := cloneScoped(live, conv, headChanged, exclude)
-				freshBase := cloneScoped(persisted, conv, headChanged, exclude)
+				freshBase := cloneScoped(&localBase, conv, headChanged, exclude)
 				if convAdvanced {
-					_ = applySection(&freshBase, conv, curConvVal)
+					CopyConversation(&freshBase, &remote, conv)
+				} else {
+					curConvVal = nil
 				}
 				if headAdvanced {
-					_ = applyHeadSectionExcluding(&freshBase, curHeadVal, exclude)
+					copyHeadExcluding(&freshBase, &remote, exclude)
+				} else {
+					curHeadVal = nil
 				}
 				merged := merge(localBase, localTarget, freshBase)
 				if convAdvanced {
 					CopyConversation(live, &merged, conv)
-					_ = applySection(persisted, conv, curConvVal)
+					CopyConversation(persisted, &remote, conv)
 				}
 				if headAdvanced {
 					copyHeadExcluding(live, &merged, exclude)
-					_ = applyHeadSectionExcluding(persisted, curHeadVal, exclude)
+					copyHeadExcluding(persisted, &remote, exclude)
 				}
+				b.advanceInFlight(conv, curConvVal, curHeadVal)
 			}
 			mu.Unlock()
 			muHeld = false
@@ -463,10 +483,6 @@ func CommitScopedUnlocked[S any](
 		muHeld = true
 		b.mu.Lock()
 		nowEpoch, nowInvGen := b.epoch, b.invalidateGen
-		b.recordRowCommitLocked(convKey)
-		if headChanged {
-			b.recordRowCommitLocked(headKey)
-		}
 		existingConv := b.rows[convKey]
 		existingHead := b.rows[headKey]
 		if nowEpoch == ioEpoch && nowInvGen == ioInvGen {
@@ -507,6 +523,12 @@ func CommitScopedUnlocked[S any](
 		copyScopedExcluding(live, &merged, conv, headChanged, exclude)
 		if nowInvGen == ioInvGen {
 			copyScopedExcluding(persisted, &cand, conv, headChanged, exclude)
+			b.mu.Lock()
+			b.recordRowCommitLocked(convKey)
+			if headChanged {
+				b.recordRowCommitLocked(headKey)
+			}
+			b.mu.Unlock()
 			b.advanceInFlight(conv, candConvVal, candHeadVal)
 			return true, nil
 		}
