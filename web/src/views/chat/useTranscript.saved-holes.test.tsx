@@ -283,6 +283,47 @@ it("older messages asked for as the chat opens come before all of what was saved
   expect(calls[0].path).toContain("before_seq=50");
 });
 
+it("a caller that waits goes by what the newest page says, not by what was known before", async () => {
+  await leave(turns(13, 14), "agent"); // it says that nothing is before it
+  await open("agent");
+  await until(() => calls.length === 1 && ids() === names(13, 14));
+  act(() => { void shown.loadEarlier({ afterNewest: true }); });
+  await answer({ history: "h", items: turns(16), to_seq: 161 }); // an older hub: from where, it does not say
+  await until(() => calls.length === 1);
+  await answer(newest(13, 14, 15, 16));
+  await until(() => calls.length === 1);
+  expect(calls[0].path).toContain("before_seq=130");
+  expect(shown.loadingEarlier).toBe(true);
+  await answer({ history: "h", items: [], to_seq: 129, has_more: true });
+  expect(shown.loadingEarlier).toBe(false);
+  expect(await older()).toBeUndefined(); // nothing came, though there is more: this place is not asked for again
+});
+
+it("a caller that waits gets the turns before the page that took the place of a copy with a hole", async () => {
+  await leave();
+  await openAway();
+  act(() => { void shown.refresh!(); });
+  let page: unknown;
+  act(() => { void shown.loadEarlier({ afterNewest: true }).then((it) => { page = it; }); });
+  await answer(newest(14, 15));
+  await until(() => calls.length === 1);
+  expect(calls[0].path).toContain("before_seq=140");
+  await answer({ history: "h", items: turns(12, 13), to_seq: 131, has_more: true });
+  await until(() => page !== undefined);
+  expect(ids()).toBe(names(12, 13, 14, 15));
+});
+
+it("a caller that waits is let go when the view goes on to another chat", async () => {
+  await leave();
+  await openAway();
+  act(() => { void shown.refresh!(); });
+  let page: unknown = "waits";
+  act(() => { void shown.loadEarlier({ afterNewest: true }).then((it) => { page = it; }); });
+  await open("other");
+  await until(() => page === undefined);
+  expect(calls.some((call) => call.path.includes("before_seq"))).toBe(false);
+});
+
 it("is not taken for a whole one by another view of the chat, such as a split pane", async () => {
   await leave();
   await open("main", undefined, true);

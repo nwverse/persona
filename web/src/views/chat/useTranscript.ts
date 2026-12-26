@@ -251,6 +251,8 @@ interface EarlierRead {
   controller: AbortController;
   promise: Promise<symbol | undefined>;
   page?: symbol;
+  /** It has asked for nothing yet: it waits for the newest page, and goes by the rows that leaves. */
+  waits?: boolean;
 }
 
 export function waitForEarlierRetry(ms: number, signal: AbortSignal): Promise<void> {
@@ -648,7 +650,7 @@ export function useTranscript(mid: string, sid: string, opts: {
     after?.();
   }, []);
 
-  const invalidateHistoryReads = useCallback((clearExpanded = true) => {
+  const invalidateHistoryReads = useCallback((clearExpanded = true, waiting = true) => {
     generation.current++;
     foldReads.current.clear();
     for (const controller of foldControllers.current) controller.abort();
@@ -662,8 +664,10 @@ export function useTranscript(mid: string, sid: string, opts: {
       }
     }
     const earlier = earlierInFlight.current;
-    earlierInFlight.current = null;
-    earlier?.controller.abort();
+    if (waiting || !earlier?.waits) {
+      earlierInFlight.current = null;
+      earlier?.controller.abort();
+    }
     earlierRetryAt.current = 0;
     earlierWait.current = 0;
   }, []);
@@ -790,8 +794,8 @@ export function useTranscript(mid: string, sid: string, opts: {
     // Older pages and folds still on their way were asked for from what is shown now: they must not land on what replaces it.
     /** Goes with the setItems that puts rows from `first` on in the place of the ones there. */
     const comes = (first?: number) => setDrawn(coming.current = { first });
-    const disownReads = (clearExpanded = true) => {
-      invalidateHistoryReads(clearExpanded);
+    const disownReads = (clearExpanded = true, waiting = false) => {
+      invalidateHistoryReads(clearExpanded, waiting);
       setEarlierPage(undefined);
       setLoadingEarlier(false);
     };
@@ -815,7 +819,7 @@ export function useTranscript(mid: string, sid: string, opts: {
       ctl.abort();
       itemCoalescer.cancel();
       if (coalescer.current === itemCoalescer) coalescer.current = null;
-      disownReads();
+      disownReads(true, true);
       snapshot.current = null;
       preservedSameSession.current = null;
       setItems([]);
@@ -827,7 +831,7 @@ export function useTranscript(mid: string, sid: string, opts: {
       deltas.current.cancel();
       if (!readOnly) send({ type: "unsubscribe", machine_id: mid, session_id: sid });
     });
-    disownReads();
+    disownReads(true, true);
     const live = liveSessionMeta(mid, sid, { rev: rev.current, updatedAt: updatedAt.current, clearFloorSeq: opts.clearFloorSeq });
     const dropCachedPage = () => {
       discardCached();
@@ -2708,18 +2712,19 @@ export function useTranscript(mid: string, sid: string, opts: {
   }, [opts.rev]);
 
   const loadEarlier = useCallback<Transcript["loadEarlier"]>((options) => {
-    const waits = options?.afterNewest && Boolean(newestRead.over);
+    const waits = Boolean(options?.afterNewest && newestRead.over);
     if ((replacing.current && !waits) || conversationDeleted(mid, sid)) return Promise.resolve(undefined);
     if (earlierInFlight.current) return earlierInFlight.current.promise;
     const delay = earlierRetryAt.current - Date.now();
     const floor = clearFloor.current;
     const crossingClear = options?.beforeClear === true && floor !== undefined && !expandedClear.current && !hasMoreRef.current;
     const cursor = () => crossingClear ? floor + 1 : expandedClear.current ? beforeClearCursor.current : coming.current === drawnRef.current ? itemsRef.current[0]?.seq : coming.current?.first;
-    let before = cursor();
-    if (before === undefined || (!crossingClear && !hasMoreRef.current) || (historyMissing.current && !waits) || (delay > 0 && !options?.waitForRetry)) return Promise.resolve(undefined);
-    const stallKey = JSON.stringify([mid, sid, history.current, replaceEpochNow.current, before]);
-    if (!crossingClear && !expandedClear.current && stalledEarlier.current === stallKey) return Promise.resolve(undefined);
-    const read: EarlierRead = { controller: new AbortController(), promise: Promise.resolve(undefined) };
+    let before: number | undefined;
+    const stallKey = () => JSON.stringify([mid, sid, history.current, replaceEpochNow.current, before]);
+    /** There is something to ask for, from the rows as they are now. */
+    const canAsk = () => (before = cursor()) !== undefined && (crossingClear || (hasMoreRef.current && (expandedClear.current || stalledEarlier.current !== stallKey())));
+    if ((delay > 0 && !options?.waitForRetry) || (!waits && (historyMissing.current || !canAsk()))) return Promise.resolve(undefined);
+    const read: EarlierRead = { controller: new AbortController(), promise: Promise.resolve(undefined), waits };
     earlierInFlight.current = read;
     setLoadingEarlier(true);
     read.promise = (async () => {
@@ -2728,9 +2733,11 @@ export function useTranscript(mid: string, sid: string, opts: {
       try {
         if (delay > 0) await waitForEarlierRetry(delay, signal);
         if (waits) { // the newest page is being read and can change what is there: ask for what comes before it
-          while (newestRead.over) await newestRead.over;
-          if (!newestRead.anchored) return;
-          before = cursor();
+          const gone = new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
+          while (newestRead.over && !signal.aborted) await Promise.race([newestRead.over, gone]);
+          read.waits = false;
+          if (signal.aborted || !newestRead.anchored || !canAsk()) return;
+          setLoadingEarlier(true); // what took the place of the rows has put it out
         }
         if (before === undefined || !current() || (!crossingClear && !hasMoreRef.current)) return;
         const recoverSequence = !crossingClear && !expandedClear.current && trimmedSequence.current === before;
@@ -2772,7 +2779,7 @@ export function useTranscript(mid: string, sid: string, opts: {
           commitEarlierPage();
         }
         updateHasMore(Boolean(p.has_more));
-        stalledEarlier.current = !include && !prepended && p.has_more ? stallKey : null;
+        stalledEarlier.current = !include && !prepended && p.has_more ? stallKey() : null;
         if (recoverSequence) recoverWindow.current(before, older);
         if (!crossingClear && !expandedClear.current) mergeEarlierIntoCache.current(older, Boolean(p.has_more));
         setError("");
