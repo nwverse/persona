@@ -134,7 +134,7 @@ func prepare(ctx context.Context, tx pgx.Tx, kind, id string, raw, old, meta []b
 		c.Next++
 		c.Positions = append(c.Positions, c.Next)
 	}
-	if c.Version != 0 || slices.Contains(s.keep, false) {
+	if c.Version != 0 || slices.Contains(s.keep, false) || len(previous) > len(s.entries) {
 		if err := align(kind, &c, previous, s); err != nil {
 			return nil, nil, err
 		}

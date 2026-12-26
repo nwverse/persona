@@ -616,7 +616,10 @@ func (v *Supervision) applyReworkAccounting(kind string) (round, stalled int) {
 	return v.Round, v.StalledReworkRounds
 }
 func (v *Supervision) row(todoID string) db.TodoSupervisionRow {
-	raw, _ := json.Marshal(v.Reviews)
+	raw, err := json.Marshal(v.Reviews)
+	if err != nil {
+		raw = json.RawMessage{}
+	}
 	var auto json.RawMessage
 	ownerWork, _ := json.Marshal(v.OwnerWork)
 	if len(v.OwnerWork) == 0 {
@@ -934,13 +937,12 @@ func (s *Service) updateSupervisionGuardedLockedAtEvent(ctx context.Context, id 
 			row.StateGuard = guards[0]
 		}
 		row.StateGuard.PriorAt, row.StateGuard.DirectionID = &priorAt, direction
-		if err := st.PutTodoSupervision(ctx, row); err != nil {
+		if err := records.SaveReviews(ctx, st, row, &v.Reviews); err != nil {
 			if errors.Is(err, db.ErrTodoSupervisionChanged) {
 				s.refreshTodoSupervision(ctx, id)
 			}
 			return Supervision{}, false, taskapp.TerminalEvent{}, err
 		}
-		v.Reviews = records.ReviewTail(v.Reviews, row.Reviews)
 	}
 	s.todos.mu.Lock()
 	if cur := s.todos.todos[id]; cur != nil {

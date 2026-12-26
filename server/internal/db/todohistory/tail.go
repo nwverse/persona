@@ -23,6 +23,7 @@ type event struct {
 	At             string          `json:"at"`
 	Kind           string          `json:"kind"`
 	Verdict        string          `json:"verdict"`
+	UserCheck      bool            `json:"user_check"`
 	Todo           string          `json:"todo_id"`
 	Round          string          `json:"round_id"`
 	By             string          `json:"by"`
@@ -100,6 +101,7 @@ func selectEvents(kind string, raw []byte) (selection, error) {
 		}
 	}
 	pin(n - 1)
+	currentCycle := true
 	for i := n - 1; i >= 0; i-- {
 		e := s.events[i]
 		if kind == Reviews {
@@ -107,7 +109,13 @@ func selectEvents(kind string, raw []byte) (selection, error) {
 			if e.AgentWait != nil && e.AgentWait.Wake.IsZero() {
 				pin(i)
 			}
-			if e.Verdict == "rework" || e.Verdict == "accepted" || e.Verdict == "cancelled" {
+			if currentCycle && e.Verdict == "rework" && e.By == "reviewer" {
+				pin(i)
+			}
+			if e.Verdict == "accepted" && !e.UserCheck || e.Verdict == "cancelled" {
+				currentCycle = false
+			}
+			if e.Verdict == "rework" || e.Verdict == "accepted" && !e.UserCheck || e.Verdict == "cancelled" {
 				latest(i, "verdict")
 			}
 			if strings.HasPrefix(e.Note, "outward-promise:") && i == n-1 {

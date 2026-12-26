@@ -11,6 +11,9 @@ import (
 
 // ReviewsForWrite runs under the existing todo lock, including acceptance.
 func ReviewsForWrite(ctx context.Context, tx pgx.Tx, id string, raw []byte) ([]byte, []byte, error) {
+	if raw != nil && len(raw) == 0 {
+		return nil, nil, corrupt
+	}
 	var prior, meta []byte
 	err := tx.QueryRow(ctx, `SELECT reviews,history_cursor FROM todo_supervision WHERE todo_id=$1 FOR UPDATE`, id).Scan(&prior, &meta)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {

@@ -191,3 +191,35 @@ func TestTodoHistoryAtomicClose(t *testing.T) {
 		t.Fatal("closing review not retained", err)
 	}
 }
+
+func TestTodoHistoryBriefRollbackAndConflict(t *testing.T) {
+	d, ctx := open(t), t.Context()
+	now := time.Now().UTC()
+	var entries []historyItem
+	for i := range 128 {
+		entries = append(entries, historyItem{"kind": "memory", "change": fmt.Sprint(i)})
+	}
+	old := historyJSON(t, historyItem{"log": entries})
+	if ok, err := d.CreateTaskBrief(ctx, db.TaskBriefRow{ID: "brief", Brief: json.RawMessage(`{}`), State: old, CreatedAt: now, UpdatedAt: now}); err != nil || !ok {
+		t.Fatal("create", err)
+	}
+	next := historyJSON(t, historyItem{"log": append(entries, historyItem{"kind": "overdue"})})
+	verify := func(wantSegments int) {
+		t.Helper()
+		if ok, err := d.PutTaskBriefState(ctx, "brief", next, now.Add(time.Second)); ok || err == nil {
+			t.Fatal("accepted partial archive")
+		}
+		var same bool
+		if err := d.QueryRow(ctx, `SELECT state=$1::jsonb AND history_cursor IS NULL AND
+    (SELECT count(*) FROM todo_history_segments)=$2 FROM task_briefs WHERE id='brief'`, old, wantSegments).Scan(&same); err != nil || !same {
+			t.Fatal("hot brief or archive changed", err)
+		}
+	}
+	historySQL(t, d, `CREATE FUNCTION skip_brief() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+    CREATE TRIGGER skip_brief BEFORE UPDATE ON task_briefs FOR EACH ROW EXECUTE FUNCTION skip_brief()`)
+	verify(0)
+	historySQL(t, d, `DROP TRIGGER skip_brief ON task_briefs; DROP FUNCTION skip_brief();
+ INSERT INTO todo_history_segments(kind,brief_id,version,seq,position,payload,digest)
+ VALUES ('brief','brief',1,0,1,'{}',sha256(convert_to('{}','UTF8')))`)
+	verify(1)
+}

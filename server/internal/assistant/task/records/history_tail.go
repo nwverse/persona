@@ -8,6 +8,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/nwverse/persona/server/internal/assistant/todo/timeline/timelinewire"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/db/todohistory"
 )
 
@@ -22,7 +23,7 @@ func retain[T any](events []T, keep []bool) []T {
 	var out []T
 	for i, ok := range keep {
 		if !ok && out == nil {
-			out = make([]T, i, len(events))
+			out = make([]T, i)
 			copy(out, events[:i])
 		}
 		if ok && out != nil {
@@ -33,6 +34,20 @@ func retain[T any](events []T, keep []bool) []T {
 		return events
 	}
 	return out
+}
+
+type reviewWriter interface {
+	PutTodoSupervision(context.Context, db.TodoSupervisionRow) error
+}
+
+// SaveReviews also handles the first update of a large legacy ledger when
+// only its follow-up clock or private owner instructions changed.
+func SaveReviews[T any](ctx context.Context, store reviewWriter, row db.TodoSupervisionRow, reviews *[]T) error {
+	if err := store.PutTodoSupervision(ctx, row); err != nil {
+		return err
+	}
+	*reviews = ReviewTail(*reviews, row.Reviews)
+	return nil
 }
 
 // ReviewTail is computed before publishing a committed ledger. Keep the
