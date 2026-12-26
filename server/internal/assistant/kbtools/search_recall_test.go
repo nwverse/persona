@@ -1440,3 +1440,31 @@ func TestMainFactsDistinguishProgressFromProof(t *testing.T) {
 		}
 	}
 }
+
+func TestMainFactsSlowLogPreservesVisibleSummary(t *testing.T) {
+	h := newHost(t)
+	const query = "orchard irrigation schedule"
+	const text = "Orchard irrigation schedule starts Thursday."
+	if _, err := h.e.ApplyUser(kb.KindProject, "orchard", kb.UserUpdate{Update: kb.Update{Summary: text}}); err != nil {
+		t.Fatal(err)
+	}
+	hit := kb.Hit{Path: "projects/orchard/summary.md", Line: text}
+	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer cancel()
+	search := func(_ context.Context, _ string, _ int, skip func(string) bool) []kb.Hit {
+		if !skip(hit.Path) {
+			return []kb.Hit{hit}
+		}
+		// Model a disk read that outlives its child deadline.
+		<-ctx.Done()
+		return nil
+	}
+	got := collectMainFacts(ctx, h.e, query, search)
+	if ctx.Err() != nil || len(got) != 1 || got[0].Assistant("").Text != text {
+		t.Fatal("optional log search consumed the summary authorization budget")
+	}
+	cancel()
+	if got := collectMainFacts(ctx, h.e, query, search); len(got) != 0 {
+		t.Fatal("returned evidence after parent cancellation")
+	}
+}

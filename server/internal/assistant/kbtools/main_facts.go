@@ -142,10 +142,10 @@ func (c *Component) mainFacts(ctx context.Context, query string, screen func(con
 	return out
 }
 
-// Publish either a fully checked batch or a timeout, exactly once. A completed
+// Publish either a completed batch or a timeout, exactly once. A completed
 // batch stays available even after its own deadline while the other read runs.
-func readMainBranch(ctx context.Context, read func() []memoryapp.Entry) <-chan []memoryapp.Entry {
-	results := make(chan []memoryapp.Entry, 1)
+func readMainBranch[T any](ctx context.Context, read func() []T) <-chan []T {
+	results := make(chan []T, 1)
 	timeout := context.AfterFunc(ctx, func() { results <- nil })
 	go func() {
 		if ctx.Err() != nil {
@@ -311,6 +311,10 @@ func recentFactSubject(asks []string, query string) string {
 }
 
 func localMainFacts(ctx context.Context, e *kb.Engine, query string) []memoryapp.Entry {
+	return collectMainFacts(ctx, e, query, e.SearchTieredHits)
+}
+
+func collectMainFacts(ctx context.Context, e *kb.Engine, query string, search func(context.Context, string, int, func(string) bool) []kb.Hit) []memoryapp.Entry {
 	if !memoryapp.HasFactSubject(query) {
 		return nil
 	}
@@ -326,15 +330,27 @@ func localMainFacts(ctx context.Context, e *kb.Engine, query string) []memoryapp
 	projectSummary := func(path string) bool {
 		return strings.HasPrefix(path, kb.KindProject+"/") && strings.HasSuffix(path, "/summary.md")
 	}
-	hits := e.SearchTieredHits(ctx, query, summaries, func(path string) bool {
+	hits := search(ctx, query, summaries, func(path string) bool {
 		return skip(path) || !projectSummary(path)
 	})
 	if ctx.Err() != nil {
 		return nil
 	}
-	hits = append(hits, e.SearchTieredHits(ctx, query, candidates-len(hits)-len(decisions)-len(rules), func(path string) bool {
-		return skip(path) || projectSummary(path)
-	})...)
+	// The optional log scan must leave time to authorize earlier hits.
+	// Keep the parent deadline for visibility checks and cancellation.
+	used := len(hits) + len(decisions) + len(rules)
+	logCtx := ctx
+	if deadline, ok := ctx.Deadline(); ok && used > 0 {
+		var cancel context.CancelFunc
+		logCtx, cancel = context.WithDeadline(ctx, deadline.Add(-75*time.Millisecond))
+		defer cancel()
+	}
+	logs := readMainBranch(logCtx, func() []kb.Hit {
+		return search(logCtx, query, candidates-used, func(path string) bool {
+			return skip(path) || projectSummary(path)
+		})
+	})
+	hits = append(hits, (<-logs)...)
 	out := append(rules, decisions...)
 	for _, hit := range hits {
 		if ctx.Err() != nil {
