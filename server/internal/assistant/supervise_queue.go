@@ -798,9 +798,9 @@ func (s *Service) rewoundEntry(ctx context.Context, g superviseSignal, web strin
 	}
 	by := supervisequeue.SettledBy(g.Kind)
 	if g.Kind == sigIdle && g.Handoff || g.Unreachable || strings.HasPrefix(g.Key, nodeRecoveryKeyPrefix) {
-		by = supervisequeue.ByFollowUp // what its supervisor has to do itself, or no state says
+		by = supervisequeue.ByFollowUp() // what its supervisor has to do itself, or no state says
 	} else if g.inboxForwardFailed() || g.Kind == sigInbox && g.Inbox != nil && g.Inbox.ToAgent == "unhandled" {
-		by = supervisequeue.ByState
+		by = supervisequeue.ByState()
 	}
 	if v := t.Supervision; by.Settled(v != nil && v.FollowedUpAt != nil && v.FollowedUpAt.After(g.Rewound), agents, g.Rewound) {
 		return prompts.SuperviseEntry{}, false, false

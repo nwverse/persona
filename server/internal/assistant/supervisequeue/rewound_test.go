@@ -38,8 +38,8 @@ func TestEverySupervisionKindSaysWhatSettlesIt(t *testing.T) {
 		t.Fatalf("found %d kinds in the assistant's source", len(kinds))
 	}
 	for _, kind := range kinds {
-		if listed := slices.Contains(followedUp, kind); listed != (SettledBy(kind) == ByFollowUp) {
-			t.Errorf("%s: SettledBy says %d, listed here as settled by a follow-up: %v", kind, SettledBy(kind), listed)
+		if listed := slices.Contains(followedUp, kind); listed != (SettledBy(kind) == ByFollowUp()) {
+			t.Errorf("%s: SettledBy says %+v, listed here as settled by a follow-up: %v", kind, SettledBy(kind), listed)
 		}
 	}
 }
@@ -53,15 +53,15 @@ func TestASettlementLooksAtWhatCameAfterTheTelling(t *testing.T) {
 		agent    proto.Session
 		want     bool
 	}{
-		"nothing since":                   {ByWork, false, proto.Session{State: proto.StateIdle, UpdatedAt: after, Work: &proto.WorkState{TurnAt: before}}, false},
-		"at work, and nothing moved":      {ByWork, false, proto.Session{State: proto.StateWorking, UpdatedAt: before}, false},
-		"at work again":                   {ByWork, false, proto.Session{State: proto.StateWorking, UpdatedAt: after}, true},
-		"a turn ended":                    {ByWork, false, proto.Session{State: proto.StateIdle, Work: &proto.WorkState{TurnAt: after}}, true},
-		"an error cut that turn off":      {ByWork, false, proto.Session{State: proto.StateIdle, Work: &proto.WorkState{TurnAt: after}, TurnError: "overloaded"}, false},
-		"its supervisor wrote to it":      {ByWork, true, proto.Session{}, true},
-		"work does not answer a question": {ByFollowUp, false, proto.Session{State: proto.StateWorking, UpdatedAt: after}, false},
-		"an answer does":                  {ByFollowUp, true, proto.Session{}, true},
-		"a state that lasts":              {ByState, true, proto.Session{State: proto.StateWorking, UpdatedAt: after}, false},
+		"nothing since":                   {ByWork(), false, proto.Session{State: proto.StateIdle, UpdatedAt: after, Work: &proto.WorkState{TurnAt: before}}, false},
+		"at work, and nothing moved":      {ByWork(), false, proto.Session{State: proto.StateWorking, UpdatedAt: before}, false},
+		"at work again":                   {ByWork(), false, proto.Session{State: proto.StateWorking, UpdatedAt: after}, true},
+		"a turn ended":                    {ByWork(), false, proto.Session{State: proto.StateIdle, Work: &proto.WorkState{TurnAt: after}}, true},
+		"an error cut that turn off":      {ByWork(), false, proto.Session{State: proto.StateIdle, Work: &proto.WorkState{TurnAt: after}, TurnError: "overloaded"}, false},
+		"its supervisor wrote to it":      {ByWork(), true, proto.Session{}, true},
+		"work does not answer a question": {ByFollowUp(), false, proto.Session{State: proto.StateWorking, UpdatedAt: after}, false},
+		"an answer does":                  {ByFollowUp(), true, proto.Session{}, true},
+		"a state that lasts":              {ByState(), true, proto.Session{State: proto.StateWorking, UpdatedAt: after}, false},
 	} {
 		if got := c.by.Settled(c.followed, []proto.Session{c.agent}, told); got != c.want {
 			t.Errorf("%s: settled %v, want %v", name, got, c.want)

@@ -949,11 +949,6 @@ type Supervise struct {
 	Fresh bool
 }
 
-// AfterRewind is e told once more because its message was rewound away: without a word of it.
-func (e SuperviseEntry) AfterRewind() SuperviseEntry {
-	return SuperviseEntry{ID: e.ID, Title: e.Title, Kind: e.Kind, Report: e.Report, Link: e.Link, Rewound: true}
-}
-
 // SuperviseEntry is one task in it, with what happened (Kind: review, idle, needs_you, stalled, interrupted, failed,
 // started, escalated, ask, inbox…).
 type SuperviseEntry struct {
