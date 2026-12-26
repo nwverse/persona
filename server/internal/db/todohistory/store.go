@@ -14,11 +14,15 @@ func ReviewsForWrite(ctx context.Context, tx pgx.Tx, id string, raw []byte, stat
 	if raw != nil && len(raw) == 0 {
 		return nil, nil, corrupt
 	}
+	if len(auto) == 0 {
+		auto = nil
+	}
 	var prior, meta []byte
 	var undoRound int
 	err := tx.QueryRow(ctx, `SELECT reviews,history_cursor,
  CASE WHEN state='rework' AND $2='pending_review' AND round=$3+1
-  AND auto_review->>'state'='blocking' AND auto_review->>'id'=$4::jsonb->>'id'
+  AND auto_review->>'state'='blocking' AND coalesce(auto_review->>'id','') <> ''
+  AND auto_review->>'id'=$4::jsonb->>'id'
   AND $4::jsonb->>'state'='blocking' THEN round ELSE 0 END
  FROM todo_supervision WHERE todo_id=$1 FOR UPDATE`, id, state, round, auto).Scan(&prior, &meta, &undoRound)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {

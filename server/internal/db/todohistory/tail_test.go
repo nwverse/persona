@@ -85,3 +85,72 @@ func TestHistoryAlignEquivalentInstants(t *testing.T) {
 		t.Fatal("different instants compared equal or numeric identity lost")
 	}
 }
+
+func TestHistoryLegacyZeroTime(t *testing.T) {
+	zero := []json.RawMessage{nil, []byte("null"), []byte(`""`), []byte(`"0001-01-01T00:00:00Z"`), []byte(`"0001-01-01T08:00:00.000+08:00"`)}
+	for _, a := range zero {
+		for _, b := range zero {
+			if !sameTime(a, b) {
+				t.Fatalf("zero times differ: %s and %s", a, b)
+			}
+		}
+		for _, b := range []string{"0", `"invalid"`, `"0001-01-01T00:00:00.000000001Z"`} {
+			if sameTime(a, []byte(b)) || sameTime([]byte(b), a) {
+				t.Fatalf("matched nonzero or malformed timestamp %s", b)
+			}
+		}
+	}
+}
+
+func TestHistoryAlignSingleRetraction(t *testing.T) {
+	previous, err := decode([]byte(`[{"kind":"scope","at":1},{"kind":"estimate","at":2},{"kind":"memory","at":3}]`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, raw string
+		preview   []int64
+		want      []int64
+	}{
+		{"one rollback", `[{"kind":"scope","at":1},{"kind":"memory","at":3}]`, nil, []int64{1, 3}},
+		{"rollback and replacement", `[{"kind":"memory","at":3},{"kind":"dispatch","at":4}]`, nil, nil},
+		{"two missing", `[{"kind":"memory","at":3}]`, nil, nil},
+		{"mirrored estimate", `[{"kind":"scope","at":1},{"kind":"memory","at":3}]`, []int64{2}, nil},
+		{"unrelated preview", `[{"kind":"scope","at":1},{"kind":"memory","at":3}]`, []int64{1}, []int64{1, 3}},
+		{"append", `[{"kind":"scope","at":1},{"kind":"estimate","at":2},{"kind":"memory","at":3},{"kind":"dispatch","at":4}]`, nil, []int64{1, 2, 3}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := cursor{Positions: []int64{1, 2, 3}, Previews: tc.preview}
+			s, err := selectEvents(Brief, []byte(tc.raw))
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = align(Brief, &c, previous, s, 0)
+			if tc.want == nil {
+				if err == nil || !slices.Equal(c.Positions, []int64{1, 2, 3}) {
+					t.Fatal("unsafe retraction changed the cursor")
+				}
+			} else if err != nil || !slices.Equal(c.Positions, tc.want) {
+				t.Fatalf("positions %v: %v", c.Positions, err)
+			}
+		})
+	}
+}
+
+func TestHistoryOversizedPreviewControls(t *testing.T) {
+	const controls = `{"verdict":"accepted","user_check":true,"decided":"decision","decided_told":"2026-01-01T00:00:00Z","outward_previous_state":"parked","delivery_recheck":{"key":"check","reason":"changed"}}`
+	raw := []byte("[" + strings.TrimSuffix(controls, "}") + `,"note":"` + strings.Repeat("x", reviewBytes) + `"}]`)
+	_, compact, _, err := Project(Reviews, raw, Summary{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got, want map[string]json.RawMessage
+	if json.Unmarshal(compact, &got) != nil || json.Unmarshal([]byte(controls), &want) != nil || len(got) != len(want) {
+		t.Fatal("wrong preview shape")
+	}
+	for k, v := range want {
+		if string(got[k]) != string(v) {
+			t.Fatalf("control field %s changed", k)
+		}
+	}
+}

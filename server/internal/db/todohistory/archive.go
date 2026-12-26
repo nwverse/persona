@@ -21,6 +21,9 @@ type cursor struct {
 	Summary
 	HotDigest []byte  `json:"hot_digest"`
 	Previews  []int64 `json:"previews,omitempty"`
+	// Input indexes already archived in an earlier version. Their hot
+	// previews may no longer be present when the same batch is replayed.
+	Mirrored  []int   `json:"mirrored,omitempty"`
 	Version   int64   `json:"version"`
 	Count     int64   `json:"count"`
 	Next      int64   `json:"next"`
@@ -95,8 +98,20 @@ func sameTime(a, b json.RawMessage) bool {
 	if bytes.Equal(a, b) {
 		return true
 	}
-	var x, y time.Time
-	return len(a) > 0 && len(b) > 0 && a[0] == '"' && b[0] == '"' && json.Unmarshal(a, &x) == nil && json.Unmarshal(b, &y) == nil && x.Equal(y)
+	// A typed legacy read maps absent and null timestamps to Go zero.
+	parse := func(raw json.RawMessage) (time.Time, bool) {
+		if len(raw) == 0 || bytes.Equal(raw, []byte("null")) || bytes.Equal(raw, []byte(`""`)) {
+			return time.Time{}, true
+		}
+		var t time.Time
+		if raw[0] != '"' || json.Unmarshal(raw, &t) != nil {
+			return time.Time{}, false
+		}
+		return t, true
+	}
+	x, ok := parse(a)
+	y, valid := parse(b)
+	return ok && valid && x.Equal(y)
 }
 
 // The caller owns the parent lock until both writes commit. Check the complete
@@ -205,6 +220,7 @@ func prepare(ctx context.Context, tx pgx.Tx, kind, id string, raw, old, meta []b
 			}
 		}
 	}
+	c.Mirrored = nil
 	for i, item := range s.entries {
 		var pos int64
 		if i < len(c.Positions) {
@@ -215,8 +231,12 @@ func prepare(ctx context.Context, tx pgx.Tx, kind, id string, raw, old, meta []b
 		}
 		mirrored := slices.Contains(c.Previews, pos)
 		oversized := s.preview != nil && i == len(s.entries)-1
-		if (!s.keep[i] || oversized) && !mirrored {
-			cold = append(cold, segment{pos, item})
+		if !s.keep[i] || oversized {
+			if mirrored {
+				c.Mirrored = append(c.Mirrored, i)
+			} else {
+				cold = append(cold, segment{pos, item})
+			}
 		}
 		if s.keep[i] {
 			if oversized {
@@ -238,6 +258,7 @@ func prepare(ctx context.Context, tx pgx.Tx, kind, id string, raw, old, meta []b
 		}
 	} else {
 		c.Input = nil
+		c.Mirrored = nil
 	}
 	data, err := json.Marshal(hot)
 	if err != nil {
@@ -266,6 +287,7 @@ func prepare(ctx context.Context, tx pgx.Tx, kind, id string, raw, old, meta []b
 // own scope event, and a fulfilled commitment removes its temporary decision.
 func align(kind string, c *cursor, previous []json.RawMessage, s selection, undoRound int) error {
 	slots := make([]int64, 0, len(previous))
+	skipped := false
 	for i, raw := range previous {
 		var prior event
 		if json.Unmarshal(raw, &prior) != nil {
@@ -279,10 +301,20 @@ func align(kind string, c *cursor, previous []json.RawMessage, s selection, undo
 			}
 		}
 		undo := undoRound > 0 && prior.Verdict == "rework" && prior.By == "reviewer" && prior.ReworkRound == undoRound
-		if len(previous) == len(s.events)+1 && (kind == Brief && (prior.Kind == "scope" || prior.Kind == "estimate") || kind == Reviews && i == len(previous)-1 && (strings.HasPrefix(prior.Note, "outward-promise:") || undo)) {
+		scope := kind == Brief && (prior.Kind == "scope" || prior.Kind == "estimate")
+		review := kind == Reviews && i == len(previous)-1 && (strings.HasPrefix(prior.Note, "outward-promise:") || undo)
+		if !skipped && len(previous) == len(s.events)+1 && (scope || review) {
+			// Removing a preview alone would resurrect the full event on read.
+			if slices.Contains(c.Previews, c.Positions[i]) {
+				return errors.New("cannot retract a mirrored history entry")
+			}
+			skipped = true
 			continue
 		}
 		return errors.New("task history changed before write")
+	}
+	if skipped && len(slots) != len(s.events) {
+		return corrupt
 	}
 	c.Positions = slots
 	return nil
@@ -290,15 +322,25 @@ func align(kind string, c *cursor, previous []json.RawMessage, s selection, undo
 
 func replayBatch(ctx context.Context, tx pgx.Tx, kind, id string, s selection, old, meta []byte, c cursor) ([]byte, []byte, error) {
 	var hot, cold []json.RawMessage
+	mirrored := c.Mirrored
 	for i, item := range s.entries {
-		if i == len(s.entries)-1 && s.preview != nil {
-			hot = append(hot, s.preview)
-			cold = append(cold, item)
-		} else if s.keep[i] {
-			hot = append(hot, item)
-		} else {
-			cold = append(cold, item)
+		oversized := i == len(s.entries)-1 && s.preview != nil
+		if !s.keep[i] || oversized {
+			if len(mirrored) > 0 && mirrored[0] == i {
+				mirrored = mirrored[1:]
+			} else {
+				cold = append(cold, item)
+			}
 		}
+		if s.keep[i] {
+			if oversized {
+				item = s.preview
+			}
+			hot = append(hot, item)
+		}
+	}
+	if len(mirrored) != 0 || len(cold) == 0 {
+		return nil, nil, corrupt
 	}
 	a, err := json.Marshal(hot)
 	if err != nil {
