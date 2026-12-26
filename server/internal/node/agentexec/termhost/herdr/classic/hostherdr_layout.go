@@ -32,34 +32,18 @@ func (h *Host) Snapshot(ctx context.Context) (*host.Layout, error) {
 	return l, nil
 }
 
-// ErrNoServer: herdr says that no server of this computer's runs, or herdr is not installed and nothing listens on its
-// socket. herdr says so also of a server whose socket file is gone.
-var ErrNoServer = errors.New("no herdr server")
-
 // SnapshotStrictAll takes a complete fresh snapshot of the own server and every running named session, failing
-// closed if any running named session is busy, times out, or errors instead of falling back to lastLayout. With no
-// server at all, or no herdr on this computer, the error is ErrNoServer; a server that runs and cannot be asked gives
-// another one. Whether no server means no terminals is the caller's decision: a wrong yes can cost a clean-up files.
+// closed if any running named session is busy, times out, or errors instead of falling back to lastLayout.
 func (h *Host) SnapshotStrictAll(ctx context.Context) (*host.Layout, error) {
 	if h.named == nil {
-		l, err := layoutOf(ctx, h.c, "", true)
-		if h.c.NoServer(ctx, err) {
-			return nil, host.Mark(err, ErrNoServer)
-		}
-		return l, err
+		return layoutOf(ctx, h.c, "", true)
 	}
 	sessions, err := h.named.switchSessions(ctx)
 	if err != nil {
-		if !h.named.tracked() && h.c.NoServer(ctx, err) {
-			return nil, host.Mark(err, ErrNoServer)
-		}
 		return nil, err
 	}
 	l, err := layoutOf(ctx, h.c, "", true)
-	down := h.c.NoServer(ctx, err)
-	if down {
-		l = &host.Layout{} // the named servers may still run
-	} else if err != nil {
+	if err != nil {
 		return nil, err
 	}
 	for _, ns := range sessions {
@@ -69,24 +53,43 @@ func (h *Host) SnapshotStrictAll(ctx context.Context) (*host.Layout, error) {
 		}
 		MergeLayout(l, nl)
 	}
-	again, listErr := h.named.switchSessions(ctx)
-	if listErr != nil {
-		return nil, listErr
+	again, err := h.named.switchSessions(ctx)
+	if err != nil {
+		return nil, err
 	}
 	if !slices.Equal(sessions, again) {
 		return nil, errors.New("herdr: session inventory changed during switch check")
 	}
-	if down && len(sessions) == 0 && ctx.Err() == nil {
-		return nil, host.Mark(err, ErrNoServer)
-	}
 	return l, ctx.Err()
 }
 
-// tracked reports whether a named session was running at the last look.
-func (s *Sessions) tracked() bool {
-	s.Mu.Lock()
-	defer s.Mu.Unlock()
-	return len(s.Sessions) > 0
+// NoServer reports whether err, from SnapshotStrictAll, means that no herdr server this node drives runs here, so there
+// are no terminals: herdr says so, or is not installed, and no process holds the socket of one. herdr's word alone is
+// not enough (herdr.HeldSockets). A server that cannot be asked, and a system that cannot tell, are no.
+func (h *Host) NoServer(ctx context.Context, err error) bool {
+	if h.c.Socket == "" || !herdr.SaysNoServer(err) {
+		return false
+	}
+	read := h.deps.heldSockets
+	if read == nil {
+		read = herdr.HeldSockets
+	}
+	held, err := read(ctx)
+	return err == nil && !slices.ContainsFunc(held, h.drives)
+}
+
+// drives reports whether sock is the own server's socket or that of a named session this node lists when it runs.
+func (h *Host) drives(sock string) bool {
+	if SameSocket(sock, h.c.Socket) {
+		return true
+	}
+	name := herdr.SocketSession(sock)
+	if h.named == nil || !SameSocket(sock, filepath.Join(filepath.Dir(h.c.Socket), "sessions", name, "herdr.sock")) {
+		return false
+	}
+	h.named.Mu.Lock()
+	defer h.named.Mu.Unlock()
+	return h.named.candidateLocked(herdr.SessionInfo{Name: name, Running: true, Socket: sock})
 }
 
 // switchSessions compares the display cache to a synchronous list in both

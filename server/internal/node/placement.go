@@ -13,7 +13,6 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	light "github.com/nwverse/persona/server/internal/node/agentexec/light"
-	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -206,6 +205,11 @@ func (n *Node) refreshHostInventoryWithFailures(ctx context.Context, strict bool
 			o := &outs[i]
 			o.host, o.kind, o.seq = h, h.Kind(), seq
 			o.agents, o.agyRaw, o.full, o.err = n.lookAtSnapshotWithRaw(ctx, h, epoch, seq, strict, "")
+			// Only the idle check (proof) takes "no server" for "no terminals". What cleans up after a session goes on
+			// refusing: a wrong answer there deletes files.
+			if s, ok := h.(noServerHost); ok && proof != nil && s.NoServer(ctx, o.err) {
+				o.err = host.Mark(o.err, host.ErrNotRunning)
+			}
 		}(i, h, seqs[i])
 	}
 	wg.Wait()
@@ -224,14 +228,6 @@ func (n *Node) refreshHostInventoryWithFailures(ctx context.Context, strict bool
 	if strict {
 		if err := ctx.Err(); err != nil {
 			return err
-		}
-		for i := range outs {
-			// Only the idle check (proof) takes "no herdr server" for "no terminals"; what cleans up after a session does
-			// not. A claude in a pane of that herdr says that its server runs and only the socket file is gone.
-			o := &outs[i]
-			if proof != nil && errors.Is(o.err, classic.ErrNoServer) && len(n.drivenAgentsWhileDown(o.kind)) == 0 {
-				o.err = host.Mark(o.err, host.ErrNotRunning)
-			}
 		}
 		for _, o := range outs {
 			if o.err != nil && !errors.Is(o.err, host.ErrNotRunning) {
@@ -343,6 +339,11 @@ type paneStrictSnapshotter interface {
 
 type allStrictSnapshotter interface {
 	SnapshotStrictAll(context.Context) (*host.Layout, error)
+}
+
+// noServerHost tells a host whose server does not run from one that cannot be asked, by the error its snapshot gave.
+type noServerHost interface {
+	NoServer(ctx context.Context, err error) bool
 }
 
 // refreshHostForPaneStrict refreshes host h with a guaranteed fresh (non-cached) snapshot for the server or

@@ -92,8 +92,8 @@ func ProjectIdleRefusal(err error, shown, sessionRows []BusyItem, deviceName str
 	return []BusyItem{{MachineID: device, Machine: deviceName, Title: updateText(lang, titleKey), Code: code}}
 }
 
-// WaitEnded is why an update gave up after waiting for shown. When no conversation is among them, it names the computer
-// it waited for and that row's reason; busy, which says the assistant and agents were working, would be untrue.
+// WaitEnded is why an update gave up while it was waiting for shown, the last look. When no conversation is among them,
+// it names the computer and that row's reason; busy, which says the assistant and agents were working, would be untrue.
 func WaitEnded(shown []BusyItem, busy error) error {
 	if len(shown) == 0 || slices.ContainsFunc(shown, func(b BusyItem) bool { return b.SessionID != "" || b.Machine == "" }) {
 		return busy

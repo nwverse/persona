@@ -45,7 +45,7 @@
   "err_beta_channel": "Beta 更新需要官方 GitHub 发布源和有效的 Beta 清单；当前更新来源保持不变",
   "err_not_release": "这台 Persona 服务器不能自己更新",
   "err_busy": "助手和 Agent 一直在忙，这次没更新，稍后再试",
-  "err_waited_computer": "一直在等「{computer}」，这次没更新（{reason}），稍后再试",
+  "err_waited_computer": "还在等「{computer}」，这次没更新（{reason}），稍后再试",
   "err_auto_off": "自动更新已关",
   "reason_went_back": "回到了旧版本",
   "reason_no_start_other": "新版本启动了 {count} 次都没起来",

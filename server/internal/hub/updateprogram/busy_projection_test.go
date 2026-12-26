@@ -112,8 +112,8 @@ func TestWaitEndedNamesTheComputerUnlessWorkWasInTheWay(t *testing.T) {
 		shown []BusyItem
 		want  string
 	}{
-		{"offline", row("device_offline"), "It kept waiting for Studio, so it didn’t update (Offline or reconnecting). Try again later"},
-		{"cannot say", row("native_idle_proof_missing"), "It kept waiting for Studio, so it didn’t update (Idle state could not be confirmed). Try again later"},
+		{"offline", row("device_offline"), "It was still waiting for Studio, so it didn’t update (Offline or reconnecting). Try again later"},
+		{"cannot say", row("native_idle_proof_missing"), "It was still waiting for Studio, so it didn’t update (Idle state could not be confirmed). Try again later"},
 		{"a turn", []BusyItem{turn}, i18n.Localize(busy, i18n.En)},
 		{"a turn and a computer", append(row("device_offline"), turn), i18n.Localize(busy, i18n.En)},
 		{"no computer to name", ProjectIdleRefusal(IdleRefusal("", "device_roster_changed"), nil, nil, "", i18n.En), i18n.Localize(busy, i18n.En)},
