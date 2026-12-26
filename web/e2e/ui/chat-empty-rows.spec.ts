@@ -132,36 +132,20 @@ test("a card whose code is still loading keeps its place", async ({ page }) => {
 });
 
 test("rows that draw nothing are nowhere: no gap, no stop for the keyboard or a screen reader, nothing in what is copied", async ({ page }) => {
-  test.setTimeout(60_000);
   // drafts that were not sent, three in a row; their cards are elsewhere
-  const drafts = [1, 2, 3].map((n) => ({ kind: "message", ref: `draft_${n}`, at: at((TURNS - 3) * 10 + 1 + n), body: { text: "Not sent" } }));
-  const look = () => page.evaluate((last) => {
-    const rows = [...document.querySelectorAll<HTMLElement>("[data-virtual-row]")];
-    const row = (words: string) => rows.find((el) => el.textContent?.includes(words))!;
-    const [from, to] = [row(`Question ${last - 3}`), row(`Question ${last - 2}`)];
-    getSelection()!.setBaseAndExtent(from, 0, to, to.childNodes.length);
+  await open(page, [1, 2, 3].map((n) => ({ kind: "message", ref: `draft_${n}`, at: at((TURNS - 3) * 10 + 1 + n), body: { text: "Not sent" } })));
+  await expect(page.getByText(`Question ${TURNS - 1}`, { exact: true })).toBeVisible();
+  await expect(row(page, "feed-f2")).toHaveCount(1);
+  expect(await page.evaluate(() => {
+    const drafts = [0, 1, 2].map((n) => document.querySelector<HTMLElement>(`[data-virtual-key="feed-f${n}"]`)!);
+    const box = (el: Element | null) => el!.getBoundingClientRect();
+    getSelection()!.setBaseAndExtent(drafts[0], 0, drafts[2], 0);
     const copied = getSelection()!.toString();
     getSelection()!.removeAllRanges();
-    const between = rows.slice(rows.indexOf(from) + 1, rows.indexOf(to));
-    return { copied, gap: Math.round(to.getBoundingClientRect().top - from.getBoundingClientRect().bottom), empty: between.length,
-      stops: between.filter((el) => el.childNodes.length > 0 || el.tabIndex >= 0 || el.hasAttribute("role")).length };
-  }, TURNS);
-  const spoken = () => page.locator("[data-virtual-transcript]").ariaSnapshot();
-  await open(page, []);
-  await expect(page.getByText(`Question ${TURNS - 1}`, { exact: true })).toBeVisible();
-  // the buttons of a reply come a moment after it
-  let without = { ...await look(), spoken: await spoken() };
-  await expect(async () => {
-    const before = without.spoken;
-    await page.waitForTimeout(300);
-    without = { ...await look(), spoken: await spoken() };
-    expect(without.spoken).toBe(before);
-  }).toPass();
-  expect(without).toMatchObject({ gap: 14, empty: 0, copied: expect.stringContaining(`Question ${TURNS - 2}`) });
-  await open(page, drafts);
-  await expect(page.getByText(`Question ${TURNS - 1}`, { exact: true })).toBeVisible();
-  await expect.poll(async () => (await look()).empty).toBe(3);
-  await expect(async () => expect({ ...await look(), spoken: await spoken() }).toEqual({ ...without, empty: 3 })).toPass({ timeout: 10_000 });
+    return { copied, gap: Math.round(box(drafts[2].nextElementSibling).top - box(drafts[0].previousElementSibling).bottom),
+      stops: drafts.filter((el) => el.childNodes.length > 0 || el.tabIndex >= 0 || el.hasAttribute("role")).length };
+  })).toEqual({ copied: "", gap: 14, stops: 0 });
+  for (const n of [0, 1, 2]) expect(await row(page, `feed-f${n}`).ariaSnapshot()).toBe("");
 });
 
 for (const [what, first, then] of [

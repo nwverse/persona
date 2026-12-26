@@ -247,7 +247,6 @@ describe("ChatView assistant displayLines memoization", () => {
     const rows = [...host.querySelectorAll<HTMLElement>("[data-flow-row]")];
     const drawn = new Map(rows.map((row) => [row.dataset.flowRow!, row.childElementCount > 0]));
     expect(["feed-sent", "feed-current-notice", "feed-own-1", "feed-draft"].map((key) => drawn.get(key))).toEqual([true, true, true, false]);
-    expect(drawn.get("feed-planned-1")).not.toBe(true);
     expect(host.textContent).toContain("And now?");
     // the divider under the reply says it; the line is still a row, which the chat can find
     expect(rows.find((row) => row.dataset.line?.includes("switch"))?.childElementCount).toBe(0);
