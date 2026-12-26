@@ -311,7 +311,7 @@ struct CardToReadTests {
             "total_bytes": .number(512),
             "warnings": .array([]),
         ]
-        Interaction(
+        return Interaction(
             id: id,
             machineID: "box",
             sessionID: "s1",
