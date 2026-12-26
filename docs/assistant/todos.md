@@ -2516,6 +2516,40 @@ Core timelines on request.
 `workspace_task_trace` use the same operations. Sessions with tool discovery defer all five by default. Tool writes
 use the owner's confirmation card. Reads and retitle previews run as soon as requested.
 
+### Direction OKR
+
+OKR cycles, metrics, observations, controls, and history belong to a **direction**, not to a single lead tenure. A
+tenure ID records provenance (who created or wrote a record) and supports live lead authorization; it does not isolate
+or hide the direction's active OKR when the direction lead changes or the hub restarts.
+
+- **Scope resolution (`resolveTenure` -> `pickDirectionScope`)**:
+  - An explicit historical `tenure_id` (different from the live manager tenure) reads that exact tenure's stored
+    records without merging across tenures.
+  - Default reads (`tenure_id` omitted or matching the live manager tenure) resolve the direction's authoritative
+    storage scope deterministically from persisted direction data in strict precedence order: active cycle pointer (`a/`
+    with `status == active`, then other open cycle pointer), stored cycle history (`c/`), then saved controls/guidance
+    (`p/`, `g/`). Ties break by newest `updated_at`, highest `revision`, live manager tenure, and lexical `tenure_id`.
+    Empty collection bindings (`b/`) and protection records (`pr/`) never influence scope selection. When no data
+    exists yet, new writes use the live manager tenure (or `"current"` when no manager tenure is active).
+  - Multiple tenures with data in the same direction are never silently merged or dropped: the deterministic winner is
+    used by default, and any other tenure remains readable by passing its explicit `tenure_id`.
+- **Live lead authorization**: every OKR write still verifies the current direction lead in real time and fails closed
+  when lead lookup fails. The current lead can continue editing cycles, controls, and observations created under an
+  earlier tenure in the same direction; former leads and leads of other directions are rejected.
+- **Collection schedules (`okr-collection`)**: collection tasks are bound only for directions that have an active
+  cycle (`status == active`). Directions without an active cycle do not create collection bindings; existing empty
+  bindings are retired during reconciliation and ignored by read resolution.
+- **Series update cadence and freshness**: every newly created or modified metric series requires a positive
+  `expected_cadence` (validated by `MetricSeries.Validate()`). Legacy stored series saved with zero `expected_cadence`
+  and zero `stale_after` remain archivable during cycle rollover (`ValidateStored()`) and expire after the default
+  staleness threshold of **48 hours** (`okrwire.DefaultStaleAfter`, twice `DefaultExpectedCadence = 24h`) rather than
+  staying fresh indefinitely.
+- **Explicit missing measurements**: when a series has no usable comparable observation (including after a definition
+  migration with no comparable observation yet, or when only suspect/invalid observations exist), reconciliation leaves
+  `current` and `net_change` unset (`nil`, omitted in JSON), marks windows unavailable, and sets `freshness_state` to
+  `missing` rather than substituting the metric's baseline or `0`. Clients display a "No data" / empty state while
+  keeping any configured baseline visible as baseline, and older clients continue decoding omitted fields cleanly.
+
 ## Calendar
 
 #2029. The to-dos page switches between the list and a calendar (List | Calendar at its top, kept per device; the calendar's Day | Week | Month too). The calendar shows the to-dos that have a due date, from the same list the page already has: `GET /api/v1/todos` keeps returning them all by default, so switching needs no request and works offline from the cache. Web and Android opt into `closed_limit`. Show Done includes any older rows the list has already loaded. Android also offers to load older rows from the calendar.

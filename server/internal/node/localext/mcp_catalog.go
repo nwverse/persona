@@ -46,6 +46,13 @@ func PrewarmQuery(session string, assistant bool, override ...assistantwire.MCPT
 	return assistantwire.MCPToolsQuery{SessionID: wireids.SessionID(session), Assistant: assistant, WithVisibility: true}
 }
 
+// RuntimePrewarmQuery scopes the Antigravity proxy's first tools/list to the recorded launch directory.
+func RuntimePrewarmQuery(session, cwd string) assistantwire.MCPToolsQuery {
+	query := AgyAssistantPrewarmQuery(session)
+	query.CallerCwd = cwd
+	return query
+}
+
 // ClaudePrewarmQuery matches the query local_routes builds for a non-guest Claude Code MCP process. CallerCwd and
 // ToolSet are part of the snapshot key, as are the compact-surface flags and the client budget, so omitting any of
 // them would start a discovery that the real tools/list caller can never join.

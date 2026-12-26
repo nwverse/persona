@@ -20,7 +20,7 @@ import type { MenuItem } from "../../ui/menu-model";
 import { Icon } from "../../ui/icons";
 import { catalogSnapshot, subscribeCatalogs, t } from "../../i18n";
 
-export const PERMISSION_CHIP_BASE = "touch-hit flex h-[30px] min-w-0 max-w-full shrink items-center gap-1 rounded-full border border-transparent px-2 text-[13px] leading-none whitespace-nowrap transition-colors duration-150 hover:border-line-strong hover:bg-hover aria-expanded:border-line-strong aria-expanded:bg-hover focus-visible:rounded-full!";
+export const PERMISSION_CHIP_BASE = "touch-hit flex h-composer-tool min-w-0 max-w-full shrink items-center gap-1 rounded-full border border-transparent px-2 text-[13px] leading-none whitespace-nowrap transition-colors duration-150 hover:border-line-strong hover:bg-hover aria-expanded:border-line-strong aria-expanded:bg-hover focus-visible:rounded-full!";
 import { ICON_CHIP, ICON_CHIP_600 } from "./ChatControlAtoms";
 import { applyModes, preloadModeWrites, useModeSet } from "./SessionDialogs";
 import { whenIdle } from "../../ui/stream/idle";
@@ -166,9 +166,7 @@ export const PermissionPicker = memo(function PermissionPicker({ session, assist
           look.tone === "danger"
             ? cx("text-red", compact && "bg-danger-wash")
             : bypass
-              ? compact
-                ? "border-orange/40 bg-orange-tint text-orange"
-                : "border-line/60 bg-field text-ink-2 hover:text-ink @max-[600px]/composer:bg-orange-tint @max-[600px]/composer:text-orange"
+              ? "border-line/60 bg-field text-ink-2 hover:text-ink"
               : look.tone === "accent"
                 ? "text-mode-acts"
                 : "text-ink",
