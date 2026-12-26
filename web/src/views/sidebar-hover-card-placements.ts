@@ -2,8 +2,7 @@
 // Lives in its own lazy-only module imported by SidebarRowHoverCard so the cold first screen pays 0 B.
 import type { PublicPlacements } from "../lib/ui-placements-client";
 import type { UIPlacementFormFactor } from "../lib/ui-placements-projection";
-import { releasedSidebarHoverCardSpec } from "../lib/ui-placements-released";
-import { resolveRegionPlacements } from "../lib/ui-placements-resolve";
+import { resolveRegionPlacements, type ReleasedEntrySpec, type ReleasedRegionSpec } from "../lib/ui-placements-resolve";
 import type { WebUIPlacementEntryID, WebUIPlacementRegionID } from "../lib/ui-placements-registry";
 import type { UIPlacementVisibility } from "../lib/ui-placements-wire";
 
@@ -49,6 +48,23 @@ export const SIDEBAR_HOVER_DETAIL_ORDER: readonly SidebarHoverDetailEntryID[] = 
   NAV_HOVER_SOURCE,
   NAV_HOVER_TODO,
 ];
+
+// Kept here, not in lib/ui-placements-released.ts, which would bring this file onto the first screen.
+export function releasedSidebarHoverCardSpec(): ReleasedRegionSpec<SidebarHoverCardEntryID> {
+  const entries = (Object.entries(sidebarHoverCardPlacementBinding.entries) as [
+    SidebarHoverCardEntryID,
+    { readonly defaultVisibility: UIPlacementVisibility },
+  ][]).map(([id, spec]): ReleasedEntrySpec<SidebarHoverCardEntryID> => ({
+    id,
+    visibility: spec.defaultVisibility,
+  }));
+  return {
+    regionId: SIDEBAR_HOVER_CARD_REGION,
+    countRule: "none",
+    entries,
+    orderGroups: [SIDEBAR_HOVER_DETAIL_ORDER],
+  };
+}
 const DETAIL_IDS = new Set<string>(SIDEBAR_HOVER_DETAIL_ORDER);
 
 export interface ProjectedSidebarHoverCard {

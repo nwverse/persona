@@ -5,8 +5,13 @@
 import type { PublicPlacements } from "../lib/ui-placements-client";
 import { effectiveUIPlacements } from "../lib/ui-placements-effective";
 import { webUIPlacementScope, type UIPlacementFormFactor } from "../lib/ui-placements-projection";
-import { releasedSidebarConversationMenuSpec } from "../lib/ui-placements-released";
-import { findResolvedRegion, resolvedRegionsOf, resolveRegionPlacements } from "../lib/ui-placements-resolve";
+import {
+  findResolvedRegion,
+  releasedSpecFromDefaults,
+  resolvedRegionsOf,
+  resolveRegionPlacements,
+  type ReleasedRegionSpec,
+} from "../lib/ui-placements-resolve";
 import type { WebUIPlacementEntryID, WebUIPlacementRegionID } from "../lib/ui-placements-registry";
 import { uIPlacementRegionID, type UIPlacementVisibility } from "../lib/ui-placements-wire";
 import { CONVERSATION_HEADER_REGION, CONVERSATION_NEW_SEGMENT, projectHeaderBucket } from "./chat/conversation-header-placements";
@@ -49,6 +54,16 @@ export const sidebarConversationMenuPlacementBinding = {
   region: "core/navigation.sidebar-conversation-menu" satisfies WebUIPlacementRegionID,
   entries: SIDEBAR_CONVERSATION_MENU_DEFAULTS,
 } as const;
+
+// Kept here, not in lib/ui-placements-released.ts, which would bring this file onto the first screen.
+export function releasedSidebarConversationMenuSpec(): ReleasedRegionSpec<SidebarConversationMenuEntryID> {
+  return releasedSpecFromDefaults(
+    sidebarConversationMenuPlacementBinding.region,
+    "overflow",
+    SIDEBAR_CONVERSATION_MENU_ENTRY_IDS,
+    SIDEBAR_CONVERSATION_MENU_DEFAULTS,
+  );
+}
 
 export interface ResolvedSidebarConversationMenuPlacements {
   /** True when `core/navigation.sidebar-conversation-menu` has live adopted Web placements; false preserves legacy defaults 1:1. */

@@ -1,6 +1,8 @@
 // Centralized released-default specs for Web runtime placement resolution (#28869).
 // Temporarily references each region's existing constants until catalog task C lands generated constants.
-// Each builder is pure and exported individually so Vite tree-shakes lazy-page specs off FIRST_SCREEN_BUDGET.
+// Only regions the first screen draws: a region file that imports this one shares its chunk with every region named here,
+// used or not. On-demand regions (selection toolbar, Agents history, phone tab bar, sidebar conversation menu,
+// sidebar hover card) each keep their own spec.
 import type { UIPlacementFormFactor } from "./ui-placements-projection";
 import {
   releasedSpecFromDefaults,
@@ -8,12 +10,6 @@ import {
   type ReleasedRegionSpec,
 } from "./ui-placements-resolve";
 import type { UIPlacementVisibility } from "./ui-placements-wire";
-import {
-  AGENTS_HISTORY_DEFAULTS,
-  AGENTS_HISTORY_ENTRY_IDS,
-  AGENTS_HISTORY_REGION,
-  type AgentsHistoryEntryID,
-} from "../views/agents/agents-history-placements";
 import {
   COMPOSER_ACTIONS_DEFAULTS,
   COMPOSER_ACTIONS_ENTRY_IDS,
@@ -58,30 +54,6 @@ import {
   type MessageProcessBlockID,
 } from "../views/chat/message-process-blocks-placements";
 import {
-  SELECTION_TOOLBAR_DEFAULTS,
-  SELECTION_TOOLBAR_ENTRY_IDS,
-  SELECTION_TOOLBAR_REGION,
-  type SelectionToolbarEntryID,
-} from "../views/chat/selection-toolbar-placements";
-import {
-  MOBILE_TAB_BAR_REGION,
-  PHONE_EXTERNAL_CHATS_TAB,
-  PHONE_MESSAGES_TAB,
-  mobileTabBarPlacementBinding,
-} from "../views/phone-tab-bar-placements";
-import {
-  SIDEBAR_CONVERSATION_MENU_DEFAULTS,
-  SIDEBAR_CONVERSATION_MENU_ENTRY_IDS,
-  sidebarConversationMenuPlacementBinding,
-  type SidebarConversationMenuEntryID,
-} from "../views/sidebar-conversation-menu-placements";
-import {
-  SIDEBAR_HOVER_CARD_REGION,
-  SIDEBAR_HOVER_DETAIL_ORDER,
-  sidebarHoverCardPlacementBinding,
-  type SidebarHoverCardEntryID,
-} from "../views/sidebar-hover-card-placements";
-import {
   CONVERSATION_ACTION_IDS,
   CONVERSATION_SECTION_IDS,
   NAV_FULLSCREEN,
@@ -105,7 +77,6 @@ import {
 
 export type MessageMoreEntryID = keyof typeof messageMorePlacementBinding.entries;
 export type MessageMoreMount = "desktop" | "context" | "side";
-export type MobileTabBarEntryID = keyof typeof mobileTabBarPlacementBinding.entries;
 
 export function releasedConversationHeaderSpec(
   order: readonly ConversationHeaderEntryID[],
@@ -230,36 +201,6 @@ export function releasedBackgroundActivitySpec(): ReleasedRegionSpec<typeof MESS
     }],
   };
 }
-
-export function releasedMobileTabBarSpec(): ReleasedRegionSpec<MobileTabBarEntryID> {
-  return {
-    regionId: MOBILE_TAB_BAR_REGION,
-    countRule: "protected_total",
-    entries: [
-      { id: PHONE_MESSAGES_TAB, visibility: mobileTabBarPlacementBinding.entries[PHONE_MESSAGES_TAB].defaultVisibility },
-      { id: PHONE_EXTERNAL_CHATS_TAB, visibility: mobileTabBarPlacementBinding.entries[PHONE_EXTERNAL_CHATS_TAB].defaultVisibility },
-    ],
-  };
-}
-
-export function releasedSelectionToolbarSpec(): ReleasedRegionSpec<SelectionToolbarEntryID> {
-  return releasedSpecFromDefaults(
-    SELECTION_TOOLBAR_REGION,
-    "truncate",
-    SELECTION_TOOLBAR_ENTRY_IDS,
-    SELECTION_TOOLBAR_DEFAULTS,
-  );
-}
-
-export function releasedAgentsHistorySpec(): ReleasedRegionSpec<AgentsHistoryEntryID> {
-  return releasedSpecFromDefaults(
-    AGENTS_HISTORY_REGION,
-    "none",
-    AGENTS_HISTORY_ENTRY_IDS,
-    AGENTS_HISTORY_DEFAULTS,
-  );
-}
-
 export function releasedSidebarHeaderSpec(): ReleasedRegionSpec<SidebarHeaderEntryID> {
   return {
     regionId: SIDEBAR_HEADER_REGION,
@@ -307,30 +248,5 @@ export function releasedSidebarFooterSpec(): ReleasedRegionSpec<SidebarFooterEnt
       { id: NAV_SIDEBAR_SPACES, visibility: "pinned", variant: "icon-label" },
       { id: NAV_SIDEBAR_USAGE, visibility: "pinned", variant: "summary" },
     ],
-  };
-}
-
-export function releasedSidebarConversationMenuSpec(): ReleasedRegionSpec<SidebarConversationMenuEntryID> {
-  return releasedSpecFromDefaults(
-    sidebarConversationMenuPlacementBinding.region,
-    "overflow",
-    SIDEBAR_CONVERSATION_MENU_ENTRY_IDS,
-    SIDEBAR_CONVERSATION_MENU_DEFAULTS,
-  );
-}
-
-export function releasedSidebarHoverCardSpec(): ReleasedRegionSpec<SidebarHoverCardEntryID> {
-  const entries = (Object.entries(sidebarHoverCardPlacementBinding.entries) as [
-    SidebarHoverCardEntryID,
-    { readonly defaultVisibility: UIPlacementVisibility },
-  ][]).map(([id, spec]): ReleasedEntrySpec<SidebarHoverCardEntryID> => ({
-    id,
-    visibility: spec.defaultVisibility,
-  }));
-  return {
-    regionId: SIDEBAR_HOVER_CARD_REGION,
-    countRule: "none",
-    entries,
-    orderGroups: [SIDEBAR_HOVER_DETAIL_ORDER],
   };
 }
