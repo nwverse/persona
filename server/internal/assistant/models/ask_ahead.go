@@ -12,9 +12,9 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-// askAhead asks for several launchers' models at once, for a check of a Start card: one after the other, a slow computer
-// would take its time for each. ask waits for its answer, and whoever needs it next finds it kept (platform.Questions).
-// Outside a check nothing is asked ahead.
+// askAhead asks for several launchers' models at once, for a check of a Start card, and for the computer's launchers ("")
+// with them: one after the other, a slow computer would take its time for each. ask waits for its answer, and whoever
+// needs it next finds it kept (platform.Questions). Outside a check nothing is asked ahead.
 func (c *Component) askAhead(ctx context.Context, launchers []string, ask func(launcher string)) {
 	if !platform.InCheck(ctx) || len(launchers) < 2 {
 		return
@@ -64,6 +64,11 @@ func (c *Component) CardRevision(ctx context.Context, machines []string) []any {
 		launchers[i] = c.launchersRevision(machine)
 	}
 	return []any{profiles, state.Active, c.StoredLaunchers(ctx), launchers}
+}
+
+// asOfNow is ctx for a question about machine's launchers or models.
+func (c *Component) asOfNow(ctx context.Context, machine string) context.Context {
+	return platform.AsOf(ctx, func() string { return c.launchersRevision(machine) })
 }
 
 // launchersRevision changes when what is kept of machine's launchers or models is dropped. A check's question about them

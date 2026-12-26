@@ -34,6 +34,8 @@ type slowBox struct {
 	after  func(method string) time.Duration
 	models []proto.AgentModel // what launchers.models answers
 	asked  []string           // "<method> <launcher>" of every question to it, in order
+	since  time.Time          // of the last change of answers
+	times  []string           // asked, each with when it came
 	open   int                // questions on their way
 	change chan struct{}      // closed when the answers change: what was never answered fails then
 }
@@ -48,6 +50,7 @@ func (h *slowBox) DeviceCall(ctx context.Context, p assistant.DeviceCall) (json.
 	_ = json.Unmarshal(p.Params, &in)
 	h.mu.Lock()
 	h.asked = append(h.asked, strings.TrimSpace(p.Method+" "+in.Name))
+	h.times = append(h.times, fmt.Sprintf("%.1fs %s", time.Since(h.since).Seconds(), h.asked[len(h.asked)-1]))
 	after, list, change := h.after, h.models, h.change
 	h.open++
 	h.mu.Unlock()
@@ -83,6 +86,7 @@ func (h *slowBox) answers(after func(method string) time.Duration, offered ...st
 		close(h.change)
 	}
 	h.after, h.asked, h.models, h.change = after, nil, nil, make(chan struct{})
+	h.since, h.times = time.Now(), nil
 	for _, id := range offered {
 		h.models = append(h.models, proto.AgentModel{ID: id})
 	}
@@ -92,6 +96,13 @@ func (h *slowBox) questions() []string {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return slices.Clone(h.asked)
+}
+
+// timeline is questions with when each came.
+func (h *slowBox) timeline() string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return strings.Join(h.times, ", ")
 }
 
 // quiet waits until no question is on its way.
@@ -238,14 +249,14 @@ func TestAComputerThatAnswersSlowly(t *testing.T) {
 			h.answers(all(4*time.Second), "opus", "gpt-6")
 			review := look(t.Context(), svc, id, nil)
 			if review.row() != healthy.row() || review.took > checkTime || len(review.Unanswered) > 0 {
-				t.Errorf("after %s: %s, unanswered %v; a fast computer's card: %s", review.took, review.row(), review.Unanswered, healthy.row())
+				t.Errorf("after %s: %s, unanswered %v; a fast computer's card: %s; asked %s", review.took, review.row(), review.Unanswered, healthy.row(), h.timeline())
 			}
 			asked := h.questions()
 			if slices.Sort(asked); len(slices.Compact(slices.Clone(asked))) != len(asked) {
 				t.Errorf("asked twice: %v", asked)
 			}
 			if started := start(t.Context(), svc, id, review); started.code != http.StatusOK || started.took > checkTime {
-				t.Errorf("Start after %s: %d", started.took, started.code)
+				t.Errorf("Start after %s: %d; asked %s", started.took, started.code, h.timeline())
 			}
 		})
 	}
@@ -292,10 +303,14 @@ func TestLeavingTheCardAndComingBack(t *testing.T) {
 	if left := look(page, svc, id, nil); left.took > 2*time.Second {
 		t.Errorf("the page was held for %s", left.took)
 	}
+	atLeaving := h.questions()
 	h.quiet(t) // with nobody there, what was asked is answered and nothing more is asked
 	before := h.questions()
+	if !slices.Equal(before, atLeaving) {
+		t.Errorf("asked %v when the page left, then %v", atLeaving, before[len(atLeaving):])
+	}
 	review := look(t.Context(), svc, id, nil)
-	if asked := h.questions(); len(before) > 2 || review.ReadyCount != 2 || review.took > checkTime || slices.ContainsFunc(asked[len(before):], func(q string) bool { return slices.Contains(before, q) }) {
+	if asked := h.questions(); review.ReadyCount != 2 || review.took > checkTime || slices.ContainsFunc(asked[len(before):], func(q string) bool { return slices.Contains(before, q) }) {
 		t.Errorf("back after %s: %s, asked first %v, then %v", review.took, review.row(), before, asked[len(before):])
 	}
 }

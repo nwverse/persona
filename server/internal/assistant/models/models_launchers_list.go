@@ -1083,7 +1083,7 @@ func (c *Component) LauncherModelRows(ctx context.Context, machine, name string,
 	if host, _ := ctx.Value(LauncherModelHostKey{}).(string); host != "" {
 		params["host"] = host
 	}
-	if err := c.host.Call(platform.AsOf(ctx, c.launchersRevision(machine)), machine, assistantwire.DeviceLaunchersModels, c.launcherParams(ctx, machine, name, params), &res); err != nil {
+	if err := c.host.Call(c.asOfNow(ctx, machine), machine, assistantwire.DeviceLaunchersModels, c.launcherParams(ctx, machine, name, params), &res); err != nil {
 		return res, err
 	}
 	if res.Models == nil {
@@ -1254,7 +1254,7 @@ func (c *Component) fetchLauncherListRaw(ctx context.Context, machine, host stri
 		params["host"] = host
 	}
 	var raw json.RawMessage
-	if err := c.host.Call(platform.AsOf(ctx, c.launchersRevision(machine)), machine, assistantwire.DeviceLaunchersList, params, &raw); err != nil {
+	if err := c.host.Call(c.asOfNow(ctx, machine), machine, assistantwire.DeviceLaunchersList, params, &raw); err != nil {
 		return nil, err
 	}
 	if len(raw) == 0 {

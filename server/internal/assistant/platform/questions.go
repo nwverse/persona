@@ -193,9 +193,12 @@ func Unhurried(ctx context.Context) context.Context {
 }
 
 // AsOf is ctx for a question whose answer holds only for revision, so that one asked before a change does not answer for
-// the time after it.
-func AsOf(ctx context.Context, revision string) context.Context {
-	return context.WithValue(ctx, revisionKey{}, revision)
+// the time after it. It is ctx itself when the question goes through no check's Questions.
+func AsOf(ctx context.Context, revision func() string) context.Context {
+	if q, _ := ctx.Value(questionsKey{}).(*Questions); q == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, revisionKey{}, revision())
 }
 
 // Extra bounds the wait for an answer by limit, as context.WithTimeout. In a check, it is an answer that the check can do

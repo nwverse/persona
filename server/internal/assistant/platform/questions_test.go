@@ -234,7 +234,7 @@ func TestAnswersHoldForTheirRevision(t *testing.T) {
 	c := &computers{after: map[string]time.Duration{"box": 0}}
 	ctx := WithQuestions(t.Context(), &q, time.Minute, time.Second)
 	for i, revision := range []string{"1", "1", "2", "2", "1"} {
-		if _, err := c.question(AsOf(ctx, revision), "box", listed); err != nil {
+		if _, err := c.question(AsOf(ctx, func() string { return revision }), "box", listed); err != nil {
 			t.Fatal(err)
 		}
 		if want := []int64{1, 1, 2, 2, 2}[i]; c.asked.Load() != want {

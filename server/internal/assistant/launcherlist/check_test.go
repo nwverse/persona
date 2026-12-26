@@ -31,7 +31,7 @@ func (h checkHost) Fetch(ctx context.Context, machine, _ string, _ bool) (json.R
 		return json.Unmarshal([]byte(`{"launchers":[{"name":"`+name+`"}]}`), out)
 	}
 	var raw json.RawMessage
-	ctx = platform.AsOf(ctx, strconv.FormatUint(h.cache.Generation(machine), 10))
+	ctx = platform.AsOf(ctx, func() string { return strconv.FormatUint(h.cache.Generation(machine), 10) })
 	if asked, err := platform.Ask(ctx, machine, assistantwire.DeviceLaunchersList, nil, &raw, send); asked {
 		return raw, err
 	}
