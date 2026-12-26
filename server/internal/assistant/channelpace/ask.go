@@ -113,8 +113,11 @@ func AnswerAsk(ctx context.Context, b AskBook, binding Binding, m channel.Messag
 	b.SetAsks(asks)
 	var a *channel.Ask
 	for _, x := range b.Asks() {
-		away := !x.AwayAt.IsZero()
-		if x.Channel == id && (!x.Later && !away || channel.ReadsAsAnswer(x, text)) && !(away && len(m.Images)+len(m.Files) > 0) {
+		switch away := !x.AwayAt.IsZero(); {
+		case x.Channel != id || (x.Later || away) && !channel.ReadsAsAnswer(x, text):
+		case away && len(m.Images)+len(m.Files) > 0:
+			a = nil // the conversation gets it, with what it carries: it was not meant for an earlier question either
+		default:
 			a = x // the latest one asked that this reply may answer
 		}
 	}

@@ -3,6 +3,7 @@ package channelpace_test
 import (
 	"context"
 	"maps"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -110,6 +111,8 @@ func TestTextAskWhileItsCardIsPutAway(t *testing.T) {
 		{"it ended, and the hub is back", []string{"end unsaid", "hub", "2", elsewhere}, 1, 0},
 		{"it ended once it was back", []string{"away", "back", "end", "2", elsewhere}, 1, 0},
 		{"another question waits", []string{"earlier", "away", "2", unreadable, "back", "2", "answered", "1", "answered the other"}, 2, 0},
+		{"another question waits, and the reply has a picture", []string{"earlier", "away", "2 and a picture", ordinary, "2", unreadable, "back", "2", "answered", "1", "answered the other"}, 2, 0},
+		{"another question came after it, and the reply has a picture", []string{"away", "later", "1 and a picture", "answered the other"}, 2, 1},
 		{"another question came after it", []string{"away", "later", "1", "answered the other", "2", unreadable}, 2, 1},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -192,8 +195,12 @@ func TestTextAskWhileItsCardIsPutAway(t *testing.T) {
 					channelpace.CatchUpDispatch(ctx, nil, gone, nil, nil, end)
 				default:
 					var heard []string
-					before := len(chat.answered)
-					handled, err := channelpace.AnswerAsk(ctx, chat, channelpace.NewBinding("chat", "", 0, 0, 0), channel.Message{Text: step}, step, "", func(text string) { heard = append(heard, text) }, nil)
+					before, m := len(chat.answered), channel.Message{}
+					if text, with := strings.CutSuffix(step, " and a picture"); with {
+						step, m.Images = text, []channel.Blob{{}}
+					}
+					m.Text = step
+					handled, err := channelpace.AnswerAsk(ctx, chat, channelpace.NewBinding("chat", "", 0, 0, 0), m, step, "", func(text string) { heard = append(heard, text) }, nil)
 					got := ordinary
 					if len(heard) > 0 {
 						got = heard[0]

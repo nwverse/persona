@@ -7,6 +7,11 @@
   directory the script uses, and the CI runner clears most of them, so only a developer's shell shows the leak.
   Test the isolation with a decoy root whose program records that it was called.
 
+- When an upgrade drill goes back to an older release, compare the owner's settings, not the whole assistant profile
+  (#42316). Each Manager rewrites `feature_seen_stage` and `feature_kept_previous` for its own version when it starts,
+  so a whole-row comparison fails between releases even though nothing was lost. A recovery route can also answer 409
+  for a business reason. Check for the `app_too_old` code before calling it an admission refusal.
+
 - When a fixture writer moves packages, check the regeneration command as well as the file link (#42222).
   A Go test filter can match no tests in the old package and still exit successfully. Check the test name
   against the fixture's recorded source and the package that declares it.
