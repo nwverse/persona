@@ -263,7 +263,8 @@ func (s *Service) backgroundMatcher(ctx context.Context, machine string) backgro
 	}
 	base, bgMachine, cfgMachine, mainID := s.cachedBackgroundSettings(ctx)
 	if base != "" && bgMachine == "" && cfgMachine == "" { // the assistant's computer can come from the manager's defaults alone
-		cfgMachine = s.settings(ctx).MachineID
+		cfg := s.settings(ctx)
+		bgMachine, cfgMachine, mainID = cfg.BackgroundSupervisorMachineID, cfg.MachineID, cmp.Or(mainID, cfg.Main)
 	}
 	return s.backgroundMatchOf(ctx, machine, base, cmp.Or(bgMachine, cfgMachine), mainID)
 }
