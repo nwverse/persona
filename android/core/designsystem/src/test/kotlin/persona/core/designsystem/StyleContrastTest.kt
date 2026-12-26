@@ -67,6 +67,13 @@ class StyleContrastTest {
         "surfaceStrong" to p.surfaceStrong, "sunken" to p.sunken,
     )
 
+    @Test fun smallActionAndWorkspaceDetailsKeepContrastOnTranslucentSurfaces() {
+        val found = below { p ->
+            surfaces(p).map { (name, fill) -> Check("detail ink on $name", p.detailInk, fill, 4.5) }
+        }
+        assertTrue(found.joinToString("\n"), found.isEmpty())
+    }
+
     @Test fun bodyTextOnEverySurface() {
         val found = below { p ->
             surfaces(p).flatMap { (name, fill) ->

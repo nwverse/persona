@@ -34,6 +34,11 @@ type Listener struct {
 	cmd  string
 }
 
+// NewListener builds a listener value for callers outside the package.
+func NewListener(pid, port int, addr, cmd string) Listener {
+	return Listener{pid: pid, port: port, addr: addr, cmd: cmd}
+}
+
 // PID is the owning process id.
 func (l Listener) PID() int { return l.pid }
 

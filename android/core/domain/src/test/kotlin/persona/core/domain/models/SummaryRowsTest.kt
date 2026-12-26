@@ -269,6 +269,12 @@ class SummaryRowsTest {
         assertFalse(completeCleared.guest)
     }
 
+    @Test fun theCurrentSummaryCanSetAndClearAnExplicitRuntimeReminder() {
+        val summary = Session("mac", "c1", waiting = false)
+        assertTrue(summary.copy(runtimeMarkedUnread = true).keepingDetails(full).runtimeMarkedUnread)
+        assertFalse(summary.keepingDetails(full.copy(runtimeMarkedUnread = true)).runtimeMarkedUnread)
+    }
+
     @Test fun everySessionFieldIsExplicitlyClassifiedForKeepingDetails() {
         // Every instance field on Session must be explicitly classified as either preserved from the held row when
         // omitted on a summary row, or taken directly from the summary row (preventing silent field drops, #38511).
@@ -309,7 +315,7 @@ class SummaryRowsTest {
         )
         val takenFromSummary = setOf(
             // Identity, ownership, host, and capabilities
-            "machineId", "sessionId", "manager", "executionMachineId", "host", "driver",
+            "machineId", "sessionId", "manager", "executionMachineId", "host", "driver", "bot",
             "capabilities", "attached", "canFork", "startedByPersona", "assistant",
             "hiddenByDirectory", "hiddenInAgents", "unlisted", "archived", "archiveChangedAt", "archiveSource", "deleted",
             "space", "origin", "originRef", "openedBy", "readOnlyReason",
@@ -325,7 +331,7 @@ class SummaryRowsTest {
             "foldedUnder", "foldedUnderMachineId", "a2aTaskId", "subagentOrigin",
             "foldedAs", "foldedSide", "children", "parentAgentId", "startedAt", "engineHistory",
             // State, freshness, errors, and progress
-            "status", "state", "view", "updatedAt", "stateSince", "seenAt",
+            "status", "state", "view", "updatedAt", "stateSince", "seenAt", "runtimeMarkedUnread",
             "lastText", "activity", "activityAt", "rev", "pendingInteractions",
             "awaitsReply", "backgroundWorking", "backgroundWaiting",
             "starting", "awaitingFirstMessage", "quiet", "pendingPermissionMode", "bypassPending", "autoDegraded",

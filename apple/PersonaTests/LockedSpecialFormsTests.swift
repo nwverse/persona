@@ -51,12 +51,13 @@ struct LockedSpecialFormsTests {
         let card = try decodeObject(payload)
         let hub = FakeHub()
         let result = try await renderLockedPanel(card, hub: hub) { elements in
-            elements.contains { $0.id == "session-review-card.send" }
-                && elements.contains { $0.id == "session-review-card.dismiss" }
+            hasButton("Send to agent", in: elements) && hasButton("Dismiss", in: elements)
         }
+        // The card's own identifier replaces its footer buttons' (#42080), so they are found by label.
         assertLocked(
             result,
-            requiredDisabledIDs: ["session-review-card.send", "session-review-card.dismiss"],
+            requiredDisabledIDs: [],
+            requiredDisabledLabels: ["Send to agent", "Dismiss"],
             allowedEnabledIDs: ["interaction-fold", "session-review-card.toggle"]
         )
         #expect(hub.sent("POST", "/api/v1/interactions/ix-lock-review/resolve").isEmpty)
@@ -88,18 +89,18 @@ struct LockedSpecialFormsTests {
         let card = try decodeObject(payload)
         let hub = FakeHub()
         hub.on("GET", "/api/v1/artifacts/config", json: Self.webPublishConfigJSON)
+        // The card's own identifier replaces its footer buttons' (#42080), so they are found by label.
+        let publish = String(localized: "Publish [Web Publishing]")
+        let decline = String(localized: "Don't Publish [Web Publishing]")
         let result = try await renderLockedPanel(card, hub: hub) { elements in
-            elements.contains { $0.id == "web-publish.confirm" }
-                && elements.contains { $0.id == "web-publish.decline" }
+            hasButton(publish, in: elements)
+                && hasButton(decline, in: elements)
                 && elements.contains { $0.id == "web-publish.auto-update-toggle" }
         }
         assertLocked(
             result,
-            requiredDisabledIDs: [
-                "web-publish.confirm",
-                "web-publish.decline",
-                "web-publish.auto-update-toggle",
-            ],
+            requiredDisabledIDs: ["web-publish.auto-update-toggle"],
+            requiredDisabledLabels: [publish, decline],
             allowedEnabledIDs: ["interaction-fold", "web-publish.open-preview"]
         )
         #expect(hub.sent("POST", "/api/v1/artifact-drafts/draft_1/publish").isEmpty)
@@ -335,6 +336,51 @@ struct LockedSpecialFormsTests {
         )
     }
 
+    @Test func ruleSuggestionLineFollowsCanActOnCardWhenNotCallerLocked() async throws {
+        let queuedCard = try decodeJSON(#"""
+        {"id":"ix-queued-sug","machine_id":"box","session_id":"s1","kind":"question",
+         "answer_delivery":"queued",
+         "suggestion":{"id":"rs_queued_ui","kind":"delegate","text":"Let Persona answer?","scope":{},"creates":"","setting":"agents.delegate","count":3},
+         "questions":[{"question":"Pick one","options":[{"label":"Alpha"},{"label":"Beta"}]}]}
+        """#)
+        let approveSessionJSON =
+            #"{"machine_id":"box","session_id":"s1","status":"idle","state":"needs_you","cwd":"/tmp/demo","agent":"claude","capabilities":{"read":true,"send":true,"approve":true}}"#
+        let queuedResult = try await renderPanel(
+            queuedCard,
+            sessionJSON: approveSessionJSON,
+            locked: false,
+            expectCanAnswer: true,
+            hub: FakeHub()
+        ) { elements in
+            elements.contains { $0.id == "rule-suggestion.always" }
+                && elements.contains { $0.id == "rule-suggestion.not-now" }
+        }
+        for id in ["rule-suggestion.always", "rule-suggestion.not-now"] {
+            let button = try #require(queuedResult.elements.first { $0.id == id })
+            #expect(button.traits.contains(.notEnabled), "Queued card must disable \(id)")
+        }
+
+        let readOnlyCard = try decodeJSON(#"""
+        {"id":"ix-readonly-sug","machine_id":"box","session_id":"s1","kind":"question",
+         "suggestion":{"id":"rs_readonly_ui","kind":"delegate","text":"Let Persona answer?","scope":{},"creates":"","setting":"agents.delegate","count":3},
+         "questions":[{"question":"Pick one","options":[{"label":"Alpha"},{"label":"Beta"}]}]}
+        """#)
+        let readOnlyResult = try await renderPanel(
+            readOnlyCard,
+            sessionJSON: Self.nonApproveSessionJSON,
+            locked: false,
+            expectCanAnswer: false,
+            hub: FakeHub()
+        ) { elements in
+            elements.contains { $0.id == "rule-suggestion.always" }
+                && elements.contains { $0.id == "rule-suggestion.not-now" }
+        }
+        for id in ["rule-suggestion.always", "rule-suggestion.not-now"] {
+            let button = try #require(readOnlyResult.elements.first { $0.id == id })
+            #expect(button.traits.contains(.notEnabled), "Read-only session card must disable \(id)")
+        }
+    }
+
     // MARK: Watch recommendation mark (#42000)
 
     @Test func watchReadOnlyChoiceRowShowsRecommendationMarkWhenRecommended() async throws {
@@ -373,6 +419,9 @@ struct LockedSpecialFormsTests {
     private struct RenderResult {
         var elements: [RuntimeCLI.Element]
         var enabledControlIDs: [String]
+        /// The selected segment of each segmented control. UIKit leaves it without the "not enabled" trait when the
+        /// control is disabled (#42080); whether the control is enabled shows in `enabledControlIDs`.
+        var selectedSegments: Set<ObjectIdentifier>
     }
 
     private func decodeJSON(_ json: String) throws -> Interaction {
@@ -389,16 +438,28 @@ struct LockedSpecialFormsTests {
         hub: FakeHub,
         waitFor: ([RuntimeCLI.Element]) -> Bool
     ) async throws -> RenderResult {
+        try await renderPanel(fixture, sessionJSON: Self.nonApproveSessionJSON, locked: true, expectCanAnswer: false, hub: hub, waitFor: waitFor)
+    }
+
+    private func renderPanel(
+        _ fixture: Interaction,
+        sessionJSON: String,
+        locked: Bool,
+        expectCanAnswer: Bool,
+        hub: FakeHub,
+        waitFor: ([RuntimeCLI.Element]) -> Bool
+    ) async throws -> RenderResult {
         let folder = FileManager.default.temporaryDirectory.appending(path: "locked-special-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: folder) }
         let model = AppModel(stateFolder: folder, readHubRegistry: { .registry(HubRegistry()) })
         model.forgetRestoredForTests()
         model.apiForTests = hub.client
-        let session = try JSON.decoder.decode(Session.self, from: Data(Self.nonApproveSessionJSON.utf8))
+        let session = try JSON.decoder.decode(Session.self, from: Data(sessionJSON.utf8))
         model.applySessions([MachineRef(group: "", id: fixture.machineID): [session]])
         model.replaceInteractions("", [fixture])
         let card = try #require(model.interactions(for: fixture.sessionKey).first)
-        #expect(!model.canAnswer(card))
+        #expect(model.canAnswer(card) == expectCanAnswer)
+        #expect(!model.canActOnCard(card))
 
         try automation(true)
         defer { try? automation(false) }
@@ -407,7 +468,7 @@ struct LockedSpecialFormsTests {
         defer { window.isHidden = true }
         window.frame = CGRect(x: 0, y: 0, width: 390, height: 760)
 
-        let view = InteractionPanel(interaction: card, locked: true)
+        let view = InteractionPanel(interaction: card, locked: locked)
             .environment(model)
             .environment(\.cardRoom, 844)
             .environment(\.cardArea, 560)
@@ -430,7 +491,10 @@ struct LockedSpecialFormsTests {
         let enabledControls = allControls(in: window)
             .filter(\.isEnabled)
             .map { $0.accessibilityIdentifier ?? String(describing: type(of: $0)) }
-        return RenderResult(elements: elements, enabledControlIDs: enabledControls)
+        let selectedSegments = elements
+            .filter { $0.traits.contains(.selected) && isInSegmentedControl($0) }
+            .map { ObjectIdentifier($0.object) }
+        return RenderResult(elements: elements, enabledControlIDs: enabledControls, selectedSegments: Set(selectedSegments))
     }
 
     private func renderView<V: View>(
@@ -483,10 +547,24 @@ struct LockedSpecialFormsTests {
                 #expect(match.traits.contains(.notEnabled), "Button \(label) must be disabled when locked")
             }
         }
-        for el in elements where el.traits.contains(.button) && !allowedEnabledIDs.contains(el.id) {
+        for el in elements where el.traits.contains(.button) && !allowedEnabledIDs.contains(el.id)
+            && !result.selectedSegments.contains(ObjectIdentifier(el.object)) {
             #expect(el.traits.contains(.notEnabled), "Unexpected enabled button: id=\(el.id) label=\(el.label)")
         }
         #expect(result.enabledControlIDs.isEmpty, "Unexpected enabled UIControls: \(result.enabledControlIDs)")
+    }
+
+    private func hasButton(_ label: String, in elements: [RuntimeCLI.Element]) -> Bool {
+        elements.contains { $0.traits.contains(.button) && $0.label == label }
+    }
+
+    private func isInSegmentedControl(_ element: RuntimeCLI.Element) -> Bool {
+        var view = RuntimeCLI.view(of: element.object)
+        while let current = view {
+            if current is UISegmentedControl { return true }
+            view = current.superview
+        }
+        return false
     }
 
     private func allControls(in view: UIView) -> [UIControl] {

@@ -1,7 +1,8 @@
 // Pure runtime projection for `core/navigation.sidebar-hover-card` (#28869 Phase 8-1).
 // Lives in its own lazy-only module imported by SidebarRowHoverCard so the cold first screen pays 0 B.
 import type { PublicPlacements } from "../lib/ui-placements-client";
-import { projectUIPlacements, webUIPlacementScope, type UIPlacementFormFactor } from "../lib/ui-placements-projection";
+import type { UIPlacementFormFactor } from "../lib/ui-placements-projection";
+import { resolveRegionPlacements, type ReleasedEntrySpec, type ReleasedRegionSpec } from "../lib/ui-placements-resolve";
 import type { WebUIPlacementEntryID, WebUIPlacementRegionID } from "../lib/ui-placements-registry";
 import type { UIPlacementVisibility } from "../lib/ui-placements-wire";
 
@@ -39,7 +40,7 @@ export type SidebarHoverDetailEntryID =
   | typeof NAV_HOVER_SOURCE
   | typeof NAV_HOVER_TODO;
 
-const BUNDLED_DETAIL_ORDER: readonly SidebarHoverDetailEntryID[] = [
+export const SIDEBAR_HOVER_DETAIL_ORDER: readonly SidebarHoverDetailEntryID[] = [
   NAV_HOVER_ACTIVITY,
   NAV_HOVER_MACHINE,
   NAV_HOVER_WORKSPACE,
@@ -47,7 +48,24 @@ const BUNDLED_DETAIL_ORDER: readonly SidebarHoverDetailEntryID[] = [
   NAV_HOVER_SOURCE,
   NAV_HOVER_TODO,
 ];
-const DETAIL_IDS = new Set<string>(BUNDLED_DETAIL_ORDER);
+
+// Kept here, not in lib/ui-placements-released.ts, which would bring this file onto the first screen.
+export function releasedSidebarHoverCardSpec(): ReleasedRegionSpec<SidebarHoverCardEntryID> {
+  const entries = (Object.entries(sidebarHoverCardPlacementBinding.entries) as [
+    SidebarHoverCardEntryID,
+    { readonly defaultVisibility: UIPlacementVisibility },
+  ][]).map(([id, spec]): ReleasedEntrySpec<SidebarHoverCardEntryID> => ({
+    id,
+    visibility: spec.defaultVisibility,
+  }));
+  return {
+    regionId: SIDEBAR_HOVER_CARD_REGION,
+    countRule: "none",
+    entries,
+    orderGroups: [SIDEBAR_HOVER_DETAIL_ORDER],
+  };
+}
+const DETAIL_IDS = new Set<string>(SIDEBAR_HOVER_DETAIL_ORDER);
 
 export interface ProjectedSidebarHoverCard {
   showPreview: boolean;
@@ -71,7 +89,7 @@ export const DEFAULT_SIDEBAR_HOVER_CARD: ProjectedSidebarHoverCard = {
   showBranch: true,
   showSource: true,
   showTodo: true,
-  detailOrder: BUNDLED_DETAIL_ORDER,
+  detailOrder: SIDEBAR_HOVER_DETAIL_ORDER,
 };
 
 export function projectSidebarHoverCard(
@@ -79,17 +97,12 @@ export function projectSidebarHoverCard(
   formFactor: UIPlacementFormFactor,
 ): ProjectedSidebarHoverCard {
   if (!placements) return DEFAULT_SIDEBAR_HOVER_CARD;
-  const bucket = projectUIPlacements(
-    placements.layout,
-    placements.recommendation,
-    webUIPlacementScope(formFactor),
-  ).find((item) => item.region_id === SIDEBAR_HOVER_CARD_REGION);
-  if (!bucket) return DEFAULT_SIDEBAR_HOVER_CARD;
+  const resolved = resolveRegionPlacements(placements, formFactor, releasedSidebarHoverCardSpec());
+  if (!resolved.fromServerResolved && !resolved.hasBucket) return DEFAULT_SIDEBAR_HOVER_CARD;
 
   const visById = new Map<string, UIPlacementVisibility>();
   const presentDetails: SidebarHoverDetailEntryID[] = [];
-  for (const entry of bucket.entries ?? []) {
-    if (!entry.binding?.hosts.includes("web") || !entry.visibility) continue;
+  for (const entry of resolved.entries) {
     visById.set(entry.id, entry.visibility);
     if (DETAIL_IDS.has(entry.id)) {
       presentDetails.push(entry.id as SidebarHoverDetailEntryID);
@@ -99,7 +112,7 @@ export function projectSidebarHoverCard(
   const detailOrder: SidebarHoverDetailEntryID[] = [];
   const emitted = new Set<string>();
   let cursor = 0;
-  for (const id of BUNDLED_DETAIL_ORDER) {
+  for (const id of SIDEBAR_HOVER_DETAIL_ORDER) {
     if (visById.has(id)) {
       while (cursor < presentDetails.length) {
         const nextId = presentDetails[cursor++]!;

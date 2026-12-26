@@ -111,7 +111,7 @@ func TestExhaustedParkReminderAppearsInBriefingUntilHandled(t *testing.T) {
 	row := func() string {
 		t.Helper()
 		got := todoNow(s, task.ID)
-		w, ok := s.briefTaskWait(ctx, got, nil, nil, nil, at, nil, nil, nil, nil)
+		w, ok := s.briefTaskWait(ctx, got, nil, nil, nil, at, nil, nil, nil)
 		if !ok {
 			return ""
 		}

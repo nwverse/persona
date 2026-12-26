@@ -753,7 +753,7 @@ func TestAgyAssistantDispatchPrewarmsMCPDiscovery(t *testing.T) {
 		return n.toolVisibility.Snapshots.Len() > 0
 	})
 	got, err := n.discoverMCP(t.Context(), assistantwire.MCPToolsQuery{
-		SessionID: sid, Assistant: true, WithVisibility: true, WithSOTASurface: true, WithSOTASurfaceScene: true,
+		SessionID: sid, Assistant: true, CallerCwd: cwd, WithVisibility: true, WithSOTASurface: true, WithSOTASurfaceScene: true,
 		SOTAClient: &assistantwire.SOTAClientBudget{Client: assistantwire.CapabilityBudgetAntigravity, BudgetBytes: 26_000},
 	})
 	if err != nil || got.Revision != "prewarm-rev" || mcpCalls.Load() != 1 {

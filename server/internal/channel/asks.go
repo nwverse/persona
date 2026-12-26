@@ -44,6 +44,11 @@ type Ask struct {
 	// Later: the assistant's ask_user raised with wait false (proto.Interaction.AskedWithoutWaiting). No turn waits on
 	// it, so only a reply that reads as its answer (ReadsAsAnswer) is one; other words are an ordinary message.
 	Later bool `json:"later,omitempty"`
+	// AwayAt is since when its card is put away, because the terminal that asks cannot be read (proto.DismissedUnreadable).
+	// The ask waits for the card to come back, and takes no answer meanwhile. Zero: the card is up.
+	AwayAt time.Time `json:"away_at,omitzero"`
+	// Text is what was sent to ask it, to say it again. Empty on an ask kept from before.
+	Text string `json:"text,omitempty"`
 }
 
 // NewAsk is ix as something to ask in channel.
@@ -75,13 +80,18 @@ func CanSubmitPermissionFields(ch string, ix proto.Interaction) bool {
 	return true
 }
 
+// AskHead is what a text about a starts with, so that the owner knows which conversation asks; "" without a title.
+func AskHead(l i18n.Lang, a *Ask) string {
+	if t := FirstLine(transcript.Title(a.Title)); t != "" { // an ask kept from before NewAsk cleaned it
+		return i18n.T(l, "channel-asks.head", i18n.Args{"title": t})
+	}
+	return ""
+}
+
 // AskText is the text asking ix in l (it fills in a's options); false when it cannot be answered in a channel (the
 // text then says where).
 func AskText(l i18n.Lang, ix proto.Interaction, a *Ask) (string, bool) {
-	head := ""
-	if t := FirstLine(transcript.Title(a.Title)); t != "" { // an ask kept from before NewAsk cleaned it
-		head = i18n.T(l, "channel-asks.head", i18n.Args{"title": t})
-	}
+	head := AskHead(l, a)
 	switch {
 	case ix.AnswerIn == proto.AnswerAppOrca: // a card to read: what it asks, without the words that say how to reply
 		return head + ToReadText(ix) + "\n\n" + i18n.T(l, "card-answer_in.orca"), false
@@ -171,6 +181,15 @@ func QuestionText(l i18n.Lang, a *Ask, i int) string {
 		b.WriteString(i18n.T(l, "channel-asks.reply_free"))
 	}
 	return b.String()
+}
+
+// StillAsks says again what a waits for, as it was asked: the question it is at now, or its card's text. For an ask kept
+// from before Text, no more than which conversation asks; "" when that is not known either.
+func StillAsks(l i18n.Lang, a *Ask) string {
+	if step := min(a.Step, len(a.Questions)-1); a.Kind == proto.IxQuestion && step >= 0 {
+		return AskHead(l, a) + QuestionText(l, a, step)
+	}
+	return cmp.Or(a.Text, AskHead(l, a))
 }
 
 // The words a reply answers with, in any of the three languages whatever the user's is now (the texts asking say the

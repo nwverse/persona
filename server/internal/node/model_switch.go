@@ -47,14 +47,14 @@ func (n *Node) takeAwaitedModel(id string) {
 	}
 	now := time.Now()
 	size := a.Checked
-	if now.Sub(a.At) <= awaitedModelTTL {
+	if now.Sub(a.At) <= modelswitch.AwaitedModelTTL {
 		st, err := os.Stat(a.Path)
 		if err != nil || st.Size() == a.Checked {
 			return
 		}
-		recorded, read := modelRecorded(a.Path, a.Offset, a.Model)
+		recorded, read := modelswitch.ModelRecorded(a.Path, a.Offset, a.Model)
 		if !read {
-			if st.Size()-a.Offset <= modelRecordMost {
+			if st.Size()-a.Offset <= modelswitch.ModelRecordMost {
 				return // not read this time: looked at again
 			}
 			// Too much written since: its record is not looked for any more.
@@ -156,7 +156,7 @@ func (n *Node) setModel(ctx context.Context, id, model string, queued *queuedMod
 			model = cmp.Or(n.claudeModelArg(st.Launcher, rawModel), "default")
 		}
 	}
-	cmd, err := modelCommand(model)
+	cmd, err := modelswitch.ModelCommand(model)
 	if err != nil {
 		return err
 	}
@@ -302,7 +302,7 @@ func (n *Node) setModelAndModes(ctx context.Context, id, model, mode, effort str
 						m = cmp.Or(n.claudeModelArg(st.Launcher, m), "default")
 					}
 				}
-				if _, err := modelCommand(m); err != nil {
+				if _, err := modelswitch.ModelCommand(m); err != nil {
 					return false, false, "", err
 				}
 			}
@@ -369,7 +369,7 @@ func (n *Node) adoptClaudeTerminalModel(s *proto.Session, m quickMeta, pass *cod
 		return
 	}
 	model := "" // "default": the launcher's
-	if !isDefaultAlias(m.claudeModelSet) {
+	if !modelswitch.IsDefaultAlias(m.claudeModelSet) {
 		model = n.claudeModelArg(st.Launcher, m.claudeModelSet)
 	}
 	pending, pendingAt := "", time.Time{}

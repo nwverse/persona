@@ -9,8 +9,10 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/feedwindow"
 	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	"github.com/nwverse/persona/server/internal/assistant/spacework"
+	"github.com/nwverse/persona/server/internal/assistant/task/records"
 	"github.com/nwverse/persona/server/internal/assistant/task/rounds"
 	"github.com/nwverse/persona/server/internal/assistant/todo/timeline/history"
 	"github.com/nwverse/persona/server/internal/assistant/todo/timeline/timelinewire"
@@ -190,31 +192,8 @@ func (s *Service) todoTimelineOf(ctx context.Context, raw json.RawMessage, sessi
 
 func (s *Service) readTodoHistory(ctx context.Context, raw json.RawMessage, sessions []proto.Session, ext bool) (timelinewire.Derived, []db.TodoDecisionRow, error) {
 	in := timelinewire.Input{Sessions: sessions, Loc: s.location(ctx)}
-	if err := json.Unmarshal(raw, &in.Todo); err != nil {
+	if err := records.Timeline(ctx, s.todoDB(), raw, &in.Todo); err != nil {
 		return timelinewire.Derived{}, nil, err
-	}
-	if in.Todo.Brief != nil && len(in.Todo.Brief.Log) > 0 {
-		var meta struct {
-			Brief *struct {
-				Log []struct {
-					TitleFrom string `json:"title_from,omitempty"`
-					TitleTo   string `json:"title_to,omitempty"`
-				} `json:"log"`
-			} `json:"brief"`
-		}
-		if json.Unmarshal(raw, &meta) == nil && meta.Brief != nil {
-			for i := 0; i < len(in.Todo.Brief.Log) && i < len(meta.Brief.Log); i++ {
-				m := meta.Brief.Log[i]
-				if m.TitleFrom != "" && m.TitleTo != "" {
-					rename := m.TitleFrom + " -> " + m.TitleTo
-					if in.Todo.Brief.Log[i].Change != "" {
-						in.Todo.Brief.Log[i].Change += " (" + rename + ")"
-					} else {
-						in.Todo.Brief.Log[i].Change = rename
-					}
-				}
-			}
-		}
 	}
 	var err error
 	if in.Feed, err = s.todoFeed(ctx, in.Todo.ID, ext); err != nil {
@@ -248,9 +227,7 @@ func (s *Service) todoFeed(ctx context.Context, id string, ext bool) ([]timeline
 		if err != nil {
 			return nil, err
 		}
-		for _, r := range rows {
-			items = append(items, FeedItem{ID: r.ID, Conversation: r.Conversation, At: r.At, Kind: r.Kind, Ref: cmp.Or(r.Ref, id), Body: r.Body})
-		}
+		items = feedwindow.FeedItemsOfRows(rows, id)
 	} else {
 		s.tasks.mu.Lock()
 		for _, list := range s.tasks.feed {

@@ -4,12 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
@@ -163,4 +166,124 @@ func WithAuditedStart(ctx context.Context, machine string) context.Context {
 func AuditedStartMachine(ctx context.Context) string {
 	m, _ := ctx.Value(auditedStartKey{}).(string)
 	return m
+}
+
+// RecordNoReportChannel updates the set of worker session keys ("<machine>/<session>")
+// explicitly confirmed at dispatch to lack a verified reporting entry (neither MCP nor
+// a verified CLI executable). When hasChannel is true, the session is removed from the
+// set so a worker that gains or starts with a verified entry always restores fail-closed
+// enforcement. Nil/empty input stays fail-closed by default.
+func RecordNoReportChannel(existing []string, machine, session string, hasChannel bool) []string {
+	if machine == "" || session == "" {
+		return existing
+	}
+	key := machine + "/" + session
+	if hasChannel {
+		out := slices.DeleteFunc(slices.Clone(existing), func(s string) bool { return s == key })
+		if len(out) == 0 {
+			return nil
+		}
+		return out
+	}
+	if slices.Contains(existing, key) {
+		return existing
+	}
+	return append(slices.Clone(existing), key)
+}
+
+// AllWorkersConfirmedNoReportChannel reports whether a read-only task has at least one
+// active non-review worker and every such worker is explicitly recorded in noReportSessions
+// as having no verified reporting entry. Any unmarked, unknown, newly linked, or
+// channel-capable worker causes this function to return false (fail-closed).
+func AllWorkersConfirmedNoReportChannel(noReportSessions []string, n int, at func(int) (active, isReview bool, machine, session string)) bool {
+	if len(noReportSessions) == 0 || n == 0 {
+		return false
+	}
+	workers := 0
+	for i := range n {
+		active, isReview, machine, session := at(i)
+		if !active || isReview {
+			continue
+		}
+		if machine == "" || session == "" {
+			return false
+		}
+		workers++
+		if !slices.Contains(noReportSessions, machine+"/"+session) {
+			return false
+		}
+	}
+	return workers > 0
+}
+
+var workerChecklistMarker = lazyre.New(`^(?:(?:[-*+•]|\p{Nd}+[.)]) +|\p{Nd}+[、．）] *)?(?:\[[ xX]\] +)?`) // i18n-ignore: CJK list numbering a task's checklist lines use, matched in its own text
+var workerCriterionMarkup = lazyre.New("(`+[^`]+`+)|" + `\*\*([^*]+)\*\*|__([^_]+)__`)
+
+const workerCriterionPunctuation = ".,;:!?…。，、；：！？" // i18n-ignore: CJK punctuation trimmed from criteria in the task's own words
+
+// WorkerPromptCriteria removes criteria already supplied as checklist lines or longer clauses in the assignment.
+// The supervisor keeps the original criteria and the worker sees the original wording of any remaining criteria.
+func WorkerPromptCriteria(prompt, taskContext string, doneWhen []string) []string {
+	if len(doneWhen) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool)
+	var paragraphs []string
+	for _, body := range []string{prompt, taskContext} {
+		lines := strings.Split(body, "\n")
+		for i, line := range lines {
+			lines[i] = normalizeWorkerCriterionLine(line)
+			seen[trimWorkerCriterion(lines[i])] = true
+		}
+		for paragraph := range strings.SplitSeq(strings.Join(lines, "\n"), "\n\n") {
+			paragraphs = append(paragraphs, strings.Join(strings.Fields(paragraph), " "))
+		}
+	}
+	var criteria []string
+	for _, criterion := range doneWhen {
+		normalized := trimWorkerCriterion(normalizeWorkerCriterionLine(criterion))
+		if !seen[normalized] && !workerCriterionInParagraphs(normalized, paragraphs) {
+			criteria = append(criteria, criterion)
+		}
+	}
+	return criteria
+}
+
+func normalizeWorkerCriterionLine(text string) string {
+	text = strings.Join(strings.Fields(text), " ")
+	text = workerChecklistMarker.ReplaceAllString(text, "")
+	// Keep emphasis-like characters inside inline code literal.
+	text = workerCriterionMarkup.ReplaceAllString(text, "$1$2$3")
+	return strings.TrimSpace(strings.ReplaceAll(text, "`", ""))
+}
+
+func trimWorkerCriterion(text string) string {
+	return strings.Trim(text, " \"'“”‘’"+workerCriterionPunctuation)
+}
+
+// workerCriterionInParagraphs checks longer criteria at clause boundaries so short phrases and partial clauses
+// cannot erase a new requirement merely because they share words with the assignment.
+func workerCriterionInParagraphs(criterion string, paragraphs []string) bool {
+	if utf8.RuneCountInString(criterion) < 20 {
+		return false
+	}
+	for _, paragraph := range paragraphs {
+		for start := 0; start < len(paragraph); {
+			index := strings.Index(paragraph[start:], criterion)
+			if index < 0 {
+				break
+			}
+			i := start + index
+			start = i + len(criterion)
+			before := strings.TrimSpace(paragraph[:i])
+			after := strings.TrimSpace(paragraph[start:])
+			left, _ := utf8.DecodeLastRuneInString(before)
+			right, _ := utf8.DecodeRuneInString(after)
+			if (before == "" || strings.ContainsRune(workerCriterionPunctuation, left)) &&
+				(after == "" || strings.ContainsRune(workerCriterionPunctuation, right)) {
+				return true
+			}
+		}
+	}
+	return false
 }

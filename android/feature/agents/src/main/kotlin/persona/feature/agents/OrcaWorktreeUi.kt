@@ -64,6 +64,8 @@ import persona.core.designsystem.rememberCopy
 import persona.core.designsystem.text
 import persona.core.domain.engines.Engines
 import persona.core.domain.engines.HostAbilitiesSnapshot
+import persona.core.domain.sort.AgentListGroup
+import persona.core.domain.sort.isPinnedOrcaWorktree
 import persona.feature.chat.LocalHostAbilities
 
 /** Which worktree dialog is open, and for which worktree. */
@@ -103,6 +105,13 @@ internal class OrcaWorktreeActions(val api: WorktreeManagement, val registry: Wo
 
     /** The worktree [sessions] all run in, when the catalog lists it. */
     fun targetOf(sessions: List<persona.core.contracts.Session>): WorktreeTarget? = WorktreeGates.targetOf(sessions, rows)
+
+    /** An empty pinned worktree must still match the live catalog by identity and folder. */
+    fun targetOf(group: AgentListGroup): WorktreeTarget? {
+        val pin = group.worktree?.emptyPin ?: return targetOf(group.rows.map { it.session })
+        val target = WorktreeTarget.of(pin)
+        return target.takeIf { group.rows.isEmpty() && gate(it).workspace?.isPinnedOrcaWorktree == true }
+    }
 
     fun mutation(target: WorktreeTarget): WorktreeMutation = registry.mutation(api, target) { gate(target) }.also { mutation ->
         mutation.done = { done ->

@@ -1,6 +1,7 @@
 package channelpace
 
 import (
+	"slices"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/writerlease"
@@ -12,7 +13,7 @@ import (
 // channels report.
 const answeredKeepFor = time.Hour
 
-// EndedAsk is the latest ask that ended in a channel without being answered there.
+// EndedAsk is an ask that ended in a channel without being answered there.
 type EndedAsk struct {
 	ask *channel.Ask
 	at  time.Time
@@ -47,12 +48,14 @@ type Ledger struct {
 	// ended: the cards that ended lately; endedOccurrence distinguishes a same-ID replacement.
 	ended           map[string]time.Time
 	endedOccurrence map[string]time.Time
-	// lastEnded: channel -> its latest ask that ended without being answered there.
-	lastEnded map[string]EndedAsk
+	// endedAsks: channel -> its asks that ended just now (EndedAskFor) without being answered there, one of each id.
+	endedAsks map[string][]EndedAsk
 	connected bool
 	requests  requestMarks
 	// asking: conversation -> the run whose ask for its answer is being sent now (ClaimAsk).
 	asking map[[2]string]string
+	// nodeOwned remembers the latest node-reported StartedByPersona=true session IDs per canonical machine.
+	nodeOwned map[string]map[string]struct{}
 }
 
 // SetAnswering marks run id as sending its answer, or clears that mark.
@@ -244,25 +247,45 @@ func (l *Ledger) ReopenScreenEnd(ix proto.Interaction) {
 	}
 }
 
-// NoteEnded remembers a as its channel's latest ask that ended without being answered there.
+// NoteEnded remembers that a ended without being answered in its channel. A delayed end of an older occurrence never replaces
+// the newer one's.
 func (l *Ledger) NoteEnded(a *channel.Ask, now time.Time) {
-	if l.lastEnded == nil {
-		l.lastEnded = map[string]EndedAsk{}
+	l.EndedAsks(a.Channel, now) // drops what is too old
+	ended := l.endedAsks[a.Channel]
+	if i := slices.IndexFunc(ended, func(e EndedAsk) bool { return e.ask.ID == a.ID }); i >= 0 {
+		if EndedAskStale(ended[i].ask, a) {
+			return
+		}
+		ended = slices.Delete(ended, i, i+1)
 	}
-	if previous, ok := l.lastEnded[a.Channel]; ok && EndedAskStale(previous.ask, a) {
-		return
+	if l.endedAsks == nil {
+		l.endedAsks = map[string][]EndedAsk{}
 	}
-	l.lastEnded[a.Channel] = NewEndedAsk(a, now)
+	l.endedAsks[a.Channel] = append(ended, NewEndedAsk(a, now))
 }
 
-// LastEnded returns channel's latest ended ask and when it was recorded.
-func (l *Ledger) LastEnded(id string) (*channel.Ask, time.Time, bool) {
-	e, ok := l.lastEnded[id]
-	return e.ask, e.at, ok
+// EndedAsks are the channel's asks a reply may still be a late answer to, the last one to end last.
+func (l *Ledger) EndedAsks(id string, now time.Time) (asks []*channel.Ask) {
+	ended := slices.DeleteFunc(l.endedAsks[id], func(e EndedAsk) bool { return now.Sub(e.at) >= EndedAskFor })
+	if len(ended) == 0 {
+		delete(l.endedAsks, id)
+		return nil
+	}
+	l.endedAsks[id] = ended
+	for _, e := range ended {
+		asks = append(asks, e.ask)
+	}
+	return asks
 }
 
-// DeleteLastEnded forgets channel's latest ended ask.
-func (l *Ledger) DeleteLastEnded(id string) { delete(l.lastEnded, id) }
+// ForgetEnded forgets that a or an older occurrence of it ended in the channel, or with nil all that did.
+func (l *Ledger) ForgetEnded(id string, a *channel.Ask) {
+	if a == nil {
+		delete(l.endedAsks, id)
+	} else if ended, ok := l.endedAsks[id]; ok {
+		l.endedAsks[id] = slices.DeleteFunc(ended, func(e EndedAsk) bool { return e.ask.ID == a.ID && !e.ask.CreatedAt.After(a.CreatedAt) })
+	}
+}
 
 // HandoverSnapshot packs the Class-C answered/notified marks for the channel_and_push_mem participant. The caller
 // holds the channels book lock.

@@ -51,7 +51,7 @@ func (h localWorkspaceHost) VisiblePath(path string) string       { return h.n.v
 func (h localWorkspaceHost) OffLimits(path string) error          { return h.n.offLimits(path) }
 func (h localWorkspaceHost) OffLimitsResolved(path string) error  { return h.n.offLimitsResolved(path) }
 func (h localWorkspaceHost) GuardRepoPath(root, path string) error {
-	return h.n.guardRepoPath(root, path)
+	return gitopsDeps{n: h.n}.GuardRepoPath(root, path)
 }
 
 func (h localWorkspaceHost) GitIdentity(ctx context.Context, path string) (proto.RepositoryIdentity, error) {

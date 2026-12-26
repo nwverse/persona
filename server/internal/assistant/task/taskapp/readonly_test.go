@@ -127,3 +127,89 @@ func TestAdvanceReadonlyFallbackIgnoresAnswerResume(t *testing.T) {
 		t.Fatalf("ReadonlyAgentsFallback = %v, want %v", sliceFallback, start)
 	}
 }
+
+func TestRecordAndCheckNoReportChannel(t *testing.T) {
+	// Empty / unmarked input is fail-closed.
+	type worker struct {
+		active, review   bool
+		machine, session string
+	}
+	check := func(noReport []string, ws ...worker) bool {
+		return AllWorkersConfirmedNoReportChannel(noReport, len(ws), func(i int) (bool, bool, string, string) {
+			w := ws[i]
+			return w.active, w.review, w.machine, w.session
+		})
+	}
+
+	if check(nil, worker{active: true, machine: "box", session: "s1"}) {
+		t.Fatal("nil noReportSessions must fail closed")
+	}
+	if check([]string{"box/s1"}) {
+		t.Fatal("zero workers must fail closed")
+	}
+	if check([]string{"box/s1"}, worker{active: false, machine: "box", session: "s1"}) {
+		t.Fatal("inactive workers only must fail closed")
+	}
+	if check([]string{"box/s1"}, worker{active: true, review: true, machine: "box", session: "s1"}) {
+		t.Fatal("review-only sessions must fail closed")
+	}
+	if check([]string{"box/s1"}, worker{active: true, machine: "", session: "s1"}) ||
+		check([]string{"box/s1"}, worker{active: true, machine: "box", session: ""}) {
+		t.Fatal("missing machine or session identity must fail closed")
+	}
+
+	var list []string
+	// Recording empty identity is a no-op.
+	if got := RecordNoReportChannel(list, "", "s1", false); len(got) != 0 {
+		t.Fatalf("empty machine recorded: %v", got)
+	}
+	if got := RecordNoReportChannel(list, "box", "", false); len(got) != 0 {
+		t.Fatalf("empty session recorded: %v", got)
+	}
+
+	// Recording a no-channel worker enables confirmation idempotently without mutating the input slice.
+	list = RecordNoReportChannel(list, "box", "s1", false)
+	again := RecordNoReportChannel(list, "box", "s1", false)
+	if len(again) != 1 || again[0] != "box/s1" {
+		t.Fatalf("idempotent no-channel record = %v, want [box/s1]", again)
+	}
+	if !check(list,
+		worker{active: true, machine: "box", session: "s1"},
+		worker{active: true, review: true, machine: "box", session: "rev1"},
+		worker{active: false, machine: "box", session: "old-channel"},
+	) {
+		t.Fatal("all active non-review workers confirmed without channel should return true")
+	}
+
+	// Adding an unmarked or channel-capable active worker immediately flips back to fail-closed.
+	if check(list,
+		worker{active: true, machine: "box", session: "s1"},
+		worker{active: true, machine: "box", session: "s2"},
+	) {
+		t.Fatal("unmarked second active worker must fail closed")
+	}
+
+	// Confirming a second no-channel worker allows both together.
+	list2 := RecordNoReportChannel(list, "box", "s2", false)
+	if len(list) != 1 {
+		t.Fatalf("RecordNoReportChannel mutated caller slice: %v", list)
+	}
+	if !check(list2,
+		worker{active: true, machine: "box", session: "s1"},
+		worker{active: true, machine: "box", session: "s2"},
+	) {
+		t.Fatal("two confirmed no-channel workers should return true")
+	}
+
+	// Recording hasChannel=true removes the session and restores fail-closed enforcement.
+	cleared := RecordNoReportChannel(list2, "box", "s1", true)
+	if len(cleared) != 1 || cleared[0] != "box/s2" {
+		t.Fatalf("removing s1 = %v, want [box/s2]", cleared)
+	}
+	if check(cleared, worker{active: true, machine: "box", session: "s1"}) {
+		t.Fatal("removed session must fail closed")
+	}
+	if empty := RecordNoReportChannel(cleared, "box", "s2", true); empty != nil {
+		t.Fatalf("removing last session = %v, want nil", empty)
+	}
+}

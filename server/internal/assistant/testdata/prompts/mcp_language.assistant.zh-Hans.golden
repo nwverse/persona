@@ -1221,7 +1221,7 @@
   },
   {
     "name": "agent_start",
-    "description": "Start a dev Agent with cwd and prompt; returns session ID and machine. Launcher failure may relocate Agent and ~/ path. Caller ceiling and runtime limit permissions. Presets only pick launcher/model/effort/speed, never raise permissions.\n\nReuse the Agent or replace via task_plan `continues`. Separate work needs distinct_from. Link supervised work by todo_id or one accessible todo_… in the prompt.\n\nPick `runtime`/`channel` with optional model, effort, speed, capability or `tier` shortcut; Persona resolves against that computer's catalog and refuses mismatches with alternatives.\n\nParallel work uses worktree.branch from workspace HEAD or a free branch. Never run git worktree add. Busy branches fail.\n\nClaude Code: secret_env maps names to owner-approved references (op://vault/item/field), never values. Only this Agent gets them. Check receipt and never print them. Values under 16 bytes fail.\n\nFor large tasks set ultracode: true (costlier multi-agent work), never in the prompt. Requires Claude Code 2.1.284+ and node support. Check receipt or agents_list for fallback. Respect org readonly. Do not retry refusals.\n\nwait_seconds observes ≤50s after dispatch; inline observation JSON has known input/session IDs and completed (this input's reply), question (pending interaction_id), timeout/cancelled/unavailable/interrupted/failed. Never answers questions, accepts tasks, resends, or cancels. Normal task_review supervision applies. Older nodes time out (no unrelated reply).",
+    "description": "Start a dev Agent with cwd and prompt; returns session ID and machine. Launcher failure may relocate Agent and ~/ path. Caller ceiling and runtime limit permissions. Presets only pick launcher/model/effort/speed, never raise permissions.\n\nReuse the Agent or replace via task_plan `continues`. Separate work needs distinct_from. Link supervised work by todo_id or one accessible todo_… in the prompt.\n\nPick `runtime`/`channel` with optional model, effort, speed, capability or `tier` shortcut; Persona resolves against that computer's catalog and refuses mismatches with alternatives.\n\nParallel work uses worktree.branch from workspace HEAD or a free branch. Never run git worktree add. Busy branches fail.\n\nClaude Code: secret_env maps names to owner-approved references (op://vault/item/field), never values. Only this Agent gets them. Check receipt and never print them. Values under 16 bytes fail.\n\nFor large tasks set ultracode: true (costlier multi-agent work), never in the prompt. Requires Claude Code 2.1.284+ and node support. Check receipt or agents_list for fallback. Respect org readonly. Do not retry refusals.\n\nwait_seconds observes ≤50s: inline JSON has known IDs and completed(reply), question(pending interaction_id), timeout/cancelled/unavailable/interrupted/failed. Never answers, accepts, resends/cancels. task_review supervises. Older nodes time out.",
     "input_schema": {
       "type": "object",
       "required": [
@@ -1334,7 +1334,8 @@
             "plan",
             "workspace",
             "full"
-          ]
+          ],
+          "description": "Omit to inherit global tier; workspace caps edits/cmds (acceptEdits)"
         },
         "launcher": {
           "type": "string",
@@ -3635,7 +3636,7 @@
   },
   {
     "name": "task_plan",
-    "description": "Main/lead,readonly,user_requested,preapproved start now; others/owner_step need 开始. Queued≠started. Edits:readonly=false. Honor org readonly. Explicit repo URL/path wins. Optional lookup only for repo work. task-plan.md.\n\nwait_seconds observes only one immediate task dispatch inline ≤50s: completed(this input's reply), question(pending interaction_id), timeout/cancelled/unavailable/interrupted/failed, known input/session IDs. 0/omit=usual receipt. Never answers questions, accepts tasks, resends/cancels. task_review still supervises. Older nodes time out, no wrong reply",
+    "description": "Main/lead,readonly,user_requested,preapproved start now; others/owner_step need 开始. Queued≠started. Edits:readonly=false. Honor org readonly. Explicit repo URL/path wins. Optional lookup only for repo work. task-plan.md.\n\nwait_seconds observes ≤50s for one immediate task: completed(reply), question(pending interaction_id), timeout/cancelled/unavailable/interrupted/failed, known IDs. 0/omit=receipt. Never answers, accepts, resends/cancels. task_review supervises. Older nodes time out, no wrong reply",
     "input_schema": {
       "type": "object",
       "required": [
@@ -3950,7 +3951,8 @@
                   "plan",
                   "workspace",
                   "full"
-                ]
+                ],
+                "description": "Omit to inherit global tier; workspace caps edits/cmds"
               },
               "launcher": {
                 "type": "string"
@@ -4245,7 +4247,8 @@
             "needs_user",
             "parked",
             "cancelled",
-            "findings"
+            "findings",
+            "stage"
           ]
         },
         "owner_cancel_decision_id": {
@@ -4300,6 +4303,9 @@
               }
             }
           }
+        },
+        "stage": {
+          "type": "object"
         },
         "rework_kind": {
           "type": "string",
@@ -4567,7 +4573,7 @@
           "properties": {
             "reason": {
               "type": "string",
-              "description": "accepted: explicit rationale overriding a current blocking/failed independent auto-review"
+              "description": "accepted: why override a blocking/failed auto-review"
             }
           }
         },

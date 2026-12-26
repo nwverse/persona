@@ -95,6 +95,9 @@ export interface ListCounts {
   agent_introduced_unread?: number;
   /** How many of `state.unread` are folded under selective quiet rules (`sessions_background_unread`); absent when none. */
   background_unread?: number;
+  /** How many of these counted rows are bots' open Home Chats (`Session.bot.home == true`, #42034), in the same shape
+   *  without `revision` or nested `bot_homes`; absent when none or on hubs before `bot_homes`. */
+  bot_homes?: Omit<ListCounts, "revision" | "bot_homes">;
   revision: string;
 }
 export interface ListPage<T> {

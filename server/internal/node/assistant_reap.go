@@ -512,7 +512,7 @@ func (d w122Deps) LifeTryTake(id string) (func(), bool) {
 func (d w122Deps) StateGet(id string) nodeassistant.SessionState {
 	st, ok := d.n.state.get(id)
 	if !ok {
-		return nodeassistant.NewSessionState(false, false, false, false, "", false, false, "", nil)
+		return nodeassistant.NewSessionState(false, false, false, false, "", false, false, nil)
 	}
 	return nodeassistant.NewSessionState(
 		true,
@@ -522,7 +522,6 @@ func (d w122Deps) StateGet(id string) nodeassistant.SessionState {
 		st.TaskID,
 		st.CompactProfile.Known(),
 		st.CompactProfile == compaction.Discussion(),
-		st.CompactInstructions,
 		st,
 	)
 }

@@ -377,6 +377,7 @@ func TestResolveBotTargetPreservesPrimaryMachineAndSpacePolicy(t *testing.T) {
 		Devices: local,
 		Store:   func() assistant.Store { return st },
 	})
+	s.SetExtensions(platformtest.ClaimedHealthProvider{})
 	lh := captureLarkHost(t, s)
 
 	// 1. Without a recorded outage, an ordinary registered space stays on the primary.

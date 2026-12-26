@@ -119,6 +119,7 @@ class AgentsPreferences @Inject constructor(
             seen = remote.seen,
             seenRows = AgentSeenRows.fromPreference(p[seenRowsKey]),
             seenRowsNoticed = p[seenRowsNoticedKey] ?: false,
+            botsFolded = p[botsFoldedKey] ?: false,
         )
     }
     /** Hub pins and mutes as last read for each pairing scope. */
@@ -559,6 +560,7 @@ data class AgentsPreferencesSnapshot(
     val range: AgentRange = AgentRange.Running,
     val seenRows: AgentSeenRows = AgentSeenRows.Stay,
     val seenRowsNoticed: Boolean = false,
+    val botsFolded: Boolean = false,
 ) {
     internal fun hides(session: Session) = session.isBotmux && GroupKeys.namespaceOf(session.machineId) in hiddenBotmuxHubs
     fun prefersHerdrTabName(session: Session): Boolean = GroupKeys.namespaceOf(session.machineId) in herdrTabNameHubs
@@ -593,17 +595,14 @@ data class AgentRowMetadata(
     val hasDraft: Boolean get() = draft.isNotBlank() || hasAttachments
 }
 
-internal val Session.readVersion: String get() = "${updatedAt.orEmpty()}|${rev ?: ""}"
+internal val Session.readVersion: String get() = agentReadVersion
 
 /**
  * The session as the list shows it: one seen on this phone and not yet recorded by the hub is seen at once, no longer
  * Unread nor Just finished (#9786, the web's `seenCopy`).
  */
 fun Session.listSession(preferences: AgentsPreferencesSnapshot): AgentSession {
-    val unseen = agentState == AgentState.Unread || work?.justFinished == true
-    val visible = if (unseen && preferences.seen[key.path] == readVersion)
-        copy(state = if (agentState == AgentState.Unread) "idle" else state, work = work?.copy(justFinished = false))
-    else this
+    val visible = withLocalAgentRead(preferences.seen)
     return AgentSession(visible, stateSince, (runningSubagents ?: subagents.orEmpty().count { it.running == true }) > 0)
 }
 

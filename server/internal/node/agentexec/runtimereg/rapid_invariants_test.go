@@ -1,11 +1,10 @@
-package runtimereg_test
+package runtimereg
 
 import (
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
 	"github.com/nwverse/persona/server/internal/proto"
 	"pgregory.net/rapid"
 )
@@ -25,19 +24,19 @@ func TestRapidUnlistedSetKeepsLastValidBounds(t *testing.T) {
 				valid[id] = true
 			}
 		}
-		got := runtimereg.UnlistedSet(ids, func(s string) bool { return valid[s] })
+		got := UnlistedSet(ids, func(s string) bool { return valid[s] })
 		for id := range got {
 			if !valid[id] {
 				t.Fatalf("invalid id %q kept", id)
 			}
 		}
-		if len(got) > runtimereg.UnlistedMax {
+		if len(got) > unlistedMax {
 			t.Fatalf("set size %d over cap", len(got))
 		}
 		// The retained ids must be a suffix of the valid input sequence under
 		// reverse scanning (last occurrences win).
 		want := map[string]bool{}
-		for i := len(ids) - 1; i >= 0 && len(want) < runtimereg.UnlistedMax; i-- {
+		for i := len(ids) - 1; i >= 0 && len(want) < unlistedMax; i-- {
 			if valid[ids[i]] {
 				want[ids[i]] = true
 			}
@@ -59,13 +58,13 @@ func TestRapidUnlistedSetKeepsLastValidBounds(t *testing.T) {
 func TestRapidTitleDerivationStableBounds(t *testing.T) {
 	rapid.Check(t, func(t *rapid.T) {
 		prompt := rapid.StringMatching(`[^\n]{0,80}(\n[^\n]{0,80}){0,4}`).Draw(t, "prompt")
-		got := runtimereg.PaseoPromptTitle(prompt)
-		if r := []rune(got); len(r) > runtimereg.PaseoTitleMax+1 { // surrogate cut may add U+FFFD
+		got := paseoPromptTitle(prompt)
+		if r := []rune(got); len(r) > paseoTitleMax+1 { // surrogate cut may add U+FFFD
 			t.Fatalf("title runes %d beyond cap+1", len(r))
 		}
-		// Trim is JavaScript whitespace (JSSpace), which deliberately differs
+		// Trim is JavaScript whitespace (jsSpace), which deliberately differs
 		// from Go's unicode.IsSpace at U+0085.
-		jsTrimmed := strings.TrimFunc(got, runtimereg.JSSpace)
+		jsTrimmed := strings.TrimFunc(got, jsSpace)
 		if got != jsTrimmed {
 			t.Fatalf("title not JS-trimmed: %q", got)
 		}
@@ -73,7 +72,7 @@ func TestRapidTitleDerivationStableBounds(t *testing.T) {
 			t.Fatalf("title spans lines: %q", got)
 		}
 		// Idempotent: deriving again from the derived title is stable.
-		if again := runtimereg.PaseoPromptTitle(got); again != got {
+		if again := paseoPromptTitle(got); again != got {
 			t.Fatalf("not idempotent: %q -> %q", got, again)
 		}
 	})
@@ -94,7 +93,7 @@ func TestRapidLiveSanitizeClampsAndDropsEmpty(t *testing.T) {
 			Thinking:     rapid.Bool().Draw(t, "thinking"),
 			Paused:       rapid.Bool().Draw(t, "paused"),
 		}
-		out := runtimereg.SanitizeLive(live, now)
+		out := SanitizeLive(live, now)
 		if out == nil {
 			// SanitizeLive clamps negative counters to zero before the empty check,
 			// so the oracle must compare against the clamped (<= 0) values.
@@ -109,10 +108,10 @@ func TestRapidLiveSanitizeClampsAndDropsEmpty(t *testing.T) {
 			out.RetryAttempt < 0 || out.RetryMax < 0 {
 			t.Fatalf("negative counter survived: %+v", out)
 		}
-		if r := []rune(out.Verb); len(r) > runtimereg.MaxLiveVerbRunes {
+		if r := []rune(out.Verb); len(r) > MaxLiveVerbRunes {
 			t.Fatalf("verb %d runes > cap", len(r))
 		}
-		if r := []rune(out.RetryError); len(r) > runtimereg.MaxLiveRetryErrorRunes {
+		if r := []rune(out.RetryError); len(r) > maxLiveRetryErrorRunes {
 			t.Fatalf("retry error %d runes > cap", len(r))
 		}
 		if out.At == "" {
@@ -132,7 +131,7 @@ func TestSanitizeLiveAllNegativeCountersDropped(t *testing.T) {
 		RetryAttempt: -3,
 		RetryMax:     -3,
 	}
-	if got := runtimereg.SanitizeLive(live, time.Unix(1_700_000_000, 0).UTC()); got != nil {
+	if got := SanitizeLive(live, time.Unix(1_700_000_000, 0).UTC()); got != nil {
 		t.Fatalf("all-negative live sanitized to %+v, want nil", got)
 	}
 }
@@ -143,7 +142,7 @@ func TestSanitizeLiveAllNegativeCountersDropped(t *testing.T) {
 func TestRapidTokenOneShotFence(t *testing.T) {
 	rapid.Check(t, func(t *rapid.T) {
 		base := time.Unix(1_700_000_000, 0)
-		tokens := map[string]*runtimereg.PendingToken[string]{}
+		tokens := map[string]*PendingToken[string]{}
 		now := base
 		host := "h1"
 		// A reference model of token state.
@@ -161,7 +160,7 @@ func TestRapidTokenOneShotFence(t *testing.T) {
 				tok := rapid.StringMatching(`tk-[a-z0-9]{4}`).Draw(t, "tok")
 				sid := rapid.SampledFrom([]string{"s1", "s2", ""}).Draw(t, "sid")
 				ttl := time.Duration(rapid.IntRange(1, 20).Draw(t, "ttl")) * time.Second
-				rec := runtimereg.NewToken(host, tok, "inbox", "l", "/c", "", nil, "", sid, false, 0, now, ttl)
+				rec := NewToken(host, tok, "inbox", "l", "/c", "", nil, "", sid, false, 0, now, ttl)
 				tokens[tok] = rec
 				live[tok] = model{host: host, origin: "inbox", session: sid, exp: now.Add(ttl)}
 			case 1: // consume correct
@@ -177,7 +176,7 @@ func TestRapidTokenOneShotFence(t *testing.T) {
 				if session == "" {
 					session = "s1"
 				}
-				rec, err := runtimereg.ConsumeOrigin(tokens, host, tok, "inbox", session, now)
+				rec, err := ConsumeOrigin(tokens, host, tok, "inbox", session, now)
 				if expired {
 					if err == nil {
 						t.Fatalf("expected expiry rejection for tok=%s model=%+v now=%v", tok, m, now)
@@ -188,13 +187,13 @@ func TestRapidTokenOneShotFence(t *testing.T) {
 				if err != nil {
 					t.Fatalf("unexpected consume error: %v", err)
 				}
-				if rec.Consumed() != true {
+				if !rec.consumed {
 					t.Fatal("consumed flag not set")
 				}
 				m.consumed = true
 				live[tok] = m
 				// second consume must fail (one-shot)
-				if _, err := runtimereg.ConsumeOrigin(tokens, host, tok, "inbox", session, now); err == nil {
+				if _, err := ConsumeOrigin(tokens, host, tok, "inbox", session, now); err == nil {
 					t.Fatal("second consume succeeded")
 				}
 				delete(live, tok)
@@ -204,8 +203,8 @@ func TestRapidTokenOneShotFence(t *testing.T) {
 				}
 				tok := rapid.SampledFrom(keys(tokens)).Draw(t, "tok")
 				rec := tokens[tok]
-				if runtimereg.RecordAttested(rec, "s1") {
-					id, ok := runtimereg.AttestedSession(rec)
+				if RecordAttested(rec, "s1") {
+					id, ok := AttestedSession(rec)
 					_ = id
 					if ok {
 						t.Fatal("attested before consume must not report ok")
@@ -217,20 +216,20 @@ func TestRapidTokenOneShotFence(t *testing.T) {
 				}
 				tok := rapid.SampledFrom(keys(tokens)).Draw(t, "tok")
 				rec := tokens[tok]
-				runtimereg.Abort(tokens, rec)
+				Abort(tokens, rec)
 				if _, ok := tokens[tok]; ok {
 					t.Fatal("abort did not remove token")
 				}
 				delete(live, tok)
 			case 4: // prune
-				runtimereg.PruneExpired(tokens, now)
+				pruneExpired(tokens, now)
 				for tok, m := range live {
 					if !now.Before(m.exp) {
 						delete(live, tok)
 					}
 				}
 			}
-			if len(tokens) > runtimereg.MaxPendingStarts {
+			if len(tokens) > maxPendingStarts {
 				t.Fatalf("token cap exceeded: %d", len(tokens))
 			}
 		}
@@ -249,7 +248,7 @@ func TestRapidSameKindInsteadAndMerge(t *testing.T) {
 			Effort:   effort,
 			Model:    rapid.StringMatching(`[a-z0-9./-]{0,260}`).Draw(t, "model"),
 		}
-		out := runtimereg.CleanInstead(in, func(e string) bool { return e == "low" || e == "medium" || e == "high" || e == "ultra" }, 200)
+		out := CleanInstead(in, func(e string) bool { return e == "low" || e == "medium" || e == "high" || e == "ultra" }, 200)
 		if out == nil {
 			if in.Launcher == "" && !validEffort && strings.TrimSpace(in.Model) == "" {
 				return
@@ -275,7 +274,7 @@ func TestRapidSameKindInsteadAndMerge(t *testing.T) {
 			{Name: "fb", Agent: "agy", Source: "paseo"},
 			{Name: "new", Agent: "pi", Source: "pi"},
 		}
-		merged := runtimereg.MergeShellLaunchers(runtime, shell)
+		merged := MergeShellLaunchers(runtime, shell)
 		byName := map[string]proto.Launcher{}
 		for _, l := range merged {
 			byName[l.Name] = l
@@ -296,7 +295,7 @@ func TestRapidSameKindInsteadAndMerge(t *testing.T) {
 	})
 }
 
-// TestRapidAwayRowOfflineInvariant checks AwayRow strips work/control state
+// TestRapidAwayRowOfflineInvariant checks awayRow strips work/control state
 // and always yields an offline, non-starting row.
 func TestRapidAwayRowOfflineInvariant(t *testing.T) {
 	rapid.Check(t, func(t *rapid.T) {
@@ -316,7 +315,7 @@ func TestRapidAwayRowOfflineInvariant(t *testing.T) {
 				EditInPlace: true,
 			},
 		}
-		out := runtimereg.AwayRow(s)
+		out := awayRow(s)
 		if out.Status != proto.StatusOffline || out.Starting || out.StartError != "" {
 			t.Fatalf("away row not quiesced: %+v", out)
 		}

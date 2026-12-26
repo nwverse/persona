@@ -101,6 +101,7 @@ func (s *Service) recordCustodyResolvedLaunch(ctx context.Context, machine, sess
 	}
 	s.fleet.subagents[key] = cur
 	s.fleet.subagentsMu.Unlock()
+	s.larkModule().AskSessionVerified(machine, []string{session})
 	raw, err := json.Marshal(r)
 	if meta.ParentSession == "" || err != nil {
 		return

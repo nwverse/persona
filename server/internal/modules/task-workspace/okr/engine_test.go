@@ -29,10 +29,11 @@ func testSpec() MetricSpec {
 
 func testSeries() MetricSeries {
 	return MetricSeries{
-		ID:             "series-a",
-		MetricID:       "metric-lines",
-		EnvFingerprint: "env-a",
-		Role:           SeriesPrimary,
+		ID:              "series-a",
+		MetricID:        "metric-lines",
+		EnvFingerprint:  "env-a",
+		Role:            SeriesPrimary,
+		ExpectedCadence: 24 * time.Hour,
 	}
 }
 
@@ -88,6 +89,14 @@ func requireFloat(t *testing.T, name string, got, want float64) {
 	}
 }
 
+func requireFloatPtr(t *testing.T, name string, got *float64, want float64) {
+	t.Helper()
+	if got == nil {
+		t.Fatalf("%s = nil, want %v", name, want)
+	}
+	requireFloat(t, name, *got, want)
+}
+
 func requireEntryState(t *testing.T, entry AttributionEntry, want AttributionState) {
 	t.Helper()
 	if entry.State != want {
@@ -110,8 +119,8 @@ func TestReconcileConservesAndSeparatesProgressFromChangeRate(t *testing.T) {
 	requireEntryState(t, result.Entries[0], StateVerifiedSelf)
 	requireFloat(t, "delta", result.Entries[0].Delta, -10)
 	requireFloat(t, "baseline", result.Baseline, 100)
-	requireFloat(t, "current", result.Current, 90)
-	requireFloat(t, "net", result.NetChange, -10)
+	requireFloatPtr(t, "current", result.Current, 90)
+	requireFloatPtr(t, "net", result.NetChange, -10)
 	requireFloat(t, "self", result.VerifiedSelf, -10)
 	requireFloat(t, "external", result.VerifiedExternal, 0)
 	requireFloat(t, "unverified", result.Unverified, 0)
@@ -163,7 +172,7 @@ func TestBranchReferenceMismatchCannotManufactureExternalRegression(t *testing.T
 	requireFloat(t, "self", result.VerifiedSelf, -20)
 	requireFloat(t, "external", result.VerifiedExternal, 0)
 	requireFloat(t, "unverified", result.Unverified, 10)
-	requireFloat(t, "net", result.NetChange, -10)
+	requireFloatPtr(t, "net", result.NetChange, -10)
 	if result.AttributionStatus != AttributionUnverified {
 		t.Fatalf("attribution = %q, want unverified", result.AttributionStatus)
 	}
@@ -440,7 +449,7 @@ func TestEnvironmentFingerprintIsolation(t *testing.T) {
 	other.SeriesID = "series-b"
 
 	result := reconcileOrFail(t, spec, testSeries(), []Observation{baseline, current, other}, nil)
-	requireFloat(t, "current", result.Current, 140)
+	requireFloatPtr(t, "current", result.Current, 140)
 	requireFloat(t, "unverified", result.Unverified, 40)
 	if len(result.Isolated) != 1 || len(result.Isolated[0].ObservationIDs) != 1 || result.Isolated[0].ObservationIDs[0] != "other-env" {
 		t.Fatalf("isolated groups = %+v, want other-env alone", result.Isolated)
@@ -573,8 +582,8 @@ func TestRatioDefinitionMigrationDoesNotBecomeFakeRegression(t *testing.T) {
 			if len(result.Entries) != 0 {
 				t.Fatalf("entries across a definition change = %d, want 0", len(result.Entries))
 			}
-			requireFloat(t, "current trusted", result.Current, 0.10)
-			requireFloat(t, "net", result.NetChange, 0)
+			requireFloatPtr(t, "current trusted", result.Current, 0.10)
+			requireFloatPtr(t, "net", result.NetChange, 0)
 			if result.MeasurementTrust != MeasurementDefinitionChanged {
 				t.Fatalf("measurement trust = %q, want definition changed", result.MeasurementTrust)
 			}
@@ -598,7 +607,7 @@ func TestRatioDefinitionMigrationDoesNotBecomeFakeRegression(t *testing.T) {
 		if len(result.Entries) != 1 {
 			t.Fatalf("entries = %d, want 1", len(result.Entries))
 		}
-		requireFloat(t, "current", result.Current, 0.12)
+		requireFloatPtr(t, "current", result.Current, 0.12)
 	})
 }
 
@@ -646,8 +655,25 @@ func TestTargetSpecialCases(t *testing.T) {
 		if result.MeasurementTrust != MeasurementMissing {
 			t.Fatalf("measurement = %q, want missing", result.MeasurementTrust)
 		}
+		if result.Current != nil || result.NetChange != nil {
+			t.Fatalf("current/net must be nil without measurement: %v / %v", result.Current, result.NetChange)
+		}
 		if result.ProgressRatio != nil || result.ChangeRate != nil {
 			t.Fatalf("ratios must be unavailable without a baseline")
+		}
+	})
+
+	t.Run("missing baseline with only untrusted observation does not panic", func(t *testing.T) {
+		spec := testSpec()
+		spec.Baseline = nil
+		suspect := testObservation("suspect-1", 1, 100)
+		suspect.Quality = QualitySuspect
+		result := reconcileOrFail(t, spec, testSeries(), []Observation{suspect}, nil)
+		if result.Current != nil || result.NetChange != nil {
+			t.Fatalf("current/net must be nil for suspect-only observation: %v / %v", result.Current, result.NetChange)
+		}
+		if result.MeasurementTrust != MeasurementUntrusted {
+			t.Fatalf("measurement trust = %q, want untrusted", result.MeasurementTrust)
 		}
 	})
 }
@@ -660,8 +686,8 @@ func TestQuantileValuesAreNeverAveraged(t *testing.T) {
 		testObservation("p95-2", 120, 101),
 		testObservation("p95-3", 140, 102),
 	}, nil)
-	requireFloat(t, "current p95", result.Current, 140)
-	if result.Current == 120 {
+	requireFloatPtr(t, "current p95", result.Current, 140)
+	if result.Current != nil && *result.Current == 120 {
 		t.Fatalf("current value is the arithmetic mean of three P95 results; do not average quantiles")
 	}
 	if len(result.Entries) != 2 {
@@ -716,6 +742,11 @@ func TestDefinitionValidation(t *testing.T) {
 	series := testSeries()
 	if err := series.Validate(); err != nil {
 		t.Fatalf("valid series: %v", err)
+	}
+	missingCadence := series
+	missingCadence.ExpectedCadence = 0
+	if err := missingCadence.Validate(); err == nil || !strings.Contains(err.Error(), "expected cadence") {
+		t.Fatalf("zero expected_cadence validation error = %v, want positive cadence requirement", err)
 	}
 	series.StaleAfter = -time.Second
 	if err := series.Validate(); err == nil || !strings.Contains(err.Error(), "stale after") {

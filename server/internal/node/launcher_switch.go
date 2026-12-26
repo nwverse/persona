@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -499,7 +500,7 @@ func (n *Node) launcherClaudeDir(ctx context.Context, launcher string) (string, 
 func (n *Node) switchModel(launcher, cwd, dir string, dirKnown bool) (string, bool) {
 	if l, managed := n.managedLauncher(launcher); managed {
 		env := providerEnv(l, "", "", false)
-		for _, k := range claudeModelVars {
+		for _, k := range nodeassistant.ClaudeModelVars() {
 			if env[k] != "" {
 				return "", true
 			}

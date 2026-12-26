@@ -32,6 +32,9 @@ const herdrSeenLabel = "herdr.seen"
 // hcAppTerminalEnv is the terminal identity the Herdr app gives the shells it opens (its viewer is Ghostty's).
 var hcAppTerminalEnv = map[string]string{"TERM": "xterm-256color", "COLORTERM": "truecolor", "TERM_PROGRAM": "ghostty"}
 
+// AppTerminalEnv returns a fresh copy of the terminal identity the Herdr app gives its shells.
+func AppTerminalEnv() map[string]string { return maps.Clone(hcAppTerminalEnv) }
+
 // ShellEnv is what a new terminal's shell gets: hcAppTerminalEnv, with env ("KEY=VALUE", what a start's tab is opened
 // with: host.EnvLauncher) added. terminal.run takes env on every herdr-core, so nothing is probed; the app's own
 // variables are never replaced.

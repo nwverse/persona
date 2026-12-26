@@ -421,6 +421,7 @@ func (c *Component) zshrcLaunchersRead(ctx context.Context, refresh bool, only .
 		if states == nil {
 			states = map[string]LauncherSync{}
 		}
+		before := maps.Clone(seen) // also what an older version kept: a launcher back since then may be missing now
 		for _, d := range devices {
 			state, asked := updates[d.ID]
 			if !asked {
@@ -440,6 +441,7 @@ func (c *Component) zshrcLaunchersRead(ctx context.Context, refresh bool, only .
 		if store != nil && loaded && len(synced) > 0 {
 			_ = store.PutSetting(ctx, LaunchersZshrcKey, seen)
 			_ = store.PutSetting(ctx, launchersMetaKey, meta)
+			c.forgetRemoved(ctx, before, seen)
 		}
 		st.ZshrcMu.Lock()
 		if loaded {

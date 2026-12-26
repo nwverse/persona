@@ -25,7 +25,7 @@ type modelProbeResult struct {
 // launcherModelCheck verifies argument forwarding without contacting a model API.
 // A fixed --model flag must not silently win over the user's purpose-specific choice.
 func (n *Node) launcherModelCheck(ctx context.Context, name, model string) (string, error) {
-	if err := (modelExecution{Model: model}).check(name); err != nil {
+	if err := (modelswitch.Execution{Model: model}).Check(name); err != nil {
 		return "", err
 	}
 	if proto.IsExternalLauncher(name) {
@@ -64,7 +64,7 @@ func (n *Node) launcherModelCheck(ctx context.Context, name, model string) (stri
 		return "", fmt.Errorf("launcher %q probe did not answer; refusing to start a session: %w", name, err)
 	}
 	agent := probe.Agent
-	err = forwardedModel(probe, model)
+	err = modelswitch.ForwardedModel(probe.Agent, probe.Args, model)
 	modelProbeCache.Lock()
 	if len(modelProbeCache.results) > 256 {
 		modelProbeCache.results = map[string]modelProbeResult{}

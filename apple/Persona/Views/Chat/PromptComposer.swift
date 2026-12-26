@@ -758,10 +758,10 @@ private struct PromptComposerPasteHost<Content: View>: View {
     var pasteText: (String) -> Void
     var pasteImage: ((UIImage) -> Void)?
     @ViewBuilder var content: (String) -> Content
-    @State private var board = PasteboardImages.shared
 
     private var offersPaste: Bool {
-        ComposerPastePlaceholder.activeOffer(focused: focused, offer: board.offer, supportsImage: pasteImage != nil) != nil
+        ComposerPastePlaceholder.activeOffer(focused: focused, offer: PasteboardImages.shared.offer,
+                                             supportsImage: pasteImage != nil) != nil
     }
 
     var body: some View {

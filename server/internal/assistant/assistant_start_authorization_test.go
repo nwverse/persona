@@ -158,6 +158,7 @@ func TestTaskConversationFeishuFailureKeepsTheOriginalTask(t *testing.T) {
 
 func TestTaskConversationRetainsPrivateOriginAndRedactsEveryReminderCopy(t *testing.T) {
 	e := newTodoEnv(t, nil)
+	newClaimedHealthExt(e.s)
 	setSettings(t, e.s, func(v *Settings) { v.Main = "conv1" })
 	session, err := e.s.Start(t.Context(), StartParams{Task: true, Space: SpaceHealth, Text: "PRIVATE_HEALTH_REQUEST", MachineID: "server"})
 	if err != nil {
@@ -207,6 +208,7 @@ func TestTaskConversationRetainsPrivateOriginAndRedactsEveryReminderCopy(t *test
 func TestTaskConversationRespectsContextNone(t *testing.T) {
 	f := newFakeHub().withMachine()
 	e := &todoEnv{t: t, f: f, s: newServiceOnOpts(t, f, nil, Options{Devices: spaceDevs{fleetDevs: newFleetDevs()}})}
+	newClaimedHealthExt(e.s)
 	session, err := e.s.Start(t.Context(), StartParams{Task: true, Space: SpaceHealth, Text: "PRIVATE_TASK_REQUEST", MachineID: "server"})
 	if err != nil {
 		t.Fatal(err)
