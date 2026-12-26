@@ -545,6 +545,8 @@ describe("Web secondary placement projectors (placements = undefined) vs ui-plac
   checkSecondary("core/agents.directory-actions", ({ formFactor, gen, limitProbe }) => {
     const res = projectAgentsDirectory(undefined, formFactor);
     assertTriStateVisibility(gen, res.visibility);
+    expect(AGENTS_DIRECTORY_ENTRY_IDS).toEqual(gen.entries.map((e) => e.id));
+    expect(res.order).toEqual(gen.entries.map((e) => e.id));
     const toolbarSet = new Set([
       "core/agents.directory-terminal-history",
       "core/agents.directory-new-agent",
@@ -1062,25 +1064,9 @@ describe("All-released server resolved vs placements = undefined across all 54 r
   });
 
   checkAllReleased("core/navigation.sidebar-conversation-menu", ({ formFactor, snapshot }) => {
-    const fromResolved = resolveSidebarConversationMenuPlacements(snapshot, formFactor);
-    const fromUndef = resolveSidebarConversationMenuPlacements(undefined, formFactor);
-    expect({
-      showNewSegment: fromResolved.showNewSegment,
-      showProject: fromResolved.showProject,
-      isDefault: fromResolved.isDefault,
-      visibility: fromResolved.visibility,
-      order: fromResolved.order,
-      pinned: fromResolved.pinned,
-      more: fromResolved.more,
-    }).toEqual({
-      showNewSegment: fromUndef.showNewSegment,
-      showProject: fromUndef.showProject,
-      isDefault: fromUndef.isDefault,
-      visibility: fromUndef.visibility,
-      order: fromUndef.order,
-      pinned: fromUndef.pinned,
-      more: fromUndef.more,
-    });
+    expect(resolveSidebarConversationMenuPlacements(snapshot, formFactor)).toEqual(
+      resolveSidebarConversationMenuPlacements(undefined, formFactor),
+    );
   });
 
   checkAllReleased("core/navigation.sidebar-hover-card", ({ formFactor, snapshot }) => {
@@ -1387,25 +1373,9 @@ describe("Fresh-install real default response (UpgradeBaseline) with resolved vs
   });
 
   checkFreshInstall("core/navigation.sidebar-conversation-menu", ({ formFactor, withResolved, withoutResolved }) => {
-    const a = resolveSidebarConversationMenuPlacements(withResolved, formFactor);
-    const b = resolveSidebarConversationMenuPlacements(withoutResolved, formFactor);
-    expect({
-      showNewSegment: a.showNewSegment,
-      showProject: a.showProject,
-      isDefault: a.isDefault,
-      visibility: a.visibility,
-      order: a.order,
-      pinned: a.pinned,
-      more: a.more,
-    }).toEqual({
-      showNewSegment: b.showNewSegment,
-      showProject: b.showProject,
-      isDefault: b.isDefault,
-      visibility: b.visibility,
-      order: b.order,
-      pinned: b.pinned,
-      more: b.more,
-    });
+    expect(resolveSidebarConversationMenuPlacements(withResolved, formFactor)).toEqual(
+      resolveSidebarConversationMenuPlacements(withoutResolved, formFactor),
+    );
   });
 
   checkFreshInstall("core/navigation.sidebar-hover-card", ({ formFactor, withResolved, withoutResolved }) => {
@@ -2241,7 +2211,13 @@ describe("Differential parity (fixed-seed random edits, released + recommended o
     "agents.directory-actions: full/partial recommended baseline, limits 0..11, pre-change user-visible stability, and seeded differential parity ($scope)",
     ({ scope, formFactor }) => {
       const defaults = formFactor === "compact" ? AGENTS_DIRECTORY_COMPACT_DEFAULTS : AGENTS_DIRECTORY_DEFAULTS;
-      const recommendedOrder = [...AGENTS_DIRECTORY_ENTRY_IDS];
+      // Catalog recommended order puts new-agent/new-terminal/shell ahead of terminal-history (unlike released order).
+      const nonHistory = AGENTS_DIRECTORY_ENTRY_IDS.filter((id) => id !== AGENTS_DIR_TERMINAL_HISTORY);
+      const recommendedOrder: readonly (typeof AGENTS_DIRECTORY_ENTRY_IDS)[number][] = [
+        ...nonHistory.slice(0, 8),
+        AGENTS_DIR_TERMINAL_HISTORY,
+        ...nonHistory.slice(8),
+      ];
       const expectedDefaultToolbar = formFactor === "compact"
         ? [AGENTS_DIR_TERMINAL_HISTORY]
         : [AGENTS_DIR_TERMINAL_HISTORY, AGENTS_DIR_NEW_AGENT];
