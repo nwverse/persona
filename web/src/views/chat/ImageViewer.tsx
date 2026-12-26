@@ -12,9 +12,7 @@ import { addQuote, getQuotes, sendDraft, type DraftImage } from "../../lib/draft
 import { safeWebURL } from "../../lib/format";
 import { isSameOriginBlobURL, MEDIA_CTRL_CHARS, safeApiPath } from "../../lib/safe-media-url";
 import type { EditedImage } from "../../lib/image-edit";
-import { clampView, doubleTapView, fingers, fitRect, IDENTITY, isZoomed, panView, zoomAt, type Point, type Rect, type Size, type View } from "../../lib/image-zoom";
 import type { Item } from "../../lib/types";
-import { listenZoomGestures } from "../../lib/zoom-gestures";
 import { cx, EASE, Spinner, toast } from "../../ui/atoms";
 import { Icon, type IconName } from "../../ui/icons";
 import { NARROW, useMedia } from "../../ui/media-query";
@@ -23,6 +21,8 @@ import { lazyPage } from "../../lib/lazy-page";
 import type { QuoteComment } from "../../lib/comments";
 import type { CommentBarAnchor } from "./CommentBar";
 import { CommentBarOverlay } from "./CommentBarOverlay";
+import { clampView, doubleTapView, fingers, fitRect, IDENTITY, isZoomed, panView, zoomAt, type Point, type Rect, type Size, type View } from "../../lib/image-zoom";
+import { listenZoomGestures } from "../../lib/zoom-gestures";
 import { useChatActions } from "./chat-actions";
 import { t } from "../../i18n";
 
