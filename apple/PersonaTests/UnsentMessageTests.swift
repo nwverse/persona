@@ -121,8 +121,8 @@ struct UnsentMessageTests {
         #expect(next.chat(key).pending.map(\.state) == [.sent])
     }
 
-    /// How a message comes to wait: written offline, handed over offline from the Inbox, handed over while an effort change is
-    /// under way (it never gets as far as a request), deleted and brought back.
+    /// How a message comes to wait: written offline, handed over from the Inbox (written before its request, as before), handed
+    /// over while an effort change is under way (it never gets as far as a request), deleted and brought back.
     enum Waits: CaseIterable { case written, handedOver, heldForEffort, broughtBack }
 
     /// Killed the moment after, before a save that waits for more changes would run: the next launch has the message and sends
@@ -160,7 +160,7 @@ struct UnsentMessageTests {
 
     /// Connected, or in the moments after the connection dropped, a message leaves at once, but its request starts in a later
     /// turn of the main thread, after the screen was drawn anew. It is on its way to the disk before this one ends.
-    @Test func oneThatLeavesAtOnceIsOnItsWayToTheDiskInTheSameTurn() throws {
+    @Test func oneThatLeavesAtOnceIsOnItsWayToTheDiskInTheSameTurn() async throws {
         let hub = hub(Transcript()), model = AppModel(stateFolder: folder), socket = SyncSocket()
         model.forgetRestoredForTests()
         model.linkHooksForTests = (transport: try #require(hub.client.transport), socket: { socket })
@@ -170,15 +170,17 @@ struct UnsentMessageTests {
         socket.deliver?(Data(#"{"type":"hello","features":[]}"#.utf8))
         try #require(model.socket(key.group)?.takesWrites == true)
 
+        let folder = folder, then = folder.appendingPathExtension("then")
         #expect(model.sendNow(key, text: "继续"))
-        let written = DispatchSemaphore(value: 0)
-        CacheWrites.enqueue { written.signal() }
-        written.wait() // the main thread has not moved on, as while it draws
+        CacheWrites.enqueue { try? FileManager.default.copyItem(at: folder, to: then) } // the disk with what Send itself handed over, and no more
+        await CacheWrites.drain()
 
-        let next = try app(hub)
-        defer { finish(model, next) }
+        let next = AppModel(stateFolder: then)
+        next.forgetRestoredForTests()
+        defer { finish(model, next); try? FileManager.default.removeItem(at: then) }
         next.restoreOutbox()
         #expect(next.chat(key).pending.map(\.text) == ["继续"], "killed while the screen was being drawn, the app lost the message")
+        #expect(next.chat(key).pending.first?.dispatched == false, "no request had left: it goes by itself")
     }
 
     /// The chat is open: its backlog comes before the outbox goes (`ConnectionStatus.onCaughtUp`).
