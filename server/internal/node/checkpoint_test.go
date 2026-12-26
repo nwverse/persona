@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/workspace/gitops"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -855,11 +856,11 @@ func TestCheckpointLargeWorkingBlobIsCompared(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want, ok := checkpointBlob(context.Background(), r.dir, base, "big.bin")
+	want, ok := gitops.CheckpointBlob(context.Background(), r.dir, base, "big.bin")
 	if !ok {
 		t.Fatal("base blob not found")
 	}
-	got, err := workingBlob(context.Background(), r.dir, "big.bin", st)
+	got, err := gitops.WorkingBlob(context.Background(), r.dir, "big.bin", st)
 	if err != nil {
 		t.Fatal(err)
 	}

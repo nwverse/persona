@@ -2031,9 +2031,7 @@ struct ChatView: View {
             CollaborationRoleLine(collaboration: collaboration, parent: shownKey, pinKey: line.id)
         case .row(let r):
             if let activity = line.supervisionActivity {
-                SupervisionActivityCard(activity: activity, parent: shownKey, pinKey: "source-" + line.id)
-                    .messageActionBar(id: activity.item.id, text: activity.rawText, isUser: false, date: activity.item.ts,
-                                      from: MessageSource(kind: "supervision").displayLabel, starItem: activity.item)
+                SupervisionActivityMessage(activity: activity, parent: shownKey, pinKey: "source-" + line.id)
             } else if r.errorCandidate != nil, let card = turnErrorCard(line, raw: r.errorCandidate?.text) {
                 card
             } else if minimalReplies, r.isAnswer {
@@ -7207,16 +7205,7 @@ struct ChatView: View {
             withAnimation(Theme.Motion.reduced ? nil : Theme.Motion.state) { model.composerContexts[key] = quotes }
             model.composerFocus = key // ready to type the reply, as in Telegram
         }
-        // A message that led with comments puts them back over the box as cards, the words in it (iOS; the web does the same).
-        let putIntoComposer: (String) -> Void = { [model, key] text in
-            if let split = MessageComments.inBubble(text) {
-                model.composerComments[key] = split.comments
-                model.drafts[key] = [split.quote.map { $0.components(separatedBy: "\n").map { "> " + $0 }.joined(separator: "\n") }, split.rest]
-                    .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n\n")
-            } else {
-                model.drafts[key] = text
-            }
-        }
+        let putIntoComposer: (String) -> Void = { [model, key] in model.putIntoComposer(key, $0) }
         menu.edit = putIntoComposer
         menu.viewingHistory = { [editBranches, model, key] in editBranches.viewingHistory || model.latest(key)?.unlisted == true }
         let eligibility: (Item, [Item], ChatStore) -> RewindEditEligibility = { [model, key] item, items, chatStore in
@@ -7491,7 +7480,8 @@ struct ChatView: View {
         let drafts = pickedDrafts(questions: pick.include)
         guard !drafts.isEmpty else { return }
         menu.forwarding = ForwardDraft(pieces: drafts.flatMap(\.pieces), loadImage: drafts[0].loadImage,
-                                       share: drafts.count == 1 ? drafts[0].share : nil)
+                                       // A picked row has only the start of a message the page cut: no card of that.
+                                       share: drafts.count == 1 && drafts[0].pieces.allSatisfy { $0.full == nil } ? drafts[0].share : nil)
     }
 
     /// Copy (#9468): the picked messages (and their questions) as text, each its whole, who wrote it over it; then

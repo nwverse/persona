@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strconv"
@@ -149,6 +150,44 @@ type proc struct {
 	ppid int
 	tty  string
 	cmd  string
+}
+
+// procChildren is each process's children, in pid order.
+func procChildren(procs map[int]proc) map[int][]int {
+	children := map[int][]int{}
+	for pid, p := range procs {
+		if p.ppid > 0 && p.ppid != pid {
+			children[p.ppid] = append(children[p.ppid], pid)
+		}
+	}
+	for _, c := range children {
+		slices.Sort(c)
+	}
+	return children
+}
+
+// agentBelow is the nearest supported agent process below pid, breadth first; 0 when there is none.
+// It never descends through a nested classic herdr client.
+func agentBelow(procs map[int]proc, children map[int][]int, pid int) int {
+	seen := map[int]bool{pid: true}
+	queue := slices.Clone(children[pid])
+	for len(queue) > 0 {
+		p := queue[0]
+		queue = queue[1:]
+		if seen[p] {
+			continue
+		}
+		seen[p] = true
+		cmd := procs[p].cmd
+		if strings.EqualFold(strings.TrimSuffix(filepath.Base(cmd), ".exe"), "herdr") {
+			continue
+		}
+		if host.AgentProgram(cmd) != "" || host.ClaudeVersionName(cmd) {
+			return p
+		}
+		queue = append(queue, children[p]...)
+	}
+	return 0
 }
 
 // kickPorts asks for a scan soon (a transcript grew: a tool call may have started a server).

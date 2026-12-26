@@ -77,12 +77,23 @@ final class MessageMenu {
     private(set) var rewindKey: SessionKey?
     private(set) var offersRewind = true
 
-    /// What the chat shows now. A rewind asked about for another conversation closes.
+    /// What the chat shows now. A rewind asked about for another conversation closes, and so does a message lifted there:
+    /// its bar would act on this one.
     func shows(_ key: SessionKey, viewing: Subagent?, readOnly: Bool) {
         let target = viewing == nil && !readOnly ? key : nil
         if target != rewindKey { (rewindPoint, rewinding) = (nil, nil) }
+        let shown = [key.group, key.machineID, key.sessionID, viewing?.id ?? ""]
+        if shown != self.shown {
+            stopReading() // what waited for the rest of a message was asked for in the last one
+            more = nil
+            close()
+        }
+        self.shown = shown
         (rewindKey, offersRewind) = (target, target != nil)
     }
+
+    /// Branch, for after a sheet about `key` has gone: the chat may show another conversation by then, whose `fork` it is.
+    func branching(from key: SessionKey) -> ((String) -> Void)? { rewindKey == key ? fork : nil }
 
     func askRewind(to id: String) { rewindPoint = rewindKey.map { RewindStart(key: $0, id: id) } }
     /// The message of yours whose Rewind was tapped: the chat asks what to restore (a dialog of the page, like `more`).
@@ -101,6 +112,11 @@ final class MessageMenu {
     /// A message row's coordinate space (`messageActionBar`): the press is reported in it, where the bar is placed, not
     /// in the pressed bubble's, which sits at the right of the row for your own messages (#501).
     static let row = "message-menu-row"
+    @ObservationIgnored private var shown: [String] = []
+    /// A shortcut's or a swipe's read of a cut message, with nothing lifted.
+    @ObservationIgnored private var reading: Task<Void, Never>?
+    /// What was tapped in a lifted message's bar before the rest of the message was read; the last tap counts.
+    @ObservationIgnored private var waiting: ((MessageBarInfo) -> Void)?
     @ObservationIgnored private var pressing = false
     @ObservationIgnored private var pressEnded = Date.distantPast
     #if os(iOS)
@@ -123,9 +139,15 @@ final class MessageMenu {
     }
 
     private func confirmCopy() {
+        stopReading()
         Haptics.success()
         #if os(iOS)
-        let toast = Toast(String(localized: "Copied to clipboard"), style: .success, duration: .milliseconds(1_200))
+        say(Toast(String(localized: "Copied to clipboard"), style: .success, duration: .milliseconds(1_200)))
+        #endif
+    }
+
+    #if os(iOS)
+    private func say(_ toast: Toast) {
         copyToastTask?.cancel()
         copyToast = toast
         AccessibilityNotification.Announcement(toast.message).post()
@@ -134,10 +156,8 @@ final class MessageMenu {
             guard !Task.isCancelled else { return }
             self?.clearCopyToast()
         }
-        #endif
     }
 
-    #if os(iOS)
     func clearCopyToast() {
         copyToastTask?.cancel()
         copyToastTask = nil
@@ -182,6 +202,7 @@ final class MessageMenu {
 
     func close() {
         selectAfterLift = nil
+        waiting = nil
         if selected != nil || lift != nil || inPlace != nil || link != nil {
             withAnimation(Theme.Motion.conceal) {
                 selected = nil
@@ -196,9 +217,78 @@ final class MessageMenu {
     /// message drawn in parts stays as it is, its parts near the screen laid out (#5291): the text view over them holds
     /// all of its words.
     func selectInPlace(at point: CGPoint?) {
-        guard lift != nil else { return }
+        guard let lift else { return }
+        // All of them then: the words move as the rest comes in.
+        guard lift.bar.rest == nil else { return readLift { [weak self] _ in self?.selectInPlace(at: nil) } }
         Haptics.tap()
         withAnimation(Theme.Motion.state) { inPlace = InPlaceSelect(at: point) }
+    }
+
+    /// Runs `act` with all of a message's words, never with the start of one the page cut: at once, or once the rest is
+    /// read. Until then the lifted message's bar says so, or a toast where nothing is lifted, and why when it can't be.
+    /// Only the last thing asked for runs.
+    func withWhole(_ bar: MessageBarInfo, then act: @escaping (MessageBarInfo) -> Void) {
+        stopReading()
+        guard let rest = bar.rest else { return act(bar) }
+        if lift?.bar.id == bar.id { return readLift(then: act) }
+        #if os(iOS)
+        say(Toast(String(localized: "Loading the whole message…"), duration: .seconds(60)))
+        #endif
+        reading = Task { [weak self] in
+            let result: Result<String, Error>
+            do { result = .success(try await rest.read()) } catch { result = .failure(error) }
+            guard !Task.isCancelled, let self else { return }
+            reading = nil
+            #if os(iOS)
+            clearCopyToast()
+            #endif
+            switch result {
+            case .success(let raw): act(bar.whole(raw))
+            case .failure(let error):
+                Haptics.error()
+                #if os(iOS)
+                say(Toast(String(localized: "Couldn't load the whole message: \(MessageRest.failure(error))"), style: .error))
+                #endif
+            }
+        }
+    }
+
+    /// Reads the rest of the lifted message, and again after a failure; then runs what was tapped meanwhile.
+    func readLift(then act: ((MessageBarInfo) -> Void)? = nil) {
+        guard let id = lift?.id, let rest = lift?.bar.rest else { return }
+        if let act { waiting = act }
+        guard lift?.reading != .reading else { return }
+        lift?.reading = .reading
+        Task { [weak self] in
+            do {
+                let raw = try await rest.read()
+                guard let self, lift?.id == id, let bar = lift?.bar.whole(raw) else { return }
+                withAnimation(Theme.Motion.state) {
+                    lift?.bar = bar
+                    lift?.reading = .read(raw)
+                }
+                let act = waiting
+                waiting = nil
+                act?(bar)
+            } catch {
+                guard let self, lift?.id == id else { return }
+                waiting = nil
+                let why = MessageRest.failure(error)
+                lift?.reading = .failed(why)
+                AccessibilityNotification.Announcement(why).post()
+            }
+        }
+    }
+
+    /// Something else was asked for: what waits for the rest of a message does not run any more.
+    func stopReading() {
+        waiting = nil
+        guard let reading else { return }
+        reading.cancel()
+        self.reading = nil
+        #if os(iOS)
+        clearCopyToast()
+        #endif
     }
 
     /// Back to the lifted message with its bar.
@@ -411,9 +501,9 @@ extension View {
     /// delete: one only on this phone ends in Delete (#4626), on the bar and in the plain context menu alike.
     func messageActionBar(id: String, text: String, isUser: Bool, date: Date? = nil, pending: Bool = false, from: String? = nil,
                           delete: MessageBarDelete? = nil, starItem: Item? = nil, showsStar: Bool = true,
-                          showsShortcuts: Bool = true) -> some View {
+                          showsShortcuts: Bool = true, rest: MessageRest? = nil) -> some View {
         let bar = MessageBarInfo(id: id, text: text, isUser: isUser, date: date, pending: pending, from: from,
-                                 delete: delete, starItem: starItem, showsShortcuts: showsShortcuts)
+                                 delete: delete, starItem: starItem, showsShortcuts: showsShortcuts, rest: rest)
         return modifier(MessageActionBarHost(bar: bar, showsStar: showsStar))
     }
 }
@@ -471,6 +561,7 @@ private struct MessageLongPress<P: View>: ViewModifier {
 
     private func lift(_ menu: MessageMenu) {
         guard let bar else { return }
+        menu.stopReading()
         let f = place.frames
         let press = CGPoint(x: menu.anchor.x - f.row.minX, y: menu.anchor.y - f.row.minY)
         // Drawn over the page, outside the chat, in the environment it had in the chat (`MessageLift.environment`).
@@ -490,6 +581,7 @@ private struct MessageLongPress<P: View>: ViewModifier {
             menu.lift = MessageLift(bar: bar, frame: f.global, press: press, preview: AnyView(shown), card: card,
                                     offer: offer, environment: place.environment, part: part)
         }
+        menu.readLift()
         if menu.selectAfterLift == id {
             menu.selectAfterLift = nil
             menu.selectInPlace(at: nil)
@@ -610,7 +702,7 @@ private struct MessageActionBarHost: ViewModifier {
                     }
                 }
                 .gesture(LeftDrag(moved: moved, ended: ended))
-                .accessibilityAction(named: "Quote") { menu.quote?(menu.textWithPages(bar.text, for: bar), bar.id, bar.isUser, nil) }
+                .accessibilityAction(named: "Quote") { quote(menu) }
         } else {
             content
         }
@@ -630,9 +722,13 @@ private struct MessageActionBarHost: ViewModifier {
     }
 
     private func ended(_ x: CGFloat) {
-        if armed, let menu { menu.quote?(menu.textWithPages(bar.text, for: bar), bar.id, bar.isUser, nil) }
+        if armed, let menu { quote(menu) }
         armed = false
         withAnimation(reduceMotion ? nil : Theme.Motion.springBack) { drag = 0 }
+    }
+
+    private func quote(_ menu: MessageMenu) {
+        menu.withWhole(bar) { menu.quote?(menu.textWithPages($0.text, for: $0), $0.id, $0.isUser, nil) }
     }
 }
 
@@ -650,6 +746,8 @@ struct MessageActionBar: View {
     let actions: [Action]
     let starredAction: StarredMenuAction?
     let selects: Bool
+    /// The rest of the message is on its way, or could not be read.
+    var reading: MessageLift.Reading? = nil
 
     static let height: CGFloat = 62
     static let item: CGFloat = 58
@@ -728,8 +826,8 @@ struct MessageActionBar: View {
     }
 
     /// The bar's height, with the Select Messages row when it has one.
-    static func height(selects: Bool, stars: Bool = false, rows: Int = 1) -> CGFloat {
-        CGFloat(rows) * height + CGFloat((selects ? 1 : 0) + (stars ? 1 : 0)) * (selectRow + Theme.Size.hairline)
+    static func height(selects: Bool, stars: Bool = false, reading: Bool = false, rows: Int = 1) -> CGFloat {
+        CGFloat(rows) * height + CGFloat((selects ? 1 : 0) + (stars ? 1 : 0) + (reading ? 1 : 0)) * (selectRow + Theme.Size.hairline)
     }
     /// The Select Messages row's height: a list row's.
     static let selectRow: CGFloat = 44
@@ -859,6 +957,39 @@ struct MessageActionBar: View {
         if shows(.delete), let delete = bar.delete {
             all.append(Action(placement: .delete, title: delete.title, symbol: Theme.Icon.delete, tint: Theme.danger, perform: delete.run))
         }
+        // Only the start of the message is here: what takes its words waits for the rest, dimmed while it is read.
+        if bar.rest != nil {
+            let dimmed = !pinned && menu.lift?.reading == .reading
+            all = all.map { action in
+                var action = action
+                switch action.placement {
+                case .copy, .quote, .forward, .shareImage:
+                    let place = action.placement
+                    action.closes = false
+                    action.dimmed = dimmed
+                    action.perform = {
+                        menu.withWhole(bar) { whole in
+                            actions(for: whole, menu: menu, placement: placement, memoScope: memoScope, pinned: pinned,
+                                    pasteboard: pasteboard)
+                                .first { $0.placement == place }?.perform()
+                            if !pinned { menu.close() }
+                        }
+                    }
+                case .selectText: action.dimmed = dimmed
+                default: break
+                }
+                return action
+            }
+        }
+        // A shortcut tapped while an earlier one still reads its message takes its place, whatever it does.
+        if pinned {
+            all = all.map { action in
+                var action = action
+                let perform = action.perform
+                action.perform = { menu.stopReading(); perform() }
+                return action
+            }
+        }
         if pinned, let placement {
             let byID = Dictionary(uniqueKeysWithValues: all.map { ($0.placement.id, $0) })
             return placement.pinnedDeviceEntries.compactMap { byID[$0] }
@@ -870,6 +1001,10 @@ struct MessageActionBar: View {
 
     var body: some View {
         VStack(spacing: Theme.Space.flush) {
+            if let reading {
+                readingRow(reading)
+                Divider().frame(width: width)
+            }
             ForEach(Array(stride(from: 0, to: actions.count, by: columns)), id: \.self) { start in
                 HStack(spacing: Theme.Space.flush) {
                     ForEach(actions[start..<min(start + columns, actions.count)]) { action($0) }
@@ -903,6 +1038,25 @@ struct MessageActionBar: View {
         }
         .dynamicTypeSize(...Self.barTypeSize)
         .liftBarSurface()
+    }
+
+    /// A message the page cut: the rest is on its way, or why it is not (an action that needs it asks again).
+    @ViewBuilder private func readingRow(_ reading: MessageLift.Reading) -> some View {
+        HStack(spacing: Theme.Space.s) {
+            if case .failed(let why) = reading {
+                Text("Couldn't load the whole message: \(why)").foregroundStyle(Theme.danger).minimumScaleFactor(0.8)
+                    .accessibilityIdentifier("message-rest-failed")
+            } else {
+                ProgressView().controlSize(.small)
+                Text("Loading the whole message…").foregroundStyle(.secondary)
+                    .accessibilityIdentifier("message-rest-loading")
+            }
+            Spacer(minLength: Theme.Space.flush)
+        }
+        .font(Theme.Font.label)
+        .lineLimit(2)
+        .padding(.horizontal, Theme.Space.l)
+        .frame(width: width, height: Self.selectRow)
     }
 
     /// Select Messages (#9468): the chat starts selecting with this message picked. As wide as the actions above it.
