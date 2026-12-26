@@ -14,19 +14,19 @@ import (
 func buildSyntheticExitQuarantineFixture() (*store.State, []Extra) {
 	day := "2026-12-24"
 	st := &store.State{
-		Switches: map[string]bool{entry.K14People: true},
+		Switches: map[string]entry.SwitchSetting{entry.K14People: {Value: "on"}},
 		Entries: map[string]*entry.Entry{
 			"i-plain-bad": {
 				ID: "i-plain-bad", Facet: entry.Interaction, Grain: entry.Class,
 				Text: "Always rinse cobalt widgets before assembly.", Status: entry.Stable,
-				Origin: entry.User, Count: 8, Sessions: 6, Kinds: []string{"S1", "S3"},
+				Origin: entry.Behavior, Count: 8, Sessions: 6, Kinds: []string{"S1", "S3"},
 				Last: day, ActiveDays: []string{"2026-12-20", day},
 				Scopes: []entry.Scope{{Kind: entry.ScopeProject, Name: "atelier-kit"}},
 			},
 			"i-plain-merged": {
 				ID: "i-plain-merged", Facet: entry.Interaction, Grain: entry.Class,
 				Text: "Always align copper gears before bolting.", Status: entry.Stable,
-				Origin: entry.User, Count: 7, Sessions: 5, Kinds: []string{"S1", "S3"},
+				Origin: entry.Behavior, Count: 7, Sessions: 5, Kinds: []string{"S1", "S3"},
 				Last: day, ActiveDays: []string{"2026-12-20", day},
 				Members: []string{"i-member-only-bad"},
 				Scopes:  []entry.Scope{{Kind: entry.ScopeProject, Name: "atelier-kit"}},
@@ -34,14 +34,14 @@ func buildSyntheticExitQuarantineFixture() (*store.State, []Extra) {
 			"i-plain-keep": {
 				ID: "i-plain-keep", Facet: entry.Interaction, Grain: entry.Class,
 				Text: "Always dry quartz valves on cedar racks.", Status: entry.Stable,
-				Origin: entry.User, Count: 6, Sessions: 4, Kinds: []string{"S1", "S3"},
+				Origin: entry.Behavior, Count: 6, Sessions: 4, Kinds: []string{"S1", "S3"},
 				Last: day, ActiveDays: []string{"2026-12-20", day},
 				Scopes: []entry.Scope{{Kind: entry.ScopeProject, Name: "atelier-kit"}},
 			},
 			"w-handoff-bad": {
 				ID: "w-handoff-bad", Facet: entry.Workflow, Grain: entry.Class,
 				Text: "Inspect spindle bearings before running atelier-kit.", Status: entry.Stable,
-				Origin: entry.User, Count: 6, Sessions: 4, Kinds: []string{"S1", "S3"},
+				Origin: entry.Behavior, Count: 6, Sessions: 4, Kinds: []string{"S1", "S3"},
 				TaskType: "coding_agent_handoff", TaskHint: "atelier-kit handoff",
 				Steps: []string{"check spindle bearings", "record calibration torque"},
 				Last:  day, ActiveDays: []string{"2026-12-20", day},
@@ -50,7 +50,7 @@ func buildSyntheticExitQuarantineFixture() (*store.State, []Extra) {
 			"w-handoff-keep": {
 				ID: "w-handoff-keep", Facet: entry.Workflow, Grain: entry.Class,
 				Text: "Verify coolant flow before running atelier-kit.", Status: entry.Stable,
-				Origin: entry.User, Count: 5, Sessions: 3, Kinds: []string{"S1", "S3"},
+				Origin: entry.Behavior, Count: 5, Sessions: 3, Kinds: []string{"S1", "S3"},
 				TaskType: "coding_agent_handoff", TaskHint: "atelier-kit handoff",
 				Steps: []string{"verify coolant flow", "log pressure gauge"},
 				Last:  day, ActiveDays: []string{"2026-12-20", day},
@@ -393,28 +393,28 @@ func TestExitQuarantineRecallAllTriggersAndDirectLookup(t *testing.T) {
 		{
 			ID: "wf-bad-1", Kind: RecallKindWorkflowCard, Facet: "workflow",
 			TaskType: "incident_debug", TaskHint: "cobalt pump fault",
-			Steps: []string{"check cobalt pump intake", "measure impeller speed"},
+			Steps:  []string{"check cobalt pump intake", "measure impeller speed"},
 			Domain: "work", ActiveDays: []string{"2026-12-10", day}, Sessions: 3, Count: 4,
 			Confirmed: true, Durable: true, SpeakerUser: true, LastDay: day, UpdatedAt: day,
 		},
 		{
 			ID: "wf-keep-2", Kind: RecallKindWorkflowCard, Facet: "workflow",
 			TaskType: "incident_debug", TaskHint: "cobalt pump fault",
-			Steps: []string{"verify cobalt pump seal", "drain bypass manifold"},
+			Steps:  []string{"verify cobalt pump seal", "drain bypass manifold"},
 			Domain: "work", ActiveDays: []string{"2026-12-10", day}, Sessions: 2, Count: 2,
 			Confirmed: true, Durable: true, SpeakerUser: true, LastDay: day, UpdatedAt: day,
 		},
 		{
 			ID: "tp-bad-1", Kind: RecallKindToolPitfall, Facet: "tools",
-			ToolScope: "cli:lathe", ErrorSigs: []string{"spindle_lock_timeout"},
-			Pitfall: "spindle lock timeout on cold start", Fix: "run lathe --preheat before cutting",
+			ToolScope: "cli:lathe", ErrorSigs: []string{"spindle_lock_mismatch"},
+			Pitfall: "spindle lock mismatch on cold start", Fix: "run lathe --preheat before cutting",
 			Domain: "work", ActiveDays: []string{"2026-12-10", day}, Sessions: 4, Count: 5,
 			Confirmed: true, Durable: true, SpeakerUser: true, LastDay: day, UpdatedAt: day,
 		},
 		{
 			ID: "tp-keep-2", Kind: RecallKindToolPitfall, Facet: "tools",
-			ToolScope: "cli:lathe", ErrorSigs: []string{"spindle_lock_timeout"},
-			Pitfall: "spindle lock timeout after brake reset", Fix: "cycle lathe --release-brake once",
+			ToolScope: "cli:lathe", ErrorSigs: []string{"spindle_lock_mismatch"},
+			Pitfall: "spindle lock mismatch after brake reset", Fix: "cycle lathe --release-brake once",
 			Domain: "work", ActiveDays: []string{"2026-12-10", day}, Sessions: 2, Count: 2,
 			Confirmed: true, Durable: true, SpeakerUser: true, LastDay: day, UpdatedAt: day,
 		},
@@ -481,7 +481,7 @@ func TestExitQuarantineRecallAllTriggersAndDirectLookup(t *testing.T) {
 	// 3. tool_error blocks tp-bad-1 and backfills tp-keep-2.
 	qErr := SelectRecallWithStats(RecallRequest{
 		Contribution: "memory", Trigger: RecallTriggerToolError, Domain: "work",
-		ToolScopes: []string{"cli:lathe"}, ErrorSig: "spindle_lock_timeout",
+		ToolScopes: []string{"cli:lathe"}, ErrorSig: "spindle_lock_mismatch",
 		NowDay: day, ExitQuarantine: q,
 	}, idx, nil, nil, nil, now)
 	if len(qErr.Items) != 1 || qErr.Items[0].ID != "tp-keep-2" {

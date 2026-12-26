@@ -26,33 +26,33 @@ func TestAppExitQuarantineEndToEndLifecycleAndNoRebuild(t *testing.T) {
 	day := "2026-12-24"
 	st.Replace(&store.State{Entries: map[string]*entry.Entry{
 		"wf-e2e-bad": {
-			ID: "wf-e2e-bad", Facet: entry.Workflow, Status: entry.Stable, Origin: entry.User,
+			ID: "wf-e2e-bad", Facet: entry.Workflow, Status: entry.Stable, Origin: entry.Behavior,
 			TaskType: "incident_debug", TaskHint: "copper valve pressure drop",
-			Steps: []string{"inspect copper valve seat", "tighten flange bolts"},
+			Steps:      []string{"inspect copper valve seat", "tighten flange bolts"},
 			ActiveDays: []string{"2026-12-10", day}, Sessions: 4, Count: 5,
 			Last: day, Updated: day + "T09:00:00Z",
 			Evidence: []entry.Evidence{{Role: "user", Who: entry.WhoSelf, Day: "2026-12-10"}},
 		},
 		"wf-e2e-keep": {
-			ID: "wf-e2e-keep", Facet: entry.Workflow, Status: entry.Stable, Origin: entry.User,
+			ID: "wf-e2e-keep", Facet: entry.Workflow, Status: entry.Stable, Origin: entry.Behavior,
 			TaskType: "incident_debug", TaskHint: "copper valve pressure drop",
-			Steps: []string{"flush copper valve line", "record manifold pressure"},
+			Steps:      []string{"flush copper valve line", "record manifold pressure"},
 			ActiveDays: []string{"2026-12-10", day}, Sessions: 2, Count: 2,
 			Last: day, Updated: day + "T09:00:00Z",
 			Evidence: []entry.Evidence{{Role: "user", Who: entry.WhoSelf, Day: "2026-12-10"}},
 		},
 		"tp-e2e-bad": {
-			ID: "tp-e2e-bad", Facet: entry.Tools, Status: entry.Stable, Origin: entry.User,
+			ID: "tp-e2e-bad", Facet: entry.Tools, Status: entry.Stable, Origin: entry.Behavior,
 			Object: "cli:press", Pitfall: "hydraulic seal stall during warmup",
-			Fix: "run press --bleed before loading die",
+			Fix:        "run press --bleed before loading die",
 			ActiveDays: []string{"2026-12-10", day}, Sessions: 4, Count: 5,
 			Last: day, Updated: day + "T09:00:00Z",
 			Evidence: []entry.Evidence{{Role: "user", Who: entry.WhoSelf, Day: "2026-12-10"}},
 		},
 		"tp-e2e-keep": {
-			ID: "tp-e2e-keep", Facet: entry.Tools, Status: entry.Stable, Origin: entry.User,
+			ID: "tp-e2e-keep", Facet: entry.Tools, Status: entry.Stable, Origin: entry.Behavior,
 			Object: "cli:press", Pitfall: "hydraulic seal stall during warmup",
-			Fix: "run press --low-gear first",
+			Fix:        "run press --low-gear first",
 			ActiveDays: []string{"2026-12-10", day}, Sessions: 2, Count: 2,
 			Last: day, Updated: day + "T09:00:00Z",
 			Evidence: []entry.Evidence{{Role: "user", Who: entry.WhoSelf, Day: "2026-12-10"}},
@@ -196,8 +196,8 @@ func TestAppExitQuarantineLiveRecallTopNBackfill(t *testing.T) {
 		id := fmt.Sprintf("i-live-bad-%02d", i)
 		qIDs = append(qIDs, id)
 		entries[id] = &entry.Entry{
-			ID: id, Facet: entry.Interaction, Grain: entry.Class, Status: entry.Stable, Origin: entry.User,
-			Text: fmt.Sprintf("Calibrate obsidian rotor torque %02d with bronze gauge.", i),
+			ID: id, Facet: entry.Interaction, Grain: entry.Class, Status: entry.Stable, Origin: entry.Behavior,
+			Text:  fmt.Sprintf("Calibrate obsidian rotor torque %02d with bronze gauge.", i),
 			Count: 20, Sessions: 10, Kinds: []string{"S1", "S3"},
 			ActiveDays: []string{"2026-12-10", day}, Last: day, Updated: day + "T09:00:00Z",
 			Scopes:   []entry.Scope{{Kind: entry.ScopeProject, Name: "obsidian-rotor"}},
@@ -205,8 +205,8 @@ func TestAppExitQuarantineLiveRecallTopNBackfill(t *testing.T) {
 		}
 	}
 	entries["i-live-keep-37"] = &entry.Entry{
-		ID: "i-live-keep-37", Facet: entry.Interaction, Grain: entry.Class, Status: entry.Stable, Origin: entry.User,
-		Text: "Inspect obsidian rotor seals before loading bronze gauge.",
+		ID: "i-live-keep-37", Facet: entry.Interaction, Grain: entry.Class, Status: entry.Stable, Origin: entry.Behavior,
+		Text:  "Inspect obsidian rotor seals before loading bronze gauge.",
 		Count: 2, Sessions: 2, Kinds: []string{"S1", "S3"},
 		ActiveDays: []string{"2026-12-10", day}, Last: day, Updated: day + "T09:00:00Z",
 		Scopes:   []entry.Scope{{Kind: entry.ScopeProject, Name: "obsidian-rotor"}},

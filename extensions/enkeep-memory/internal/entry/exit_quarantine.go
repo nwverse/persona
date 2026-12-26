@@ -26,6 +26,8 @@ const (
 )
 
 // ExitQuarantine is an immutable exact-ID set checked at outbound exits.
+// Only primary entry IDs and overview short IDs (ov:<hash>) are guaranteed to be
+// supported; portrait, ledger, stance, and graph IDs are not guaranteed.
 type ExitQuarantine struct {
 	ids map[string]struct{}
 	fp  string

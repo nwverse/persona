@@ -76,6 +76,29 @@ func TestExitQuarantineParseAndExactMatching(t *testing.T) {
 	}
 }
 
+func TestExitQuarantineOverviewShortIDVariants(t *testing.T) {
+	q := NewExitQuarantine([]string{"ov:aa11bb22cc"})
+	for _, blocked := range []string{
+		"ov:pattern:aa11bb22cc",
+		"ov:cat:work:aa11bb22cc",
+		"ov:ov:aa11bb22cc",
+	} {
+		if !q.Has(blocked) {
+			t.Fatalf("expected ov:<hash> quarantine entry to block %q", blocked)
+		}
+	}
+	for _, clean := range []string{
+		"ov:dd33ee44ff",
+		"ov:pattern:dd33ee44ff",
+		"ov:cat:work:dd33ee44ff",
+		"ov:ov:dd33ee44ff",
+	} {
+		if q.Has(clean) {
+			t.Fatalf("unexpected quarantine hit for unrelated hash %q", clean)
+		}
+	}
+}
+
 func TestExitQuarantineLoaderLifecycleThrottleAndWarnings(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, ExitQuarantineFilename)

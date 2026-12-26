@@ -977,7 +977,9 @@ func (a *app) exitQuarantineLoader() *entry.ExitQuarantineLoader {
 	return a.exitQuarantine
 }
 
-func (a *app) currentExitQuarantine() *entry.ExitQuarantine { return a.exitQuarantineLoader().Current() }
+func (a *app) currentExitQuarantine() *entry.ExitQuarantine {
+	return a.exitQuarantineLoader().Current()
+}
 
 func (a *app) stateDir() string {
 	if a == nil {
