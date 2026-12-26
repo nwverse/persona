@@ -1153,9 +1153,13 @@ func (rh *RuntimeHost) request(ctx context.Context, h *runtimeConn, method strin
 		if !h.isDaemon() {
 			features = append(features, append([]string{"usage_windows", "leader_tools", "supervision_policy", "a2a_mcp", "remote_agent", "memory_tools", "codex_claims", "input", "runtime_pools", "keep_sessions", "agy_conversation", nodekit.VisitorRunFeature}, rh.remoteBridge.DriverSPIFeatures()...)...)
 			if cur, ok := rh.current().(*Node); !updateOnly && ok && cur != nil && cur.runtimeSupportsEnforcedReadonly(h) {
-				if sb, sbErr := cur.agyReadonlySandbox(nil); sbErr == nil && len(sb) > 0 {
+				if h.agent() == agyAgent {
+					if sb, sbErr := cur.agyReadonlySandbox(nil); sbErr == nil && len(sb) > 0 {
+						features = append(features, "enforce_readonly")
+						agyReadonlySandbox = sb
+					}
+				} else {
 					features = append(features, "enforce_readonly")
-					agyReadonlySandbox = sb
 				}
 			}
 			if hello.Caps.Assistant {
@@ -1169,6 +1173,10 @@ func (rh *RuntimeHost) request(ctx context.Context, h *runtimeConn, method strin
 			}
 		}
 		offer := rh.packageOffer(h, hello)
+		h.mu.Lock()
+		h.agySandboxSent = len(agyReadonlySandbox) > 0
+		h.capGen++
+		h.mu.Unlock()
 		if updateOnly {
 			rh.releaseHubAfterHello(h)
 			res := map[string]any{"protocol": RuntimeProtocol, "node_version": rh.version, "hub": false, "features": features}
@@ -1206,6 +1214,8 @@ func (rh *RuntimeHost) request(ctx context.Context, h *runtimeConn, method strin
 				h.keepTarget = helloKeep
 			}
 		}
+		h.agySandboxSent = len(agyReadonlySandbox) > 0
+		h.capGen++
 		h.mu.Unlock()
 		afterHello := func() {
 			rh.releaseHubAfterHello(h)
@@ -1339,9 +1349,7 @@ func (rh *RuntimeHost) event(h *runtimeConn, event string, params json.RawMessag
 			if n == nil {
 				p.PIDs = nil
 			}
-			rh.reg.setAssistantPIDs(h, p.PIDs, func(id string) bool {
-				return n != nil && (!n.recordsLoaded() || n.runtimeWorkerBoundToSession(h, id))
-			})
+			rh.reg.setAssistantPIDs(h, p.PIDs, func(id string) bool { return n != nil && (!n.recordsLoaded() || n.runtimeWorkerBoundToSession(h, id)) })
 			if p.WriteSandboxed != nil || p.WriteProfiles != nil {
 				node, _ := n.(*Node)
 				node.syncRuntimeWriteSandboxed(h, p.PIDs, p.WriteSandboxed, p.WriteProfiles)
@@ -1436,7 +1444,7 @@ func (rh *RuntimeHost) event(h *runtimeConn, event string, params json.RawMessag
 		}
 		var forkDenied map[string]bool
 		if bytes.Contains(params, []byte(`"fork"`)) {
-			forkDenied = runtimeForkDenied(params)
+			forkDenied = runtimereg.ForkDenied(params)
 		}
 		list := runtimeRows(n, h, p.Sessions, forkDenied)
 		if cap(list) > 2*len(list)+8 { // the list shrank: keep no array of the old size
@@ -1496,65 +1504,14 @@ type rowExtras struct {
 	held map[string][]string
 }
 
-// runtimeRowExtras reads resumeArgvs, transcripts, codex/agy threads and unlistedTranscripts from one sessions push in
-// one pass sized to the decoded rows; an unreadable field falls back to per-field reads as before.
 func runtimeRowExtras(params json.RawMessage, rows int) rowExtras {
-	type extras struct {
-		SessionID       string   `json:"session_id"`
-		ResumeArgv      []string `json:"resume_argv"`
-		Transcript      string   `json:"transcript"`
-		Earlier         []string `json:"earlier_transcripts"`
-		CodexThread     string   `json:"codex_thread"`
-		AgyConversation string   `json:"agy_conversation"`
-		Held            []string `json:"background_held"`
+	resume, transcripts, earlier, threads, agyConversations, unlisted, said, held, ok := runtimeextras.ParseSessionRowExtras(params, rows, runtimeIDRe.MatchString, validID, func(u []string) map[string]bool { return runtimereg.UnlistedSet(u, validID) }, namesTranscript, namesCodexThread, parseAgyConversation, cleanBackgroundHeld)
+	if ok {
+		return rowExtras{resume: resume, transcripts: transcripts, earlier: earlier, threads: threads, agyConversations: agyConversations, unlisted: unlisted, unlistedSaid: said, held: held}
 	}
-	var p struct {
-		Sessions []extras `json:"sessions"`
-		Unlisted []string `json:"unlisted_transcripts"`
-	}
-	p.Sessions = make([]extras, 0, rows)
-	if json.Unmarshal(params, &p) != nil {
-		unlisted, said := runtimereg.ParseUnlistedTranscripts(params, validID)
-		return rowExtras{resume: resumeArgvs(params), transcripts: runtimeextras.Transcripts(params, namesTranscript),
-			earlier: runtimeextras.EarlierTranscripts(params, namesTranscript, validID), threads: runtimereg.ParseCodexThreads(params, namesCodexThread),
-			agyConversations: runtimeAgyConversations(params), unlisted: unlisted, unlistedSaid: said}
-	}
-	x := rowExtras{resume: map[string][]string{}, transcripts: map[string]string{}, unlisted: runtimereg.UnlistedSet(p.Unlisted, validID), unlistedSaid: p.Unlisted != nil}
-	for _, s := range p.Sessions {
-		if runtimeextras.Resumable(s.SessionID, s.ResumeArgv, runtimeIDRe.MatchString) {
-			x.resume[s.SessionID] = s.ResumeArgv
-		}
-		if namesTranscript(s.SessionID, s.Transcript) {
-			x.transcripts[s.SessionID] = s.Transcript
-			if e := runtimeextras.CleanEarlier(s.Transcript, s.Earlier, validID); e != nil {
-				if x.earlier == nil { // few rows name one: no map until a row does
-					x.earlier = map[string][]string{}
-				}
-				x.earlier[s.SessionID] = e
-			}
-			if s.Held != nil {
-				if x.held == nil { // few rows name one: no map until a row does
-					x.held = map[string][]string{}
-				}
-				x.held[s.SessionID] = cleanBackgroundHeld(s.Held)
-			}
-		}
-		if namesCodexThread(s.SessionID, s.CodexThread) {
-			if x.threads == nil { // few runtimes name one: no map until a row does
-				x.threads = map[string]string{}
-			}
-			x.threads[s.SessionID] = s.CodexThread
-		}
-		if conv, ok := parseAgyConversation(s.SessionID, s.AgyConversation); ok {
-			if x.agyConversations == nil { // few runtimes name one: no map until a row does
-				x.agyConversations = map[string]string{}
-			}
-			x.agyConversations[s.SessionID] = conv
-		}
-	}
-	return x
+	fallbackUnlisted, fallbackSaid := runtimereg.ParseUnlistedTranscripts(params, validID)
+	return rowExtras{resume: resumeArgvs(params), transcripts: runtimeextras.Transcripts(params, namesTranscript), earlier: runtimeextras.EarlierTranscripts(params, namesTranscript, validID), threads: runtimereg.ParseCodexThreads(params, namesCodexThread), agyConversations: runtimeAgyConversations(params), unlisted: fallbackUnlisted, unlistedSaid: fallbackSaid}
 }
-
 func resumeArgvs(params json.RawMessage) map[string][]string {
 	return runtimeextras.ResumeArgvs(params, runtimeIDRe.MatchString)
 }

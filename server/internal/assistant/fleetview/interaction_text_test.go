@@ -24,10 +24,14 @@ func TestResolutionText(t *testing.T) {
 		{proto.Interaction{Kind: proto.IxPermission}, proto.Resolution{Allow: &yes, Always: true}, "已允许（本会话不再问）"},
 		{proto.Interaction{Kind: proto.IxPermission}, proto.Resolution{Allow: &no}, "已拒绝"},
 		{proto.Interaction{}, proto.Resolution{Dismiss: true}, "已忽略"},
+		{proto.Interaction{}, proto.Resolution{Approve: &yes}, "已批准"},
 	} {
 		if got := ResolutionText("", c.ix, c.r); got != c.want {
 			t.Errorf("%+v: %q, want %q", c.r, got, c.want)
 		}
+	}
+	if got := ResolutionText(i18n.En, proto.Interaction{}, proto.Resolution{Approve: &yes, Mode: "acceptEdits"}); got != "Approved, auto-accepting edits" {
+		t.Errorf("in English: %q", got)
 	}
 }
 

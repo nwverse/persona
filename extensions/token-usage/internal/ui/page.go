@@ -144,11 +144,18 @@ func (a *App) renderState(ctx context.Context, ps pageState, tr *texts) (*wire.V
 	ps.clean()
 	var view *wire.View
 	err := a.st.View(func(st *store.State) error {
-		var err error
-		view, err = a.page(ctx, st, ps, tr)
-		return err
+		view = a.page(st, ps, tr)
+		return nil
 	})
-	return view, err
+	if err != nil {
+		return nil, err
+	}
+	if ps.Tab == tabOverview {
+		if ga, ok := a.hub.GatewayAccounts(ctx); ok {
+			view.Sections = append(view.Sections, gateways(ga, tr))
+		}
+	}
+	return view, nil
 }
 
 // Act answers a button.
@@ -229,7 +236,7 @@ func (a *App) Act(ctx context.Context, r *ext.UIRequest) (*wire.ActionResult, er
 	return &wire.ActionResult{}, nil
 }
 
-func (a *App) page(ctx context.Context, st *store.State, ps pageState, tr *texts) (*wire.View, error) {
+func (a *App) page(st *store.State, ps pageState, tr *texts) *wire.View {
 	now, loc := a.now(), a.loc()
 	v := &wire.View{
 		Title: tr.pageTitle,
@@ -251,17 +258,17 @@ func (a *App) page(ctx context.Context, st *store.State, ps pageState, tr *texts
 	case tabBudget:
 		v.Sections = a.budgets(st, ps, now, loc, tr)
 	default:
-		v.Sections = a.overview(ctx, st, ps, now, loc, tr)
+		v.Sections = a.overview(st, ps, now, loc, tr)
 	}
 	if ps.Tab != tabBudget {
 		v.Sections = append(a.pullNotice(st, tr), v.Sections...)
 	}
 	v.State = ext.EncodeState(ps)
-	return v, nil
+	return v
 }
 
 // overview is the first tab: today's totals against the previous period, the daily trend and the rankings.
-func (a *App) overview(ctx context.Context, st *store.State, ps pageState, now time.Time, loc *time.Location, tr *texts) []wire.Section {
+func (a *App) overview(st *store.State, ps pageState, now time.Time, loc *time.Location, tr *texts) []wire.Section {
 	days := ps.days()
 	r := usage.Summarize(st, now, days, loc, usage.Filter{})
 	today := usage.Summarize(st, now, 1, loc, usage.Filter{})
@@ -301,9 +308,6 @@ func (a *App) overview(ctx context.Context, st *store.State, ps pageState, now t
 	launchers.Footer += tr.launcherHint
 	sections = append(sections, launchers)
 
-	if ga, ok := a.hub.GatewayAccounts(ctx); ok {
-		sections = append(sections, gateways(ga, tr))
-	}
 	return sections
 }
 

@@ -1739,7 +1739,7 @@ func (a *app) memoryPageCtx(ctx context.Context, p memsrc.Params) (memsrc.Result
 	if p.ExitQuarantine == nil {
 		p.ExitQuarantine = a.currentExitQuarantine()
 	}
-	res, counts, err := memsrc.HubPageWithContext(ctx, eff, snap.Profile, extras, p)
+	res, counts, err := memsrc.HubPageWithContext(ctx, eff, a.c.ProfileForSnapshot(snap), extras, p)
 	if err == nil && active && counts.WireAudit != nil {
 		a.recordWireApplicabilityAudit(auditEpoch, snap.Seq, wireApplicabilityPoolKey(p), counts.WireAudit)
 	}
@@ -1830,7 +1830,7 @@ func (a *app) warmMemoryPoolForSnapshot(st *store.State) {
 	if a.isClosed() || a.c.Live.Snapshot() != snap || a.memCacheGeneration() != memGen {
 		return
 	}
-	_, counts, err := memsrc.HubPageWith(eff, snap.Profile, extras, wp)
+	_, counts, err := memsrc.HubPageWith(eff, a.c.ProfileForSnapshot(snap), extras, wp)
 	if err == nil && active && !selfCardServing && counts.WireAudit != nil {
 		a.recordWireApplicabilityAudit(auditEpoch, snap.Seq, wireApplicabilityPoolKey(wp), counts.WireAudit)
 	}

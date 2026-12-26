@@ -110,6 +110,26 @@ import Testing
 }
 
 @Test func seriesHasCurrentMeasurementIsFalseForMissingOrNoMeasurementFallbackValues() throws {
+    let omittedJSON = #"""
+    {
+      "series": { "id": "s1", "metric_id": "m1", "env_fingerprint": "prod", "role": "primary" },
+      "baseline": 640,
+      "verified_self": 0,
+      "verified_external": 0,
+      "unverified": 0,
+      "measurement_trust": "missing",
+      "target_status": "no_measurement",
+      "budget_status": "unknown",
+      "change_significance": "observing",
+      "attribution_status": "none",
+      "freshness_state": "missing"
+    }
+    """#
+    let omitted = try JSONDecoder().decode(DirectionOKRSeriesState.self, from: Data(omittedJSON.utf8))
+    #expect(omitted.current == nil)
+    #expect(omitted.netChange == nil)
+    #expect(!omitted.hasCurrentMeasurement)
+
     let missingJSON = #"""
     {
       "series": { "id": "s1", "metric_id": "m1", "env_fingerprint": "prod", "role": "primary" },
@@ -134,6 +154,19 @@ import Testing
     let noMeasurementOnlyJSON = missingJSON.replacingOccurrences(of: #""measurement_trust": "missing""#, with: #""measurement_trust": "provisional""#)
     let noMeasurementOnly = try JSONDecoder().decode(DirectionOKRSeriesState.self, from: Data(noMeasurementOnlyJSON.utf8))
     #expect(!noMeasurementOnly.hasCurrentMeasurement)
+
+    // Definition-migration fallback without a backing observation must not report baseline as current.
+    let migrationFallbackJSON = missingJSON
+        .replacingOccurrences(of: #""measurement_trust": "missing""#, with: #""measurement_trust": "definition_changed""#)
+        .replacingOccurrences(of: #""target_status": "no_measurement""#, with: #""target_status": "not_configured""#)
+    let migrationFallback = try JSONDecoder().decode(DirectionOKRSeriesState.self, from: Data(migrationFallbackJSON.utf8))
+    #expect(!migrationFallback.hasCurrentMeasurement)
+
+    // Definition-changed series with an earlier comparable current observation keeps that reading.
+    let migrationMeasuredJSON = migrationFallbackJSON
+        .replacingOccurrences(of: #""current": 640,"#, with: #""current": 510, "current_observation_id": "obs_prev","#)
+    let migrationMeasured = try JSONDecoder().decode(DirectionOKRSeriesState.self, from: Data(migrationMeasuredJSON.utf8))
+    #expect(migrationMeasured.hasCurrentMeasurement)
 
     let measuredJSON = missingJSON
         .replacingOccurrences(of: #""measurement_trust": "missing""#, with: #""measurement_trust": "trusted""#)

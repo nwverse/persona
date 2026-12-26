@@ -1,7 +1,6 @@
 package turnread
 
 import (
-	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -16,27 +15,33 @@ const hookClockSkew = 5 * time.Second
 // older than the hook (minus clock skew) belongs to another prompt and says nothing of this one. seen: a line since the
 // hook was read; without one the caller goes by the node's word.
 //
-// Every line since the hook counts, as another session can write into the same turn, or into the same line of it (a
-// batch of messages): one line of the owner's is their prompt, lines of others alone are not. A line is another's when
-// it names its sender (From: a Claude session's message, another Agent's), whatever its words quote (#41246), or when it
-// carries the provenance of a relay, a side conversation or a notice of Persona's. The owner's own protected paste of
-// one of those stays theirs.
+// Every user input since the hook counts (words, pictures or files), as another session can write into the same turn,
+// or into the same line of it (a batch of messages): one input of the owner's is their prompt, inputs of others alone
+// are not. An input is another's when it names its sender (From: a Claude session's message, another Agent's), whatever
+// its words quote (#41246), or when it carries the provenance of a relay, a side conversation, an automated run or a
+// notice. The owner's own protected paste of one of those stays theirs.
 func OwnerPrompted(items []proto.Item, hookAt time.Time) (owner, seen bool) {
 	_, last := SplitLastTurn(items)
 	for _, it := range last {
-		if it.Role != "user" || it.Kind != proto.KindText || strings.TrimSpace(it.Text) == "" || it.TS.Before(hookAt.Add(-hookClockSkew)) {
+		if !isUserInput(it) || it.TS.Before(hookAt.Add(-hookClockSkew)) {
 			continue
 		}
 		seen = true
-		if it.From == "" && ownWords(it) {
+		if it.From == "" && ownInput(it) {
 			return true, true
 		}
 	}
 	return false, seen
 }
 
-// ownWords: a line with no sender named carries no other provenance than the owner's.
-func ownWords(it proto.Item) bool {
+// ownInput: a user input with no sender named carries no other provenance than the owner's.
+func ownInput(it proto.Item) bool {
+	if it.Kind == proto.KindImage {
+		if src := prompts.ItemSource(it); src != nil && src.Kind != "" {
+			return false
+		}
+		return it.Injected == nil && !it.Wake && !it.SupervisionUser
+	}
 	if prompts.UserAuthoredContext(it.Text) {
 		return true
 	}

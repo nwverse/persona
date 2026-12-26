@@ -718,7 +718,7 @@ describe("MessageActions + ReplyBar live `core/message.footer` integration", () 
     expect(sideBar.querySelector(`button[aria-label="${t("chat-messageactions.quote")}"]`)).toBeNull();
   });
 
-  it("preserves pre-Phase-4 frozen baseline for unadopted message tail entries even under a limit", async () => {
+  it("counts unadopted pinned message tail entries toward limit and overflows them to More", async () => {
     const phase3OnlyIds = MESSAGE_FOOTER_ENTRY_IDS.slice(0, 10);
     const phase3Bucket: UIPlacementBucket = {
       scope: uIPlacementScope("global"),
@@ -750,9 +750,12 @@ describe("MessageActions + ReplyBar live `core/message.footer` integration", () 
     expect(resolved.live).toBe(true);
     expect(resolved.adopted.has("core/message.edit")).toBe(false);
     expect(resolved.adopted.has("core/message.scroll-to-top")).toBe(false);
-    // Unadopted edit and scroll-to-top remain pinned without spilling under the pre-Phase-4 limit.
-    expect(resolved.visibility["core/message.edit"]).toBe("pinned");
-    expect(resolved.visibility["core/message.scroll-to-top"]).toBe("pinned");
+    // Limit 2 counts all pinned entries uniformly, spilling excess (including unadopted edit/scroll-to-top) to More.
+    expect(resolved.pinned).toEqual(["core/message.copy", "core/message.fork"]);
+    expect(resolved.visibility["core/message.edit"]).toBe("more");
+    expect(resolved.visibility["core/message.scroll-to-top"]).toBe("more");
+    expect(resolved.more).toContain("core/message.edit");
+    expect(resolved.more).toContain("core/message.scroll-to-top");
     expect(resolved.visibility["core/message.use-as-context"]).toBe("more");
     expect(resolved.visibility["core/message.select-text"]).toBe("more");
     expect(resolved.visibility["core/message.rewind-conversation"]).toBe("more");

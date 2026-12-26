@@ -63,8 +63,15 @@ data class AgentListSettings(
     val hideAgentIntroducedUnreadHubs: Set<String?> = emptySet(),
     /** Per-visit inline override inside Unread to temporarily reveal hidden agent-introduced sessions. */
     val revealAgentIntroducedUnread: Boolean = false,
-    /** Bot Home Chats currently covered by the visible Bots section, left out of every list group and count (#42034). */
+    /**
+     * Bot Home Chats left out of the Agents list while the Bots section is shown (#42034):
+     * - [coveredBotHomes]: left out of the rows drawn under the selected quick filter (under Needs you, only waiting
+     *   bots, so a bot without a row there keeps its chat reachable in the list).
+     * - [allCoveredBotHomes]: every bot Home Chat standing in the Bots section on the unfiltered (`All`) page, left out
+     *   of every quick-filter count so the numbers stay the same whichever filter is selected.
+     */
     val coveredBotHomes: Set<SessionKey> = emptySet(),
+    val allCoveredBotHomes: Set<SessionKey> = coveredBotHomes,
 ) {
     fun hidesAgentIntroducedUnread(session: persona.core.contracts.Session): Boolean =
         !revealAgentIntroducedUnread && (hideAgentIntroducedUnread ||
@@ -319,14 +326,16 @@ private fun AgentListSettings.admitsWords(s: persona.core.contracts.Session, que
     query == null || s.key.path in queryAncestors ||
         query.admits(s, s.key.path in pins.sessions, machineNames[s.machineId], now)
 
+private fun AgentListSettings.drawsUncovered(row: AgentSession, pins: AgentPreferences): Boolean =
+    row.id in pins.sessions || row.isLive || nativePinned(row.session) || includeCodexHistory && row.session.isCodexTask
+
 /**
  * Whether the list of running sessions draws [row], its search, quick filter and botmux switch aside: pinned (under
  * Pinned), live, or a Codex thread of the past while those are included. [buildFlatAgentList] draws these rows, and a
  * subtask among them needs one of them above it to hang under ([codexTaskForest]).
  */
 fun AgentListSettings.draws(row: AgentSession, pins: AgentPreferences): Boolean =
-    !row.session.isCoveredBotHome(coveredBotHomes) &&
-        (row.id in pins.sessions || row.isLive || nativePinned(row.session) || includeCodexHistory && row.session.isCodexTask)
+    !row.session.isCoveredBotHome(coveredBotHomes) && drawsUncovered(row, pins)
 
 fun buildAgentList(
     sessions: List<AgentSession>, machines: List<Machine> = emptyList(),
@@ -374,26 +383,28 @@ fun buildFlatAgentList(
     val machineNames = machines.associate { it.id to it.name }
     val roots = foldRows(sessions, settings.hierarchy)
     val query = settings.query.takeIf(String::isNotEmpty)?.let { AgentQuery.parse(it) }
-    val scoped = roots.filter {
-        !it.session.isCoveredBotHome(settings.coveredBotHomes) &&
-            settings.scopeAdmits(it.session, query, pins, machineNames, settings.now) &&
+    val admitted = roots.filter {
+        settings.scopeAdmits(it.session, query, pins, machineNames, settings.now) &&
             !(settings.hideBotmux && it.session.isBotmux)
     }
-    val base = scoped.filter { settings.admitsWords(it.session, query, pins, machineNames, settings.now) }
+    val scoped = admitted.filterNot { it.session.isCoveredBotHome(settings.coveredBotHomes) }
+    val base = admitted.filter { settings.admitsWords(it.session, query, pins, machineNames, settings.now) }
     var agentIntroducedUnreadCount = 0; var hiddenAgentIntroducedUnreadCount = 0
     val counts = AgentQuickFilter.entries.filter { it != AgentQuickFilter.All }.associateWith { 0 }.toMutableMap()
     val filtered = ArrayList<AgentSession>(base.size)
     for (row in base) {
         val hides = settings.hidesAgentIntroducedUnread(row.session)
-        if (!row.isNestedSubtask) {
+        if (!row.isNestedSubtask && !row.session.isCoveredBotHome(settings.allCoveredBotHomes)) {
             if (row.session.isAgentIntroduced && AgentQuickFilter.Unread.matches(row)) {
                 agentIntroducedUnreadCount++
                 if (settings.hideAgentIntroducedUnread || GroupKeys.namespaceOf(row.session.machineId) in settings.hideAgentIntroducedUnreadHubs) hiddenAgentIntroducedUnreadCount++
             }
-            for (f in AgentQuickFilter.entries) if (f != AgentQuickFilter.All && f.matches(row, hides) && (f != AgentQuickFilter.Feishu || settings.grouping == AgentGrouping.Recent || settings.draws(row, pins))) counts[f] = (counts[f] ?: 0) + 1
+            for (f in AgentQuickFilter.entries) if (f != AgentQuickFilter.All && f.matches(row, hides) && (f != AgentQuickFilter.Feishu || settings.grouping == AgentGrouping.Recent || settings.drawsUncovered(row, pins))) counts[f] = (counts[f] ?: 0) + 1
         }
-        val placed = row.placingSeenRow(settings.heldSeen[row.id], mutes)
-        if (settings.quick.matches(placed, hides) || placed.id in settings.kept || settings.quick == AgentQuickFilter.Unread && placed.seenPlace == AgentSeenPlace.Unread) filtered += placed
+        if (!row.session.isCoveredBotHome(settings.coveredBotHomes)) {
+            val placed = row.placingSeenRow(settings.heldSeen[row.id], mutes)
+            if (settings.quick.matches(placed, hides) || placed.id in settings.kept || settings.quick == AgentQuickFilter.Unread && placed.seenPlace == AgentSeenPlace.Unread) filtered += placed
+        }
     }
     val pinned = filtered.filter { it.id in pins.sessions }.sortedBy { pins.sessions.indexOf(it.id) }
     val live = filtered.filter { it.id !in pins.sessions && settings.draws(it, pins) }

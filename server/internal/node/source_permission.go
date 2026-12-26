@@ -7,6 +7,7 @@ import (
 	"strconv"
 
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -62,7 +63,7 @@ func (n *Node) sourcePermissionWith(pids []int, parent func(int) (int, error), s
 		for _, w := range n.runtimes.allAssistantWorkersWithParent(parent) {
 			owners.Bind(w.pid, nodekit.Antigravity(w.session, w.procID.Start, w.runtimePID,
 				func() (string, string, bool, bool) {
-					if w.closed || w.revoked || w.host == nil || w.host.agent() != agyAgent || !runtimeWorkerLineageValid(w, parent) || !n.runtimeWorkerBoundToSession(w.host, w.session) {
+					if w.closed || w.revoked || w.host == nil || n.isReadonlyProtected(w.host, w.session) || w.host.agent() != agyAgent || !runtimeWorkerLineageValid(w, parent) || !n.runtimeWorkerBoundToSession(w.host, w.session) {
 						return "", "", false, false
 					}
 					guest, _, _, _, _ := n.guestSessionInfo(w.session, "")
@@ -127,15 +128,8 @@ func (n *Node) processAttestor(pid int, id string) nodekit.Attestor {
 	return nil
 }
 
-// runtimeSettledMode is the permission mode a runtime's session.send answer says the turn runs in, else sent.
 func runtimeSettledMode(said json.RawMessage, sent string) string {
-	var r struct {
-		PermissionMode string `json:"permission_mode"`
-	}
-	if len(said) > 0 && json.Unmarshal(said, &r) == nil && r.PermissionMode != "" {
-		return r.PermissionMode
-	}
-	return sent
+	return runtimeextras.RuntimeSettledMode(said, sent)
 }
 
 func permissionClass(mode string) string { return nodekit.PermissionClass(mode) }

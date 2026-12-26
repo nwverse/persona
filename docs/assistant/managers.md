@@ -820,7 +820,7 @@ only after the complete live sources have answered. Snapshot data includes no
 prompts, task commands, transcript content or credentials.
 
 Each configured host needs an audited fresh read for this (`SnapshotForUpdate`,
-`server/internal/node/update_inventory_hosts.go`); a host without one fails the
+`server/internal/node/machineops/doctor/update_inventory.go`); a host without one fails the
 inventory. herdr, the Herdr App and Orca have one. Orca's
 (`server/internal/node/agentexec/termhost/orcahost/update.go`) reads `terminal.list` with its
 layouts, a full `worktree.ps` outside the listing's snapshot series and a new
