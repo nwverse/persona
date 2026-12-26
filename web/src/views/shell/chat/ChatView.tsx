@@ -76,6 +76,7 @@ import { orcaChatRenamesSpace } from "../../../lib/host-abilities";
 import { homeSession, spaceLabel } from "../../../lib/space-name";
 import { REPIN_AT_BOTTOM, anchoredScroll, followsAgain, isScrollbarPress, jumpLabel, leavesOnKey, leavesOnScrollbarDrag, leavesOnTouch, leavesOnWheel, followsAfterUnfold, TOUCH_INTENT, UNFOLD_PAUSE, type ScrollAnchor } from "../../../lib/disclosure";
 import {
+  EARLIER_REACH,
   canAutoLoadEarlier,
   canPinEndInLayout,
   clearAtQuery,
@@ -1752,11 +1753,11 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const virtualRef = useRef<VirtualTranscriptController | null>(null);
   const widthBucket = useWidthBucket(scrollEl);
   const rowSwap = useRef<RowSwap>({});
-  // A view here is its height and the 300 px where older turns load by themselves (`canAutoLoadEarlier`).
+  // A view here is its height and the reach where older turns load by themselves (`canAutoLoadEarlier`).
   viewsDown.current = (block) => {
     const el = scroller.current, line = `seg:${block}`;
     const top = virtualRef.current ? virtualRef.current.offsetOfLine(line) : chatLineRow(el, line)?.getBoundingClientRect().top;
-    return el && top !== undefined ? top / (el.clientHeight + 300) : undefined;
+    return el && top !== undefined ? top / (el.clientHeight + EARLIER_REACH) : undefined;
   };
   const semanticAnchor = useRef<SemanticAnchor | null>(null);
   const decisionScroll = useRef<DecisionScroll>(null);
@@ -2155,6 +2156,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     el: HTMLDivElement; session: string; scope: string; history: string; replaceEpoch: number; reconcileEpoch: number;
     front: ReturnType<typeof visibleHistoryFront>; items: Item[]; assistantLines: readonly DisplayLine[]; height: number;
   } | null>(null);
+  // Whether a page of the hub's has been the newest one in this conversation.
+  const hubPage = useRef<{ session: string; seen: boolean }>(undefined);
   const restoreReadingAnchor = useCallback((el: HTMLDivElement, viewTop: number, changes?: SizeChange[]) => {
     const settled = settledHistory.current;
     const saved = readingAnchor.current;
@@ -2746,7 +2749,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     // Away from the top by the reader's own hand, the automatic pages may fill again; the scroll that keeps the
     // reader's place after an earlier page lands goes past 300 too, and re-armed them forever (#36511).
     const byReader = dragging.current || touchScrolling.current || Date.now() - readerScrolledAt.current < READER_SCROLL_MS;
-    if (byReader && el.scrollTop >= 300 && autoEarlierCountRef.current > 0) autoEarlierCountRef.current = 0;
+    if (byReader && el.scrollTop >= EARLIER_REACH && autoEarlierCountRef.current > 0) autoEarlierCountRef.current = 0;
     loadEarlierNearTop(byReader && delta < 0);
   };
 
@@ -3940,8 +3943,9 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       // its last temporary surface disappears in a later frame, such as an outbox bubble the queue then dedupes (#25188).
       const replacementHasVisibleSurface =
         timelineHasVisibleRows || shownPending.length > 0 || visibleOutbox.length > 0 || Boolean(bannerError);
-      // Nothing was shown before: this is the chat's first page, read again the way the main chat folds its rounds.
-      const guard = prevHistory.items.length > 0 && replacementHasVisibleSurface;
+      // With no page of the hub's before, this is the chat's first one: what it replaces is a saved copy, or nothing
+      // when the main chat read it again the way it folds its rounds.
+      const guard = Boolean(hubPage.current?.seen) && replacementHasVisibleSurface;
       suppressAutoEarlier.current = guard || !earlier.hasMore;
       rewriteGuardArmed.current = guard;
     }
@@ -4018,6 +4022,14 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       captureReadingAnchor(el);
     }
   }, [scrollEl, tr.items, assistant, assistantLines, collapsed, earlier.stretches, earlier.projectedLivePage, earlier.projectedOtherPage, earlier.hasMore, pending, shownPending.length, outbox, visibleOutbox.length, outgoing, replyPreview, streaming, streamEnded, lastLive, busySegment, lines, interactions.length, historyScope, historyNow, firstLiveSeq, hasStretches, sessionKey, tr.replaceEpoch, tr.reconcileEpoch, follow, land, holdLanding, captureReadingAnchor, keepReadingRow, setScrollTop, stopGlide, clearKeptPlace, opensAtMessage, isPersistentAssistant, live.firstRead]);
+
+  // After the effect above, which still has to know what was there before. Changing to another conversation, `tr` is
+  // still the last one's in the first commit.
+  useLayoutEffect(() => {
+    const last = hubPage.current, seen = tr.anchored !== false;
+    if (last?.session !== sessionKey) hubPage.current = { session: sessionKey, seen: !last && seen };
+    else if (seen) last.seen = true;
+  }, [tr.anchored, sessionKey]);
 
   const handoffGroupState = useMemo(() => new Map<string, boolean>(), [mid, sid]);
   const linesNow = useRef(lines);
