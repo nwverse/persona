@@ -540,7 +540,9 @@ struct LockedSpecialFormsTests {
                 #expect(match.traits.contains(.notEnabled), "Button \(label) must be disabled when locked")
             }
         }
-        for el in elements where el.traits.contains(.button) && !allowedEnabledIDs.contains(el.id) {
+        // The chosen segment of a disabled segmented control comes without the not-enabled trait; that the control itself is
+        // disabled is checked by `enabledControlIDs`.
+        for el in elements where el.traits.contains(.button) && !el.traits.contains(.selected) && !allowedEnabledIDs.contains(el.id) {
             #expect(el.traits.contains(.notEnabled), "Unexpected enabled button: id=\(el.id) label=\(el.label)")
         }
         #expect(result.enabledControlIDs.isEmpty, "Unexpected enabled UIControls: \(result.enabledControlIDs)")

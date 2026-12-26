@@ -64,6 +64,7 @@ struct WebPublishConfirmCard: View {
                     .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { footerHeight = $0 }
                 }
             }
+            .accessibilityElement(children: .contain) // else its name goes over those of its buttons
             .accessibilityIdentifier("web-publish-confirm-card")
             .task(id: interaction.uid) {
                 let deps = WebPublishConfirmModel.Deps(
