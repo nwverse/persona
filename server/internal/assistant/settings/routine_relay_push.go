@@ -39,21 +39,31 @@ var errRoutineRelayPushQuietMigrated = errors.New("routine_relay_push_quiet alre
 const routineRelayPushQuietMigrationAttempts = 4
 
 // RoutineRelayPushQuietEffective reports whether routine completed relay replies in the main conversation skip
-// ordinary finished notifications (#37328). Once RoutineRelayPushQuiet is populated, push eligibility depends only on
-// it and never reads MainBackgroundFolded. When nil (before startup migration completes), it falls back to the legacy
-// coupled condition (fold_routine_relay_replies && main_background_folded, with nil fold treated as on).
+// ordinary finished notifications (#37328). It first requires fold_routine_relay_replies to be on so downgrading to an
+// older server (which preserves unknown routine_relay_push_quiet via settingshape.Preserving), turning the toggle off,
+// and upgrading again never silently suppresses notifications. (In the opposite downgrade direction—turning the toggle
+// from off to on on an older server—re-upgrading keeps notifications active until the user toggles it once.)
+// Once RoutineRelayPushQuiet is populated, push eligibility never reads MainBackgroundFolded; when nil (before startup
+// migration completes), it falls back to the legacy coupled condition (main_background_folded nil or true).
 func RoutineRelayPushQuietEffective(pushQuiet, foldRelay, mainBgFolded *bool) bool {
+	if !BoolOn(foldRelay) {
+		return false
+	}
 	if pushQuiet != nil {
 		return *pushQuiet
 	}
-	return BoolOn(foldRelay) && (mainBgFolded == nil || *mainBgFolded)
+	return mainBgFolded == nil || *mainBgFolded
 }
 
-// SetFoldRoutineRelayReplies updates the user-facing fold_routine_relay_replies flag and keeps the internal
-// routine_relay_push_quiet flag synchronized in one place.
+// SetFoldRoutineRelayReplies updates the user-facing fold_routine_relay_replies flag and synchronizes the internal
+// routine_relay_push_quiet flag whenever the toggle's effective value changes. Same-value writes still record
+// fold_routine_relay_replies without altering an already-migrated push preference.
 func SetFoldRoutineRelayReplies(foldRelay, pushQuiet **bool, on bool) {
+	changed := BoolOn(*foldRelay) != on
 	*foldRelay = new(on)
-	*pushQuiet = new(on)
+	if changed {
+		*pushQuiet = new(on)
+	}
 }
 
 // MigrateRoutineRelayPushQuiet snapshots the legacy coupled push eligibility into RoutineRelayPushQuiet once on

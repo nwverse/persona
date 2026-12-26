@@ -72,11 +72,37 @@ func TestRoutineRelayPushQuietEffectiveMatrix(t *testing.T) {
 				t.Fatalf("nil pushQuiet (relay=%v folded=%v) = %v, want %v", relay, folded, got, wantLegacy)
 			}
 			for _, pushQuiet := range []bool{false, true} {
-				if got := RoutineRelayPushQuietEffective(new(pushQuiet), relay, folded); got != pushQuiet {
-					t.Fatalf("explicit pushQuiet=%v (relay=%v folded=%v) = %v, want %v", pushQuiet, relay, folded, got, pushQuiet)
+				want := (relay != nil && *relay) && pushQuiet
+				if got := RoutineRelayPushQuietEffective(new(pushQuiet), relay, folded); got != want {
+					t.Fatalf("explicit pushQuiet=%v (relay=%v folded=%v) = %v, want %v", pushQuiet, relay, folded, got, want)
 				}
 			}
 		}
+	}
+}
+
+func TestSetFoldRoutineRelayRepliesSameValuePreservesPushQuiet(t *testing.T) {
+	fold, push := new(true), new(false)
+	// Same effective value (true -> true): keep migrated pushQuiet=false intact.
+	SetFoldRoutineRelayReplies(&fold, &push, true)
+	if fold == nil || !*fold || push == nil || *push {
+		t.Fatalf("same-value true mutated pushQuiet: fold=%v push=%v", fold, push)
+	}
+	// Changing effective value (true -> false -> true) synchronizes pushQuiet.
+	SetFoldRoutineRelayReplies(&fold, &push, false)
+	if fold == nil || *fold || push == nil || *push {
+		t.Fatalf("toggle false did not sync: fold=%v push=%v", fold, push)
+	}
+	SetFoldRoutineRelayReplies(&fold, &push, true)
+	if fold == nil || !*fold || push == nil || !*push {
+		t.Fatalf("toggle true did not sync: fold=%v push=%v", fold, push)
+	}
+	// Nil fold (effective false) written as false is a same-value write and leaves pushQuiet untouched.
+	var nilFold *bool
+	keepQuiet := new(true)
+	SetFoldRoutineRelayReplies(&nilFold, &keepQuiet, false)
+	if nilFold == nil || *nilFold || keepQuiet == nil || !*keepQuiet {
+		t.Fatalf("same-value false on nil fold mutated pushQuiet: fold=%v push=%v", nilFold, keepQuiet)
 	}
 }
 

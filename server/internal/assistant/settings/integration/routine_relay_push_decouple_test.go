@@ -135,6 +135,7 @@ type routineRelayRevisionStore struct {
 	rmu          sync.Mutex
 	injected     bool
 	onFirstWrite func()
+	onAfterWrite func()
 }
 
 var _ settings.RevisionStore = (*routineRelayRevisionStore)(nil)
@@ -159,11 +160,16 @@ func (s *routineRelayRevisionStore) CompareSettingsRevisions(ctx context.Context
 		s.injected = true
 	}
 	hook := s.onFirstWrite
+	after := s.onAfterWrite
 	s.rmu.Unlock()
 	if shouldInject && hook != nil {
 		hook()
 	}
-	return s.MemStore.CompareSettingsRevisions(ctx, expected, values)
+	revs, ok, err := s.MemStore.CompareSettingsRevisions(ctx, expected, values)
+	if err == nil && ok && values != nil && values[settings.ProfileKey] != nil && after != nil {
+		after()
+	}
+	return revs, ok, err
 }
 
 func relayBoolLabel(v *bool) string {
@@ -272,7 +278,6 @@ func observeRoutineRelayPush(t *testing.T, st assistant.Store, seed assistant.Se
 		svc.NodeEvent("server", "sessions.changed", raw)
 	}
 	sendSessions(work)
-	time.Sleep(15 * time.Millisecond)
 	done := work
 	done.Status = proto.StatusDone
 	done.LastText = "Verification passed."
@@ -382,10 +387,10 @@ func TestRoutineRelayPushStartupRunMigrates(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	migrated := make(chan struct{}, 1)
-	st.onFirstWrite = func() {
+	committed := make(chan struct{}, 1)
+	st.onAfterWrite = func() {
 		select {
-		case migrated <- struct{}{}:
+		case committed <- struct{}{}:
 		default:
 		}
 	}
@@ -404,29 +409,21 @@ func TestRoutineRelayPushStartupRunMigrates(t *testing.T) {
 		svc.Run(runCtx)
 	}()
 	select {
-	case <-migrated:
+	case <-committed:
 	case <-time.After(5 * time.Second):
 		cancel()
-		t.Fatal("Service.Run did not run startup migration for routine_relay_push_quiet")
-	}
-	// Wait briefly for the CompareSettingsRevisions call triggered right after onFirstWrite to commit, then cancel Run.
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		saved, _ := relayReadStoredProfile(t, st)
-		if saved.RoutineRelayPushQuiet != nil {
-			if *saved.RoutineRelayPushQuiet {
-				cancel()
-				t.Fatalf("Service.Run migrated RoutineRelayPushQuiet = true, want false")
-			}
-			cancel()
-			<-done
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
+		<-done
+		t.Fatal("Service.Run did not commit startup migration for routine_relay_push_quiet")
 	}
 	cancel()
 	<-done
-	t.Fatal("Service.Run did not persist RoutineRelayPushQuiet")
+	saved, _ := relayReadStoredProfile(t, st)
+	if saved.RoutineRelayPushQuiet == nil {
+		t.Fatal("Service.Run did not persist RoutineRelayPushQuiet")
+	}
+	if *saved.RoutineRelayPushQuiet {
+		t.Fatalf("Service.Run migrated RoutineRelayPushQuiet = true, want false")
+	}
 }
 
 func TestRoutineRelayPushDecoupledFromBackgroundFoldAndLayout(t *testing.T) {
@@ -494,23 +491,43 @@ func TestRoutineRelayPushSyncedAcrossAllWritePaths(t *testing.T) {
 		if pushed := observeRoutineRelayPush(t, st, seed, true, nil); !pushed {
 			t.Fatal("migrated relay=true + fold=false must keep notifications enabled")
 		}
+		// Same-value PUT (true -> true) must not flip the migrated push preference to quiet.
+		if pushed := observeRoutineRelayPush(t, st, seed, false, func(svc *assistant.Service, _ *routineRelayPushHub) {
+			relayPutAssistant(t, svc, `{"fold_routine_relay_replies":true}`)
+			saved, _ := relayReadStoredProfile(t, st)
+			if saved.RoutineRelayPushQuiet == nil || *saved.RoutineRelayPushQuiet {
+				t.Fatalf("same-value PUT true mutated RoutineRelayPushQuiet: %s", relayBoolLabel(saved.RoutineRelayPushQuiet))
+			}
+		}); !pushed {
+			t.Fatal("same-value PUT fold_routine_relay_replies=true must not suppress notifications")
+		}
+		// Toggling off and then back on changes the effective value and syncs RoutineRelayPushQuiet.
+		if pushed := observeRoutineRelayPush(t, st, seed, false, func(svc *assistant.Service, _ *routineRelayPushHub) {
+			relayPutAssistant(t, svc, `{"fold_routine_relay_replies":false}`)
+			saved, _ := relayReadStoredProfile(t, st)
+			if saved.RoutineRelayPushQuiet == nil || *saved.RoutineRelayPushQuiet {
+				t.Fatalf("PUT false did not keep RoutineRelayPushQuiet=false: %s", relayBoolLabel(saved.RoutineRelayPushQuiet))
+			}
+		}); !pushed {
+			t.Fatal("expected normal push after PUT fold_routine_relay_replies=false")
+		}
 		if pushed := observeRoutineRelayPush(t, st, seed, false, func(svc *assistant.Service, _ *routineRelayPushHub) {
 			relayPutAssistant(t, svc, `{"fold_routine_relay_replies":true}`)
 			saved, _ := relayReadStoredProfile(t, st)
 			if saved.RoutineRelayPushQuiet == nil || !*saved.RoutineRelayPushQuiet {
-				t.Fatalf("PUT true did not sync RoutineRelayPushQuiet: %s", relayBoolLabel(saved.RoutineRelayPushQuiet))
+				t.Fatalf("PUT true after false did not sync RoutineRelayPushQuiet: %s", relayBoolLabel(saved.RoutineRelayPushQuiet))
 			}
 		}); pushed {
-			t.Fatal("expected quiet push after PUT fold_routine_relay_replies=true")
+			t.Fatal("expected quiet push after PUT fold_routine_relay_replies=true following false")
 		}
 		if pushed := observeRoutineRelayPush(t, st, seed, false, func(svc *assistant.Service, _ *routineRelayPushHub) {
 			relayPutAssistant(t, svc, `{"fold_routine_relay_replies":false}`)
 			saved, _ := relayReadStoredProfile(t, st)
 			if saved.RoutineRelayPushQuiet == nil || *saved.RoutineRelayPushQuiet {
-				t.Fatalf("PUT false did not sync RoutineRelayPushQuiet: %s", relayBoolLabel(saved.RoutineRelayPushQuiet))
+				t.Fatalf("PUT false after true did not sync RoutineRelayPushQuiet: %s", relayBoolLabel(saved.RoutineRelayPushQuiet))
 			}
 		}); !pushed {
-			t.Fatal("expected normal push after PUT fold_routine_relay_replies=false")
+			t.Fatal("expected normal push after PUT fold_routine_relay_replies=false following true")
 		}
 	})
 
@@ -724,35 +741,63 @@ func TestRoutineRelayPushSyncedAcrossAllWritePaths(t *testing.T) {
 
 func TestRoutineRelayPushLegacyDowngradeReMigrates(t *testing.T) {
 	ctx := context.Background()
-	st := newRoutineRelayRevisionStore()
-	seed := assistant.Settings{
-		MachineID:               "server",
-		Main:                    "main-1",
-		FoldRoutineRelayReplies: new(true),
-		MainBackgroundFolded:    new(true),
-	}
-	if err := st.PutSetting(ctx, settings.ProfileKey, seed); err != nil {
-		t.Fatal(err)
-	}
-	if pushed := observeRoutineRelayPush(t, st, seed, true, nil); pushed {
-		t.Fatal("expected quiet push after initial migration")
-	}
 
-	// Simulate downgrade to an older server that drops routine_relay_push_quiet while changing fold to false.
-	st.SetRaw(settings.ProfileKey, []byte(`{"machine_id":"server","main":"main-1","fold_routine_relay_replies":true,"main_background_folded":false}`))
+	t.Run("preserved_unknown_field_toggle_off_restores_push", func(t *testing.T) {
+		st := newRoutineRelayRevisionStore()
+		seed := assistant.Settings{
+			MachineID:               "server",
+			Main:                    "main-1",
+			FoldRoutineRelayReplies: new(true),
+			MainBackgroundFolded:    new(true),
+		}
+		if err := st.PutSetting(ctx, settings.ProfileKey, seed); err != nil {
+			t.Fatal(err)
+		}
+		if pushed := observeRoutineRelayPush(t, st, seed, true, nil); pushed {
+			t.Fatal("expected quiet push after initial migration")
+		}
 
-	// Upgrade again: re-migration recomputes from current values (true && false = false) without rewriting FoldRoutineRelayReplies.
-	if pushed := observeRoutineRelayPush(t, st, seed, true, func(_ *assistant.Service, _ *routineRelayPushHub) {
-		saved, _ := relayReadStoredProfile(t, st)
-		if saved.RoutineRelayPushQuiet == nil || *saved.RoutineRelayPushQuiet {
-			t.Fatalf("re-migration after downgrade = %s, want false", relayBoolLabel(saved.RoutineRelayPushQuiet))
+		// Real older server uses settingshape.Preserving, so unknown routine_relay_push_quiet stays true when the user
+		// turns fold_routine_relay_replies off on the older version.
+		st.SetRaw(settings.ProfileKey, []byte(`{"machine_id":"server","main":"main-1","fold_routine_relay_replies":false,"main_background_folded":true,"routine_relay_push_quiet":true}`))
+
+		// Re-upgrading must not suppress notifications even though routine_relay_push_quiet is still true.
+		if pushed := observeRoutineRelayPush(t, st, seed, true, nil); !pushed {
+			t.Fatal("expected normal push after downgrade toggle-off and re-upgrade")
 		}
-		if saved.FoldRoutineRelayReplies == nil || !*saved.FoldRoutineRelayReplies {
-			t.Fatalf("re-migration modified FoldRoutineRelayReplies = %s, want true", relayBoolLabel(saved.FoldRoutineRelayReplies))
+	})
+
+	t.Run("missing_field_remigrates", func(t *testing.T) {
+		st := newRoutineRelayRevisionStore()
+		seed := assistant.Settings{
+			MachineID:               "server",
+			Main:                    "main-1",
+			FoldRoutineRelayReplies: new(true),
+			MainBackgroundFolded:    new(true),
 		}
-	}); !pushed {
-		t.Fatal("expected normal push after re-migration with fold=false")
-	}
+		if err := st.PutSetting(ctx, settings.ProfileKey, seed); err != nil {
+			t.Fatal(err)
+		}
+		if pushed := observeRoutineRelayPush(t, st, seed, true, nil); pushed {
+			t.Fatal("expected quiet push after initial migration")
+		}
+
+		// When routine_relay_push_quiet is absent, startup migration recomputes from current values without rewriting
+		// FoldRoutineRelayReplies.
+		st.SetRaw(settings.ProfileKey, []byte(`{"machine_id":"server","main":"main-1","fold_routine_relay_replies":true,"main_background_folded":false}`))
+
+		if pushed := observeRoutineRelayPush(t, st, seed, true, func(_ *assistant.Service, _ *routineRelayPushHub) {
+			saved, _ := relayReadStoredProfile(t, st)
+			if saved.RoutineRelayPushQuiet == nil || *saved.RoutineRelayPushQuiet {
+				t.Fatalf("re-migration after missing field = %s, want false", relayBoolLabel(saved.RoutineRelayPushQuiet))
+			}
+			if saved.FoldRoutineRelayReplies == nil || !*saved.FoldRoutineRelayReplies {
+				t.Fatalf("re-migration modified FoldRoutineRelayReplies = %s, want true", relayBoolLabel(saved.FoldRoutineRelayReplies))
+			}
+		}); !pushed {
+			t.Fatal("expected normal push after re-migration with fold=false")
+		}
+	})
 }
 
 func TestRoutineRelayPushMigrationConcurrentWritePreserved(t *testing.T) {
