@@ -3032,6 +3032,7 @@ func (n *Node) assistantSessionsIn(pass *codexListPass) []proto.Session {
 		interactive, withdrawable := p.tui && p.tuiNote == "", tuisubmit.Withdrawable(p.ownerInputsLocked(), p.waiting)
 		liveTasks := p.backgroundTaskDetailsLocked()
 		procModel := p.model.Model
+		checksQueue := p.agent == "claude" && (!p.tui || p.tuiNote != "") // interactive Claude Code lists no queue
 		p.mu.Unlock()
 		if !busy {
 			if st, ok := n.state.get(p.id); ok && st.AwaitingFirstMessage {
@@ -3101,6 +3102,9 @@ func (n *Node) assistantSessionsIn(pass *codexListPass) []proto.Session {
 		}
 		// A queue-only capability set would suppress the headless defaults in assistantRewindCaps.
 		n.decorateIn(&s, pass)
+		if s.Capabilities != nil {
+			s.Capabilities.QueueExpected = checksQueue || liveCodex
+		}
 		if liveCodex && s.Capabilities != nil {
 			s.Capabilities.QueueEdit = proto.Bool(true)
 			s.Capabilities.QueueSendNow = proto.Bool(true)
