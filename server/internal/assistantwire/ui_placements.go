@@ -67,6 +67,51 @@ func UIPlacementCapabilities(present []string) []string {
 	return capabilities
 }
 
+// IsUIPlacementCapability reports whether a feature flag is reserved for Hub negotiation of the public placement owner.
+func IsUIPlacementCapability(feature string) bool {
+	switch feature {
+	case CapabilityUIPlacementsV1,
+		CapabilityUIPlacementsEntryPresentationV1,
+		CapabilityUIPlacementsTimelineV1,
+		CapabilityUIPlacementsComposerSlotsV1,
+		CapabilityUIPlacementsPlanV1,
+		CapabilityUIPlacementsUsageV1:
+		return true
+	default:
+		return false
+	}
+}
+
+// IsUIPlacementRoute reports whether an HTTP route pattern belongs to the UI placements resource family.
+func IsUIPlacementRoute(pattern string) bool {
+	return IsUIPlacementUsageRoute(pattern) ||
+		pattern == RouteUIPlacementsGet ||
+		pattern == RouteUIPlacementsPatch ||
+		pattern == RouteUIPlacementsPlanGet ||
+		pattern == RoutePrivatePlacementsGet ||
+		pattern == RoutePrivatePlacementsPatch
+}
+
+// UIPlacementCapabilitiesMet reports whether a placement Manager's advertised capabilities satisfy the route and query.
+func UIPlacementCapabilitiesMet(pattern string, query url.Values, capabilities []string) bool {
+	if IsUIPlacementUsageRoute(pattern) && !slices.Contains(capabilities, CapabilityUIPlacementsUsageV1) {
+		return false
+	}
+	if pattern == RouteUIPlacementsPlanGet && !slices.Contains(capabilities, CapabilityUIPlacementsPlanV1) {
+		return false
+	}
+	if query.Has("view") && !slices.Contains(capabilities, CapabilityUIPlacementsEntryPresentationV1) {
+		return false
+	}
+	if query.Has(UIPlacementTimelineQuery) && !slices.Contains(capabilities, CapabilityUIPlacementsTimelineV1) {
+		return false
+	}
+	if query.Has(UIPlacementComposerSlotsQuery) && !slices.Contains(capabilities, CapabilityUIPlacementsComposerSlotsV1) {
+		return false
+	}
+	return true
+}
+
 // ValidUIPlacementTimelineQuery accepts omission or exactly ?timeline=1.
 func ValidUIPlacementTimelineQuery(query url.Values) bool {
 	return validOptionalOneQuery(query, UIPlacementTimelineQuery)
