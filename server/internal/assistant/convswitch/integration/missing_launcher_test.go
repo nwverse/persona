@@ -114,6 +114,28 @@ func TestSwitchedConversationMissingLauncher(t *testing.T) {
 	}
 }
 
+// The refusal says where to choose another launcher: in the conversation's model panel when it runs one of its own, as the
+// default does not move it, and in Model configuration when it follows the default.
+func TestMissingLauncherRefusalSaysWhereToChoose(t *testing.T) {
+	for _, switched := range []bool{true, false} {
+		for follows, key := range map[bool]string{false: "launcher_no_substitute_own", true: "launcher_no_substitute"} {
+			svc, _ := missingLauncherService(t, "claude-work", "claude-work", 10*time.Millisecond, nil, func(st *handoffTestStore) {
+				must(t, st.PutSetting(t.Context(), models.ModelRecordKey("assistant"), models.ModelRecord{Revision: 1, Binding: assistantwire.ModelBinding{Provider: "launcher.claude-work"}}))
+				if follows {
+					must(t, st.PutSetting(t.Context(), settings.ProfileKey, map[string]any{"machine_id": "server", "main": "main-chat", "main_machine_id": "server", "leaders": []string{"chat"}}))
+				}
+				if !switched {
+					st.putConv(aliasRoot("server"))
+				}
+			})
+			p, err := svc.SendParams(t.Context(), assistant.SendParams{MachineID: "server", SessionID: "chat", Params: map[string]any{"text": "continue"}})
+			if want := i18n.T(i18n.Default, "assistant-start."+key, i18n.Args{"launcher": "claude-work", "machine": "Server"}); err == nil || err.Error() != want {
+				t.Errorf("switched %v, follows %v: sent with %v (%v), want the refusal %q", switched, follows, p, err, want)
+			}
+		}
+	}
+}
+
 // The second message does not wait again: the conversation already ran on the substitute.
 func TestSwitchedConversationWaitsForItsLauncherOnce(t *testing.T) {
 	svc, _ := missingLauncherService(t, "claude-work", "gw-b", time.Minute, map[string][]string{"claude-work": {"gw-b"}})

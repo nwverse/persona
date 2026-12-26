@@ -275,8 +275,12 @@ func TestSwitchedConversationTakesWhatStandsInForTheDefault(t *testing.T) {
 			got, p, err := tc.send(ctx, tc.component(t))
 			if tc.want == "" {
 				var refusal *i18n.Message
-				if !errors.As(err, &refusal) || refusal.Key != "assistant-start.launcher_no_substitute" {
-					t.Fatalf("on %q with %v (%v), want a refusal", got, p, err)
+				key := "assistant-start.launcher_no_substitute"
+				if !tc.follows || tc.pinned || tc.model != "" {
+					key = "assistant-start.launcher_no_substitute_own"
+				}
+				if !errors.As(err, &refusal) || refusal.Key != key {
+					t.Fatalf("on %q with %v (%v), want the refusal %s", got, p, err, key)
 				}
 				return
 			}
