@@ -1,6 +1,7 @@
 package persona.feature.settings
 
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isDialog
@@ -9,6 +10,7 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.MutableStateFlow
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -121,6 +123,7 @@ class TimelinePlacementSettingsTest {
     private class FakeEditor(
         snapshot: UIPlacementSnapshot,
         access: UIPlacementAccess = UIPlacementAccess.Ready,
+        var onEdit: suspend (UIPlacementSnapshot, UIPlacementPatch) -> UIPlacementEditResult = { _, _ -> UIPlacementEditResult.Saved },
     ) : UIPlacementEditor {
         override val state = MutableStateFlow(UIPlacementEditorState(snapshot, access))
         val patches = mutableListOf<UIPlacementPatch>()
@@ -128,8 +131,9 @@ class TimelinePlacementSettingsTest {
         override fun refresh() = Unit
 
         override suspend fun edit(preview: UIPlacementSnapshot, change: UIPlacementEdit): UIPlacementEditResult {
-            patches += change.patch(preview)
-            return UIPlacementEditResult.Saved
+            val patch = change.patch(preview)
+            patches += patch
+            return onEdit(preview, patch)
         }
     }
 
@@ -249,10 +253,10 @@ class TimelinePlacementSettingsTest {
         choice("Background group").performClick()
 
         rule.onNodeWithText("Previously saved choices not yet active (4)").assertExists()
-        rule.onNodeWithText("Supervision updates: On timeline").assertExists()
-        rule.onNodeWithText("Default state: Expanded").assertExists()
-        rule.onNodeWithText("Grouping: Merge adjacent").assertExists()
-        rule.onNodeWithText("Appearance: Compact").assertExists()
+        rule.onNodeWithText("Android phone · Supervision updates: On timeline").assertExists()
+        rule.onNodeWithText("Android phone · Default state: Expanded").assertExists()
+        rule.onNodeWithText("Android phone · Grouping: Merge adjacent").assertExists()
+        rule.onNodeWithText("Android phone · Appearance: Compact").assertExists()
         rule.onNodeWithTag("timeline-keep-inactive-row").performClick()
         rule.onNodeWithText("Apply to all assistants").performClick()
         rule.waitForIdle()
@@ -363,5 +367,139 @@ class TimelinePlacementSettingsTest {
         choice("收进后台组").performClick()
 
         rule.onNodeWithText("将应用到所有助手", substring = true).assertExists()
+    }
+
+    @Test fun inactiveChoicesDistinguishScopesAndUseLocalizedGenericFallbacksWithoutRawIds() {
+        val multiScopeInactive = listOf(
+            UIPlacementTimelineBucket(
+                scope = UIPlacementScope("web:regular"),
+                entries = listOf(
+                    UIPlacementTimelineEntry(UIPlacementTimelineClassID.Supervision, UIPlacementTimelinePosition.Outside),
+                ),
+            ),
+            UIPlacementTimelineBucket(
+                scope = phone,
+                entries = listOf(
+                    UIPlacementTimelineEntry(UIPlacementTimelineClassID.Supervision, UIPlacementTimelinePosition.Outside),
+                ),
+            ),
+            UIPlacementTimelineBucket(
+                scope = UIPlacementScope("watch:compact"),
+                entries = listOf(
+                    UIPlacementTimelineEntry(
+                        UIPlacementTimelineClassID.Unknown("future_signal"),
+                        UIPlacementTimelinePosition.Unknown("floating_dock"),
+                    ),
+                ),
+            ),
+        )
+        val editor = FakeEditor(timelineSnapshot(adopted = false, overrides = multiScopeInactive))
+        render(editor)
+
+        rule.onNodeWithText("Timeline").performClick()
+        rule.onNodeWithText("Mode changes").performClick()
+        choice("Background group").performClick()
+
+        rule.onNodeWithText("Previously saved choices not yet active (3)").assertExists()
+        // Same class across two scopes must show distinct localized scope names rather than duplicate lines.
+        rule.onNodeWithText("Web · Supervision updates: On timeline").assertExists()
+        rule.onNodeWithText("Android phone · Supervision updates: On timeline").assertExists()
+        // Unknown scope, class, and position must use generic localized labels and never expose raw IDs or English wire names.
+        rule.onNodeWithText("Other device · Other category: Other option").assertExists()
+        rule.onNodeWithText("watch:compact", substring = true).assertDoesNotExist()
+        rule.onNodeWithText("future_signal", substring = true).assertDoesNotExist()
+        rule.onNodeWithText("Future Signal", substring = true).assertDoesNotExist()
+        rule.onNodeWithText("floating_dock", substring = true).assertDoesNotExist()
+    }
+
+    @Test fun takeoverFailurePreservesDialogCheckboxAndAllowsManualRetryWithoutAutoRetry() {
+        val inactive = listOf(
+            UIPlacementTimelineBucket(
+                scope = UIPlacementScope("web:regular"),
+                entries = listOf(
+                    UIPlacementTimelineEntry(UIPlacementTimelineClassID.Supervision, UIPlacementTimelinePosition.Outside),
+                ),
+            ),
+        )
+        var attempts = 0
+        val editor = FakeEditor(timelineSnapshot(adopted = false, overrides = inactive))
+        editor.onEdit = { _, _ ->
+            attempts++
+            if (attempts == 1) UIPlacementEditResult.Failed else UIPlacementEditResult.Saved
+        }
+        render(editor)
+
+        rule.onNodeWithText("Timeline").performClick()
+        rule.onNodeWithText("Mode changes").performClick()
+        choice("Background group").performClick()
+
+        rule.onNodeWithTag("timeline-keep-inactive-row").performClick()
+        rule.onNodeWithTag("timeline-keep-inactive-checkbox", useUnmergedTree = true).assertIsOn()
+        rule.onNodeWithText("Apply to all assistants").performClick()
+        rule.waitForIdle()
+
+        // First attempt failed with unchanged revision & digest: dialog stays open, edit & checkbox preserved,
+        // inline error shown, and no automatic retry happened.
+        assertEquals(1, editor.patches.size)
+        rule.onNodeWithText("Apply timeline layout to all assistants?").assertExists()
+        rule.onNodeWithText("Pending change: Mode changes (On timeline → Background group)").assertExists()
+        rule.onNodeWithTag("timeline-keep-inactive-checkbox", useUnmergedTree = true).assertIsOn()
+        rule.onNodeWithTag("timeline-takeover-error").assertExists()
+
+        // Manual retry succeeds and closes the dialog, still carrying keepInactiveChoices = true.
+        rule.onNodeWithText("Apply to all assistants").performClick()
+        rule.waitForIdle()
+        assertEquals(2, editor.patches.size)
+        val retryTakeover = editor.patches.last().operations.first() as UIPlacementTakeOverTimeline
+        assertEquals(true, retryTakeover.keepInactiveChoices)
+        rule.onNodeWithText("Apply timeline layout to all assistants?").assertDoesNotExist()
+    }
+
+    @Test fun takeoverInFlightIsNonDismissibleAndClosesWithConflictWhenRevisionOrDigestChanges() {
+        val gate = CompletableDeferred<UIPlacementEditResult>()
+        val initial = timelineSnapshot(adopted = false)
+        val editor = FakeEditor(initial)
+        editor.onEdit = { _, _ -> gate.await() }
+        render(editor)
+
+        rule.onNodeWithText("Timeline").performClick()
+        rule.onNodeWithText("Mode changes").performClick()
+        choice("Background group").performClick()
+        rule.onNodeWithText("Apply to all assistants").performClick()
+        rule.waitForIdle()
+
+        // While submitting, Cancel is disabled and tapping it cannot dismiss the dialog.
+        rule.onNodeWithText("Cancel").assertIsNotEnabled()
+        rule.onNodeWithText("Apply timeline layout to all assistants?").assertExists()
+
+        // Simulate server revision moving before the failed result returns -> dialog closes and reports conflict.
+        editor.state.value = UIPlacementEditorState(
+            initial.copy(layout = initial.layout.copy(revision = UIPlacementRevision("rev-2"))),
+            UIPlacementAccess.Ready,
+        )
+        gate.complete(UIPlacementEditResult.Failed)
+        rule.waitForIdle()
+
+        rule.onNodeWithText("Apply timeline layout to all assistants?").assertDoesNotExist()
+        rule.onNodeWithText("The layout has changed.", substring = true).assertExists()
+
+        // Also verify recommendation digest changing while dialog is open closes it with conflict notice.
+        val snap2 = editor.state.value.snapshot!!
+        val digestGate = CompletableDeferred<UIPlacementEditResult>()
+        editor.onEdit = { _, _ -> digestGate.await() }
+        rule.onNodeWithText("Mode changes").performClick()
+        choice("Background group").performClick()
+        rule.onNodeWithText("Apply to all assistants").performClick()
+        rule.waitForIdle()
+
+        editor.state.value = UIPlacementEditorState(
+            snap2.copy(recommendation = snap2.recommendation.copy(digest = "timeline-digest-2")),
+            UIPlacementAccess.Ready,
+        )
+        digestGate.complete(UIPlacementEditResult.Unavailable)
+        rule.waitForIdle()
+
+        rule.onNodeWithText("Apply timeline layout to all assistants?").assertDoesNotExist()
+        rule.onNodeWithText("The layout has changed.", substring = true).assertExists()
     }
 }
