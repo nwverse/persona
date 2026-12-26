@@ -135,8 +135,18 @@ test('the other live screen entries follow the screen-share module of the comput
   const read = path => readFileSync(new URL('../entry/src/main/ets/' + path, import.meta.url), 'utf8');
   const sections = read('components/MachineOpsSections.ets');
   assert.match(sections, /desktopEntryKind\(this\.shown\(\), this\.online, this\.model\.screenShareAllowedFor\(this\.row\)\)/);
-  assert.match(sections, /if \(this\.info\.screen_sharing && this\.model\.screenShareAllowedFor\(this\.row\)\)/);
-  assert.match(read('components/FoldInspectorPanel.ets'), /this\.model\.screenShareAllowedFor\(machine\)[\s\S]{0,1800}?this\.onPopOutScreenWindow\(machine\)/);
+  const visibility = sections.match(/  private screenVisibility\(\): Visibility \{[\s\S]*?\n  \}/);
+  assert.ok(visibility);
+  const Section = new Function('Visibility', 'return ' + stripTypeScriptTypes('class Section {' + visibility[0] + '}'))({ Visible: 0, None: 2 });
+  const section = new Section();
+  section.model = { screenShareAllowedFor: () => true };
+  assert.equal(section.screenVisibility(), 0);
+  section.model.screenShareAllowedFor = () => false;
+  assert.equal(section.screenVisibility(), 2);
+  for (const id of ['unlock', 'open_screen']) {
+    assert.match(sections, new RegExp("\\.visibility\\(this\\.screenVisibility\\(\\)\\)\\s*\\.id\\('machines\\.computer\\." + id + "'\\)"), id);
+  }
+  assert.match(read('components/FoldInspectorPanel.ets'), /this\.onPopOutScreenWindow\(machine\)[\s\S]{0,60}?\.visibility\(this\.model\.screenShareAllowedFor\(machine\)[\s\S]{0,260}?fold\.workbench\.machine\.popout/);
   assert.match(read('pages/Index.ets'), /canPopOut: this\.workstation\.canPopOutWindowNow\(\) && this\.detailModel\.screenShareAllowedFor\(this\.inChatScreenRow\)/);
   for (const path of ['components/SettingsV2View.ets', 'components/SettingsDirectory.ets']) {
     assert.match(read(path), /odel\.screenShareModuleAllowed\(\) && (?:this\.)?model\.machines\.some/, path);

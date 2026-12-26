@@ -610,6 +610,11 @@ export struct MachineComputerControlSection {
     }
   }
 
+  /** Both live screen buttons go while this computer's hub has screen sharing switched off. */
+  private screenVisibility(): Visibility {
+    return this.model.screenShareAllowedFor(this.row) ? Visibility.Visible : Visibility.None;
+  }
+
   private async triggerOneTapUnlock(): Promise<void> {
     Haptics.tap();
     const name = this.row.title || this.row.id;
@@ -721,17 +726,19 @@ export struct MachineComputerControlSection {
                 .fontColor(Colors.working)
                 .width('100%')
               Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(Tokens.spaceS), cross: LengthMetrics.vp(Tokens.spaceS) } }) {
-                if (this.info.screen_sharing && this.model.screenShareAllowedFor(this.row)) {
+                if (this.info.screen_sharing) {
                   if (this.hasSavedCredential) {
                     Button(tr('screen_one_tap_unlock'), { type: ButtonType.Capsule })
                       .attributeModifier(ButtonStyles.primary)
                       .constraintSize({ minHeight: Tokens.touch })
+                      .visibility(this.screenVisibility())
                       .id('machines.computer.unlock')
                       .onClick((): void => { void this.triggerOneTapUnlock(); })
                   }
                   Button(tr('computer_screen_open'), { type: ButtonType.Capsule })
                     .attributeModifier(this.hasSavedCredential ? ButtonStyles.secondary : ButtonStyles.primary)
                     .constraintSize({ minHeight: Tokens.touch })
+                    .visibility(this.screenVisibility())
                     .id('machines.computer.open_screen')
                     .onClick((): void => { Haptics.tap(); this.onOpenScreen(this.row, false); })
                 }
