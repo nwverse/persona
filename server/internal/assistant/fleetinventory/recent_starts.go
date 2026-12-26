@@ -3,6 +3,7 @@ package fleetinventory
 import (
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
@@ -34,6 +35,32 @@ type RecentStarts struct {
 	mu  sync.Mutex
 	by  map[recentStartKey]recentStartEntry
 	ttl time.Duration
+	ver atomic.Uint64
+}
+
+// Version returns a monotonic counter advanced on every mutation to RecentStarts.
+func (r *RecentStarts) Version() uint64 {
+	if r == nil {
+		return 0
+	}
+	return r.ver.Load() + 1
+}
+
+// NextExpiry returns the earliest expiration time among retained entries, or zero
+// when no recent starts are active.
+func (r *RecentStarts) NextExpiry() time.Time {
+	if r == nil {
+		return time.Time{}
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var earliest time.Time
+	for _, e := range r.by {
+		if earliest.IsZero() || e.expiresAt.Before(earliest) {
+			earliest = e.expiresAt
+		}
+	}
+	return earliest
 }
 
 // Record stores a newly started conversation for machine until ttl elapses or the
@@ -58,6 +85,7 @@ func (r *RecentStarts) Record(machine string, row proto.Session, now time.Time) 
 		r.evictOldestLocked()
 	}
 	r.by[k] = recentStartEntry{row: row, expiresAt: now.Add(ttl)}
+	r.ver.Add(1)
 }
 
 // Lookup returns a non-expired newly started conversation for machine and sid.
@@ -92,12 +120,16 @@ func (r *RecentStarts) Forget(machine, sid string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if machine != "" {
-		delete(r.by, recentStartKey{machine: machine, session: sid})
+		if _, ok := r.by[recentStartKey{machine: machine, session: sid}]; ok {
+			delete(r.by, recentStartKey{machine: machine, session: sid})
+			r.ver.Add(1)
+		}
 		return
 	}
 	for k := range r.by {
 		if k.session == sid {
 			delete(r.by, k)
+			r.ver.Add(1)
 		}
 	}
 }
@@ -133,6 +165,7 @@ func (r *RecentStarts) Merge(machine string, list []proto.Session, now time.Time
 		}
 		if listed[k.session] {
 			delete(r.by, k)
+			r.ver.Add(1)
 			continue
 		}
 		row := e.row
@@ -164,6 +197,7 @@ func (r *RecentStarts) pruneLocked(now time.Time) {
 	for k, e := range r.by {
 		if !e.expiresAt.After(now) {
 			delete(r.by, k)
+			r.ver.Add(1)
 		}
 	}
 }

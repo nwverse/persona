@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 
 from . import calendar_card, feed, outbound, transport
 from .agent_trusted import (
-    AGENT_TRUSTED_SCOPE_DM, AGENT_TRUSTED_SCOPE_GROUP,
+    AGENT_TRUSTED_SCOPE_DM, AGENT_TRUSTED_SCOPE_GROUP, BOT_SENDER_TYPES,
     classify_trusted_chat_kind, format_trusted_requester_context,
     match_trusted_prefix, trusted_scope_rank,
 )
@@ -1040,7 +1040,7 @@ class Connector:
                 return True
         return False
 
-    def _resolve_trusted_chat_kind(self, m, need_lookup, prior_chat=None):
+    def _resolve_trusted_chat_kind(self, m, need_lookup, prior_chat=None, *, allow_bot_chat=False):
         chat_id = str(m.get("chat") or "")
         chat_row = prior_chat if prior_chat is not None else (self.store.chat(chat_id) or {})
         kind, blocked = classify_trusted_chat_kind(
@@ -1048,6 +1048,7 @@ class Connector:
             msg_unknown=bool(m.get("chat_kind_unknown")),
             store_kind=chat_row.get("kind") or "",
             store_bot=bool(chat_row.get("bot")),
+            allow_bot_chat=allow_bot_chat,
         )
         if blocked:
             return "", True
@@ -1065,13 +1066,14 @@ class Connector:
             store_kind=chat_row.get("kind") or "",
             store_bot=bool(chat_row.get("bot")),
             info_kind=info.get("kind") or "",
+            allow_bot_chat=allow_bot_chat,
         )
 
     def _resolve_trusted_agent_request(self, m, me, prior_chat=None):
         """Match a fresh live non-owner message against agent_trusted_rules.
 
         Returns (request, trigger, route, trusted_scope) or None. Fails closed on unknown or conflicting
-        conversation types and strictly filters system, bot, recalled, old, hook and reply-suffix messages.
+        conversation types and strictly filters system, non-opt-in bot, recalled, old, hook and reply-suffix messages.
         """
         if not me or not m or not self.trusted_rules:
             return None
@@ -1084,15 +1086,18 @@ class Connector:
             return None
         if m.get("recalled") or m.get("deleted"):
             return None
-        sender_type = str(m.get("sender_type") or "").strip().lower()
-        if sender_type and sender_type != "user":
+        if self._own_chats.get(me) == chat_id:
             return None
-        if self._own_chats.get(me) == chat_id or self._trusted_sender_is_bot(chat_id, sender_id):
+        sender_type = str(m.get("sender_type") or "").strip().lower()
+        sender_is_bot = sender_type in BOT_SENDER_TYPES or self._trusted_sender_is_bot(chat_id, sender_id)
+        if sender_type and sender_type != "user" and not sender_is_bot:
             return None
         if time.time() - (m.get("at") or 0) > AGENT_FRESH_SECONDS:
             return None
 
         sender_rules = [r for r in self.trusted_rules if r.sender_id == sender_id]
+        if sender_is_bot:
+            sender_rules = [r for r in sender_rules if r.allow_bot is True]
         if not sender_rules:
             return None
         self._refresh_routes_if_changed()
@@ -1113,7 +1118,17 @@ class Connector:
         need_lookup = self._trusted_needs_chat_kind(m, me, sender_rules, sources, mentioned, mentioned_text)
         chat_kind, blocked = self._resolve_trusted_chat_kind(m, need_lookup, prior_chat=prior_chat)
         if blocked:
-            return None
+            # If the conversation is a 1:1 bot chat (not official/system), allow only rules with allow_bot=True.
+            bot_rules = [r for r in sender_rules if r.allow_bot is True]
+            if not bot_rules:
+                return None
+            need_bot_lookup = self._trusted_needs_chat_kind(m, me, bot_rules, sources, mentioned, mentioned_text)
+            chat_kind, blocked = self._resolve_trusted_chat_kind(
+                m, need_bot_lookup, prior_chat=prior_chat, allow_bot_chat=True,
+            )
+            if blocked:
+                return None
+            sender_rules = bot_rules
 
         matched_rules = [r for r in sender_rules if r.matches_chat(chat_id, chat_kind)]
         if not matched_rules:

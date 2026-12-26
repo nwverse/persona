@@ -150,6 +150,7 @@ func SettingDecisionClass(key, action string, hasFields bool) DecisionClass {
 		key == "assistant.kb_topics",
 		key == "assistant.meeting_attendance_default",
 		key == "assistant.task_workspace_preference",
+		key == "assistant.agent_reply_wake_default",
 		key == "agents.hidden_dirs",
 		key == "assistant.hidden_dirs",
 		key == "agents.blocked_herdr_sessions",

@@ -29,9 +29,31 @@ type durableHistoryPorts struct {
 	AfterHistorySync      func(ctx context.Context, st durablehistory.PageStore, machine string, c proto.Session)
 }
 
-// NewDurableHistory constructs durable history on the root's narrow ports.
+// NewDurableHistory constructs durable history on the root's narrow ports. Required host and post-sync ports are
+// verified at construction time so none can be silently dropped.
 func NewDurableHistory(base platform.Base, routes platform.Routes, p DurableHistoryPorts, opts ...durablehistory.Option) *durablehistory.Component {
-	return durablehistory.New(durableHistoryHost{Base: base, Routes: routes, durableHistoryPorts: p}, opts...)
+	requireDurableHistoryPorts(base, routes, p)
+	allOpts := make([]durablehistory.Option, 0, len(opts)+1)
+	allOpts = append(allOpts, durablehistory.WithAfterHistorySync(p.AfterHistorySync))
+	allOpts = append(allOpts, opts...)
+	return durablehistory.New(durableHistoryHost{Base: base, Routes: routes, durableHistoryPorts: p}, allOpts...)
+}
+
+func requireDurableHistoryPorts(base platform.Base, routes platform.Routes, p DurableHistoryPorts) {
+	requirePorts("NewDurableHistory",
+		portCheck{"Base", base != nil},
+		portCheck{"Routes", routes != nil},
+		portCheck{"ConversationAvailable", p.ConversationAvailable != nil},
+		portCheck{"Eligible", p.Eligible != nil},
+		portCheck{"ListedSession", p.ListedSession != nil},
+		portCheck{"ListedSessions", p.ListedSessions != nil},
+		portCheck{"LogicalConversation", p.LogicalConversation != nil},
+		portCheck{"ObserveLogical", p.ObserveLogical != nil},
+		portCheck{"PhysicalAliases", p.PhysicalAliases != nil},
+		portCheck{"SameMachine", p.SameMachine != nil},
+		portCheck{"Shadows", p.Shadows != nil},
+		portCheck{"AfterHistorySync", p.AfterHistorySync != nil},
+	)
 }
 
 type durableHistoryHost struct {
@@ -40,14 +62,7 @@ type durableHistoryHost struct {
 	durableHistoryPorts
 }
 
-var (
-	_ durablehistory.Host = durableHistoryHost{}
-	// AfterHistorySync is an optional Host assertion in the component's sweep and delta-sync paths. The old root
-	// adapter implemented it, so the assembly adapter keeps it explicit.
-	_ interface {
-		AfterHistorySync(context.Context, durablehistory.PageStore, string, proto.Session)
-	} = durableHistoryHost{}
-)
+var _ durablehistory.Host = durableHistoryHost{}
 
 func (h durableHistoryHost) ConversationAvailable(ctx context.Context, machine, id string) error {
 	return h.durableHistoryPorts.ConversationAvailable(ctx, machine, id)
@@ -83,10 +98,6 @@ func (h durableHistoryHost) SameMachine(a, b string) bool {
 
 func (h durableHistoryHost) Shadows(ctx context.Context) func(machine, sid string) bool {
 	return h.durableHistoryPorts.Shadows(ctx)
-}
-
-func (h durableHistoryHost) AfterHistorySync(ctx context.Context, st durablehistory.PageStore, machine string, c proto.Session) {
-	h.durableHistoryPorts.AfterHistorySync(ctx, st, machine, c)
 }
 
 // HistoryLoopPorts are the other sweeps the durable-history loop drives and the current logical-index question.

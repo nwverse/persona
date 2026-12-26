@@ -5,7 +5,7 @@ import { api, ApiError, credentialOwner, getToken, isWriteBlockedByCompat, sessi
 import type { Seen } from "./echo";
 import { activityOf, isUUID } from "./format";
 import { getState, onHubEvent, subscribe } from "./store";
-import { checkOutbox, clearFailure, CLOCK_SLACK_MS, FAILED_RETENTION_MS, failureDetails, heldOnComputer, inDoubtReason, isFastSettleCommand, outboxEntry, outboxKey, retryOutboxEntry, type ClientOperation, type OutboxCheck, type OutboxEntry } from "./outbox";
+import { checkOutbox, clearAutoCheck, clearFailure, CLOCK_SLACK_MS, FAILED_RETENTION_MS, failureDetails, heldOnComputer, inDoubtReason, isFastSettleCommand, outboxEntry, outboxKey, retryOutboxEntry, type ClientOperation, type OutboxCheck, type OutboxEntry } from "./outbox";
 import { timeNs, timeOrNaN } from "./times";
 import { isKept, type KeptReply } from "./undelivered";
 import { toast } from "../ui/atoms";
@@ -13,6 +13,33 @@ import { toast } from "../ui/atoms";
 // How often, and how many times, to ask again about a send a reload cut off while the hub is still delivering it.
 const PENDING_ASK_MS = 1_500;
 const PENDING_ASKS = 20;
+
+/** Initial cooldown after an inconclusive automatic inDoubt receipt check (5s -> 10s -> 20s ... capped at 5m). */
+export const IN_DOUBT_BACKOFF_BASE_MS = 5_000;
+/** Maximum cooldown between consecutive inconclusive automatic inDoubt receipt checks. */
+export const IN_DOUBT_BACKOFF_MAX_MS = 5 * 60_000;
+/** Maximum consecutive inconclusive automatic checks before background polling stops for an uncertain send. */
+export const IN_DOUBT_MAX_AUTO_CHECKS = 8;
+/** Maximum wall-clock age from send time for automatic inDoubt polling fallback (past hub 15m stale convergence). */
+export const IN_DOUBT_AUTO_CHECK_MAX_AGE_MS = 20 * 60_000;
+
+/** Exponential backoff delay (ms) after the n-th (1-based) inconclusive automatic receipt check. */
+export function inDoubtBackoffMs(attempt: number): number {
+  return Math.min(IN_DOUBT_BACKOFF_MAX_MS, IN_DOUBT_BACKOFF_BASE_MS * 2 ** Math.max(0, attempt - 1));
+}
+
+/** Whether automatic background polling may query the hub receipt for `entry` at `now`. */
+export function canAutoCheckInDoubt(
+  entry: Pick<OutboxEntry, "state" | "inDoubt" | "delivered" | "autoCheckStopped" | "autoCheckCount" | "nextAutoCheckAt" | "at">,
+  now: number,
+): boolean {
+  if (entry.state !== "failed" || !entry.inDoubt || entry.delivered) return true;
+  if (entry.autoCheckStopped) return false;
+  if (entry.nextAutoCheckAt !== undefined && now < entry.nextAutoCheckAt) return false;
+  if ((entry.autoCheckCount ?? 0) >= IN_DOUBT_MAX_AUTO_CHECKS) return false;
+  if ((entry.autoCheckCount ?? 0) > 0 && entry.at > 0 && now - entry.at >= IN_DOUBT_AUTO_CHECK_MAX_AGE_MS) return false;
+  return true;
+}
 
 /** Whether the model read the message, as the hub's receipt says: the one place that knows the field. A hub that does
  *  not say, or a computer that cannot tell, leaves it unconfirmed. */
@@ -48,14 +75,19 @@ interface Verdict {
   gone?: true;
 }
 
-export async function readReceipt(mid: string, sid: string, entry: OutboxEntry, auth: Parameters<typeof api>[1]): Promise<Verdict> {
+export async function readReceipt(mid: string, sid: string, entry: OutboxEntry, auth: Parameters<typeof api>[1], auto = false): Promise<Verdict> {
   let op: ClientOperation | undefined;
   let missing = false;
   let unavailable = false;
   try {
     const ask = () => api<ClientOperation>(`/ops/${encodeURIComponent(entry.id)}`, auth);
     op = await ask();
-    for (let i = 0; entry.restored && entry.state === "failed" && !entry.checkFailed && op.state === "pending" && i < PENDING_ASKS; i++) {
+    for (
+      let i = 0;
+      entry.restored && entry.state === "failed" && !entry.checkFailed && op.state === "pending" && !op.terminal
+      && !(entry.at > 0 && Date.now() - entry.at >= IN_DOUBT_AUTO_CHECK_MAX_AGE_MS) && i < PENDING_ASKS;
+      i++
+    ) {
       await new Promise((done) => setTimeout(done, PENDING_ASK_MS));
       op = await ask();
     }
@@ -64,12 +96,31 @@ export async function readReceipt(mid: string, sid: string, entry: OutboxEntry, 
     missing = err instanceof ApiError && err.status === 404 && err.isJson && err.code === "not_found" && err.body.error === "no such operation";
     unavailable = !missing;
   }
-  return judge(op, missing, entry, mid, sid) ?? { result: unavailable ? "unavailable" : "unknown" };
+  const judged = judge(op, missing, entry, mid, sid);
+  if (judged) return judged;
+  const result: OutboxCheck = unavailable ? "unavailable" : "unknown";
+  if (entry.state === "failed" && entry.inDoubt && !entry.delivered && (auto || entry.autoCheckStopped)) {
+    const now = Date.now();
+    const nextCount = (entry.autoCheckCount ?? 0) + (auto ? 1 : 0);
+    const stop = Boolean(entry.autoCheckStopped)
+      || nextCount >= IN_DOUBT_MAX_AUTO_CHECKS
+      || (entry.at > 0 && now - entry.at >= IN_DOUBT_AUTO_CHECK_MAX_AGE_MS);
+    return {
+      result,
+      patch: {
+        checkFailed: true,
+        autoCheckCount: nextCount,
+        autoCheckStopped: stop ? true : undefined,
+        nextAutoCheckAt: stop ? undefined : now + inDoubtBackoffMs(nextCount),
+      },
+    };
+  }
+  return { result };
 }
 
 /** What a receipt settles; undefined when it settles nothing. `missing`: the hub says it has no such operation. */
 export function judge(op: ClientOperation | undefined, missing: boolean, entry: OutboxEntry, mid: string, sid: string): Verdict | undefined {
-  const settled = { clearable: undefined, checkFailed: undefined, unconfirmedEcho: undefined };
+  const settled = { clearable: undefined, checkFailed: undefined, unconfirmedEcho: undefined, ...clearAutoCheck };
   const receipt = op && messageOperation(op, mid, sid, entry.id) ? op : undefined;
   const outcome = receipt && operationOutcome(receipt);
   const delivered = receipt?.state === "failed" || receipt?.state === "unknown" ? outcome?.body.delivered : undefined;
@@ -89,13 +140,16 @@ export function judge(op: ClientOperation | undefined, missing: boolean, entry: 
   if (entry.state === "sent") return undefined;
   if (receipt?.state === "failed" || delivered === "none") {
     const failure = outcome ? failureDetails(outcome) : { ...clearFailure, error: t("lib-outbox.delivery_failed") };
-    return { result: "not_applied", patch: { ...failure, inDoubt: false, newId: true, checkFailed: undefined, unconfirmedEcho: undefined } };
+    return { result: "not_applied", patch: { ...failure, ...clearAutoCheck, inDoubt: false, newId: true, checkFailed: undefined, unconfirmedEcho: undefined } };
   }
   const age = Date.now() - entry.at;
   // The hub keeps operations for 30 days, longer than a message is kept here, so none means it never got there.
   if (missing && isUUID(entry.id) && age >= 0 && age < FAILED_RETENTION_MS && !entry.lostImages && !inDoubtReason(entry.code, entry.relay)) {
     // The hub claims UUID operations before sending. Reuse the ID so that a concurrent original send still wins once.
-    return { result: "not_applied", patch: { ...clearFailure, error: t("lib-outbox.delivery_not_recorded"), inDoubt: false, newId: false, checkFailed: undefined, unconfirmedEcho: undefined } };
+    return { result: "not_applied", patch: { ...clearFailure, ...clearAutoCheck, error: t("lib-outbox.delivery_not_recorded"), inDoubt: false, newId: false, checkFailed: undefined, unconfirmedEcho: undefined } };
+  }
+  if (receipt?.state === "unknown" && (receipt.terminal === true || outcome?.code === "op_timed_out")) {
+    return { result: "unknown", patch: { checkFailed: true, autoCheckStopped: true, nextAutoCheckAt: undefined } };
   }
   return undefined;
 }
@@ -104,11 +158,14 @@ export function judge(op: ClientOperation | undefined, missing: boolean, entry: 
  *  again needs a new id and is allowed only if the bubble already explained the possible duplicate. */
 export async function resendOutbox(mid: string, sid: string, id: string, onCheck?: (result: OutboxCheck) => void): Promise<boolean> {
   const entry = outboxEntry(mid, sid, id);
-  if (entry?.state !== "failed" || !entry.unconfirmedEcho || entry.lostImages) return false;
+  if (entry?.state !== "failed" || (!entry.unconfirmedEcho && !entry.autoCheckStopped) || entry.lostImages) return false;
   const checked = await checkOutbox(mid, sid, id);
-  if (entry.delivered && checked === "unread") return retryOutboxEntry(mid, sid, id, undefined, true).sent;
+  const latest = outboxEntry(mid, sid, id);
+  if ((entry.delivered && checked === "unread") || (latest?.autoCheckStopped && !heldOnComputer(latest) && checked === "unknown")) {
+    return retryOutboxEntry(mid, sid, id, undefined, true).sent;
+  }
   onCheck?.(checked);
-  if (checked !== "not_applied" || outboxEntry(mid, sid, id)?.inDoubt) return false;
+  if (checked !== "not_applied" || latest?.inDoubt) return false;
   return retryOutboxEntry(mid, sid, id).sent;
 }
 
@@ -138,7 +195,7 @@ export function watchReceipts(
   inFlight: (entry: OutboxEntry) => boolean,
   asked: Set<string>,
 ): () => void {
-  const firstAsk = (entry: OutboxEntry) => Boolean(entry.restored) && !asked.has(entry.id);
+  const firstAsk = (entry: OutboxEntry) => Boolean(entry.restored) && !entry.autoCheckStopped && !asked.has(entry.id);
   const awaitsRead = (entry: OutboxEntry) => Boolean(entry.delivered && !cancelledForGood(entry) && entry.state === "failed");
   let timer: ReturnType<typeof setTimeout> | undefined;
   let scanAll = false;
@@ -151,13 +208,14 @@ export function watchReceipts(
       const includeChecked = scanAll;
       scanAll = false;
       if (!getToken() || navigator.onLine === false || isWriteBlockedByCompat()) return;
+      const now = Date.now();
       const owner = credentialOwner();
       for (const [key, entries] of Object.entries(getState().outbox)) {
         const split = key.indexOf("/");
         if (split <= 0) continue;
         const mid = key.slice(0, split), sid = key.slice(split + 1);
         const jobs = entries
-          .filter((entry) => eligible(entry) && !cancelledForGood(entry) && !inFlight(entry)
+          .filter((entry) => eligible(entry) && !cancelledForGood(entry) && canAutoCheckInDoubt(entry, now) && !inFlight(entry)
             && (firstAsk(entry) || (entry.state === "failed" && (includeChecked || (!entry.checkFailed && !entry.delivered)))))
           .map((entry) => {
             if (entry.restored) asked.add(entry.id);
@@ -191,8 +249,9 @@ export function watchReceipts(
     const next = getState().outbox;
     if (Object.keys(next).length && turnEnded(next) && document.visibilityState === "visible") schedule(true);
     if (next === previous) return;
+    const now = Date.now();
     const added = Object.entries(next).some(([key, entries]) =>
-      entries.some((entry) => eligible(entry) && (firstAsk(entry) || (entry.state === "failed" && !entry.checkFailed && !entry.delivered)) && !previous[key]?.includes(entry)));
+      entries.some((entry) => eligible(entry) && canAutoCheckInDoubt(entry, now) && (firstAsk(entry) || (entry.state === "failed" && !entry.checkFailed && !entry.delivered)) && !previous[key]?.includes(entry)));
     previous = next;
     // A send can become uncertain without a disconnect. This also picks up messages restored when a chat opens.
     if (added && document.visibilityState === "visible") schedule(false);

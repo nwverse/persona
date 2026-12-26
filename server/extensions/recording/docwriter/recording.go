@@ -131,6 +131,13 @@ func (s *Service) PutRecording(ctx context.Context, req PutRecordingRequest) (*W
 				return kbdoc.Commit{}, err
 			}
 		}
+		var repaired []kbdoc.DocPart
+		var gone []kbdoc.DocKind
+		if s.repairDay != nil && exists && m.Kind == KindDay && cur.Base != m.Base {
+			if repaired, gone, err = s.repairDay(ctx, did, m, segs); err != nil {
+				return kbdoc.Commit{}, err
+			}
+		}
 
 		metaRaw, err := encodeMeta(m)
 		if err != nil {
@@ -169,6 +176,7 @@ func (s *Service) PutRecording(ctx context.Context, req PutRecordingRequest) (*W
 			{Kind: kbdoc.DocSegments, Content: segRaw},
 			{Kind: kbdoc.DocTranscript, Content: []byte(transcript)},
 		}
+		docs = append(docs, repaired...)
 		if meetingChanged {
 			if err := bumpMeetingRevs(meet.meeting, meetingParts...); err != nil {
 				return kbdoc.Commit{}, err
@@ -183,6 +191,7 @@ func (s *Service) PutRecording(ctx context.Context, req PutRecordingRequest) (*W
 			DomainID:     did,
 			BaseRevision: baseRev,
 			Docs:         docs,
+			DeleteDocs:   gone,
 		}, nil
 	}
 

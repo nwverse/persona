@@ -8,6 +8,8 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -23,6 +25,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/modapi"
+	"github.com/nwverse/persona/server/internal/node/resident"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -449,4 +452,68 @@ func TestRuntimeCardIsNotAnsweredForAnother(t *testing.T) {
 		t.Fatalf("the first request got %+v, %v", end.res, end.err)
 	}
 	u.remembers(0)
+}
+
+// A cut-off card whose retry settles locally on the computer is withdrawn at the manager (and cleared from the apps),
+// both when the hub is connected and when the local settlement happened while the hub was away across a node restart.
+func TestRuntimeCardLocalExitWithManagerWithdrawsCard(t *testing.T) {
+	const id = "example-0123456789abcdef"
+	card := map[string]any{"id": id}
+
+	t.Run("hub connected", func(t *testing.T) {
+		u := newCardUpdate(t)
+		u.start()
+		first := u.reaches(u.runtime(), card)
+		u.remembers(1)
+		u.stopNode()
+		cutOff(t, first)
+		u.start()
+		r := u.runtime()
+		local := map[string]any{"id": id, "continue_approval_id": "appr-local"}
+		if end := wait(t, "local dismissal", r.ask(local)); end.err != nil || !end.res.Dismiss {
+			t.Fatalf("local runtimeAsk = (%+v, %v), want Dismiss=true", end.res, end.err)
+		}
+		u.until("the manager to cancel the card", func() bool {
+			status, _, _ := u.history.InteractionOutcome(context.Background(), id)
+			_, over, _ := u.apps.saw()
+			return status == "cancelled" && over == 1
+		})
+		u.remembers(0)
+	})
+
+	t.Run("hub away across node restart", func(t *testing.T) {
+		u := newCardUpdate(t)
+		u.start()
+		first := u.reaches(u.runtime(), card)
+		u.remembers(1)
+		u.stopNode()
+		cutOff(t, first)
+
+		// Settle the kept occurrence locally while no hub is connected, persisting the pending cancel under run/.
+		offline := resident.NewCardTimes(u.cfg.DataDir)
+		ix := proto.Interaction{
+			ID:        id,
+			SessionID: cardSession,
+			Kind:      proto.IxPermission,
+			ToolName:  "shell",
+			ToolInput: json.RawMessage(`{"command":"make"}`),
+			Resumable: true,
+		}
+		_, finish := offline.Ask(context.Background(), nil, "example", &ix, time.Now().UTC(), nil)
+		finish()
+
+		// Starting the next resident node and attaching the manager must flush the pending interaction.cancel.
+		u.start()
+		u.until("the returning manager to cancel the card", func() bool {
+			status, _, _ := u.history.InteractionOutcome(context.Background(), id)
+			_, over, _ := u.apps.saw()
+			return status == "cancelled" && over == 1
+		})
+		u.until("pending cancel file to drain", func() bool {
+			var pending map[string]time.Time
+			raw, err := os.ReadFile(filepath.Join(u.cfg.DataDir, "run", "runtime-card-cancels.json"))
+			return err == nil && json.Unmarshal(raw, &pending) == nil && len(pending) == 0
+		})
+		u.remembers(0)
+	})
 }

@@ -816,6 +816,8 @@ func (c *Component) ResolveTaskPlacement(ctx context.Context, req LaunchResolveR
 	wire, pick, err := c.resolveLaunchCandidates(ctx, req)
 	if err == nil {
 		pick = c.CheckResolvedTaskQuota(ctx, wire, pick)
+	} else if req.Draft.ReadonlyElsewhere && IsReadonlyRefusal(err) {
+		return c.readonlyElsewhere(ctx, req, err)
 	}
 	return wire, pick, err
 }

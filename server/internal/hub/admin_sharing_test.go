@@ -335,13 +335,10 @@ func TestAdminSharingOwnersSessionsAndSecurityBoundaries(t *testing.T) {
 	}
 
 	// 8. Member hub refuses all new endpoints with 409 member_hub.
-	setTestMeshView(h, map[string]*viewHub{
-		"center-1": {reachable: true, rec: &hubRecord{HubID: "center-1", Name: "Primary", Center: "center-1"}},
+	setTestMeshView(h, map[string]*topologyViewHub{
+		"center-1": {Reachable: true, Rec: &hubRecord{HubID: "center-1", Name: "Primary", Center: "center-1"}},
 	})
-	h.mesh.mu.Lock()
-	h.mesh.running = true
-	h.mesh.group = meshGroup{Center: "center-1", Term: 1}
-	h.mesh.mu.Unlock()
+	h.peerComponent().SetRunningGroup(true, meshGroup{Center: "center-1", Term: 1})
 	for _, tc := range []struct{ method, path, body string }{
 		{http.MethodGet, "/api/v1/admin/owner-subjects/overview", ""},
 		{http.MethodPut, "/api/v1/admin/owner-subjects/" + subA, `{"label":"No","expected_revision":2,"reason":"Member test"}`},

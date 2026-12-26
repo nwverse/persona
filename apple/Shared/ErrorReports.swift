@@ -326,7 +326,7 @@ nonisolated enum ErrorReports {
     static var handedOff: Bool { handOff.taken }
 
     /// The Sentry SDK is to run in this process (the last hello offered it), though it starts only after the first frame:
-    /// MetricKit's reports already keep to what the SDK will not report itself (`MetricKitReporter.keep`).
+    /// MetricKit's reports already keep to what the SDK will not report itself (`MetricKitReportWriter.writeUnlessReported`).
     static let sdkExpected = OSAllocatedUnfairLock(initialState: false)
 
     // MARK: Uncaught exceptions
@@ -419,7 +419,8 @@ nonisolated final class ErrorReportQueue: @unchecked Sendable {
     /// Whether the Sentry SDK runs or is to run in this process (it starts after the first frame).
     var sdkMayRun: Bool { sdkExpected.withLock { $0 } || handedOff }
 
-    /// Writes `report` at once (the crash handler calls it right before the app dies); false when it could not.
+    /// Writes `report` at once and nothing more (the crash handler calls it right before the app dies, on whatever thread
+    /// crashed); false when it could not. The next `writeAndPrune` or `pending` keeps the queue to its limits.
     /// While the Sentry SDK has the reports (`ErrorReports.handOff`) nothing is written: the report goes to the SDK (what
     /// still reaches the queue then is a log line or a crash the SDK could not catch itself); false.
     @discardableResult
@@ -437,10 +438,20 @@ nonisolated final class ErrorReportQueue: @unchecked Sendable {
                 try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
                 try json.write(to: directory.appending(path: "\(ms)-\(id).json"), options: .atomic)
             } catch { return false }
-            pruneLocked()
             return true
         }
     }
+
+    /// `write`, then drops the expired and all but the newest `maxReports`. Reads the queue's directory: not for the main thread.
+    @discardableResult
+    func writeAndPrune(_ report: ExtensionErrorReport) -> Bool {
+        guard write(report) else { return false }
+        lock.withLock { pruneLocked() }
+        return true
+    }
+
+    /// `writeAndPrune` off the caller's actor, for a report from a page: true once it is on disk, to be sent then.
+    @concurrent func writeInBackground(_ report: ExtensionErrorReport) async -> Bool { writeAndPrune(report) }
 
     /// The kept reports, oldest first, after dropping the expired, the unreadable and all but the newest `maxReports`.
     func pending() -> [Entry] {
@@ -462,7 +473,7 @@ nonisolated final class ErrorReportQueue: @unchecked Sendable {
     }
 
     /// The hub takes no reports: nothing kept is ever sent.
-    func clear() {
+    func discardKept() {
         lock.withLock { for f in filesLocked() { try? FileManager.default.removeItem(at: f) } }
     }
 
@@ -546,7 +557,7 @@ actor ErrorReportSender {
         flushing = true
         defer { flushing = false }
         guard features.contains(ErrorReports.feature) else {
-            queue.clear()
+            queue.discardKept()
             return Result(cleared: true)
         }
         // The Sentry SDK has the app's reports (#35649): what the queue kept from before stays for a time it has not.
@@ -565,7 +576,7 @@ actor ErrorReportSender {
                 queue.delete(batch)
                 result.sent += batch.count
                 if (try? JSON.decoder.decode(Answer.self, from: data))?.enabled == false {
-                    queue.clear()
+                    queue.discardKept()
                     result.cleared = true
                     return result
                 }

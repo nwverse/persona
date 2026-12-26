@@ -73,7 +73,7 @@ struct LarkPinnedShelf: View {
     @ViewBuilder private func face(_ row: LarkFeedRow) -> some View {
         switch row {
         case .chat(let c): LarkAvatarImage(name: c.name, url: c.picture, account: c.account, size: Theme.Size.avatarXL)
-        case .agent(let s): PersonalAgentAvatar(session: s, size: Theme.Size.avatarXL, showsCharge: true)
+        case .agent(let s): PersonalAgentAvatar(session: s, size: Theme.Size.avatarXL, surface: Theme.pageBackground, showsCharge: true)
         case .coding(let s):
             CodingAgentAvatar(
                 session: s,

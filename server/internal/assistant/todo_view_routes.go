@@ -105,6 +105,20 @@ func (s *Service) hydrateTodoReadRows(ctx context.Context, list []listedTodo, br
 		}
 		overviewdigest.ApplyLifecycleRows(ctx, reader, sinks)
 	}
+	// Work out the decision freshness group once on the server so Web, digest and other clients read
+	// the same current/recheck split. The read is observation only; it never closes or edits a row.
+	now := s.todoViewNow().UTC()
+	for i := range list {
+		if list[i].DoneAt != nil {
+			continue
+		}
+		since, waiting := todoDecisionWaitingSince(list[i])
+		if !waiting {
+			continue
+		}
+		group, reason := assistantwire.DecisionFreshness(list[i].LifecycleState, list[i].ExpiresAt, since, true, now)
+		list[i].Freshness, list[i].FreshnessReason = group, reason
+	}
 	var links briefLinks
 	if briefs {
 		links = s.briefLinksNow() // every lineage below is read from these, not from all the links each time

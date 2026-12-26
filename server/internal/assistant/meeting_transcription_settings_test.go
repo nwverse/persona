@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/nwverse/persona/server/internal/assistant/meetingbook"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -53,9 +54,14 @@ func TestMeetingTranscriptionDefaultSetting(t *testing.T) {
 		}
 	}
 	check(get(), "device", "", []any{}, false)
+	terms := make([]string, 201)
+	for i := range terms {
+		terms[i] = fmt.Sprintf("Term %d", i)
+	}
+	tooMany, _ := json.Marshal(terms)
 	for key, values := range map[string][]string{
 		"meeting_transcription_default":   {`""`, `"Hub"`, `"automatic"`, `" hub "`, `1`, `true`, `[]`, `{}`, `null`},
-		"meeting_glossary":                {`"Alice"`, `1`, `true`, `{}`, `null`, `["Alice",1]`, `[null]`, `[true]`, `[` + fmt.Sprintf("%q", strings.Repeat("a", 41)) + `]`},
+		"meeting_glossary":                {`"Alice"`, `1`, `true`, `{}`, `null`, `["Alice",1]`, `[null]`, `[true]`, `[` + fmt.Sprintf("%q", strings.Repeat("a", 41)) + `]`, string(tooMany)},
 		"meeting_transcription_extension": {`"missing/text"`, `"missing"`, `"/text"`, `"example/"`, `"example/text/other"`, `1`, `true`, `[]`, `{}`, `null`},
 	} {
 		code := map[string]string{"meeting_transcription_default": "bad_transcription_mode", "meeting_glossary": "bad_glossary", "meeting_transcription_extension": "bad_transcription_extension"}[key]
@@ -76,6 +82,7 @@ func TestMeetingTranscriptionDefaultSetting(t *testing.T) {
 	// Neither enabling a transcriber nor changing unrelated settings opts the user into sending audio.
 	f := newSettingsTranscribers()
 	s.trans = f
+	startRecording(s)
 	s.transcriptionReadinessChanged()
 	check(get(), "device", "", []any{}, true)
 	check(put(`{"recording_days":30,"meeting_transcription_ready":false}`), "device", "", []any{}, true)
@@ -84,6 +91,7 @@ func TestMeetingTranscriptionDefaultSetting(t *testing.T) {
 	check(put(`{"recording_days":40}`), "hub", "example/text", []any{"Alice Bo", "A B"}, true)
 	restarted := New(Options{Hub: newFakeHub().withMachine(), Store: s.storeAccessor()})
 	restarted.trans = f
+	startRecording(restarted)
 	restarted.transcriptionReadyAwait()
 	check(transcriptionSettingsRequest(t, restarted, "GET", "", "", 200), "hub", "example/text", []any{"Alice Bo", "A B"}, true)
 	f.set(extwire.TranscriptionInfo{}, errors.New("disabled"))
@@ -96,43 +104,6 @@ func TestMeetingTranscriptionDefaultSetting(t *testing.T) {
 	}
 	if saved.MeetingTranscriptionDefault == nil || *saved.MeetingTranscriptionDefault != "device" || saved.MeetingGlossary == nil || len(*saved.MeetingGlossary) != 0 || saved.MeetingTranscriptionExtension == nil || *saved.MeetingTranscriptionExtension != "" {
 		t.Fatalf("not persisted: %+v", saved)
-	}
-}
-
-func TestCleanMeetingGlossary(t *testing.T) {
-	terms := make([]string, 200)
-	for i := range terms {
-		terms[i] = fmt.Sprintf("Term %d", i)
-	}
-	for _, tc := range []struct {
-		name string
-		in   []string
-		want []string
-		bad  bool
-	}{
-		{"empty", nil, []string{}, false},
-		{"one line and case folding", []string{"\n Alice\r\n Bo\t", "alice bo", "K", "k", " "}, []string{"Alice Bo", "K"}, false},
-		{"Unicode limit", []string{strings.Repeat("界", 40)}, []string{strings.Repeat("界", 40)}, false},
-		{"Unicode over limit", []string{strings.Repeat("界", 41)}, nil, true},
-		{"term limit", terms, terms, false},
-		{"duplicates removed before limit", append(append([]string{}, terms...), "term 1", " "), terms, false},
-		{"too many terms", append(append([]string{}, terms...), "Another term"), nil, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			got, err := cleanGlossary(tc.in)
-			if (err != nil) != tc.bad || !reflect.DeepEqual(got, tc.want) {
-				t.Fatalf("got %#v, %v; want %#v, bad=%v", got, err, tc.want, tc.bad)
-			}
-		})
-	}
-	s := newTestService(t, newFakeHub().withMachine())
-	body, _ := json.Marshal(map[string]any{"meeting_glossary": append(terms, "Another term")})
-	if got := transcriptionSettingsRequest(t, s, "PUT", "", string(body), 400); got["code"] != "bad_glossary" {
-		t.Fatalf("too many terms: %v", got)
-	}
-	bad := "unknown"
-	if got := meetingTranscriptionDefaultOf(Settings{MeetingTranscriptionDefault: &bad}); got != "device" {
-		t.Fatalf("invalid saved default: %s", got)
 	}
 }
 
@@ -184,12 +155,27 @@ func (f *settingsTranscribers) set(info extwire.TranscriptionInfo, err error) {
 	f.mu.Unlock()
 }
 
+// startRecording has the recording extension's process run and be verified, as the extension manager does (#39639). Meeting
+// transcription is looked at only while it is (#38778).
+func startRecording(s *Service) {
+	runtime := meetingbook.NewRecordingRuntime(true, meetingbook.WriterCandidate, nil)
+	runtime.BindCandidateRun("run", 1)
+	runtime.SetCandidateReady("run", 1, true)
+	s.backgroundComponents.recordingRuntime = runtime
+}
+
 func TestMeetingTranscriptionReadiness(t *testing.T) {
 	s := newTestService(t, newFakeHub().withMachine())
+	f := newSettingsTranscribers()
+	s.SetExtensions(f)
+	if s.transcriptionReadyNow() {
+		t.Fatal("ready while recording is not running")
+	}
+	s.SetExtensions(nil)
+	startRecording(s)
 	if s.transcriptionReadyNow() {
 		t.Fatal("ready without transcribers")
 	}
-	f := newSettingsTranscribers()
 	s.SetExtensions(f)
 	if !s.transcriptionReadyNow() {
 		t.Fatal("not ready with a usable transcriber")
@@ -240,6 +226,7 @@ func TestMeetingTranscriptionReadiness(t *testing.T) {
 
 func TestMeetingTranscriptionReadinessDiscardsOldProbe(t *testing.T) {
 	s := newTestService(t, newFakeHub().withMachine())
+	startRecording(s)
 	f := newSettingsTranscribers()
 	started, release, finished := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	var once sync.Once
@@ -286,6 +273,7 @@ func TestMeetingTranscriptionReadinessLoop(t *testing.T) {
 	transcriptionReadyInterval = 10 * time.Millisecond
 	t.Cleanup(func() { transcriptionReadyInterval = old })
 	s := newTestService(t, newFakeHub().withMachine())
+	startRecording(s)
 	f := newSettingsTranscribers()
 	s.trans = f
 	calls := make(chan struct{}, 16)
@@ -375,6 +363,7 @@ func TestMeetingTranscriptionDefaultSettingsTool(t *testing.T) {
 	<-finished
 	get("hub", false)
 	s.trans = newSettingsTranscribers()
+	startRecording(s)
 	s.transcriptionReadinessChanged()
 	get("hub", true)
 	for _, setting := range s.ownSettings(t.Context()) {
@@ -390,6 +379,7 @@ func TestMeetingTranscriptionCardsAndNoDatabase(t *testing.T) {
 	for _, ready := range []bool{false, true} {
 		if ready {
 			s.trans = newSettingsTranscribers()
+			startRecording(s)
 			s.transcriptionReadinessChanged()
 		}
 		change, err := s.setMeetingTranscriptionDefault(ctx, json.RawMessage(`"hub"`))
@@ -438,6 +428,7 @@ func TestMeetingTranscriptionReadinessWakesOnChange(t *testing.T) {
 	transcriptionReadyInterval = time.Hour
 	t.Cleanup(func() { transcriptionReadyInterval = old })
 	s := newTestService(t, newFakeHub().withMachine())
+	startRecording(s)
 	f := newSettingsTranscribers()
 	s.trans = f
 	calls := make(chan struct{}, 8)

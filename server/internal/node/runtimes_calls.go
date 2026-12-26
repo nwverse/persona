@@ -1274,7 +1274,7 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 				h.clearPendingPlanMode(p.SessionID)
 			}
 			var degraded bool
-			effectiveMode, degraded = runtimeextras.RuntimeEffectiveMode(p.PermissionMode, resMode, isInbox, isGuest, permissionModes)
+			effectiveMode, degraded = runtimeextras.RuntimeEffectiveMode(p.PermissionMode, resMode, isInbox, isGuest, proto.PermissionModes)
 			n.setAutoDegraded(p.SessionID, degraded)
 			if n.state != nil {
 				n.state.update(p.SessionID, func(st *sessionState) bool {
@@ -1538,8 +1538,8 @@ func (n *Node) callRuntimeSessionItems(ctx context.Context, h *runtimeConn, labe
 	}
 	curDctx := runtimeextras.RuntimeDispatchFrom(runtimeextras.PreserveRuntimeDispatchCtx(ctx, dctx, expectGen))
 	scopeKey := n.runtimeTrackKey(h, expectGen, p.SessionID)
-	backfill := isRuntimeBackfillItems(p)
-	if !backfill && !isRuntimeGenerationProbe(p) {
+	backfill := runtimereg.IsBackfillItems(p.AfterSeq, p.Limit, p.Turns, p.BeforeSeq, p.ThroughSeq, p.FoldWork, p.UserInputs, p.StrictRead)
+	if !backfill && !runtimereg.IsGenerationProbe(p.AfterSeq, p.Limit, p.Turns, p.BeforeSeq, p.ThroughSeq) {
 		defer n.enterRuntimeForeground(h)()
 	}
 	stillValid := func(c context.Context) error {

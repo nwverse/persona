@@ -301,5 +301,8 @@ func ExtensionModules() []ExtensionModule {
 		// Messages reader follows this flag once the package takes the id over.
 		{ID: "imessage", Contributions: []string{"connectors/imessage"}},
 		{ID: "office", Contributions: []string{"skills/persona-office"}},
+		// Wave C7 (#36339): once installed from the official market, the standalone recording extension announces
+		// module.recording while its api/recording contribution is on and withdraws it when disabled or uninstalled.
+		{ID: "recording", Contributions: []string{"api/recording"}, RequiresHTTP: true},
 	}
 }

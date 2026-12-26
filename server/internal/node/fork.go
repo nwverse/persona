@@ -17,6 +17,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
+	claudedesktop "github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -175,7 +176,7 @@ func (n *Node) forkWith(ctx context.Context, id, at string, o forkOptions) (newI
 	desktop := m.surface == transcript.SurfaceDesktop || desktopEntrypoint(outside.Entrypoint)
 	var desktopCwd string
 	if desktop && outside.Cwd == "" && n.sessionScope == nil {
-		desktopCwd = readClaudeDesktopIndex(n.home).About[id].Cwd
+		desktopCwd = claudedesktop.ReadIndex(n.home).About[id].Cwd
 	}
 	cwd := claudeTranscriptCwd(src, st.Cwd, outside.Cwd, m.start, m.cwd, desktopCwd)
 	if isGuest, _, _, _, _ := n.guestSessionInfo(id, cwd); isGuest || n.isGuestTranscriptPath(src) {

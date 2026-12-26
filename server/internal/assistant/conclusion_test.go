@@ -508,7 +508,7 @@ func TestDecisionAnsweredInWordsStaysDecidedWhenTheSendFails(t *testing.T) {
 		return deliverytest.Feishu{
 			Handback: deliverytest.Handback{Task: todo.ID, Machine: link.MachineID, Session: link.SessionID, AskedAt: a.AskedAt,
 				OnNode: func(method string, reply deliverytest.NodeReply) { f.answerNode(method, reply) },
-				Restart: func() {
+				Restart: func(...Store) {
 					s = newServiceOn(t, f, database)
 					s.stopSuperviseTimers()
 					setSettings(t, s, func(v *Settings) { v.Main = "conv1" })

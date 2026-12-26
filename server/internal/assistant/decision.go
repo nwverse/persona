@@ -741,7 +741,7 @@ func (s *Service) endAskWithTextDelivery(ctx context.Context, id string, asked t
 	s.askChanged(ctx)
 	s.todoPushOver(id)
 	s.updateAskCards(ctx, id, saved)
-	s.cleanupTemporaryDecisionLink(ctx, id, saved)
+	s.releaseTemporaryLink(ctx, id, saved.Answer, s.decisionWriter(ctx, id, saved.AskedAt))
 	return nil
 }
 
@@ -1076,35 +1076,4 @@ func (s *Service) undecidableSignal(ctx context.Context, t Todo, now time.Time) 
 	s.logf("task %s: waits for the owner with nothing they can answer: back to its supervisor to restate it", t.ID)
 	return superviseSignal{Todo: t.ID, Kind: sigUndecidable, Key: "undecidable@" + r.At.UTC().Format(time.RFC3339Nano),
 		Minutes: int(now.Sub(r.At).Minutes()), Detail: clip(oneLine(cmp.Or(r.Reason, r.Note)), 300)}, true
-}
-
-// ---- counting ----
-
-// ownerCannotStats sums the owner_cannot_answer events by the supervisor conversation that asked, then by answer.
-func ownerCannotStats(events []db.WorkEvent) map[string]map[string]int {
-	out := map[string]map[string]int{}
-	for _, e := range events {
-		if e.Kind != workOwnerCannot {
-			continue
-		}
-		sup, _ := e.Detail["supervisor"].(string)
-		resp, _ := e.Detail["response"].(string)
-		if out[sup] == nil {
-			out[sup] = map[string]int{}
-		}
-		out[sup][resp]++
-	}
-	return out
-}
-
-// decisionLine is a decision as a line quotes it: the question and what was chosen.
-func decisionLine(d db.TodoDecisionRow) string {
-	q, c := clip(oneLine(d.Question), 40), clip(oneLine(d.Choice), 60)
-	switch {
-	case q == "":
-		return c
-	case c == "":
-		return q
-	}
-	return q + " → " + c
 }

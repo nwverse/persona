@@ -63,6 +63,35 @@ func (h *Host) SnapshotStrictAll(ctx context.Context) (*host.Layout, error) {
 	return l, ctx.Err()
 }
 
+// NoServer reports whether err, from SnapshotStrictAll, means that no herdr server this node drives runs here, so there
+// are no terminals: herdr says so, or is not installed, and no process holds the socket of one. herdr's word alone is
+// not enough (herdr.HeldSockets). A server that cannot be asked, and a system that cannot tell, are no.
+func (h *Host) NoServer(ctx context.Context, err error) bool {
+	if !filepath.IsAbs(h.c.Socket) || !herdr.SaysNoServer(err) {
+		return false
+	}
+	read := h.deps.heldSockets
+	if read == nil {
+		read = herdr.HeldSockets
+	}
+	held, err := read(ctx)
+	return err == nil && !slices.ContainsFunc(held, h.drives)
+}
+
+// drives reports whether sock is the own server's socket or that of a named session this node lists when it runs.
+func (h *Host) drives(sock string) bool {
+	if SameSocket(sock, h.c.Socket) {
+		return true
+	}
+	name := herdr.SocketSession(sock)
+	if h.named == nil || !SameSocket(sock, filepath.Join(filepath.Dir(h.c.Socket), "sessions", name, "herdr.sock")) {
+		return false
+	}
+	h.named.Mu.Lock()
+	defer h.named.Mu.Unlock()
+	return h.named.candidateLocked(herdr.SessionInfo{Name: name, Running: true, Socket: sock})
+}
+
 // switchSessions compares the display cache to a synchronous list in both
 // directions. A new server must first join normal discovery, preserving the
 // same per-session busy flag and the user's exclusions.

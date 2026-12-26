@@ -663,6 +663,14 @@ export interface Session {
   topic_summary?: ConversationTopicSummary;
   /** Optional driver capability descriptor attached by a newer hub; omitted on older hubs. */
   driver?: DriverDescriptorWire;
+  /** Present on a bot's session (`home`: the bot's open Home Chat, #42034); absent for every other session. */
+  bot?: SessionBot;
+}
+
+export interface SessionBot {
+  id: string;
+  name?: string;
+  home?: boolean;
 }
 
 /** Lightweight Conversation Topics rollup attached to an assistant conversation row when a durable board exists
@@ -1157,7 +1165,8 @@ export interface ModelRestore {
 
 /** Message provenance supplied by the assistant, not a group-chat member or a model role. */
 export interface MessageSource {
-  kind: "conversation" | "patrol" | "followup" | "supervision" | "extension" | (string & {});
+  kind: "conversation" | "patrol" | "followup" | "supervision" | "reaction" | "extension" | (string & {});
+  reaction_id?: string;
   conversation_id?: string;
   title?: string;
   /** A scheduled input's delivery mode, persisted with it (proto.MessageSource.Push): "asked" suppresses that run's
@@ -1345,7 +1354,10 @@ export interface GatedCommandSummary {
 export interface Interaction {
   native_question_indices?: number[];
   question_source_unavailable?: boolean;
+  /** A card to read: only the place that asked takes its answer. */
   terminal_only?: boolean;
+  /** The app that takes the answer of a `terminal_only` card ("orca"); absent, the agent's own terminal or app. */
+  answer_in?: string;
   id: string;
   can_queue_answer?: boolean;
   answer_delivery?: "queued" | "unconfirmed" | "input_draft" | "dialog_open";

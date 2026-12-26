@@ -147,3 +147,25 @@ func TestDecisionDeadline(t *testing.T) {
 		}
 	}
 }
+
+// The deadline never runs past the card's own: a Claude Code hook card goes back to the terminal when it expires, so
+// the question goes on a minute before that. A card with no real time it was asked has no deadline.
+func TestQuestionDeadline(t *testing.T) {
+	asked := time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC)
+	ix := proto.Interaction{CreatedAt: asked, ExpiresAt: asked.Add(30 * time.Minute)}
+	if at, ok := askround.QuestionDeadline(ix, 30*time.Minute); !ok || !at.Equal(asked.Add(29*time.Minute)) {
+		t.Fatalf("capped deadline = %v %v", at, ok)
+	}
+	if at, ok := askround.QuestionDeadline(ix, 10*time.Minute); !ok || !at.Equal(asked.Add(10*time.Minute)) {
+		t.Fatalf("deadline = %v %v", at, ok)
+	}
+	ix.ExpiresAt = time.Time{}
+	if at, ok := askround.QuestionDeadline(ix, time.Hour); !ok || !at.Equal(asked.Add(time.Hour)) {
+		t.Fatalf("deadline without expiry = %v %v", at, ok)
+	}
+	for _, zero := range []time.Time{{}, time.Unix(0, 0).UTC()} {
+		if _, ok := askround.QuestionDeadline(proto.Interaction{CreatedAt: zero}, time.Minute); ok {
+			t.Fatalf("a card asked at %v has a deadline", zero)
+		}
+	}
+}

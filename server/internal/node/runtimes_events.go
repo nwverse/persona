@@ -534,7 +534,7 @@ func (n *Node) runtimeAsk(ctx context.Context, h *runtimeConn, params json.RawMe
 	// Codex or ACP card, which has no tool call id, for one the user handed back (#8128). Asked again, it also has the
 	// creation time of the first ask, by which the hub knows it for the same card (#41354).
 	ix.Resumable = ownID || ix.ToolUseID != ""
-	ctx, done := n.runtimes.cards.Ask(ctx, rt, &ix, time.Now().UTC(), h.peer.Done())
+	ctx, done := n.runtimes.cards.Ask(ctx, n.peer, rt, &ix, time.Now().UTC(), h.peer.Done())
 	defer done()
 	if err := n.awaitStateLoaded(ctx); err != nil {
 		return proto.Resolution{Dismiss: true}, nil
@@ -703,7 +703,7 @@ func (n *Node) runtimeAsk(ctx context.Context, h *runtimeConn, params json.RawMe
 	inSpace := runtimeInSpace(h, ix) || identity.InSpace(sessionCwd) || identity.InSpace(execCwd) ||
 		(hasRow && (s.Space != "" || identity.InSpace(s.Cwd))) || n.isSpaceSession(assistantSid)
 	ix.AlwaysKeys = n.runtimeAlwaysKeys(h, rt, &ix, assistantSid, inSpace, isAsstSession)
-	ix.ExpiresAt = time.Now().UTC().Add(runtimeextras.CardWait(p.TimeoutSeconds, nodeclient.HookTimeout))
+	ix.ExpiresAt = time.Now().UTC().Add(runtimeextras.CardWait(p.TimeoutSeconds, nodeclient.HookTimeout, ix.TerminalOnly))
 	if h.agent() == agyAgent && (ix.Kind == proto.IxPermission || ix.Kind == proto.IxPlan) &&
 		(ixMeta.EnforceReadonly || n.isDispatchReadonly(ix.SessionID) || (assistantSid != "" && n.isDispatchReadonly(assistantSid))) {
 		return n.runtimeDispatchReadonlyDecision(ctx, ix, cmp.Or(assistantSid, ix.SessionID), cmp.Or(execCwd, st.Cwd), st.Cwd, n.runtimeSupportsEnforcedReadonly(h))
@@ -784,7 +784,7 @@ func (n *Node) runtimeAsk(ctx context.Context, h *runtimeConn, params json.RawMe
 
 func (n *Node) agyPlanModeAllowed(id, mode string) bool {
 	isGuest, _, _, _, _ := n.guestSessionInfo(id, "")
-	return nodekit.AgyPlanModeAllowed(id, mode, permissionModes, isGuest, n.state != nil && n.assistantOrigin(id) == originInbox)
+	return nodekit.AgyPlanModeAllowed(id, mode, proto.PermissionModes, isGuest, n.state != nil && n.assistantOrigin(id) == originInbox)
 }
 
 func (n *Node) applyAgyPlanApprovedMode(h *runtimeConn, id string, pending pendingPlanMode, applied string) bool {

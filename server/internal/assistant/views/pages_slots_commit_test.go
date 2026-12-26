@@ -18,8 +18,17 @@ type failedRoutineHost struct {
 	failedAt time.Time
 }
 
-func (host failedRoutineHost) PageRoutineTimes(context.Context, string) (time.Time, time.Time, time.Time, bool) {
-	return host.failedAt, time.Time{}, host.failedAt, true
+type failedRoutineTimes struct {
+	slotPageRoutines
+	failedAt time.Time
+}
+
+func (r failedRoutineTimes) Times(context.Context, string) (time.Time, time.Time, time.Time, bool) {
+	return r.failedAt, time.Time{}, r.failedAt, true
+}
+
+func (host failedRoutineHost) PageRoutines() PageRoutines {
+	return failedRoutineTimes{slotPageRoutines: slotPageRoutines{id: host.id}, failedAt: host.failedAt}
 }
 
 func markedSlotRun(t *testing.T, service *Component, database *db.DB, page *db.AssistantPageRow) (int64, *db.AssistantPageRow) {

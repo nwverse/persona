@@ -3,8 +3,24 @@ package logicalhistory
 import (
 	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	"github.com/nwverse/persona/server/internal/assistant/ports"
+	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/proto"
 )
+
+// SessionDeltaSince reads the machine's SessionDelta since sinceRev through logicalDevices when present,
+// or directly from the physical device layer when unwrapped.
+func SessionDeltaSince(devs ports.Devices, machine string, sinceRev uint64) (devices.SessionDelta, bool) {
+	if devs == nil {
+		return devices.NewFullSessionDelta(0), false
+	}
+	if d, ok := devs.(*LogicalDevices); ok {
+		return d.SessionDeltaSince(machine, sinceRev)
+	}
+	if src, ok := devs.(sessionDeltaSource); ok {
+		return src.SessionDeltaSince(machine, sinceRev)
+	}
+	return devices.NewFullSessionDelta(0), false
+}
 
 // SegmentGenerations records each contributing machine that supplied a
 // complete list. Publication owns the map and retains it after a good send.

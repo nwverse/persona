@@ -1,17 +1,11 @@
 package node
 
 import (
-	"bytes"
 	"cmp"
-	"io"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/closeout"
-	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/modelretry"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
@@ -278,315 +272,159 @@ func readQuickMeta(path string, st os.FileInfo) quickMeta {
 	return readQuickMetaSince(path, st, quickMeta{})
 }
 
-// readQuickMetaSince reads a transcript's quick meta; prev is its meta from the last read (zero when there is none).
-//
-// The head is read for what belongs to the session's start (its first prompt, where it started, what a rollout says
-// once at its start) and the tail for where the session stands, each into a Meta of its own: read into one, the first
-// prompt's time, its open turn and its mode were the session's latest whenever the tail held no exchange, and one line
-// can fill a tail (#5896). What the tail's lines do not say is as it stood before them: the last read's when nothing
-// written since is out of the tail, else what the lines further back say (lookBack).
+// readQuickMetaSince redirects to transcripttail.ReadQuickMetaSince, supplying
+// the node's zst opener, prompt-title helper and Codex context-sample carryover.
 func readQuickMetaSince(path string, st os.FileInfo, prev quickMeta) quickMeta {
-	m := quickMeta{size: st.Size(), mtime: st.ModTime()}
-	f, err := os.Open(path)
-	if err != nil {
-		return m
-	}
-	defer f.Close()
-	if strings.HasSuffix(path, ".zst") {
-		head, start, agentIntro := transcriptHeadZst(f)
-		m.agentIntroduced = agentIntro
-		m.codex = head.Codex
-		m.cwd, m.start = head.Cwd, start
-		if identity.IsAssistantDir(start) || identity.InSpace(start) || start != "" && identity.IsAssistantDir(m.cwd) {
-			m.cwd = start
-		}
-		m.first = head.FirstUser
-		m.promptTitle, m.promptTitleSet = promptTitle(m.first), true
-		m.surface = head.Surface
-		m.model, m.modelAt = head.Model, head.ModelAt
-		m.serviceTier, m.serviceTierAt = head.ServiceTier, head.ServiceTierAt
-		m.effort, m.effortAt = head.Effort, head.EffortAt
-		m.version, m.versionAt = head.Version, head.VersionAt
-		m.lastPromptAt = head.LastPromptAt
-		m.mode, m.modeAt, m.sandbox = head.PermissionMode, head.ModeAt, head.CodexSandbox
-		m.modeFromHead = m.mode != ""
-		return m
-	}
-	var head transcript.Meta
-	var start string
-	if prev.size > 0 && prev.size <= st.Size() && prev.first != "" {
-		head = transcript.Meta{Codex: prev.codex, Cwd: prev.cwd, FirstUser: prev.first, Surface: prev.surface, Version: prev.version, VersionAt: prev.versionAt, Model: prev.model, ModelAt: prev.modelAt, ServiceTier: prev.serviceTier, ServiceTierAt: prev.serviceTierAt, Effort: prev.effort, EffortAt: prev.effortAt, LastPromptAt: prev.lastPromptAt, PermissionMode: prev.mode, ModeAt: prev.modeAt, CodexSandbox: prev.sandbox, OrcaRollout: prev.orcaRollout}
-		start, m.agentIntroduced = prev.start, prev.agentIntroduced
-	} else {
-		head, start, m.agentIntroduced = transcriptHead(f)
-	}
-	// What the tail may not repeat: a rollout names its directory, version and client on its first line only, its model
-	// and effort once a turn. Nothing of the head's exchange, turn or mode.
-	tm := transcript.Meta{Codex: head.Codex, Cwd: head.Cwd, Version: head.Version, VersionAt: head.VersionAt, Surface: head.Surface,
-		Model: head.Model, ModelAt: head.ModelAt, ServiceTier: head.ServiceTier, ServiceTierAt: head.ServiceTierAt, Effort: head.Effort, EffortAt: head.EffortAt,
-		GoalTurn: prev.goalTurn, OrcaRollout: head.OrcaRollout}
-	if prev.titleManual && prev.size <= st.Size() {
-		tm.Title, tm.TitleManual, tm.TitleSource = prev.title, true, "manual"
-	}
-	off := max(st.Size()-quickTail, 0)
-	// covered: nothing written since the last read is out of the tail, so what that read knew stands where the tail's
-	// lines say nothing.
-	covered := off > 0 && prev.size >= off && prev.size <= st.Size()
-	if covered {
-		// All newly appended rows are in the tail, so it can invalidate the previous fallback itself.
-		tm.ModelFallback = prev.modelFallback
-		tm.Speed = prev.speed
-		tm.ClaudeModelSet, tm.ClaudeModelSetAt = prev.claudeModelSet, prev.claudeModelSetAt
-		if tm.Codex && prev.modelAt.After(tm.ModelAt) {
-			tm.Model, tm.ModelAt = prev.model, prev.modelAt
-		}
-		if tm.Codex && prev.serviceTierAt.After(tm.ServiceTierAt) {
-			tm.ServiceTier, tm.ServiceTierAt = prev.serviceTier, prev.serviceTierAt
-		}
-	}
-	// The tail's lines in the transcript's tree: a turn the user went back over (a rewind in the terminal, then a recap
-	// beside it) is not where the agent's last words come from (transcript/branch.go).
-	var tail transcript.Tail
-	tail.PriorModelFallback(tm.ModelFallback)
-	tail.Rewound(prev.rewound)
-	m.rewound = prev.rewound
-	whole := off // where the tail's whole lines begin: after the line off cuts
-	buf := make([]byte, st.Size()-off)
-	n, _ := f.ReadAt(buf, off)
-	lines := bytes.Split(buf[:n], []byte("\n"))
-	if off > 0 && len(lines) > 0 {
-		whole += int64(len(lines[0]))
-		lines = lines[1:] // first line is partial
-	}
-	readTail := func() {
-		var codexTurnAt time.Time
-		for _, line := range lines {
-			if len(line) == 0 {
-				continue
-			}
-			ts := transcripttail.LineTime(line)
-			if ts.After(m.contentAt) {
-				m.contentAt = ts
-			}
-			prevOpen, prevClosed := tm.TurnOpen, tm.TurnClosed
-			transcripttail.Line(line, &tm, &tail)
-			tm.ObserveSpeed(line)
-			tm.ObserveClaudeModelSet(line)
-			if tm.Codex {
-				switch {
-				case tm.TurnClosed && !prevClosed:
-					codexTurnAt = time.Time{}
-				case tm.TurnOpen && !prevOpen:
-					codexTurnAt = ts
-				case tm.TurnOpen || (off > 0 && !tm.TurnClosed):
-					if ts.After(codexTurnAt) {
-						codexTurnAt = ts
-					}
-				}
-			}
-		}
-		if tm.Codex && !tm.TurnClosed && (tm.TurnOpen || off > 0) {
-			m.turnActivityAt = codexTurnAt
-		}
-	}
-	base := tm
-	readTail()
-	if rest, ok := tail.Revoked(); ok { // Claude went on from a turn the node took for rewound (transcript.File.RewoundAt)
-		m.rewound = rest
-	}
-	rewound := tail.Settle(&tm)
-	// before: the transcript as it stood before the tail's lines, for what they do not say. Only its last words and
-	// their time, last exchange, last prompt, Claude turn and mode are read. The last read's stand when nothing written
-	// since is out of the tail and no turn in it was gone back over: after a rewind, what that read knew may all be the
-	// turn gone back over (its words, its turn left working, its prompt and mode), so it is read again from the lines
-	// before the tail, which the rewound turn's lines in the tail are not part of.
-	var before quickMeta
-	if covered && !rewound {
-		before = prev
-	} else if off > 0 {
-		// words: the tail has no words of the agent's (none, or only the rewound turn's).
-		words := tm.LastText == "" && !tm.QuietEnd
-		turn := !tm.TurnOpen && !tm.TurnClosed
-		// An unscoped Codex command may turn out to belong to a closed turn.
-		exchange := tm.LastActivity.IsZero() || tm.Codex && turn
-		// Claude Code names the mode on every prompt, so it is at most a turn back. A rollout names it once a turn and
-		// its turns outgrow the reach: its mode is taken when the lines read on the way say it, not looked for.
-		mode := !tm.Codex && tm.PermissionMode == ""
-		if words || exchange || turn || mode {
-			before = lookBack(f, whole, transcript.Meta{Codex: tm.Codex, OrcaRollout: tm.OrcaRollout}, words, exchange, turn, mode)
-		}
-	}
-	if tm.Codex && !tm.TurnOpen && !tm.TurnClosed && before.turnClosed {
-		// Only a command completion or metadata may be left in this window.
-		// Decode from the known closed turn so cold and warm reads both keep
-		// that turn's activity time rather than the later command's time.
-		tm, tail = base, transcript.Tail{}
-		tm.TurnClosed, tm.CodexClosedTurnID = true, before.codexClosedTurnID
-		m.turnActivityAt = time.Time{}
-		readTail()
-	}
-	words := off > 0 && tm.LastText == "" && (!covered || rewound) // the words that stand come from before the tail
-	m.title, m.cwd, m.model, m.lastText, m.first, m.activity, m.queue = tm.Title, tm.Cwd, tm.Model, tm.LastText, head.FirstUser, tm.LastActivity, tm.Queue
-	if prev.promptTitleSet && prev.first == m.first {
-		m.promptTitle, m.promptTitleSet = prev.promptTitle, true
-	} else {
-		m.promptTitle, m.promptTitleSet = promptTitle(m.first), true
-	}
-	if m.activity.IsZero() {
-		// No exchange in the tail (a tool result or a request bigger than it, then only a recap, a title, a hook's
-		// summary): the last one before it. Never the head's, the session's first; none known leaves the file's time.
-		m.activity = before.activity
-	}
-	if tm.LastText != "" {
-		m.answer = tm.TurnAnswer()
-	}
-	m.codex = tm.Codex
-	m.serviceTier, m.serviceTierAt = tm.ServiceTier, tm.ServiceTierAt
-	m.titleManual, m.titleSource = tm.TitleManual, tm.TitleSource
-	if off == 0 {
-		m.outputTokens = tm.OutputTokens // a whole-file tail; the incremental scan supplies larger files' totals
-		if !tm.Codex && m.titleSource == "" {
-			m.titleSource = "prompt"
-		}
-	} else if !m.titleManual {
-		m.titleSource = "" // a historical custom-title may be outside this bounded read
-	}
-	m.start = start
-	if identity.IsAssistantDir(start) || identity.InSpace(start) || start != "" && identity.IsAssistantDir(m.cwd) {
-		// An assistant or space conversation is where it started: its space, CLAUDE.md, memory and resume project.
-		// A `cd` into a skill's folder had it listed as an agent there (#2368). The other way round, an agent whose
-		// `cd` landed in an assistant or space directory (one started in the home directory) is not one of their
-		// conversations: listed there at rest, the hub took it for one. An exact assistant or space directory is
-		// only ever where a session started. Space subdirectories also retain their starting directory for privacy.
-		m.cwd = start
-	}
-	m.surface = tm.Surface
-	if m.surface == "" {
-		m.surface = prev.surface // Claude writes it on every line, a rollout on its first: the head read above has it
-	}
-	m.codexClosedTurnID = tm.CodexClosedTurnID
-	m.wake, m.turnClosed, m.lastTextAt, m.lastPromptAt = tm.LastTurnWake, tm.TurnClosed, tm.LastTextAt, tm.LastPromptAt
-	m.goalTurn = tm.GoalTurn
-	if m.lastText == "" {
-		// An agent that said a line and then ran tools for a while: their results and hook lines push its words out of
-		// the tail (a 1.5 MB transcript whose last text was 900 KB back, 2026-11-04) and its task card said "No activity yet".
-		m.lastText, m.answer = before.lastText, before.answer
-		if m.lastTextAt.IsZero() {
-			m.lastTextAt = before.lastTextAt // when the words that stand were written
-		}
-	}
-	if m.lastPromptAt.IsZero() {
-		// No message in the tail: the latest before it, the session's first when none nearer is known (one did come in).
-		if m.lastPromptAt = before.lastPromptAt; m.lastPromptAt.IsZero() {
-			m.lastPromptAt = head.LastPromptAt
-		}
-	}
-	m.byOrca, m.orcaRollout = tm.RunByOrca() || prev.byOrca, tm.OrcaRollout
-	// A tail with no words, no start and no end of a turn leaves a quiet end as it stood before it.
-	m.quietEnd = tm.QuietEnd || off > 0 && tm.LastText == "" && !tm.TurnOpen && !tm.TurnClosed && before.quietEnd
-	if m.quietEnd {
-		if covered && !rewound && prev.quietEnd && prev.lastTextAt.Equal(m.lastTextAt) {
-			m.lastText, m.answer, m.saidAt, m.asks = prev.lastText, prev.answer, prev.saidAt, prev.asks // the same end, read before
-		} else {
-			text, at, answered := transcripttail.StandingWords(f, st.Size(), transcript.Meta{Codex: tm.Codex, OrcaRollout: tm.OrcaRollout})
-			if assistantwire.CutOff(text) {
-				text, at = "", time.Time{} // a turn that failed: this one's end is past it
-			}
-			m.lastText, m.answer, m.saidAt = text, text, at
-			if !answered {
-				m.asks = closeout.AskOf(text)
-			}
-		}
-	}
-	// succeeded: the newest closed turn succeeded (transcript.Meta.TurnSucceeded, #6221). The tail can hold the closing
-	// record but not the reply that proves it, so for an error-looking preview both are read together, from the end
-	// (from the tail's start when a turn in it was gone back over: the hidden turn's words and outcome are no evidence).
-	// Words read from before the tail are checked whatever error the tail holds; the tail's own words or the last read's
-	// only when the tail holds none and no turn in it was gone back over.
-	succeeded := tm.TurnSucceeded()
-	if !succeeded && off > 0 && assistantwire.CutOff(m.lastText) && (words || !rewound && tm.TurnError == "") {
-		end := st.Size()
-		if rewound {
-			end = off
-		}
-		_, succeeded = transcripttail.LastWordsBefore(f, end)
-	}
-	if succeeded && assistantwire.CutOff(m.lastText) {
-		// The newest closed turn succeeded, but its visible reply was only botmux's sentinel (or tools and thinking):
-		// LastText still names an older failure. Do not let the manager's legacy preview fallback revive that failure.
-		// The old reply and its error remain untouched in the transcript.
-		m.lastText, m.answer = "", ""
-	}
-	if !m.quietEnd && !m.lastPromptAt.After(m.lastTextAt) { // a message after the question answered it (#5096)
-		m.asks = closeout.AskOf(m.lastText)
-	}
-	if t := tm.LastTool; t != nil {
-		m.doing, m.doingWords = transcript.ActivityWords(t.Name, t.Input)
-		m.doingAt, m.tool = t.At, t.Name
-	}
-	m.turnOpen = tm.Codex && (tm.TurnOpen || off > 0 && !tm.TurnClosed)
-	m.claudeTurn = !tm.Codex && tm.TurnOpen
-	if !tm.Codex && !tm.TurnOpen && !tm.TurnClosed {
-		// The tail starts and ends no turn: the turn stands as it stood before it. A turn seen starting stays open when
-		// its prompt leaves the tail; one that ended does not open again for a recap written after it.
-		m.claudeTurn, m.turnClosed = before.claudeTurn, before.turnClosed
-	}
-	m.modelFallback = tm.ModelFallback
-	streak := tm.UpstreamErrorStreak
-	if prev.size > 0 && prev.size <= st.Size() && !rewound {
-		streak = tm.ResolveUpstreamStreak(off, prev.turnErr.streak, prev.turnErr.line)
-	}
-	upstreamLine := ""
-	if streak > 0 {
-		upstreamLine = tm.LastUpstreamLine()
-	}
-	errCode := tm.TurnErrorCode
-	if errCode == "" && tm.TurnError != "" && (streak >= 2 || modelretry.AccountExhausted(tm.TurnError)) {
-		errCode = proto.TurnErrorUpstreamUnavailable
-	}
-	m.turnErr = turnFailure{text: tm.TurnError, kind: tm.TurnErrorKind, code: errCode, line: upstreamLine,
-		streak: streak, resetsAt: tm.TurnErrorResetsAt, resumes: tm.TurnErrorResumes, afterWork: tm.TurnErrorAfterWork}
-	if tm.TurnErrorKind == proto.TurnErrorUsageLimit && !tm.TurnErrorResumesSaid() && prev.size > 0 && prev.size <= st.Size() {
-		// Claude Code's notice that it goes on by itself is written once, at the first refused turn; the wait's wakes
-		// write request lines of hundreds of KB each, and soon the tail starts after it. Nothing in the tail took it
-		// back (a message typed, a reply, its cancel notice), so what the last read found stands (#1710).
-		m.turnErr.resumes = prev.turnErr.resumes
-	}
-	m.mode, m.modeAt, m.effort, m.effortAt, m.modelAt, m.sandbox = tm.PermissionMode, tm.ModeAt, tm.Effort, tm.EffortAt, tm.ModelAt, tm.CodexSandbox
-	if m.mode == "" && m.sandbox == "" {
-		// The tail names no mode: the latest one before it, the session's first when none nearer is known.
-		if m.mode, m.modeAt, m.sandbox = before.mode, before.modeAt, before.sandbox; m.mode == "" && m.sandbox == "" {
-			m.mode, m.modeAt, m.sandbox = head.PermissionMode, head.ModeAt, head.CodexSandbox
-			m.modeFromHead = m.mode != ""
-		}
-	}
-	m.speed = tm.Speed
-	m.claudeModelSet, m.claudeModelSetAt = tm.ClaudeModelSet, tm.ClaudeModelSetAt
-	m.version, m.versionAt, m.ultracode, m.ultracodeAt = tm.Version, tm.VersionAt, tm.Ultracode, tm.UltracodeAt
-	m.contextTokens, m.contextWindow, m.contextAt, m.cacheTTL = tm.ContextTokens, tm.ContextWindow, tm.ContextAt, tm.CacheTTL
-	m.codexContextTotal = tm.CodexContextTotal
-	if tm.Codex && covered && !rewound && prev.codexContextTotal > 0 {
-		m.contextTokens, m.contextAt, m.codexContextTotal = codexhistory.CarryContextSample(
-			prev.contextTokens, prev.contextAt, prev.codexContextTotal,
-			m.contextTokens, m.contextAt, m.codexContextTotal,
-			tm.ContextCompacted,
-		)
-	}
+	got := transcripttail.ReadQuickMetaSince(path, st, prev.toTail(), transcripttail.ReadHooks{
+		OpenZst:           codexRolloutReader,
+		PromptTitle:       promptTitle,
+		CarryCodexContext: codexhistory.CarryContextSample,
+	})
+	return quickMetaFromTail(got)
+}
 
-	m.contextStats = tm.ContextStats
-	m.contextFullWindow = off == 0 || tm.ContextStats.CompactedInWindow
-	if m.contextTokens == 0 && !tm.ContextCompacted && prev.size > 0 && prev.size <= st.Size() {
-		// No reply in the tail: the last read's stands, unless the tail compacted it away (unknown until a reply, #9207).
-		m.contextTokens, m.contextWindow, m.contextAt = prev.contextTokens, prev.contextWindow, prev.contextAt
-		m.codexContextTotal = prev.codexContextTotal
+func (m quickMeta) toTail() transcripttail.QuickMeta {
+	return transcripttail.QuickMeta{
+		Size:              m.size,
+		Mtime:             m.mtime,
+		Title:             m.title,
+		TitleManual:       m.titleManual,
+		TitleSource:       m.titleSource,
+		OutputTokens:      m.outputTokens,
+		Codex:             m.codex,
+		First:             m.first,
+		PromptTitle:       m.promptTitle,
+		PromptTitleSet:    m.promptTitleSet,
+		Activity:          m.activity,
+		Queue:             m.queue,
+		GoalTurn:          m.goalTurn,
+		AgentIntroduced:   m.agentIntroduced,
+		Cwd:               m.cwd,
+		Start:             m.start,
+		Model:             m.model,
+		ServiceTier:       m.serviceTier,
+		ServiceTierAt:     m.serviceTierAt,
+		Surface:           m.surface,
+		LastText:          m.lastText,
+		Answer:            m.answer,
+		Asks:              m.asks,
+		LastTextAt:        m.lastTextAt,
+		ByOrca:            m.byOrca,
+		OrcaRollout:       m.orcaRollout,
+		QuietEnd:          m.quietEnd,
+		SaidAt:            m.saidAt,
+		LastPromptAt:      m.lastPromptAt,
+		Doing:             m.doing,
+		DoingAt:           m.doingAt,
+		DoingWords:        m.doingWords,
+		Tool:              m.tool,
+		Wake:              m.wake,
+		Mode:              m.mode,
+		ModeAt:            m.modeAt,
+		ModeFromHead:      m.modeFromHead,
+		Effort:            m.effort,
+		EffortAt:          m.effortAt,
+		ModelAt:           m.modelAt,
+		Version:           m.version,
+		VersionAt:         m.versionAt,
+		Ultracode:         m.ultracode,
+		UltracodeAt:       m.ultracodeAt,
+		Speed:             m.speed,
+		Sandbox:           m.sandbox,
+		ClaudeModelSet:    m.claudeModelSet,
+		ClaudeModelSetAt:  m.claudeModelSetAt,
+		ContextTokens:     m.contextTokens,
+		ContextWindow:     m.contextWindow,
+		ContextAt:         m.contextAt,
+		CodexContextTotal: m.codexContextTotal,
+		CacheTTL:          m.cacheTTL,
+		ContextStats:      m.contextStats,
+		ContextFullWindow: m.contextFullWindow,
+		TurnClosed:        m.turnClosed,
+		CodexClosedTurnID: m.codexClosedTurnID,
+		ClaudeTurn:        m.claudeTurn,
+		ContentAt:         m.contentAt,
+		TurnOpen:          m.turnOpen,
+		TurnActivityAt:    m.turnActivityAt,
+		TurnErr: transcripttail.TurnFailure{
+			Text: m.turnErr.text, Kind: m.turnErr.kind, Code: m.turnErr.code, Line: m.turnErr.line,
+			Streak: m.turnErr.streak, ResetsAt: m.turnErr.resetsAt, Resumes: m.turnErr.resumes, AfterWork: m.turnErr.afterWork,
+		},
+		ModelFallback: m.modelFallback,
+		Rewound:       m.rewound,
 	}
-	if m.cacheTTL == "" && prev.size > 0 && prev.size <= st.Size() {
-		m.cacheTTL = prev.cacheTTL // the tail's replies only read the cache: the lifetime of the last write stands
+}
+
+func quickMetaFromTail(t transcripttail.QuickMeta) quickMeta {
+	return quickMeta{
+		size:              t.Size,
+		mtime:             t.Mtime,
+		title:             t.Title,
+		titleManual:       t.TitleManual,
+		titleSource:       t.TitleSource,
+		outputTokens:      t.OutputTokens,
+		codex:             t.Codex,
+		first:             t.First,
+		promptTitle:       t.PromptTitle,
+		promptTitleSet:    t.PromptTitleSet,
+		activity:          t.Activity,
+		queue:             t.Queue,
+		goalTurn:          t.GoalTurn,
+		agentIntroduced:   t.AgentIntroduced,
+		cwd:               t.Cwd,
+		start:             t.Start,
+		model:             t.Model,
+		serviceTier:       t.ServiceTier,
+		serviceTierAt:     t.ServiceTierAt,
+		surface:           t.Surface,
+		lastText:          t.LastText,
+		answer:            t.Answer,
+		asks:              t.Asks,
+		lastTextAt:        t.LastTextAt,
+		byOrca:            t.ByOrca,
+		orcaRollout:       t.OrcaRollout,
+		quietEnd:          t.QuietEnd,
+		saidAt:            t.SaidAt,
+		lastPromptAt:      t.LastPromptAt,
+		doing:             t.Doing,
+		doingAt:           t.DoingAt,
+		doingWords:        t.DoingWords,
+		tool:              t.Tool,
+		wake:              t.Wake,
+		mode:              t.Mode,
+		modeAt:            t.ModeAt,
+		modeFromHead:      t.ModeFromHead,
+		effort:            t.Effort,
+		effortAt:          t.EffortAt,
+		modelAt:           t.ModelAt,
+		version:           t.Version,
+		versionAt:         t.VersionAt,
+		ultracode:         t.Ultracode,
+		ultracodeAt:       t.UltracodeAt,
+		speed:             t.Speed,
+		sandbox:           t.Sandbox,
+		claudeModelSet:    t.ClaudeModelSet,
+		claudeModelSetAt:  t.ClaudeModelSetAt,
+		contextTokens:     t.ContextTokens,
+		contextWindow:     t.ContextWindow,
+		contextAt:         t.ContextAt,
+		codexContextTotal: t.CodexContextTotal,
+		cacheTTL:          t.CacheTTL,
+		contextStats:      t.ContextStats,
+		contextFullWindow: t.ContextFullWindow,
+		turnClosed:        t.TurnClosed,
+		codexClosedTurnID: t.CodexClosedTurnID,
+		claudeTurn:        t.ClaudeTurn,
+		contentAt:         t.ContentAt,
+		turnOpen:          t.TurnOpen,
+		turnActivityAt:    t.TurnActivityAt,
+		turnErr: turnFailure{
+			text: t.TurnErr.Text, kind: t.TurnErr.Kind, code: t.TurnErr.Code, line: t.TurnErr.Line,
+			streak: t.TurnErr.Streak, resetsAt: t.TurnErr.ResetsAt, resumes: t.TurnErr.Resumes, afterWork: t.TurnErr.AfterWork,
+		},
+		modelFallback: t.ModelFallback,
+		rewound:       t.Rewound,
 	}
-	if m.contextTokens > 0 && m.contextStats.Empty() && !tm.ContextCompacted && prev.size > 0 && prev.size <= st.Size() {
-		m.contextStats, m.contextFullWindow = prev.contextStats, prev.contextFullWindow
-	}
-	return m
 }
 
 // mergeNamingMetadata reuses the existing incremental scan, including when a cold scan finishes without another
@@ -644,77 +482,9 @@ func transcriptHead(f *os.File) (head transcript.Meta, start string, agentIntrod
 	return transcript.ReadHead(f)
 }
 
-func transcriptHeadZst(f *os.File) (head transcript.Meta, start string, agentIntroduced bool) {
-	reader, closeReader, err := codexRolloutReader(f)
-	if err != nil {
-		return transcript.Meta{}, "", false
-	}
-	defer closeReader()
-	const maxHead = 256 * 1024
-	var buf []byte
-	for target := 32 * 1024; ; target *= 2 {
-		if target > maxHead {
-			target = maxHead
-		}
-		chunk := make([]byte, target-len(buf))
-		n, rerr := io.ReadFull(reader, chunk)
-		if n > 0 {
-			buf = append(buf, chunk[:n]...)
-			head, start, agentIntroduced = parseTranscriptHeadBytes(buf)
-			if head.Cwd != "" && head.FirstUser != "" {
-				break
-			}
-		}
-		if rerr != nil || len(buf) >= maxHead {
-			break
-		}
-	}
-	return head, start, agentIntroduced
-}
-
 func parseTranscriptHeadBytes(b []byte) (head transcript.Meta, start string, agentIntroduced bool) {
 	head, start, agentIntroduced, _ = transcript.ParseHeadBytes(b)
 	return head, start, agentIntroduced
-}
-
-// lookBackReach: how far before the tail lookBack reads.
-const lookBackReach = transcripttail.Reach
-
-// lookBack reads how the transcript stood before end, where a tail read's whole lines begin: the line the tail's
-// start cuts is read whole here (a tool result or a prompt bigger than the tail is the last exchange). It reads one
-// stretch of lines ending at end into one Meta, a longer one each time (twice the last, re-reading the newer lines, as
-// transcripttail.LastWordsBefore does) up to lookBackReach, until that has what is asked for: the agent's last words,
-// the last exchange, how the turn stands, the mode. Every field is then that Meta's, where the transcript stood at
-// end: one window's turn, words or prompt is not kept beside another's, and a line read on its own does not stand for
-// what the lines before it say (a local command ends the turn it starts only where the state before it is known).
-// Only those fields and the last prompt's time are set; what is not found stays zero.
-func lookBack(f *os.File, end int64, from transcript.Meta, words, exchange, turn, mode bool) quickMeta {
-	var b quickMeta
-	for chunk := int64(quickTail); end > 0; chunk = min(chunk*2, lookBackReach) {
-		start := max(end-chunk, 0)
-		buf := make([]byte, end-start)
-		if n, err := f.ReadAt(buf, start); err != nil && n < len(buf) {
-			break
-		}
-		lines := bytes.Split(buf, []byte("\n"))
-		if start > 0 && len(lines) > 0 {
-			lines = lines[1:] // a partial line: whole in the next, longer stretch
-		}
-		tm := from
-		for _, line := range lines {
-			if len(line) > 0 {
-				transcripttail.Line(line, &tm, nil)
-			}
-		}
-		b = quickMeta{lastText: tm.LastText, lastTextAt: tm.LastTextAt, activity: tm.LastActivity, lastPromptAt: tm.LastPromptAt,
-			claudeTurn: tm.TurnOpen, turnClosed: tm.TurnClosed, codexClosedTurnID: tm.CodexClosedTurnID, quietEnd: tm.QuietEnd,
-			mode: tm.PermissionMode, modeAt: tm.ModeAt, sandbox: tm.CodexSandbox}
-		if (!words || b.lastText != "") && (!exchange || !b.activity.IsZero()) && (!turn || b.claudeTurn || b.turnClosed) &&
-			(!mode || b.mode != "") || start == 0 || chunk == lookBackReach {
-			break
-		}
-	}
-	return b
 }
 
 // codexStaleWorking: how long herdr may say a Codex agent works while its rollout says the turn is over. Codex writes
@@ -781,10 +551,7 @@ func (n *Node) metaOfRow(path string, st os.FileInfo, s *proto.Session) quickMet
 // lastUsed is when the session was last really used: its last exchange, or the file time for transcripts
 // without any (only system lines).
 func lastUsed(m quickMeta, st os.FileInfo) time.Time {
-	if !m.activity.IsZero() {
-		return m.activity.UTC()
-	}
-	return st.ModTime().UTC()
+	return transcripttail.LastUsed(m.activity, st)
 }
 
 // untitled gives sessions without an AI title (headless ones) their first message as title (promptTitle).

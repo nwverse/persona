@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/resident"
@@ -58,10 +59,12 @@ type runtimeRegistry struct {
 	unclaimed map[string]unclaimedID
 	// unlisted: runtime id -> the Claude transcripts it names as sessions of its own that it does not list, kept a
 	// while after it left (runtimeunlisted.go).
-	unlisted map[string]unlistedOf
+	unlisted map[string]runtimereg.Unlisted
 	// away: runtime id -> the rows of its last list whose conversation is a Claude transcript here, listed as not
 	// running for a while after it left (runtimeaway.go).
-	away map[string]awayOf
+	away map[string]runtimereg.Away
+	// forkLines caches each Claude transcript's fork lineage by path (runtimealiases.go).
+	forkLines *runtimereg.ForkLineCache
 	// rejoins: when the runtime socket opened and when each built-in companion the node relaunches last left, to tell
 	// a runtime that is coming back from one that is away (runtimeextras.Rejoins). Set when made, then only read.
 	rejoins *runtimeextras.Rejoins
@@ -82,7 +85,7 @@ type runtimeRegistry struct {
 	compactions map[string]*runtimeCompaction
 	// agyWork: per-conversation Antigravity companion driving state, so the non-Linux presence fallback distinguishes
 	// the companion's own turns and settling transcript exports from an external terminal agy (#14561).
-	agyWork map[string]*agyCompanionTurn
+	agyWork map[string]*agy.WorkTurn
 	// lastInstance: runtime id -> most recent non-empty hello.Instance, used to distinguish same-instance reconnects
 	// (whose persistent Assistant workers stay alive) from restarts/preemptions by a different instance.
 	lastInstance map[string]string
@@ -184,7 +187,20 @@ func newRuntimeRegistry() *runtimeRegistry {
 		lastHistory: map[string]string{}, watchParents: map[string]context.Context{}, known: map[string]knownSession{},
 		remoteSessions: map[string]struct{}{}, unclaimed: map[string]unclaimedID{}, warned: map[string]bool{},
 		lastInstance: map[string]string{}, lastDataDir: map[string]string{}, originStarts: map[string]*pendingOriginStart{},
-		guestStarts: map[string]*pendingGuestStart{}, rejoins: runtimeextras.NewRejoins(time.Now()), cards: resident.NewCardTimes("")}
+		guestStarts: map[string]*pendingGuestStart{}, rejoins: runtimeextras.NewRejoins(time.Now()), cards: resident.NewCardTimes(""),
+		forkLines: runtimereg.NewForkLineCache(4000)}
+}
+
+func (b *runtimeRegistry) forkLineCache() *runtimereg.ForkLineCache {
+	if b == nil {
+		return nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.forkLines == nil {
+		b.forkLines = runtimereg.NewForkLineCache(4000)
+	}
+	return b.forkLines
 }
 
 // setHostOff replaces how launcher ownership excludes engine runtimes the serving node does not enable.
@@ -1009,7 +1025,7 @@ func (b *runtimeRegistry) startsVisitor(h *runtimeConn, id string) bool {
 	return h.daemon == "" && !h.hello.Caps.RemoteAgent && !h.superseded && b.processes.Start(h.proc, id)
 }
 
-// visitorsStart records with note what became of visitor's start id, which startsVisitor recorded.
+// visitorsStart asks note of session id's processes, or records with it what became of visitor's start id.
 func (b *runtimeRegistry) visitorsStart(note func(s *nodekit.SessionProcesses, id string), id string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -1017,13 +1033,11 @@ func (b *runtimeRegistry) visitorsStart(note func(s *nodekit.SessionProcesses, i
 }
 
 // strayOf is nodekit.SessionProcesses.StrayOf.
-func (b *runtimeRegistry) strayOf(session string) string {
-	if b == nil || session == "" {
-		return ""
+func (b *runtimeRegistry) strayOf(session string) (stray string) {
+	if b != nil && session != "" {
+		b.visitorsStart(func(s *nodekit.SessionProcesses, id string) { stray = s.StrayOf(id) }, session)
 	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.processes.StrayOf(session)
+	return stray
 }
 
 // ownerOfProcess is the session that process pid alone runs, and its runtime's process, as nodekit.SessionProcesses says.
@@ -1056,13 +1070,11 @@ func (b *runtimeRegistry) recordProcessesLocked(h *runtimeConn, rows []proto.Ses
 }
 
 // runsIn is the process session id runs in, as nodekit.SessionProcesses.Where says; kept is what its record says.
-func (b *runtimeRegistry) runsIn(id, kept string) string {
-	if b == nil {
-		return ""
+func (b *runtimeRegistry) runsIn(id, kept string) (where string) {
+	if b != nil {
+		b.visitorsStart(func(s *nodekit.SessionProcesses, id string) { where = s.Where(id, kept) }, id)
 	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.processes.Where(id, kept)
+	return where
 }
 
 func (b *runtimeRegistry) pidOf(runtime string) int {
@@ -1946,8 +1958,7 @@ func (b *runtimeRegistry) demoteAttestedWorker(h *runtimeConn, sessionID string)
 }
 
 func closedWorkerAlive(wpid int, entry closedAssistantWorker, parent func(int) (int, error)) bool {
-	return runtimereg.WorkerAlive(wpid, entry.runtimePID, entry.procID, entry.runtimeProcID, parent,
-		func(pid, ancestor int, p runtimereg.ParentOf) bool { return strictDescendant(pid, ancestor, p) })
+	return runtimereg.WorkerAlive(wpid, entry.runtimePID, entry.procID, entry.runtimeProcID, parent, strictDescendant)
 }
 
 func closedWorkerSameRuntime(entry closedAssistantWorker, runtimePID int, runtimeProcID osproc.ProcIdentity) bool {

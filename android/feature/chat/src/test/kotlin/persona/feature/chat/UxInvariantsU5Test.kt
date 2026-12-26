@@ -166,4 +166,19 @@ class UxInvariantsU5Test {
         )
         assertNotNull(AssistantFences.blocks(large).singleOrNull { it.index == 0 })
     }
+
+    @Test fun supervisionFallbackStripsInternalMarkersAndKeepsOwnerVisibleText() {
+        val raw = "Supervision from an older hub\n<persona-supervision level=\"triage\" />\n" +
+            "<persona-supervision-round />\nCheck the fictional task."
+        val fallback = messageModel(raw).plain
+        assertFalse("raw supervision marker never leaks in fallback rendering: $fallback", "persona-supervision" in fallback)
+        assertTrue("owner-visible words before the markers stay", "Supervision from an older hub" in fallback)
+        assertTrue("owner-visible words after the markers stay", "Check the fictional task." in fallback)
+
+        val paired = "Before paired\n<persona-supervision level=\"triage\">internal frame</persona-supervision>\nAfter paired"
+        val pairedFallback = messageModel(paired).plain
+        assertFalse("paired supervision block never leaks: $pairedFallback", "persona-supervision" in pairedFallback)
+        assertFalse("paired internal body never leaks: $pairedFallback", "internal frame" in pairedFallback)
+        assertTrue("owner words around the paired block stay", "Before paired" in pairedFallback && "After paired" in pairedFallback)
+    }
 }

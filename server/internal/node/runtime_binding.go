@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
+	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
 	"github.com/nwverse/persona/server/internal/node/localext"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
@@ -168,7 +169,7 @@ type runtimeToolCall struct {
 }
 
 func (n *Node) callRuntimeTool(ctx context.Context, reg *runtimeRegistry, h *runtimeConn, p runtimeToolCall) (any, error) {
-	p.OpID = mcpOpID(p.OpID)
+	p.OpID = runtimereg.MCPOpID(p.OpID)
 	p.Name = compat.MCPToolIdentity(p.Name)
 	if h.isAgyDesktopRuntime() {
 		if !isDesktopAllowedTool(p.Name) {
@@ -284,7 +285,7 @@ func (n *Node) publishRuntimeList(h *runtimeConn, params json.RawMessage, list [
 		for _, s := range list {
 			id, to := s.SessionID, observedModes[s.SessionID]
 			requested := n.assistantModeOf(id)
-			if !slices.Contains(permissionModes, to) || !slices.Contains(permissionModes, requested) || !n.runtimes.owns(h, id) {
+			if !slices.Contains(proto.PermissionModes, to) || !slices.Contains(proto.PermissionModes, requested) || !n.runtimes.owns(h, id) {
 				continue
 			}
 			from, report := h.observedModes.Observe(id, requested, to,
@@ -292,7 +293,7 @@ func (n *Node) publishRuntimeList(h *runtimeConn, params json.RawMessage, list [
 			if !report {
 				continue
 			}
-			if !slices.Contains(permissionModes, from) {
+			if !slices.Contains(proto.PermissionModes, from) {
 				from = requested
 			}
 			_ = n.peer.Notify(proto.EventModeObserved, proto.ModeObservedEvent{SessionID: wireids.SessionID(id),

@@ -48,8 +48,8 @@ func (n *Node) spawnCodex(id, cwd, launcher string, resume, spare bool, options 
 }
 
 // codexAssistantCommand is the command that runs the Codex assistant's app-server with launcher in shell.
-func (n *Node) codexAssistantCommand(shell, launcher string, args []string) *exec.Cmd {
-	return nodeassistant.CodexAssistantCommand(w123bCodexCommandDeps{n}, shell, launcher, args)
+func (n *Node) codexAssistantCommand(shell, launcher string, args []string, resume bool) *exec.Cmd {
+	return nodeassistant.CodexAssistantCommand(w123bCodexCommandDeps{n}, shell, launcher, args, resume)
 }
 func (n *Node) spawnCodexWithMode(id, cwd, launcher string, resume, spare bool, mode string, options ...modelExecution) (*assistantProc, error) {
 	return n.spawnAssistantAppServer("codex", id, cwd, launcher, resume, spare, mode, options...)
@@ -124,7 +124,7 @@ func (n *Node) spawnAssistantAppServer(agent, id, cwd, launcher string, resume, 
 	if visitor {
 		args = agentexec.VisitorCodexArgs(n.bin, n.dir, firstNonEmpty(visitorID, id, key), true)
 	}
-	cmd = n.codexAssistantCommand(shell, launcher, args)
+	cmd = n.codexAssistantCommand(shell, launcher, args, resume)
 	if source.home != "" {
 		cmd.Env = identity.Environment(cmd.Env, "CODEX_HOME="+source.home)
 	}

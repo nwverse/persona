@@ -90,7 +90,7 @@ func HasModelOrProfile(argv []string, valueFlags map[string]bool) bool {
 		if strings.HasPrefix(a, "--") {
 			flag, val, attached = strings.Cut(a, "=")
 		} else if len(a) > 2 {
-			flag, val, attached = a[:2], a[2:], true
+			flag, val, attached = a[:2], strings.TrimPrefix(a[2:], "="), true
 		}
 		if !attached && valueFlags[flag] && i+1 < len(argv) {
 			i++

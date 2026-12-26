@@ -93,39 +93,13 @@ func (b *inboxBook) parentFits(id, parent string) error {
 // setInboxParent is the user's PUT on an item's parent: p, or nil to take it off.
 func (s *Service) setInboxParent(ctx context.Context, id string, p *InboxParent) (InboxItem, int, error) {
 	b := &s.inbox
-	b.mu.Lock()
-	it, ok := b.items[id]
-	if !ok {
-		b.mu.Unlock()
-		return InboxItem{}, http.StatusNotFound, errNoInboxItem
+	w, out, code, err := b.stageParent(id, p)
+	if err != nil {
+		return InboxItem{}, code, err
 	}
-	if p != nil {
-		if err := checkParentRef(p.Kind, p.ID); err != nil {
-			b.mu.Unlock()
-			return InboxItem{}, http.StatusBadRequest, err
-		}
-		if p.Kind == ParentInbox {
-			if _, ok := b.items[p.ID]; !ok {
-				b.mu.Unlock()
-				return InboxItem{}, http.StatusNotFound, errNoInboxItem
-			}
-			if err := b.parentFits(id, p.ID); err != nil {
-				b.mu.Unlock()
-				return InboxItem{}, http.StatusConflict, err
-			}
-		}
-		p = &InboxParent{Kind: p.Kind, ID: p.ID, By: ParentByUser}
-	}
-	// Keep the old parent so a failed write puts it back: the answer must not say moved while the row did not.
-	prevParent := it.Parent
-	it.Parent = p
-	gen := b.touched(id)
-	out := it.listed()
-	b.mu.Unlock()
-	failed := s.saveInboxUndo(ctx, []*InboxItem{it}, func(failed map[string]bool) {
-		// Restore only when no concurrent move (even a same-valued unlink) landed; otherwise leave it.
-		if failed[id] && b.items[id] == it && b.mark[id] == gen && it.Parent == p {
-			it.Parent = prevParent
+	failed := s.saveInboxUndo(ctx, []*InboxItem{w.it}, func(failed map[string]bool) {
+		if failed[id] {
+			b.rollbackParentLocked(w)
 		}
 	})
 	if failed[id] {

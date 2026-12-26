@@ -300,6 +300,13 @@ func WithClock(now func() time.Time) ComponentOption {
 	}
 }
 
+// WithDocPolicy wires the explicit document brief mode and session/content privacy gate collaborator.
+func WithDocPolicy(port DocPolicyPort) ComponentOption {
+	return func(c *Component) {
+		c.docPolicy = port
+	}
+}
+
 // WithTelemetrySink overrides the anonymous log+file sink. It is a test seam;
 // production wiring always builds the default rotating sink.
 func WithTelemetrySink(sink *LogAndFileSink) ComponentOption {
@@ -526,6 +533,7 @@ type inFlightPublishEntry struct {
 // candidates); Core retains the authoritative doc airlock and the I6 ledger.
 type Component struct {
 	host               Host
+	docPolicy          DocPolicyPort
 	docLedger          *DocWriteLedger
 	sink               *LogAndFileSink
 	now                func() time.Time

@@ -156,7 +156,7 @@ func TestLiveActivityRegistrationWriteContext(t *testing.T) {
 	for _, mode := range []string{"cancel", "request deadline", "store timeout"} {
 		t.Run(mode, func(t *testing.T) {
 			h := newTestHub(t)
-			h.live.storeTimeout = 20 * time.Millisecond
+			h.live.SetStoreTimeout(20 * time.Millisecond)
 			mux := http.NewServeMux()
 			h.live.routes(mux)
 			ctx, cancel := context.WithCancel(context.Background())
@@ -241,11 +241,11 @@ func TestRegistrationBackgroundWritesKeepRunning(t *testing.T) {
 	}
 	deviceLogs := logs.Len()
 	h.live.update("phone", func(v *db.LiveActivity) { v.PushToStartToken = "new-token" })
-	if h.live.rows["phone"].PushToStartToken != "new-token" {
+	if r, _ := h.live.Row("phone"); r.PushToStartToken != "new-token" {
 		t.Fatal("background token update stopped")
 	}
 	select {
-	case <-h.live.signal:
+	case <-h.live.Signal():
 	default:
 		t.Fatal("background update did not signal")
 	}

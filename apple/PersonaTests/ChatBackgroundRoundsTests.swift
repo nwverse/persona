@@ -772,4 +772,44 @@ import PersonaWire
         #expect(AppModel.backgroundFolded(placement: nil, assistant: nil))
     }
 
+    @Test func pageOnlyScheduledAndSupervisedRoundsStayVisibleAndSummarizeByTitle() {
+        func pageItem(_ seq: Int, part: Int = 1, path: String = "latency.html", title: String? = "Latency by region") -> Item {
+            var value = Item(id: "synthetic-\(seq)#\(part)", seq: seq, role: "assistant", kind: .visualization, text: nil)
+            value.visualization = ReplyPage(path: path, title: title)
+            return value
+        }
+
+        let soloPage = pageItem(2)
+        #expect(Supervision.isAnswerText(soloPage))
+        #expect(Supervision.isFormalReply(soloPage))
+
+        // Page-only scheduled (daily patrol & one-shot followup) and supervised rounds stay visible under U3.
+        for opening in [scheduled(1, state: "daily"), scheduled(1, state: "once"), supervised(1)] {
+            let items = [opening, soloPage]
+            #expect(Supervision.lastFormalReply(items)?.id == soloPage.id)
+            #expect(Supervision.backgroundReply(items)?.id == soloPage.id)
+            #expect(folded(build(items, background: true)) == nil)
+            #expect(folded(build(items, background: false)) == nil)
+            #expect(build(items, background: true).contains { $0.id == soloPage.id })
+        }
+
+        // Words + page round also stays visible.
+        let words = item(2, text: "Regional latency rose.")
+        let companion = pageItem(2, part: 1)
+        #expect(folded(build([scheduled(1, state: "daily"), words, companion], background: true)) == nil)
+
+        // A page displaced by later tool work is no longer the closing formal/background reply and folds away.
+        let call = toolUse(3, "Bash", id: "bash-1")
+        let result = toolResult(4, of: call, text: "ok")
+        let displaced = [supervised(1), soloPage, call, result]
+        #expect(Supervision.lastFormalReply(displaced) == nil)
+        #expect(Supervision.backgroundReply(displaced) == nil)
+        #expect(folded(build(displaced, background: true)) != nil)
+
+        // Summaries: page-only round summarizes to its display title (or localized "Page" when untitled), while words+page keeps words.
+        #expect(ChatLines.backgroundSummary([relayed(1), soloPage], results: [:], source: nil) == "Latency by region")
+        #expect(ChatLines.backgroundSummary([relayed(1), pageItem(2, path: "", title: nil)], results: [:], source: nil) == "页面")
+        #expect(ChatLines.backgroundSummary([relayed(1), words, companion], results: [:], source: nil) == "Regional latency rose.")
+    }
+
 }

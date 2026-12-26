@@ -45,6 +45,26 @@ type availabilityPorts struct {
 // NewAvailability constructs the availability metrics component on the root's narrow ports.
 func NewAvailability(base platform.Base, routes platform.Routes, sessions platform.SessionLookup,
 	p AvailabilityPorts) *availability.Component {
+	requirePorts("NewAvailability",
+		portCheck{"Base", base != nil},
+		portCheck{"Routes", routes != nil},
+		portCheck{"SessionLookup", sessions != nil},
+		portCheck{"AssistantConversation", p.AssistantConversation != nil},
+		portCheck{"CloseRound", p.CloseRound != nil},
+		portCheck{"ConversationMachine", p.ConversationMachine != nil},
+		portCheck{"IsBackground", p.IsBackground != nil},
+		portCheck{"IsLeader", p.IsLeader != nil},
+		portCheck{"IsMain", p.IsMain != nil},
+		portCheck{"Models", p.Models != nil},
+		portCheck{"OpenRound", p.OpenRound != nil},
+		portCheck{"OpenTasks", p.OpenTasks != nil},
+		portCheck{"QueuedConversations", p.QueuedConversations != nil},
+		portCheck{"RenameRound", p.RenameRound != nil},
+		portCheck{"StartRound", p.StartRound != nil},
+		portCheck{"TaskAsks", p.TaskAsks != nil},
+		portCheck{"WorkEvent", p.WorkEvent != nil},
+		portCheck{"WorkEvents", p.WorkEvents != nil},
+	)
 	return availability.New(availabilityHost{Base: base, Routes: routes, SessionLookup: sessions, availabilityPorts: p})
 }
 
@@ -113,11 +133,34 @@ type healthTellPorts struct {
 	UserSpoke         func(ctx context.Context, ref assistantwire.SessionRef)
 }
 
-// NewHealthTell constructs Tell Health on the root's narrow ports and its claimed-tool surface.
+// NewHealthTell constructs Tell Health on the root's narrow ports and its claimed-tool surface. Required platform,
+// claim, delivery, and Health-disabled gate ports are verified at construction time so none can be silently dropped.
 func NewHealthTell(base platform.Base, routes platform.Routes, claim healthtell.ClaimHost, p HealthTellPorts) *healthtell.Component {
-	c := healthtell.New(healthTellHost{Base: base, Routes: routes, healthTellPorts: p})
+	requireHealthTellPorts(base, routes, claim, p)
+	c := healthtell.New(
+		healthTellHost{Base: base, Routes: routes, healthTellPorts: p},
+		healthtell.WithHealthDisabled(p.HealthDisabled),
+	)
 	c.SetClaimHost(claim)
 	return c
+}
+
+func requireHealthTellPorts(base platform.Base, routes platform.Routes, claim healthtell.ClaimHost, p HealthTellPorts) {
+	requirePorts("NewHealthTell",
+		portCheck{"Base", base != nil},
+		portCheck{"Routes", routes != nil},
+		portCheck{"ClaimHost", claim != nil},
+		portCheck{"AnswerOnly", p.AnswerOnly != nil},
+		portCheck{"ClaudeHealthStart", p.ClaudeHealthStart != nil},
+		portCheck{"HealthDisabled", p.HealthDisabled != nil},
+		portCheck{"MachineID", p.MachineID != nil},
+		portCheck{"NoteReportTurn", p.NoteReportTurn != nil},
+		portCheck{"SendText", p.SendText != nil},
+		portCheck{"SendUnknown", p.SendUnknown != nil},
+		portCheck{"StartUserSignedIn", p.StartUserSignedIn != nil},
+		portCheck{"TrainingChatOpen", p.TrainingChatOpen != nil},
+		portCheck{"UserSpoke", p.UserSpoke != nil},
+	)
 }
 
 type healthTellHost struct {
@@ -126,11 +169,12 @@ type healthTellHost struct {
 	healthTellPorts
 }
 
+var _ healthtell.Host = healthTellHost{}
+
 func (h healthTellHost) AnswerOnly(r *http.Request) bool { return h.healthTellPorts.AnswerOnly(r) }
 func (h healthTellHost) ClaudeHealthStart(ctx context.Context, machine string) bool {
 	return h.healthTellPorts.ClaudeHealthStart(ctx, machine)
 }
-func (h healthTellHost) HealthDisabled() bool { return h.healthTellPorts.HealthDisabled() }
 func (h healthTellHost) MachineID(ctx context.Context) string {
 	return h.healthTellPorts.MachineID(ctx)
 }
@@ -172,6 +216,16 @@ type northStarPorts struct {
 
 // NewNorthStar constructs the north-star component on the root's narrow ports.
 func NewNorthStar(base platform.Base, routes platform.Routes, p NorthStarPorts) *northstar.Component {
+	requirePorts("NewNorthStar",
+		portCheck{"Base", base != nil},
+		portCheck{"Routes", routes != nil},
+		portCheck{"Build", p.Build != nil},
+		portCheck{"HistoryTimeout", p.HistoryTimeout != nil},
+		portCheck{"SessionTodo", p.SessionTodo != nil},
+		portCheck{"StartEventWrite", p.StartEventWrite != nil},
+		portCheck{"WorkEvent", p.WorkEvent != nil},
+		portCheck{"WorkEventNow", p.WorkEventNow != nil},
+	)
 	return northstar.New(northStarHost{Base: base, Routes: routes, northStarPorts: p})
 }
 
@@ -211,6 +265,16 @@ type skillImportPorts struct {
 
 // NewSkillImport constructs skill import on the root's narrow ports.
 func NewSkillImport(base platform.Base, p SkillImportPorts) *skillimport.Component {
+	requirePorts("NewSkillImport",
+		portCheck{"Base", base != nil},
+		portCheck{"Ask", p.Ask != nil},
+		portCheck{"AssistantMachine", p.AssistantMachine != nil},
+		portCheck{"MissingAssistantMachine", p.MissingAssistantMachine != nil},
+		portCheck{"AssistantCwd", p.AssistantCwd != nil},
+		portCheck{"AssistantRel", p.AssistantRel != nil},
+		portCheck{"AssistantID", p.AssistantID != nil},
+		portCheck{"SettingsChange", p.SettingsChange != nil},
+	)
 	return skillimport.New(&skillImportHost{Base: base, skillImportPorts: p})
 }
 

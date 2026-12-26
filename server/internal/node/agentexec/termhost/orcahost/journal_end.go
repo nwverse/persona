@@ -54,6 +54,8 @@ func partOf(row orcart.JournalItem) (part chatPart, words string) {
 		return partOther, ""
 	case body.Role == journalwire.RoleUser && body.Command != nil:
 		return partCommand, ""
+	case body.Role == journalwire.RoleUser && onlyResults(body):
+		return partOther, ""
 	case body.Role == journalwire.RoleUser:
 		return partMessage, ""
 	case body.Role == journalwire.RoleAssistant:
@@ -66,6 +68,11 @@ func partOf(row orcart.JournalItem) (part chatPart, words string) {
 		}
 	}
 	return partOther, ""
+}
+
+// onlyResults: a user row that holds what tools gave back, as older rows do, and is no message of anyone's.
+func onlyResults(body orcart.JournalBody) bool {
+	return len(body.Blocks) > 0 && !slices.ContainsFunc(body.Blocks, func(b orcart.JournalBlock) bool { return b.Type != journalwire.BlockToolResult })
 }
 
 // endOf reads how a chat came to rest off its newest rows, oldest first. sure is false when rows before them could still

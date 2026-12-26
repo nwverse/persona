@@ -21,13 +21,6 @@ type relayWait struct{ until time.Time }
 func (relayWait) Error() string { return "waiting for the supervision model" }
 func (relayWait) Unwrap() error { return rpc.ErrNotSent }
 
-// DirectionPinPickHost supplies a direction lead's compatibility-checked pin when its
-// conversation has no saved pick. It is optional so lightweight model-component hosts can
-// keep their existing narrow surface.
-type DirectionPinPickHost interface {
-	DirectionPinPick(ctx context.Context, machine, sid string) (ModelPick, bool)
-}
-
 func RelayWaitUntil(err error) time.Time {
 	if wait, ok := errors.AsType[relayWait](err); ok {
 		return wait.until
@@ -37,9 +30,9 @@ func RelayWaitUntil(err error) time.Time {
 
 // sendRelayPick applies a conversation-owned pick to a cloned relay request. A
 // refused pick leaves the caller's params untouched and is reported as unsent.
-func (c *Component) sendRelayPick(ctx context.Context, machine, sid string, params map[string]any, pick ModelPick) error {
+func (c *Component) sendRelayPick(ctx context.Context, machine, sid, purpose string, params map[string]any, pick ModelPick) error {
 	next := maps.Clone(params)
-	if err := c.host.SendOnPick(ctx, machine, sid, next, pick, c.host.Lang(ctx)); err != nil {
+	if err := c.ApplySendOnPick(ctx, machine, sid, cmp.Or(purpose, "assistant"), next, pick, c.host.Lang(ctx)); err != nil {
 		return rpc.NotSent(err)
 	}
 	maps.Copy(params, next)
@@ -160,7 +153,7 @@ func (c *Component) ApplyRelay(ctx context.Context, machine, sid, purpose string
 	follows := !leadPinned && (purpose == PurposeMain || purpose == PurposeSupervise || (purpose != "" && (followsDefault || c.FollowsDefaults(ctx, machine, sid))))
 	if !supervision {
 		if kept {
-			return c.RelayOnPick(ctx, machine, sid, params, pick)
+			return c.relayOnPickFor(ctx, machine, sid, cmp.Or(purpose, "assistant"), params, pick)
 		}
 		if follows {
 			c.relayDefaultModel(ctx, machine, sid, purpose, params)
@@ -169,19 +162,17 @@ func (c *Component) ApplyRelay(ctx context.Context, machine, sid, purpose string
 	}
 	ctx = WithPoolMachine(ctx, machine)
 	if kept {
-		if err := c.sendRelayPick(ctx, machine, sid, params, pick); err != nil {
+		if err := c.sendRelayPick(ctx, machine, sid, purpose, params, pick); err != nil {
 			return err
 		}
 		return c.checkSupervisionQuota(ctx, machine, sid, params)
 	}
-	if leadPinned {
-		if pinHost, ok := c.host.(DirectionPinPickHost); ok {
-			if pin, ok := pinHost.DirectionPinPick(ctx, machine, sid); ok {
-				if err := c.sendRelayPick(ctx, machine, sid, params, pin); err != nil {
-					return err
-				}
-				return c.checkSupervisionQuota(ctx, machine, sid, params)
+	if leadPinned && c.directions != nil {
+		if pin, ok := c.directions.DirectionPinPick(ctx, machine, sid); ok {
+			if err := c.sendRelayPick(ctx, machine, sid, purpose, params, pin); err != nil {
+				return err
 			}
+			return c.checkSupervisionQuota(ctx, machine, sid, params)
 		}
 	}
 

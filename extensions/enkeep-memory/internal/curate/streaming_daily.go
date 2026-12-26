@@ -10,6 +10,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/exitline"
@@ -433,10 +434,12 @@ func feedStreamingRecall(s *store.State, byFacet map[entry.Facet][]*streamingRec
 // current hot entries into cloned top lists, and point-reads the final cold candidates through the entries
 // index (or a pass-scoped offset index for a legacy snapshot). The decoded cold corpus is never retained.
 type streamingRecallPlan struct {
-	s       *store.State
-	top     int
-	actions []*entry.Entry
-	accs    map[string]*streamingRecallAcc
+	c          *Curator
+	checkPause bool
+	s          *store.State
+	top        int
+	actions    []*entry.Entry
+	accs       map[string]*streamingRecallAcc
 	// planHot records the hot entry IDs present when the plan's cold scan ran. Any entry absent from planHot
 	// that later appears in s.Entries during the same round was either newly created or faulted in from cold.
 	// Keeping only this hot-tier ID snapshot stays O(|hot|) and never retains cold-corpus IDs.
@@ -448,10 +451,17 @@ type streamingRecallPlan struct {
 	needsRescan bool
 }
 
-func buildStreamingRecallPlan(s *store.State, actions []*entry.Entry, top int) *streamingRecallPlan {
-	p := &streamingRecallPlan{s: s, top: top, actions: slices.Clone(actions), accs: make(map[string]*streamingRecallAcc, len(actions))}
+func buildStreamingRecallPlan(ctx context.Context, s *store.State, actions []*entry.Entry, top int) (*streamingRecallPlan, error) {
+	return buildStreamingRecallPlanChecked(ctx, nil, false, s, actions, top)
+}
+
+func buildStreamingRecallPlanChecked(ctx context.Context, c *Curator, checkPause bool, s *store.State, actions []*entry.Entry, top int) (*streamingRecallPlan, error) {
+	if err := dailyLoopCheckCtx(ctx, c, checkPause); err != nil {
+		return nil, err
+	}
+	p := &streamingRecallPlan{c: c, checkPause: checkPause, s: s, top: top, actions: slices.Clone(actions), accs: make(map[string]*streamingRecallAcc, len(actions))}
 	if s == nil || len(actions) == 0 || !s.HasColdStore() {
-		return p
+		return p, nil
 	}
 	p.planHot = make(map[string]struct{}, len(s.Entries))
 	for id := range s.Entries {
@@ -466,13 +476,31 @@ func buildStreamingRecallPlan(s *store.State, actions []*entry.Entry, top int) *
 		p.accs[a.ID] = acc
 		byFacet[a.Facet] = append(byFacet[a.Facet], acc)
 	}
-	_ = s.StreamColdEntryBatches(store.DefaultColdStreamBatchSize, false, func(batch []*entry.Entry) error {
+	steps := 0
+	err := s.StreamColdEntryBatches(store.DefaultColdStreamBatchSize, false, func(batch []*entry.Entry) error {
 		for _, e := range batch {
+			steps++
+			if steps%dailyYieldStride == 0 {
+				if pr := passProgressOf(ctx); pr != nil {
+					pr.NoteItems(dailyYieldStride)
+				}
+				if err := dailyLoopCheckCtx(ctx, c, checkPause); err != nil {
+					return err
+				}
+			}
 			feedStreamingRecall(s, byFacet, e)
 		}
 		return nil
 	})
-	return p
+	if err != nil {
+		p.Close()
+		return nil, err
+	}
+	if err := dailyLoopCheckCtx(ctx, c, checkPause); err != nil {
+		p.Close()
+		return nil, err
+	}
+	return p, nil
 }
 
 // recalledFor returns full candidate entries for one model batch. It must be called with the store lock held:
@@ -567,7 +595,7 @@ func (p *streamingRecallPlan) recalledFor(actions []*entry.Entry) map[string][]*
 		}
 	}
 	if p.needsRescan {
-		// refreshFor will rebuild the plan and call recalledFor again; skip pointless cold lookups here.
+		// refreshForCtx will rebuild the plan and call recalledFor again; skip pointless cold lookups here.
 		return out
 	}
 	ids := make(map[string][]string, len(accs))
@@ -631,24 +659,30 @@ func (p *streamingRecallPlan) recalledFor(actions []*entry.Entry) map[string][]*
 	return out
 }
 
-// refreshFor is recalledFor plus one causal-invalidations rebuild. The rebuild performs another cold scan only
+// refreshForCtx is recalledFor plus one causal-invalidations rebuild. The rebuild performs another cold scan only
 // when an earlier batch invalidated a ranked cold entry or an unranked cold promotion could have lowered the real
 // candidate pool to or below recallAll; ordinary promotions of still-live entries need none.
 // It must be called with the store lock held.
-func (p *streamingRecallPlan) refreshFor(actions []*entry.Entry) map[string][]*entry.Entry {
+func (p *streamingRecallPlan) refreshForCtx(ctx context.Context, actions []*entry.Entry) (map[string][]*entry.Entry, error) {
 	out := p.recalledFor(actions)
 	if p == nil || !p.needsRescan {
-		return out
+		return out, nil
 	}
 	roundActions := p.actions
 	p.Close()
-	fresh := buildStreamingRecallPlan(p.s, roundActions, p.top)
+	fresh, err := buildStreamingRecallPlanChecked(ctx, p.c, p.checkPause, p.s, roundActions, p.top)
+	if err != nil {
+		return nil, err
+	}
+	if fresh == nil {
+		return out, nil
+	}
 	p.accs = fresh.accs
 	p.actions = fresh.actions
 	p.planHot = fresh.planHot
 	p.lookup = nil
 	out = p.recalledFor(actions)
-	return out
+	return out, nil
 }
 
 func (p *streamingRecallPlan) Close() {
@@ -658,27 +692,34 @@ func (p *streamingRecallPlan) Close() {
 	}
 }
 
-// recallStreamingBatch computes exact recall(fullCorpus, a, top) for all actions in a single batch using
+// recallStreamingBatchCtx computes exact recall(fullCorpus, a, top) for all actions in a single batch using
 // one hot scan plus one bounded-batch streaming scan over the cold entries segment (no evidence loaded).
-func recallStreamingBatch(s *store.State, actions []*entry.Entry, top int) map[string][]*entry.Entry {
+func recallStreamingBatchCtx(ctx context.Context, c *Curator, checkPause bool, s *store.State, actions []*entry.Entry, top int) (map[string][]*entry.Entry, error) {
 	out := make(map[string][]*entry.Entry, len(actions))
 	if s == nil || len(actions) == 0 {
-		return out
+		return out, nil
 	}
 	if !s.HasColdStore() {
 		for _, a := range actions {
 			out[a.ID] = recall(s, a, top)
 		}
-		return out
+		return out, nil
 	}
-	p := buildStreamingRecallPlan(s, actions, top)
+	p, err := buildStreamingRecallPlanChecked(ctx, c, checkPause, s, actions, top)
+	if err != nil {
+		return nil, err
+	}
+	if p == nil {
+		return out, nil
+	}
 	defer p.Close()
-	return p.refreshFor(actions)
+	return p.refreshForCtx(ctx, actions)
 }
 
 // ---- Streaming Daily consolidation execution ----------------------------------------------------------------------
 
 func (c *Curator) consolidateStreamingExec(ctx context.Context, m model.Model, day string, run *store.Run, touched map[string]bool, lockStore, checkPause bool) error {
+	tStart := time.Now()
 	var consTouched map[string]bool
 	if touched != nil {
 		consTouched = make(map[string]bool, len(touched))
@@ -696,29 +737,34 @@ func (c *Curator) consolidateStreamingExec(ctx context.Context, m model.Model, d
 		c.St.Lock()
 	}
 	c.St.BeginEventBatch()
-	c.noteActiveDaysStreaming(day)
-	c.seedTypes()
-	byFacet := c.pendingStubsStreaming(day)
-	for _, f := range entry.Facets {
-		stubs := byFacet[f]
-		if len(stubs) == 0 {
-			continue
-		}
-		if consTouched != nil {
-			for _, st := range stubs {
-				consTouched[st.id] = true
+	initErr := c.noteActiveDaysStreamingChecked(ctx, day, checkPause)
+	var byFacet map[entry.Facet][]pendingStub
+	if initErr == nil {
+		c.seedTypes()
+		byFacet, initErr = c.pendingStubsStreaming(ctx, day, checkPause)
+	}
+	if initErr == nil {
+		for _, f := range entry.Facets {
+			stubs := byFacet[f]
+			if len(stubs) == 0 {
+				continue
 			}
-		}
-		run.Counts["consolidate_pending"] += len(stubs)
-		if f == entry.People && c.Cards != nil {
-			stubs = c.fileCardsStreaming(stubs, run)
-		}
-		if m != nil && len(stubs) > 0 {
-			ids := make([]string, len(stubs))
-			for i, st := range stubs {
-				ids[i] = st.id
+			if consTouched != nil {
+				for _, st := range stubs {
+					consTouched[st.id] = true
+				}
 			}
-			jobs = append(jobs, job{f: f, ids: ids})
+			run.Counts["consolidate_pending"] += len(stubs)
+			if f == entry.People && c.Cards != nil {
+				stubs = c.fileCardsStreaming(stubs, run)
+			}
+			if m != nil && len(stubs) > 0 {
+				ids := make([]string, len(stubs))
+				for i, st := range stubs {
+					ids[i] = st.id
+				}
+				jobs = append(jobs, job{f: f, ids: ids})
+			}
 		}
 	}
 	if err := c.St.EndEventBatch(); err != nil {
@@ -726,6 +772,18 @@ func (c *Curator) consolidateStreamingExec(ctx context.Context, m model.Model, d
 	}
 	if lockStore {
 		c.St.Unlock()
+	}
+	if initErr != nil {
+		return initErr
+	}
+	prog := passProgressOf(ctx)
+	if prog != nil {
+		prog.EnterStage(DailyStageS3)
+		priorReplay := 0
+		if prog.cp != nil {
+			priorReplay = prog.cp.priorRepliesForStep("consolidate")
+		}
+		c.logf("daily %s stage S3 start: pending=%d facets=%d replay_prior=%d", day, run.Counts["consolidate_pending"], len(jobs), priorReplay)
 	}
 
 	j := &consJudge{c: c, m: m, day: day, run: run, lockStore: lockStore, checkPause: checkPause}
@@ -739,6 +797,7 @@ func (c *Curator) consolidateStreamingExec(ctx context.Context, m model.Model, d
 	parallel(jctx, workers, len(jobs), func(i int) {
 		ids := jobs[i].ids
 		batchNo := 0
+		roundNo := 0
 		var plan *streamingRecallPlan
 		var queue []*entry.Entry
 		closePlan := func() {
@@ -765,6 +824,8 @@ func (c *Curator) consolidateStreamingExec(ctx context.Context, m model.Model, d
 			if len(queue) == 0 {
 				// One cold scan serves a round of several model batches. The plan keeps only bounded compact
 				// top lists; the full actions stay in this small queue and candidates are materialized per batch.
+				roundNo++
+				tScan := time.Now()
 				j.lockState()
 				window, nextIdx := c.resolvePendingWindow(ids, consolidateRecallRoundActions)
 				if len(window) == 0 {
@@ -772,20 +833,39 @@ func (c *Curator) consolidateStreamingExec(ctx context.Context, m model.Model, d
 					break
 				}
 				ids = ids[nextIdx:]
-				plan = buildStreamingRecallPlan(c.St.S, window, recallTop)
+				var planErr error
+				plan, planErr = buildStreamingRecallPlanChecked(jctx, c, checkPause, c.St.S, window, recallTop)
 				queue = window
 				j.unlockState()
+				if planErr != nil {
+					j.setStop(planErr)
+					cancel()
+					return
+				}
+				if prog != nil {
+					c.logf("daily %s stage S3 round: facet=%s round=%d batch=%d actions=%d scan=%.2fs",
+						day, jobs[i].f, roundNo, batchNo, len(window), time.Since(tScan).Seconds())
+				}
 			}
 			probeN := min(consolidateBatchItems, len(queue))
 			probe := queue[:probeN]
 			j.lockState()
-			recalled := plan.refreshFor(probe)
-			batch := consBatchWithRecall(probe, recalled)
-			batchIDs := make([]string, len(batch))
-			for idx, e := range batch {
-				batchIDs[idx] = e.ID
+			recalled, refErr := plan.refreshForCtx(jctx, probe)
+			var batch []*entry.Entry
+			var batchIDs []string
+			if refErr == nil {
+				batch = consBatchWithRecall(probe, recalled)
+				batchIDs = make([]string, len(batch))
+				for idx, e := range batch {
+					batchIDs[idx] = e.ID
+				}
 			}
 			j.unlockState()
+			if refErr != nil {
+				j.setStop(refErr)
+				cancel()
+				return
+			}
 			queue = queue[len(batch):]
 			cacheMore := multipleFacets || batchNo > 0 || len(queue) > 0 || len(ids) > 0
 			err := j.judgeIDsStreaming(jctx, jobs[i].f, batchIDs, batch, recalled, plan, cacheMore)
@@ -799,15 +879,23 @@ func (c *Curator) consolidateStreamingExec(ctx context.Context, m model.Model, d
 				case errors.Is(err, ErrBackgroundPaused):
 					j.setStop(ErrBackgroundPaused)
 					cancel()
+				case errors.Is(err, pressure.ErrSuspended):
+					j.setStop(err)
+					cancel()
 				case errors.Is(err, model.ErrPaused), errors.Is(err, model.ErrUnavailable):
 					j.setStop(err)
 					cancel()
 				case jctx.Err() != nil:
 				default:
-					j.lockState()
-					run.Notes = append(run.Notes, fmt.Sprintf("整理（%s）：%v", jobs[i].f, err))
-					run.Counts["consolidate_errors"]++
-					j.unlockState()
+					if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+						j.setStop(err)
+						cancel()
+					} else {
+						j.lockState()
+						run.Notes = append(run.Notes, fmt.Sprintf("整理（%s）：%v", jobs[i].f, err))
+						run.Counts["consolidate_errors"]++
+						j.unlockState()
+					}
 				}
 			}
 			batchNo++
@@ -841,7 +929,7 @@ func (c *Curator) consolidateStreamingExec(ctx context.Context, m model.Model, d
 		}
 		return nil
 	}
-	if stop != nil {
+	if errors.Is(stop, model.ErrUnavailable) {
 		if lockStore {
 			c.St.Lock()
 		}
@@ -851,30 +939,42 @@ func (c *Curator) consolidateStreamingExec(ctx context.Context, m model.Model, d
 		}
 		return nil
 	}
-	if err := ctx.Err(); err != nil {
+	if stop != nil {
+		// Cold-tier file read or other non-model failure must fail the pass rather
+		// than being misreported as model unavailability.
+		return stop
+	}
+	if err := c.runS3Tail(ctx, day, lockStore, checkPause,
+		func() error { return c.cleanRelationsStreaming(ctx, checkPause, run) },
+		func() error { return c.learnTypesStreaming(ctx, checkPause, run) },
+		func() error {
+			if latest := latestActiveDayOf(c.St.S); latest != "" && day < latest && consTouched != nil {
+				expanded, err := c.expandTouchedWithAncestorsStreaming(ctx, checkPause, consTouched)
+				if err != nil {
+					return err
+				}
+				return c.settleSubsetStreaming(ctx, checkPause, day, run, expanded)
+			}
+			return c.settleSubsetStreaming(ctx, checkPause, day, run, nil)
+		},
+	); err != nil {
 		return err
 	}
-	if lockStore {
-		c.St.Lock()
-		defer c.St.Unlock()
-	}
-	c.St.BeginEventBatch()
-	defer func() {
-		if err := c.St.EndEventBatch(); err != nil {
-			c.logf("event log flush: %v", err)
+	if prog != nil {
+		replayed, recorded, misses := 0, 0, 0
+		if prog.cp != nil {
+			replayed, recorded, misses = prog.cp.replayStats()
 		}
-	}()
-	c.cleanRelationsStreaming(run)
-	c.learnTypesStreaming(run)
-	if latest := latestActiveDayOf(c.St.S); latest != "" && day < latest && consTouched != nil {
-		c.settleSubsetStreaming(day, run, c.expandTouchedWithAncestorsStreaming(consTouched))
-	} else {
-		c.settleSubsetStreaming(day, run, nil)
+		c.logf("daily %s stage S3 done: pending=%d replayed=%d recorded=%d replay_miss=%d elapsed=%.1fs",
+			day, run.Counts["consolidate_pending"], replayed, recorded, misses, time.Since(tStart).Seconds())
 	}
 	return nil
 }
 
-func (c *Curator) noteActiveDaysStreaming(day string) {
+func (c *Curator) noteActiveDaysStreamingChecked(ctx context.Context, day string, checkPause bool) error {
+	if err := c.dailyLoopCheckNow(ctx, checkPause); err != nil {
+		return err
+	}
 	// The hot-entry active-day fold uses the history-era predicate so days
 	// anchored only by era=history evidence never enter the global active-day
 	// set. The legacy c.noteActiveDays fold is intentionally not called here
@@ -882,7 +982,7 @@ func (c *Curator) noteActiveDaysStreaming(day string) {
 	noteActiveDaysHistoryAware(c.St.S, day)
 	s := c.St.S
 	if !s.HasColdStore() {
-		return
+		return nil
 	}
 	add := func(d string) {
 		if d == "" || len(d) != 10 {
@@ -894,7 +994,11 @@ func (c *Curator) noteActiveDaysStreaming(day string) {
 		}
 		s.ActiveDays = slices.Insert(s.ActiveDays, i, d)
 	}
-	_ = s.StreamColdEntries(true, func(e *entry.Entry) error {
+	steps := 0
+	return s.StreamColdEntries(true, func(e *entry.Entry) error {
+		if err := c.dailyLoopStep(ctx, checkPause, &steps); err != nil {
+			return err
+		}
 		if e.Grain == entry.Action && e.First <= day {
 			// History-stamped evidence rows are excluded from the cold
 			// active-day fold as well.
@@ -908,10 +1012,17 @@ func (c *Curator) noteActiveDaysStreaming(day string) {
 	})
 }
 
-func (c *Curator) pendingStubsStreaming(day string) map[entry.Facet][]pendingStub {
+func (c *Curator) pendingStubsStreaming(ctx context.Context, day string, checkPause bool) (map[entry.Facet][]pendingStub, error) {
+	if err := c.dailyLoopCheckNow(ctx, checkPause); err != nil {
+		return nil, err
+	}
 	s := c.St.S
 	out := map[entry.Facet][]pendingStub{}
+	steps := 0
 	for _, e := range s.Entries {
+		if err := c.dailyLoopStep(ctx, checkPause, &steps); err != nil {
+			return nil, err
+		}
 		if !isPendingAction(e, day) {
 			continue
 		}
@@ -920,8 +1031,11 @@ func (c *Curator) pendingStubsStreaming(day string) map[entry.Facet][]pendingStu
 		})
 	}
 	if s.HasColdStore() {
-		_ = s.StreamColdEntryBatches(store.DefaultColdStreamBatchSize, false, func(batch []*entry.Entry) error {
+		if err := s.StreamColdEntryBatches(store.DefaultColdStreamBatchSize, false, func(batch []*entry.Entry) error {
 			for _, e := range batch {
+				if err := c.dailyLoopStep(ctx, checkPause, &steps); err != nil {
+					return err
+				}
 				if !isPendingAction(e, day) {
 					continue
 				}
@@ -930,12 +1044,17 @@ func (c *Curator) pendingStubsStreaming(day string) map[entry.Facet][]pendingStu
 				})
 			}
 			return nil
-		})
+		}); err != nil {
+			return nil, err
+		}
+	}
+	if err := c.dailyLoopCheckNow(ctx, checkPause); err != nil {
+		return nil, err
 	}
 	for f := range out {
 		sortPendingStubs(out[f])
 	}
-	return out
+	return out, nil
 }
 
 func (c *Curator) fileCardsStreaming(stubs []pendingStub, run *store.Run) []pendingStub {
@@ -1086,13 +1205,18 @@ func (j *consJudge) judgeIDsStreaming(ctx context.Context, f entry.Facet, batchI
 	}
 	recalled := preRecalled
 	if recalled == nil {
+		var rerr error
 		if plan != nil {
 			// Split recursion reaches this point after the first half's decisions were applied. Re-merge the
 			// current hot state (and rebuild the cold top lists once if an invalidation requires it) instead of
 			// reusing the parent batch's frozen candidate map.
-			recalled = plan.refreshFor(batch)
+			recalled, rerr = plan.refreshForCtx(ctx, batch)
 		} else {
-			recalled = recallStreamingBatch(s, batch, recallTop)
+			recalled, rerr = recallStreamingBatchCtx(ctx, c, j.checkPause, s, batch, recallTop)
+		}
+		if rerr != nil {
+			j.unlockState()
+			return rerr
 		}
 	}
 	in := consInput{Facet: string(f), Meaning: facetMeaning[f], Lang: c.language(), Types: c.typeNames(f), Rule: mergeRule[f], Entries: []consEntry{}}
@@ -1387,14 +1511,20 @@ func (c *Curator) faultInDecisionTargets(
 	}
 }
 
-func (c *Curator) cleanRelationsStreaming(run *store.Run) {
+func (c *Curator) cleanRelationsStreaming(ctx context.Context, checkPause bool, run *store.Run) error {
+	if err := c.dailyLoopCheckNow(ctx, checkPause); err != nil {
+		return err
+	}
 	s := c.St.S
 	if !s.HasColdStore() {
-		c.cleanRelations(run)
-		return
+		return c.cleanRelationsCtx(ctx, checkPause, run)
 	}
 	var coldHits []string
-	_ = s.StreamColdEntries(true, func(e *entry.Entry) error {
+	steps := 0
+	if err := s.StreamColdEntries(true, func(e *entry.Entry) error {
+		if err := c.dailyLoopStep(ctx, checkPause, &steps); err != nil {
+			return err
+		}
 		if !e.Live() || e.Pinned || e.User != nil {
 			return nil
 		}
@@ -1405,7 +1535,12 @@ func (c *Curator) cleanRelationsStreaming(run *store.Run) {
 			coldHits = append(coldHits, e.ID)
 		}
 		return nil
-	})
+	}); err != nil {
+		return err
+	}
+	if err := c.dailyLoopCheckNow(ctx, checkPause); err != nil {
+		return err
+	}
 	if len(coldHits) > 0 {
 		hitMap := make(map[string]bool, len(coldHits))
 		for _, id := range coldHits {
@@ -1413,14 +1548,16 @@ func (c *Curator) cleanRelationsStreaming(run *store.Run) {
 		}
 		_, _ = c.St.FaultInBatch(hitMap)
 	}
-	c.cleanRelations(run)
+	return c.cleanRelationsCtx(ctx, checkPause, run)
 }
 
-func (c *Curator) learnTypesStreaming(run *store.Run) {
+func (c *Curator) learnTypesStreaming(ctx context.Context, checkPause bool, run *store.Run) error {
+	if err := c.dailyLoopCheckNow(ctx, checkPause); err != nil {
+		return err
+	}
 	s := c.St.S
 	if !s.HasColdStore() {
-		c.learnTypes(run)
-		return
+		return c.learnTypesCtx(ctx, checkPause, run)
 	}
 	seen := map[entry.Facet]map[string]int{}
 	add := func(e *entry.Entry) {
@@ -1432,17 +1569,29 @@ func (c *Curator) learnTypesStreaming(run *store.Run) {
 		}
 		seen[e.Facet][resolveType(s, e.Facet, e.Type)]++
 	}
+	steps := 0
 	for _, e := range s.Entries {
+		if err := c.dailyLoopStep(ctx, checkPause, &steps); err != nil {
+			return err
+		}
 		add(e)
 	}
-	_ = s.StreamColdEntryBatches(store.DefaultColdStreamBatchSize, false, func(batch []*entry.Entry) error {
+	if err := s.StreamColdEntryBatches(store.DefaultColdStreamBatchSize, false, func(batch []*entry.Entry) error {
 		for _, e := range batch {
+			if err := c.dailyLoopStep(ctx, checkPause, &steps); err != nil {
+				return err
+			}
 			add(e)
 		}
 		return nil
-	})
+	}); err != nil {
+		return err
+	}
 	for f, byName := range seen {
 		for _, name := range sortedKeys(byName) {
+			if err := c.dailyLoopStep(ctx, checkPause, &steps); err != nil {
+				return err
+			}
 			i := slices.IndexFunc(s.Types[f], func(t entry.TypeDef) bool { return norm.Q(t.Name) == norm.Q(name) })
 			if i < 0 {
 				s.Types[f] = append(s.Types[f], entry.TypeDef{Name: name, Origin: typeProposed})
@@ -1456,17 +1605,25 @@ func (c *Curator) learnTypesStreaming(run *store.Run) {
 			}
 		}
 	}
+	return c.dailyLoopCheckNow(ctx, checkPause)
 }
 
-func (c *Curator) expandTouchedWithAncestorsStreaming(touched map[string]bool) map[string]bool {
+func (c *Curator) expandTouchedWithAncestorsStreaming(ctx context.Context, checkPause bool, touched map[string]bool) (map[string]bool, error) {
+	if err := c.dailyLoopCheckNow(ctx, checkPause); err != nil {
+		return nil, err
+	}
 	s := c.St.S
 	if len(touched) == 0 || !s.HasColdStore() {
-		return expandTouchedWithAncestors(s, touched)
+		return expandTouchedWithAncestors(s, touched), nil
 	}
 	out := expandTouchedWithAncestors(s, touched)
+	steps := 0
 	// Walk cold parent chains and cold classes/abstracts referencing touched IDs.
-	_ = s.StreamColdEntryBatches(store.DefaultColdStreamBatchSize, false, func(batch []*entry.Entry) error {
+	if err := s.StreamColdEntryBatches(store.DefaultColdStreamBatchSize, false, func(batch []*entry.Entry) error {
 		for _, e := range batch {
+			if err := c.dailyLoopStep(ctx, checkPause, &steps); err != nil {
+				return err
+			}
 			if e == nil || out[e.ID] {
 				continue
 			}
@@ -1477,8 +1634,13 @@ func (c *Curator) expandTouchedWithAncestorsStreaming(touched map[string]bool) m
 			}
 		}
 		return nil
-	})
-	return out
+	}); err != nil {
+		return nil, err
+	}
+	if err := c.dailyLoopCheckNow(ctx, checkPause); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // ---- Exact streaming 3-grain status settling (Action -> Class -> Abstract) ----------------------------------------
@@ -1670,11 +1832,13 @@ func abstractStableWithLeaves(s *store.State, coldLeaves map[string]*tallyLeaf, 
 // settleSubsetStreaming settles all live non-retired entries in exact Action -> Class -> Abstract sorted-ID
 // order without loading the cold tier into memory. Only entries whose recount or status/flags actually change
 // are faulted into s.Entries (with their Members/Counters closure when recounting).
-func (c *Curator) settleSubsetStreaming(today string, run *store.Run, onlyIDs map[string]bool) {
+func (c *Curator) settleSubsetStreaming(ctx context.Context, checkPause bool, today string, run *store.Run, onlyIDs map[string]bool) error {
+	if err := c.dailyLoopCheckNow(ctx, checkPause); err != nil {
+		return err
+	}
 	s := c.St.S
 	if !s.HasColdStore() {
-		c.settleSubset(today, run, onlyIDs)
-		return
+		return c.settleSubsetCtx(ctx, checkPause, today, run, onlyIDs)
 	}
 	if onlyIDs != nil {
 		roots := make([]string, 0, len(onlyIDs))
@@ -1682,8 +1846,7 @@ func (c *Curator) settleSubsetStreaming(today string, run *store.Run, onlyIDs ma
 			roots = append(roots, id)
 		}
 		_ = c.St.FaultInClosure(roots)
-		c.settleSubset(today, run, onlyIDs)
-		return
+		return c.settleSubsetCtx(ctx, checkPause, today, run, onlyIDs)
 	}
 
 	effectiveToday := maxDay(today, latestActiveDayOf(s))
@@ -1741,13 +1904,20 @@ func (c *Curator) settleSubsetStreaming(today string, run *store.Run, onlyIDs ma
 			}
 		}
 	}
+	steps := 0
 	for _, e := range s.Entries {
+		if err := c.dailyLoopStep(ctx, checkPause, &steps); err != nil {
+			return err
+		}
 		addDeps(e)
 	}
 	hasColdClass := false
 	hasColdAbstract := false
-	_ = s.StreamColdEntryBatches(store.DefaultColdStreamBatchSize, false, func(batch []*entry.Entry) error {
+	if err := s.StreamColdEntryBatches(store.DefaultColdStreamBatchSize, false, func(batch []*entry.Entry) error {
 		for _, e := range batch {
+			if err := c.dailyLoopStep(ctx, checkPause, &steps); err != nil {
+				return err
+			}
 			if e.Grain == entry.Action {
 				continue
 			}
@@ -1764,7 +1934,9 @@ func (c *Curator) settleSubsetStreaming(today string, run *store.Run, onlyIDs ma
 			}
 		}
 		return nil
-	})
+	}); err != nil {
+		return err
+	}
 	// Expand depth-2 / depth-3 members (Abstract -> Class -> Action) for cold intermediate classes.
 	for depth := 0; depth < 2; depth++ {
 		var extra []string
@@ -1890,23 +2062,36 @@ func (c *Curator) settleSubsetStreaming(today string, run *store.Run, onlyIDs ma
 	}
 	sort.Strings(hotActIDs)
 	hi := 0
-	flushHotAct := func(limitID string) {
+	flushHotAct := func(limitID string) error {
 		for hi < len(hotActIDs) && (limitID == "" || hotActIDs[hi] < limitID) {
+			if err := c.dailyLoopStep(ctx, checkPause, &steps); err != nil {
+				return err
+			}
 			settleOne(entry.Action, s.Entries[hotActIDs[hi]], false)
 			hi++
 		}
+		return nil
 	}
-	_ = s.StreamColdEntries(true, func(e *entry.Entry) error {
+	if err := s.StreamColdEntries(true, func(e *entry.Entry) error {
+		if err := c.dailyLoopStep(ctx, checkPause, &steps); err != nil {
+			return err
+		}
 		if e.Grain == entry.Action && e.Live() && e.Status != entry.Retired {
-			flushHotAct(e.ID)
+			if err := flushHotAct(e.ID); err != nil {
+				return err
+			}
 			settleOne(entry.Action, e, true)
 		}
 		if wantedIDs[e.ID] && s.Entries[e.ID] == nil {
 			coldLeaves[e.ID] = makeTallyLeaf(s, e)
 		}
 		return nil
-	})
-	flushHotAct("")
+	}); err != nil {
+		return err
+	}
+	if err := flushHotAct(""); err != nil {
+		return err
+	}
 
 	// Step 3 (Grain 2: Class): 2-way merge hot Classes and streaming cold Classes in sorted-ID order.
 	hotClassIDs := make([]string, 0)
@@ -1918,21 +2103,33 @@ func (c *Curator) settleSubsetStreaming(today string, run *store.Run, onlyIDs ma
 	sort.Strings(hotClassIDs)
 	if !hasColdClass {
 		for _, id := range hotClassIDs {
+			if err := c.dailyLoopStep(ctx, checkPause, &steps); err != nil {
+				return err
+			}
 			settleOne(entry.Class, s.Entries[id], false)
 		}
 	} else {
 		ci := 0
-		flushHotClass := func(limitID string) {
+		flushHotClass := func(limitID string) error {
 			for ci < len(hotClassIDs) && (limitID == "" || hotClassIDs[ci] < limitID) {
+				if err := c.dailyLoopStep(ctx, checkPause, &steps); err != nil {
+					return err
+				}
 				settleOne(entry.Class, s.Entries[hotClassIDs[ci]], false)
 				ci++
 			}
+			return nil
 		}
-		_ = s.StreamColdEntries(true, func(e *entry.Entry) error {
+		if err := s.StreamColdEntries(true, func(e *entry.Entry) error {
+			if err := c.dailyLoopStep(ctx, checkPause, &steps); err != nil {
+				return err
+			}
 			if e.Grain != entry.Class || !e.Live() || e.Status == entry.Retired {
 				return nil
 			}
-			flushHotClass(e.ID)
+			if err := flushHotClass(e.ID); err != nil {
+				return err
+			}
 			settleOne(entry.Class, e, true)
 			if s.Entries[e.ID] == nil {
 				if lf := coldLeaves[e.ID]; lf != nil {
@@ -1941,8 +2138,12 @@ func (c *Curator) settleSubsetStreaming(today string, run *store.Run, onlyIDs ma
 				}
 			}
 			return nil
-		})
-		flushHotClass("")
+		}); err != nil {
+			return err
+		}
+		if err := flushHotClass(""); err != nil {
+			return err
+		}
 	}
 
 	// Step 4 (Grain 3: Abstract): 2-way merge hot Abstracts and streaming cold Abstracts in sorted-ID order.
@@ -1955,27 +2156,47 @@ func (c *Curator) settleSubsetStreaming(today string, run *store.Run, onlyIDs ma
 	sort.Strings(hotAbsIDs)
 	if !hasColdAbstract {
 		for _, id := range hotAbsIDs {
+			if err := c.dailyLoopStep(ctx, checkPause, &steps); err != nil {
+				return err
+			}
 			settleOne(entry.Abstract, s.Entries[id], false)
 		}
 	} else {
 		ai := 0
-		flushHotAbs := func(limitID string) {
+		flushHotAbs := func(limitID string) error {
 			for ai < len(hotAbsIDs) && (limitID == "" || hotAbsIDs[ai] < limitID) {
+				if err := c.dailyLoopStep(ctx, checkPause, &steps); err != nil {
+					return err
+				}
 				settleOne(entry.Abstract, s.Entries[hotAbsIDs[ai]], false)
 				ai++
 			}
+			return nil
 		}
-		_ = s.StreamColdEntries(true, func(e *entry.Entry) error {
+		if err := s.StreamColdEntries(true, func(e *entry.Entry) error {
+			if err := c.dailyLoopStep(ctx, checkPause, &steps); err != nil {
+				return err
+			}
 			if e.Grain != entry.Abstract || !e.Live() || e.Status == entry.Retired {
 				return nil
 			}
-			flushHotAbs(e.ID)
+			if err := flushHotAbs(e.ID); err != nil {
+				return err
+			}
 			settleOne(entry.Abstract, e, true)
 			return nil
-		})
-		flushHotAbs("")
+		}); err != nil {
+			return err
+		}
+		if err := flushHotAbs(""); err != nil {
+			return err
+		}
+	}
+	if err := c.dailyLoopCheckNow(ctx, checkPause); err != nil {
+		return err
 	}
 	if mode == ApplicabilityMergeShadow {
 		c.flushShadowRun(run, shadowCol)
 	}
+	return nil
 }

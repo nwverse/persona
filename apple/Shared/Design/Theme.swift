@@ -502,6 +502,8 @@ nonisolated enum Theme {
         static let listRowSpacing: CGFloat = 5
         /// Inside a card, around its lines.
         static let cardPadding = EdgeInsets(top: 10, leading: 12, bottom: 10, trailing: 12)
+        /// Inside the recommendation pill beside a watch question choice (`WatchRecommendedTag`).
+        static let recommendedTagPadding = EdgeInsets(top: 1, leading: 5, bottom: 1, trailing: 5)
         /// Between a row's lines (kind, title, place).
         static let lineSpacing: CGFloat = 4
         static let minRowHeight: CGFloat = 44
@@ -1231,6 +1233,10 @@ nonisolated enum Theme {
         /// A meeting's summary card (#6563): the four topic tints a group's cards share, by the group's place (the first
         /// group the first). They only tell groups apart: never a state's color (red, orange, green, yellow) or the AI's.
         static let minutesGroups: [Color] = [blue, teal, pink, slate]
+        /// The avatars that color tells apart (the assistants, the bots), the same on every client: an id's is at the sum of
+        /// its UTF-8 bytes modulo the five (docs/design/DESIGN_SYSTEM.md 3.8).
+        static let avatars: [Color] = [blue, green, orange, pink, indigo]
+        static func avatarIndex(_ id: String) -> Int { id.utf8.reduce(0) { $0 + Int($1) } % avatars.count }
     }
 
     /// A permission mode's tone where the Agents header shows it (#3719), by how much the agent does without asking.
