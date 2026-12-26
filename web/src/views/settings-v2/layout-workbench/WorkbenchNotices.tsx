@@ -119,6 +119,7 @@ function NoticeAction({ action, listed }: { action: NonNullable<WorkbenchNotice[
       type="button"
       className="uil-adopt-review-btn"
       data-testid={listed ? undefined : action.testId}
+      title={listed ? undefined : action.label}
       aria-haspopup={action.opensDialog ? "dialog" : undefined}
       disabled={action.disabled}
       onClick={action.run}

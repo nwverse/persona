@@ -92,6 +92,11 @@
 }
 
 .uil-notice .uil-adopt-review-btn {
+  display: block;
+  flex-shrink: 1;
+  min-width: 48px;
+  overflow: hidden;
+  text-overflow: ellipsis;
   height: 22px;
   padding: 0 8px;
 }
