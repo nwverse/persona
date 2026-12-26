@@ -369,16 +369,18 @@ nonisolated struct AgentListProjection: Sendable {
 
     static func preparedSessions(_ input: Input) -> [Session] {
         let online = Set(input.machines.filter(\.online).map(\.ref))
-        let searching = input.settings.searchScope.isSearch(query: input.settings.query)
-        let visible = input.sessions.filter { session in
+        let base = input.sessions.filter { session in
             guard input.settings.listQuery.includeHidden || session.hiddenByDirectory != true else { return false }
-            guard session.hiddenInAgents != true else { return false }
-            guard !BotHomeChats.omits(session, botsShown: input.settings.botsShown,
-                                      listedChats: input.settings.listedBotChats, searching: searching) else { return false }
             guard input.settings.runningTerminalOnly else { return true }
             return session.source == .terminal && session.state != .offline && session.state != .unknown &&
                 session.status != .offline && online.contains(session.machineRef)
-        }
+        }.filter { $0.hiddenInAgents != true }
+        let visible = BotHomeChats.visible(
+            base,
+            botsShown: input.settings.botsShown,
+            listedChats: input.settings.listedBotChats,
+            searching: input.settings.searchScope.isSearch(query: input.settings.query)
+        )
         return ChildSessions.fold(SideFold.fold(visible, groups: input.settings.sideFold).listed, asks: input.asks)
     }
 

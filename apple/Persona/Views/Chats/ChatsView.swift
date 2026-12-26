@@ -5119,7 +5119,7 @@ struct SourceLabel: View {
 
 /// Small "Bot" mark on a bot's session row whenever it stays in the Agents list (Bots hidden, not yet loaded, no Bots
 /// row, non-Home bot chat, or search results; #42034). Uses the Bots icon and wording, spoken by VoiceOver.
-struct SessionBotBadge: View {
+struct SessionBotMark: View {
     var body: some View {
         Chip(text: String(localized: "Bot"), symbol: Theme.Icon.personalAgents, look: .neutral, compact: true)
             .accessibilityElement(children: .ignore)
@@ -5219,7 +5219,7 @@ nonisolated struct SlotRow: View, Equatable {
                     HStack(alignment: .top, spacing: Theme.Space.s) {
                         VStack(alignment: .trailing, spacing: Theme.Space.xs) {
                             AgentTimeText(time: time, fallback: session.updatedAt, font: Theme.Font.label)
-                            if session.isBot { SessionBotBadge() }
+                            if session.isBot { SessionBotMark() }
                             sourceLabel
                             if session.agentView.phase == .needsYou && !muted && !hideState && !pendingCount { BUIPill(AgentViewWords.needsYou, tone: .custom(ink: StatusPalette.needsYou.text, fill: StatusPalette.needsYou.tint)) }
                             if showsReviewWord {
@@ -5288,7 +5288,7 @@ nonisolated struct SlotRow: View, Equatable {
                             RunningChildrenCaption(session: session)
                             backgroundStallHint
                             HStack(spacing: Theme.Space.xs) {
-                                if session.isBot { SessionBotBadge() }
+                                if session.isBot { SessionBotMark() }
                                 if highlightPinned {
                                     ThemedIcon(Theme.Icon.pinned)
                                         .font(Theme.Font.label)
@@ -5405,8 +5405,8 @@ nonisolated struct SlotRow: View, Equatable {
 
     /// Something for the place line to say (style A leaves the line out without it).
     @MainActor var hasPlaceLine: Bool {
-        session.isBot || rowSource != nil || highlightPinned || highlightReason != nil || !placeParts.isEmpty ||
-            !stateParts(states: true).isEmpty || (!hideTodoTag && session.todo != nil) || muted
+        return session.isBot || rowSource != nil || highlightPinned || highlightReason != nil || !placeParts.isEmpty
+            || !stateParts(states: true).isEmpty || (!hideTodoTag && session.todo != nil) || muted
     }
 
     /// The row styles' place line (#2530): Awaiting Reply, Waiting in the Background (`states`: unless the row says its
@@ -5584,7 +5584,7 @@ nonisolated struct CompactSlotRow: View, Equatable {
                     .font(session.agentView.isUnseen ? CompactList.titleUnread : CompactList.title)
                     .lineLimit(1)
                     .layoutPriority(1)
-                if session.isBot { SessionBotBadge() }
+                if session.isBot { SessionBotMark() }
                 // Claude Code's ultracode on (#1307): its mark right after the title, never cut.
                 if Ultracode.rowMark(session) { UltracodeMark(font: CompactList.meta).fixedSize().transition(.opacity) }
                 // The starter mark stays whole: the line's other words give way to the title.
@@ -6541,12 +6541,11 @@ struct AgentsTopBar: View, Equatable {
 enum AgentsNeedsYou {
     static func cards(_ all: [Interaction], session: (SessionKey) -> Session?, machine: String = "", hub: String? = nil,
                       excluding: Set<SessionKey> = []) -> [Interaction] {
-        all.filter { ix in
-            !excluding.contains(ix.sessionKey) && !excluding.contains(ix.requestHomeKey)
-                && session(ix.sessionKey)?.assistant != true && session(ix.sessionKey)?.hiddenByDirectory != true
-                && (machine.isEmpty || ix.machineRef.path == machine)
+        let matched = all.filter { ix in
+            session(ix.sessionKey)?.assistant != true && session(ix.sessionKey)?.hiddenByDirectory != true && (machine.isEmpty || ix.machineRef.path == machine)
                 && (hub.map { HubFilter.matches($0, ix.group) } ?? true)
         }
+        return BotHomeChats.visibleCards(matched, excluding: excluding)
     }
 }
 

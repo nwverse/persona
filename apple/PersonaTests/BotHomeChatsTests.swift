@@ -9,7 +9,7 @@ import PersonaWire
 /// - `Session.bot` wire decoding, round-trip, and malformed-value resilience
 /// - Pure `BotHomeChats` omission and empty-workspace rules (including randomized invariants)
 /// - `AgentListProjection`, `AgentsNeedsYou`, `AgentsHighlights`, and `WatchGroupRefresh` integration
-/// - VoiceOver labels on `SessionBotBadge` and `WatchBotBadge`
+/// - VoiceOver labels on `SessionBotMark` and `WatchBotTag`
 @MainActor @Suite(.serialized)
 struct BotHomeChatsTests {
     private func decodeSession(_ json: String, group: String = "") throws -> Session {
@@ -461,13 +461,13 @@ struct BotHomeChatsTests {
         let botWord = String(localized: "Bot")
         #expect(botWord == "机器人")
 
-        let phoneElements = try await renderView(SessionBotBadge()) { elements in
+        let phoneElements = try await renderView(SessionBotMark()) { elements in
             elements.contains { $0.id == "agents.row.bot" }
         }
         let phoneTag = try #require(phoneElements.first { $0.id == "agents.row.bot" })
         #expect(phoneTag.label == botWord)
 
-        let watchElements = try await renderView(WatchBotBadge()) { elements in
+        let watchElements = try await renderView(WatchBotTag()) { elements in
             elements.contains { $0.id == "watch.bot-tag" }
         }
         let watchTag = try #require(watchElements.first { $0.id == "watch.bot-tag" })

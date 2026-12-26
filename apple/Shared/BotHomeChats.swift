@@ -34,6 +34,12 @@ nonisolated enum BotHomeChats {
         return out
     }
 
+    /// Removes interaction cards whose session or folded home session is in `excluding`.
+    static func visibleCards(_ cards: [Interaction], excluding: Set<SessionKey>) -> [Interaction] {
+        guard !excluding.isEmpty else { return cards }
+        return cards.filter { !excluding.contains($0.sessionKey) && !excluding.contains($0.requestHomeKey) }
+    }
+
     /// Orca workspace keys (`HostWorkspace.key`) that held omitted bot Home Chats and no remaining rendered session:
     /// By Repository drops such an empty bot folder container too, even if workspace discovery listed it.
     static func omittedWorkspaceKeys(omitted: [Session], kept: [Session]) -> Set<String> {

@@ -159,7 +159,7 @@ extension SlotRow {
 
     @MainActor private func placeLineItems(states: Bool, model: Bool, todoChip: Bool, cut: Bool) -> some View {
         HStack(spacing: Theme.Space.xs) {
-            if session.isBot { SessionBotBadge() }
+            if session.isBot { SessionBotMark() }
             sourceLabel
             if highlightPinned {
                 ThemedIcon(Theme.Icon.pinned)
@@ -259,7 +259,7 @@ extension SlotRow {
                         if muted {
                             ThemedIcon(Theme.Icon.muted).font(Theme.Font.label).foregroundStyle(.secondary).accessibilityLabel("Notifications muted")
                         }
-                        if session.isBot { SessionBotBadge() }
+                        if session.isBot { SessionBotMark() }
                         sourceLabel
                     }
                 }

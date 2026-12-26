@@ -203,7 +203,7 @@ struct AssistantFullSearch: View {
                 VStack(alignment: .leading, spacing: Theme.Space.xxs) {
                     HStack(spacing: Theme.Space.xs) {
                         Text(title).font(Theme.Font.body).foregroundStyle(Color.primary).lineLimit(1)
-                        if s.isBot { SessionBotBadge() }
+                        if s.isBot { SessionBotMark() }
                         if s.isArchivedAgent { Chip(text: String(localized: "Archived"), compact: true) }
                     }
                     Group {

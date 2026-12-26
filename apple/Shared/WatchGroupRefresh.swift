@@ -85,9 +85,7 @@ nonisolated enum WatchGroupRefresh {
         let folded = SideFold.fold(sessions, groups: sideFoldGroups).listed
         let omitted = BotHomeChats.omittedKeys(in: folded, botsShown: botsShown, listedChats: listedBotChats)
         let shownSessions = omitted.isEmpty ? folded : folded.filter { !omitted.contains($0.key) }
-        let shownInteractions = omitted.isEmpty ? interactions : interactions.filter {
-            !omitted.contains($0.sessionKey) && !omitted.contains($0.requestHomeKey)
-        }
+        let shownInteractions = BotHomeChats.visibleCards(interactions, excluding: omitted)
         // A muted agent's or space's card never reaches the wrist (#4360): it is neither shown nor buzzed for.
         let shown = WatchInteractions.leavingMuted(shownInteractions)
         func rank(_ s: Session) -> Int { s.state.priority }
