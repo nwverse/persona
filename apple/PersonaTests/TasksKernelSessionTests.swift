@@ -407,7 +407,8 @@ struct TasksKernelSessionTests {
             } else {
                 guard case .failed(let error, let rows?) = session.personal(for: scope())?.list else { Issue.record("\(answer): the list went"); continue }
                 #expect(rows.map(\.title) == ["From last time"] && again.page(for: scope()) != nil)
-                #expect(TasksKernelFormat.notUpdated(since: session.personalStore?.readAt, error).contains("\n"), "since when, and why")
+                let said = TasksKernelFormat.notUpdated(since: session.personalStore?.readAt, error)
+                #expect(said.contains("\n"), "since when, and why")
                 await mock.on("GET", "/api/v1/managers", json: Self.fullRosterJSON) // back, and Retry
                 await session.activate(scopeKey: scope(), helloFeatures: Self.features, first: .personal)
                 #expect(session.personal(for: scope())?.list.value?.map(\.title) == ["Buy coffee beans"] && session.canWritePersonal(in: scope()))
