@@ -214,6 +214,36 @@ func TestScrubMessageEscapedQuotes(t *testing.T) {
 	}
 }
 
+// A program's own version stays whole in its reports; the same text in an app's report, or anywhere else in its own, does
+// not, and what only resembles a version is scrubbed in both.
+func TestOwnReportKeepsTheBuiltVersion(t *testing.T) {
+	s := NewScrubber("studio-mini")
+	for _, version := range []string{"v0.27.0", "v0.27.0-beta.1", "v0.27.0-beta.1-903-g5ba965eb08e-202612250711", "v0.27.0-beta.1-1321-g202a39ab297-202612260559",
+		"v0.27.0-beta.1-1321-g202a39ab29f-202612260559", "v0.27.0-beta.1-10000-g1234567890-202701010000", "v0.27.0-beta.1-10000-gabcdefabcd-dirty-202701010000"} {
+		r := wire.ErrorReport{Release: version, Message: "started " + version}
+		if s.OwnReport(&r); r.Release != version {
+			t.Errorf("%s became %q", version, r.Release)
+		}
+		if want := s.Message("started " + version); r.Message != want {
+			t.Errorf("the message was let through with it: %q, want %q", r.Message, want)
+		}
+	}
+	long := "v0.27.0-beta.1-1321-g202a39ab297-202612260559"
+	if r := (wire.ErrorReport{Release: long}); !strings.Contains(func() string { s.Report(&r); return r.Release }(), Redacted) {
+		t.Errorf("an app's release goes unscrubbed: %q", r.Release)
+	}
+	for _, not := range []string{long + "-studio-mini", "v0.27.0-1321-gsk1234567890abcdef-202612260559", "v0.27.0-beta.1-1321-g202a39ab297-209913991399",
+		"0.27.0-beta.1-1321-g202a39ab297-202612260559", "v0.27.0-beta.1-1321-g202A39AB297FFFFF-202612260559", long + "\nsecret", " " + long} {
+		if BuiltVersion(not) {
+			t.Errorf("%q passes for a version", not)
+		}
+		r := wire.ErrorReport{Release: not}
+		if s.OwnReport(&r); r.Release == not {
+			t.Errorf("%q left as it is", not)
+		}
+	}
+}
+
 func TestScrubReportLimits(t *testing.T) {
 	r := wire.ErrorReport{Message: strings.Repeat("x", 5000), Tags: map[string]string{"Bad Key": "v", "screen": "inbox"}}
 	for range 8 {

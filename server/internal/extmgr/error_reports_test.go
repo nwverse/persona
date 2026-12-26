@@ -82,7 +82,8 @@ func TestErrorReports(t *testing.T) {
 	m := &Machine{cfg: MachineConfig{ID: "box1", Name: "studio-mini"}}
 	h.machines, h.byID["box1"] = append(h.machines, m), m
 
-	report := `{"reports": [{"id": "r1", "source": "web", "kind": "exception", "level": "error", "time": "2026-11-06T09:00:00Z",
+	const built = "v0.27.0-beta.1-1321-g202a39ab297-202612260559" // long enough for the scrubber to take it for a secret
+	report := `{"reports": [{"id": "r1", "release": "` + built + `", "source": "web", "kind": "exception", "level": "error", "time": "2026-11-06T09:00:00Z",
 		"message": "send \"hello my secret plan\" failed at https://hub.example.com/api/v1/inbox?token=abc123 from 203.0.113.7 on studio-mini",
 		"exceptions": [{"type": "TypeError", "value": "x is undefined",
 			"frames": [{"function": "load", "file": "/Users/alice/src/app.js", "line": 3, "in_app": true}]}],
@@ -116,11 +117,11 @@ func TestErrorReports(t *testing.T) {
 		t.Fatalf("the same id again is a retry: %d %v", code, out)
 	}
 	hub, _ := json.Marshal(extwire.ErrorReports{Reports: []wire.ErrorReport{
-		{ID: "h1", Source: "hub", Kind: "log", Level: "error", Time: "2026-11-06T09:00:01Z", Message: "inbox: round failed: dial tcp 198.51.100.20:443: timeout"},
+		{ID: "h1", Release: built, Source: "hub", Kind: "log", Level: "error", Time: "2026-11-06T09:00:01Z", Message: "inbox: round failed: dial tcp 198.51.100.20:443: timeout"},
 		{ID: "h2", Source: "web", Kind: "log", Level: "error", Time: "2026-11-06T09:00:01Z", Message: "the hub cannot speak for an app"}}})
 	h.Event(extwire.EventErrorReports, hub)
 	node, _ := json.Marshal(map[string][]wire.ErrorReport{"reports": {
-		{ID: "n1", Source: "node", Kind: "log", Level: "error", Time: "2026-11-06T09:00:02Z", Message: "node: tmux on studio-mini failed: exit status 1"},
+		{ID: "n1", Release: built, Source: "node", Kind: "log", Level: "error", Time: "2026-11-06T09:00:02Z", Message: "node: tmux on studio-mini failed: exit status 1"},
 		{ID: "n2", Source: "web", Kind: "log", Level: "error", Time: "2026-11-06T09:00:02Z", Message: "a node cannot speak for an app"}}})
 	if !h.NodeEvent("box1", nodeproto.EventErrorReports, node) {
 		t.Fatal("the manager does not take a node's error reports itself")
@@ -159,6 +160,9 @@ func TestErrorReports(t *testing.T) {
 		t.Fatalf("the manager's fields, a scrubbed message: %s", text)
 	}
 	for _, x := range byContribution["all"] {
+		if own := x.Source != "web"; (x.Release == built) != own {
+			t.Errorf("%s's release is %q: only Persona's own programs say theirs in full", x.Source, x.Release)
+		}
 		if x.ID == "h1" && (strings.Contains(x.Message, "198.51.100") || x.Source != "hub") {
 			t.Fatalf("the hub's report, scrubbed: %+v", x)
 		}

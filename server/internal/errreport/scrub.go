@@ -306,6 +306,26 @@ func foldMap(s string) (lower string, from []int) {
 	return b.String(), append(from, len(s))
 }
 
+// builtVersion is the version the build scripts give a program: git describe's answer for a vX.Y.Z tag, and the minute of
+// the build ("v0.27.0-beta.1-1321-g202a39ab297-202612260559").
+var builtVersion = lazyre.New(`^v\d{1,4}\.\d{1,4}\.\d{1,4}(?:-beta\.\d{1,4})?(?:-\d{1,7}-g[0-9a-f]{7,40})?(?:-dirty)?` +
+	`(?:-20\d\d(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])(?:[01]\d|2[0-3])[0-5]\d)?$`)
+
+// BuiltVersion says whether v has the shape of a version the build scripts give a program. Only for the version one of
+// Persona's own programs states of itself: a long one has as many characters in a row as a secret (blob), so Text takes
+// it for one. Text from anywhere else goes through Text, whatever it looks like.
+func BuiltVersion(v string) bool { return builtVersion.MatchString(v) }
+
+// OwnReport is Report for a report of one of Persona's own programs, whose sender was checked: its release is the version
+// that program was built with, and stays whole.
+func (s *Scrubber) OwnReport(r *wire.ErrorReport) {
+	release := r.Release
+	s.Report(r)
+	if BuiltVersion(release) {
+		r.Release = cut(release, FieldMost)
+	}
+}
+
 // Report scrubs and trims r in place: every string a person or a machine could be told by; ids, enums and numbers
 // are checked by Normalize.
 func (s *Scrubber) Report(r *wire.ErrorReport) {

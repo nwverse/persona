@@ -78,7 +78,9 @@ the way out.
 
 - **Resource**: `service.name` (`persona-hub`, `persona-manager`, `persona-node`), `service.version`,
   `deployment.environment.name` when set, and a random `service.instance.id` per run. No host name, process arguments
-  or user.
+  or user. The version is the one the program was built with (`vX.Y.Z[-beta.N][-commits-ghash][-dirty][-time]`). It is
+  told by that shape, because a development build's has as many characters in a row as a secret. The same text anywhere
+  else is scrubbed. Error reports of the hub, the manager and the nodes keep their `release` the same way.
 - **Metrics**:
   - the hub's per-minute traffic: requests, body bytes and time by route template, status, platform, event and action;
   - the bus between hub and managers (counted natively in memory without needing `PERSONA_BUS_STATS=1`);
