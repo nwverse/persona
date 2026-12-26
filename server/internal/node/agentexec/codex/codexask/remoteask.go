@@ -223,16 +223,19 @@ type Hub interface {
 }
 
 // AskHub shows ix to its owner and waits for what the hub answers until ctx ends. why and again are RemoteUnanswered's.
-// A hub that is there and does not take the card, its database being away for a moment, is asked again for a few minutes:
-// it is the same card. One that ends without an answer is withdrawn.
-func AskHub(ctx context.Context, hub Hub, ix proto.Interaction, origin, parent string, answers, decline bool) (res proto.Resolution, why string, again bool) {
+// A hub that is there and does not take the card, its database being away for a moment, is asked again for as long as Codex
+// waits: it is the same card. One that ends without an answer is withdrawn.
+func AskHub(ctx context.Context, hub Hub, logf func(format string, args ...any), ix proto.Interaction, origin, parent string, answers, decline bool) (res proto.Resolution, why string, again bool) {
 	var reply struct {
 		proto.Resolution
 		SupervisorDecision bool `json:"supervisor_decision"`
 	}
 	args := NewRemoteAskArgs(ix, origin, parent, answers, decline)
 	err := hub.Call(ctx, "interaction.create", args, &reply)
-	for wait := time.Second; err != nil && ctx.Err() == nil && !errors.Is(err, rpc.ErrClosed) && wait < 5*time.Minute; wait *= 2 {
+	for wait := time.Second; err != nil && ctx.Err() == nil && !errors.Is(err, rpc.ErrClosed); wait = min(2*wait, 5*time.Minute) {
+		if wait == time.Second {
+			logf("codex %s: the hub does not take card %s yet, asking it again: %v", ix.SessionID, ix.ID, err)
+		}
 		select {
 		case <-ctx.Done():
 		case <-time.After(wait):
@@ -322,8 +325,8 @@ func ValidRemoteResolution(reqErr, ctxErr error, res proto.Resolution, fromSuper
 	if len(declineSupported) > 0 {
 		decline = declineSupported[0]
 	}
-	// A plain refusal grants nothing: it counts whoever gave it.
-	refused := ix.Kind == proto.IxPermission && res.Allow != nil && !*res.Allow && !res.Always && (res.Action == "" || res.Action == "decline")
+	// A plain refusal by the assistant grants nothing and Codex always takes it, so it counts without a supervisor's mark.
+	refused := ix.Kind == proto.IxPermission && res.ValidSupervisorPermissionDecision(true) && !*res.Allow
 	validSupervisor := !fromSupervisor || ix.Kind == proto.IxPermission && res.ValidSupervisorPermissionDecision(decline)
 	return (validSupervisor || refused) && reqErr == nil && ctxErr == nil && !res.Dismiss && !res.Remembered &&
 		(res.AnsweredBy == "" || fromSupervisor || refused) &&
@@ -390,8 +393,12 @@ func RemoteUnanswered(reqErr, ctxErr error, res proto.Resolution, fromSupervisor
 		return "nobody answered in time", false
 	case reqErr != nil:
 		return "the hub did not take the card", false
-	case res.Dismiss || res.AnsweredBy == proto.AnsweredByTerminal:
-		return "its card was closed (" + firstNonEmpty(res.Reason, "left to its terminal") + ")", false
+	case res.AnsweredBy == proto.AnsweredByTerminal || res.Dismiss && res.AnsweredBy == "" && res.Reason == "":
+		return "it is left to its terminal", false
+	case res.Dismiss && res.AnsweredBy == "" && !strings.ContainsAny(res.Reason, " \n"): // a word of the hub's, never what somebody wrote
+		return "its card was closed (" + res.Reason + ")", false
+	case res.Dismiss:
+		return "its card was closed by the hub", false
 	case res.Late:
 		return "the answer came after the card had ended", true
 	case res.Remembered || res.AnsweredBy != "":

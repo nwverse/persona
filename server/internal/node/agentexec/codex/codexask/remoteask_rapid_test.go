@@ -173,8 +173,8 @@ func TestRapidValidRemoteResolution(t *testing.T) {
 			}
 			validSupervisor = validAction
 		}
-		// A refusal grants nothing, so it counts whoever gave it.
-		refused := !ixQuestion && hasAllow && !allow && (action == "" || action == "decline")
+		// A refusal grants nothing, so the assistant's counts without a supervisor's mark.
+		refused := !ixQuestion && answeredByAssistant && hasAllow && !allow && !cancel && (action == "" || action == "decline")
 		want := reqErrV == nil && ctxErrV == nil && !dismiss && !remembered &&
 			(res.AnsweredBy == "" || fromSupervisor || refused) && !late && (!cancel || validCancel) && (validSupervisor || refused)
 
@@ -391,8 +391,9 @@ func TestSupervisorPermissionActionValidation(t *testing.T) {
 				t.Fatalf("ValidSupervisorPermissionDecision = %v, want %v (%+v)", got, tc.want, tc.res)
 			}
 			ix := proto.Interaction{Kind: proto.IxPermission}
-			if got := ValidRemoteResolution(nil, nil, tc.res, true, ix, tc.declineSupported); got != tc.want {
-				t.Fatalf("ValidRemoteResolution = %v, want %v", got, tc.want)
+			want := tc.want || strings.HasSuffix(tc.name, "decline unavailable") // Codex takes a refusal that it does not list
+			if got := ValidRemoteResolution(nil, nil, tc.res, true, ix, tc.declineSupported); got != want {
+				t.Fatalf("ValidRemoteResolution = %v, want %v", got, want)
 			}
 		})
 	}

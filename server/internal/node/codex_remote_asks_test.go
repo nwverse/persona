@@ -173,7 +173,7 @@ func TestCodexRemoteAskComesBackAndIsAnswered(t *testing.T) {
 		return proto.Resolution{Allow: &yes}
 	}
 	hub.mu.Unlock()
-	m := codexRemoteAskMessage("item/commandExecution/requestApproval", map[string]any{"threadId": remoteRaw, "command": "go test ./..."})
+	m := codexRemoteAskMessage("item/commandExecution/requestApproval", map[string]any{"threadId": remoteRaw, "command": "go test ./...", "proposedExecpolicyAmendment": []string{"go", "test"}})
 	c.request(m, false)
 	waitFor(t, "the answer to the second card", func() bool { return f.replyCount() == 1 })
 	cards := hub.interactions()
@@ -182,6 +182,9 @@ func TestCodexRemoteAskComesBackAndIsAnswered(t *testing.T) {
 	}
 	if said := "没送到"; strings.Contains(cards[0].Reason, said) || !strings.Contains(cards[1].Reason, said) { // i18n-ignore: the card's own words
 		t.Fatalf("only the second card says that the last answer did not arrive: %q, %q", cards[0].Reason, cards[1].Reason)
+	}
+	if !strings.Contains(cards[0].Reason, c.spec.Home) {
+		t.Fatalf("the card does not name this node's CODEX_HOME: %q", cards[0].Reason)
 	}
 	if left := time.Until(cards[0].ExpiresAt); left < 23*time.Hour {
 		t.Fatalf("the card is there for %v while Codex waits without an end", left)

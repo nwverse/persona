@@ -274,30 +274,32 @@ func (h *hubStub) Notify(method string, _ any) error {
 	return nil
 }
 
-// A hub that cannot take the card for a moment is asked again; one that never does, or whose link has gone, is not asked for
-// ever, and the card is withdrawn then.
+// A hub that cannot take the card for a moment is asked again, ever more slowly, while Codex waits; one whose link has gone is
+// not. It is noted once, and a card that nobody answered is withdrawn.
 func TestAskHubAgainWhileItCannotTakeTheCard(t *testing.T) {
 	away := errors.New("the database does not answer")
 	for name, tc := range map[string]struct {
-		fails int
-		err   error
-		calls int
-		why   string
+		fails      int
+		err        error
+		calls, out int
+		why        string
 	}{
-		"takes it at once":     {0, nil, 1, ""},
-		"takes it after a few": {4, away, 5, ""},
-		"never takes it":       {1000, away, 10, "the hub did not take the card"},
-		"its link has gone":    {1000, rpc.ErrClosed, 1, "the hub did not take the card"},
+		"takes it at once":     {0, nil, 1, 0, ""},
+		"takes it after a few": {4, away, 5, 1, ""},
+		"never takes it":       {1000, away, 20, 1, "nobody answered in time"},
+		"its link has gone":    {1000, rpc.ErrClosed, 1, 0, "the hub did not take the card"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				hub, began := &hubStub{fails: tc.fails, err: tc.err}, time.Now()
-				res, why, again := AskHub(t.Context(), hub, proto.Interaction{ID: "ix", Kind: proto.IxPermission}, "", "", true, true)
-				if hub.calls != tc.calls || why != tc.why || again || (res.Allow != nil) != (why == "") || len(hub.withdrawn) != 0 && why == "" || len(hub.withdrawn) != 1 && why != "" {
-					t.Fatalf("asked %d times: %+v, %q, again %v, withdrawn %v", hub.calls, res, why, again, hub.withdrawn)
+				ctx, cancel := context.WithTimeout(t.Context(), time.Hour)
+				defer cancel()
+				hub, lines, withdrawn := &hubStub{fails: tc.fails, err: tc.err}, 0, 0
+				if tc.why != "" {
+					withdrawn = 1
 				}
-				if took := time.Since(began); took > 10*time.Minute {
-					t.Fatalf("went on for %v", took)
+				res, why, again := AskHub(ctx, hub, func(string, ...any) { lines++ }, proto.Interaction{ID: "ix", Kind: proto.IxPermission}, "", "", true, true)
+				if hub.calls != tc.calls || lines != tc.out || why != tc.why || again || (res.Allow != nil) != (why == "") || len(hub.withdrawn) != withdrawn {
+					t.Fatalf("asked %d times, %d lines: %+v, %q, again %v, withdrawn %v", hub.calls, lines, res, why, again, hub.withdrawn)
 				}
 			})
 		})

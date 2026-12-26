@@ -751,9 +751,9 @@ func New(version string, args ...any) (*Node, error) {
 		// Only the opt-in out-of-process resident-upgrade E2E enables this: its
 		// isolated Codex fixture lives under the short /tmp root for socket length.
 		// Production keeps the temporary-home protection (#34815).
-		codexKept:           &codexask.KeptAnswers{},
 		allowTempCodexHomes: os.Getenv("PERSONA_NODE_E2E_ALLOW_TEMP_CODEX_HOMES") == "1",
 		cdirs:               newClaudeDirs(),
+		codexKept:           &codexask.KeptAnswers{},
 		hooks:               newHookTurns(),
 		codices:             newCodexRegistry(),
 		runtimes:            newRuntimeRegistry(),

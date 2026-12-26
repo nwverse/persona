@@ -2,7 +2,6 @@ package node
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -122,7 +121,7 @@ func (c *codexRemote) request(m codexMessage, second bool) {
 			why, again = "Codex does not offer that answer", true
 			return
 		}
-		if commandOrFileApproval {
+		if commandOrFileApproval && !given {
 			c.n.codexKept.Keep(r, key, m.Params, res)
 		}
 		// Whichever other connection lists the thread too, this one was asked and has the question open.
@@ -189,7 +188,7 @@ func (c *codexRemote) askRemote(ctx context.Context, ix proto.Interaction, paren
 	defer n.enterActiveAsk(ctx, ix)()
 	ctx, cancel := context.WithDeadline(ctx, ix.ExpiresAt)
 	defer cancel()
-	return codexask.AskHub(ctx, n.peer, ix, n.assistantOrigin(ix.SessionID), parentSession, supervisorAnswers, supervisorDecline)
+	return codexask.AskHub(ctx, n.peer, n.logf, ix, n.assistantOrigin(ix.SessionID), parentSession, supervisorAnswers, supervisorDecline)
 }
 
 // confirmPlan waits off the app-server read loop.
