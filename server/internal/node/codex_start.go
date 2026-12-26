@@ -205,7 +205,7 @@ func codexExecutionArgs(argv []string, e modelExecution) []string {
 // given (adoptedPane: a switch from Claude Code, engine_switch.go) it starts there, and a start that fails leaves that
 // pane open: what it left in front is for the caller to clear.
 func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launcher string, argv []string, execution modelExecution, prompt, ws, tabName, mode string) (*proto.Session, error) {
-	remote, hookActive := codexOnRemote(argv), launchhook.Configured(os.Environ())
+	startedAt, remote, hookActive := time.Now(), codexOnRemote(argv), launchhook.Configured(os.Environ())
 	doubt, script := n.codexWrapperDoubt(launcher, argv, false)
 	if runtime.GOOS == "windows" && codexModeIsReadOnly(mode) && (remote || doubt != "") {
 		return nil, fmt.Errorf("%s", i18n.T(i18n.From(ctx), "node-codex-start.readonly_remote"))
@@ -538,7 +538,7 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 			}
 		}
 		if prompt != "" {
-			if err := prepared.sendFirst(ctx, prompt); err != nil {
+			if err := prepared.sendFirst(ctx, prompt, startedAt); err != nil {
 				return nil, err
 			}
 		}

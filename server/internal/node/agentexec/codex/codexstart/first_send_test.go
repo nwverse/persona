@@ -6,53 +6,47 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"pgregory.net/rapid"
 )
 
-func TestSendOnceBackWaitsOnlyForTheConnection(t *testing.T) {
+// The first message is tried at once and every 100 ms while no connection can take it. It ends with the first other
+// answer, or with the last refusal when the wait, the start's own time or its caller ends first; nothing is sent again
+// after an answer.
+func TestSendFirstEndsWithTheFirstThatComes(t *testing.T) {
+	SetFirstSendWaitForTest(t, firstSendWait+70*time.Millisecond) // no end comes at the moment of a try
 	gone, refused := errors.New("gone"), errors.New("refused")
-	isGone := func(err error) bool { return errors.Is(err, gone) }
-	for _, tc := range []struct {
-		name     string
-		answers  func(after time.Duration) error
-		want     error
-		lasts    time.Duration // at most
-		canceled time.Duration
-	}{
-		{"there at once", func(time.Duration) error { return nil }, nil, 0, 0},
-		{"back after two seconds", func(after time.Duration) error {
-			if after < 2*time.Second {
-				return gone
-			}
-			return nil
-		}, nil, 2100 * time.Millisecond, 0},
-		{"refused once it is back", func(after time.Duration) error {
-			if after < 2*time.Second {
-				return gone
-			}
-			return refused
-		}, refused, 2100 * time.Millisecond, 0},
-		{"never back", func(time.Duration) error { return gone }, gone, 30 * time.Second, 0},
-		{"the start is given up", func(time.Duration) error { return gone }, gone, 5 * time.Second, 5 * time.Second},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				ctx, cancel := context.WithCancel(t.Context())
-				defer cancel()
-				if tc.canceled > 0 {
-					time.AfterFunc(tc.canceled, cancel)
+	rapid.Check(t, func(rt *rapid.T) {
+		tenths := func(name string, most int) time.Duration {
+			return time.Duration(rapid.IntRange(0, most).Draw(rt, name)) * 100 * time.Millisecond
+		}
+		spent, back, canceled := tenths("spent", 1200)+50*time.Millisecond, tenths("back", 400), tenths("canceled", 400)+30*time.Millisecond
+		answer := rapid.SampledFrom([]error{nil, refused}).Draw(rt, "answer")
+		lasts := max(0, min(firstSendWait, firstSendAnswerBy-spent, canceled))
+		want := gone
+		if back <= lasts {
+			want, lasts = answer, back
+		}
+		var got error
+		var took time.Duration
+		sent, afterAnswer := 0, false
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			time.AfterFunc(canceled, cancel)
+			began, answered := time.Now(), false
+			got = SendFirst(ctx, began.Add(-spent), func() (bool, error) {
+				sent, afterAnswer = sent+1, afterAnswer || answered
+				if time.Since(began) < back {
+					return true, gone
 				}
-				began, last := time.Now(), error(nil)
-				err := SendOnceBack(ctx, 30*time.Second, func() error {
-					if last != nil && !isGone(last) || time.Since(began) > 0 && last == nil {
-						t.Error("sent again after an answer")
-					}
-					last = tc.answers(time.Since(began))
-					return last
-				}, isGone)
-				if !errors.Is(err, tc.want) || time.Since(began) > tc.lasts {
-					t.Fatalf("answered %v after %v", err, time.Since(began))
-				}
+				answered = true
+				return false, answer
 			})
+			took = time.Since(began)
 		})
-	}
+		if !errors.Is(got, want) || took != lasts || sent != int(took/(100*time.Millisecond))+1 || afterAnswer {
+			rt.Fatalf("answered %v after %v and %d tries (one after the answer: %v), want %v after %v", got, took, sent, afterAnswer, want, lasts)
+		}
+	})
 }

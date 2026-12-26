@@ -182,16 +182,22 @@ func (t *codexPreparedThread) attachArgs(argv []string) []string {
 	return codexstart.AttachArgs(argv, t.server.spec.Endpoint, t.raw)
 }
 
-// codexFirstSendWait is how long a new thread's first message waits for the connection that made the thread, when it is
-// gone. A var so tests shorten it.
-var codexFirstSendWait = 30 * time.Second
-
-// sendFirst sends a new thread its first message over the connection that made it, whichever others list the thread by
-// now. That connection lost, it waits for it to be back.
-func (t *codexPreparedThread) sendFirst(ctx context.Context, text string) error {
-	ctx = withSessionRoute(ctx, proto.SessionRouteRef{Kind: proto.SessionRouteAppServer, ID: remoteRouteID(t.server)})
-	return codexstart.SendOnceBack(ctx, codexFirstSendWait, func() error { return t.server.n.sendCodex(ctx, t.public, text, nil) },
-		func(err error) bool { return rpcCode(err) == codeRouteUnavailable })
+// sendFirst sends a new thread its first message, once, over the connection that made it, whichever others list the
+// thread by now. That connection gone, any other that has the thread is asked as for every message; while there is none,
+// the message waits (codexstart.SendFirst). began: when the start did.
+func (t *codexPreparedThread) sendFirst(ctx context.Context, text string, began time.Time) error {
+	n, own := t.server.n, withSessionRoute(ctx, proto.SessionRouteRef{Kind: proto.SessionRouteAppServer, ID: remoteRouteID(t.server)})
+	return codexstart.SendFirst(ctx, began, func() (nobody bool, err error) {
+		if err = n.sendCodex(own, t.public, text, nil); rpcCode(err) != codeRouteUnavailable {
+			return false, err
+		}
+		if _, _, err = n.codexOwner(t.public); errors.Is(err, errCodexNoOwner) {
+			if src, ok := n.codexSource(t.public); !ok || !codexDesktopChat(src) { // the Codex App may have it
+				return true, codexOwnerRefusal(err, "")
+			}
+		}
+		return false, n.sendCodex(ctx, t.public, text, nil)
+	})
 }
 
 func (t *codexPreparedThread) discard() {
