@@ -21,6 +21,7 @@ struct ShellHostsTests {
                 let host = AppleShellPlacements(scope: scope, header: accepted)
                 #expect(host.effectiveHeaderVisibility(action) == choice)
                 #expect(action.shows(in: accepted) == (choice != .hidden))
+                #expect(host.pinnedAgentHeaderAction(canFiles: true, canRename: true, canTerminal: true) == nil)
             }
         }
     }
