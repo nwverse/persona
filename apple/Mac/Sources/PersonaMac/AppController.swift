@@ -798,8 +798,9 @@ final class AppController {
         syncRecommendationSelection(for: plan)
         let editable = editor.status == .ready
         let hasChanges = plan?.hasAnyChanges == true
+        let recommendationDigest = uiPlacements.recommendationDigest
         let visible = editable && uiPlacements.planSupported && hasChanges
-            && ignoredRecommendationDigest != (plan?.planDigest ?? "")
+            && (recommendationDigest.isEmpty || ignoredRecommendationDigest != recommendationDigest)
         let changesCount = plan?.totalChangeCount ?? 0
         let safeCount = plan?.safeCount ?? 0
         let customCount = (plan?.overrideCount ?? 0) + (plan?.dormantCount ?? 0)
@@ -925,7 +926,7 @@ final class AppController {
     }
 
     func ignoreRecommendation() {
-        let digest = uiPlacements.recommendationPlan?.planDigest ?? ""
+        let digest = uiPlacements.recommendationDigest
         guard !digest.isEmpty else { return }
         ignoredRecommendationDigest = digest
         UserDefaults.standard.set(digest, forKey: "layoutRecommendation.ignored.macos:regular")

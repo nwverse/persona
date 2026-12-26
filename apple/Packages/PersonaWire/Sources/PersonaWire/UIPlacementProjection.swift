@@ -499,4 +499,41 @@ public extension UIPlacementPlan {
         }
         return result
     }
+
+    /// Drops changes this client cannot display (unknown regions, unknown entries, unknown leaves, and unknown
+    /// timeline classes/positions) and strips unknown entry IDs from order changes while keeping `owner`,
+    /// `revision`, `scope`, `source`, `planDigest`, and every kept change's opaque `key` verbatim.
+    func filteringDisplayable(regions: [UIPlacementRegion]) -> UIPlacementPlan {
+        let byID = Dictionary(regions.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let filteredChanges = changes.compactMap { change -> UIPlacementPlanChange? in
+            guard let region = byID[change.regionId] else { return nil }
+            if case .unknown = change.leaf { return nil }
+            if let entryId = change.id, !region.contains(entryId) { return nil }
+            guard change.leaf == .order else { return change }
+            var filtered = change
+            if let currentOrder = filtered.current?.order {
+                filtered.current?.order = currentOrder.filter { region.contains($0) }
+            }
+            if let targetOrder = filtered.target.order {
+                let keptTarget = targetOrder.filter { region.contains($0) }
+                guard !keptTarget.isEmpty else { return nil }
+                filtered.target.order = keptTarget
+            }
+            return filtered
+        }
+        let filteredTimeline = timelineChanges?.filter { change in
+            if case .unknown = change.classId { return false }
+            if case .unknown = change.target { return false }
+            return true
+        }
+        return UIPlacementPlan(
+            owner: owner,
+            revision: revision,
+            scope: scope,
+            source: source,
+            planDigest: planDigest,
+            changes: filteredChanges,
+            timelineChanges: filteredTimeline
+        )
+    }
 }

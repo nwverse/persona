@@ -536,4 +536,278 @@ import Testing
             #expect(reads == 1)
         }
     }
+
+    @Test func displayableFilterDropsUnknownItemsAndKeepsAllRealApplePlanChangesIntact() async throws {
+        let clientScope = UIPlacementScope("ios:compact")
+        let initial = UIPlacementLayout(owner: owner, revision: UIPlacementRevision("rev-1"))
+        let recommendation = UIPlacementRecommendation(
+            digest: "rec-digest-v1",
+            presets: [UIPlacementPreset(id: .compactFocus, overrides: [])]
+        )
+        let mixedPlan = UIPlacementPlan(
+            owner: owner, revision: initial.revision, scope: clientScope,
+            source: UIPlacementPlanSource(kind: .recommendation), planDigest: "mixed-plan-digest",
+            changes: [
+                UIPlacementPlanChange(key: "known/vis", regionId: header, id: files, leaf: .visibility,
+                                      writeScope: clientScope, target: .init(visibility: .more), state: .new),
+                UIPlacementPlanChange(key: "unknown/region", regionId: UIPlacementRegionID("core/future.region"),
+                                      id: UIPlacementID("core/future.entry"), leaf: .binding,
+                                      writeScope: clientScope, target: .init(visibility: .pinned), state: .new),
+                UIPlacementPlanChange(key: "unknown/entry", regionId: header,
+                                      id: UIPlacementID("core/conversation.future-button"), leaf: .binding,
+                                      writeScope: clientScope, target: .init(visibility: .pinned), state: .new),
+                UIPlacementPlanChange(key: "known/order", regionId: header, leaf: .order,
+                                      writeScope: clientScope,
+                                      current: .init(order: [files, UIPlacementID("core/conversation.future-button"), newChat]),
+                                      target: .init(order: [newChat, UIPlacementID("core/conversation.future-button"), files]),
+                                      state: .update),
+            ],
+            timelineChanges: [
+                UIPlacementTimelinePlanChange(key: "known/tl", classId: .supervision,
+                                              writeScope: UIPlacementScope("global"), current: .outside,
+                                              target: .inside, state: .update),
+                UIPlacementTimelinePlanChange(key: "unknown/tl", classId: .unknown("future_timeline_class"),
+                                              writeScope: UIPlacementScope("global"), current: .outside,
+                                              target: .inside, state: .new),
+            ]
+        )
+        var capturedPatch: UIPlacementPatch?
+        let reader = makeReader()
+        await reader.hello(planHello, write: { patch in
+            capturedPatch = patch
+            return try JSON.encoder.encode(UIPlacementReceipt(layout: initial))
+        }, readPlan: { _, _ in
+            try JSON.encoder.encode(mixedPlan)
+        }) {
+            try JSON.encoder.encode(State(layout: initial, recommendation: recommendation))
+        }?.value
+
+        let plan = try #require(await reader.refreshRecommendationPlan())
+        // Unknown region, unknown entry, and unknown timeline class MUST NOT appear, be counted, or be checked.
+        #expect(plan.changes.map(\.key) == ["known/vis", "known/order"])
+        #expect(plan.timelineChangesList.map(\.key) == ["known/tl"])
+        #expect(plan.totalChangeCount == 3)
+        #expect(plan.defaultSelection == Set(["known/vis", "known/order", "known/tl"]))
+        // Order diff strips unknown entry IDs while preserving revision, planDigest, scope, source, and opaque keys.
+        let orderChange = try #require(plan.changes.first { $0.key == "known/order" })
+        #expect(orderChange.current?.order == [files, newChat])
+        #expect(orderChange.target.order == [newChat, files])
+        #expect(plan.revision == initial.revision)
+        #expect(plan.planDigest == "mixed-plan-digest")
+
+        // Submitting defaultSelection never submits unknown keys, and preserves exact planDigest/scope/source.
+        #expect(await reader.applyRecommendationUpdate(selecting: plan.defaultSelection) == .applied)
+        if case .applyPlan(let op) = capturedPatch?.operations.first {
+            #expect(op.planDigest == "mixed-plan-digest")
+            #expect(op.revision == initial.revision)
+            #expect(op.selected == ["known/vis", "known/order", "known/tl"])
+        } else {
+            Issue.record("expected apply_plan")
+        }
+
+        // Preset plans share the exact same displayable filter on both fetch and supplied-plan apply.
+        let presetPlan = UIPlacementPlan(
+            owner: owner, revision: initial.revision, scope: clientScope,
+            source: UIPlacementPlanSource(kind: .preset, presetId: .compactFocus), planDigest: "preset-mixed-digest",
+            changes: [
+                UIPlacementPlanChange(key: "preset/known", regionId: header, id: files, leaf: .visibility,
+                                      writeScope: clientScope, current: .init(visibility: .pinned),
+                                      target: .init(visibility: .more), state: .update),
+                UIPlacementPlanChange(key: "preset/unknown-entry", regionId: header,
+                                      id: UIPlacementID("core/conversation.future-only"), leaf: .visibility,
+                                      writeScope: clientScope, current: nil,
+                                      target: .init(visibility: .pinned), state: .new),
+            ],
+            timelineChanges: [
+                UIPlacementTimelinePlanChange(key: "preset/unknown-tl",
+                                              classId: .unknown("future_preset_class"),
+                                              writeScope: UIPlacementScope("global"), current: nil,
+                                              target: .inside, state: .new),
+            ]
+        )
+        let filteredPreset = presetPlan.filteringDisplayable(regions: [
+            UIPlacementRegion(id: header, entries: [files, newChat]),
+        ])
+        #expect(filteredPreset.changes.map(\.key) == ["preset/known"])
+        #expect(filteredPreset.timelineChangesList.isEmpty)
+        #expect(filteredPreset.planDigest == "preset-mixed-digest")
+        #expect(filteredPreset.revision == initial.revision)
+    }
+
+    @Test func recommendationDigestRemainsStableAcrossSingleItemEditWhilePlanDigestChanges() async throws {
+        let globalScope = UIPlacementScope("global")
+        let clientScope = UIPlacementScope("ios:compact")
+        let initial = UIPlacementLayout(
+            owner: owner, revision: UIPlacementRevision("rev-1"),
+            baseline: [UIPlacementBucket(scope: globalScope, regionId: header, entries: [
+                UIPlacementEntry(id: files, binding: UIPlacementBinding(hosts: ["ios"]), visibility: .more),
+                UIPlacementEntry(id: newChat, binding: UIPlacementBinding(hosts: ["ios"]), visibility: .pinned),
+            ])]
+        )
+        var afterSingleEdit = initial
+        afterSingleEdit.revision = UIPlacementRevision("rev-2")
+        afterSingleEdit.overrides = [UIPlacementBucket(scope: clientScope, regionId: header, entries: [
+            UIPlacementEntry(id: newChat, visibility: .more),
+        ])]
+
+        @MainActor final class Box {
+            var layout: UIPlacementLayout
+            var recommendation: UIPlacementRecommendation
+            init(layout: UIPlacementLayout, recommendation: UIPlacementRecommendation) {
+                self.layout = layout
+                self.recommendation = recommendation
+            }
+        }
+        let box = Box(layout: initial, recommendation: UIPlacementRecommendation(digest: "rec-digest-v1", baseline: [
+            UIPlacementBucket(scope: globalScope, regionId: header, entries: [
+                UIPlacementEntry(id: files, binding: UIPlacementBinding(hosts: ["ios"]), visibility: .pinned),
+                UIPlacementEntry(id: newChat, binding: UIPlacementBinding(hosts: ["ios"]), visibility: .pinned),
+            ]),
+        ]))
+
+        let reader = UIPlacementReader(scope: .iPhone, region: UIPlacementRegion(id: header, entries: [files, newChat]))
+        let hello = UIPlacementHello(features: [UIPlacementHello.feature, UIPlacementHello.entryPresentationFeature, UIPlacementHello.planFeature],
+                                     owner: owner)
+        await reader.hello(hello, write: { _ in
+            box.layout = afterSingleEdit
+            return try JSON.encoder.encode(UIPlacementReceipt(layout: afterSingleEdit))
+        }, readPlan: { _, _ in
+            let digest = box.layout.revision.rawValue == "rev-1" ? "plan-digest-rev1" : "plan-digest-rev2"
+            let plan = UIPlacementPlan(
+                owner: owner, revision: box.layout.revision, scope: clientScope,
+                source: UIPlacementPlanSource(kind: .recommendation), planDigest: digest,
+                changes: [
+                    UIPlacementPlanChange(key: "rec/files", regionId: header, id: files, leaf: .visibility,
+                                          writeScope: clientScope, current: .init(visibility: .more),
+                                          target: .init(visibility: .pinned), state: .update),
+                ]
+            )
+            return try JSON.encoder.encode(plan)
+        }) {
+            try JSON.encoder.encode(State(layout: box.layout, recommendation: box.recommendation))
+        }?.value
+
+        let initialPlan = try #require(await reader.refreshRecommendationPlan())
+        let ignoredDigest = reader.recommendationDigest
+        #expect(ignoredDigest == "rec-digest-v1")
+        #expect(initialPlan.planDigest == "plan-digest-rev1")
+
+        // User edits an unrelated control: layout.revision and plan.planDigest change, but recommendation.digest stays identical.
+        await reader.edit(.setVisibility(.more), entry: newChat)
+        let planAfterEdit = try #require(await reader.refreshRecommendationPlan())
+        #expect(planAfterEdit.revision == UIPlacementRevision("rev-2"))
+        #expect(planAfterEdit.planDigest == "plan-digest-rev2")
+        #expect(planAfterEdit.planDigest != initialPlan.planDigest)
+        #expect(reader.recommendationDigest == ignoredDigest)
+
+        // When the server ships a new recommendation digest, the ignore key no longer matches.
+        box.recommendation = UIPlacementRecommendation(digest: "rec-digest-v2", baseline: box.recommendation.baseline)
+        reader.recommendationChanged()
+        try await Task.sleep(for: .milliseconds(30))
+        #expect(reader.recommendationDigest == "rec-digest-v2")
+        #expect(reader.recommendationDigest != ignoredDigest)
+    }
+
+    /// Real trimmed server plan snapshots for ios:compact (21 rec / 3 preset), ios:regular (19 rec / 2 preset),
+    /// and macos:regular (2 rec / 2 preset). Every change survives displayable filtering with zero drops while
+    /// unknown future regions, entries, and timeline classes are excluded.
+    @Test func realApplePlanSnippetsKeepExactCountsAfterDisplayableFilter() throws {
+        let iosRegions: [UIPlacementRegion] = [
+            UIPlacementRegion(id: UIPlacementRegionID("core/conversation.header"), entries: [
+                UIPlacementID("core/conversation.new-chat"),
+                UIPlacementID("core/conversation.files"),
+                UIPlacementID("core/conversation.terminal"),
+            ]),
+            UIPlacementRegion(id: UIPlacementRegionID("core/model.agy-accounts"), entries: [
+                UIPlacementID("core/model.agy-manage-accounts"),
+            ]),
+            UIPlacementRegion(id: UIPlacementRegionID("core/message.footer"), entries: [
+                UIPlacementID("core/message.select-messages"),
+            ]),
+            UIPlacementRegion(id: UIPlacementRegionID("core/composer.actions"), entries: [
+                UIPlacementID("core/composer.reference-knowledge"),
+                UIPlacementID("core/composer.reference-todo"),
+                UIPlacementID("core/composer.reference-inbox"),
+                UIPlacementID("core/composer.camera"),
+                UIPlacementID("core/composer.scan-document"),
+                UIPlacementID("module/glasses/photo"),
+                UIPlacementID("core/composer.extension-prompts"),
+                UIPlacementID("module/voice/call"),
+                UIPlacementID("core/composer.pin-conversation-model"),
+            ]),
+            UIPlacementRegion(id: UIPlacementRegionID("core/files.preview-toolbar"), entries: [
+                UIPlacementID("core/files.archive-entry-download"),
+            ]),
+            UIPlacementRegion(id: UIPlacementRegionID("core/navigation.sidebar-conversations"), entries: [
+                UIPlacementID("core/navigation.conversation-row-direction-badge"),
+            ]),
+            UIPlacementRegion(id: UIPlacementRegionID("core/navigation.mobile-tab-bar"), entries: [
+                UIPlacementID("core/navigation.tab-messages"),
+            ]),
+            UIPlacementRegion(id: UIPlacementRegionID("core/inbox.list-toolbar"), entries: [
+                UIPlacementID("core/inbox.selection-actions"),
+            ]),
+            UIPlacementRegion(id: UIPlacementRegionID("core/agents.directory-actions"), entries: [
+                UIPlacementID("core/agents.directory-search"),
+            ]),
+            UIPlacementRegion(id: UIPlacementRegionID("core/agents.row-menu"), entries: [
+                UIPlacementID("core/agents.row-seen"),
+                UIPlacementID("core/agents.row-pin"),
+                UIPlacementID("core/agents.row-rename"),
+                UIPlacementID("core/agents.row-close"),
+            ]),
+        ]
+        let macRegions: [UIPlacementRegion] = [
+            UIPlacementRegion(id: UIPlacementRegionID("core/conversation.header"), entries: [
+                UIPlacementID("core/conversation.terminal"),
+            ]),
+            UIPlacementRegion(id: UIPlacementRegionID("core/navigation.sidebar-conversations"), entries: [
+                UIPlacementID("core/navigation.conversation-row-direction-badge"),
+            ]),
+        ]
+
+        let fixtures: [(json: String, regions: [UIPlacementRegion], expectedCount: Int)] = [
+            (Self.realIOSCompactRecJSON, iosRegions, 21),
+            (Self.realIOSCompactPresetJSON, iosRegions, 3),
+            (Self.realIOSRegularRecJSON, iosRegions, 19),
+            (Self.realIOSRegularPresetJSON, iosRegions, 2),
+            (Self.realMacOSRegularRecJSON, macRegions, 2),
+            (Self.realMacOSRegularPresetJSON, macRegions, 2),
+        ]
+
+        for fixture in fixtures {
+            let raw = try JSON.decoder.decode(UIPlacementPlan.self, from: Data(fixture.json.utf8))
+            #expect(raw.changes.count == fixture.expectedCount)
+            let filtered = raw.filteringDisplayable(regions: fixture.regions)
+            #expect(filtered.changes == raw.changes)
+            #expect(filtered.planDigest == raw.planDigest)
+            #expect(filtered.revision == raw.revision)
+            #expect(filtered.scope == raw.scope)
+            #expect(filtered.source == raw.source)
+        }
+    }
+
+    private static let realIOSCompactRecJSON = #"""
+    {"changes":[{"key":"core/conversation.header::limit","leaf":"limit","region_id":"core/conversation.header","state":"update","target":{"limit":4},"write_scope":"ios:compact"},{"current":{"visibility":"pinned"},"id":"core/model.agy-manage-accounts","key":"core/model.agy-accounts:core/model.agy-manage-accounts:binding","leaf":"binding","region_id":"core/model.agy-accounts","state":"new","target":{"visibility":"hidden"},"write_scope":"ios:compact"},{"current":{"visibility":"more"},"id":"core/message.select-messages","key":"core/message.footer:core/message.select-messages:binding","leaf":"binding","region_id":"core/message.footer","state":"new","target":{"visibility":"hidden"},"write_scope":"ios:compact"},{"current":{"visibility":"more"},"id":"core/composer.reference-knowledge","key":"core/composer.actions:core/composer.reference-knowledge:binding","leaf":"binding","region_id":"core/composer.actions","state":"new","target":{"visibility":"hidden"},"write_scope":"ios:compact"},{"current":{"visibility":"more"},"id":"core/composer.reference-todo","key":"core/composer.actions:core/composer.reference-todo:binding","leaf":"binding","region_id":"core/composer.actions","state":"new","target":{"visibility":"hidden"},"write_scope":"ios:compact"},{"current":{"visibility":"more"},"id":"core/composer.reference-inbox","key":"core/composer.actions:core/composer.reference-inbox:binding","leaf":"binding","region_id":"core/composer.actions","state":"new","target":{"visibility":"hidden"},"write_scope":"ios:compact"},{"current":{"visibility":"more"},"id":"core/composer.camera","key":"core/composer.actions:core/composer.camera:binding","leaf":"binding","region_id":"core/composer.actions","state":"new","target":{"visibility":"hidden"},"write_scope":"ios:compact"},{"current":{"visibility":"more"},"id":"core/composer.scan-document","key":"core/composer.actions:core/composer.scan-document:binding","leaf":"binding","region_id":"core/composer.actions","state":"new","target":{"visibility":"hidden"},"write_scope":"ios:compact"},{"current":{"visibility":"more"},"id":"module/glasses/photo","key":"core/composer.actions:module/glasses/photo:binding","leaf":"binding","region_id":"core/composer.actions","state":"new","target":{"visibility":"hidden"},"write_scope":"ios:compact"},{"current":{"visibility":"more"},"id":"core/composer.extension-prompts","key":"core/composer.actions:core/composer.extension-prompts:binding","leaf":"binding","region_id":"core/composer.actions","state":"new","target":{"visibility":"hidden"},"write_scope":"ios:compact"},{"current":{"visibility":"pinned"},"id":"module/voice/call","key":"core/composer.actions:module/voice/call:binding","leaf":"binding","region_id":"core/composer.actions","state":"new","target":{"visibility":"hidden"},"write_scope":"ios:compact"},{"current":{"visibility":"pinned"},"id":"core/composer.pin-conversation-model","key":"core/composer.actions:core/composer.pin-conversation-model:binding","leaf":"binding","region_id":"core/composer.actions","state":"new","target":{"visibility":"hidden"},"write_scope":"ios:compact"},{"current":{"visibility":"pinned"},"id":"core/files.archive-entry-download","key":"core/files.preview-toolbar:core/files.archive-entry-download:binding","leaf":"binding","region_id":"core/files.preview-toolbar","state":"new","target":{"visibility":"more"},"write_scope":"ios:compact"},{"key":"core/navigation.sidebar-conversations::limit","leaf":"limit","region_id":"core/navigation.sidebar-conversations","state":"update","target":{"limit":5},"write_scope":"ios:compact"},{"key":"core/navigation.mobile-tab-bar::limit","leaf":"limit","region_id":"core/navigation.mobile-tab-bar","state":"update","target":{"limit":4},"write_scope":"ios:compact"},{"current":{"visibility":"more"},"id":"core/inbox.selection-actions","key":"core/inbox.list-toolbar:core/inbox.selection-actions:binding","leaf":"binding","region_id":"core/inbox.list-toolbar","state":"new","target":{"visibility":"pinned"},"write_scope":"ios:compact"},{"current":{"visibility":"pinned"},"id":"core/agents.directory-search","key":"core/agents.directory-actions:core/agents.directory-search:binding","leaf":"binding","region_id":"core/agents.directory-actions","state":"new","target":{"visibility":"hidden"},"write_scope":"ios:compact"},{"current":{"visibility":"pinned"},"id":"core/agents.row-seen","key":"core/agents.row-menu:core/agents.row-seen:binding","leaf":"binding","region_id":"core/agents.row-menu","state":"new","target":{"visibility":"more"},"write_scope":"ios:compact"},{"current":{"visibility":"pinned"},"id":"core/agents.row-pin","key":"core/agents.row-menu:core/agents.row-pin:binding","leaf":"binding","region_id":"core/agents.row-menu","state":"new","target":{"visibility":"more"},"write_scope":"ios:compact"},{"current":{"visibility":"pinned"},"id":"core/agents.row-rename","key":"core/agents.row-menu:core/agents.row-rename:binding","leaf":"binding","region_id":"core/agents.row-menu","state":"new","target":{"visibility":"more"},"write_scope":"ios:compact"},{"current":{"visibility":"pinned"},"id":"core/agents.row-close","key":"core/agents.row-menu:core/agents.row-close:binding","leaf":"binding","region_id":"core/agents.row-menu","state":"new","target":{"visibility":"more"},"write_scope":"ios:compact"}],"owner":{"hub_scope":"home-hub","kind":"hub_public","manager_id":"carrier"},"plan_digest":"751eb44dfe99ab42b7acb2bc4f728040f49c972d6454728846798bcf8571e8b7","revision":"r-empty","scope":"ios:compact","source":{"kind":"recommendation"}}
+    """#
+
+    private static let realIOSCompactPresetJSON = #"""
+    {"changes":[{"key":"core/conversation.header::limit","leaf":"limit","region_id":"core/conversation.header","state":"update","target":{"limit":2},"write_scope":"ios:compact"},{"current":{"visibility":"pinned"},"id":"core/conversation.new-chat","key":"core/conversation.header:core/conversation.new-chat:visibility","leaf":"visibility","region_id":"core/conversation.header","state":"new","target":{"visibility":"more"},"write_scope":"ios:compact"},{"key":"core/navigation.sidebar-conversations::limit","leaf":"limit","region_id":"core/navigation.sidebar-conversations","state":"update","target":{"limit":3},"write_scope":"ios:compact"}],"owner":{"hub_scope":"home-hub","kind":"hub_public","manager_id":"carrier"},"plan_digest":"92dc7d5cd714ff34b7a4f1dee805ea5d1dd45868e6e10dac1eea60889939c9a4","revision":"r-empty","scope":"ios:compact","source":{"kind":"preset","preset_id":"compact_focus"}}
+    """#
+
+    private static let realIOSRegularRecJSON = #"""
+    {"changes":[{"key":"core/conversation.header::limit","leaf":"limit","region_id":"core/conversation.header","state":"update","target":{"limit":4},"write_scope":"ios:regular"},{"current":{"visibility":"pinned"},"id":"core/model.agy-manage-accounts","key":"core/model.agy-accounts:core/model.agy-manage-accounts:binding","leaf":"binding","region_id":"core/model.agy-accounts","state":"new","target":{"visibility":"hidden"},"write_scope":"ios:regular"},{"current":{"visibility":"more"},"id":"core/message.select-messages","key":"core/message.footer:core/message.select-messages:binding","leaf":"binding","region_id":"core/message.footer","state":"new","target":{"visibility":"hidden"},"write_scope":"ios:regular"},{"current":{"visibility":"more"},"id":"core/composer.reference-knowledge","key":"core/composer.actions:core/composer.reference-knowledge:binding","leaf":"binding","region_id":"core/composer.actions","state":"new","target":{"visibility":"hidden"},"write_scope":"ios:regular"},{"current":{"visibility":"more"},"id":"core/composer.reference-todo","key":"core/composer.actions:core/composer.reference-todo:binding","leaf":"binding","region_id":"core/composer.actions","state":"new","target":{"visibility":"hidden"},"write_scope":"ios:regular"},{"current":{"visibility":"more"},"id":"core/composer.reference-inbox","key":"core/composer.actions:core/composer.reference-inbox:binding","leaf":"binding","region_id":"core/composer.actions","state":"new","target":{"visibility":"hidden"},"write_scope":"ios:regular"},{"current":{"visibility":"more"},"id":"core/composer.camera","key":"core/composer.actions:core/composer.camera:binding","leaf":"binding","region_id":"core/composer.actions","state":"new","target":{"visibility":"hidden"},"write_scope":"ios:regular"},{"current":{"visibility":"more"},"id":"core/composer.scan-document","key":"core/composer.actions:core/composer.scan-document:binding","leaf":"binding","region_id":"core/composer.actions","state":"new","target":{"visibility":"hidden"},"write_scope":"ios:regular"},{"current":{"visibility":"more"},"id":"module/glasses/photo","key":"core/composer.actions:module/glasses/photo:binding","leaf":"binding","region_id":"core/composer.actions","state":"new","target":{"visibility":"hidden"},"write_scope":"ios:regular"},{"current":{"visibility":"more"},"id":"core/composer.extension-prompts","key":"core/composer.actions:core/composer.extension-prompts:binding","leaf":"binding","region_id":"core/composer.actions","state":"new","target":{"visibility":"hidden"},"write_scope":"ios:regular"},{"current":{"visibility":"pinned"},"id":"module/voice/call","key":"core/composer.actions:module/voice/call:binding","leaf":"binding","region_id":"core/composer.actions","state":"new","target":{"visibility":"hidden"},"write_scope":"ios:regular"},{"current":{"visibility":"pinned"},"id":"core/composer.pin-conversation-model","key":"core/composer.actions:core/composer.pin-conversation-model:binding","leaf":"binding","region_id":"core/composer.actions","state":"new","target":{"visibility":"hidden"},"write_scope":"ios:regular"},{"current":{"visibility":"pinned"},"id":"core/files.archive-entry-download","key":"core/files.preview-toolbar:core/files.archive-entry-download:binding","leaf":"binding","region_id":"core/files.preview-toolbar","state":"new","target":{"visibility":"more"},"write_scope":"ios:regular"},{"key":"core/navigation.sidebar-conversations::limit","leaf":"limit","region_id":"core/navigation.sidebar-conversations","state":"update","target":{"limit":5},"write_scope":"ios:regular"},{"current":{"visibility":"pinned"},"id":"core/agents.directory-search","key":"core/agents.directory-actions:core/agents.directory-search:binding","leaf":"binding","region_id":"core/agents.directory-actions","state":"new","target":{"visibility":"hidden"},"write_scope":"ios:regular"},{"current":{"visibility":"pinned"},"id":"core/agents.row-seen","key":"core/agents.row-menu:core/agents.row-seen:binding","leaf":"binding","region_id":"core/agents.row-menu","state":"new","target":{"visibility":"more"},"write_scope":"ios:regular"},{"current":{"visibility":"pinned"},"id":"core/agents.row-pin","key":"core/agents.row-menu:core/agents.row-pin:binding","leaf":"binding","region_id":"core/agents.row-menu","state":"new","target":{"visibility":"more"},"write_scope":"ios:regular"},{"current":{"visibility":"pinned"},"id":"core/agents.row-rename","key":"core/agents.row-menu:core/agents.row-rename:binding","leaf":"binding","region_id":"core/agents.row-menu","state":"new","target":{"visibility":"more"},"write_scope":"ios:regular"},{"current":{"visibility":"pinned"},"id":"core/agents.row-close","key":"core/agents.row-menu:core/agents.row-close:binding","leaf":"binding","region_id":"core/agents.row-menu","state":"new","target":{"visibility":"more"},"write_scope":"ios:regular"}],"owner":{"hub_scope":"home-hub","kind":"hub_public","manager_id":"carrier"},"plan_digest":"7b6320d73861f29706751858689697bed51b14d67a5edec283e0df7b204bfc45","revision":"r-empty","scope":"ios:regular","source":{"kind":"recommendation"}}
+    """#
+
+    private static let realIOSRegularPresetJSON = #"""
+    {"changes":[{"key":"core/conversation.header::limit","leaf":"limit","region_id":"core/conversation.header","state":"update","target":{"limit":2},"write_scope":"ios:regular"},{"key":"core/navigation.sidebar-conversations::limit","leaf":"limit","region_id":"core/navigation.sidebar-conversations","state":"update","target":{"limit":3},"write_scope":"ios:regular"}],"owner":{"hub_scope":"home-hub","kind":"hub_public","manager_id":"carrier"},"plan_digest":"c3f9dc686757223fc5d5c2930a320785126cced362495f1062b68b9a41ebe89d","revision":"r-empty","scope":"ios:regular","source":{"kind":"preset","preset_id":"compact_focus"}}
+    """#
+
+    private static let realMacOSRegularRecJSON = #"""
+    {"changes":[{"key":"core/conversation.header::limit","leaf":"limit","region_id":"core/conversation.header","state":"update","target":{"limit":4},"write_scope":"macos:regular"},{"key":"core/navigation.sidebar-conversations::limit","leaf":"limit","region_id":"core/navigation.sidebar-conversations","state":"update","target":{"limit":5},"write_scope":"macos:regular"}],"owner":{"hub_scope":"home-hub","kind":"hub_public","manager_id":"carrier"},"plan_digest":"f9882d8516e21242e81802c0b6e3c3eea539b5ca9d5d97b739eb4e778ddadaae","revision":"r-empty","scope":"macos:regular","source":{"kind":"recommendation"}}
+    """#
+
+    private static let realMacOSRegularPresetJSON = #"""
+    {"changes":[{"key":"core/conversation.header::limit","leaf":"limit","region_id":"core/conversation.header","state":"update","target":{"limit":2},"write_scope":"macos:regular"},{"key":"core/navigation.sidebar-conversations::limit","leaf":"limit","region_id":"core/navigation.sidebar-conversations","state":"update","target":{"limit":3},"write_scope":"macos:regular"}],"owner":{"hub_scope":"home-hub","kind":"hub_public","manager_id":"carrier"},"plan_digest":"e12264f72685a330b13bb0739cda13fa2a4ffbe68cd8a90d4ac6ad8badf0bea1","revision":"r-empty","scope":"macos:regular","source":{"kind":"preset","preset_id":"compact_focus"}}
+    """#
 }

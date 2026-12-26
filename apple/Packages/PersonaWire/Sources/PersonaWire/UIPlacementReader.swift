@@ -206,6 +206,9 @@ public final class UIPlacementReader {
     /// The server-computed recommendation diff plan (`GET /api/v1/navigation/placements/plan?source=recommendation`);
     /// nil on older Hubs without `ui_placements_plan_v1` or before the plan finishes loading.
     public private(set) var recommendationPlan: UIPlacementPlan?
+    /// The current snapshot's `recommendation.digest`, used to key "Ignore This Version" independently of
+    /// `layout.revision` and `plan.planDigest`.
+    public private(set) var recommendationDigest: String = ""
     /// Server-resolved layout buckets for this host, present when negotiated via `?resolved=<host>`.
     public private(set) var resolvedBuckets: [UIPlacementResolvedBucket] = []
     /// Whether the public layout owner advertised `ui_placements_timeline_v2` on the active connection.
@@ -461,7 +464,8 @@ public final class UIPlacementReader {
             guard generation == self.generation, !Task.isCancelled else { return nil }
             return try await Self.decodePlan(data, expectedOwner: document.layout.owner,
                                              expectedRevision: expectedRevision,
-                                             expectedScope: scope, expectedSource: source)
+                                             expectedScope: scope, expectedSource: source,
+                                             regions: regions)
         } catch PlanDecodeError.revisionMismatch {
             guard generation == self.generation, !Task.isCancelled else { return nil }
             await rereadForPlanRevisionMismatch(from: expectedRevision)?.value
@@ -489,7 +493,8 @@ public final class UIPlacementReader {
             guard generation == self.generation, !Task.isCancelled else { return nil }
             let plan = try await Self.decodePlan(data, expectedOwner: document.layout.owner,
                                                  expectedRevision: expectedRevision,
-                                                 expectedScope: scope, expectedSource: source)
+                                                 expectedScope: scope, expectedSource: source,
+                                                 regions: regions)
             guard generation == self.generation, !Task.isCancelled else { return nil }
             if recommendationPlan != plan {
                 recommendationPlan = plan
@@ -544,7 +549,7 @@ public final class UIPlacementReader {
                 if status == .ready { feedback = .conflict }
                 return .conflict
             }
-            plan = suppliedPlan
+            plan = suppliedPlan.filteringDisplayable(regions: regions)
         } else {
             plan = await fetchPresetPlan(presetId)
         }
@@ -849,6 +854,9 @@ public final class UIPlacementReader {
         let timelineBuckets = answer?.document.effectiveTimeline ?? []
         let effectiveTimelineChanged = effectiveTimeline != timelineBuckets
         if effectiveTimelineChanged { effectiveTimeline = timelineBuckets }
+        let nextRecommendationDigest = answer?.document.recommendation.digest ?? ""
+        let recommendationDigestChanged = recommendationDigest != nextRecommendationDigest
+        if recommendationDigestChanged { recommendationDigest = nextRecommendationDigest }
         var planChanged = false
         if !planSupported || answer == nil || recommendationPlan?.revision != answer?.document.layout.revision {
             if recommendationPlan != nil {
@@ -861,7 +869,8 @@ public final class UIPlacementReader {
             projections = value
             onProjectionChanged?()
         }
-        if presetsChanged || undoChanged || planChanged || resolvedChanged || timelineAdoptedChanged || effectiveTimelineChanged {
+        if presetsChanged || undoChanged || planChanged || recommendationDigestChanged || resolvedChanged
+            || timelineAdoptedChanged || effectiveTimelineChanged {
             onEditorChanged?()
         }
         planRefresh?.cancel()
@@ -882,7 +891,8 @@ public final class UIPlacementReader {
     @concurrent private static func decodePlan(_ data: Data, expectedOwner: UIPlacementOwnerRef,
                                                expectedRevision: UIPlacementRevision,
                                                expectedScope: AppleUIPlacementScope,
-                                               expectedSource: UIPlacementPlanSource) async throws -> UIPlacementPlan {
+                                               expectedSource: UIPlacementPlanSource,
+                                               regions: [UIPlacementRegion]) async throws -> UIPlacementPlan {
         let plan = try JSON.decoder.decode(UIPlacementPlan.self, from: data)
         let sourceMatches: Bool
         switch expectedSource.kind {
@@ -903,7 +913,7 @@ public final class UIPlacementReader {
         guard plan.revision == expectedRevision else {
             throw PlanDecodeError.revisionMismatch
         }
-        return plan
+        return plan.filteringDisplayable(regions: regions)
     }
 
     private struct Document: Decodable, Sendable {

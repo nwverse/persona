@@ -308,39 +308,24 @@ struct LayoutRecommendationSheet: View {
         .presentationDragIndicator(.visible)
     }
 
-    @ViewBuilder
     private func row(_ change: UIPlacementPlanChange, selected: Bool, enabled: Bool,
                      key: String, current: Set<String>) -> some View {
         let title = LayoutRecommendationText.title(change)
         let field = LayoutRecommendationText.fieldLabel(change)
         let diff = LayoutRecommendationText.diff(change)
-        let label = LayoutRecommendationChangeLabel(
-            title: title, field: field, diff: diff, selected: selected,
-            customized: !change.defaultSelected)
-        if selected {
-            Button {
-                cancel(change.key, key: key, current: current)
-            } label: {
-                label
-            }
-            .buttonStyle(.plain)
-            .disabled(!enabled)
-            .accessibilityLabel(Text(title))
-            .accessibilityValue(Text(verbatim: diff))
-            .accessibilityAddTraits(.isSelected)
-            .accessibilityIdentifier("layout-recommendation-change-\(change.key)")
-        } else {
-            Button {
-                approve(change.key, key: key, current: current)
-            } label: {
-                label
-            }
-            .buttonStyle(.plain)
-            .disabled(!enabled)
-            .accessibilityLabel(Text(title))
-            .accessibilityValue(Text(verbatim: diff))
-            .accessibilityIdentifier("layout-recommendation-change-\(change.key)")
+        return Button {
+            toggleChangeSelection(change.key, key: key, current: current)
+        } label: {
+            LayoutRecommendationChangeLabel(
+                title: title, field: field, diff: diff, selected: selected,
+                customized: !change.defaultSelected)
         }
+        .buttonStyle(.plain)
+        .disabled(!enabled)
+        .accessibilityLabel(Text(title))
+        .accessibilityValue(Text(verbatim: diff))
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .accessibilityIdentifier("layout-recommendation-change-\(change.key)")
     }
 
     private func timelineRow(_ change: UIPlacementTimelinePlanChange, selected: Bool, enabled: Bool,
@@ -362,16 +347,12 @@ struct LayoutRecommendationSheet: View {
         .accessibilityIdentifier("layout-recommendation-timeline-\(change.key)")
     }
 
-    private func toggleTimelineSelection(_ id: String, key: String, current: Set<String>) {
+    private func toggleChangeSelection(_ id: String, key: String, current: Set<String>) {
         updateSelection(id, selected: !current.contains(id), key: key, current: current)
     }
 
-    private func approve(_ id: String, key: String, current: Set<String>) {
-        updateSelection(id, selected: true, key: key, current: current)
-    }
-
-    private func cancel(_ id: String, key: String, current: Set<String>) {
-        updateSelection(id, selected: false, key: key, current: current)
+    private func toggleTimelineSelection(_ id: String, key: String, current: Set<String>) {
+        updateSelection(id, selected: !current.contains(id), key: key, current: current)
     }
 
     private func updateSelection(_ id: String, selected: Bool, key: String, current: Set<String>) {

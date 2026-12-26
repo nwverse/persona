@@ -19,14 +19,16 @@ struct ConversationLayoutSettingsPage: View {
             Section {
                 if let reader, let editor, reader.planSupported, let plan = reader.recommendationPlan,
                    editor.status == .ready, plan.hasAnyChanges,
-                   ignoredDigest(scope: scope) != plan.planDigest {
+                   reader.recommendationDigest.isEmpty || ignoredDigest(scope: scope) != reader.recommendationDigest {
                     recommendationUpdateRow(plan: plan)
-                    Button {
-                        dismiss(plan.planDigest, scope: scope)
-                    } label: {
-                        Text("Ignore This Version").lineLimit(1)
+                    if !reader.recommendationDigest.isEmpty {
+                        Button {
+                            dismiss(reader.recommendationDigest, scope: scope)
+                        } label: {
+                            Text("Ignore This Version").lineLimit(1)
+                        }
+                        .accessibilityIdentifier("layout-recommendation-ignore")
                     }
-                    .accessibilityIdentifier("layout-recommendation-ignore")
                 }
                 if let reader, let editor, reader.planSupported,
                    editor.status == .ready,
