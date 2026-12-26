@@ -133,8 +133,8 @@ final class PersonalTodosKept {
         return new.id
     }
 
-    /// `manager` answers for the page `opened` and has the module: the ticket to keep its answers with. Nil for a page that is not open any
-    /// more, or was signed out of.
+    /// `manager` is the assistant of the page `opened`, away or not: another one's copy goes. The ticket is what its answers are kept with.
+    /// Nil for a page that is not open any more, or was signed out of.
     func confirm(_ manager: TaskManagerID, for opened: Int) -> Int? {
         guard var now = visit, now.id == opened else { return nil }
         if now.manager != manager || now.isOff { now.ticket = nextID() }
