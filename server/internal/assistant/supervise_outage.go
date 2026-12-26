@@ -378,13 +378,17 @@ func (s *Service) signalOutageAware(ctx context.Context, t Todo, g superviseSign
 		g.At = now
 	}
 	s.restoreSupervisePending(ctx)
-	if turnSignalKind(g) && s.turnSignalled(g) {
-		b := &s.supervise
-		b.mu.Lock()
-		b.init()
-		b.sent[g.id()] = g.Key
-		b.mu.Unlock()
-		return
+	if turnSignalKind(g) {
+		if told, held := s.turnSignalled(g); told {
+			b := &s.supervise
+			b.mu.Lock()
+			b.init()
+			b.sent[g.id()] = g.Key
+			b.mu.Unlock()
+			return
+		} else if held {
+			return // still owed: told once the ledger has it
+		}
 	}
 	meta := &superviseOutage{
 		Provider:     outage.Provider,

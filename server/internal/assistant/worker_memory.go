@@ -13,7 +13,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistant/turnread"
-	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
@@ -120,25 +119,11 @@ func workerEvidenceLinks(evidence []string) []string {
 	return links
 }
 
-func workerReportArguments(it proto.Item) json.RawMessage {
-	if it.Kind != proto.KindToolUse {
-		return nil
-	}
-	name, args := compat.MCPToolIdentity(it.ToolName), it.ToolInput
-	if inner, innerArgs, ok := compat.FoldInnerCall(it.ToolName, args); ok {
-		name, args = inner, innerArgs
-	}
-	if name == "report_to_supervisor" {
-		return args
-	}
-	return nil
-}
-
 func workerReportEvidenceLinks(it proto.Item) []string {
 	var report struct {
 		Evidence []string `json:"evidence"`
 	}
-	if json.Unmarshal(workerReportArguments(it), &report) != nil {
+	if json.Unmarshal(turnread.SupervisorReport(it), &report) != nil {
 		return nil
 	}
 	return workerEvidenceLinks(workerNormalizedEvidence(report.Evidence))
@@ -149,7 +134,7 @@ func workerReportText(it proto.Item) string {
 		Kind string `json:"kind"`
 		Text string `json:"text"`
 	}
-	if json.Unmarshal(workerReportArguments(it), &report) != nil || report.Kind != upReportDone {
+	if json.Unmarshal(turnread.SupervisorReport(it), &report) != nil || report.Kind != upReportDone {
 		return ""
 	}
 	return strings.TrimSpace(report.Text)
@@ -181,7 +166,7 @@ func workerOutcomeCandidate(items []proto.Item, index int) bool {
 	var report struct {
 		Kind string `json:"kind"`
 	}
-	if json.Unmarshal(workerReportArguments(it), &report) != nil || report.Kind != upReportDone {
+	if json.Unmarshal(turnread.SupervisorReport(it), &report) != nil || report.Kind != upReportDone {
 		return false
 	}
 	for _, result := range items[index+1:] {
@@ -790,7 +775,7 @@ func workerReportIndex(items []proto.Item, text string, at time.Time, evidence .
 			Text     string   `json:"text"`
 			Evidence []string `json:"evidence"`
 		}
-		if json.Unmarshal(workerReportArguments(it), &report) != nil || report.Kind != upReportDone {
+		if json.Unmarshal(turnread.SupervisorReport(it), &report) != nil || report.Kind != upReportDone {
 			continue
 		}
 		if text != "" && clip(strings.TrimSpace(report.Text), 2000) != text {

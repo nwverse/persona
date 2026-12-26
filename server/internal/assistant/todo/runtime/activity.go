@@ -197,3 +197,18 @@ func AgentsListCardLine(delegating bool, text string) string {
 	}
 	return "    等你：" + text + "\n" // i18n-ignore: agents_list output for the model
 }
+
+// ShownState is a session's state as the apps read it (the web's stateOf).
+func ShownState(s proto.Session) string {
+	switch {
+	case s.State != "":
+		return s.State
+	case s.Status == proto.StatusOffline:
+		return "offline"
+	case s.Status == proto.StatusWorking:
+		return proto.StateWorking
+	case s.Status == proto.StatusBlocked || s.PendingInteractions > 0:
+		return proto.StateNeedsYou
+	}
+	return proto.StateIdle
+}
