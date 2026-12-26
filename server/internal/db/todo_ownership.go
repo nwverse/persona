@@ -25,6 +25,7 @@ import (
 //   - generated views, freshness signals, reconcile proposals and closed matter contracts, which the split drops
 //   - an empty supervision, repository set or repository link receipt
 //   - lifecycle, close_reason, state_legacy_basis and direction_stored, which every to-do gets
+//   - logs of a past dispatch, which outlive the Agent a to-do had, and notes that only mention it
 const todoOwnershipSQL = `WITH evidence(todo_id, rank, reason) AS (
 	SELECT t.id, field.rank, field.reason
 	FROM todos t CROSS JOIN LATERAL (VALUES
@@ -92,6 +93,13 @@ const todoOwnershipSQL = `WITH evidence(todo_id, rank, reason) AS (
 	UNION SELECT todo_id, 51, 'watch' FROM park_watches
 	UNION SELECT todo_id, 52, 'condition' FROM todo_conditions
 	UNION SELECT todo_id, 53, 'open_contract' FROM matter_contracts WHERE invariant_state <> 'closed'
+
+	-- These have no foreign key. The manager keeps acting on the to-do through each of them.
+	UNION SELECT todo_id, 54, 'role_pipeline' FROM todo_role_pipelines
+	UNION SELECT todo_id, 55, 'supervised_job' FROM supervised_jobs
+	UNION SELECT todo_id, 56, 'dispatch_wait' FROM dispatch_wait_records
+	UNION SELECT root_todo_id, 57, 'workflow_budget' FROM workflow_budgets
+	UNION SELECT parent_todo_id, 58, 'checkpoint_fork' FROM checkpoint_forks
 ), judged AS (
 	SELECT t.id, COALESCE(t.item_type, '') AS item_type, e.rank, COALESCE(e.reasons, '{}') AS reasons,
 		CASE

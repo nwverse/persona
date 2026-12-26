@@ -7,8 +7,9 @@ import (
 	"testing"
 )
 
-// A table that references todos, or a todos column, added later must be judged by todoOwnershipSQL or named here as
-// something a personal to-do has too. Otherwise the storage split would drop it without a word.
+// A table that references todos, by a foreign key or only by a column's name, or a todos column, added later must be
+// judged by todoOwnershipSQL or named here with why it is no evidence. Otherwise the storage split would drop it, or
+// leave it pointing at a personal to-do, without a word.
 func TestTodoOwnershipCoversTheSchema(t *testing.T) {
 	personalTables := strings.Fields(`pt_items pt_handoff_receipts todo_imports todo_images todo_category_assignments
 		todo_visuals todo_freshness_signals todo_reconcile_proposals`)
@@ -20,20 +21,35 @@ func TestTodoOwnershipCoversTheSchema(t *testing.T) {
 	derivedColumns := strings.Fields(`direction_stored lifecycle close_reason state_legacy_basis
 		waiting_on execution_ask_id execution_wait_actor execution_can_wait execution_wait_source execution_wait_ref execution_wake execution_wake_at`)
 
+	// These name a to-do without a foreign key and drive no execution of it: logs, records kept beside one that is judged
+	// (dispatch_wait_wake_outbox, project_todo_*), and notes of the conversation or workspace that mention it.
+	mentions := strings.Fields(`agent_placements assistant_custody interactions model_routing supervision_triage todo_instance_events
+		dispatch_wait_wake_outbox project_todo_adopt_evidence project_todo_followups project_todo_mappings project_todo_projections
+		assistant_conversation_topics overview_outline_nodes task_workspace_tasks task_workspace_utterances todo_source_keys`)
+
 	d := TodoInventoryReader(t, "")
-	var tables, columns []string
+	var tables, columns, named []string
 	if err := d.QueryRow(t.Context(), `SELECT
 		ARRAY(SELECT DISTINCT conrelid::regclass::text FROM pg_constraint WHERE contype = 'f' AND confrelid = 'todos'::regclass),
-		ARRAY(SELECT attname::text FROM pg_attribute WHERE attrelid = 'todos'::regclass AND attnum > 0 AND NOT attisdropped)`).Scan(&tables, &columns); err != nil {
+		ARRAY(SELECT attname::text FROM pg_attribute WHERE attrelid = 'todos'::regclass AND attnum > 0 AND NOT attisdropped),
+		ARRAY(SELECT DISTINCT c.relname::text FROM pg_class c JOIN pg_attribute a ON a.attrelid = c.oid
+			WHERE c.relnamespace = current_schema()::regnamespace AND c.relkind IN ('r','p') AND a.attname ~ '(^|_)todo_id$|^task_id$'
+			AND NOT EXISTS (SELECT FROM pg_constraint WHERE contype = 'f' AND conrelid = c.oid AND confrelid = 'todos'::regclass))`).
+		Scan(&tables, &columns, &named); err != nil {
 		t.Fatal(err)
 	}
-	if len(tables) == 0 || len(columns) == 0 {
+	if len(tables) == 0 || len(columns) == 0 || len(named) == 0 {
 		t.Fatal("the schema has no to-dos")
 	}
 	judged := func(pattern string) bool { return regexp.MustCompile(pattern).MatchString(todoOwnershipSQL) }
 	for _, table := range tables {
 		if judged(`(FROM|JOIN) `+table+`\b`) == slices.Contains(personalTables, table) && table != "todo_appointments" {
 			t.Errorf("%s must be either ownership evidence or a table personal to-dos have", table)
+		}
+	}
+	for _, table := range named {
+		if judged(`(FROM|JOIN) `+table+`\b`) == slices.Contains(mentions, table) {
+			t.Errorf("%s names a to-do without a foreign key: judge it as ownership evidence or list it as a mention", table)
 		}
 	}
 	for _, column := range columns {

@@ -88,6 +88,12 @@ var extendedOwnership = []ownershipCase{
 	{rows: `INSERT INTO park_watches (todo_id, park_at, machine, command, condition, until_at, next_at) VALUES ('{id}', 'epoch', 'box', 'true', '{}', '1970-01-02', 'epoch')`, evidence: "watch"},
 	{rows: `INSERT INTO todo_conditions (todo_id, condition, checked_at) VALUES ('{id}', '{"kind":"machine_disk"}', 'epoch')`, evidence: "condition"},
 	{rows: `INSERT INTO matter_contracts (todo_id) VALUES ('{id}') ON CONFLICT DO NOTHING`, evidence: "open_contract"},
+	{rows: `INSERT INTO todo_role_pipelines (todo_id, pipeline, updated_at) VALUES ('{id}', '{}', 'epoch')`, evidence: "role_pipeline"},
+	{rows: `INSERT INTO supervised_jobs (id, supervisor_id, todo_id, title, probe_kind, probe_target, dedup_key) VALUES ('{id}', 'main', '{id}', 'Job', 'builtin', 't', '{id}')`, evidence: "supervised_job"},
+	{rows: `INSERT INTO dispatch_wait_records (key, wait_id, todo_id, deadline, registered_at, updated_at, body) VALUES ('{id}', '{id}', '{id}', 'epoch', 'epoch', 'epoch', '{}')`, evidence: "dispatch_wait"},
+	{rows: `INSERT INTO workflow_budgets (workflow_id, root_todo_id, scope_kind) VALUES ('todo:{id}', '{id}', 'todo_tree')`, evidence: "workflow_budget"},
+	{rows: `INSERT INTO checkpoint_forks (id, machine_id, source_session_id, source_turn, candidate_session_id, state, parent_todo_id, record, updated_at)
+		VALUES ('{id}', 'box', '{id}', 1, '{id}/fork', 'active', '{id}', '{}', 'epoch')`, evidence: "checkpoint_fork"},
 	{rows: setTodo(`start_error = 'offline'`), evidence: "start_error"},
 	{rows: setTodo(`execution_state = 'queued'`), evidence: "execution_state"},
 	{rows: setTodo(`run_epoch = 1`), evidence: "execution_state"},
@@ -121,6 +127,11 @@ var personalOwnership = []ownershipCase{
 	{rows: `INSERT INTO todos (id, title) VALUES ('{id}/was', 'Was blocked');
 		INSERT INTO todo_blockers (id, todo_id, kind, target_ref, state) VALUES ('{id}/was', '{id}/was', 'todo_done', '{id}', 'cancelled')`},
 	{rows: setTodo(`item_type = 'personal', due_at = 'epoch'`) + `;` + ownershipDue},
+	// Logs of a past dispatch: an Agent taken off a to-do leaves these, and the to-do is personal again today.
+	{rows: `INSERT INTO agent_placements (id, task_id, machine, session_id, started_at, decision) VALUES ('{id}', '{id}', 'box', 's', 'epoch', '{}');
+		INSERT INTO model_routing (at, todo_id, profile_id, active, tier, candidate, of, launcher, reason) VALUES ('epoch', '{id}', 'p', true, 't', 0, 1, 'l', 'r');
+		INSERT INTO supervision_triage (id, todo_id, recipient, signal, signal_key, title, detail, decision, reason, at)
+			VALUES ('{id}', '{id}', 'main', 's', '{id}', 't', 'd', 'defer', 'r', 'epoch')`},
 }
 
 // specialOwnership are the system's own rows and the contradictions that block a split.
