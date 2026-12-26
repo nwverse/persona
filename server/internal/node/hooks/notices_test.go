@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
 	"path/filepath"
 	"slices"
 	"testing"
@@ -258,8 +259,12 @@ func TestNoticeThatCannotBeKept(t *testing.T) {
 	l := &runLink{start: time.Now(), run: noticeRun{lost: 0, resumed: never, ended: never}, done: make(chan struct{})}
 	defer close(l.done)
 	stopped := make(chan struct{})
+	folder := filepath.Join(t.TempDir(), "a-file")
+	if err := os.WriteFile(folder, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	var o Observer
-	rep := o.Notify(t.Context(), l, OpenSpool(filepath.Join(t.TempDir(), "no", "such", "folder", SpoolFile)),
+	rep := o.Notify(t.Context(), l, OpenSpool(filepath.Join(folder, SpoolFile)),
 		nodeclient.Request{Kind: "notify", Input: json.RawMessage(`{"title":"x"}`)},
 		func(ctx context.Context, _ nodeclient.Request, _ string) (nodeclient.NotifyReply, error) {
 			<-ctx.Done()
