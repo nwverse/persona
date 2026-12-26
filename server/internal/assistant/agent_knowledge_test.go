@@ -67,12 +67,7 @@ func TestDispatchedAgentKnowledge(t *testing.T) {
 		return call(t, "mac", "worker", assistantwire.KBAgentRead, map[string]string{"path": path})
 	}
 
-	for _, name := range []string{assistantwire.KBAgentSearch, assistantwire.KBAgentRead, "kb_search", "kb_get", "kb_list", "kb_update"} {
-		listed := slices.Contains(platformtest.ToolNames(t, ctx, s.NodeRequest, "mac", "worker", false), name)
-		if listed != slices.Contains(agentKnowledgeToolNames, name) {
-			t.Errorf("unexpected discovery result for %s: %v", name, listed)
-		}
-	}
+	kbtoolstest.AssertWorkerTools(t, platformtest.ToolNames(t, ctx, s.NodeRequest, "mac", "worker", false), agentKnowledgeToolNames)
 
 	t.Run("disabled memory preserves tool discovery and arguments", func(t *testing.T) {
 		base := localizedMCPTools(toolsNamed([]string{assistantwire.KBAgentSearch}), s.toolLanguage(ctx))[0]
@@ -132,29 +127,27 @@ func TestDispatchedAgentKnowledge(t *testing.T) {
 		}
 		setSettings(t, s, func(v *Settings) { v.MachineID = "mac"; v.AgentMemorySearch = new(true) })
 		write(t, "projects/example/meta.json", `{"slug":"example"}`)
-		s.todos.mu.Lock()
-		s.todos.todos[task.ID].Project = "example"
-		s.todos.mu.Unlock()
 		s.noteConversationSpaces(ctx, []db.ConversationSpace{{MachineID: "mac", SessionID: task.Origin}})
 		for _, tc := range []struct {
-			origin, space                 string
+			origin, space, project        string
 			visitor, guest, closed, allow bool
 		}{
 			{}, {origin: OriginInbox}, {origin: OriginMeeting}, {origin: OriginLarkAgent}, {origin: OriginExtension},
-			{origin: OriginUser, visitor: true}, {origin: OriginUser, guest: true}, {origin: OriginUser, space: "other"}, {origin: OriginUser, allow: true}, {origin: OriginUser, closed: true},
+			{origin: OriginUser, visitor: true}, {origin: OriginUser, guest: true}, {origin: OriginUser, space: "other"}, {origin: OriginUser, project: "example", allow: true}, {origin: OriginUser, allow: true}, {origin: OriginUser, closed: true},
 		} {
 			s.origins.mu.Lock()
 			s.origins.m["worker"] = &convOrigin{Visitor: tc.guest, MachineID: "mac", Origin: OriginUser}
 			s.origins.m[task.Origin] = &convOrigin{Origin: tc.origin, MachineID: "mac", Visitor: tc.visitor}
 			s.origins.mu.Unlock()
 			devs.setSessions("mac", []proto.Session{{SessionID: "worker", Space: tc.space, Cwd: "/code"}, {SessionID: task.Origin, Assistant: true, Cwd: "/assistant"}})
+			s.todos.mu.Lock()
+			s.todos.todos[task.ID].Project = tc.project
 			if tc.closed {
-				s.todos.mu.Lock()
 				s.todos.todos[task.ID].DoneAt = new(time.Now())
-				s.todos.mu.Unlock()
 			}
+			s.todos.mu.Unlock()
 			if tc.allow {
-				opening, _ := s.handOffMemoryContext(ctx, PlanTask{OwnerStarted: true, Title: query, Origin: task.Origin, TodoID: task.ID, Project: "example"}, "mac")
+				opening := s.renderMemoryEntries(ctx, s.handOffMemory(ctx, PlanTask{OwnerStarted: true, Title: query, Origin: task.Origin, TodoID: task.ID, Project: tc.project}, "mac"))
 				if !strings.Contains(opening, "Shared synthesis") || strings.Contains(opening, "Private synthesis") {
 					t.Fatal("unexpected opening", opening)
 				}
@@ -165,4 +158,37 @@ func TestDispatchedAgentKnowledge(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestHandoffRevokedBeforeNodeStart(t *testing.T) {
+	for _, revoke := range []bool{false, true} {
+		ctx := t.Context()
+		s, f := defaultsHub(t)
+		f.mu.Lock()
+		f.hello.KB = &assistantwire.KBSettings{}
+		f.hello.Assistant.MachineID = "box"
+		f.hello.Assistant.Machines = []string{"box"}
+		f.mu.Unlock()
+		s.knowledge = newKnowledge(s, &knowledge.Options{Dir: t.TempDir()})
+		t.Cleanup(s.knowledge.End)
+		reader := &kbtoolstest.WorkerReader{}
+		s.ext = reader
+		setSettings(t, s, func(v *Settings) { v.MachineID = "box"; v.Main = "owner"; v.AgentMemorySearch = new(true) })
+		s.noteConversationSpaces(ctx, []db.ConversationSpace{{MachineID: "box", SessionID: "owner"}})
+		reader.Load(t, ctx, s.knowledge, s.toolKB)
+		f.answerNodeLoopback(DeviceSessionsList, func(_ string, _ json.RawMessage) (any, error) {
+			if revoke && reader.Read.Load() {
+				setSettings(t, s, func(v *Settings) { v.AgentMemorySearch = new(false) })
+			}
+			return map[string]any{"sessions": []proto.Session{{SessionID: "owner", Assistant: true}}}, nil
+		})
+		task := PlanTask{Title: "synthesis", Prompt: "prepare delivery", Cwd: "/Users/me/code", Machine: "box", Launcher: "claude", Origin: "owner", OwnerStarted: true}
+		if _, _, err := s.startTaskAgent(ctx, &task, false); err != nil {
+			t.Fatal(err)
+		}
+		got := startsOf(f)[0]["prompt"].(string)
+		if !reader.Read.Load() || s.workerMemoryEnabled(ctx) == revoke || strings.Contains(got, "Shared synthesis") == revoke || !strings.Contains(got, task.Prompt) {
+			t.Fatalf("revoke=%t read=%t enabled=%t shared=%t", revoke, reader.Read.Load(), s.workerMemoryEnabled(ctx), strings.Contains(got, "Shared synthesis"))
+		}
+	}
 }

@@ -57,7 +57,7 @@ func (s *Service) agentMemorySearch(machine, session string) knowledge.MemorySea
 		t, linked := s.taskOf(ctx, s.canonical(machine), session)
 		worker, known := s.originOf(ctx, session)
 		if !linked || !known || worker != nil && worker.Visitor ||
-			t.CancelledAt != nil || t.AgentAborted(s.canonical(machine), session) || t.InboxItem != "" {
+			t.DoneAt != nil || t.CancelledAt != nil || t.AgentAborted(s.canonical(machine), session) || t.InboxItem != "" {
 			return "", ""
 		}
 		origin, known := s.originOf(ctx, t.Origin)

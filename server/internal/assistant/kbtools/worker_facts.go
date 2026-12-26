@@ -52,18 +52,18 @@ func (c *Component) WorkerSearch(store any, authorize func(context.Context) (str
 			return nil, "", false
 		}
 		e, err := c.host.Knowledge(ctx)
-		if err != nil || e == nil || e.Store == nil || !workerProject(e, project) || !reserveWorkerSearch(ctx, store, task) {
+		if err != nil || e == nil || e.Store == nil || project != "" && !workerProject(e, project) || !reserveWorkerSearch(ctx, store, task) {
 			return nil, "", false
 		}
 		var ids []proto.AssistantEntryID
 		defer func() {
 			logf("worker memory at=%s task=%q ids=%q elapsed=%s", start.UTC().Format(time.RFC3339Nano), task, ids, time.Since(start))
 		}()
-		rows, status, limited := c.workerFacts(ctx, e, strings.TrimSpace(query))
+		rows, status, limited := c.workerFacts(ctx, e, strings.TrimSpace(query), project == "")
 		if ctx.Err() != nil {
 			return nil, "unavailable", false
 		}
-		if id, p := authorize(ctx); id != task || p != project || !workerProject(e, p) || ctx.Err() != nil {
+		if id, p := authorize(ctx); id != task || p != project || p != "" && !workerProject(e, p) || ctx.Err() != nil {
 			return nil, "", false
 		}
 		for _, row := range rows {
@@ -93,7 +93,15 @@ func workerSource(e *kb.Engine, ref string) bool {
 		return false
 	}
 	doc, found, err := e.Store.ItemStrict(kind, id)
-	return err == nil && found && doc.ID == id && kb.SharedRemember(doc)
+	if err != nil || !found || doc.ID != id || !kb.MatchesRememberSource(doc, ref) {
+		return false
+	}
+	for _, slug := range doc.Projects {
+		if !workerProject(e, slug) {
+			return false
+		}
+	}
+	return true
 }
 
 func (c *Component) sharedFacts(ctx context.Context, e *kb.Engine, query, project string) ([]memoryapp.Entry, bool) {
@@ -119,7 +127,7 @@ func (c *Component) sharedFacts(ctx context.Context, e *kb.Engine, query, projec
 	return allowed, ctx.Err() == nil
 }
 
-func (c *Component) workerFacts(ctx context.Context, e *kb.Engine, query string) ([]assistantwire.KBAgentMatch, string, bool) {
+func (c *Component) workerFacts(ctx context.Context, e *kb.Engine, query string, global bool) ([]assistantwire.KBAgentMatch, string, bool) {
 	entries, ok := c.sharedFacts(ctx, e, query, "")
 	if !ok {
 		return nil, "unavailable", false
@@ -130,6 +138,9 @@ func (c *Component) workerFacts(ctx context.Context, e *kb.Engine, query string)
 	limited := false
 	remaining := memoryapp.WorkerBytes - 1
 	for _, entry := range entries {
+		if global && !(memoryapp.Scene{}).ForTask().Includes(entry) {
+			continue
+		}
 		if ctx.Err() != nil {
 			return nil, "unavailable", false
 		}
@@ -157,18 +168,55 @@ func (c *Component) workerFacts(ctx context.Context, e *kb.Engine, query string)
 // HandoffFacts runs before a worker session exists. The dispatch host owns
 // the task grant and rechecks it after the bounded read.
 func (c *Component) HandoffFacts(ctx context.Context, query, project, lang string, authorize func(context.Context) bool) []proto.AssistantEntry {
+	rows, _ := c.PrepareHandoff(ctx, query, project, lang, authorize)
+	return rows
+}
+
+// PrepareHandoff keeps the live grant separate from the bounded provider read.
+// Every launch attempt validates the selected sources without querying the
+// provider again or relying on the already expired read context.
+func (c *Component) PrepareHandoff(ctx context.Context, query, project, lang string, authorize func(context.Context) bool) ([]proto.AssistantEntry, func(context.Context) bool) {
 	ctx, cancel := context.WithTimeout(ctx, memoryapp.HandoffReadTimeout)
 	defer cancel()
 	if !memoryQueryAllowed(query) || c.host.OutwardReader(ctx) || !authorize(ctx) {
-		return nil
+		return nil, nil
 	}
 	e, err := c.host.Knowledge(ctx)
 	if err != nil || e == nil || e.Store == nil || project != "" && !workerProject(e, project) {
-		return nil
+		return nil, nil
+	}
+	source, versioned := c.memorySource.(interface{ MemorySourcesGeneration() uint64 })
+	var generation uint64
+	if versioned {
+		generation = source.MemorySourcesGeneration()
 	}
 	facts, ok := c.sharedFacts(ctx, e, query, project)
 	if !ok || !authorize(ctx) || project != "" && !workerProject(e, project) || ctx.Err() != nil {
-		return nil
+		return nil, nil
 	}
-	return memoryapp.SharedOpening(facts, lang)
+	rows := memoryapp.SharedOpening(facts, lang)
+	if len(rows) == 0 {
+		return nil, nil
+	}
+	selected := make(map[proto.AssistantEntryID]bool, len(rows))
+	for _, row := range rows {
+		selected[row.ID] = true
+	}
+	var refs []string
+	for _, fact := range facts {
+		if selected[fact.Assistant(lang).ID] {
+			fact.AllSources(func(ref string) bool { refs = append(refs, ref); return true })
+		}
+	}
+	return rows, func(send context.Context) bool {
+		if send.Err() != nil || c.host.OutwardReader(send) || !authorize(send) || project != "" && !workerProject(e, project) {
+			return false
+		}
+		for _, ref := range refs {
+			if !workerSource(e, ref) {
+				return false
+			}
+		}
+		return send.Err() == nil && (!versioned || source.MemorySourcesGeneration() == generation)
+	}
 }

@@ -13,14 +13,26 @@ import (
 // separate channel from fact details. The pure decisions live here so the
 // assistant root only wires the sources and settings.
 
+func handoffTextKey(text string) string {
+	return strings.ToLower(strings.Join(strings.Fields(text), " "))
+}
+
 // RenderEntries is the dispatched-task memory block in the answer language.
+// Deduplicate across channels here so the delivery journal and task brief
+// still receive every distinct source ID from MergeHandoff.
 // It never prints entry ids; each body is trimmed and its newlines indented
 // inside the context block.
 func RenderEntries(entries []proto.AssistantEntry, language string) string {
 	d := prompts.MemoryEntries{Language: language}
-	for i, e := range entries {
+	seen := make(map[string]bool, len(entries))
+	for _, e := range entries {
+		key := handoffTextKey(e.Text)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
 		text := strings.ReplaceAll(strings.TrimSpace(prompts.ContextBody(e.Text)), "\n", "\n      ")
-		d.Entries = append(d.Entries, prompts.MemoryEntry{N: i + 1, Text: text})
+		d.Entries = append(d.Entries, prompts.MemoryEntry{N: len(d.Entries) + 1, Text: text})
 	}
 	return prompts.RenderMemoryEntries(d)
 }
@@ -155,7 +167,7 @@ func SharedOpening(entries []Entry, lang string) []proto.AssistantEntry {
 	seen := map[string]bool{}
 	for _, e := range entries {
 		row := e.Assistant(lang)
-		key := strings.ToLower(strings.Join(strings.Fields(row.Text), " "))
+		key := handoffTextKey(row.Text)
 		if seen[key] || len(RenderEntries(append(out, row), lang)) > HandoffFactMax {
 			continue
 		}

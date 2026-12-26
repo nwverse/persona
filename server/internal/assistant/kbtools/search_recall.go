@@ -272,7 +272,7 @@ func searchSourceNotSensitive(e *kb.Engine, ref string) bool {
 	if kind, id, ok := retainedSourceEntity(ref); ok {
 		if kind == kb.KindDoc && !strings.HasPrefix(ref, "entity:") {
 			doc, found, err := e.Store.ItemStrict(kind, id)
-			return err == nil && found && !e.ArchiveHidden(kind, id) && kb.IsUserRemember(doc) && (kb.RememberSource(doc) == ref || workerSource(e, ref)) && len(doc.SensitiveCategories) == 0 && !kb.DocSensitive(kb.SensitivityOfItem(doc))
+			return err == nil && found && !e.ArchiveHidden(kind, id) && doc.ID == id && kb.MatchesRememberSource(doc, ref) && len(doc.SensitiveCategories) == 0 && !kb.DocSensitive(kb.SensitivityOfItem(doc))
 		}
 		return searchEntityVisible(e, kind, id)
 	}

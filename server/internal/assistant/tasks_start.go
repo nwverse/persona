@@ -1368,7 +1368,11 @@ func (s *Service) activateDeferredTaskStart(ctx context.Context, t *PlanTask, mi
 	if len(d.images) > 0 {
 		params["images"] = d.images
 	}
-	return s.call(ctx, mid, DeviceSessionSend, params, nil)
+	if err := s.call(d.carried.dispatch.Bind(ctx), mid, DeviceSessionSend, params, nil); err != nil {
+		return err
+	}
+	s.noteHandOffMemory(ctx, t.Supervisor, t.TodoID, d.carried)
+	return nil
 }
 
 // closeDeferredTaskStart discards a newly created ACP session that provably never got its first prompt. It stops only

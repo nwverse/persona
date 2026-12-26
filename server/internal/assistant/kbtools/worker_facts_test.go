@@ -21,6 +21,7 @@ import (
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/kb/kbrel"
 	"github.com/nwverse/persona/server/internal/kbwire"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func TestWorkerFacts(t *testing.T) {
@@ -85,7 +86,7 @@ func TestWorkerFacts(t *testing.T) {
 	h.outward = true
 	denied(query)
 	h.outward = false
-	for _, project = range []string{"", "missing", "restricted", "../example"} {
+	for _, project = range []string{"missing", "restricted", "../example"} {
 		denied(query)
 	}
 	project = "example"
@@ -277,7 +278,7 @@ func TestHandoffSharedGrantAndRevocation(t *testing.T) {
 		t.Fatal("query leaked")
 	}
 	got := run("deliver")
-	if len(got) > 1536 || strings.Count(got, "result") != 3 || strings.Contains(got, "result 0") || !strings.Contains(got, "result 3") {
+	if len(got) > 1536 || strings.Count(got, "result") != 3 || strings.Contains(got, "result 0") || !strings.Contains(got, "result 3") || strings.Contains(got, "result 2") {
 		t.Fatal(got)
 	}
 	revoke = true
@@ -422,4 +423,155 @@ func TestSlowHandoffSkipsMemory(t *testing.T) {
 	if elapsed := time.Since(start); len(rows) != 0 || elapsed < 300*time.Millisecond || elapsed > time.Second {
 		t.Fatal(elapsed, rows)
 	}
+}
+
+func TestGroupScopeRecheckedAfterRead(t *testing.T) {
+	for _, change := range []string{"stable", "removed", "error"} {
+		t.Run(change, func(t *testing.T) {
+			scope := assistantwire.FeishuGroupKBScope{Enabled: true, Projects: []string{"alpha", "beta"}}
+			fetch := func(_ context.Context, _ string, out *assistantwire.FeishuGroupKBScope) error {
+				*out = scope
+				if !scope.Enabled {
+					return context.Canceled
+				}
+				return nil
+			}
+			read := func(ctx context.Context, _ string, _ json.RawMessage) (string, error) {
+				if _, ok := ScopeOf(ctx); !ok {
+					t.Fatal("unscoped")
+				}
+				switch change {
+				case "removed":
+					scope.Projects = scope.Projects[1:]
+				case "error":
+					scope.Enabled = false
+				}
+				return "lexical-alpha semantic-alpha", nil
+			}
+			got := RunGroupGuestTool(t.Context(), "group/guest", "kb_search", nil, fetch, requestrole.WithOutward, read, "", nil)
+			if got.IsError != (change != "stable") || strings.Contains(got.Content[0].Text, "alpha") != (change == "stable") {
+				t.Fatal(got)
+			}
+		})
+	}
+}
+
+func TestSharedRevisionAndGlobalWorker(t *testing.T) {
+	h := newHost(t)
+	write := platformtest.ArchiveWriter(h.e.Store.Dir)
+	write(t, "projects/restricted/meta.json", `{"slug":"restricted","sensitive_categories":["health"]}`)
+	if _, err := h.e.PutUserDoc(kb.DocWrite{ID: retainedRememberID, Title: "Example", Body: "first", Tags: []string{kb.RememberTag, kb.WorkerShareTag}}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	doc, _ := h.e.Store.Item(kb.KindDoc, retainedRememberID)
+	save := func() {
+		if err := h.e.Store.PutItem(doc); err != nil {
+			t.Fatal(err)
+		}
+	}
+	old := kb.RememberSource(doc)
+	doc.Content = "second"
+	save()
+	current, legacy := kb.RememberSource(doc), "shared:"+doc.ID
+	check := func(ref string, want bool) {
+		t.Helper()
+		if workerSource(h.e, ref) != want || searchSourceNotSensitive(h.e, ref) != want {
+			t.Errorf("unexpected source decision %s want %t", ref, want)
+		}
+	}
+	check(legacy, true)
+	check(current, true)
+	check(old, false)
+	reader := semanticReadFunc(func(_ wire.MemoryEntriesParams, private bool) []wire.MemoryEntriesResult {
+		if private {
+			t.Fatal("private request")
+		}
+		return []wire.MemoryEntriesResult{{Tagged: true, Entries: []wire.MemoryEntry{
+			{ID: "open", Text: "delivery rule", Layer: "fact", Status: "active", SourceRef: current},
+			{ID: "scoped", Text: "restricted rule", Layer: "fact", Status: "active", SourceRef: current, Subjects: []string{"scope:project:restricted"}},
+			{ID: "private", Text: "private rule", Layer: "fact", Status: "active", SourceRef: "remember-" + doc.ID},
+		}}}
+	})
+	search := NewWithSync(h, reader).WorkerSearch(&platformtest.MemStore{}, func(context.Context) (string, string) { return "task", "" }, t.Logf)
+	if rows, status, _ := search(t.Context(), "delivery"); status != "ok" || len(rows) != 1 || rows[0].Text != "delivery rule" {
+		t.Error(rows, status)
+	}
+	update := func(tags []string, sensitive bool, projects ...string) {
+		t.Helper()
+		if _, err := h.e.PutUserDoc(kb.DocWrite{ID: kbwire.DocID(doc.ID), Title: "Example", Body: doc.Content, Tags: tags, Sensitive: sensitive, Projects: projects}, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	update([]string{kb.RememberTag}, false)
+	check(current, false)
+	check(legacy, false)
+	update(doc.Tags, true)
+	check(current, false)
+	check(legacy, false)
+	update(doc.Tags, false)
+	check(current, true)
+	update(doc.Tags, false, "restricted")
+	if rows, status, _ := search(t.Context(), "delivery"); len(rows) != 0 || status != "empty" {
+		t.Error(rows, status)
+	}
+	if err := os.Remove(filepath.Join(h.e.Store.Dir, "docs", doc.ID+".json")); err != nil {
+		t.Fatal(err)
+	}
+	check(current, false)
+	check(legacy, false)
+}
+
+type versionedWorker struct {
+	semanticReadFunc
+	generation uint64
+}
+
+func (v *versionedWorker) MemorySourcesGeneration() uint64 { return v.generation }
+
+func TestHandoffRechecksEveryAttempt(t *testing.T) {
+	h := newHost(t)
+	grant := func(shared bool) {
+		tags := []string{kb.RememberTag}
+		if shared {
+			tags = append(tags, kb.WorkerShareTag)
+		}
+		if _, err := h.e.PutUserDoc(kb.DocWrite{ID: retainedRememberID, Title: "Example", Body: "shared text", Tags: tags}, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	grant(true)
+	doc, _ := h.e.Store.Item(kb.KindDoc, retainedRememberID)
+	reader := &versionedWorker{semanticReadFunc: func(_ wire.MemoryEntriesParams, _ bool) []wire.MemoryEntriesResult {
+		return []wire.MemoryEntriesResult{{Tagged: true, Entries: []wire.MemoryEntry{{ID: "fact", Status: "active", Layer: "fact", SourceRef: kb.RememberSource(doc), Text: doc.Content}}}}
+	}}
+	enabled := true
+	rows, check := NewWithSync(h, reader).PrepareHandoff(t.Context(), "delivery", "", "English", func(context.Context) bool { return enabled })
+	if len(rows) != 1 || check == nil {
+		t.Fatal(rows)
+	}
+	local := []proto.AssistantEntry{{ID: "local", Text: "local text"}}
+	dispatch := memoryapp.NewDispatch(memoryapp.MergeHandoff(local, rows), local, "English", check)
+	template := "task body\n" + dispatch.Slot() + "\nend"
+	send := func(key string, want bool) {
+		t.Helper()
+		params := map[string]any{key: template}
+		wire := memoryapp.ResolveDispatch(dispatch.Bind(t.Context()), params).(map[string]any)
+		if params[key] != template {
+			t.Fatal("attempt overwrote the retry template")
+		}
+		got := wire[key].(string)
+		if strings.Contains(got, dispatch.Slot()) || !strings.Contains(got, "local text") || !strings.HasPrefix(got, "task body") || !strings.HasSuffix(got, "end") || strings.Contains(got, "shared text") != want || (len(dispatch.Delivered()) == 2) != want {
+			t.Fatalf("want shared=%t, got %q, records %v", want, got, memoryapp.EntryIDs(dispatch.Delivered()))
+		}
+	}
+	send("prompt", true)
+	enabled = false
+	send("prompt", false)
+	enabled = true
+	grant(false)
+	send("text", false)
+	grant(true)
+	send("prompt", true)
+	reader.generation++
+	send("prompt", false)
 }

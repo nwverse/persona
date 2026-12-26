@@ -838,7 +838,7 @@ func TestLongContextOffAndSharedDeadline(t *testing.T) {
 		t.Fatal("disabled context changed")
 	}
 	task := PlanTask{Origin: "qa-main", Title: "deliver"}
-	if got, _ := s.handOffMemoryContext(ctx, task, "qa-machine"); got != "" {
+	if got := s.handOffMemory(ctx, task, "qa-machine").dispatch.Slot(); got != "" {
 		t.Fatal(got)
 	}
 	if tools() != before || st.Puts() != puts {

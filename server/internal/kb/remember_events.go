@@ -24,6 +24,12 @@ func RememberSource(item *Item) string {
 	return "remember-" + item.ID
 }
 
+// MatchesRememberSource accepts digest-free coordinates only while the
+// document is still shared. A versioned reference must name this exact body.
+func MatchesRememberSource(item *Item, ref string) bool {
+	return IsUserRemember(item) && (ref == RememberSource(item) || ref == "shared:"+item.ID && SharedRemember(item))
+}
+
 // PublishRemember records the current document revision for the primary memory writer. The document itself is the
 // durable source; the receipt carries only its identity and content digest. Calling it again for an unchanged
 // revision is idempotent. The caller commits PutUserDoc first.

@@ -9,7 +9,9 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
+	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -17,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/kbtools"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/extmgr"
 	"github.com/nwverse/persona/server/internal/kb/kbrel"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -39,6 +42,7 @@ func AssertMemoryOffTools(t testing.TB, assistant, worker []proto.Tool, search p
 }
 
 type WorkerReader struct {
+	Read atomic.Bool
 	platformtest.GuestExt
 	entries []wire.MemoryEntry
 }
@@ -46,6 +50,7 @@ type WorkerReader struct {
 func (*WorkerReader) PrimaryMemoryConfigured() bool { return true }
 func (*WorkerReader) WorkerMemoryWritable() bool    { return true }
 func (r *WorkerReader) PrimaryMemorySceneReads(_ context.Context, _ extmgr.MemoryReadBounds, _ wire.MemoryEntriesParams, private bool) []extmgr.MemorySourceRead {
+	r.Read.Store(true)
 	if private {
 		panic("worker asked for private data")
 	}
@@ -176,4 +181,49 @@ func AssertTurnDeadline(t *testing.T, r *TurnReader, run func() string) {
 	if elapsed := time.Since(start); got != "fixed snapshot" || elapsed < time.Second || elapsed > 1800*time.Millisecond || len(r.Asked) != 1 || r.Primary != 0 {
 		t.Fatalf("snapshot=%q elapsed=%s scene=%d primary=%d", got, elapsed, len(r.Asked), r.Primary)
 	}
+}
+
+// LedgerPage simulates the manager's scope and pagination for dispatch tests.
+func LedgerPage(entries []proto.AssistantEntry, p proto.AssistantEntriesParams, personal bool) (proto.AssistantEntriesResult, error) {
+	var match []proto.AssistantEntry
+	for _, e := range entries {
+		if e.Scope.Personal && !personal {
+			continue
+		}
+		if f := p.Scope; f != nil {
+			if f.Executor != "" && e.Scope.Executor != "any" && e.Scope.Executor != f.Executor {
+				continue
+			}
+			if len(f.Machine) > 0 && len(e.Scope.Machine) > 0 && !slices.ContainsFunc(f.Machine, func(m string) bool { return slices.Contains(e.Scope.Machine, m) }) {
+				continue
+			}
+		}
+		match = append(match, e)
+	}
+	slices.Reverse(match)
+	from, _ := strconv.Atoi(p.After)
+	limit := p.Limit
+	if limit == 0 {
+		limit = 50
+	}
+	out := proto.AssistantEntriesResult{Entries: []proto.AssistantEntry{}}
+	if from < len(match) {
+		to := min(from+limit, len(match))
+		out.Entries = append(out.Entries, match[from:to]...)
+		out.HasMore = to < len(match)
+		out.After = strconv.Itoa(to)
+	}
+	return out, nil
+}
+
+// AssertWorkerTools checks both the public worker tools and the excluded owner tools.
+func AssertWorkerTools(t testing.TB, listedTools, expected []string) {
+	t.Helper()
+	for _, name := range []string{assistantwire.KBAgentSearch, assistantwire.KBAgentRead, "kb_search", "kb_get", "kb_list", "kb_update"} {
+		listed := slices.Contains(listedTools, name)
+		if listed != slices.Contains(expected, name) {
+			t.Errorf("unexpected discovery result for %s: %v", name, listed)
+		}
+	}
+
 }
