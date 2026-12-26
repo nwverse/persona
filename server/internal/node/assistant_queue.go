@@ -179,7 +179,7 @@ func (n *Node) assistantEditQueue(ctx context.Context, id string, keep []int) (p
 func (p *assistantProc) ownerInputsLocked() (out []tuisubmit.OwnerInput) {
 	for _, w := range p.written {
 		if p.tui && p.tuiNote == "" && w.recoverID != "" {
-			out = append(out, tuisubmit.OwnerInput{Token: w.id, ID: w.recoverID, Text: w.text, Images: w.images, MidTurn: w.midTurn})
+			out = append(out, tuisubmit.NewOwnerInput(w.id, w.recoverID, w.text, w.images, w.midTurn))
 		}
 	}
 	return out

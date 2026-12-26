@@ -16,11 +16,24 @@ const (
 	WithdrawRequest = "persona_withdraw_input"
 )
 
+// Withdrawal is the client_msg_id a session.queue.edit call names instead of the indexes to keep.
+func Withdrawal(params json.RawMessage) string {
+	var p struct {
+		Withdraw string `json:"withdraw"`
+	}
+	_ = json.Unmarshal(params, &p)
+	return p.Withdraw
+}
+
 // OwnerInput is an owner's message the node wrote to a bridge. MidTurn: while a turn ran, which ends without it.
 type OwnerInput struct {
-	Token, ID, Text string
-	Images          []proto.Image
-	MidTurn         bool
+	token, id, text string
+	images          []proto.Image
+	midTurn         bool
+}
+
+func NewOwnerInput(token, id, text string, images []proto.Image, midTurn bool) OwnerInput {
+	return OwnerInput{token: token, id: id, text: text, images: images, midTurn: midTurn}
 }
 
 // Withdrawable is what of written the owner can still take back: the messages the bridge says wait. Once typed, a
@@ -29,8 +42,8 @@ type OwnerInput struct {
 func Withdrawable(written []OwnerInput, waiting []string) []proto.QueuedInput {
 	out := []proto.QueuedInput{}
 	for _, in := range written {
-		if in.MidTurn && slices.Contains(waiting, in.Token) {
-			out = append(out, proto.QueuedInput{ClientMsgID: wireids.ClientMsgID(in.ID), Text: in.Text})
+		if in.midTurn && slices.Contains(waiting, in.token) {
+			out = append(out, proto.QueuedInput{ClientMsgID: wireids.ClientMsgID(in.id), Text: in.text})
 		}
 	}
 	return out
@@ -42,18 +55,18 @@ func TakeBack(ctx context.Context, written []OwnerInput, id string, control func
 	refuse func(code, message string) error) (proto.QueueEdit, error) {
 	var in OwnerInput
 	for _, w := range written { // the last attempt
-		if w.ID == id {
+		if w.id == id {
 			in = w
 		}
 	}
-	if in.Token == "" {
+	if in.token == "" {
 		return proto.QueueEdit{}, refuse("queue_changed", "the queue changed meanwhile: look again")
 	}
 	var answer struct {
 		Withdrawn bool `json:"withdrawn"`
 	}
-	if in.MidTurn {
-		raw, err := control(ctx, map[string]any{"subtype": WithdrawRequest, "message_uuid": in.Token})
+	if in.midTurn {
+		raw, err := control(ctx, map[string]any{"subtype": WithdrawRequest, "message_uuid": in.token})
 		if err != nil {
 			return proto.QueueEdit{}, err
 		}
@@ -62,9 +75,9 @@ func TakeBack(ctx context.Context, written []OwnerInput, id string, control func
 	if !answer.Withdrawn {
 		return proto.QueueEdit{}, refuse("queue_taken", "Claude Code has that message already")
 	}
-	out := proto.QueueEdit{Queue: []string{in.Text}}
-	if len(in.Images) > 0 {
-		out.Images = [][]proto.Image{in.Images}
+	out := proto.QueueEdit{Queue: []string{in.text}}
+	if len(in.images) > 0 {
+		out.Images = [][]proto.Image{in.images}
 	}
 	return out, nil
 }
