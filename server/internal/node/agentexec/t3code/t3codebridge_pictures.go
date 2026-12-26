@@ -90,13 +90,21 @@ func errT3CodePictures(message string) error {
 // T3 Code's t3_thread_send_attachments accepts no mode parameter and hardcodes mode "auto" server-side, so T3 Code
 // itself decides whether a busy thread steers or queues picture messages.
 func (b *t3codeBridge) sendPictures(ctx context.Context, threadID, text string, pics []t3codePicture, out any) error {
-	return b.withPictures(ctx, pics, func(m *t3codeMCP, attachments []agentjson.Object) error {
+	err := b.withPictures(ctx, pics, func(m *t3codeMCP, attachments []agentjson.Object) error {
 		args := agentjson.Object{"threadId": threadID, "attachments": attachments}
 		if strings.TrimSpace(text) != "" {
 			args["message"] = text
 		}
 		return m.call(ctx, "t3_thread_send_attachments", args, out)
 	})
+	var signIn *t3codeSignInError
+	if errors.As(err, &signIn) || t3codeEscalationDenied(err) {
+		if b.logf != nil {
+			b.logf("t3code bridge: sending pictures to thread %s: %v", threadID, err)
+		}
+		return refusal("unsupported", "unsupported: 无法获取 T3 Code 的完整权限来发送图片，请在 T3 Code 里直接发送或检查权限设置", nil)
+	}
+	return err
 }
 
 // t3codeLaunched is what t3_thread_launch (and `t3 thread start --json`, which calls it) answers.
@@ -117,7 +125,10 @@ func (b *t3codeBridge) launchPictures(ctx context.Context, p t3codeProject, text
 		args["attachments"] = attachments
 		return m.call(ctx, "t3_thread_launch", args, &launched)
 	})
-	return launched, err
+	if err != nil {
+		return launched, b.launchAccessRefusal(p.ID, "pictures", err)
+	}
+	return launched, nil
 }
 
 // withFullAccess signs in at full access for what (its session's name says it: "pictures", "start", "answer", "stop",

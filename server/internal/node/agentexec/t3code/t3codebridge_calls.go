@@ -424,6 +424,9 @@ func (b *t3codeBridge) launch(ctx context.Context, p t3codeProject, worktreePath
 		}
 		out, err := Run(ctx, prompt, append(args, p.ID, "-")...)
 		if err != nil {
+			if errors.Is(err, errT3CodeNoCLI) {
+				return t3codeThreadListed{}, refusal("unsupported", err.Error(), nil)
+			}
 			return t3codeThreadListed{}, err
 		}
 		_ = json.Unmarshal(out, &launched)
@@ -462,14 +465,33 @@ func (st t3codeStart) thread(launched t3codeLaunched, p t3codeProject, prompt st
 func (b *t3codeBridge) launchInMode(ctx context.Context, p t3codeProject, prompt string, st t3codeStart) (t3codeLaunched, error) {
 	var launched t3codeLaunched
 	args := st.launchArgs(p, prompt)
+	var err error
 	if st.runtimeMode == "approval-required" {
-		err := b.mcp.call(ctx, "t3_thread_launch", args, &launched)
-		return launched, err
+		err = b.mcp.call(ctx, "t3_thread_launch", args, &launched)
+	} else {
+		err = b.withFullAccess(ctx, "start", func(m *t3codeMCP) error {
+			return m.call(ctx, "t3_thread_launch", args, &launched)
+		})
 	}
-	err := b.withFullAccess(ctx, "start", func(m *t3codeMCP) error {
-		return m.call(ctx, "t3_thread_launch", args, &launched)
-	})
-	return launched, err
+	if err != nil {
+		return launched, b.launchAccessRefusal(p.ID, "start", err)
+	}
+	return launched, nil
+}
+
+// launchAccessRefusal translates a guaranteed pre-dispatch sign-in or mode-escalation refusal during
+// thread launch into a coded delivered:"none" refusal so task-workspace launch receipts are cleared cleanly
+// instead of staying operation_unknown (#42397). Any other error (such as transport/timeout after calling
+// t3_thread_launch) is returned unchanged so callers treat it as uncertain.
+func (b *t3codeBridge) launchAccessRefusal(projectID, what string, err error) error {
+	var signIn *t3codeSignInError
+	if errors.As(err, &signIn) || t3codeEscalationDenied(err) {
+		if b.logf != nil {
+			b.logf("t3code bridge: launching thread in %s (%s): %v", projectID, what, err)
+		}
+		return refusal("unsupported", "unsupported: 无法为这次启动获取 T3 Code 的完整权限，请在 T3 Code 里直接启动或检查权限设置", nil)
+	}
+	return err
 }
 
 // launchArgs are t3_thread_launch's arguments for a thread in project p whose first message is text (may be empty): its

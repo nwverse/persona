@@ -181,6 +181,102 @@ func TestT3CodeRefusalsMarkDeliveredNone(t *testing.T) {
 		_, err = h.call(t, "session.rename", map[string]any{"session_id": "t3code-thr-1", "title": "New Title"})
 		assertDeliveredNone(t, err, "unsupported", "改名")
 	})
+
+	t.Run("launchInMode and launchPictures refused without full-access sign-in or on escalation denial", func(t *testing.T) {
+		f := newFakeT3Code(t)
+		f.noPairing = true
+		useFakeT3Code(t, f)
+		b := t3codeTestBridge(t, f)
+
+		// launchInMode above approval-required (full-access sign-in fails before t3_thread_launch).
+		raw, _ := json.Marshal(map[string]any{
+			"cwd":             "/code/demo",
+			"launcher":        "codex",
+			"permission_mode": proto.ModeBypass,
+			"prompt":          "go",
+		})
+		_, err := b.request(ctx, "session.start", raw)
+		assertDeliveredNone(t, err, "unsupported", "无法为这次启动获取 T3 Code 的完整权限")
+
+		// launchPictures (full-access sign-in fails before attachment upload or t3_thread_launch).
+		png := base64.StdEncoding.EncodeToString([]byte("\x89PNG\r\n\x1a\nred"))
+		raw, _ = json.Marshal(map[string]any{
+			"cwd":      "/code/demo",
+			"launcher": "codex",
+			"prompt":   "look",
+			"images":   []map[string]any{{"mime": "image/png", "data": png}},
+		})
+		_, err = b.request(ctx, "session.start", raw)
+		assertDeliveredNone(t, err, "unsupported", "无法为这次启动获取 T3 Code 的完整权限")
+
+		// sendPictures (full-access sign-in fails before t3_thread_send_attachments).
+		b.mu.Lock()
+		b.threadOf["t3code-thr-1"] = "thr-1"
+		b.mu.Unlock()
+		raw, _ = json.Marshal(map[string]any{
+			"session_id": "t3code-thr-1",
+			"text":       "look",
+			"images":     []map[string]any{{"mime": "image/png", "data": png}},
+		})
+		_, err = b.request(ctx, "session.send", raw)
+		assertDeliveredNone(t, err, "unsupported", "发送图片")
+
+		// Escalation denial from t3_thread_launch on approval-required bridge session.
+		orig := f.srv.Config.Handler
+		f.srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/mcp" {
+				var body map[string]any
+				if err := json.NewDecoder(r.Body).Decode(&body); err == nil {
+					if params, _ := body["params"].(map[string]any); params != nil && params["name"] == "t3_thread_launch" {
+						idRaw, _ := json.Marshal(body["id"])
+						writeT3Failure(w, idRaw, "runtime_mode_escalation_denied", "caller ceiling too low")
+						return
+					}
+					reencoded, _ := json.Marshal(body)
+					req := r.Clone(r.Context())
+					req.Body = io.NopCloser(bytes.NewReader(reencoded))
+					orig.ServeHTTP(w, req)
+					return
+				}
+			}
+			orig.ServeHTTP(w, r)
+		})
+		t.Cleanup(func() { f.srv.Config.Handler = orig })
+
+		raw, _ = json.Marshal(map[string]any{
+			"cwd":             "/code/demo",
+			"launcher":        "claude",
+			"permission_mode": proto.ModeDefault,
+			"prompt":          "go",
+		})
+		_, err = b.request(ctx, "session.start", raw)
+		assertDeliveredNone(t, err, "unsupported", "无法为这次启动获取 T3 Code 的完整权限")
+
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if len(f.launches) != 0 || len(f.launched) != 0 || len(f.starts) != 0 || len(f.pictured) != 0 {
+			t.Fatalf("unexpected dispatches on sign-in/escalation refusal: launches=%q launched=%q starts=%q pictured=%q",
+				f.launches, f.launched, f.starts, f.pictured)
+		}
+	})
+
+	t.Run("CLI launch refused when t3 binary is missing", func(t *testing.T) {
+		f := newFakeT3Code(t)
+		useFakeT3Code(t, f)
+		origRun := Run
+		Run = func(ctx context.Context, stdin string, args ...string) ([]byte, error) {
+			if len(args) >= 2 && args[0] == "thread" && args[1] == "start" {
+				return nil, errT3CodeNoCLI
+			}
+			return origRun(ctx, stdin, args...)
+		}
+		t.Cleanup(func() { Run = origRun })
+
+		b := t3codeTestBridge(t, f)
+		raw, _ := json.Marshal(map[string]any{"cwd": "/code/demo", "prompt": "go"})
+		_, err := b.request(ctx, "session.start", raw)
+		assertDeliveredNone(t, err, "unsupported", "找不到 t3 命令行")
+	})
 }
 
 // Failures after an outbound launch/send dispatch has already been attempted remain uncertain so callers
