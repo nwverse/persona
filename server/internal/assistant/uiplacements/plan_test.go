@@ -10,14 +10,13 @@ import (
 )
 
 type capturedPlanValue struct {
-	vis         opt.Option[uiplacements.Visibility]
-	slot        opt.Option[uiplacements.Slot]
-	entryVar    opt.Option[uiplacements.EntryVariant]
-	order       []uiplacements.Key
-	limit       opt.Option[uiplacements.Limit]
-	variant     opt.Option[uiplacements.Label]
-	indent      opt.Option[uiplacements.Indent]
-	timelinePos opt.Option[uiplacements.TimelinePosition]
+	vis      opt.Option[uiplacements.Visibility]
+	slot     opt.Option[uiplacements.Slot]
+	entryVar opt.Option[uiplacements.EntryVariant]
+	order    []uiplacements.Key
+	limit    opt.Option[uiplacements.Limit]
+	variant  opt.Option[uiplacements.Label]
+	indent   opt.Option[uiplacements.Indent]
 }
 
 func (v *capturedPlanValue) VisitPlanPresentation(vis opt.Option[uiplacements.Visibility], slot opt.Option[uiplacements.Slot], ev opt.Option[uiplacements.EntryVariant]) {
@@ -34,10 +33,6 @@ func (v *capturedPlanValue) VisitPlanStyle(limit opt.Option[uiplacements.Limit],
 	v.limit = limit
 	v.variant = variant
 	v.indent = indent
-}
-
-func (v *capturedPlanValue) VisitPlanTimelinePosition(pos opt.Option[uiplacements.TimelinePosition]) {
-	v.timelinePos = pos
 }
 
 type capturedChange struct {

@@ -380,7 +380,6 @@ type PlanValue struct {
 	planLimit        opt.Option[Limit]
 	planVariant      opt.Option[Label]
 	planIndent       opt.Option[Indent]
-	planTimelinePos  opt.Option[TimelinePosition]
 }
 
 // PlanValueVisitor receives the fields present on one PlanValue.
@@ -388,7 +387,6 @@ type PlanValueVisitor interface {
 	VisitPlanPresentation(opt.Option[Visibility], opt.Option[Slot], opt.Option[EntryVariant])
 	VisitPlanOrder(Key)
 	VisitPlanStyle(opt.Option[Limit], opt.Option[Label], opt.Option[Indent])
-	VisitPlanTimelinePosition(opt.Option[TimelinePosition])
 }
 
 // Accept visits every field of the PlanValue.
@@ -398,7 +396,6 @@ func (v PlanValue) Accept(visitor PlanValueVisitor) {
 		visitor.VisitPlanOrder(id)
 	}
 	visitor.VisitPlanStyle(v.planLimit, v.planVariant, v.planIndent)
-	visitor.VisitPlanTimelinePosition(v.planTimelinePos)
 }
 
 type orderGroupPlan struct {
@@ -1791,7 +1788,6 @@ func writePlanValue(buf *bytes.Buffer, val PlanValue) {
 		ind.row.Match(func(u RowUnits) { r = strconv.Itoa(u.rowUnits) }, func() {})
 		writeField(buf, "in:"+h+"/"+r+"/"+ind.anchor.indentAnchor)
 	}, func() { writeField(buf, "in:") })
-	writeOptTimelinePosition(buf, val.planTimelinePos)
 }
 
 // sha256Hex computes the FIPS 180-4 SHA-256 hex digest using only math/bits so the pure core needs no crypto import.

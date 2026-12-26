@@ -449,7 +449,7 @@ func (v *planValueWireVisitor) VisitPlanPresentation(vis opt.Option[uiplacements
 		v.present = true
 	}, func() {})
 	entryVar.Match(func(x uiplacements.EntryVariant) {
-		v.value.Variant = x.Wire()
+		v.value.EntryVariant = assistantwire.UIPlacementEntryVariantID(x.Wire())
 		v.present = true
 	}, func() {})
 }
@@ -466,18 +466,11 @@ func (v *planValueWireVisitor) VisitPlanStyle(limit opt.Option[uiplacements.Limi
 		v.present = true
 	}, func() {})
 	variant.Match(func(x uiplacements.Label) {
-		v.value.Variant = x.Wire()
+		v.value.Variant = assistantwire.UIPlacementVariantID(x.Wire())
 		v.present = true
 	}, func() {})
 	indent.Match(func(ind uiplacements.Indent) {
 		v.value.Indent = indentToWire(ind)
-		v.present = true
-	}, func() {})
-}
-
-func (v *planValueWireVisitor) VisitPlanTimelinePosition(pos opt.Option[uiplacements.TimelinePosition]) {
-	pos.Match(func(x uiplacements.TimelinePosition) {
-		v.value.Position = assistantwire.UIPlacementTimelinePosition(x.Wire())
 		v.present = true
 	}, func() {})
 }
