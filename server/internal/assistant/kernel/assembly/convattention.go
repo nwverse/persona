@@ -22,7 +22,6 @@ func NewConvAttention(base platform.Base, sessions platform.SessionLookup, p Con
 		portCheck{"SessionLookup", sessions != nil},
 		portCheck{"NodeLayer", p.NodeLayer != nil},
 		portCheck{"PublishSessions", p.PublishSessions != nil},
-		portCheck{"SettingsMainRoute", p.SettingsMainRoute != nil},
 	)
 	return convattention.New(convAttentionHost{Base: base, SessionLookup: sessions, convAttentionPorts: p})
 }
