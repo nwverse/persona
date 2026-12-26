@@ -847,15 +847,79 @@ struct WatchInteractionView: View {
         }
     }
 
+    private var isReadOnly: Bool {
+        currentInteraction.terminalOnly == true
+    }
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: Theme.Watch.blockSpacing) {
-                if !requiresQuestionReviewOnPhone, let blockedReason {
-                    Text(blockedReason).font(Theme.Font.caption).foregroundStyle(Theme.cautionText)
+                if !requiresQuestionReviewOnPhone || isReadOnly, let blockedReason {
+                    Text(blockedReason)
+                        .font(Theme.Font.caption)
+                        .foregroundStyle(currentInteraction.readInApp != nil ? AnyShapeStyle(.secondary) : AnyShapeStyle(Theme.cautionText))
                 }
                 if let delivery = currentInteraction.answerDeliveryState {
                     Text(answerDeliveryMessage(delivery)).font(Theme.Font.caption).foregroundStyle(.secondary)
                 }
+                if isReadOnly {
+                    readOnlyBody
+                } else {
+                    interactiveBody
+                        .disabled(!model.canAnswer(currentInteraction) || currentInteraction.answerLocked)
+                }
+            }
+        }
+        .buttonStyle(.bordered)
+        .tint(Theme.primaryText)
+        .navigationTitle(interaction.kind.watchTitle)
+    }
+
+    /// Read-only content for a card only another app or the computer takes the answer to (`terminal_only`, #41220):
+    /// full readable text, all questions and choices, and zero answer buttons.
+    @ViewBuilder private var readOnlyBody: some View {
+        switch currentInteraction.kind {
+        case .question:
+            if let fallback = currentInteraction.contextView?.fallback {
+                Text(verbatim: fallback).font(Theme.Font.secondary)
+            }
+            ForEach(ReadQuestions.parse(currentInteraction.questions)) { block in
+                if let header = block.header, !header.isEmpty {
+                    Text(header).font(Theme.Font.caption).foregroundStyle(.secondary)
+                }
+                if !block.question.isEmpty {
+                    Text(block.question).font(.headline)
+                }
+                ForEach(block.options) { opt in
+                    let (label, _) = QuestionOption.display(opt.label)
+                    Text(verbatim: "• \(label)").font(.footnote)
+                    if let desc = opt.description, !desc.isEmpty {
+                        Text(desc).font(.caption2).foregroundStyle(.secondary)
+                    }
+                }
+            }
+        case .plan:
+            Text(WatchText.shown(currentInteraction.plan ?? "")).font(.footnote)
+        case .permission:
+            if let tool = currentInteraction.toolDisplayName, !tool.isEmpty {
+                Text(tool).font(.headline)
+            }
+            if let subject = currentInteraction.permissionSubject ?? currentInteraction.summary, !subject.isEmpty {
+                Text(subject).font(.caption2.monospaced())
+            }
+        case .screen:
+            if let d = currentInteraction.screenDialog, !d.question.isEmpty {
+                Text(d.question).font(.headline)
+            }
+            if let detail = currentInteraction.screenDialog?.detail ?? currentInteraction.screen, !detail.isEmpty {
+                Text(detail).font(.caption2.monospaced())
+            }
+        case .elicitation:
+            Text(currentInteraction.watchSummary).font(.footnote)
+        }
+    }
+
+    @ViewBuilder private var interactiveBody: some View {
                 switch interaction.kind {
                 case .question where requiresQuestionReviewOnPhone:
                     ForEach(currentInteraction.questions ?? []) { question in
@@ -972,12 +1036,6 @@ struct WatchInteractionView: View {
                     Button("Handle on Computer") { act(.dismissed) }
                         .lineLimit(1).minimumScaleFactor(0.8).font(.caption2).foregroundStyle(.secondary)
                 }
-            }
-        }
-        .buttonStyle(.bordered)
-        .tint(Theme.primaryText)
-        .navigationTitle(interaction.kind.watchTitle)
-        .disabled(!model.canAnswer(currentInteraction) || currentInteraction.answerLocked)
     }
 
     /// Submit was tapped with a question left: say so under the button until every question has a pick.

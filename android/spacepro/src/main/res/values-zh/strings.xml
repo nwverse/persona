@@ -987,7 +987,7 @@
     <string name="spacepro_worktree_tag_folder">文件夹</string>
     <string name="spacepro_worktree_tag_linked">关联工作树</string>
     <string name="spacepro_worktree_tag_unavailable">不可用</string>
-    <string name="spacepro_worktree_launch_agent">启动智能体</string>
+    <string name="spacepro_worktree_launch_agent">启动 Agent</string>
     <string name="spacepro_worktree_new_cta">新建工作树</string>
     <string name="spacepro_worktree_rename_cta">重命名</string>
     <string name="spacepro_worktree_check_status">检查状态</string>
@@ -1086,7 +1086,7 @@
     <string name="spacepro_knowledge_remove_chip_cd">移除 %1$s</string>
     <string name="spacepro_knowledge_matches_title">搜索命中</string>
     <string name="spacepro_knowledge_chat_inbox_title">关联收件箱条目</string>
-    <string name="spacepro_knowledge_project_agents_title">项目在线智能体</string>
+    <string name="spacepro_knowledge_project_agents_title">项目在线 Agent</string>
     <string name="spacepro_knowledge_open_session_cta">打开会话</string>
     <string name="spacepro_knowledge_tree_title">项目树与里程碑</string>
     <string name="spacepro_knowledge_tree_parent">上级项目</string>

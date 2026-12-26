@@ -432,6 +432,19 @@ export struct ConversationTranscriptList {
       if (!this.legacyInterface && !Colors.stylePage) {
         Row()
           .width('100%')
+          .height(20)
+          .position({ x: 0, y: 0 })
+          .linearGradient({
+            direction: GradientDirection.Bottom,
+            colors: [
+              [Colors.canvas, 0],
+              [Colors.canvasFogStart, 1]
+            ]
+          })
+          .hitTestBehavior(HitTestMode.None)
+          .accessibilityLevel('no')
+        Row()
+          .width('100%')
           .height(22)
           .linearGradient({
             direction: GradientDirection.Bottom,

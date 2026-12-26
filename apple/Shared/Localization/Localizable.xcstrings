@@ -174748,7 +174748,7 @@
       }
     },
     "[Page: %@]": {
-      "comment": "Watch: stands in for an HTML page a reply shows; its title",
+      "comment": "Plain-text placeholder for an HTML page a reply shows; its title",
       "extractionState": "manual",
       "localizations": {
         "en": {
@@ -238238,6 +238238,29 @@
       },
       "extractionState": "manual"
     },
+    "The Agent Has Several Questions": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The Agent Has Several Questions"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "エージェントからいくつか質問があります"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Agent 有几个问题"
+          }
+        }
+      }
+    },
     "The Agent is busy, starting, or waiting on another answer": {
       "extractionState": "manual",
       "localizations": {
@@ -261783,6 +261806,29 @@
         }
       },
       "extractionState": "manual"
+    },
+    "This version of %@ takes the answer only in %@ itself, on the computer or in its phone app.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This version of %1$@ takes the answer only in %2$@ itself, on the computer or in its phone app."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このバージョンの %1$@ では、回答できるのは %2$@ だけです。コンピューターの %1$@ か、そのスマートフォンアプリで回答してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这个版本的 %1$@ 只接受在 %2$@ 里回答：请在电脑上的 %1$@ 或它的手机 App 里回答。"
+          }
+        }
+      }
     },
     "This version of the app can't read this computer's answer. Update the app and try again.": {
       "localizations": {

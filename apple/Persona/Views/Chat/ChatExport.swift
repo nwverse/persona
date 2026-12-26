@@ -495,9 +495,7 @@ enum PickQuestions {
         var out: [String: [String]] = [:]
         var waiting: [String] = [] // asked, no reply yet: they go with the next reply
         for case .turn(let t) in blocks {
-            let replies = (t.process + [t.answer].compactMap { $0 }).compactMap { row -> String? in
-                if case .assistant(let item) = row { item.id } else { nil }
-            }
+            let replies = (t.process + [t.answer].compactMap { $0 }).compactMap { $0.answerItem?.id }
             let questions = waiting + t.users.compactMap { $0.pickBar?.id }
             guard !replies.isEmpty else {
                 waiting = questions

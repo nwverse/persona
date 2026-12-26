@@ -62,6 +62,9 @@ extension EnvironmentValues {
     /// The card takes only the answers that send its Agent nothing (`Interaction.isLocalChoice`, the dismiss): a manager
     /// work card whose Agent has stopped (#6839). Every other choice and the typed answer are disabled.
     @Entry var cardLocalOnly = false
+    /// The card cannot be answered from here (`!card.enabled`, #41220): answer controls are disabled while reading
+    /// controls (full plan, full command, diffs, Details, question paging, text selection) remain usable.
+    @Entry var cardLocked = false
 }
 
 /// The agent's pending cards (questions, permissions) above the composer. Where they fit they are laid out as they
@@ -136,7 +139,7 @@ struct PendingCards: View {
                 VStack(spacing: Theme.Space.m) {
                     ForEach(over ? Self.urgentFirst(cards) : cards) { card in
                         VStack(alignment: .leading, spacing: Theme.Space.s) {
-                            InteractionPanel(interaction: card.interaction, from: card.from).disabled(!card.enabled)
+                            InteractionPanel(interaction: card.interaction, from: card.from, locked: !card.enabled)
                                 .environment(\.cardLocalOnly, card.localOnly)
                                 .chatMark("chat.card." + card.interaction.id)
                             if let blocked = card.blocked {
@@ -319,9 +322,15 @@ struct CardBlockedLine: View {
 
     var body: some View {
         // The interface stops at xxxLarge (RootView): there the words wrap beside the button.
-        HStack(spacing: Theme.Space.s) {
+        HStack(alignment: .firstTextBaseline, spacing: Theme.Space.s) {
+            if block.isAnswerInApp {
+                ThemedIcon(Theme.Icon.machine)
+                    .font(Theme.Font.caption)
+                    .foregroundStyle(.secondary)
+            }
             Text(block.message)
-                .font(Theme.Font.caption).foregroundStyle(Theme.cautionText)
+                .font(Theme.Font.caption)
+                .foregroundStyle(block.isAnswerInApp ? AnyShapeStyle(.secondary) : AnyShapeStyle(Theme.cautionText))
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
             if block == .attach {

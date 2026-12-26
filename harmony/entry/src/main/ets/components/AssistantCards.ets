@@ -1345,7 +1345,7 @@ export struct AssistantCards {
       Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) {
         outlineOpenTaskContent(this.environment)
       }
-        .constraintSize({ minHeight: Tokens.touch }).padding({ left: 34, right: 12 }).backgroundColor(Color.Transparent)
+        .constraintSize({ minHeight: Tokens.touch }).padding({ left: 42, right: Tokens.page }).backgroundColor(Color.Transparent)
         .accessibilityText(tr('card_action_open_task') + ' ' + entry.title)
         .onClick(() => { this.trayOpen = false; this.onOpenTodo(entry.resource!); })
         .id('action-tray.open-task.' + entry.id)
@@ -2042,13 +2042,13 @@ export struct AssistantCards {
             const h=Number(area.height);if (h>0 && Math.abs(h-this.actionBarHeight)>0.5) this.actionBarHeight=h;
           })
         Row()
-          .width(Tokens.spaceXl)
+          .width(36)
           .height(this.actionBarHeight)
           .linearGradient({
             direction: GradientDirection.Right,
             colors: [
               [Colors.canvasFogStart, 0],
-              [Colors.canvasFogEnd, 1]
+              [Colors.canvas, 1]
             ]
           })
           .opacity(!Colors.stylePage && this.actionBarHasOverflow() ? 1 : 0)

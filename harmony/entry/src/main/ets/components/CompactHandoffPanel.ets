@@ -1,6 +1,7 @@
 import { util } from '@kit.ArkTS';
 import { Colors } from '../design/Colors';
 import { ButtonStyles, SelectStyles } from '../design/Controls';
+import { PhoneStyle } from '../design/PhoneStyle';
 import { tr, trError } from '../design/Strings';
 import { Tokens } from '../design/Tokens';
 import { nativeEnvironment } from '../platform/NativeEnvironment';
@@ -398,8 +399,9 @@ export struct CompactHandoffPanel {
     }
     .width('100%')
     .padding(Tokens.inset)
-    .backgroundColor(Colors.subtle)
-    .border({ width: Tokens.divider, color: Colors.divider, radius: Tokens.radiusControl })
+    .backgroundColor(Colors.surface)
+    .borderRadius(Tokens.radiusCard)
+    .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(nativeEnvironment.dark), radius: Tokens.radiusCard })
     .alignItems(HorizontalAlign.Start)
     .id('chat.compact_handoff.' + this.engineSwitch.handoffId)
   }
