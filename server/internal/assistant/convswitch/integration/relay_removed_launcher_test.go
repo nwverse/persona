@@ -254,6 +254,27 @@ func (r *relayRig) ended() int {
 	return r.said("relay to chat: ") + r.said(" to chat: refused for good")
 }
 
+// left counts the messages that left chat's queue, and what followed for those that were told.
+func (r *relayRig) left() int { return r.said("relay to chat: queue head retired and saved") }
+
+// pull is what the computer asks for when a tool of session has its result, and says that it has shown.
+func (r *relayRig) pull(t *testing.T, session string) string {
+	t.Helper()
+	ask := func(receipt string) (reply assistantwire.InTurnReply) {
+		raw, _ := json.Marshal(map[string]string{"session_id": session, "receipt": receipt})
+		out, handled, err := r.NodeRequest(t.Context(), "server", assistantwire.NodeInTurn, raw)
+		if raw, _ = json.Marshal(out); err != nil || !handled || json.Unmarshal(raw, &reply) != nil {
+			t.Fatalf("asking for what goes in with a tool's result: %s %v %v", raw, handled, err)
+		}
+		return reply
+	}
+	reply := ask("")
+	if reply.Receipt != "" {
+		ask(reply.Receipt)
+	}
+	return reply.Block
+}
+
 // said counts the lines with words that the service logged of its relays.
 func (r *relayRig) said(words string) (n int) {
 	r.mu.Lock()

@@ -2748,9 +2748,10 @@ operation then read as accepted and the bubble waited for the transcript and wen
   What passes is waited out by each message on its own, since the next one may well be taken (#10194). The other holds,
   tools that did not load and a thread open elsewhere are the whole conversation's: its messages wait out one gap.
 
-  Each is told once until a message goes in there, a sender until none of its refused ones is left. When the last of a
-  sender's messages leaves some other way (refused for good, taken back), its next one is news to it again
-  (`supervisequeue.Left`, noted with the change of the queue). The owner still knows of the problem then. The answer of
+  Each is told once until a message goes in there, also with the result of a tool in a turn that the owner started, a
+  sender until none of its refused ones is left. When the last of a sender's messages leaves some other way (refused for
+  good, taken back), its next one is news to it again (`supervisequeue.Left`, noted with the change of the queue). The
+  owner still knows of the problem then. The answer of
   `conversation_send` counts as telling its sender, also when the message only queues behind a held one. The owner gets
   one notice for the same problem on the same computer, however many conversations it holds up. A sender that was told
   also hears when its messages go in, with its next turn (`relay_resumed.md`). A notice that still waits in the sender's

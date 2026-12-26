@@ -1138,6 +1138,7 @@ func (s *Service) relayDeliveredWithLater(ctx context.Context, to string, msg re
 	s.noteHandedOver(to, msg)     // and a lead it went into waits for the owner before writable work (relay_lead_hold.go)
 	now := time.Now().UTC()
 	b := &s.relays
+	var told []string
 	b.mu.Lock()
 	if s.relayLocked(ctx) {
 		hp := relayHop{Hop: msg.Hop, At: now, From: msg.From} // a request: its first message back is the answer (hopLocked)
@@ -1149,9 +1150,15 @@ func (s *Service) relayDeliveredWithLater(ctx context.Context, to string, msg re
 			}
 		}
 		b.st.Hops[to] = hp
+		queue := b.st.Queue[to]
+		if !settleLater {
+			queue = append([]relayMsg{msg}, queue...) // it went in with a tool's result, and is off the queue already
+		}
+		told, _ = supervisequeue.Took(b.holdsLocked(&b.st), to, relayMsgID(to, msg), queue, b.sentByLocked(to), false)
 		s.saveRelayBestEffortLocked()
 	}
 	b.mu.Unlock()
+	s.tellRelayResumed(ctx, to, told)
 }
 
 // --- the tools (definitions in prompts/mcp/assistant) ---

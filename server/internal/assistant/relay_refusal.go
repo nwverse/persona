@@ -321,10 +321,10 @@ func (s *Service) behindHeld(to, from string) string {
 }
 
 // tellRelayResumed tells the conversations in told that what they sent conversation to goes in again, for their next turn.
-func (s *Service) tellRelayResumed(ctx context.Context, machine, to string, told []string) {
-	c, _ := s.session(ctx, machine, to)
-	name := cmp.Or(conversationName(c, s.settings(ctx).Main), short(to))
+func (s *Service) tellRelayResumed(ctx context.Context, to string, told []string) {
 	for _, from := range told {
+		c, _ := s.session(ctx, s.conversationMachine(ctx, to, ""), to)
+		name := cmp.Or(conversationName(c, s.settings(ctx).Main), short(to))
 		s.keepRelayLater(from, relayMsg{From: to, FromTitle: name, Tool: relayRefusedTool, OnceID: "relay-resumed-" + to, Text: prompts.RenderRelayResumed(prompts.RelayResumed{ID: to, Title: name}), At: time.Now().UTC(), Internal: true})
 	}
 }

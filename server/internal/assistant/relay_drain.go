@@ -461,15 +461,6 @@ func (s *Service) clearRelayHeadBookLocked(id string, msg relayMsg) {
 	}
 }
 
-// takeRelayHeadLocked removes msg when it is still the queue head and returns the withdrawn signals to replay.
-func (s *Service) takeRelayHeadLocked(id string, msg relayMsg, replayOK bool) []superviseSignal {
-	replay, taken := takeRelayHeadInState(&s.relays.st, id, msg, replayOK)
-	if taken {
-		s.clearRelayHeadBookLocked(id, msg)
-	}
-	return replay
-}
-
 // drainRelays delivers the next queued message to every conversation of the machine that is not running (called
 func (s *Service) drainRelays(machine string, list []proto.Session) {
 	if s.stopping.Load() {
@@ -929,7 +920,7 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 				delete(b.msgBackoff, id)
 				delete(b.permanentFails, relayMsgID(id, msg))
 				if told, changed := supervisequeue.Took(b.holdsLocked(&b.st), id, relayMsgID(id, msg), b.st.Queue[id], b.sentByLocked(id), msg.holdsSupervisionTurn()); changed {
-					then = supervisequeue.ChainCtxFunc(then, func(ctx context.Context) { s.tellRelayResumed(ctx, machine, id, told) })
+					then = supervisequeue.ChainCtxFunc(then, func(ctx context.Context) { s.tellRelayResumed(ctx, id, told) })
 					if !leaves {
 						s.saveRelayRowsLocked(id)
 					}

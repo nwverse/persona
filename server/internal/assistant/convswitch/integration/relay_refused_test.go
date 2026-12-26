@@ -50,7 +50,7 @@ func TestRefusedMessageWaitsByItsCode(t *testing.T) {
 			r.hub.refuses("active", "")
 			r.later(t, 2*time.Hour)
 			if tc.held {
-				r.settle(t, "the message goes in", func() bool { sent, _ := r.hub.sentTo("active"); return len(sent) == 1 })
+				r.settle(t, "the message goes in", func() bool { sent, _ := r.hub.sentTo("active"); return len(sent) == 1 && r.left() == 1 })
 			}
 			if res := r.relayFrom(t, "peer", "main-chat", "words for its sender"); res.IsError {
 				t.Fatalf("conversation_send: %+v", res)
@@ -151,7 +151,7 @@ func TestMessageAfterOneRefusedForGood(t *testing.T) {
 			r.relay(t, "more words for chat")
 			if next == "" {
 				r.later(t, time.Minute)
-				r.settle(t, "it goes in", func() bool { sent, _ := r.hub.sentTo("active"); return len(sent) == 1 })
+				r.settle(t, "it goes in", func() bool { sent, _ := r.hub.sentTo("active"); return len(sent) == 1 && r.left() == 2 })
 				r.relayFrom(t, "peer", "main-chat", "words for its sender")
 			} else {
 				r.again(t, time.Minute, refused)
@@ -161,6 +161,33 @@ func TestMessageAfterOneRefusedForGood(t *testing.T) {
 				t.Fatalf("the sender reads %+v, the owner is told %d times", sent, told)
 			}
 		})
+	}
+}
+
+// The owner puts it right and types in the conversation, and what waits goes in with the first result of a tool. That is the
+// end of the hold too: the sender hears that its message went in, and of the next hold both are told anew.
+func TestHeldMessageGoesInWithTheResultOfATool(t *testing.T) {
+	r := newRelayRig(t, "claude", "claude", nil, "")
+	refused := func() int { return r.hub.refused("active") }
+	r.hub.refuses("active", "node_outdated")
+	r.relay(t, "words for chat")
+	r.again(t, time.Minute, refused)
+	r.settle(t, "both are told", func() bool { toSender, told := r.hub.sentTo("main-chat"); return len(toSender) == 1 && told == 1 })
+
+	r.status(proto.StatusWorking)
+	if block := r.pull(t, "active"); !strings.Contains(block, "words for chat") {
+		t.Fatalf("with the result of a tool comes %q", block)
+	}
+	r.relay(t, "more words for chat")
+	r.again(t, 2*time.Hour, refused)
+	r.settle(t, "both are told anew", func() bool {
+		r.later(t, 0)
+		toSender, told := r.hub.sentTo("main-chat")
+		return len(toSender) == 2 && told == 2
+	})
+	toSender, _ := r.hub.sentTo("main-chat")
+	if text := toSender[1].Text; !strings.Contains(text, "takes messages again") || !strings.Contains(text, "has not been delivered yet") {
+		t.Fatalf("the sender reads %q", text)
 	}
 }
 
