@@ -3,6 +3,7 @@ package extension
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"slices"
 )
 
@@ -14,8 +15,9 @@ import (
 // in place (adoptDormant). A registered built-in can also be held and restored live.
 
 type moduleHold struct {
-	off     bool
-	builtin *Extension // the registered built-in while held, including its identity and preferences
+	off      bool
+	compiled bool       // this build has the built-in, though it was held before it registered (HoldBuiltin)
+	builtin  *Extension // the registered built-in while held, including its identity and preferences
 }
 
 // HoldModule records the module switch for id. It reports whether a registered built-in was withdrawn or restored.
@@ -57,6 +59,32 @@ func (r *Registry) HoldModule(id string, off bool) bool {
 		r.settingsWriteLocked(id).finishLocked()
 	}
 	return changed
+}
+
+// HoldBuiltin holds id's switched-off module as HoldModule does, for a built-in this build has but does not register
+// while its module is off.
+func (r *Registry) HoldBuiltin(id string) {
+	r.HoldModule(id, true)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	hold := r.moduleHolds[id]
+	hold.compiled = true
+	r.moduleHolds[id] = hold
+}
+
+// HeldBuiltins are the ids of the built-ins a switched-off module withdrew, in order: no list shows them. One whose
+// place an installed package already took is not among them.
+func (r *Registry) HeldBuiltins() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var ids []string
+	for _, id := range slices.Sorted(maps.Keys(r.moduleHolds)) {
+		hold := r.moduleHolds[id]
+		if hold.off && (hold.compiled || hold.builtin != nil) && r.extensions[id] == nil && r.dormant[id].Source != SourceInstalled {
+			ids = append(ids, id)
+		}
+	}
+	return ids
 }
 
 // ModuleHeld reports whether the module switch is holding this extension's identity dormant.

@@ -331,7 +331,7 @@ const putNodeSessionSQL = `WITH saved AS (
 						) latest
 					) kept
 				))
-				ELSE '{}'::jsonb END,
+				ELSE '{}'::jsonb END
 			-- opening_freeze merges monotonically by (revision, needs_refresh): higher revision wins,
 			-- at equal revision needs_refresh=true wins, and an older node omitting it (NULL) keeps existing.
 			|| jsonb_build_object('opening_freeze', CASE

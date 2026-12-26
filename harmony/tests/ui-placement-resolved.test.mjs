@@ -461,23 +461,184 @@ test('all-released server resolved from HARMONY_UI_PLACEMENTS_RELEASED matches n
     }, OWNER);
     const adoptedComposer = conversationActionLayout(adoptedOrderRead, formFactor, 'composer');
     assert.equal(separateReferenceChoices(adoptedComposer), true, `adopted baseline order splits references (${formFactor})`);
-  }
+    // 8. Explicit orders containing non-Harmony controls (start, middle, end) and overlapping multi-layer orders
+    // must produce identical nativeActionOrder with or without server resolved.
+    const nativeIds = ['core/message.copy', 'core/message.quote', 'core/message.select-text'];
+    const webOnly = 'core/message.web-only';
+    const anchorCases = [
+      { name: 'non-Harmony control at start [x, a, b]', order: [webOnly, 'core/message.copy', 'core/message.quote'], expected: ['core/message.copy', 'core/message.select-text', 'core/message.quote'] },
+      { name: 'non-Harmony control in middle [a, x, b]', order: ['core/message.copy', webOnly, 'core/message.quote'], expected: ['core/message.copy', 'core/message.select-text', 'core/message.quote'] },
+      { name: 'non-Harmony control at end [a, b, x]', order: ['core/message.quote', 'core/message.copy', webOnly], expected: ['core/message.quote', 'core/message.copy', 'core/message.select-text'] },
+    ];
+    for (const tc of anchorCases) {
+      const baseWire = {
+        layout: {
+          owner: OWNER,
+          revision: 'r-non-harmony-anchor',
+          baseline: [{ scope: 'global', region_id: 'core/message.footer', order: tc.order }],
+          overrides: [],
+        },
+        recommendation: { digest: 'd-released', baseline: [] },
+      };
+      const withoutResolved = decodePlacementRead(baseWire, OWNER);
+      const withResolved = decodePlacementRead({ ...baseWire, resolved: allReleasedResolved }, OWNER);
+      const legacyOrder = nativeActionOrder(nativeIds, conversationActionLayout(withoutResolved, formFactor, 'messages'));
+      const resolvedOrder = nativeActionOrder(nativeIds, conversationActionLayout(withResolved, formFactor, 'messages'));
+      assert.deepEqual(resolvedOrder, legacyOrder, `${tc.name} parity (${formFactor})`);
+      assert.deepEqual(resolvedOrder, tc.expected, `${tc.name} expected order (${formFactor})`);
+    }
 
-  // 8. Disjoint explicit order layers stay independent when projected against server displayOrder.
-  const disjointLayout = {
-    visibility: new Map(),
-    edited: new Set(),
-    orders: [
-      ['core/message.star', 'core/message.edit'],
-      ['core/message.quote', 'core/message.copy'],
-    ],
-    displayOrder: [
-      'core/message.quote', 'core/message.star', 'core/message.edit', 'core/message.select-text', 'core/message.copy',
-    ],
-  };
-  const nativeIds = ['core/message.copy', 'core/message.quote', 'core/message.select-text', 'core/message.edit', 'core/message.star'];
-  assert.deepEqual(
-    nativeActionOrder(nativeIds, disjointLayout),
-    ['core/message.quote', 'core/message.copy', 'core/message.select-text', 'core/message.star', 'core/message.edit'],
-  );
+    const overlapNativeIds = ['core/message.copy', 'core/message.quote', 'core/message.select-text', 'core/message.edit', 'core/message.star'];
+    const overlapWire = {
+      layout: {
+        owner: OWNER,
+        revision: 'r-overlap-layers',
+        baseline: [{
+          scope: 'global',
+          region_id: 'core/message.footer',
+          order: [webOnly, 'core/message.edit', 'core/message.quote'],
+        }],
+        overrides: [
+          {
+            scope: formFactor,
+            region_id: 'core/message.footer',
+            order: ['core/message.star', 'core/message.edit'],
+          },
+          {
+            scope,
+            region_id: 'core/message.footer',
+            order: ['core/message.quote', 'core/message.copy'],
+          },
+        ],
+      },
+      recommendation: { digest: 'd-released', baseline: [] },
+    };
+    const overlapWithoutResolved = decodePlacementRead(overlapWire, OWNER);
+    const overlapWithResolved = decodePlacementRead({ ...overlapWire, resolved: allReleasedResolved }, OWNER);
+    assert.deepEqual(
+      nativeActionOrder(overlapNativeIds, conversationActionLayout(overlapWithResolved, formFactor, 'messages')),
+      nativeActionOrder(overlapNativeIds, conversationActionLayout(overlapWithoutResolved, formFactor, 'messages')),
+      `overlapping multi-layer order parity (${formFactor})`,
+    );
+  }
+});
+
+test('nativePlacementActions keeps identical visibility with and without resolved when limit is set; only conversation header enforces limit', () => {
+  for (const formFactor of ['compact', 'regular']) {
+    const scope = `harmony:${formFactor}`;
+    const baseline = [
+      {
+        scope: 'global',
+        region_id: 'core/conversation.header',
+        limit: 1,
+        entries: [
+          { id: 'core/conversation.new-chat', visibility: 'pinned', binding: { hosts: ['harmony'] } },
+          { id: 'core/conversation.share', visibility: 'pinned', binding: { hosts: ['harmony'] } },
+        ],
+      },
+      {
+        scope: 'global',
+        region_id: 'core/composer.actions',
+        limit: 1,
+        entries: [
+          { id: 'core/composer.open-attachments', visibility: 'pinned', binding: { hosts: ['harmony'] } },
+          { id: 'core/composer.model', visibility: 'pinned', binding: { hosts: ['harmony'] } },
+          { id: 'module/voice/dictation', visibility: 'pinned', binding: { hosts: ['harmony'] } },
+        ],
+      },
+      {
+        scope: 'global',
+        region_id: 'core/inbox.list-toolbar',
+        limit: 1,
+        entries: [
+          { id: 'core/inbox.filters', visibility: 'pinned', binding: { hosts: ['harmony'] } },
+          { id: 'core/inbox.search', visibility: 'pinned', binding: { hosts: ['harmony'] } },
+        ],
+      },
+      {
+        scope: 'global',
+        region_id: 'core/tasks.board-toolbar',
+        limit: 1,
+        entries: [
+          { id: 'core/tasks.board-find', visibility: 'pinned', binding: { hosts: ['harmony'] } },
+          { id: 'core/tasks.open-detail', visibility: 'pinned', binding: { hosts: ['harmony'] } },
+        ],
+      },
+    ];
+    const resolved = [
+      {
+        scope,
+        region_id: 'core/conversation.header',
+        count_rule: 'overflow',
+        limit: 1,
+        entries: [
+          { id: 'core/conversation.new-chat', visibility: 'pinned', source: 'adopted' },
+          { id: 'core/conversation.share', visibility: 'pinned', source: 'adopted' },
+        ],
+      },
+      {
+        scope,
+        region_id: 'core/composer.actions',
+        count_rule: 'overflow',
+        limit: 1,
+        entries: [
+          { id: 'core/composer.open-attachments', visibility: 'pinned', source: 'adopted' },
+          { id: 'core/composer.model', visibility: 'pinned', source: 'adopted' },
+          { id: 'module/voice/dictation', visibility: 'pinned', source: 'adopted' },
+        ],
+      },
+      {
+        scope,
+        region_id: 'core/inbox.list-toolbar',
+        count_rule: 'truncate',
+        limit: 1,
+        entries: [
+          { id: 'core/inbox.filters', visibility: 'pinned', source: 'adopted' },
+          { id: 'core/inbox.search', visibility: 'pinned', source: 'adopted' },
+        ],
+      },
+      {
+        scope,
+        region_id: 'core/tasks.board-toolbar',
+        count_rule: 'truncate',
+        limit: 1,
+        entries: [
+          { id: 'core/tasks.board-find', visibility: 'pinned', source: 'adopted' },
+          { id: 'core/tasks.open-detail', visibility: 'pinned', source: 'adopted' },
+        ],
+      },
+    ];
+
+    const baseWire = {
+      layout: { owner: OWNER, revision: 'r-limit-parity', baseline, overrides: [] },
+      recommendation: { digest: 'd-limit', baseline },
+    };
+    const withoutResolved = decodePlacementRead(baseWire, OWNER);
+    const withResolved = decodePlacementRead({ ...baseWire, resolved }, OWNER);
+
+    // 1. Conversation header enforces limit identically on both paths.
+    assert.equal(conversationHeaderLayout(withResolved, formFactor).limit, 1);
+    assert.equal(conversationHeaderLayout(withoutResolved, formFactor).limit, 1);
+
+    // 2. Composer actions (overflow) keeps identical pinned visibility without static trimming.
+    const composerWith = conversationActionLayout(withResolved, formFactor, 'composer');
+    const composerWithout = conversationActionLayout(withoutResolved, formFactor, 'composer');
+    assert.deepEqual(composerWith.visibility, composerWithout.visibility, `composer limit parity (${formFactor})`);
+    assert.equal(composerWith.visibility.get('core/composer.open-attachments'), 'pinned');
+    assert.equal(composerWith.visibility.get('core/composer.model'), 'pinned');
+    assert.equal(composerWith.visibility.get('module/voice/dictation'), 'pinned');
+
+    // 3. Truncate-labeled secondary regions never drop controls and stay identical across both paths.
+    for (const [section, ids] of [
+      ['inboxList', ['core/inbox.filters', 'core/inbox.search']],
+      ['taskBoard', ['core/tasks.board-find', 'core/tasks.open-detail']],
+    ]) {
+      const secWith = secondaryPlacementLayout(withResolved, formFactor, section);
+      const secWithout = secondaryPlacementLayout(withoutResolved, formFactor, section);
+      assert.deepEqual(secWith.visibility, secWithout.visibility, `${section} limit parity (${formFactor})`);
+      for (const id of ids) {
+        assert.equal(secWith.visibility.get(id), 'pinned', `${section} must not drop ${id} (${formFactor})`);
+      }
+    }
+  }
 });

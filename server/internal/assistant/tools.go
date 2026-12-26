@@ -1540,16 +1540,14 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		}
 		picked := gated
 		launcher := s.models().StartLauncher(ctx, picked)
-		s.models().ApplyResolvedToParams(sctx, resolved, params)
+		s.models().ApplyResolvedToParams(sctx, resolved, params, fit)
 		companion := confirmed == nil && resolved.Host == "companion" && strings.TrimSpace(a.Host) == ""
 		prompt = agentprompt.ApplyAgyMode(fit.Agent, a.AgyMode, prompt)
 		if !a.SkipProjectMemory {
 			prompt = s.withProjectContextForAgent(sctx, am.ID, a.Cwd, self, fit.Agent, prompt)
 		}
 		params["prompt"] = s.withCloseoutBrief(sctx, am.ID, prompt, false)
-		if !models.StartTakesModes(fit.Agent) {
-			delete(params, "permission_mode")
-		} else if resolved.Sources.Capability == "launcher_default" && resolved.Capability != "readonly" && fit.AllowAll() {
+		if resolved.Sources.Capability == "launcher_default" && resolved.Capability != "readonly" && fit.AllowAll() && fit.StartMode(proto.ModeBypass) != "" {
 			params["permission_mode"] = "bypassPermissions"
 		}
 		if !models.StartTakesEffort(fit.Agent) {
@@ -1831,7 +1829,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		s.inboxAgentStarted(ctx, self, am.ID, res.Session.SessionID, a.Prompt, task.ID) // an inbox event's conversation: its chain
 		closedDuringStart, linkErr := s.linkStartedAgentTask(ctx, task, am, a.Cwd, res.Session.SessionID, cmp.Or(res.Session.Agent, fit.Snapshot), startRun)
 		warning := startfailure.AgentStartTaskWarning(closedDuringStart, linkErr)
-		note += dispatchcap.EchoLaunchPermission(params, resolved.Capability, resolved.LegacyMode)
+		note += dispatchcap.EchoLaunchPermission(params, resolved.Capability, fit.StartMode(resolved.LegacyMode))
 		if rolePipeline != nil && linkErr == nil {
 			// The Agent already runs on the first stage's prompt (a.Prompt above), so write the document without
 			// sending it again and bind this session to Stage 0. Every later receipt advances the same production
@@ -3151,15 +3149,11 @@ func agentsListLabel(c proto.Session) string {
 
 var healthToolNames = []string{healthhost.Tool, healthhost.StrengthTool}
 
-// healthTools are advertised only to callers the shared Health authorization admits: in LEGACY the known Health
-// space; in CLAIMED the exact claimed installation and a verified owner assistant Health conversation.
+// healthTools are advertised only to callers the shared Health authorization admits: in CLAIMED the exact claimed
+// installation and a verified owner assistant Health conversation.
 func (s *Service) healthTools(ctx context.Context, machine, session string) []proto.Tool {
-	if s.legacyHealthOn() {
-		if s.agentCallerSpace(ctx, machine, session) != SpaceHealth {
-			return nil
-		}
-	} else if !s.healthClaimed(ctx) || !s.healthTell().AuthorizeTool(ctx, machine, session) {
+	if !s.healthClaimed(ctx) || !s.healthTell().AuthorizeTool(ctx, machine, session) {
 		return nil
 	}
-	return localizedMCPTools(toolsNamed(healthhost.EffectiveAdvertisedToolNames(s.legacyHealthOn(), s.ext)), s.toolLanguage(ctx))
+	return localizedMCPTools(toolsNamed(healthhost.EffectiveAdvertisedToolNames(false, s.ext)), s.toolLanguage(ctx))
 }

@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 func (b *t3codeBridge) request(ctx context.Context, method string, params json.RawMessage) (any, error) {
@@ -57,7 +56,7 @@ func (b *t3codeBridge) request(ctx context.Context, method string, params json.R
 			if sid, threadID := b.known(p.Resume); threadID != "" {
 				return b.resumed(ctx, sid, threadID, p.Prompt, pics)
 			}
-			return nil, &rpc.Error{Code: "unsupported", Message: "unsupported: 只能接着 T3 Code 里还在的线程"}
+			return nil, refusal("unsupported", "unsupported: 只能接着 T3 Code 里还在的线程", nil)
 		}
 		asked := t3codeAsked{launcher: strings.TrimSpace(p.Launcher), kind: strings.TrimSpace(p.AgentType),
 			model: strings.TrimSpace(p.Model), effort: strings.TrimSpace(p.Effort), mode: strings.TrimSpace(p.Mode),
@@ -76,7 +75,7 @@ func (b *t3codeBridge) request(ctx context.Context, method string, params json.R
 		return b.waitingRequest(ctx, method, p.SessionID, p.Text, pics, p.Steer)
 	}
 	if threadID == "" {
-		return nil, &rpc.Error{Code: "session_gone", Message: "这个会话已经不在 T3 Code 里了"}
+		return nil, refusal("session_gone", "这个会话已经不在 T3 Code 里了", nil)
 	}
 
 	switch method {
@@ -115,7 +114,7 @@ func (b *t3codeBridge) request(ctx context.Context, method string, params json.R
 		var signIn *t3codeSignInError
 		if errors.As(err, &signIn) || t3codeEscalationDenied(err) {
 			b.logf("t3code bridge: stopping thread %s: %v", threadID, err)
-			return nil, &rpc.Error{Code: "unsupported", Message: "unsupported: 这个线程的权限比 Persona 拿到的高，请在 T3 Code 里停下它"}
+			return nil, refusal("unsupported", "unsupported: 这个线程的权限比 Persona 拿到的高，请在 T3 Code 里停下它", nil)
 		}
 		if err != nil {
 			return nil, err
@@ -138,7 +137,7 @@ func (b *t3codeBridge) request(ctx context.Context, method string, params json.R
 		var signIn *t3codeSignInError
 		if errors.As(err, &signIn) || t3codeEscalationDenied(err) {
 			b.logf("t3code bridge: closing thread %s: %v", threadID, err)
-			return nil, &rpc.Error{Code: "unsupported", Message: "unsupported: 这个线程的权限比 Persona 拿到的高，请在 T3 Code 里归档它"}
+			return nil, refusal("unsupported", "unsupported: 这个线程的权限比 Persona 拿到的高，请在 T3 Code 里归档它", nil)
 		}
 		if err != nil {
 			return nil, err
@@ -146,7 +145,7 @@ func (b *t3codeBridge) request(ctx context.Context, method string, params json.R
 		b.wakeSoon()
 		return ok, nil
 	default:
-		return nil, &rpc.Error{Code: "unsupported", Message: "unsupported: " + method}
+		return nil, refusal("unsupported", "unsupported: "+method, nil)
 	}
 }
 
@@ -380,7 +379,7 @@ func (b *t3codeBridge) startThread(ctx context.Context, cwd, prompt string, pics
 // errT3CodeOutsideProjects refuses a start in a folder no T3 project holds: T3 Code starts a thread only in one of its
 // projects.
 func errT3CodeOutsideProjects() error {
-	return &rpc.Error{Code: "unsupported", Message: "unsupported: 这个文件夹不在 T3 Code 的项目里，先在 T3 Code 里把它加成项目"}
+	return refusal("unsupported", "unsupported: 这个文件夹不在 T3 Code 的项目里，先在 T3 Code 里把它加成项目", nil)
 }
 
 // launch starts a thread in project p with its first message, with the provider, model, thinking effort and mode
@@ -425,6 +424,9 @@ func (b *t3codeBridge) launch(ctx context.Context, p t3codeProject, worktreePath
 		}
 		out, err := Run(ctx, prompt, append(args, p.ID, "-")...)
 		if err != nil {
+			if errors.Is(err, errT3CodeNoCLI) {
+				return t3codeThreadListed{}, refusal("unsupported", err.Error(), nil)
+			}
 			return t3codeThreadListed{}, err
 		}
 		_ = json.Unmarshal(out, &launched)
@@ -463,14 +465,33 @@ func (st t3codeStart) thread(launched t3codeLaunched, p t3codeProject, prompt st
 func (b *t3codeBridge) launchInMode(ctx context.Context, p t3codeProject, prompt string, st t3codeStart) (t3codeLaunched, error) {
 	var launched t3codeLaunched
 	args := st.launchArgs(p, prompt)
+	var err error
 	if st.runtimeMode == "approval-required" {
-		err := b.mcp.call(ctx, "t3_thread_launch", args, &launched)
-		return launched, err
+		err = b.mcp.call(ctx, "t3_thread_launch", args, &launched)
+	} else {
+		err = b.withFullAccess(ctx, "start", func(m *t3codeMCP) error {
+			return m.call(ctx, "t3_thread_launch", args, &launched)
+		})
 	}
-	err := b.withFullAccess(ctx, "start", func(m *t3codeMCP) error {
-		return m.call(ctx, "t3_thread_launch", args, &launched)
-	})
-	return launched, err
+	if err != nil {
+		return launched, b.launchAccessRefusal(p.ID, "start", err)
+	}
+	return launched, nil
+}
+
+// launchAccessRefusal translates a guaranteed pre-dispatch sign-in or mode-escalation refusal during
+// thread launch into a coded delivered:"none" refusal so task-workspace launch receipts are cleared cleanly
+// instead of staying operation_unknown (#42397). Any other error (such as transport/timeout after calling
+// t3_thread_launch) is returned unchanged so callers treat it as uncertain.
+func (b *t3codeBridge) launchAccessRefusal(projectID, what string, err error) error {
+	var signIn *t3codeSignInError
+	if errors.As(err, &signIn) || t3codeEscalationDenied(err) {
+		if b.logf != nil {
+			b.logf("t3code bridge: launching thread in %s (%s): %v", projectID, what, err)
+		}
+		return refusal("unsupported", "unsupported: 无法为这次启动获取 T3 Code 的完整权限，请在 T3 Code 里直接启动或检查权限设置", nil)
+	}
+	return err
 }
 
 // launchArgs are t3_thread_launch's arguments for a thread in project p whose first message is text (may be empty): its

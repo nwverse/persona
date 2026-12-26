@@ -1145,8 +1145,6 @@ func (s *Service) takeTodoForTask(ctx context.Context, planID, conversation stri
 // Terminal-backed sessions (including pi/omp inside a terminal pane) and assistant conversations never match.
 func runtimeCanClose(c proto.Session) bool { return idleclose.RuntimeCanClose(c) }
 
-func runtimeCanInterruptOnly(c proto.Session) bool { return taskapp.RuntimeCanInterruptOnly(c) }
-
 func (s *Service) stopContinuedAgent(ctx context.Context, a TodoAgent, sess proto.Session, listed bool, listErr error) error {
 	return taskapp.StopContinuedAgent(ctx, a.MachineID, a.SessionID, sess, listed, listErr, deviceSessionStop, "session.close", runtimeCanClose, s.call)
 }
@@ -1705,6 +1703,7 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 		if t.Readonly {
 			st.ReadonlyOrigin, st.ReadonlyAt = true, t.startSince.UTC()
 		}
+		st.NoReportChannelSessions = taskapp.RecordNoReportChannel(st.NoReportChannelSessions, s.canonical(mid), sid, t.verifiedReportChannel)
 	}
 	if launched {
 		// The start's own context can be spent already: an unanswered start whose session was just reconciled
