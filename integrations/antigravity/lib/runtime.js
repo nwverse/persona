@@ -13,6 +13,7 @@ import {
   explicitInput,
   explicitInputs,
   isRelevantTurnStep,
+  joinedTurnFailure,
   lastRelevantStep,
   reconcileExportedInputOrdinal,
   replyMatchesStep,
@@ -2003,6 +2004,18 @@ function backgroundTasks(rawId,steps,now=Date.now()){let tasks=backgroundCache.g
     turn.settledBackground = { ref: new WeakRef(tasks), key };
     if (previous && previous.key !== key) rt.sessionsChanged(0);
   }
+  function joinedTurnFailed(rawId, turn, exported, now) {
+    const native = joinedTurnFailure(turn, exported) && readConversationStates().get(rawId), last = maxStepIndex(exported.steps);
+    if (native?.status !== "CASCADE_RUN_STATUS_IDLE" || native.killed || native.not_fully_idle || !(native.step_count > last) ||
+        permissionAsks.get(rawId)?.size || !activeTurns.get(toPersonaId(rawId))?.nativePrompt?.canFinish) {
+      turn.joinedFailure = undefined;
+      return false;
+    }
+    // agy can go on after an error. The turn is over when nothing more is written or streamed for a while.
+    const seen = `${last}|${native.step_count}`;
+    if (turn.joinedFailure?.seen !== seen) turn.joinedFailure = { seen, at: now };
+    return now - Math.max(turn.joinedFailure.at, turn.foregroundAt) >= bgWaitGraceMs;
+  }
   function pollForegroundTurn(rawId, pid, turn, acp, exported, now) {
     const runner = activeTurns.get(pid), native = runner.nativePrompt;
     if (turn.cancelled || turn.compactStopping) {
@@ -2021,6 +2034,14 @@ function backgroundTasks(rawId,steps,now=Date.now()){let tasks=backgroundCache.g
         void recoverStuckIdleSession(rawId, "settled_poll", { acp });
       }
       return;
+    }
+    if (joinedTurnFailed(rawId, turn, exported, now)) {
+      if (!ownedTasks(acp, rawId, backgroundTasks(rawId, exported.steps)).length) {
+        log(JSON.stringify({ event: "agy_joined_turn_failed", session: rawId }));
+        native.finish(); // a late answer finds nobody waiting
+        return;
+      }
+      turn.joinedFailure = undefined; // a command that ends can bring agy back
     }
     const verdict = work.foreground(acp, rawId, turn, exported, now, readConversationStates,
       () => backgroundTasks(rawId, exported.steps));
@@ -5963,7 +5984,8 @@ const runPromptPollTick = (snapshotOverride) => {
     if (!snapshot) {
       const delta = !probe && turn.liveSteps.length && pollTurnExportDeltaSync(rawId, turn);
       const candidate = due && delta && lastRelevantStep(delta.steps, turn.exportedBaseMax);
-      const verifyTail = candidate && (completedReply(candidate) || candidate.type === "ERROR_MESSAGE");
+      const verifyTail = candidate && (completedReply(candidate) || candidate.type === "ERROR_MESSAGE") ||
+        delta && joinedTurnFailed(rawId, turn, { steps: delta.steps, branch: turn.exportBranch }, now);
       if (delta && !verifyTail) {
         snapshot = { exported: { steps: delta.steps, branch: turn.exportBranch } };
       } else if (isUncachedHugeTranscript(rawId)) {
@@ -5983,7 +6005,8 @@ const runPromptPollTick = (snapshotOverride) => {
     const at = exportProgress(turn, snapshot.exported, now, workEpoch);
     if (at !== undefined) markForeground(rawId, pid, turn, at);
     observeCompaction(rawId, pid, turn, steps, params, acp, snapshot.exported.branch);
-    const settledDue = due || completionDue(turn, elapsed, bgWaitGraceMs, quietSettleMs);
+    const settledDue = due || completionDue(turn, elapsed, bgWaitGraceMs, quietSettleMs) ||
+      joinedTurnFailed(rawId, turn, snapshot.exported, now);
     if (settledDue && snapshot.raw || now >= turn.cancelDeadline) {
       pollForegroundTurn(rawId, pid, turn, acp, snapshot.exported, now);
     }
