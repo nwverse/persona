@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/testkit"
@@ -358,11 +359,10 @@ func TestToolSearchRefusalOnSupervisionTurnPreservesSupervisionIsolation(t *test
 			return nil
 		},
 		Prepare: func() {
-			// The owner's first turn already refused and the resident process runs with tool search off, so reset the
-			// in-memory refusal and recycle the process to reproduce a fresh refusal on the supervision delivery.
-			toolSearchRefusals.Lock()
-			clear(toolSearchRefusals.got)
-			toolSearchRefusals.Unlock()
+			// The owner's first turn already refused on the default ("") endpoint and the resident process runs with
+			// tool search off, so overwrite the in-memory refusal with an unmatched sentinel endpoint and recycle the
+			// process to reproduce a fresh refusal on the supervision delivery.
+			nodeassistant.DefaultToolSearchRefusals().Note(f.n.dir, "claude", "claude-owner", "https://reset.invalid")
 			f.n.stopAssistantProcessAndForgetTasks(id)
 		},
 		SendSupervision: func() error {

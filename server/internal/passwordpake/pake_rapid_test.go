@@ -35,6 +35,14 @@ func rapidRequireWitnessHits(t *testing.T, hits map[string]int, names []string) 
 
 func rapidRequireBranchHits(t *testing.T, hits map[string]int, names []string) {
 	t.Helper()
+	if testing.Short() {
+		// rapid.Check reduces checks from 100 to 20 under -short, so a
+		// Draw-driven branch map can miss a branch by chance. The deterministic
+		// witnesses asserted by rapidRequireWitnessHits still verify every
+		// branch under -short; default full runs enforce strict Draw-driven
+		// branch coverage (see docs/lessons/testing.md).
+		return
+	}
 	var missing []string
 	for _, name := range names {
 		if hits[name] == 0 {
@@ -336,54 +344,120 @@ func TestRapidPasswordPakeServerKeyPersistence(t *testing.T) {
 	for _, mode := range corruptModes {
 		required = append(required, "corrupt:"+mode)
 	}
-	genHits := map[string]int{}
-	rapid.Check(t, func(rt *rapid.T) {
-		entry := pool[rapid.IntRange(0, len(pool)-1).Draw(rt, "hub")]
+	witnessHits := map[string]int{}
+	for _, entry := range pool {
 		_, keys1, err := NewServer(entry.hub)
 		if err != nil {
-			rt.Fatalf("NewServer1(%s): %v", entry.hubKind, err)
+			t.Fatalf("witness NewServer1(%s): %v", entry.hubKind, err)
 		}
 		_, keys2, err := NewServer(entry.hub)
 		if err != nil {
-			rt.Fatalf("NewServer2(%s): %v", entry.hubKind, err)
+			t.Fatalf("witness NewServer2(%s): %v", entry.hubKind, err)
 		}
 		if bytes.Equal(keys1, keys2) {
-			rt.Fatalf("NewServer reused encoded key material for hub %s", entry.hubKind)
+			t.Fatalf("witness NewServer reused encoded key material for hub %s", entry.hubKind)
 		}
 		if _, err := Server(keys1); err != nil {
-			rt.Fatalf("Server(keys1) for %s: %v", entry.hubKind, err)
+			t.Fatalf("witness Server(keys1) for %s: %v", entry.hubKind, err)
 		}
 		if _, err := Server(keys2); err != nil {
-			rt.Fatalf("Server(keys2) for %s: %v", entry.hubKind, err)
+			t.Fatalf("witness Server(keys2) for %s: %v", entry.hubKind, err)
 		}
 		restored, err := Server(entry.keys)
 		if err != nil {
-			rt.Fatalf("Server(persisted keys) for %s: %v", entry.hubKind, err)
+			t.Fatalf("witness Server(persisted keys) for %s: %v", entry.hubKind, err)
 		}
-		useFresh := rapid.Bool().Draw(rt, "fresh")
-		server := restored
-		if useFresh {
-			server = entry.fresh
+		rapidPakeReplaySession(t, entry.fresh, entry, entry.sessionA, 0)
+		witnessHits["server:fresh"]++
+		rapidPakeReplaySession(t, restored, entry, entry.sessionA, 0)
+		witnessHits["server:restored"]++
+		witnessHits["hub:"+entry.hubKind]++
+		for _, mode := range corruptModes {
+			corrupted := rapidPakeCorruptKeysDeterministic(mode, entry.keys)
+			err = rapidPakeCallNoPanic(t, "witness Server(corrupted "+mode+")", func() error {
+				_, err := Server(corrupted)
+				return err
+			})
+			if err == nil {
+				t.Fatalf("witness Server accepted corrupted keys mode=%s hub=%s", mode, entry.hubKind)
+			}
+			witnessHits["corrupt:"+mode]++
 		}
-		rapidPakeReplaySession(rt, server, entry, entry.sessionA, 0)
-		if useFresh {
-			genHits["server:fresh"]++
-		} else {
-			genHits["server:restored"]++
+	}
+	rapidRequireWitnessHits(t, witnessHits, required)
+	genHits := map[string]int{}
+	rapid.Check(t, func(rt *rapid.T) {
+		samples := rapid.IntRange(4, 6).Draw(rt, "samples")
+		for i := 0; i < samples; i++ {
+			prefix := fmt.Sprintf("s%d_", i)
+			entry := pool[rapid.IntRange(0, len(pool)-1).Draw(rt, prefix+"hub")]
+			_, keys1, err := NewServer(entry.hub)
+			if err != nil {
+				rt.Fatalf("NewServer1(%s): %v", entry.hubKind, err)
+			}
+			_, keys2, err := NewServer(entry.hub)
+			if err != nil {
+				rt.Fatalf("NewServer2(%s): %v", entry.hubKind, err)
+			}
+			if bytes.Equal(keys1, keys2) {
+				rt.Fatalf("NewServer reused encoded key material for hub %s", entry.hubKind)
+			}
+			if _, err := Server(keys1); err != nil {
+				rt.Fatalf("Server(keys1) for %s: %v", entry.hubKind, err)
+			}
+			if _, err := Server(keys2); err != nil {
+				rt.Fatalf("Server(keys2) for %s: %v", entry.hubKind, err)
+			}
+			restored, err := Server(entry.keys)
+			if err != nil {
+				rt.Fatalf("Server(persisted keys) for %s: %v", entry.hubKind, err)
+			}
+			useFresh := rapid.Bool().Draw(rt, prefix+"fresh")
+			server := restored
+			if useFresh {
+				server = entry.fresh
+			}
+			rapidPakeReplaySession(rt, server, entry, entry.sessionA, 0)
+			if useFresh {
+				genHits["server:fresh"]++
+			} else {
+				genHits["server:restored"]++
+			}
+			genHits["hub:"+entry.hubKind]++
+			mode := rapidPickString(rt, prefix+"corrupt", corruptModes)
+			corrupted := rapidPakeCorruptKeys(rt, prefix+"corrupt_", mode, entry.keys)
+			err = rapidPakeCallNoPanic(rt, "Server(corrupted)", func() error {
+				_, err := Server(corrupted)
+				return err
+			})
+			if err == nil {
+				rt.Fatalf("Server accepted corrupted keys mode=%s hub=%s", mode, entry.hubKind)
+			}
+			genHits["corrupt:"+mode]++
 		}
-		genHits["hub:"+entry.hubKind]++
-		mode := rapidPickString(rt, "corrupt", corruptModes)
-		corrupted := rapidPakeCorruptKeys(rt, "corrupt_", mode, entry.keys)
-		err = rapidPakeCallNoPanic(rt, "Server(corrupted)", func() error {
-			_, err := Server(corrupted)
-			return err
-		})
-		if err == nil {
-			rt.Fatalf("Server accepted corrupted keys mode=%s hub=%s", mode, entry.hubKind)
-		}
-		genHits["corrupt:"+mode]++
 	})
 	rapidRequireBranchHits(t, genHits, required)
+}
+
+// rapidPakeCorruptKeysDeterministic mutates keys with fixed offsets and lengths
+// so deterministic witnesses cover every corruption mode.
+func rapidPakeCorruptKeysDeterministic(mode string, keys []byte) []byte {
+	switch mode {
+	case "truncate":
+		return append([]byte(nil), keys[:len(keys)/2]...)
+	case "trailing":
+		return append(append([]byte(nil), keys...), 0xde, 0xad, 0xbe, 0xef)
+	case "bitflip":
+		out := append([]byte(nil), keys...)
+		out[0] ^= 0x01
+		return out
+	case "empty":
+		return []byte{}
+	case "garbage":
+		return []byte{0x00, 0xde, 0xad, 0xbe, 0xef}
+	default:
+		return nil
+	}
 }
 
 func rapidPakeCorruptKeys(rt *rapid.T, prefix, mode string, keys []byte) []byte {
@@ -445,6 +519,149 @@ var rapidPakeScenarios = []string{
 	"login-fresh-A", "login-restored-A", "login-fresh-B", "login-restored-B",
 	"replay-ke3", "replay-clientmac",
 	"wrong-password", "wrong-credid", "cross-hub", "wrong-context-server",
+}
+
+func rapidPakeRunScenario(tb rapidTB, pool []rapidPakeEntry, negatives []rapidPakeNegativeCache, scenario string, entry rapidPakeEntry) {
+	tb.Helper()
+	switch scenario {
+	case "login-fresh-A":
+		rapidPakeReplaySession(tb, entry.fresh, entry, entry.sessionA, 0)
+	case "login-restored-A":
+		restored, err := Server(entry.keys)
+		if err != nil {
+			tb.Fatalf("login-restored-A Server(keys): %v", err)
+		}
+		rapidPakeReplaySession(tb, restored, entry, entry.sessionA, 0)
+	case "login-fresh-B":
+		rapidPakeReplaySession(tb, entry.fresh, entry, entry.sessionB, 1)
+	case "login-restored-B":
+		restored, err := Server(entry.keys)
+		if err != nil {
+			tb.Fatalf("login-restored-B Server(keys): %v", err)
+		}
+		rapidPakeReplaySession(tb, restored, entry, entry.sessionB, 1)
+	case "replay-ke3":
+		restored, err := Server(entry.keys)
+		if err != nil {
+			tb.Fatalf("replay-ke3 Server(keys): %v", err)
+		}
+		ke3A, err := restored.Deserialize.KE3(entry.sessionA.ke3)
+		if err != nil {
+			tb.Fatalf("replay-ke3 parse: %v", err)
+		}
+		rapidPakeRequireError(tb, "replay KE3 A into session B", restored.LoginFinish(ke3A, entry.sessionB.clientMAC))
+	case "replay-clientmac":
+		restored, err := Server(entry.keys)
+		if err != nil {
+			tb.Fatalf("replay-clientmac Server(keys): %v", err)
+		}
+		ke3B, err := restored.Deserialize.KE3(entry.sessionB.ke3)
+		if err != nil {
+			tb.Fatalf("replay-clientmac parse: %v", err)
+		}
+		rapidPakeRequireError(tb, "replay ClientMAC A into session B", restored.LoginFinish(ke3B, entry.sessionA.clientMAC))
+	case "wrong-password":
+		restored, err := Server(entry.keys)
+		if err != nil {
+			tb.Fatalf("wrong-password Server(keys): %v", err)
+		}
+		ke1, err := restored.Deserialize.KE1(negatives[entry.index].wrongPasswordKE1)
+		if err != nil {
+			tb.Fatalf("wrong-password parse KE1: %v", err)
+		}
+		_, serverOpts := rapidPakeSessionOptions(entry.index, 0)
+		ke2, _, err := restored.GenerateKE2(ke1, entry.clientRecord, serverOpts...)
+		if err != nil {
+			tb.Fatalf("wrong-password GenerateKE2: %v", err)
+		}
+		got := ke2.Serialize()
+		if !bytes.Equal(got, negatives[entry.index].wrongPasswordKE2) {
+			tb.Fatalf("wrong-password KE2 differs from cached rejection transcript")
+		}
+		if bytes.Equal(got, entry.sessionA.ke2) {
+			tb.Fatalf("wrong-password KE2 equals valid KE2")
+		}
+	case "wrong-credid":
+		restored, err := Server(entry.keys)
+		if err != nil {
+			tb.Fatalf("wrong-credid Server(keys): %v", err)
+		}
+		ke1, err := restored.Deserialize.KE1(entry.sessionA.ke1)
+		if err != nil {
+			tb.Fatalf("wrong-credid parse KE1: %v", err)
+		}
+		_, serverOpts := rapidPakeSessionOptions(entry.index, 0)
+		wrongRecord := &opaque.ClientRecord{
+			CredentialIdentifier: []byte("wrong-cred"),
+			ClientIdentity:       ClientIdentity,
+			RegistrationRecord:   entry.clientRecord.RegistrationRecord,
+		}
+		ke2, _, err := restored.GenerateKE2(ke1, wrongRecord, serverOpts...)
+		if err != nil {
+			tb.Fatalf("wrong-credid GenerateKE2: %v", err)
+		}
+		got := ke2.Serialize()
+		if !bytes.Equal(got, negatives[entry.index].wrongCredIDKE2) {
+			tb.Fatalf("wrong-credid KE2 differs from cached rejection transcript")
+		}
+		if bytes.Equal(got, entry.sessionA.ke2) {
+			tb.Fatalf("wrong-credid KE2 equals valid KE2")
+		}
+	case "cross-hub":
+		otherEntry := pool[(entry.index+1)%len(pool)]
+		other, err := Server(otherEntry.keys)
+		if err != nil {
+			tb.Fatalf("cross-hub Server(other keys): %v", err)
+		}
+		ke1, err := other.Deserialize.KE1(entry.sessionA.ke1)
+		if err != nil {
+			tb.Fatalf("cross-hub parse KE1: %v", err)
+		}
+		_, serverOpts := rapidPakeSessionOptions(entry.index, 0)
+		ke2, _, err := other.GenerateKE2(ke1, entry.clientRecord, serverOpts...)
+		if err != nil {
+			tb.Fatalf("cross-hub GenerateKE2: %v", err)
+		}
+		got := ke2.Serialize()
+		if !bytes.Equal(got, negatives[entry.index].crossHubKE2) {
+			tb.Fatalf("cross-hub KE2 differs from cached rejection transcript")
+		}
+		if bytes.Equal(got, entry.sessionA.ke2) {
+			tb.Fatalf("cross-hub KE2 equals valid KE2")
+		}
+	case "wrong-context-server":
+		wrongCfg := Configuration()
+		wrongCfg.Context = []byte("persona/client-password-login/wrong")
+		km, err := wrongCfg.DecodeServerKeyMaterial(entry.keys)
+		if err != nil {
+			tb.Fatalf("wrong-context-server DecodeServerKeyMaterial: %v", err)
+		}
+		wrongServer, err := wrongCfg.Server()
+		if err != nil {
+			tb.Fatalf("wrong-context-server Server: %v", err)
+		}
+		if err := wrongServer.SetKeyMaterial(km); err != nil {
+			tb.Fatalf("wrong-context-server SetKeyMaterial: %v", err)
+		}
+		ke1, err := wrongServer.Deserialize.KE1(entry.sessionA.ke1)
+		if err != nil {
+			tb.Fatalf("wrong-context-server parse KE1: %v", err)
+		}
+		_, serverOpts := rapidPakeSessionOptions(entry.index, 0)
+		ke2, _, err := wrongServer.GenerateKE2(ke1, entry.clientRecord, serverOpts...)
+		if err != nil {
+			tb.Fatalf("wrong-context-server GenerateKE2: %v", err)
+		}
+		got := ke2.Serialize()
+		if !bytes.Equal(got, negatives[entry.index].wrongContextServerKE2) {
+			tb.Fatalf("wrong-context-server KE2 differs from cached rejection transcript")
+		}
+		if bytes.Equal(got, entry.sessionA.ke2) {
+			tb.Fatalf("wrong-context-server KE2 equals valid KE2")
+		}
+	default:
+		tb.Fatalf("unknown scenario %q", scenario)
+	}
 }
 
 func TestRapidPasswordPakeRealConfigurationInvariants(t *testing.T) {
@@ -626,9 +843,26 @@ func TestRapidPasswordPakeRealConfigurationInvariants(t *testing.T) {
 	for _, entry := range pool {
 		required = append(required, "hub:"+entry.hubKind)
 	}
+	deterministicEntries := func(scenario string) []rapidPakeEntry {
+		switch scenario {
+		case "login-fresh-B", "login-restored-B", "replay-ke3", "replay-clientmac":
+			return pool[:1]
+		default:
+			return pool
+		}
+	}
+	for _, scenario := range rapidPakeScenarios {
+		for _, entry := range deterministicEntries(scenario) {
+			rapidPakeRunScenario(t, pool, negatives, scenario, entry)
+			witnessHits["scenario:"+scenario]++
+			witnessHits["hub:"+entry.hubKind]++
+		}
+	}
+	rapidRequireWitnessHits(t, witnessHits, required)
+
 	genHits := map[string]int{}
 	rapid.Check(t, func(rt *rapid.T) {
-		samples := rapid.IntRange(2, 3).Draw(rt, "samples")
+		samples := rapid.IntRange(8, 12).Draw(rt, "samples")
 		for i := 0; i < samples; i++ {
 			prefix := fmt.Sprintf("s%d_", i)
 			scenario := rapidPickString(rt, prefix+"scenario", rapidPakeScenarios)
@@ -639,145 +873,7 @@ func TestRapidPasswordPakeRealConfigurationInvariants(t *testing.T) {
 			default:
 				entry = pool[rapid.IntRange(0, len(pool)-1).Draw(rt, prefix+"entry")]
 			}
-			switch scenario {
-			case "login-fresh-A":
-				rapidPakeReplaySession(rt, entry.fresh, entry, entry.sessionA, 0)
-			case "login-restored-A":
-				restored, err := Server(entry.keys)
-				if err != nil {
-					rt.Fatalf("login-restored-A Server(keys): %v", err)
-				}
-				rapidPakeReplaySession(rt, restored, entry, entry.sessionA, 0)
-			case "login-fresh-B":
-				rapidPakeReplaySession(rt, entry.fresh, entry, entry.sessionB, 1)
-			case "login-restored-B":
-				restored, err := Server(entry.keys)
-				if err != nil {
-					rt.Fatalf("login-restored-B Server(keys): %v", err)
-				}
-				rapidPakeReplaySession(rt, restored, entry, entry.sessionB, 1)
-			case "replay-ke3":
-				restored, err := Server(entry.keys)
-				if err != nil {
-					rt.Fatalf("replay-ke3 Server(keys): %v", err)
-				}
-				ke3A, err := restored.Deserialize.KE3(entry.sessionA.ke3)
-				if err != nil {
-					rt.Fatalf("replay-ke3 parse: %v", err)
-				}
-				rapidPakeRequireError(rt, "replay KE3 A into session B", restored.LoginFinish(ke3A, entry.sessionB.clientMAC))
-			case "replay-clientmac":
-				restored, err := Server(entry.keys)
-				if err != nil {
-					rt.Fatalf("replay-clientmac Server(keys): %v", err)
-				}
-				ke3B, err := restored.Deserialize.KE3(entry.sessionB.ke3)
-				if err != nil {
-					rt.Fatalf("replay-clientmac parse: %v", err)
-				}
-				rapidPakeRequireError(rt, "replay ClientMAC A into session B", restored.LoginFinish(ke3B, entry.sessionA.clientMAC))
-			case "wrong-password":
-				restored, err := Server(entry.keys)
-				if err != nil {
-					rt.Fatalf("wrong-password Server(keys): %v", err)
-				}
-				ke1, err := restored.Deserialize.KE1(negatives[entry.index].wrongPasswordKE1)
-				if err != nil {
-					rt.Fatalf("wrong-password parse KE1: %v", err)
-				}
-				_, serverOpts := rapidPakeSessionOptions(entry.index, 0)
-				ke2, _, err := restored.GenerateKE2(ke1, entry.clientRecord, serverOpts...)
-				if err != nil {
-					rt.Fatalf("wrong-password GenerateKE2: %v", err)
-				}
-				got := ke2.Serialize()
-				if !bytes.Equal(got, negatives[entry.index].wrongPasswordKE2) {
-					rt.Fatalf("wrong-password KE2 differs from cached rejection transcript")
-				}
-				if bytes.Equal(got, entry.sessionA.ke2) {
-					rt.Fatalf("wrong-password KE2 equals valid KE2")
-				}
-			case "wrong-credid":
-				restored, err := Server(entry.keys)
-				if err != nil {
-					rt.Fatalf("wrong-credid Server(keys): %v", err)
-				}
-				ke1, err := restored.Deserialize.KE1(entry.sessionA.ke1)
-				if err != nil {
-					rt.Fatalf("wrong-credid parse KE1: %v", err)
-				}
-				_, serverOpts := rapidPakeSessionOptions(entry.index, 0)
-				wrongRecord := &opaque.ClientRecord{
-					CredentialIdentifier: []byte("wrong-cred"),
-					ClientIdentity:       ClientIdentity,
-					RegistrationRecord:   entry.clientRecord.RegistrationRecord,
-				}
-				ke2, _, err := restored.GenerateKE2(ke1, wrongRecord, serverOpts...)
-				if err != nil {
-					rt.Fatalf("wrong-credid GenerateKE2: %v", err)
-				}
-				got := ke2.Serialize()
-				if !bytes.Equal(got, negatives[entry.index].wrongCredIDKE2) {
-					rt.Fatalf("wrong-credid KE2 differs from cached rejection transcript")
-				}
-				if bytes.Equal(got, entry.sessionA.ke2) {
-					rt.Fatalf("wrong-credid KE2 equals valid KE2")
-				}
-			case "cross-hub":
-				otherEntry := pool[(entry.index+1)%len(pool)]
-				other, err := Server(otherEntry.keys)
-				if err != nil {
-					rt.Fatalf("cross-hub Server(other keys): %v", err)
-				}
-				ke1, err := other.Deserialize.KE1(entry.sessionA.ke1)
-				if err != nil {
-					rt.Fatalf("cross-hub parse KE1: %v", err)
-				}
-				_, serverOpts := rapidPakeSessionOptions(entry.index, 0)
-				ke2, _, err := other.GenerateKE2(ke1, entry.clientRecord, serverOpts...)
-				if err != nil {
-					rt.Fatalf("cross-hub GenerateKE2: %v", err)
-				}
-				got := ke2.Serialize()
-				if !bytes.Equal(got, negatives[entry.index].crossHubKE2) {
-					rt.Fatalf("cross-hub KE2 differs from cached rejection transcript")
-				}
-				if bytes.Equal(got, entry.sessionA.ke2) {
-					rt.Fatalf("cross-hub KE2 equals valid KE2")
-				}
-			case "wrong-context-server":
-				wrongCfg := Configuration()
-				wrongCfg.Context = []byte("persona/client-password-login/wrong")
-				km, err := wrongCfg.DecodeServerKeyMaterial(entry.keys)
-				if err != nil {
-					rt.Fatalf("wrong-context-server DecodeServerKeyMaterial: %v", err)
-				}
-				wrongServer, err := wrongCfg.Server()
-				if err != nil {
-					rt.Fatalf("wrong-context-server Server: %v", err)
-				}
-				if err := wrongServer.SetKeyMaterial(km); err != nil {
-					rt.Fatalf("wrong-context-server SetKeyMaterial: %v", err)
-				}
-				ke1, err := wrongServer.Deserialize.KE1(entry.sessionA.ke1)
-				if err != nil {
-					rt.Fatalf("wrong-context-server parse KE1: %v", err)
-				}
-				_, serverOpts := rapidPakeSessionOptions(entry.index, 0)
-				ke2, _, err := wrongServer.GenerateKE2(ke1, entry.clientRecord, serverOpts...)
-				if err != nil {
-					rt.Fatalf("wrong-context-server GenerateKE2: %v", err)
-				}
-				got := ke2.Serialize()
-				if !bytes.Equal(got, negatives[entry.index].wrongContextServerKE2) {
-					rt.Fatalf("wrong-context-server KE2 differs from cached rejection transcript")
-				}
-				if bytes.Equal(got, entry.sessionA.ke2) {
-					rt.Fatalf("wrong-context-server KE2 equals valid KE2")
-				}
-			default:
-				rt.Fatalf("unknown scenario %q", scenario)
-			}
+			rapidPakeRunScenario(rt, pool, negatives, scenario, entry)
 			genHits["scenario:"+scenario]++
 			genHits["hub:"+entry.hubKind]++
 		}

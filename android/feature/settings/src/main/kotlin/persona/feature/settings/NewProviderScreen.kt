@@ -83,6 +83,7 @@ internal fun NewProviderPage(
     var choosingEffort by remember { mutableStateOf(false) }
     var choosingVia by remember { mutableStateOf(false) }
     var more by remember { mutableStateOf(false) }
+    var expandedGroup by rememberSaveable { mutableStateOf<String?>(null) }
     var advanced by rememberSaveable { mutableStateOf(false) }
     var newModel by rememberSaveable { mutableStateOf("") }
     var modelQuery by rememberSaveable { mutableStateOf("") }
@@ -203,7 +204,8 @@ internal fun NewProviderPage(
         manager?.let { owner -> item("manager") { ModelConfigurationOwner(owner) } }
         if (!state.loaded) item("loading") { JLoading() }
         when (state.step) {
-            WizardStep.Pick -> if (state.loaded) pickStep(res, state, model::choose, onPaste = model::openPaste, onAlias = { foundImport = it })
+            WizardStep.Pick -> if (state.loaded) pickStep(res, state, model::choose, onPaste = model::openPaste, onAlias = { foundImport = it },
+                expandedGroup = expandedGroup, onToggleGroup = { expandedGroup = if (expandedGroup == it) null else it })
             WizardStep.Paste -> pasteStep(state, model::editPaste, onRetry = { scope.launch { model.parsePaste() } },
                 onSomethingElse = model::pasteSomethingElse, onDraft = model::choosePasteDraft, onAction = model::choosePasteAction)
             WizardStep.Key -> if (preset != null) keyStep(state, preset, editable, model::editKey, model::setAssign,

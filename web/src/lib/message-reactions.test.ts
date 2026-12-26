@@ -3,7 +3,7 @@ import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { beforeEach, expect, it, vi } from "vitest";
 import { ApiError, api } from "./api";
-import { ReactionCache, useReactionCanWrite, useReactions } from "./message-reactions";
+import { ReactionCache, useReactions } from "./message-reactions";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -134,54 +134,27 @@ it("retains a queued choice when the live snapshot overtakes the first write", a
   expect(failed).not.toHaveBeenCalled();
 });
 
-it("useReactionCanWrite skips requests when disabled, shares ReactionCache with useReactions, and unsubscribes on unmount", async () => {
+it("the messages of one chat share a ReactionCache, follow can_write, and unsubscribe on unmount", async () => {
   events.clear();
   const host = document.createElement("div");
   document.body.append(host);
   const root = createRoot(host);
-  let canWriteVal = false;
-  let reactionsCanWrite = false;
-
-  function DisabledProbe() {
-    canWriteVal = useReactionCanWrite({ mid: "host-disabled", sid: "chat-disabled", item: "m1", fingerprint: "fp" }, "h", undefined, false);
+  const can: Record<string, boolean> = {};
+  function Probe({ id }: { id: string }) {
+    can[id] = useReactions("host-shared", "chat-shared", "h-shared", undefined, id, "fp").view.canWrite;
     return null;
   }
-
   try {
-    act(() => root.render(createElement(DisabledProbe)));
-    expect(canWriteVal).toBe(false);
-    expect(request).not.toHaveBeenCalled();
-    expect(events.size).toBe(0);
-
     request
       .mockResolvedValueOnce({ history: "h-shared", revision: 2, can_write: true, items: [] })
       .mockResolvedValueOnce({ history: "h-shared", revision: 3, can_write: false, items: [] });
-
-    function SharedProbe() {
-      const { view } = useReactions("host-shared", "chat-shared", "h-shared", undefined, "m1", "fp");
-      reactionsCanWrite = view.canWrite;
-      canWriteVal = useReactionCanWrite({ mid: "host-shared", sid: "chat-shared", item: "m1", fingerprint: "fp" }, "h-shared", undefined, true);
-      return null;
-    }
-
-    act(() => root.render(createElement(SharedProbe)));
-    await vi.waitFor(() => {
-      expect(canWriteVal).toBe(true);
-      expect(reactionsCanWrite).toBe(true);
-    });
-    // Both hooks share a single ReactionCache and issue only one initial GET.
+    act(() => root.render([createElement(Probe, { id: "m1", key: 1 }), createElement(Probe, { id: "m2", key: 2 })]));
+    await vi.waitFor(() => expect(can).toEqual({ m1: true, m2: true }));
     expect(request).toHaveBeenCalledTimes(1);
-    expect(events.has("assistant_message_reactions")).toBe(true);
-
-    // Broadcast update flips can_write to false across both hooks.
     act(() => {
       events.get("assistant_message_reactions")!({ machine_id: "host-shared", session_id: "chat-shared", revision: 3 });
     });
-    await vi.waitFor(() => {
-      expect(canWriteVal).toBe(false);
-      expect(reactionsCanWrite).toBe(false);
-    });
-
+    await vi.waitFor(() => expect(can).toEqual({ m1: false, m2: false }));
     act(() => root.unmount());
     expect(events.size).toBe(0);
   } finally {

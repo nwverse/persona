@@ -7,7 +7,7 @@ This directory holds the bounded L1 TLA+ models for the cross-client UX state ma
 | --- | --- | --- |
 | `spec/formal/ux/chat-scroll/ChatScrollU4.tla` | **U4 [P1] History scroll, send and undo** | `web/src/lib/chat-scroll-fsm.ts` and the scroll mode transitions in `web/src/views/shell/chat/ChatView.tsx` |
 | `spec/formal/ux/approval-wait/ApprovalWaitU2.tla` | **U2 [P0] Native approval cards and terminal screen cards are mutually exclusive** | `web/src/lib/approval-wait.ts` |
-| `spec/formal/ux/chat-timeline/ChatTimelineU7.tla` | **U7 [P1] Chat timeline causal ordering and convergence** | Wave 5 PR 1 specification only: no production code yet. Server trace emitters follow in Wave 5 PR 2 and the four clients in Wave 5 PR 3-6; shared contract data is `spec/fixtures/chat-timeline/`. |
+| `spec/formal/ux/chat-timeline/ChatTimelineU7.tla` | **U7 [P1] Chat timeline causal ordering and convergence** | Wave 5 PR 1 specification and shared contract data (`spec/fixtures/chat-timeline/`); Wave 5 PR 2 adds the server causal-anchor helpers and real-code Go trace emitter (`server/internal/assistant/feedwindow/causal.go`, `formal_trace_test.go`). Four-client adoption follows in Wave 5 PR 3-6. |
 
 All modules reuse the shared L1 harness under `spec/formal/harness/` directly: no Python or shell helper
 is copied. The harness supplies the four anti-vacuity gates (`spec/formal/harness/anti_vacuity.py`), the
@@ -44,13 +44,18 @@ client adoption remains in Wave 5 PR 2-6.
   `ablate.cfg`, `ablate_causal.cfg`, `ablate_unanchored.cfg`, and one `probe_<Name>.cfg` per
   reachability probe.
 - `spec/formal/ux/chat-timeline/traces/` - eight reference JSONL traces (75 checkpoints) replayed over
-  the exported TLC graph. They are not production code traces; Server/client trace emitters follow in
-  Wave 5 PR 2-6.
+  the exported TLC graph. Wave 5 PR 2 adds the server-side real-code Go emitter
+  (`server/internal/assistant/feedwindow/formal_trace_test.go`); client emitters follow in Wave 5 PR 3-6.
 - `spec/fixtures/chat-timeline/` - shared cross-client contract fixtures (`README.md`, `schema.json`,
   `cases.json`, 13 scenarios) and `scripts/test/test_chat_timeline_fixtures.py`.
 - `web/src/lib/ux-formal-trace.test.ts` - real-code JSONL trace emitter. It drives the production
   functions with deterministic targeted scenarios and a seeded Mulberry32 PRNG (no `Math.random`, no
   stubs, no production edits) and writes traces only when `PERSONA_UX_TRACE_DIR` is set.
+- `server/internal/assistant/feedwindow/causal.go` and `formal_trace_test.go` - server-side U7 causal
+  anchor helpers and the real-code Go JSONL trace emitter. The test drives the production helpers,
+  writes traces only when `PERSONA_CHAT_TIMELINE_TRACE_DIR` is set and validates them with
+  `spec/formal/harness/trace_validator.py --tamper-selftest` when `PERSONA_CHAT_TIMELINE_GRAPH_DOT`
+  names a fresh TLC graph.
 - `scripts/ci/verify_formal_ux.sh` - local opt-in runner for all three modules: Gates 1-4, real
   TypeScript trace export for the Wave 3 models, trace refinement and `--tamper-selftest`.
 
@@ -209,9 +214,11 @@ With `PERSONA_UX_TRACE_DIR` set, the test writes one JSONL stream per scenario u
 regenerates traces from the current TypeScript on every run and validates each model's directory against
 its fresh `graph.dot` with `spec/formal/harness/trace_validator.py --tamper-selftest`, which rejects all
 eight tamper classes (illegal initial action, skipped transition, forged state, unknown action, seq gap,
-interleaved scenarios, empty file and tampered second append segment). `ChatTimelineU7` has no
-production trace emitter in Wave 5 PR 1: its committed reference traces are validated against its fresh
-graph with the same tamper self-test.
+interleaved scenarios, empty file and tampered second append segment). `ChatTimelineU7`'s Wave 5 PR 2 server trace emitter lives in
+`server/internal/assistant/feedwindow/formal_trace_test.go` and writes JSONL scenarios that exercise the
+production server causal-anchor helpers; `scripts/ci/verify_formal_ux.sh` also runs it and validates its
+traces against the fresh graph alongside the committed reference traces. Wave 5 PR 3-6 add the client
+emitters.
 
 ## Running it
 

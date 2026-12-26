@@ -769,6 +769,12 @@ func (d *DB) activateConversationSegment(ctx context.Context, machine, session, 
 		if err != nil || !clear {
 			return err
 		}
+		// U7: commit the feed clear fence atomically. assistant_feed causal_seq is an
+		// independent per-conversation feed counter, never comparable to the transcript
+		// clear_floor_seq coordinate; persist the new causal epoch and pre-clear feed max seq.
+		if err := advanceFeedCausalClearTx(ctx, tx, session); err != nil {
+			return err
+		}
 		// A successful clear stands on its own. A later rejected input must remain on the new segment.
 		if err := resolveConversationSwitch(ctx, tx, machine, session, operation, "accepted", "", switchSettlement{keepHandoff: true}); err != nil {
 			return err

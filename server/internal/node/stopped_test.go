@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -88,7 +89,7 @@ func TestStoppedRuntimeRowIsUnchanged(t *testing.T) {
 				if ownership == "known" {
 					n.runtimes.known[sidA] = knownSession{runtime: proto.EnginePaseo, label: "Paseo", at: time.Now()}
 				} else {
-					n.runtimes.unlisted = map[string]unlistedOf{proto.EnginePaseo: {set: map[string]bool{sidA: true}}}
+					n.runtimes.unlisted = map[string]runtimereg.Unlisted{proto.EnginePaseo: {Set: map[string]bool{sidA: true}}}
 				}
 				row := byID(listSessions(t, n))[sidA]
 				if row.SessionID != sidA || row.Status != proto.StatusOffline || row.Capabilities != nil || row.ReadOnlyReason != "" {

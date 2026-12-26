@@ -8397,6 +8397,48 @@ The three tail selectors are exclusive and cannot be combined with `since`, `pag
 The conversation's `clear_floor_at` bounds timeline and pending feed items. A cursor for another conversation or a
 clear floor that has changed receives HTTP 400. Use the existing `before_clear=1` mode to read pre-clear history.
 
+### Chat feed causal anchors (U7, `#40625`)
+
+Assistant feed items may carry four optional, backward-compatible causal fields: `turn_id` (the prose turn identity
+when the server can prove it), `after_item_id` (the transcript item after which the card renders; the same field name
+and meaning as a historical branch feed item), `causal_seq` (a positive, per-conversation monotonic sequence assigned
+when the server writes the item) and `causal_epoch` (the positive generation of the conversation that wrote it).
+Older managers and older stored rows omit all four or carry zero/absent values; clients must keep their existing
+wall-clock merge for such legacy feed items and must never infer an anchor from timestamps or body text.
+
+The assistant feed write path (including task and plan cards, receipts, notices, views, handoff updates and message
+cards) stores and emits the same causal fields on `assistant_feed` WebSocket frames, initial and paginated
+`GET /api/v1/assistant/conversations/{id}/feed` responses, tail and pending pages, and reconnect catch-up. Event-log
+resume replays the stored frame unchanged, and non-resume catch-up rereads the same rows, so out-of-order delivery,
+duplicates, pagination and reconnect converge on one server-assigned sequence and one epoch for every feed ID.
+`after_item_id` anchors a card to the turn or item that caused it; a card anchored to the turn's user item renders
+after the assistant reply of that turn and before the next user item (`U7-CAUSAL-PRECEDENCE`). Cards whose anchor is
+not in the loaded transcript window stay held until the page that contains it arrives (`U7-ANCHOR-RESOLUTION`);
+unanchored or legacy cards use the deterministic settled fallback (`U7-SETTLED-LIVENESS`).
+
+#### Clear floor and branch rewind for the feed
+
+The wire `clear_floor_seq` defined under "Direction conversation clearing" is the transcript segment's exclusive
+lower bound; the shared fixture mapping `clear_floor = clear_floor_seq + 1` applies to transcript and effective causal
+sequences. `assistant_feed.causal_seq` is an independent per-conversation feed counter and is never compared with the
+transcript `clear_floor_seq` coordinate. In the direction clear commit transaction the server atomically persists the
+feed clear fence in `assistant_feed_causal_state`: it advances `causal_epoch`, records that new generation as
+`clear_epoch`, records the highest pre-clear feed `causal_seq` as `clear_before_seq`, and keeps the next feed sequence
+strictly above `clear_before_seq`. Default (after-clear) reads drop every non-legacy feed card whose `causal_epoch` is
+older than `clear_epoch` or whose `causal_seq` is at or below `clear_before_seq`, so a pre-clear card with a high feed
+sequence and a clock-skewed timestamp cannot survive; cards written after the clear carry the newer epoch and a higher
+sequence and are retained. Legacy pre-U7 rows (`causal_epoch = 0` and `causal_seq = 0`) keep the existing
+`clear_floor_at` time window and are never given a fabricated sequence. The feed response includes `clear_floor_seq`
+alongside `clear_floor_at` after a clear commits, and `before_clear=1` reads earlier cards through the existing
+cursor.
+
+A committed historical branch rewind is an authoritative rewrite: it advances the causal epoch without changing the
+clear fence, archives every feed card whose `after_item_id` or `turn_id` names a removed item (or whose position is in
+the rewritten tail) across the conversation's complete feed history, without a 500-row pagination cap, and prunes
+those cards from active feed reads and catch-up logs, so a retracted card is never resurrected by reconnect,
+pagination or a stale replay. A replacement card written after the rewind carries the newer `causal_epoch` and starts
+with fresh resolution state.
+
 ## MCP tools (`personad mcp`)
 
 `personad mcp` handles each request separately (a tool waiting on the phone doesn't block other tools). When Claude Code sends `notifications/cancelled` (this turn was stopped), it cancels that call and doesn't answer; the socket to the node hangs up with it, and the hub withdraws its card via `rpc.cancel` (#3525, #2597).
@@ -10734,8 +10776,10 @@ existing items endpoint and continue using the returned page boundaries. Send `i
 `user_inputs=1` when the expanded navigation index is needed. Targeted item and navigation window requests still
 resolve older links through the public conversation. The conversation feed defaults to items created after the clear.
 Its `before_clear=1` mode pages earlier cards using the existing feed cursor. Keep that mode on continuation requests.
-The feed response includes `clear_floor_at` after a clear commits. The views, view actions, and inline card keys in the feed
-snapshot follow the same window. An explicitly addressed card retains its original identity.
+The feed response includes `clear_floor_at` and `clear_floor_seq` after a clear commits. Default feed reads apply
+the persisted causal clear fence (the epoch and pre-clear feed maximum described in "Chat feed causal anchors"), not
+the transcript `clear_floor_seq` coordinate. The views, view actions, and inline card keys in the feed snapshot follow
+the same window. An explicitly addressed card retains its original identity.
 
 ### Cache keepalive fields (#12786)
 
