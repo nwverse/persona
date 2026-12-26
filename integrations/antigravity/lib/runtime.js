@@ -300,20 +300,13 @@ function envMoved(l,n){const a=cleanEnv(l)||{},b=cleanEnv(n)||{},C="PERSONA_CATE
   const activeKey = sandbox && profileKey ? profileKey : "";
   return { profile: { sandbox, profileKey: activeKey, key: JSON.stringify([sandbox ?? [], activeKey]) }, generation };
 }
-function workerWriteProfile(acp) {
-  if (!acp?.isAsst || acp.inbox || acp.guest || !Array.isArray(acp.writeProfile?.sandbox) || !acp.writeProfile.sandbox.length) return "";
-  return acp.writeProfile.profileKey || "";
-}
-function isWorkerWriteSandboxed(acp, rawId) {
-  if (!acp?.isAsst || acp.inbox || acp.guest || !Array.isArray(acp.writeProfile?.sandbox) || !acp.writeProfile.sandbox.length) return false;
-  const expected = assistantWriteProfiles.get(rawId);
-  return !expected || expected.profile?.key === acp.writeProfile.key;
-}
-function reportAssistantWorker(acp, rawId, worker = acp?.proc?.pid || 0) {
-  if (!acp?.isAsst || !rawId) return;
-  if (worker && ((acp.inbox && !isAttestedInboxAcp(acp)) || (acp.guest && !isAttestedGuestAcp(acp)))) return;
-  const sandboxed = !!worker && isWorkerWriteSandboxed(acp, rawId);
-  rt.assistantPid(toPersonaId(rawId), worker || 0, { writeSandboxed: sandboxed, writeProfile: sandboxed ? workerWriteProfile(acp) : "" });
+function reportAssistantWorker(acp, rawId, worker) {
+  if (!acp.isAsst || !rawId) return;
+  if (worker && (acp.inbox && !isAttestedInboxAcp(acp) || acp.guest && !isAttestedGuestAcp(acp))) return;
+  const profile = acp.writeProfile, expected = assistantWriteProfiles.get(rawId);
+  const writeSandboxed = !!worker && !acp.inbox && !acp.guest && Array.isArray(profile?.sandbox) &&
+    profile.sandbox.length > 0 && (!expected || expected.profile?.key === profile.key);
+  rt.assistantPid(toPersonaId(rawId), worker, { writeSandboxed, writeProfile: writeSandboxed ? profile.profileKey || "" : "" });
 }
 function rememberAssistantWriteProfile(rawId, update) {
   if (!update) return;
@@ -5961,9 +5954,7 @@ for (let attempt = 0;; attempt++) {
   let resumed = false, rejectedOptions, replaySent = false;
 try{const runSetup=async()=>{resumed=!1;if(acp.guest&&!isAttestedGuestAcp(acp)&&(!hasToken(params.guest_token))){await retireAssistantAcp(acp,void 0,"attestation_failed");throw new RpcError("Guest worker requires valid guest_token attestation",GUEST_POLICY_ERROR_CODE)}if(acp.inbox&&!isAttestedInboxAcp(acp)&&(!hasToken(params.origin_token))){await retireAssistantAcp(acp,void 0,"attestation_failed");throw new RpcError("Inbox worker requires valid origin_token attestation",INBOX_POLICY_ERROR_CODE)}try{if (pin) pin.assertLoaded(); else await acp.ensureStarted();markEntry(entry,"process"),!acp.guest&&nextPolicy&&requireAdditionalDirectories(acp);if(acp.guest&&!isAttestedGuestAcp(acp)){if(!acp.proc||!acp.proc.pid||!hasToken(params.guest_token))throw new RpcError("Guest worker requires valid guest_token attestation",GUEST_POLICY_ERROR_CODE);const gp=guestPolicyFor(rawId,params.guest_policy);if(!gp)throw new RpcError("Guest session requires a valid guest_policy",GUEST_POLICY_ERROR_CODE);const procBefore=acp.proc,pidBefore=procBefore.pid;await rt.attestGuest({session_id:pid,kind:gp.kind,tools:gp.tools,guest_token:params.guest_token,worker_pid:pidBefore});if(!acp.proc||acp.proc!==procBefore||acp.proc.pid!==pidBefore)throw new RpcError("Guest worker exited or changed during guest attestation",GUEST_POLICY_ERROR_CODE);acp.attestedProc=procBefore,acp.attestedPid=pidBefore,rt.assistantPid(pid,pidBefore),guestSessions.set(rawId,{policy:gp,rawPolicy:params.guest_policy??guestSessions.get(rawId)?.rawPolicy??gp,settingsPath:acp.inboxSettingsPath})}if(acp.inbox&&!isAttestedInboxAcp(acp)){if(!acp.proc||!acp.proc.pid||!hasToken(params.origin_token))throw new RpcError("Inbox worker requires valid origin_token attestation",INBOX_POLICY_ERROR_CODE);const procBefore=acp.proc,pidBefore=procBefore.pid,originToken=params.origin_token;params.origin_token="";await rt.attestOrigin({session_id:pid,origin:INBOX_ORIGIN,origin_token:originToken,worker_pid:pidBefore});if(!acp.proc||acp.proc!==procBefore||acp.proc.pid!==pidBefore)throw new RpcError("Inbox worker exited or changed during origin attestation",INBOX_POLICY_ERROR_CODE);acp.attestedProc=procBefore,acp.attestedPid=pidBefore,rt.assistantPid(pid,pidBefore)}acp.inbox&&(params.origin_token="")}catch(err){if(acp.inbox&&!isAttestedInboxAcp(acp)||acp.guest&&!isAttestedGuestAcp(acp))await retireAssistantAcp(acp,void 0,"attestation_failed");throw err}let extraDirs=[];if(!acp.guest&&(nextPolicy||prevPolicy)){const dir=syncPolicy(policyRoot,rawId,nextPolicy,void 0,{role:params?.supervision_role||readPolicyMeta(policyRoot,rawId)?.role||""});dir&&(extraDirs=[dir])}
       applyMemory(acp, rawId, params, extraDirs);
-      // session.start can report the PID before the node owns the session. Repeat it
-      // before resume starts MCP discovery, even if the next inventory is delayed.
-      if (acp.bound && acp.proc?.pid && !acp.inbox && !acp.guest) reportAssistantWorker(acp, rawId);
+      if (acp.bound && acp.proc?.pid && !acp.inbox && !acp.guest) reportAssistantWorker(acp, rawId, acp.proc.pid);
       const storedModel=params.model?void 0:readStoredModel(rawId),previousModel=storedModel||(params.model?void 0:sessionModels.get(rawId)),previousEffort=readStoredMode(rawId)?.effort,reloaded=await loadSession(acp,rawId,cwd,await mcpServersFor(pid,acp.isAsst,!!acp.guest),extraDirs,undefined,pin);pin?.assertLoaded();if(cancelled())return;markEntry(entry,"session");resumed=!0,unreadableSessions.delete(rawId);
 if (recovery?.options) {
   const selected = recovery.options;
