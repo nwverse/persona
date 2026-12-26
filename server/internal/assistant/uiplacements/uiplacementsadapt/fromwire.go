@@ -221,7 +221,7 @@ func (d *decoder) batch(w assistantwire.UIPlacementPatch) uiplacements.Batch {
 }
 
 func (d *decoder) command(w assistantwire.UIPlacementOp) uiplacements.Command {
-	if !w.Op.Valid() {
+	if !w.Op.Valid() || w.Op == assistantwire.UIPlacementOpApplyPlan || w.Op == assistantwire.UIPlacementOpTakeOverTimeline {
 		return nil
 	}
 	if w.Op == assistantwire.UIPlacementOpAdoptRecommendation {

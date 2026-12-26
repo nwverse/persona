@@ -434,30 +434,32 @@ type UIPlacementTarget struct {
 	ID UIPlacementID `json:"id,omitempty"`
 }
 
-// UIPlacementLeaf: A confirmed leaf. Binding adopts the recommended group and host applicability, and seeds
-// visibility when the entry has none. Order, slot and entry_variant are addressed by entry. Limit, variant and indent
-// are addressed by region.
+// UIPlacementLeaf: A confirmed or planned leaf. Binding adopts the recommended group and host applicability, and
+// seeds visibility when the entry has none. Order, slot and entry_variant are addressed by entry in legacy
+// confirmations; plan changes address region-level order, limit, variant and indent without an entry ID and use
+// timeline_position for timeline changes.
 // A value this side does not know keeps its raw string and is not Valid.
 type UIPlacementLeaf string
 
 const (
-	UIPlacementLeafBinding      UIPlacementLeaf = "binding"
-	UIPlacementLeafVisibility   UIPlacementLeaf = "visibility"
-	UIPlacementLeafOrder        UIPlacementLeaf = "order"
-	UIPlacementLeafLimit        UIPlacementLeaf = "limit"
-	UIPlacementLeafVariant      UIPlacementLeaf = "variant"
-	UIPlacementLeafSlot         UIPlacementLeaf = "slot"
-	UIPlacementLeafEntryVariant UIPlacementLeaf = "entry_variant"
-	UIPlacementLeafIndent       UIPlacementLeaf = "indent"
+	UIPlacementLeafBinding          UIPlacementLeaf = "binding"
+	UIPlacementLeafVisibility       UIPlacementLeaf = "visibility"
+	UIPlacementLeafOrder            UIPlacementLeaf = "order"
+	UIPlacementLeafLimit            UIPlacementLeaf = "limit"
+	UIPlacementLeafVariant          UIPlacementLeaf = "variant"
+	UIPlacementLeafSlot             UIPlacementLeaf = "slot"
+	UIPlacementLeafEntryVariant     UIPlacementLeaf = "entry_variant"
+	UIPlacementLeafIndent           UIPlacementLeaf = "indent"
+	UIPlacementLeafTimelinePosition UIPlacementLeaf = "timeline_position"
 )
 
 // UIPlacementLeafs are the values of UIPlacementLeaf, in order.
-var UIPlacementLeafs = []UIPlacementLeaf{UIPlacementLeafBinding, UIPlacementLeafVisibility, UIPlacementLeafOrder, UIPlacementLeafLimit, UIPlacementLeafVariant, UIPlacementLeafSlot, UIPlacementLeafEntryVariant, UIPlacementLeafIndent}
+var UIPlacementLeafs = []UIPlacementLeaf{UIPlacementLeafBinding, UIPlacementLeafVisibility, UIPlacementLeafOrder, UIPlacementLeafLimit, UIPlacementLeafVariant, UIPlacementLeafSlot, UIPlacementLeafEntryVariant, UIPlacementLeafIndent, UIPlacementLeafTimelinePosition}
 
 // Valid reports whether v is one of UIPlacementLeafs.
 func (v UIPlacementLeaf) Valid() bool {
 	switch v {
-	case UIPlacementLeafBinding, UIPlacementLeafVisibility, UIPlacementLeafOrder, UIPlacementLeafLimit, UIPlacementLeafVariant, UIPlacementLeafSlot, UIPlacementLeafEntryVariant, UIPlacementLeafIndent:
+	case UIPlacementLeafBinding, UIPlacementLeafVisibility, UIPlacementLeafOrder, UIPlacementLeafLimit, UIPlacementLeafVariant, UIPlacementLeafSlot, UIPlacementLeafEntryVariant, UIPlacementLeafIndent, UIPlacementLeafTimelinePosition:
 		return true
 	}
 	return false
@@ -492,6 +494,10 @@ type UIPlacementOp struct {
 	Grouping             UIPlacementTimelineGrouping   `json:"grouping,omitempty"`
 	Style                UIPlacementTimelineStyle      `json:"style,omitempty"`
 	TimelineLeaf         *UIPlacementTimelineLeaf      `json:"-"`
+	PlanDigest           string                        `json:"plan_digest,omitempty"`
+	Source               *UIPlacementPlanSource        `json:"source,omitempty"`
+	Selected             []string                      `json:"selected,omitempty"`
+	KeepInactiveChoices  bool                          `json:"keep_inactive_choices,omitempty"`
 }
 
 // UIPlacementOpOp is which variant a UIPlacementOp is. A op this side does not know keeps its raw string and is not
@@ -514,15 +520,17 @@ const (
 	UIPlacementOpSetTimelineScene      UIPlacementOpOp = "set_timeline_scene"
 	UIPlacementOpClearTimelineOverride UIPlacementOpOp = "clear_timeline_override"
 	UIPlacementOpUndoGroupedAdoption   UIPlacementOpOp = "undo_grouped_adoption"
+	UIPlacementOpApplyPlan             UIPlacementOpOp = "apply_plan"
+	UIPlacementOpTakeOverTimeline      UIPlacementOpOp = "take_over_timeline"
 )
 
 // UIPlacementOpOps are the ops of UIPlacementOp, in order.
-var UIPlacementOpOps = []UIPlacementOpOp{UIPlacementOpSetVisibility, UIPlacementOpMoveBefore, UIPlacementOpSetLimit, UIPlacementOpSetVariant, UIPlacementOpSetSlot, UIPlacementOpSetEntryVariant, UIPlacementOpSetIndent, UIPlacementOpClearOverride, UIPlacementOpAdoptRecommendation, UIPlacementOpAdoptTimelineBaseline, UIPlacementOpSetTimelinePosition, UIPlacementOpSetTimelineScene, UIPlacementOpClearTimelineOverride, UIPlacementOpUndoGroupedAdoption}
+var UIPlacementOpOps = []UIPlacementOpOp{UIPlacementOpSetVisibility, UIPlacementOpMoveBefore, UIPlacementOpSetLimit, UIPlacementOpSetVariant, UIPlacementOpSetSlot, UIPlacementOpSetEntryVariant, UIPlacementOpSetIndent, UIPlacementOpClearOverride, UIPlacementOpAdoptRecommendation, UIPlacementOpAdoptTimelineBaseline, UIPlacementOpSetTimelinePosition, UIPlacementOpSetTimelineScene, UIPlacementOpClearTimelineOverride, UIPlacementOpUndoGroupedAdoption, UIPlacementOpApplyPlan, UIPlacementOpTakeOverTimeline}
 
 // Valid reports whether v is one of UIPlacementOpOps.
 func (v UIPlacementOpOp) Valid() bool {
 	switch v {
-	case UIPlacementOpSetVisibility, UIPlacementOpMoveBefore, UIPlacementOpSetLimit, UIPlacementOpSetVariant, UIPlacementOpSetSlot, UIPlacementOpSetEntryVariant, UIPlacementOpSetIndent, UIPlacementOpClearOverride, UIPlacementOpAdoptRecommendation, UIPlacementOpAdoptTimelineBaseline, UIPlacementOpSetTimelinePosition, UIPlacementOpSetTimelineScene, UIPlacementOpClearTimelineOverride, UIPlacementOpUndoGroupedAdoption:
+	case UIPlacementOpSetVisibility, UIPlacementOpMoveBefore, UIPlacementOpSetLimit, UIPlacementOpSetVariant, UIPlacementOpSetSlot, UIPlacementOpSetEntryVariant, UIPlacementOpSetIndent, UIPlacementOpClearOverride, UIPlacementOpAdoptRecommendation, UIPlacementOpAdoptTimelineBaseline, UIPlacementOpSetTimelinePosition, UIPlacementOpSetTimelineScene, UIPlacementOpClearTimelineOverride, UIPlacementOpUndoGroupedAdoption, UIPlacementOpApplyPlan, UIPlacementOpTakeOverTimeline:
 		return true
 	}
 	return false
@@ -606,6 +614,194 @@ func (v UIPlacementOp) MarshalJSON() ([]byte, error) {
 	return json.Marshal(fields)
 }
 
+// UIPlacementHost: A supported client host for resolved placement reads.
+// A value this side does not know keeps its raw string and is not Valid.
+type UIPlacementHost string
+
+const (
+	UIPlacementHostWeb     UIPlacementHost = "web"
+	UIPlacementHostIos     UIPlacementHost = "ios"
+	UIPlacementHostMacos   UIPlacementHost = "macos"
+	UIPlacementHostAndroid UIPlacementHost = "android"
+	UIPlacementHostHarmony UIPlacementHost = "harmony"
+)
+
+// UIPlacementHosts are the values of UIPlacementHost, in order.
+var UIPlacementHosts = []UIPlacementHost{UIPlacementHostWeb, UIPlacementHostIos, UIPlacementHostMacos, UIPlacementHostAndroid, UIPlacementHostHarmony}
+
+// Valid reports whether v is one of UIPlacementHosts.
+func (v UIPlacementHost) Valid() bool {
+	switch v {
+	case UIPlacementHostWeb, UIPlacementHostIos, UIPlacementHostMacos, UIPlacementHostAndroid, UIPlacementHostHarmony:
+		return true
+	}
+	return false
+}
+
+// UIPlacementMountID: an optional mount point within a region when the same region has multiple host entry points
+// with distinct behavior.
+type UIPlacementMountID string
+
+// String returns the ID as it is on the wire.
+func (v UIPlacementMountID) String() string { return string(v) }
+
+// UIPlacementCountRule: how a host applies a region's numeric limit to visible entries.
+// A value this side does not know keeps its raw string and is not Valid.
+type UIPlacementCountRule string
+
+const (
+	UIPlacementCountRuleOverflow       UIPlacementCountRule = "overflow"
+	UIPlacementCountRuleContent        UIPlacementCountRule = "content"
+	UIPlacementCountRuleTruncate       UIPlacementCountRule = "truncate"
+	UIPlacementCountRuleProtectedTotal UIPlacementCountRule = "protected_total"
+	UIPlacementCountRuleNone           UIPlacementCountRule = "none"
+)
+
+// UIPlacementCountRules are the values of UIPlacementCountRule, in order.
+var UIPlacementCountRules = []UIPlacementCountRule{UIPlacementCountRuleOverflow, UIPlacementCountRuleContent, UIPlacementCountRuleTruncate, UIPlacementCountRuleProtectedTotal, UIPlacementCountRuleNone}
+
+// Valid reports whether v is one of UIPlacementCountRules.
+func (v UIPlacementCountRule) Valid() bool {
+	switch v {
+	case UIPlacementCountRuleOverflow, UIPlacementCountRuleContent, UIPlacementCountRuleTruncate, UIPlacementCountRuleProtectedTotal, UIPlacementCountRuleNone:
+		return true
+	}
+	return false
+}
+
+// UIPlacementResolvedSource: which layer produced an entry's resolved placement.
+// A value this side does not know keeps its raw string and is not Valid.
+type UIPlacementResolvedSource string
+
+const (
+	UIPlacementResolvedSourceOverride UIPlacementResolvedSource = "override"
+	UIPlacementResolvedSourceAdopted  UIPlacementResolvedSource = "adopted"
+	UIPlacementResolvedSourceReleased UIPlacementResolvedSource = "released"
+)
+
+// UIPlacementResolvedSources are the values of UIPlacementResolvedSource, in order.
+var UIPlacementResolvedSources = []UIPlacementResolvedSource{UIPlacementResolvedSourceOverride, UIPlacementResolvedSourceAdopted, UIPlacementResolvedSourceReleased}
+
+// Valid reports whether v is one of UIPlacementResolvedSources.
+func (v UIPlacementResolvedSource) Valid() bool {
+	switch v {
+	case UIPlacementResolvedSourceOverride, UIPlacementResolvedSourceAdopted, UIPlacementResolvedSourceReleased:
+		return true
+	}
+	return false
+}
+
+// UIPlacementResolvedEntry: one entry in a server-resolved region, ordered in final display order including hidden
+// entries.
+type UIPlacementResolvedEntry struct {
+	ID         UIPlacementID             `json:"id"`
+	Visibility UIPlacementVisibility     `json:"visibility"`
+	Slot       UIPlacementSlotID         `json:"slot,omitempty"`
+	Variant    UIPlacementEntryVariantID `json:"variant,omitempty"`
+	Source     UIPlacementResolvedSource `json:"source"`
+}
+
+// UIPlacementResolvedBucket: one server-resolved region for a host scope, including unadopted released entries, final
+// order and counting rule.
+type UIPlacementResolvedBucket struct {
+	Scope     UIPlacementScope           `json:"scope"`
+	RegionID  UIPlacementRegionID        `json:"region_id"`
+	Mount     UIPlacementMountID         `json:"mount,omitempty"`
+	CountRule UIPlacementCountRule       `json:"count_rule"`
+	Limit     *int                       `json:"limit,omitempty"`
+	Variant   UIPlacementVariantID       `json:"variant,omitempty"`
+	Indent    *UIPlacementIndent         `json:"indent,omitempty"`
+	Entries   []UIPlacementResolvedEntry `json:"entries"`
+}
+
+// UIPlacementPlanSourceKind: whether a diff plan targets the current recommendation or a named preset.
+// A value this side does not know keeps its raw string and is not Valid.
+type UIPlacementPlanSourceKind string
+
+const (
+	UIPlacementPlanSourceKindRecommendation UIPlacementPlanSourceKind = "recommendation"
+	UIPlacementPlanSourceKindPreset         UIPlacementPlanSourceKind = "preset"
+)
+
+// UIPlacementPlanSourceKinds are the values of UIPlacementPlanSourceKind, in order.
+var UIPlacementPlanSourceKinds = []UIPlacementPlanSourceKind{UIPlacementPlanSourceKindRecommendation, UIPlacementPlanSourceKindPreset}
+
+// Valid reports whether v is one of UIPlacementPlanSourceKinds.
+func (v UIPlacementPlanSourceKind) Valid() bool {
+	switch v {
+	case UIPlacementPlanSourceKindRecommendation, UIPlacementPlanSourceKindPreset:
+		return true
+	}
+	return false
+}
+
+// UIPlacementPlanSource: the target source of a server-computed diff plan.
+type UIPlacementPlanSource struct {
+	Kind     UIPlacementPlanSourceKind `json:"kind"`
+	PresetID UIPlacementPresetID       `json:"preset_id,omitempty"`
+}
+
+// UIPlacementPlanValue: before or after leaf value in a diff plan change. Carries only the field(s) changed by that
+// item.
+type UIPlacementPlanValue struct {
+	Visibility UIPlacementVisibility `json:"visibility,omitempty"`
+	Slot       UIPlacementSlotID     `json:"slot,omitempty"`
+	// The region variant ID or entry variant ID when leaf is variant or entry_variant.
+	Variant  string                      `json:"variant,omitempty"`
+	Order    []UIPlacementID             `json:"order,omitempty"`
+	Limit    *int                        `json:"limit,omitempty"`
+	Indent   *UIPlacementIndent          `json:"indent,omitempty"`
+	Position UIPlacementTimelinePosition `json:"position,omitempty"`
+}
+
+// UIPlacementPlanChangeState: whether applying a planned change adopts a new item, updates the accepted baseline,
+// replaces an explicit override, or activates a dormant unbound choice.
+// A value this side does not know keeps its raw string and is not Valid.
+type UIPlacementPlanChangeState string
+
+const (
+	UIPlacementPlanChangeStateNew       UIPlacementPlanChangeState = "new"
+	UIPlacementPlanChangeStateUpdate    UIPlacementPlanChangeState = "update"
+	UIPlacementPlanChangeStateOverrides UIPlacementPlanChangeState = "overrides"
+	UIPlacementPlanChangeStateDormant   UIPlacementPlanChangeState = "dormant"
+)
+
+// UIPlacementPlanChangeStates are the values of UIPlacementPlanChangeState, in order.
+var UIPlacementPlanChangeStates = []UIPlacementPlanChangeState{UIPlacementPlanChangeStateNew, UIPlacementPlanChangeStateUpdate, UIPlacementPlanChangeStateOverrides, UIPlacementPlanChangeStateDormant}
+
+// Valid reports whether v is one of UIPlacementPlanChangeStates.
+func (v UIPlacementPlanChangeState) Valid() bool {
+	switch v {
+	case UIPlacementPlanChangeStateNew, UIPlacementPlanChangeStateUpdate, UIPlacementPlanChangeStateOverrides, UIPlacementPlanChangeStateDormant:
+		return true
+	}
+	return false
+}
+
+// UIPlacementPlanChange: one selectable item in a server-computed diff plan. Clients treat key as an opaque string.
+type UIPlacementPlanChange struct {
+	Key      string              `json:"key"`
+	RegionID UIPlacementRegionID `json:"region_id"`
+	// Present for entry-level changes; omitted for region-level order, limit, variant and indent changes.
+	ID         UIPlacementID              `json:"id,omitempty"`
+	Leaf       UIPlacementLeaf            `json:"leaf"`
+	WriteScope UIPlacementScope           `json:"write_scope"`
+	Current    *UIPlacementPlanValue      `json:"current,omitempty"`
+	Target     UIPlacementPlanValue       `json:"target"`
+	State      UIPlacementPlanChangeState `json:"state"`
+}
+
+// UIPlacementPlan: A stateless server-computed diff plan for one client scope against the current recommendation or a
+// named preset.
+type UIPlacementPlan struct {
+	Owner      UIPlacementOwnerRef     `json:"owner"`
+	Revision   UIPlacementRevision     `json:"revision"`
+	Scope      UIPlacementScope        `json:"scope"`
+	Source     UIPlacementPlanSource   `json:"source"`
+	PlanDigest string                  `json:"plan_digest"`
+	Changes    []UIPlacementPlanChange `json:"changes"`
+}
+
 type UIPlacementPatch struct {
 	Owner      UIPlacementOwnerRef `json:"owner"`
 	Revision   UIPlacementRevision `json:"revision"`
@@ -648,15 +844,16 @@ const (
 	UIPlacementRejectCodeRevisionConflict       UIPlacementRejectCode = "revision_conflict"
 	UIPlacementRejectCodeRecommendationConflict UIPlacementRejectCode = "recommendation_conflict"
 	UIPlacementRejectCodeAnchorUnavailable      UIPlacementRejectCode = "anchor_unavailable"
+	UIPlacementRejectCodePlanConflict           UIPlacementRejectCode = "plan_conflict"
 )
 
 // UIPlacementRejectCodes are the values of UIPlacementRejectCode, in order.
-var UIPlacementRejectCodes = []UIPlacementRejectCode{UIPlacementRejectCodeInvalidOperation, UIPlacementRejectCodeUnknownOperation, UIPlacementRejectCodeOwnerMismatch, UIPlacementRejectCodeRevisionConflict, UIPlacementRejectCodeRecommendationConflict, UIPlacementRejectCodeAnchorUnavailable}
+var UIPlacementRejectCodes = []UIPlacementRejectCode{UIPlacementRejectCodeInvalidOperation, UIPlacementRejectCodeUnknownOperation, UIPlacementRejectCodeOwnerMismatch, UIPlacementRejectCodeRevisionConflict, UIPlacementRejectCodeRecommendationConflict, UIPlacementRejectCodeAnchorUnavailable, UIPlacementRejectCodePlanConflict}
 
 // Valid reports whether v is one of UIPlacementRejectCodes.
 func (v UIPlacementRejectCode) Valid() bool {
 	switch v {
-	case UIPlacementRejectCodeInvalidOperation, UIPlacementRejectCodeUnknownOperation, UIPlacementRejectCodeOwnerMismatch, UIPlacementRejectCodeRevisionConflict, UIPlacementRejectCodeRecommendationConflict, UIPlacementRejectCodeAnchorUnavailable:
+	case UIPlacementRejectCodeInvalidOperation, UIPlacementRejectCodeUnknownOperation, UIPlacementRejectCodeOwnerMismatch, UIPlacementRejectCodeRevisionConflict, UIPlacementRejectCodeRecommendationConflict, UIPlacementRejectCodeAnchorUnavailable, UIPlacementRejectCodePlanConflict:
 		return true
 	}
 	return false
@@ -697,6 +894,12 @@ var uiPlacementsDefs = map[string]func() any{
 	"UIPlacementTarget":                 func() any { return new(UIPlacementTarget) },
 	"UIPlacementConfirmation":           func() any { return new(UIPlacementConfirmation) },
 	"UIPlacementOp":                     func() any { return new(UIPlacementOp) },
+	"UIPlacementResolvedEntry":          func() any { return new(UIPlacementResolvedEntry) },
+	"UIPlacementResolvedBucket":         func() any { return new(UIPlacementResolvedBucket) },
+	"UIPlacementPlanSource":             func() any { return new(UIPlacementPlanSource) },
+	"UIPlacementPlanValue":              func() any { return new(UIPlacementPlanValue) },
+	"UIPlacementPlanChange":             func() any { return new(UIPlacementPlanChange) },
+	"UIPlacementPlan":                   func() any { return new(UIPlacementPlan) },
 	"UIPlacementPatch":                  func() any { return new(UIPlacementPatch) },
 	"UIPlacementProtectedUndo":          func() any { return new(UIPlacementProtectedUndo) },
 	"UIPlacementReceipt":                func() any { return new(UIPlacementReceipt) },
