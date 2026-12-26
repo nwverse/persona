@@ -151,8 +151,8 @@ func TestManifestMCPToolsMatchesCode(t *testing.T) {
 			t.Errorf("%s: manifest input_schema differs from mcp.Tools():\ngot:  %s\nwant: %s", ct.Name, mt.InputSchema, codeSchemaBytes)
 		}
 	}
-	if readCount != 6 || writeCount != 9 {
-		t.Fatalf("access split = %d read / %d write, want 6 read / 9 write", readCount, writeCount)
+	if readCount != 6 || writeCount != 10 {
+		t.Fatalf("access split = %d read / %d write, want 6 read / 10 write", readCount, writeCount)
 	}
 }
 

@@ -71,15 +71,15 @@ type Grocery struct {
 func (w MealWindow) selectMeals(home *model.Home, today model.Day) (MealPlan, []model.Meal, error) {
 	plan := MealPlan{Window: w, Today: today, Through: today, Complete: true, Meals: []PlannedMeal{}, Groceries: []Grocery{}}
 	if _, ok := model.ParseDay(string(today)); !ok {
-		return MealPlan{}, nil, model.InvalidParamsf("Missing local date.")
+		return MealPlan{}, nil, model.InvalidParams(model.MealProblem("bad_window"))
 	}
 	if w.MealID != "" {
 		if w.Days != 0 {
-			return MealPlan{}, nil, model.InvalidParamsf("Choose a meal or a range.")
+			return MealPlan{}, nil, model.InvalidParams(model.MealProblem("bad_window"))
 		}
 	} else {
 		if w.Days < 1 || w.Days > MaxMealDays {
-			return MealPlan{}, nil, model.InvalidParamsf("Choose 1 to 14 days.")
+			return MealPlan{}, nil, model.InvalidParams(model.MealProblem("bad_window"))
 		}
 		plan.Through = today.Add(w.Days - 1)
 	}
@@ -96,12 +96,12 @@ func (w MealWindow) selectMeals(home *model.Home, today model.Day) (MealPlan, []
 			continue
 		}
 		if len(meals) == maxPlanMeals {
-			return MealPlan{}, nil, model.Conflictf("Choose a shorter range or a single meal.")
+			return MealPlan{}, nil, model.Conflict(model.MealProblem("too_many"))
 		}
 		meals = append(meals, m)
 	}
 	if w.MealID != "" && len(meals) != 1 {
-		return MealPlan{}, nil, model.Conflictf("Select one meal still planned for today.")
+		return MealPlan{}, nil, model.Conflict(model.MealProblem("meal_gone"))
 	}
 	slot := func(value string) int {
 		if i := slices.Index(model.Slots, value); i >= 0 {
@@ -222,7 +222,7 @@ func Forecast(h *model.Home, today model.Day, window MealWindow) (MealPlan, erro
 			}
 			lines += len(sheet.Ingredients)
 			if lines > maxMealLines {
-				return MealPlan{}, model.Conflictf("Choose a shorter range or a single meal.")
+				return MealPlan{}, model.Conflict(model.MealProblem("too_many"))
 			}
 			for _, in := range sheet.Ingredients {
 				line := log.allocate(in, m.Date)
@@ -263,11 +263,11 @@ func Forecast(h *model.Home, today model.Day, window MealWindow) (MealPlan, erro
 			strings.Compare(a.Name, b.Name), strings.Compare(a.ItemID, b.ItemID))
 	})
 	if additions > MaxRecipeItems {
-		return MealPlan{}, model.Conflictf("Choose a shorter range to review fewer grocery additions.")
+		return MealPlan{}, model.Conflict(model.MealProblem("too_many"))
 	}
 	plan.CanShop = window.MealID == "" && plan.Complete && additions > 0
 	if data, err := json.Marshal(plan); err != nil || len(data) > 60<<10 {
-		return MealPlan{}, model.Conflictf("Choose a shorter range or a single meal.")
+		return MealPlan{}, model.Conflict(model.MealProblem("too_many"))
 	}
 	version, err := planRevision("meal-plan-v1", plan)
 	if err != nil {

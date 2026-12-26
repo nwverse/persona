@@ -101,7 +101,7 @@ func save(sp *kernel.Space, nb *kernel.Base, in kernel.EntityInput, now time.Tim
 	maps.Copy(vals, in.Values)
 	switch typ {
 	case model.TRecipeAmount:
-		return nil, model.InvalidParamsf("Use the measured recipe action to change ingredients.")
+		return nil, model.InvalidParams(model.MealProblem("use_amounts"))
 	case model.TItem:
 		if vals["qty"] != nil {
 			if _, ok := vals["counted"]; !ok {
@@ -426,7 +426,7 @@ func Remove(b *kernel.Base, id string, now time.Time) error {
 		}
 		switch sp.Entities[i].Type {
 		case model.TRecipeAmount:
-			return model.InvalidParamsf("Use the measured recipe action to change ingredients.")
+			return model.InvalidParams(model.MealProblem("use_amounts"))
 		case model.TRecipe, model.TItem:
 			for _, amount := range model.Load(sp, nil).Amounts {
 				if amount.RecipeID == id || amount.ItemID == id {

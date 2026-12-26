@@ -42,7 +42,7 @@ func SetAmounts(b *kernel.Base, recipeID, revision string, inputs []rules.Portio
 			return err
 		}
 		if !out.Complete {
-			return model.Conflictf("Check the stored recipe and its ingredient units.")
+			return model.Conflict(model.MealProblem("recipe_items"))
 		}
 		return nil
 	})
@@ -73,7 +73,7 @@ func checkedPlan(h *model.Home, today model.Day, window rules.MealWindow, revisi
 		return rules.MealPlan{}, err
 	}
 	if revision == "" || plan.Revision != revision {
-		return rules.MealPlan{}, model.Conflictf("The meal plan changed. Check it again.")
+		return rules.MealPlan{}, model.Conflict(model.MealProblem("stale_plan"))
 	}
 	return plan, nil
 }
@@ -90,7 +90,7 @@ func ShopPlan(b *kernel.Base, days int, revision string, now time.Time, loc *tim
 			return err
 		}
 		if !plan.CanShop {
-			return model.Conflictf("There are no confirmed grocery additions for this plan.")
+			return model.Conflict(model.MealProblem("no_additions"))
 		}
 		out.From, out.Through = plan.Today, plan.Through
 		for _, g := range plan.Groceries {
@@ -99,7 +99,7 @@ func ShopPlan(b *kernel.Base, days int, revision string, now time.Time, loc *tim
 			}
 			item, ok := home.Item(g.ItemID)
 			if !ok || item.Unit != g.Unit {
-				return model.Conflictf("Check the ingredient and its current unit.")
+				return model.Conflict(model.MealProblem("recipe_items"))
 			}
 			values := map[string]any{
 				"item": []string{g.ItemID}, "amount": g.Add.Units(), "unit": g.Unit, "reason": model.ReasonManual,
@@ -148,14 +148,14 @@ func CookMeal(b *kernel.Base, mealID, revision string, now time.Time, loc *time.
 			return err
 		}
 		if !plan.CanCook {
-			return model.Conflictf("Check the quantity, unit and expiry of every ingredient before recording this meal.")
+			return model.Conflict(model.MealProblem("check_stock"))
 		}
 		meal := plan.Meals[0]
 		out = CookResult{MealID: meal.ID, Name: meal.Name, RecipeName: meal.RecipeName, Date: today}
 		for _, line := range meal.Ingredients {
 			a := line.Allocation
 			if a == nil || a.FromStock != line.Amount || a.Shortage != 0 || a.Remaining < 0 || line.Expired {
-				return model.Conflictf("Check the available stock before cooking.")
+				return model.Conflict(model.MealProblem("check_stock"))
 			}
 			_, err := sp.PutEntity(nb, kernel.EntityInput{ID: line.ItemID, Values: map[string]any{
 				"qty": a.Remaining.Units(), "counted": string(today),

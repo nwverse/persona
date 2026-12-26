@@ -52,7 +52,7 @@ func validUnit(s string) bool {
 func planRevision(domain string, input any) (string, error) {
 	data, err := json.Marshal(input)
 	if err != nil {
-		return "", model.Conflictf("Cannot check the saved amounts.")
+		return "", model.Conflict(model.MealProblem("unavailable"))
 	}
 	sum := sha256.Sum256(append([]byte(domain+"\n"), data...))
 	return hex.EncodeToString(sum[:]), nil
@@ -130,10 +130,10 @@ func Measurements(h *model.Home, recipeID string) (RecipeSheet, error) {
 func (k kitchen) sheet(id string) (RecipeSheet, error) {
 	recipe, ok := k.recipes[id]
 	if !ok || id == "" {
-		return RecipeSheet{}, model.NotFoundf("Choose an existing recipe.")
+		return RecipeSheet{}, model.NotFound(model.MealProblem("missing_recipe"))
 	}
 	if len(recipe.Needs) > MaxRecipeItems {
-		return RecipeSheet{}, model.Conflictf("Choose a recipe with at most %d ingredients.", MaxRecipeItems)
+		return RecipeSheet{}, model.Conflict(model.MealProblem("recipe_limit"))
 	}
 	sheet := RecipeSheet{RecipeID: id, Name: recipe.Title, Complete: true, Ingredients: []Ingredient{}}
 	if len(recipe.Needs) == 0 {
@@ -152,7 +152,7 @@ func (k kitchen) sheet(id string) (RecipeSheet, error) {
 	seen := map[string]bool{}
 	for _, itemID := range recipe.Needs {
 		if seen[itemID] || itemID == "" {
-			return RecipeSheet{}, model.Conflictf("Check the recipe's ingredient list.")
+			return RecipeSheet{}, model.Conflict(model.MealProblem("recipe_items"))
 		}
 		seen[itemID] = true
 		item, found := k.items[itemID]
@@ -205,15 +205,15 @@ type PortionInput struct {
 
 func (s RecipeSheet) Replace(revision string, inputs []PortionInput) ([]Ingredient, error) {
 	if revision == "" || s.Revision != revision {
-		return nil, model.Conflictf("The recipe changed. Read its amounts again.")
+		return nil, model.Conflict(model.MealProblem("stale_recipe"))
 	}
 	if len(inputs) == 0 || len(inputs) != len(s.Ingredients) || len(inputs) > MaxRecipeItems {
-		return nil, model.InvalidParamsf("Provide one amount for each ingredient.")
+		return nil, model.InvalidParams(model.MealProblem("missing_portion"))
 	}
 	entries := map[string]PortionInput{}
 	for _, in := range inputs {
 		if _, ok := entries[in.ItemID]; ok || in.ItemID == "" {
-			return nil, model.InvalidParamsf("Each ingredient must appear once.")
+			return nil, model.InvalidParams(model.MealProblem("missing_portion"))
 		}
 		entries[in.ItemID] = in
 	}
@@ -222,7 +222,7 @@ func (s RecipeSheet) Replace(revision string, inputs []PortionInput) ([]Ingredie
 		in, ok := entries[row.ItemID]
 		amount, valid := measured(in.Amount)
 		if !ok || !validUnit(row.Unit) || row.Unit != in.Unit || !valid || amount <= 0 {
-			return nil, model.InvalidParamsf("Use positive amounts in the listed units, up to 1000000 with three decimal places.")
+			return nil, model.InvalidParams(model.MealProblem("invalid_portion"))
 		}
 		rows[i].Amount = amount
 		rows[i].Issue = ""
