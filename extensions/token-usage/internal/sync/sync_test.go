@@ -627,3 +627,37 @@ func TestOneComputerFailingIsReportedByName(t *testing.T) {
 		})
 	}
 }
+
+func TestNotificationDoesNotBlockLocalUsage(t *testing.T) {
+	st, bf := store.Open(""), budget.Open("")
+	if _, err := st.Merge("demo", []store.Bucket{{Minute: time.Now().Unix(), Input: 100}}, time.UTC); err != nil {
+		t.Fatal(err)
+	}
+	if err := bf.Set(budget.Budget{Span: budget.Weekly, Limit: 100}); err != nil {
+		t.Fatal(err)
+	}
+	var sends atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sends.Add(1)
+		read := make(chan error, 1)
+		go func() {
+			read <- st.View(func(s *store.State) error { return nil })
+		}()
+		select {
+		case err := <-read:
+			if err != nil {
+				t.Error(err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Error("local usage read waited for notification delivery")
+		}
+		write(w, map[string]any{"sent": true})
+	}))
+	defer srv.Close()
+	client := hub.New(srv.URL, "fixture", nil)
+	alert(context.Background(), client, st, bf, time.UTC)
+	alert(context.Background(), client, st, bf, time.UTC)
+	if got := sends.Load(); got != 1 {
+		t.Fatalf("sent %d notifications, want one", got)
+	}
+}

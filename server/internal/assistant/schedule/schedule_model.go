@@ -1,10 +1,13 @@
 package schedule
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strconv"
+	"strings"
 
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -79,6 +82,16 @@ func (c *Component) FollowupKeepsModel(ctx context.Context, machine, sid string,
 	return false, nil
 }
 
+// A hidden launcher can be kept or inherited, but cannot be newly selected.
+// Check before validation, which includes configured launchers even when hidden.
+func (c *Component) checkTaskLauncherEdit(ctx context.Context, provider, saved, inherited string) error {
+	name, ok := strings.CutPrefix(provider, "launcher.")
+	if ok && provider != cmp.Or(saved, inherited) && slices.Contains(c.host.Models().HiddenLaunchers(ctx), name) {
+		return i18n.Err("assistant-models.err_provider_missing")
+	}
+	return nil
+}
+
 // taskModel is a scheduled task's own launcher / model / effort from the schedule tools (schedule_routine,
 // schedule_followup). A nil field is left as it is; an empty launcher (or model, or effort) clears that part, and
 // clearing the launcher returns the task to Main chat. Validation is the one PATCH /model-config applies: the launcher
@@ -131,6 +144,9 @@ func (c *Component) taskModel(ctx context.Context, taskID string, launcher, mode
 	if err != nil {
 		return assistantwire.ModelBinding{}, err
 	}
+	if err := c.checkTaskLauncherEdit(ctx, b.Provider, p.Override.Provider, base.Provider); err != nil {
+		return b, err
+	}
 	if b.Provider == "" && (nonEmpty(model) || nonEmpty(effort)) && base.Provider != "" {
 		// A model or effort without a launcher is checked against the launcher the task runs on now; store that
 		// launcher too, or a later change to Main chat could pair the model with another agent.
@@ -146,7 +162,7 @@ func (c *Component) taskModel(ctx context.Context, taskID string, launcher, mode
 		if err := m.ValidateLauncherModel(models.WithLauncherPurpose(ctx, "assistant"), p.MachineID, effective); err != nil {
 			return assistantwire.ModelBinding{}, err
 		}
-		if err := m.ValidateModel(ctx, p, effective, providers); err != nil {
+		if err := c.validateTaskExecutionModel(ctx, p, effective, true); err != nil {
 			return assistantwire.ModelBinding{}, err
 		}
 		if effective.Model != "" || effective.Effort != "" {

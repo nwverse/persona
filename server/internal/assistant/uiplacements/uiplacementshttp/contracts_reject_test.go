@@ -41,7 +41,7 @@ func TestUnimplementedContractOperationsAndResolvedQueryAreRejected(t *testing.T
 		}
 	}
 
-	// apply_plan and take_over_timeline are explicitly rejected before server implementation, alone or mixed.
+	// apply_plan is explicitly rejected before server implementation, alone or mixed.
 	limit := 2
 	cases := []struct {
 		name string

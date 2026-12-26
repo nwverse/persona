@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"golang.org/x/sync/singleflight"
 
@@ -307,7 +308,7 @@ func scanLaunchers(ctx context.Context, env ...string) ([]byte, error) {
 	began := time.Now()
 	script := launcherScript
 	if runtime.GOOS == "windows" {
-		script = powerShellLauncherScript
+		script = hostproc.PowerShellLauncherScript
 	}
 	out, err := launcherShellOutput(ctx, script, env...)
 	// A background child can hold stdout open after a complete scan. A partial frame can be just a banner.

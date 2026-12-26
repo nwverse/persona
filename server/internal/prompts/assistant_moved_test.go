@@ -572,3 +572,15 @@ func TestBackgroundRoundKind(t *testing.T) {
 		}
 	}
 }
+
+func TestCoveredByDoneWakeLanguages(t *testing.T) {
+	for locale, language := range map[string]string{"zh-Hans": "Simplified Chinese", "en": "English", "ja": answerlang.Of("ja")} {
+		text := prompts.RenderCoveredByDoneWake(prompts.CoveredByDoneWake{
+			Language: answerlang.Of(locale), SourceID: "todo_src", SourceTitle: "Investigation",
+			TargetID: "todo_tgt", TargetTitle: "Landing", Outcome: "done",
+		})
+		if !strings.Contains(text, "todo_src") || !strings.Contains(text, "todo_tgt") || !strings.Contains(text, "Use "+language+" for owner-facing text") {
+			t.Fatalf("%s missing task reference or owner language: %q", locale, text)
+		}
+	}
+}

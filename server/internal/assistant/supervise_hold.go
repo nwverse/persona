@@ -568,11 +568,6 @@ func (s *Service) noteOrdinaryTurnStarted(ctx context.Context, id string) {
 	b.mu.Unlock()
 }
 
-func (s *Service) discardSupervisionHold(ctx context.Context, id string) error {
-	_, err := s.clearSupervisionHold(ctx, s.supervisionHoldKey(ctx, id), time.Time{})
-	return err
-}
-
 // clearSupervisionHold takes the ended turn's hold, leaving any hold installed after its end.
 // A zero end time discards the whole hold, including any side-supervision links.
 func (s *Service) clearSupervisionHold(ctx context.Context, id string, endedAt time.Time) (supervisionHold, error) {

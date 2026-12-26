@@ -546,6 +546,8 @@ on-demand model panel, not the everyday Assistant home (#6887).
   clipboard" for text/URLs, or a miniature photo badge + "Paste image" for images — with no background bar or close button,
   across `ShellComposerBar`, `ComposerRow`, and `PromptComposer` (all styles including BeautifulUI). Tapping fills the text
   or attaches the image(s) and consumes that copy; typing dismisses it immediately.
+  On iOS, Settings → Appearance & Navigation → Hide Paste Button in Chat is off by default. Turning it on stops
+  clipboard observation for this shortcut on this device. The placeholder, expand control and system paste menu stay available.
   On Android, while the clipboard holds a picture not yet offered, the focused composer offers **Paste** (a Secondary button)
   and ✕ **Don't paste** at its top, once per copy, and hardware `Ctrl+V` / `Meta+V` pastes a clipboard picture when present
   and otherwise passes through to text paste (`ComposerPaste.kt`).
@@ -5581,7 +5583,7 @@ rather than from provider names:
 - **New Agent**, for a launcher that lists `permission_modes` (`docs/protocol/protocol.md`, `launchers.list`): the
   Permission mode field offers **Launcher default** (the launcher's own approval, sent as no mode) and **Allow all**
   only where it lists both, in each client's existing words for its follow-the-launcher choice and for bypassPermissions
-  (the web: Launcher default, Full access; Android: Follow launcher, Allow everything; iOS: Use Launcher's, Allow
+  (the web: Computer’s setting, Full access; Android: Follow launcher, Allow everything; iOS: Use Launcher's, Allow
   Everything); a launcher with its own approval alone shows no field. The pick is made on the sheet and never
   remembered, so a mode left from a Claude Code start never reaches such a start. The effort offers only the levels its
   model lists, none while that is not known. A Claude Code launcher keeps its five modes and remembered choice.
