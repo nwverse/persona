@@ -50,7 +50,9 @@ type legacySizeCliffNode struct {
 	chunkCalls       int
 	confirmCalls     int
 	lastBegin        proto.NodeUpdateBeginParams
+	customSessions   func() (any, error)
 	customBegin      func(proto.NodeUpdateBeginParams) (any, error)
+	customChunk      func(proto.NodeUpdateChunkParams) (any, error)
 	resumeTailBytes  int64
 	machine          *Machine
 	targetToSwap     string
@@ -63,6 +65,9 @@ func (n *legacySizeCliffNode) handle(_ context.Context, method string, params js
 	defer n.mu.Unlock()
 	switch method {
 	case "sessions.list":
+		if n.customSessions != nil {
+			return n.customSessions()
+		}
 		return map[string]any{"sessions": []proto.Session{}}, nil
 	case "node.update.begin":
 		var p proto.NodeUpdateBeginParams
@@ -88,6 +93,9 @@ func (n *legacySizeCliffNode) handle(_ context.Context, method string, params js
 			return nil, err
 		}
 		n.chunkCalls++
+		if n.customChunk != nil {
+			return n.customChunk(p)
+		}
 		return map[string]any{"offset": p.Offset + int64(len(p.Data))}, nil
 	case "node.update.commit":
 		if n.machine != nil && n.targetToSwap != "" {
@@ -734,6 +742,396 @@ func TestBootstrapSizeCliffAutoUpdateGateProperties(t *testing.T) {
 			if blocked != want {
 				t.Fatalf("from=%q cur=%q -> blocked=%v, want %v", fromVer, curVer, blocked, want)
 			}
+			return
 		}
+		if prevInst != "" && curInstID != "" {
+			want := prevInst == curInstID
+			if blocked != want {
+				t.Fatalf("prevInst=%q curInst=%q -> blocked=%v, want %v", prevInst, curInstID, blocked, want)
+			}
+			return
+		}
+		// Unknown current identity (for example an offline machine after a manager restart)
+		// or a missing version/instance dimension when the cliff recorded one must stay blocked.
+		if (curVer == "" && curInstID == "") || (fromVer != "" && curVer == "") || (prevInst != "" && curInstID == "") {
+			if !blocked {
+				t.Fatalf("unresolved identity (from=%q cur=%q prevInst=%q curInst=%q) -> blocked=false, want true",
+					fromVer, curVer, prevInst, curInstID)
+			}
+		}
+	})
+}
+
+// A manual Redeploy that fails before node.update.begin (such as a release download failure
+// or an idle-check / connection error) must keep the previously recorded size-cliff pause so
+// later Hub upgrades do not resume automatic oversized RPC loops. Once the node proves it
+// accepts >256 MiB at node.update.begin or upgrades past the cliff (or the package shrinks
+// within the cap), the cliff clears normally.
+func TestManualRedeployPreBeginFailurePreservesSizeCliff(t *testing.T) {
+	t.Run("download-failure-and-idle-failure-preserve-cliff", func(t *testing.T) {
+		binDir := t.TempDir()
+		t.Setenv("PERSONA_NODE_BINARIES", binDir)
+		t.Setenv("PERSONA_NODE_BUNDLED", "")
+		writeSparseNodeBinary(t, binDir, "hub-v1", nodeupdate.LegacyMaxSize+4096)
+
+		info := proto.NodeInfo{
+			Hostname:     "legacy-linux",
+			OS:           "linux",
+			Arch:         "amd64",
+			Program:      nodeproto.ProgramPersonad,
+			Executable:   "/home/user/.persona/bin/personad",
+			Version:      "pre-35419-build",
+			NodeUpdate:   true,
+			Protocol:     nodeproto.Version,
+			Capabilities: []string{nodeproto.Sessions, nodeproto.NodeUpdate, nodeproto.NodeInstance},
+			Instance:     &proto.NodeInstance{ID: "inst-old-1", PID: 1001, StartedAt: time.Now().UTC()},
+		}
+		d, m, n := setupSizeCliffMachine(t, MachineConfig{ID: "legacy-manual", Name: "Legacy Manual", Kind: kindLink}, info, nodeupdate.LegacyMaxSize)
+		d.cfg.HubVersion = "hub-v1"
+
+		// Step 1: initial automatic update hits the 256 MiB cliff.
+		m.updateOnConnect(context.Background())
+		eventually(t, 15*time.Second, "initial size cliff recorded", func() bool {
+			return n.calls() == 1 && !m.snapshot().Deploying && strings.Contains(m.snapshot().DeployError, nodeupdate.CodeBootstrapSizeCliff)
+		})
+
+		// Step 2: manual Redeploy fails during package download (pre-Begin).
+		// Remove local binary and publish a release manifest whose .gz archive is missing so
+		// startDeployOf resolves the target and runRPCDeploymentWith fails inside fetchDeployment.
+		smallBin := updatetest.VersionedProgram(t, nodeproto.ProgramPersonad, "linux", "amd64", "hub-v2")
+		site := newFakeRelease(t)
+		site.publish(t, "hub-v2", overlapping("hub-v2", 2), false, map[string]string{
+			"personad-linux-amd64": smallBin,
+		})
+		site.mu.Lock()
+		delete(site.files, "/hub-v2/personad-linux-amd64.gz")
+		site.mu.Unlock()
+		if err := os.Remove(filepath.Join(binDir, "personad-linux-amd64")); err != nil {
+			t.Fatal(err)
+		}
+
+		d.mu.Lock()
+		d.cfg.HubVersion = "hub-v2"
+		d.cfg.NodePackagesURL = site.srv.URL
+		d.mu.Unlock()
+
+		run, err := m.startDeployOf(false, false)
+		if err != nil {
+			t.Fatalf("manual startDeployOf (download failure): %v", err)
+		}
+		if err := m.waitDeploy(context.Background(), run); err == nil {
+			t.Fatal("expected manual Redeploy download failure, got nil")
+		}
+		if got := n.calls(); got != 1 {
+			t.Fatalf("beginCalls after pre-Begin download failure = %d, want 1", got)
+		}
+
+		// Saved record and in-memory state must preserve the size-cliff pause.
+		var afterDownload nodeDeployRecord
+		if found, err := d.opts.Store.Setting(context.Background(), m.deployRecordKey(), &afterDownload); err != nil || !found ||
+			afterDownload.State != "failed" || !afterDownload.BootstrapSizeCliff || afterDownload.BootstrapSizeCliffLimit != nodeupdate.LegacyMaxSize {
+			t.Fatalf("after pre-Begin download failure record = %+v (found=%v err=%v), want preserved BootstrapSizeCliff", afterDownload, found, err)
+		}
+
+		// Step 3: Hub upgrades to hub-v3 (>256 MiB local build); automatic updates must stay paused.
+		writeSparseNodeBinary(t, binDir, "hub-v3", nodeupdate.LegacyMaxSize+8192)
+		d.mu.Lock()
+		d.cfg.HubVersion = "hub-v3"
+		d.cfg.NodePackagesURL = ""
+		d.mu.Unlock()
+
+		d.updateNodes(context.Background())
+		m.updateOnConnect(context.Background())
+		if got := n.calls(); got != 1 {
+			t.Fatalf("beginCalls after hub-v3 auto-update checks = %d, want 1", got)
+		}
+
+		// Step 4: manual Redeploy fails during pre-Begin idle check (sessions.list error).
+		n.mu.Lock()
+		n.customSessions = func() (any, error) {
+			return nil, errors.New("temporary rpc disconnect")
+		}
+		n.mu.Unlock()
+
+		run2, err := m.startDeployOf(false, false)
+		if err != nil {
+			t.Fatalf("manual startDeployOf (sessions.list failure): %v", err)
+		}
+		if err := m.waitDeploy(context.Background(), run2); err == nil {
+			t.Fatal("expected manual Redeploy sessions.list failure, got nil")
+		}
+		if got := n.calls(); got != 1 {
+			t.Fatalf("beginCalls after pre-Begin sessions.list failure = %d, want 1", got)
+		}
+
+		// Hub upgrades to hub-v4 (>256 MiB); automatic updates must STILL stay paused.
+		n.mu.Lock()
+		n.customSessions = nil
+		n.mu.Unlock()
+		writeSparseNodeBinary(t, binDir, "hub-v4", nodeupdate.LegacyMaxSize+12288)
+		d.mu.Lock()
+		d.cfg.HubVersion = "hub-v4"
+		d.mu.Unlock()
+
+		d.updateNodes(context.Background())
+		m.updateOnConnect(context.Background())
+		if got := n.calls(); got != 1 {
+			t.Fatalf("beginCalls after hub-v4 auto-update checks = %d, want 1", got)
+		}
+
+		// Step 5: Once a package fits within the 256 MiB cap, automatic update resumes and clears the cliff.
+		writeSparseNodeBinary(t, binDir, "hub-small", 0)
+		d.mu.Lock()
+		d.cfg.HubVersion = "hub-small"
+		d.mu.Unlock()
+
+		n.mu.Lock()
+		n.resumeTailBytes = 4096
+		n.targetToSwap = "hub-small"
+		n.nextInstanceID = "inst-small-ok"
+		n.mu.Unlock()
+
+		m.updateOnConnect(context.Background())
+		eventually(t, 15*time.Second, "smaller <=256 MiB package auto-upgrade succeeds", func() bool {
+			return n.confirms() == 1 && !m.snapshot().Deploying && m.snapshot().DeployError == ""
+		})
+		var cleared nodeDeployRecord
+		if found, err := d.opts.Store.Setting(context.Background(), m.deployRecordKey(), &cleared); err != nil || !found || cleared.State != "succeeded" || cleared.BootstrapSizeCliff {
+			t.Fatalf("cleared record = %+v (found=%v err=%v), want succeeded with BootstrapSizeCliff=false", cleared, found, err)
+		}
+	})
+
+	t.Run("begin-accepting-oversized-package-clears-cliff-even-if-chunk-fails", func(t *testing.T) {
+		binDir := t.TempDir()
+		t.Setenv("PERSONA_NODE_BINARIES", binDir)
+		t.Setenv("PERSONA_NODE_BUNDLED", "")
+		writeSparseNodeBinary(t, binDir, "hub-v1", nodeupdate.LegacyMaxSize+4096)
+
+		info := proto.NodeInfo{
+			Hostname:     "legacy-linux",
+			OS:           "linux",
+			Arch:         "amd64",
+			Program:      nodeproto.ProgramPersonad,
+			Version:      "same-version-string",
+			NodeUpdate:   true,
+			Protocol:     nodeproto.Version,
+			Capabilities: []string{nodeproto.Sessions, nodeproto.NodeUpdate, nodeproto.NodeInstance},
+			Instance:     &proto.NodeInstance{ID: "inst-1", PID: 1001, StartedAt: time.Now().UTC()},
+		}
+		d, m, n := setupSizeCliffMachine(t, MachineConfig{ID: "legacy-begin-clear", Kind: kindLink}, info, nodeupdate.LegacyMaxSize)
+		d.cfg.HubVersion = "hub-v1"
+
+		m.updateOnConnect(context.Background())
+		eventually(t, 15*time.Second, "initial cliff recorded", func() bool {
+			return n.calls() == 1 && !m.snapshot().Deploying && strings.Contains(m.snapshot().DeployError, nodeupdate.CodeBootstrapSizeCliff)
+		})
+
+		// Node now accepts >256 MiB in Begin (for example replaced in place), but fails during chunk transfer.
+		n.mu.Lock()
+		n.maxSize = nodeupdate.MaxSize
+		n.resumeTailBytes = 4096
+		n.customChunk = func(proto.NodeUpdateChunkParams) (any, error) {
+			return nil, errors.New("transient chunk io error")
+		}
+		n.mu.Unlock()
+
+		run, err := m.startDeployOf(false, false)
+		if err != nil {
+			t.Fatalf("manual startDeployOf: %v", err)
+		}
+		if err := m.waitDeploy(context.Background(), run); err == nil {
+			t.Fatal("expected chunk failure, got nil")
+		}
+
+		var rec nodeDeployRecord
+		if found, err := d.opts.Store.Setting(context.Background(), m.deployRecordKey(), &rec); err != nil || !found || rec.BootstrapSizeCliff {
+			t.Fatalf("after Begin accepted >256 MiB record = %+v (found=%v err=%v), want BootstrapSizeCliff=false", rec, found, err)
+		}
+		m.mu.Lock()
+		stillActive := m.deploySizeCliff.active
+		m.mu.Unlock()
+		if stillActive {
+			t.Fatal("in-memory deploySizeCliff.active = true after Begin accepted >256 MiB, want false")
+		}
+	})
+}
+
+// After a manager restart, an offline machine can have empty Version and nil Instance while
+// its saved deploy record holds a failed BootstrapSizeCliff with non-empty From and
+// PreviousInstance. queueOfflineNodeUpdate must preserve the failed cliff record instead of
+// replacing it with a queued update, and nodeUpdateConnected must recheck the size cliff
+// before starting any queued update on reconnect.
+func TestOfflineRestartPreservesCliffAndRechecksQueuedResume(t *testing.T) {
+	t.Run("offline-machine-empty-identity-preserves-failed-cliff-record", func(t *testing.T) {
+		binDir := t.TempDir()
+		t.Setenv("PERSONA_NODE_BINARIES", binDir)
+		t.Setenv("PERSONA_NODE_BUNDLED", "")
+		writeSparseNodeBinary(t, binDir, "hub-v2", nodeupdate.LegacyMaxSize+4096)
+
+		store := newMemStore()
+		cliffRecord := nodeDeployRecord{
+			Target:                  "hub-v1",
+			State:                   "failed",
+			Error:                   i18n.Err("devices-deploy.bootstrap_size_cliff", i18n.Args{"limit": "256", "size": "256.00"}).Error(),
+			At:                      time.Now().UTC(),
+			Auto:                    true,
+			From:                    "pre-35419-build",
+			PreviousInstance:        "inst-old-1",
+			BootstrapSizeCliff:      true,
+			BootstrapSizeCliffLimit: nodeupdate.LegacyMaxSize,
+		}
+		if err := store.PutSetting(context.Background(), "node.deploy.restarted-link", cliffRecord); err != nil {
+			t.Fatal(err)
+		}
+
+		// Simulate a freshly restarted manager where the offline Link machine has OS/Arch
+		// metadata but empty Version and nil Instance, and no in-memory deploySizeCliff yet.
+		d := newTestDevices(t)
+		d.opts.Store = store
+		d.cfg.AutoUpdateNodes = true
+		d.cfg.HubVersion = "hub-v2"
+		m := newMachine(d, MachineConfig{ID: "restarted-link", Name: "Restarted Link", Kind: kindLink})
+		m.online = false
+		m.via = kindLink
+		m.info = proto.NodeInfo{
+			OS:      "linux",
+			Arch:    "amd64",
+			Program: nodeproto.ProgramPersonad,
+		}
+		d.addEntry(m)
+
+		d.updateNodes(context.Background())
+		if err := m.queueOfflineNodeUpdate(context.Background()); err != nil {
+			t.Fatalf("queueOfflineNodeUpdate: %v", err)
+		}
+
+		var saved nodeDeployRecord
+		if found, err := store.Setting(context.Background(), m.deployRecordKey(), &saved); err != nil || !found {
+			t.Fatalf("load record: found=%v err=%v", found, err)
+		}
+		if saved.State != "failed" || !saved.BootstrapSizeCliff || saved.Target != "hub-v1" {
+			t.Fatalf("after offline updateNodes/queueOfflineNodeUpdate record = %+v, want preserved failed cliff record", saved)
+		}
+
+		// When the stranded node reconnects, neither nodeUpdateConnected nor updateOnConnect
+		// may start an oversized RPC deploy.
+		n := &legacySizeCliffNode{maxSize: nodeupdate.LegacyMaxSize, machine: m}
+		toNode, nodeIn := io.Pipe()
+		toHub, hubIn := io.Pipe()
+		m.peer = rpc.New("hub", nodeIn)
+		nodePeer := rpc.New("node", hubIn)
+		m.peer.OnEvent = m.onEvent
+		nodePeer.OnRequest = n.handle
+		ctx, cancel := context.WithCancel(context.Background())
+		d.mu.Lock()
+		d.ctx = ctx
+		d.mu.Unlock()
+		t.Cleanup(func() {
+			cancel()
+			_ = toNode.Close()
+			_ = toHub.Close()
+			_ = nodeIn.Close()
+			_ = hubIn.Close()
+		})
+		go m.peer.Serve(ctx, toHub)
+		go nodePeer.Serve(ctx, toNode)
+
+		connectedInfo := proto.NodeInfo{
+			Hostname:     "restarted-linux",
+			OS:           "linux",
+			Arch:         "amd64",
+			Program:      nodeproto.ProgramPersonad,
+			Version:      "pre-35419-build",
+			NodeUpdate:   true,
+			Protocol:     nodeproto.Version,
+			Capabilities: []string{nodeproto.Sessions, nodeproto.NodeUpdate, nodeproto.NodeInstance},
+			Instance:     &proto.NodeInstance{ID: "inst-old-1", PID: 1001, StartedAt: time.Now().UTC()},
+		}
+		m.mu.Lock()
+		m.online = true
+		m.info = connectedInfo
+		m.mu.Unlock()
+
+		m.nodeUpdateConnected(ctx, m.peer, connectedInfo)
+		m.updateOnConnect(ctx)
+		if got := n.calls(); got != 0 {
+			t.Fatalf("node.update.begin called %d times on stranded reconnect, want 0", got)
+		}
+		if !strings.Contains(m.snapshot().DeployError, nodeupdate.CodeBootstrapSizeCliff) {
+			t.Fatalf("DeployError after reconnect = %q, want %s", m.snapshot().DeployError, nodeupdate.CodeBootstrapSizeCliff)
+		}
+	})
+
+	t.Run("queued-record-rechecks-size-cliff-before-resuming-on-connect", func(t *testing.T) {
+		binDir := t.TempDir()
+		t.Setenv("PERSONA_NODE_BINARIES", binDir)
+		t.Setenv("PERSONA_NODE_BUNDLED", "")
+		writeSparseNodeBinary(t, binDir, "hub-v2", nodeupdate.LegacyMaxSize+4096)
+
+		info := proto.NodeInfo{
+			Hostname:     "queued-linux",
+			OS:           "linux",
+			Arch:         "amd64",
+			Program:      nodeproto.ProgramPersonad,
+			Version:      "pre-35419-build",
+			NodeUpdate:   true,
+			Protocol:     nodeproto.Version,
+			Capabilities: []string{nodeproto.Sessions, nodeproto.NodeUpdate, nodeproto.NodeInstance},
+			Instance:     &proto.NodeInstance{ID: "inst-old-1", PID: 1001, StartedAt: time.Now().UTC()},
+		}
+		d, m, n := setupSizeCliffMachine(t, MachineConfig{ID: "queued-cliff", Name: "Queued Cliff", Kind: kindLink}, info, nodeupdate.LegacyMaxSize)
+		d.cfg.HubVersion = "hub-v2"
+
+		// Seed a queued record that carries prior bootstrap size-cliff knowledge (for example
+		// after an interrupted manual Redeploy or persisted queue across a restart).
+		queued := nodeDeployRecord{
+			Target:                  "hub-v2",
+			State:                   "queued",
+			Phase:                   "waiting_idle",
+			At:                      time.Now().UTC(),
+			Auto:                    true,
+			From:                    "pre-35419-build",
+			PreviousInstance:        "inst-old-1",
+			BootstrapSizeCliff:      true,
+			BootstrapSizeCliffLimit: nodeupdate.LegacyMaxSize,
+		}
+		if err := d.opts.Store.PutSetting(context.Background(), m.deployRecordKey(), queued); err != nil {
+			t.Fatal(err)
+		}
+
+		m.nodeUpdateConnected(context.Background(), m.peer, info)
+		eventually(t, 15*time.Second, "queued cliff record paused without calling node.update.begin", func() bool {
+			var rec nodeDeployRecord
+			found, err := d.opts.Store.Setting(context.Background(), m.deployRecordKey(), &rec)
+			return err == nil && found && rec.State == "failed" && rec.BootstrapSizeCliff
+		})
+		if got := n.calls(); got != 0 {
+			t.Fatalf("node.update.begin called %d times on queued cliff resume, want 0", got)
+		}
+		if !strings.Contains(m.snapshot().DeployError, nodeupdate.CodeBootstrapSizeCliff) {
+			t.Fatalf("DeployError = %q, want %s", m.snapshot().DeployError, nodeupdate.CodeBootstrapSizeCliff)
+		}
+
+		// Once the node upgrades past the 256 MiB cap, a queued record resumes and completes.
+		if err := d.opts.Store.PutSetting(context.Background(), m.deployRecordKey(), queued); err != nil {
+			t.Fatal(err)
+		}
+		n.mu.Lock()
+		n.maxSize = nodeupdate.MaxSize
+		n.resumeTailBytes = 4096
+		n.targetToSwap = "hub-v2"
+		n.nextInstanceID = "inst-upgraded-2"
+		n.mu.Unlock()
+		upgradedInfo := info
+		upgradedInfo.Version = "mid-512m-build"
+		upgradedInfo.Instance = &proto.NodeInstance{ID: "inst-mid-2", PID: 2002, StartedAt: time.Now().UTC()}
+		m.mu.Lock()
+		m.info = upgradedInfo
+		m.mu.Unlock()
+
+		m.nodeUpdateConnected(context.Background(), m.peer, upgradedInfo)
+		eventually(t, 15*time.Second, "queued record resumes after node upgrades past cliff", func() bool {
+			return n.confirms() == 1 && !m.snapshot().Deploying && m.snapshot().DeployError == ""
+		})
 	})
 }
