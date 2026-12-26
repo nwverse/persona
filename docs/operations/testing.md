@@ -133,7 +133,7 @@ gh workflow run ci.yml --ref main -f full=true                       # full suit
 gh workflow run ci.yml --ref main -f lanes=all -f full=false         # equivalent explicit lane choice
 gh workflow run ci.yml --ref <branch> -f full=false -f lanes=server,web
 gh workflow run ci.yml --ref <branch> -f full=false -f lanes=auto -f base=<commit>
-gh workflow run web-ui-e2e.yml --ref <branch>                        # P0 Playwright Web UI suite (manual only, never runs on PRs)
+gh workflow run web-ui-e2e.yml --ref <branch>                        # Full P0 Playwright Web UI suite (manual dispatch); PRs touching the Core Tasks path run only the MOCK_CORE_TASKS=1 needs-you smoke spec
 gh workflow run apple-test.yml --ref main -f lane=ios                # iOS and embedded Watch
 gh workflow run apple-test.yml --ref main -f lane=macos
 gh workflow run pr-needs-issue.yml --ref main -f pr_number=<number>  # metadata enforcement

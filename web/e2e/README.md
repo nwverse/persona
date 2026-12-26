@@ -4,7 +4,9 @@ Two kinds of check live here:
 
 - **`ui/*.spec.ts`, the Playwright suite**, is the one to keep running: `cd web && npm run build && npm run test:e2e`, or
   `scripts/ci/web-ui-e2e.sh`. A browser check that should keep guarding after its change merges is written there, on its
-  shared runner and fixtures (`ui/fixtures/`).
+  shared runner and fixtures (`ui/fixtures/`). `core-tasks-needs-you.spec.ts` is the one spec that starts the real mock
+  hub with `MOCK_CORE_TASKS=1 MOCK_CORE_TASKS_NEEDS_YOU=1` and serves the build from it; `web-ui-e2e.yml` runs only that
+  spec on path-gated PRs and the whole P0 suite on manual dispatch.
 - **The other scripts (`*.mjs`, `*.py`) are acceptance evidence for the change that added them**: its author runs one
   before merging and shows the result (checks, screenshots) in the PR. Nothing runs them afterwards. Each takes its own
   arguments (its usage line, or its section below), and many need a mock-hub switch. One that no longer passes on `main` is
