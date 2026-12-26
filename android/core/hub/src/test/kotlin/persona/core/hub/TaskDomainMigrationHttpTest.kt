@@ -20,7 +20,9 @@ import org.junit.Before
 import org.junit.Test
 import persona.core.contracts.TodoDue
 import persona.core.contracts.api.AssistantManagerChoice
+import persona.core.domain.tasks.buildOverviewSnapshot
 import okhttp3.mockwebserver.MockWebServer
+import java.time.Instant
 import java.time.LocalDate
 import java.util.Collections
 
@@ -77,6 +79,92 @@ class TaskDomainMigrationHttpTest {
     private fun quote(value: String) = kotlinx.serialization.json.JsonPrimitive(value).toString()
 
     private fun path(request: RecordedRequest) = request.path?.substringBefore('?').orEmpty()
+
+    @Test fun overviewReceiptsSurviveColdLoadsRefreshAndUndoWithoutAnActivityChange() = runBlocking {
+        val now = Instant.parse("2026-12-03T10:00:00Z").toEpochMilli()
+        val done = "2026-12-03T09:00:00Z"
+        val seenAt = "2026-12-03T09:30:00Z"
+        var seen = true
+        var oldSummary = false
+        fun row(includeMark: Boolean = true): String {
+            val mark = if (includeMark && seen) ",\"seen_at\":\"$seenAt\"" else ""
+            return """{"id":"t1","title":"Check the booking","phase":"done","done_at":"$done","updated_at":"$done"$mark}"""
+        }
+        val (server, requests) = RecordingServer { request ->
+            when (path(request)) {
+                "/api/v1/tasks" -> json(
+                    if (request.requestUrl?.queryParameter("filter") == "closed") {
+                        """{"tasks":[${row(includeMark = !oldSummary)}]}"""
+                    } else """{"tasks":[]}""",
+                    ownerRows = true,
+                )
+                "/api/v1/tasks/t1" -> json("""{"task":${row()}}""")
+                "/api/v1/tasks/t1/seen" -> {
+                    seen = request.method == "PUT"
+                    json("""{"task":${row()}}""")
+                }
+                "/api/v1/modules/personal-todos/items" -> json("""{"items":[]}""")
+                else -> error(404, "unexpected_route", request.path.orEmpty())
+            }
+        }
+        server.use {
+            val api = apiFor(it)
+            suspend fun unread(): List<String> {
+                val todos = api.todoList().todos
+                assertEquals(if (seen) seenAt else null, todos.single().seenAt)
+                return buildOverviewSnapshot(todos, emptyList(), emptyList(), nowMs = now).unread.map { row -> row.key }
+            }
+            assertEquals(emptyList<String>(), unread())
+            assertTrue(requests.none { call -> call.path == "/api/v1/tasks/t1" })
+            oldSummary = true
+            assertEquals(emptyList<String>(), unread())
+            oldSummary = false
+            seen = false
+            assertEquals(listOf("unread-todo:t1"), unread())
+            seen = true
+            assertEquals(emptyList<String>(), unread())
+            assertEquals(null, api.setTodoSeen("t1", false).seenAt)
+            assertEquals(listOf("unread-todo:t1"), unread())
+            assertEquals(seenAt, api.setTodoSeen("t1", true).seenAt)
+            assertEquals(emptyList<String>(), unread())
+        }
+    }
+
+    @Test fun activePage304StillRefreshesSeenOnClosedRowsUntilWholeRevisionMatches() = runBlocking {
+        var callsToClosed = 0
+        val activeTag = "\"active\""
+        val original = "\"before\""
+        val updated = "\"after\""
+        val (server, calls) = RecordingServer { request ->
+            val validator = request.getHeader("If-None-Match")
+            when (path(request)) {
+                "/api/v1/tasks/revision" ->
+                    json("", if (validator == updated) 304 else 200).setHeader(TASKS_REVISION_HEADER, updated)
+                "/api/v1/tasks" -> when {
+                    request.requestUrl?.queryParameter("filter") == "closed" -> {
+                        val receipt = if (callsToClosed++ == 0) "" else ",\"seen_at\":\"2026-12-03T09:30:00Z\""
+                        json("""{"tasks":[{"id":"closed","phase":"done","done_at":"2026-12-03T09:00:00Z"$receipt}]}""", ownerRows = true)
+                    }
+                    validator == activeTag -> json("", 304, ownerRows = true).setHeader(TASKS_REVISION_HEADER, updated)
+                    else -> json("""{"tasks":[{"id":"active","phase":"working"}]}""", ownerRows = true)
+                        .setHeader("ETag", activeTag).setHeader(TASKS_REVISION_HEADER, original)
+                }
+                "/api/v1/modules/personal-todos/items" -> json("""{"items":[]}""")
+                else -> error(404, "unexpected_route", request.path.orEmpty())
+            }
+        }
+        server.use {
+            val api = apiFor(it)
+            assertEquals(null, api.todoList().todos.last().seenAt)
+            val refreshed = api.todoList().todos
+            assertEquals(listOf("active", "closed"), refreshed.map { row -> row.id })
+            assertEquals("2026-12-03T09:30:00Z", refreshed.last().seenAt)
+            assertEquals(refreshed, api.todoList().todos)
+            assertEquals(2, callsToClosed)
+            assertEquals(2, calls.count { call -> call.path.contains("filter=active") })
+            assertEquals(2, calls.count { call -> call.path == "/api/v1/tasks/revision" })
+        }
+    }
 
     @Test fun coreListFollowsEveryCursorAndRepeatsOwnerRows() = runBlocking {
         val (server, seen) = RecordingServer { request ->

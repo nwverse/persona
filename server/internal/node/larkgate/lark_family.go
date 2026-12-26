@@ -84,9 +84,9 @@ func LarkCallOutboundMessage(c LarkCall) bool {
 	return false
 }
 
-// LarkCallBotExempt reports the single documented actor exemption: an exact im +messages-send/+messages-reply
+// larkCallBotExempt reports the single documented actor exemption: an exact im +messages-send/+messages-reply
 // shortcut whose last --as value is bot. Raw API calls, mail and comments cannot claim it.
-func LarkCallBotExempt(c LarkCall) bool {
+func larkCallBotExempt(c LarkCall) bool {
 	if !c.CLI || c.Method != "CLI" {
 		return false
 	}
@@ -94,9 +94,9 @@ func LarkCallBotExempt(c LarkCall) bool {
 	return r != nil && r.CLIBotOutbound(c.Path, c.Args)
 }
 
-// LarkCallFamilyKey returns the grantable family key for one parsed lark-cli call, or "" when the call is
+// larkCallFamilyKey returns the grantable family key for one parsed lark-cli call, or "" when the call is
 // outside the family scheme or is an outward message action (which must stay per-call confirmed).
-func LarkCallFamilyKey(c LarkCall) string {
+func larkCallFamilyKey(c LarkCall) string {
 	if !c.CLI || LarkCallOutboundMessage(c) {
 		return ""
 	}
@@ -114,7 +114,7 @@ func LarkCallFamilyKey(c LarkCall) string {
 // LarkCallUserMessageSend is an outward message action acting as the owner (the default actor), not the
 // documented "--as bot" shortcut the gate already exempts from confirmation.
 func LarkCallUserMessageSend(c LarkCall) bool {
-	return LarkCallOutboundMessage(c) && !LarkCallBotExempt(c)
+	return LarkCallOutboundMessage(c) && !larkCallBotExempt(c)
 }
 
 // LarkCallsHaveMessageSend reports whether any parsed call is an outward message action of any actor.
@@ -136,7 +136,7 @@ func LarkFamilyKeys(calls []LarkCall, static bool) []string {
 	}
 	var keys []string
 	for _, c := range calls {
-		k := LarkCallFamilyKey(c)
+		k := larkCallFamilyKey(c)
 		if k != "" && !slices.Contains(keys, k) {
 			keys = append(keys, k)
 		}

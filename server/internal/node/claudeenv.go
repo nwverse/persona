@@ -53,7 +53,7 @@ func runtimeEnvSessionID(env map[string]string) string {
 }
 
 // observedClaudeEnvKeys is the allowed-key set the pane scan extracts; the table is built in the sink.
-var observedClaudeEnvKeys = claude.ObservedClaudeEnvKeys(paneEnvKeys, personaSessionEnvNames)
+var observedClaudeEnvKeys = claude.ObservedClaudeEnvKeys(paneEnvKeys(), personaSessionEnvNames)
 
 func agentIntroducedByEnv(env map[string]string, agent, ownID string) bool {
 	return claude.AgentIntroducedByEnv(env, agent, ownID, claude.DefaultAgentEnvMarkers)
