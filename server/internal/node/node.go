@@ -1256,6 +1256,11 @@ func (n *Node) recoveryExecution(ctx context.Context, id string) (string, modelE
 	if n.isVisitorSession(id) {
 		execution.Visitor = true
 	}
+	if !answered || (execution.Categories == nil && !execution.CategoriesUnknown) {
+		// Recovery without a fresh manager categories attestation (unavailable/older hub or empty scope answer)
+		// must fail closed rather than falling back to the directory's default general categories.
+		n.failClosedUnattestedSessionCategories(id)
+	}
 	execution.OriginDecisionRequired = true
 	return launcher, execution, nil
 }
