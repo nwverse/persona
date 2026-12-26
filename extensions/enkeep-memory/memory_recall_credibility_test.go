@@ -99,14 +99,45 @@ func TestRecallSourceFromEntry_MixedNoiseSessionClassGate(t *testing.T) {
 			wantReason: "noise_session_class",
 		},
 		{
-			name:   "s1_with_agents_ref_rejected",
+			name:   "s1_with_agents_ref_admitted",
 			domain: "work",
 			evs: []entry.Evidence{
 				noiseEv,
 				{Source: entry.SrcAssistant, Ref: "agents/host-a/sess-asst", Role: "user", Who: entry.WhoSelf, Day: "2026-12-12"},
 			},
+			wantOK: true,
+		},
+		{
+			name:   "owner_one_vs_multiple_s3_rejected",
+			domain: "work",
+			evs: []entry.Evidence{
+				noiseEv,
+				{Source: entry.SrcAgent, Ref: "agents/host-a/sess-s3-2", Role: "user", Who: entry.WhoSelf, SessionClass: entry.SessionDirectHuman, Day: "2026-12-11"},
+				{Source: entry.SrcAssistant, Ref: "chats/persona-conv-ratio", Role: "user", Who: entry.WhoSelf, Day: "2026-12-12"},
+			},
 			wantOK:     false,
 			wantReason: "noise_session_class",
+		},
+		{
+			name:   "owner_equals_s3_count_admitted",
+			domain: "work",
+			evs: []entry.Evidence{
+				noiseEv,
+				{Source: entry.SrcAgent, Ref: "agents/host-a/sess-s3-2", Role: "user", Who: entry.WhoSelf, SessionClass: entry.SessionDirectHuman, Day: "2026-12-11"},
+				{Source: entry.SrcAssistant, Ref: "chats/persona-conv-eq", Role: "user", Who: entry.WhoSelf, Day: "2026-12-12"},
+				{Source: entry.SrcChat, Ref: "chats/lark-dm-eq", Role: "user", Who: entry.WhoSelf, Day: "2026-12-13"},
+			},
+			wantOK: true,
+		},
+		{
+			name:   "non_noise_entry_with_more_s3_unchanged",
+			domain: "work",
+			evs: []entry.Evidence{
+				{Source: entry.SrcAgent, Ref: "agents/host-a/sess-plain-1", Role: "user", Who: entry.WhoSelf, SessionClass: entry.SessionDirectHuman, Day: "2026-12-10"},
+				{Source: entry.SrcAgent, Ref: "agents/host-a/sess-plain-2", Role: "user", Who: entry.WhoSelf, SessionClass: entry.SessionDirectHuman, Day: "2026-12-11"},
+				{Source: entry.SrcAssistant, Ref: "chats/persona-plain", Role: "user", Who: entry.WhoSelf, Day: "2026-12-12"},
+			},
+			wantOK: true,
 		},
 		{
 			name:   "s8_github_comment_even_with_direct_self_statement_rejected",

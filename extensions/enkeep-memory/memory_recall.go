@@ -717,7 +717,8 @@ func recallSourceFromEntryWithLookup(st *store.State, e *entry.Entry, entityName
 	}
 	src.Categories = cats
 
-	userEvidence, hasAgentEvidence, ordinaryUserEvidence := false, false, false
+	userEvidence, hasAgentEvidence := false, false
+	ordinaryUserCount, s3Count := 0, 0
 	var sessionClasses []string
 	evs := entryResolvedEvidence(st, e, excluded)
 	if len(evs) > src.Count {
@@ -740,8 +741,11 @@ func recallSourceFromEntryWithLookup(st *store.State, e *entry.Entry, entityName
 		if sc := string(ev.SessionClass); sc != "" {
 			sessionClasses = append(sessionClasses, sc)
 		}
+		if provenance.IsAgentSessionEvidence(ev.Source, ev.Ref) {
+			s3Count++
+		}
 		if isOrdinaryUserEvidence(st, ev) {
-			ordinaryUserEvidence = true
+			ordinaryUserCount++
 		}
 		if ev.Day != "" && len(seenDays) < 2 && !seenDays[ev.Day] {
 			seenDays[ev.Day] = true
@@ -756,9 +760,9 @@ func recallSourceFromEntryWithLookup(st *store.State, e *entry.Entry, entityName
 	}
 	src.SpeakerUser = userEvidence
 	src.AssistantOnly = hasAgentEvidence && !userEvidence && e.User == nil
-	src.HasOrdinaryUserEvidence = ordinaryUserEvidence
+	src.HasOrdinaryUserEvidence = ordinaryUserCount >= 1 && ordinaryUserCount >= s3Count
 	// Preserve evidence session classes so Gate 3 blocks noise-only entries
-	// when no ordinary-session direct owner evidence exists.
+	// when direct owner evidence does not meet or exceed S3 evidence count.
 	src.SessionClasses = sessionClasses
 
 	// Tool scope / error signature derivation for the narrowed pitfall family.
@@ -785,9 +789,10 @@ func recallSourceFromEntryWithLookup(st *store.State, e *entry.Entry, entityName
 }
 
 // isOrdinaryUserEvidence reports whether ev comes from an allowlisted direct
-// human channel (S1 Persona chat, S2 ask card, or S8 instant chat — never S3
-// agent sessions, code-hosting comments, or unknown channels), represents a
-// direct non-excluded owner utterance, and carries no noise session class.
+// human channel (S1 assistant chat, S2 ask card, or S8 instant chat — never S3
+// agent sessions, code-hosting comments, S12 ledger, or unknown channels),
+// represents a direct non-excluded owner utterance, and carries no noise
+// session class.
 func isOrdinaryUserEvidence(st *store.State, ev entry.Evidence) bool {
 	return isOrdinaryUserEvidenceWithHint(ev, st.QuoteHint(ev.Ref))
 }

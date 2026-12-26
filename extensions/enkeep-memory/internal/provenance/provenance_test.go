@@ -179,6 +179,7 @@ func TestDirectHumanSourceClass(t *testing.T) {
 		want   string
 	}{
 		{entry.SrcAssistant, "chats/persona-conv-1", entry.SrcAssistant},
+		{entry.SrcAssistant, "agents/host-a/sess-asst", entry.SrcAssistant},
 		{"", "chats/persona-conv-2", entry.SrcAssistant},
 		{entry.SrcAsk, "asks/2026-12-12", entry.SrcAsk},
 		{"", "asks/2026-12-12", entry.SrcAsk},
@@ -188,10 +189,10 @@ func TestDirectHumanSourceClass(t *testing.T) {
 		{entry.SrcChat, "chats/wechat-dm-1", entry.SrcChat},
 		{entry.SrcChat, "chats/imessage-1", entry.SrcChat},
 		{"", "chats/lark-dm-2", entry.SrcChat},
-		// Rejected channels: S3 agents, S1 with agents/ ref, code hosting, mail, ledger, unknown.
+		// Rejected channels: S3 agents, code hosting, mail, ledger, unknown.
 		{entry.SrcAgent, "agents/host-a/sess-1", ""},
 		{entry.SrcAgent, "chats/persona-spoof", ""},
-		{entry.SrcAssistant, "agents/host-a/sess-asst", ""},
+		{"", "agents/host-a/sess-legacy", ""},
 		{entry.SrcChat, "chats/github-org-repo-42", ""},
 		{entry.SrcChat, "chats/gh-org-repo-42", ""},
 		{entry.SrcChat, "chats/mail-inbox-1", ""},
@@ -206,6 +207,26 @@ func TestDirectHumanSourceClass(t *testing.T) {
 	for _, tc := range cases {
 		if got := DirectHumanSourceClass(tc.source, tc.ref); got != tc.want {
 			t.Errorf("DirectHumanSourceClass(%q, %q) = %q, want %q", tc.source, tc.ref, got, tc.want)
+		}
+	}
+}
+
+func TestIsAgentSessionEvidence(t *testing.T) {
+	cases := []struct {
+		source string
+		ref    string
+		want   bool
+	}{
+		{entry.SrcAgent, "agents/host-a/sess-1", true},
+		{entry.SrcAgent, "", true},
+		{"", "agents/host-a/sess-2", true},
+		{entry.SrcAssistant, "agents/host-a/sess-asst", false},
+		{entry.SrcChat, "chats/lark-dm-1", false},
+		{"", "chats/persona-1", false},
+	}
+	for _, tc := range cases {
+		if got := IsAgentSessionEvidence(tc.source, tc.ref); got != tc.want {
+			t.Errorf("IsAgentSessionEvidence(%q, %q) = %v, want %v", tc.source, tc.ref, got, tc.want)
 		}
 	}
 }
