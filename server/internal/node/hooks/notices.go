@@ -39,15 +39,16 @@ type NotifyCall func(ctx context.Context, req nodeclient.Request, id string) (no
 
 type liveKey struct{} // the number of a try that the node makes for its command, from 0
 
-// MarkTry gives a notification's params the id by which the manager drops a repeat, and says whether the node makes
-// this try for its command: the manager then need not ask its database. A manager that does not know such a try
-// (nodeproto.NotifyFirstTry) would ask all the same, so it gets the very first one without an id, as before, and every
-// later one as a replay.
-func MarkTry(ctx context.Context, params map[string]any, id string, knowsFirstTry bool) {
+// Try is the id to send with this try of notification id, by which the manager drops a repeat, and whether the node makes
+// the try for its command: the manager then need not ask its database. A manager that does not know such a try would ask
+// all the same, so it gets the very first one without an id, as before, and every later one as a replay.
+func (o *Observer) Try(ctx context.Context, id string) (sendID string, live bool) {
 	try, live := ctx.Value(liveKey{}).(int)
-	if id != "" && (!live || try > 0 || knowsFirstTry) {
-		params["spool_id"], params["spool_live"] = id, live && knowsFirstTry
+	knows := o.firstTry.Load()
+	if live && try == 0 && !knows {
+		return "", false
 	}
+	return id, live && knows && id != ""
 }
 
 // NoticeProblem says why input is no notification anybody can send; "" when it is one.

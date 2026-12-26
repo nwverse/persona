@@ -14,7 +14,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/buswire"
-	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -230,7 +229,9 @@ func (n *Node) notifyCall(ctx context.Context, req sockRequest, spoolID string) 
 		}
 		params["session_id"] = sid // a tap opens that session; a muted session gets nothing
 	}
-	hooks.MarkTry(ctx, params, spoolID, n.managerFirstTry.Load())
+	if id, live := n.hookOut.Try(ctx, spoolID); id != "" {
+		params["spool_id"], params["spool_live"] = id, live
+	}
 	var wake struct {
 		Status string `json:"status"`
 	}

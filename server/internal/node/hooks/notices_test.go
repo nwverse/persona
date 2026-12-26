@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -314,19 +313,21 @@ func TestOnlyTheVeryFirstTryGoesWithoutAnID(t *testing.T) {
 		ctx   context.Context
 		id    string
 		knows bool
-		want  map[string]any
+		sent  string
+		live  bool
 	}{
-		"the first, a manager that knows": {try(0), "n1", true, map[string]any{"spool_id": "n1", "spool_live": true}},
-		"the next, a manager that knows":  {try(1), "n1", true, map[string]any{"spool_id": "n1", "spool_live": true}},
-		"a replay, a manager that knows":  {t.Context(), "n1", true, map[string]any{"spool_id": "n1", "spool_live": false}},
-		"the first, an older manager":     {try(0), "n1", false, map[string]any{}},
-		"the next, an older manager":      {try(1), "n1", false, map[string]any{"spool_id": "n1", "spool_live": false}},
-		"a replay, an older manager":      {t.Context(), "n1", false, map[string]any{"spool_id": "n1", "spool_live": false}},
-		"a node that keeps nothing":       {t.Context(), "", true, map[string]any{}},
+		"the first, a manager that knows": {try(0), "n1", true, "n1", true},
+		"the next, a manager that knows":  {try(1), "n1", true, "n1", true},
+		"a replay, a manager that knows":  {t.Context(), "n1", true, "n1", false},
+		"the first, an older manager":     {try(0), "n1", false, "", false},
+		"the next, an older manager":      {try(1), "n1", false, "n1", false},
+		"a replay, an older manager":      {t.Context(), "n1", false, "n1", false},
+		"a node that keeps nothing":       {t.Context(), "", true, "", false},
 	} {
-		got := map[string]any{}
-		if MarkTry(tc.ctx, got, tc.id, tc.knows); !maps.Equal(got, tc.want) {
-			t.Errorf("%s: %v, want %v", name, got, tc.want)
+		var o Observer
+		o.FirstTry().Store(tc.knows)
+		if sent, live := o.Try(tc.ctx, tc.id); sent != tc.sent || live != tc.live {
+			t.Errorf("%s: %q %t, want %q %t", name, sent, live, tc.sent, tc.live)
 		}
 	}
 }

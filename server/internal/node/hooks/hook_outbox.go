@@ -30,7 +30,12 @@ type Observer struct {
 	sending chan struct{} // closed when the sender returns; nil while none runs
 	notices int           // on their way
 	quiet   chan struct{} // closed when notices is 0 again; nil while nobody waits for it
+
+	firstTry atomic.Bool // the manager knows a notification's first try (Try)
 }
+
+// FirstTry says whether the manager knows a notification's first try (nodeproto.NotifyFirstTry): set at its handshake.
+func (o *Observer) FirstTry() *atomic.Bool { return &o.firstTry }
 
 // hookOut is one hook event: what the node tells the manager, and what the spool keeps if the connection never sends it.
 type hookOut struct {
