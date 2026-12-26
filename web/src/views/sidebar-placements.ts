@@ -7,11 +7,16 @@ import { DEFAULT_ROW_DISPLAY, type SidebarRowDisplayPrefs } from "../lib/sidebar
 import { RECENT_DEFAULT } from "../lib/sidebar-recent";
 import type { PublicPlacements } from "../lib/ui-placements-client";
 export { orderPlacementGroup } from "../lib/ui-placements-effective";
-import { effectiveUIPlacements, orderPlacementGroup } from "../lib/ui-placements-effective";
 import { webUIPlacementScope, type UIPlacementFormFactor } from "../lib/ui-placements-projection";
+import {
+  releasedSidebarAgentsSpec,
+  releasedSidebarConversationsSpec,
+  releasedSidebarFooterSpec,
+  releasedSidebarHeaderSpec,
+} from "../lib/ui-placements-released";
+import { resolveRegionPlacements } from "../lib/ui-placements-resolve";
 import type { WebUIPlacementEntryID, WebUIPlacementRegionID } from "../lib/ui-placements-registry";
 import type {
-  UIPlacementBucket,
   UIPlacementIndent,
   UIPlacementIndentAnchor,
   UIPlacementIndentChoices,
@@ -172,29 +177,8 @@ const DEFAULT_HEADER_VARIANTS: Readonly<Record<SidebarHeaderEntryID, SidebarHead
   [NAV_FULLSCREEN]: "icon",
 };
 
-function webRegionBucket(
-  placements: PublicPlacements | undefined,
-  formFactor: UIPlacementFormFactor,
-  regionId: WebUIPlacementRegionID,
-): UIPlacementBucket | undefined {
-  if (!placements) return undefined;
-  return effectiveUIPlacements(placements, webUIPlacementScope(formFactor)).find((item) => item.region_id === regionId);
-}
-
-function webVisibilityMap(
-  placements: PublicPlacements | undefined,
-  formFactor: UIPlacementFormFactor,
-  regionId: WebUIPlacementRegionID,
-): Map<string, UIPlacementVisibility> | undefined {
-  const bucket = webRegionBucket(placements, formFactor, regionId);
-  if (!bucket) return undefined;
-  const map = new Map<string, UIPlacementVisibility>();
-  for (const entry of bucket.entries ?? []) {
-    if (!entry.binding?.hosts.includes("web") || !entry.visibility) continue;
-    map.set(entry.id, entry.visibility);
-  }
-  return map;
-}
+const CONVERSATION_ACTION_SET = new Set<string>(CONVERSATION_ACTION_IDS);
+const CONVERSATION_SECTION_SET = new Set<string>(CONVERSATION_SECTION_IDS);
 
 export interface ProjectedSidebarHeader {
   /** Header action buttons shown beside the host-protected AssistantSwitcher, in projected order. */
@@ -226,16 +210,16 @@ export function projectSidebarHeader(
   placements: PublicPlacements | undefined,
   formFactor: UIPlacementFormFactor,
 ): ProjectedSidebarHeader {
-  const bucket = webRegionBucket(placements, formFactor, SIDEBAR_HEADER_REGION);
-  if (!bucket) return BUNDLED_SIDEBAR_HEADER;
+  if (!placements) return BUNDLED_SIDEBAR_HEADER;
+  const resolved = resolveRegionPlacements(placements, formFactor, releasedSidebarHeaderSpec());
+  if (!resolved.fromServerResolved && !resolved.hasBucket) return BUNDLED_SIDEBAR_HEADER;
 
   const rawBar: SidebarHeaderBarEntryID[] = [];
   const variants: Record<SidebarHeaderEntryID, SidebarHeaderVariant> = { ...DEFAULT_HEADER_VARIANTS };
   let themeVis: UIPlacementVisibility = "hidden";
   let fullscreenVis: UIPlacementVisibility = "hidden";
 
-  for (const entry of bucket.entries ?? []) {
-    if (!entry.binding?.hosts.includes("web") || !entry.visibility) continue;
+  for (const entry of resolved.entries) {
     if (entry.id === NAV_THEME) {
       themeVis = entry.visibility;
       const v = normalizeSidebarHeaderVariant(entry.variant);
@@ -257,8 +241,7 @@ export function projectSidebarHeader(
     }
   }
 
-  const cap = bucket.limit !== undefined && bucket.limit >= 0 ? bucket.limit : undefined;
-  const barOrder = cap !== undefined ? rawBar.slice(0, cap) : rawBar;
+  const barOrder = resolved.limit !== undefined ? rawBar.slice(0, resolved.limit) : rawBar;
   const barSet = new Set<SidebarHeaderBarEntryID>(barOrder);
 
   return {
@@ -354,29 +337,35 @@ export function projectSidebarConversations(
   localRecentCount: number = RECENT_DEFAULT,
   readOnly = false,
 ): ProjectedSidebarConversations {
-  const bucket = webRegionBucket(placements, formFactor, SIDEBAR_CONVERSATIONS_REGION);
   const defaultLimit = placements && !readOnly ? RECENT_DEFAULT : localRecentCount;
-  if (!bucket) {
+  if (!placements) {
+    return defaultLimit === RECENT_DEFAULT
+      ? DEFAULT_SIDEBAR_CONVERSATIONS
+      : { ...DEFAULT_SIDEBAR_CONVERSATIONS, recentLimit: defaultLimit };
+  }
+  const resolved = resolveRegionPlacements(placements, formFactor, releasedSidebarConversationsSpec());
+  if (!resolved.fromServerResolved && !resolved.hasBucket) {
     return defaultLimit === RECENT_DEFAULT
       ? DEFAULT_SIDEBAR_CONVERSATIONS
       : { ...DEFAULT_SIDEBAR_CONVERSATIONS, recentLimit: defaultLimit };
   }
 
   const visById = new Map<string, UIPlacementVisibility>();
-  for (const entry of bucket.entries ?? []) {
-    if (!entry.binding?.hosts.includes("web") || !entry.visibility) continue;
+  for (const entry of resolved.entries) {
     visById.set(entry.id, entry.visibility);
   }
-  const actions = orderPlacementGroup(CONVERSATION_ACTION_IDS, visById)
+  const actions = resolved.order
+    .filter((id): id is SidebarConversationActionEntryID => CONVERSATION_ACTION_SET.has(id))
     .filter((id) => visById.has(id) && visById.get(id) !== "hidden");
-  const sectionOrder = orderPlacementGroup(CONVERSATION_SECTION_IDS, visById)
+  const sectionOrder = resolved.order
+    .filter((id): id is SidebarConversationSectionEntryID => CONVERSATION_SECTION_SET.has(id))
     .filter((id) => visById.get(id) !== "hidden");
 
-  const limit = readOnly ? undefined : bucket.limit;
+  const limit = readOnly ? undefined : resolved.limit;
   const on = (id: string) => visById.get(id) !== "hidden";
   const pinnedOnly = (id: string) => visById.get(id) === "pinned";
   const scope = webUIPlacementScope(formFactor);
-  const choice = placements?.recommendation.indent_choices?.find(
+  const choice = placements.recommendation.indent_choices?.find(
     (c) => c.scope === scope && c.region_id === SIDEBAR_CONVERSATIONS_REGION,
   );
   return {
@@ -404,8 +393,8 @@ export function projectSidebarConversations(
     },
     recentLimit: limit === 0 ? Number.MAX_SAFE_INTEGER : limit ?? defaultLimit,
     limit,
-    variant: normalizeSidebarConversationVariant(bucket.variant),
-    indent: resolveSidebarConversationIndent(bucket.indent, choice),
+    variant: normalizeSidebarConversationVariant(resolved.variant),
+    indent: resolveSidebarConversationIndent(resolved.indent, choice),
   };
 }
 
@@ -437,9 +426,10 @@ export function projectSidebarAgents(
   placements: PublicPlacements | undefined,
   formFactor: UIPlacementFormFactor,
 ): ProjectedSidebarAgents {
-  const visById = webVisibilityMap(placements, formFactor, SIDEBAR_AGENTS_REGION);
-  if (!visById) return DEFAULT_SIDEBAR_AGENTS;
-  const on = (id: string) => visById.get(id) !== "hidden";
+  if (!placements) return DEFAULT_SIDEBAR_AGENTS;
+  const resolved = resolveRegionPlacements(placements, formFactor, releasedSidebarAgentsSpec());
+  if (!resolved.fromServerResolved && !resolved.hasBucket) return DEFAULT_SIDEBAR_AGENTS;
+  const on = (id: SidebarAgentsEntryID) => resolved.visibility[id] !== "hidden";
   return {
     showSection: on(NAV_SIDEBAR_AGENTS_SECTION),
     showCounts: on(NAV_SIDEBAR_AGENTS_COUNTS),
@@ -471,21 +461,13 @@ export function projectSidebarFooter(
   placements: PublicPlacements | undefined,
   formFactor: UIPlacementFormFactor,
 ): ProjectedSidebarFooter {
-  const bucket = webRegionBucket(placements, formFactor, SIDEBAR_FOOTER_REGION);
-  if (!bucket) return DEFAULT_SIDEBAR_FOOTER;
-  let showSpaces = true;
-  let showUsage = true;
-  let spacesVariant: SidebarSpacesVariant = "icon-label";
-  let usageVariant: SidebarUsageVariant = "summary";
-  for (const entry of bucket.entries ?? []) {
-    if (!entry.binding?.hosts.includes("web") || !entry.visibility) continue;
-    if (entry.id === NAV_SIDEBAR_SPACES) {
-      showSpaces = entry.visibility !== "hidden";
-      spacesVariant = normalizeSidebarSpacesVariant(entry.variant);
-    } else if (entry.id === NAV_SIDEBAR_USAGE) {
-      showUsage = entry.visibility !== "hidden";
-      usageVariant = normalizeSidebarUsageVariant(entry.variant);
-    }
-  }
-  return { showSpaces, showUsage, spacesVariant, usageVariant };
+  if (!placements) return DEFAULT_SIDEBAR_FOOTER;
+  const resolved = resolveRegionPlacements(placements, formFactor, releasedSidebarFooterSpec());
+  if (!resolved.fromServerResolved && !resolved.hasBucket) return DEFAULT_SIDEBAR_FOOTER;
+  return {
+    showSpaces: resolved.visibility[NAV_SIDEBAR_SPACES] !== "hidden",
+    showUsage: resolved.visibility[NAV_SIDEBAR_USAGE] !== "hidden",
+    spacesVariant: normalizeSidebarSpacesVariant(resolved.byId.get(NAV_SIDEBAR_SPACES)?.variant),
+    usageVariant: normalizeSidebarUsageVariant(resolved.byId.get(NAV_SIDEBAR_USAGE)?.variant),
+  };
 }

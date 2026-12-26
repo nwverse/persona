@@ -495,6 +495,11 @@ on `main` (2026-12-07, `375a9d2456` to `afffa99c34`), a returning visitor downlo
 screen after five of them and 220 KB after the other two. With `app-first` it is about 440 KB after each change: the
 same for most changes, about 200 KB more for the smallest.
 
+**The lists of files beside each lazy import** (`web/src/preload-lists.ts`). Vite writes the files a page needs beside its
+import, so that they load at once. App's chunk holds nearly four hundred such lists. A chunk's own static imports are
+loaded before its code runs, so its lists leave them out. The page's own file always stays in its list: the import can
+wait for the strings while the list already loads the file. The page's stylesheet keeps its place as described below.
+
 **What moved with Rolldown.** Rolldown has no `renderDynamicImport` hook, so `web/hold-lazy-imports.ts` now wraps each
 lazy import in `renderChunk`, reading what it loads from the chunk graph; it stops the build when a chunk that is not a
 single module's holds an early entry, whose strings it could not tell. The inline scripts of `index.html` are minified
@@ -798,6 +803,8 @@ use it only on the intranet / VPN, and put an HTTPS reverse proxy in front befor
     when the top-left is a shell, the Agents are peers and unmarked. Expanded by default (so you can see at a glance which Agents belong together); clicking "N agents" folds it into one row. The fold state is kept in this browser keyed by `machine/space name/tab number` (no tab name: two tabs with the same name are tracked separately, a renamed tab (the hub renames `#2` to the task title) is still recognized, and numbers survive a herdr restart; hosts without numbers use the tab's id). Long tab names are truncated (to at most half the width) and never overlap "N agents".
     When folded, what is open is one of the Agents inside, and the tab row is highlighted (the sliding highlight and "scroll to the open row" land on it); only when expanded is it that Agent's own row: folded child rows are still in the fold container but do not register a position.
     Clicking a Tab goes to `/t/<machine>/<space>/<tab>`, selecting the most urgent pane by default; if the id changed after a herdr restart and it cannot open, it falls back to the session in the link; old `/s/` links open as usual. Hosts without a tab level (Paseo, botmux, runtime) list sessions directly under the space, and those not in a space go to **Other** under the machine.
+
+    A tab the page has no row for is asked of the hub once (`lib/tab-lookup.ts`): only an answer without it says the tab no longer exists; after a request that failed the page keeps loading and asks again, after a wait of up to 15 seconds or at once when the network is back or the page is looked at again (#42348).
     Folding and pinning are keyed by `machine/space name` (workspace ids change after a herdr restart).
     Spaces with `parent_space_id` (Orca child workspaces, #2073) hang under the parent space like in Orca's sidebar: after the parent's tabs there is an extra "N children" row, folded by default (`<machine/space name>/children`), with status dots for children needing attention when folded;
     the parent space's row sums the children's states (counts of needs you / working / done), and its own status dot and folded status dots include the children. When the parent has no running Agent (not in the list) or parent and child form a cycle, child spaces stay at the top level.
