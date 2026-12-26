@@ -227,7 +227,10 @@ type staleTodoDetail struct {
 		State      string     `json:"state"`
 		Round      int        `json:"round"`
 		ResumedAt  *time.Time `json:"resumed_at"`
-		Reviews    []struct {
+		Waits      *struct {
+			Work time.Time `json:"work"`
+		} `json:"waits"`
+		Reviews []struct {
 			At      string `json:"at"`
 			Verdict string `json:"verdict"`
 		} `json:"reviews"`

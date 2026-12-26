@@ -683,7 +683,8 @@ func TestNextManagerPutsTheVerdictBack(t *testing.T) {
 			stands := func(s *assistant.Service, want bool) func() bool {
 				return func() bool {
 					td := readStaleTodo(t, s, cutTaskID)
-					return want == (!c.owed() && td.Check != nil && td.Supervision.ResumedAt == nil && td.Supervision.State == tc.state)
+					return want == (!c.owed() && td.Check != nil && td.Supervision.ResumedAt == nil && td.Supervision.State == tc.state &&
+						(td.Supervision.Waits != nil) == (tc.verdict == "needs_user"))
 				}
 			}
 			s, stop := c.next(nil)

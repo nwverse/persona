@@ -1557,7 +1557,7 @@ func (s *Service) recoverUnjudgedResumed(ctx context.Context, t Todo, curRaw []p
 	markLooked := func() {
 		roundbind.RunLocked(&b.mu, func() { b.proofs.SaveResumed(cur.ID, resumedAt, target, conn, gen) })
 	}
-	unstored := false // the round's judgment is not put back yet: another look does it
+	unstored := false // the round's judgment is not put back yet: looked at again, later each time
 	markRec := func() {
 		if !unstored {
 			roundbind.SaveTimeFlag(&b.mu, &b.doc.ResumedRecovered, cur.ID, resumedAt, func() bool { return s.turnsLocked(ctx) }, func() { s.saveTurnsLocked(ctx) })
@@ -1577,17 +1577,20 @@ func (s *Service) recoverUnjudgedResumed(ctx context.Context, t Todo, curRaw []p
 			}
 			roundbind.HandleMatchedRecoveredTurn(e.State == turnDone, e.State == turnInterrupted, e.deferredAction() != nil, e.JudgeFailures > 0, e.Judged != nil, e.judgedAt(), jSkip, runCur, e.At, progKind, progAt, autoDoneSkip(cur, workAt, true) == "",
 				markLooked, markRec, func() {
-					heard, settling := s.turnStartHeard(cur.ID)
-					if unstored = e.Judged != nil && !forAccept && (settling || heard && !taskWorkAt(s, cur.ID).Before(resumedAt)); unstored {
-						markLooked() // this manager heard that start: it puts the judgment back at the turn's end (settleTurn)
-						return
-					} else if e.Judged != nil && putBack && e.Judged.Work.Before(resumedAt) { // else it is back already
-						_, answer := turnread.Exchange(items)
-						answer = s.taskAnswer(ctx, target.MachineID, target.SessionID, items, answer)
-						if unstored = s.turnAgain(ctx, cur, e, target, answer, cmp.Or(turnread.ReplyItem(items).TS, target.SaidAt()), workAt, true); unstored {
-							roundbind.RunLocked(&b.mu, func() { s.recordTurnRetryLocked(key, look, conn) })
-							return
+					if heard, settling := s.turnStartHeard(cur.ID); e.Judged != nil && !forAccept {
+						unstored = settling || heard && !taskWorkAt(s, cur.ID).Before(resumedAt) // this manager puts it back at the turn's end (settleTurn)
+					}
+					if e.Judged != nil && putBack && !unstored {
+						workAt = maxTime(workAt, taskWorkAt(s, cur.ID))
+						if e.Judged.Work.Before(resumedAt) { // else it is back already
+							_, answer := turnread.Exchange(items)
+							answer = s.taskAnswer(ctx, target.MachineID, target.SessionID, items, answer)
+							unstored = s.turnAgain(ctx, cur, e, target, answer, cmp.Or(turnread.ReplyItem(items).TS, target.SaidAt()), workAt, true)
 						}
+					}
+					if unstored {
+						roundbind.RunLocked(&b.mu, func() { s.recordTurnRetryLocked(key, look, conn) })
+						return
 					}
 					clearSupervisionResumed(ctx, s, cur.ID, workAt, nil)
 				}, func() { s.autoFinishTaskMode(ctx, cur, workAt, true, true, nil) },
