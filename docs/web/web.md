@@ -644,17 +644,11 @@ use it only on the intranet / VPN, and put an HTTPS reverse proxy in front befor
 
 ## Pages
 
-- **Health** (#13273): the sidebar opens the home at `/health` immediately, with past health chats listed newest first.
-  Selecting a row opens `/health/<id>`; a health chat's **New** returns to `/health`. The home's first message starts a
-  new health chat. `/health/new` remains an alias for the home. See `docs/assistant/health.md` ("Entering Health (#4329)")
-  for the previous entry rule and why it changed. On a hub that keeps what Health tracks, the home's Today shows only the
-  items added there and its header can change them; on a hub with strength training, that includes the hub's strength
-  training card and its pages, which a chat card's **Adjust** also opens ("Health Today" below, #14716).
-  Both layouts open a new health chat on Health's starter (#36574): the main chat's new-conversation head with Health's
-  prompts, the report upload and where sleep, steps and heart rate come from; a prompt fills the box and is not sent.
-  On the trial layout (Settings › Labs › Health conversations and dashboard) the prompts with the upload, and Retry
-  for a chat list that could not be read, are placements of `core/media.health-starter`, shown by default while the
-  trial is on (`src/views/health-starter-placements.ts`).
+- **Health** (#41609): the Health extension's page (`/extension/health/home`) while the extension is there, and the
+  read-only history (`/health`, `/tracks/health…`) always. A start page or sidebar place saved as `health` applies to the
+  extension's page (#42485). All chats links to the history for everyone who has one. Settings › Labs › **Ongoing Health
+  conversation** can be switched while the assistant announces `module.health`, which it does while a claimed Health
+  extension is on (#42426).
 
 - **Workflow board** (`/workspace-board`, #1646): off by default, turned on in Settings › hub › Agents (the switch is stored on the hub, the same for every browser, #2475). When off, the sidebar has no entry; opening the URL directly shows **Workflow board is off** with a button to Settings, and it neither reads the board nor polls the discovery API. When on, enter from the sidebar, bind an existing workspace or a real directory on an online machine, and manage columns, card order, pinning and archiving by hand; the detail view links Agents in the same directory and opens files, Git, or explicitly creates a new Agent. Cards and column state are stored in Postgres; Agent state does not move cards between columns, and cards stay when offline. Operations, permissions, upgrades and sources: see [Workspace board](workspace-board.md).
 

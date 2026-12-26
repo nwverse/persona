@@ -34,6 +34,11 @@
   the same day. Test a redraw and a second save from the same old page state, and
   check the write guard again from a separate storage handle.
 
+- A canceled booking can reverse a group balance after a reimbursement (#42547).
+  Preserve the actual receipt when excluding the canceled price. Test recovery,
+  voiding a receipt, and two writers submitting the same preview. Divide refunds
+  by magnitude and negate the result so rounding reverses the original charge.
+
 - Deriving a plan also copies compatible fields (#42377). A copied calendar link
   makes the next update ambiguous. Keep the duplicate as an independent plan,
   then test that an import still finds only the original booking. Validate the
