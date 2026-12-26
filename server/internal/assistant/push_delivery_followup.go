@@ -193,10 +193,10 @@ func (s *Service) p0FeishuFallbackCard(ctx context.Context, rec assistantwire.No
 // notificationBook holds the Service's lazily initialized notifications log, delivery follow-up state, and
 // notification-gate quote cache. The notifications log component owns its own lock, records, and warm-read state.
 type notificationBook struct {
-	log        atomic.Pointer[notifylog.Component] // the log, made on first use (notifyLog)
-	quotes     notifygate.Quotes
-	followups  notifylog.FollowupBook
-	deliveryWG sync.WaitGroup
+	log                atomic.Pointer[notifylog.Component] // the log, made on first use (notifyLog)
+	quotes             notifygate.Quotes
+	followups          notifylog.FollowupBook
+	deliveryWG, pushWG sync.WaitGroup
 }
 
 // notifyLog is the Service's notifications log (internal/assistant/notifylog). A Service gets it at its first use, a

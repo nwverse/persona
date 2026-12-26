@@ -465,21 +465,19 @@ func (s *Service) notifyInteractionWithEscalation(ix proto.Interaction, machine 
 		s.deliverCard(src, n)
 		return
 	}
+	s.notifs.pushWG.Add(1)
 	go func() {
+		defer s.notifs.pushWG.Done()
 		n.LinkCovered = s.devs.LinkRang(s.runCtx(), ix.ID, linkRangWait)
 		s.deliverCard(src, n)
 	}()
 }
 
-// deliver has the hub deliver a push the manager decided on (notify.request), off the caller's way.
-func (s *Service) deliver(n Notification) { s.deliverCard("", n) }
-
-// deliverCard is deliver of a push made at source (card_layers.go); "" counts a finished turn's push as agent_done
-// and any other as untagged.
+// deliver sends a push (notify.request) off the caller's way; deliverCard tags its source ("" -> agent_done/untagged).
+func (s *Service) deliver(n Notification)                    { s.deliverCard("", n) }
 func (s *Service) deliverCard(source string, n Notification) { s.deliverCardThen(source, n, nil) }
 
-// deliverCardThen is deliverCard that calls after, off the caller's way too, with the hub's answer to the push request
-// (or the error that says there was none) once it is in: for a caller that records the push with what became of it.
+// deliverCardThen delivers a push asynchronously and invokes after with the hub's result.
 func (s *Service) deliverCardThen(source string, n Notification, after func(ctx context.Context, res NotifyResult, err error)) {
 	if !trackdispatch.CardPush(n) && n.CardID == "" && n.Interaction == nil && n.Level != assistantwire.LevelP0 && s.autopullQuietTurnActive(n.DeviceID, n.SessionID) {
 		if after != nil {
@@ -493,7 +491,9 @@ func (s *Service) deliverCardThen(source string, n Notification, after func(ctx 
 	if source == "" && n.Kind == assistantwire.NotifyDone {
 		source = cardAgentDone
 	}
+	s.notifs.pushWG.Add(1)
 	go func() {
+		defer s.notifs.pushWG.Done()
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		s.notifyGate().CapPush(ctx, &n) // a track's push_cap; never a card's

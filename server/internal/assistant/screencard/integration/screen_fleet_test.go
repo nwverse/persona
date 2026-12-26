@@ -92,6 +92,7 @@ func TestEndedTerminalWithdrawsOnlyItsCurrentScreen(t *testing.T) {
 			h := &terminalHub{Node: node, shown: make(chan proto.Interaction, 8), ended: make(chan assistantwire.FleetResolved, 8)}
 			st := &platformtest.MemStore{}
 			svc := assistant.New(assistant.Options{ID: "assistant", Hub: h, Devices: d, Store: func() assistant.Store { return st }, Modules: []modapi.Module{}, Logf: t.Logf})
+			t.Cleanup(svc.Close)
 			report := func() { svc.NodeEvent("computer", "sessions.changed", json.RawMessage(`{}`)) }
 			report()
 			card := nextValue(t, h.shown)
@@ -129,6 +130,7 @@ func TestEndedTerminalWithdrawsUnreadablePlaceholder(t *testing.T) {
 	h := &terminalHub{Node: node, shown: make(chan proto.Interaction, 8), ended: make(chan assistantwire.FleetResolved, 8)}
 	st := &platformtest.MemStore{}
 	svc := assistant.New(assistant.Options{ID: "assistant", Hub: h, Devices: d, Store: func() assistant.Store { return st }, Modules: []modapi.Module{}, Logf: t.Logf})
+	t.Cleanup(svc.Close)
 	svc.NodeEvent("computer", "sessions.changed", json.RawMessage(`{}`))
 	card := nextValue(t, h.shown)
 	if card.Dialog != nil {
@@ -140,5 +142,59 @@ func TestEndedTerminalWithdrawsUnreadablePlaceholder(t *testing.T) {
 	resolved := nextValue(t, h.ended)
 	if string(resolved.ID) != card.ID || !resolved.CreatedAt.Equal(card.CreatedAt) || resolved.AnsweredBy != "" {
 		t.Fatalf("withdrawal = %+v, want canceled occurrence %s at %s", resolved, card.ID, card.CreatedAt)
+	}
+}
+
+type slowNotifyHub struct {
+	*terminalHub
+	release  chan struct{}
+	entered  chan struct{}
+	finished atomic.Bool
+}
+
+func (h *slowNotifyHub) NotifyRequest(ctx context.Context, req assistantwire.NotifyRequest) (assistantwire.NotifyResult, error) {
+	select {
+	case h.entered <- struct{}{}:
+	default:
+	}
+	<-h.release
+	defer h.finished.Store(true)
+	return h.terminalHub.NotifyRequest(ctx, req)
+}
+
+func TestCloseDrainsCardDeliveryBeforeLogfEnds(t *testing.T) {
+	node := grouptest.Inventory("computer")
+	d := &terminalInventory{Devices: node.Fleet()}
+	row := proto.Session{MachineID: "computer", SessionID: "session", Agent: "claude", PaneID: "pane", Status: proto.StatusBlocked}
+	d.row.Store(&row)
+	base := &terminalHub{Node: node, shown: make(chan proto.Interaction, 8), ended: make(chan assistantwire.FleetResolved, 8)}
+	h := &slowNotifyHub{terminalHub: base, release: make(chan struct{}), entered: make(chan struct{}, 1)}
+	st := &platformtest.MemStore{}
+	svc := assistant.New(assistant.Options{ID: "assistant", Hub: h, Devices: d, Store: func() assistant.Store { return st }, Modules: []modapi.Module{}, Logf: t.Logf})
+	svc.NodeEvent("computer", "sessions.changed", json.RawMessage(`{}`))
+	_ = nextValue(t, h.shown)
+	select {
+	case <-h.entered:
+	case <-time.After(4 * time.Second):
+		t.Fatal("timed out waiting for NotifyRequest")
+	}
+	closeDone := make(chan struct{})
+	go func() {
+		defer close(closeDone)
+		svc.Close()
+	}()
+	select {
+	case <-closeDone:
+		t.Fatal("Close returned while card delivery goroutine was still in flight")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(h.release)
+	select {
+	case <-closeDone:
+	case <-time.After(4 * time.Second):
+		t.Fatal("Close did not finish after NotifyRequest returned")
+	}
+	if !h.finished.Load() {
+		t.Fatal("Close returned before NotifyRequest completed")
 	}
 }
