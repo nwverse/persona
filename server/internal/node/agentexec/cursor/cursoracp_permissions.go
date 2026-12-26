@@ -2,6 +2,7 @@ package cursor
 
 import (
 	"encoding/json"
+	"errors"
 	"github.com/nwverse/persona/server/internal/agentjson"
 	"net"
 	"net/url"
@@ -315,28 +316,87 @@ func pathStrictlyWithinDir(target, dir string) bool {
 	if target == "" || dir == "" {
 		return false
 	}
-	cleanTarget := filepath.Clean(target)
-	cleanDir := filepath.Clean(dir)
-	rel, err := filepath.Rel(cleanDir, cleanTarget)
+	realDir, ok1 := resolveCursorContainmentPath(dir)
+	realTarget, ok2 := resolveCursorContainmentPath(target)
+	if !ok1 || !ok2 {
+		return false
+	}
+	rel, err := filepath.Rel(realDir, realTarget)
 	if err != nil {
 		return false
 	}
 	if rel == "." {
 		return true
 	}
-	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
-		return false
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
+}
+
+// resolveCursorContainmentPath resolves symlinks along p, including deepest existing
+// ancestors when leaf components do not yet exist and dangling symlinks, while failing
+// closed on symlink loops, unreadable components, or NUL bytes. When no ancestor exists
+// on disk (e.g. synthetic paths in unit tests), it falls back to filepath.Clean(p).
+func resolveCursorContainmentPath(p string) (string, bool) {
+	if p == "" || strings.ContainsRune(p, 0) {
+		return "", false
 	}
-	// Also check symlink-resolved targets when both exist on disk.
-	realDir, err1 := filepath.EvalSymlinks(cleanDir)
-	realTarget, err2 := filepath.EvalSymlinks(cleanTarget)
-	if err1 == nil && err2 == nil {
-		r, rerr := filepath.Rel(realDir, realTarget)
-		if rerr != nil || r == ".." || strings.HasPrefix(r, ".."+string(filepath.Separator)) || filepath.IsAbs(r) {
-			return false
+	const maxSymlinkHops = 40
+	cur := filepath.Clean(p)
+	for hops := 0; hops < maxSymlinkHops; hops++ {
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			return filepath.Clean(resolved), true
+		}
+		walk := cur
+		var tail []string
+		followedLink := false
+		for {
+			info, err := os.Lstat(walk)
+			if err == nil {
+				if info.Mode()&os.ModeSymlink != 0 {
+					linkDest, rerr := os.Readlink(walk)
+					if rerr != nil {
+						return "", false
+					}
+					if !filepath.IsAbs(linkDest) {
+						parentReal, perr := filepath.EvalSymlinks(filepath.Dir(walk))
+						if perr != nil {
+							return "", false
+						}
+						linkDest = filepath.Join(parentReal, linkDest)
+					}
+					parts := make([]string, 0, len(tail)+1)
+					parts = append(parts, linkDest)
+					for i := len(tail) - 1; i >= 0; i-- {
+						parts = append(parts, tail[i])
+					}
+					cur = filepath.Clean(filepath.Join(parts...))
+					followedLink = true
+					break
+				}
+				if resolved, rerr := filepath.EvalSymlinks(walk); rerr == nil {
+					parts := make([]string, 0, len(tail)+1)
+					parts = append(parts, resolved)
+					for i := len(tail) - 1; i >= 0; i-- {
+						parts = append(parts, tail[i])
+					}
+					return filepath.Clean(filepath.Join(parts...)), true
+				}
+				return "", false
+			}
+			if errors.Is(err, os.ErrPermission) {
+				return "", false
+			}
+			parent := filepath.Dir(walk)
+			if parent == walk {
+				return cur, true
+			}
+			tail = append(tail, filepath.Base(walk))
+			walk = parent
+		}
+		if !followedLink {
+			return "", false
 		}
 	}
-	return true
+	return "", false
 }
 
 func cursorCLIRulesMatch(rules []string, toolName string, toolInput json.RawMessage, cwd, home string, requireAllSegments bool) bool {
