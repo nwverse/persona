@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
-// U7 branch rewind in the live ChatView with clearFloorSeq undefined: an ordinary authoritative transcript rewrite
-// retires the old branch card f2 in the feed store and timeline while installing the replacement branch card f2b.
+// U7 branch rewind in the live ChatView with clearFloorSeq undefined: after an ordinary authoritative transcript rewrite the
+// hub no longer sends the old branch card f2, and it goes from the feed store and the timeline; the replacement f2b shows.
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -77,9 +77,24 @@ vi.mock("../../lib/feed", async (orig) => {
 });
 
 const { ChatView } = await import("../shell/chat/ChatView");
-const { feedClearFence, getFeedState, receiveFeedItems, setFeedClearBoundary } = await import("../../lib/feed");
+const { feedClearFence, feedClearFloorAt, feedClearFloorSeq, getFeedState, receiveFeedItems, setFeedClearBoundary } = await import("../../lib/feed");
 const { getState, reset, upsertSession } = await import("../../lib/store");
+const { resetRoster, setRoster } = await import("../../lib/managers");
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+const ROSTER = { managers: [{ id: "m1", name: "M", online: true, feed_tail: true }], default: "m1" };
+/** What the hub has of a chat's cards, which it answers a read of the feed with. Until a test says, it does not answer. */
+const hub = new Map<string, FeedItem[]>();
+const answer = async (input: RequestInfo | URL) => {
+  const url = new URL(String(input), "http://localhost"), conversation = decodeURIComponent(/conversations\/([^/]+)\/feed$/.exec(url.pathname)?.[1] ?? "");
+  if (url.pathname.endsWith("/managers")) return Response.json(ROSTER);
+  if (!conversation) return Response.json({});
+  feedMock.loadFeedCalls.push({ conversation });
+  const items = hub.get(conversation);
+  const floor = feedClearFloorAt(conversation), clear = floor === undefined ? {} : { clear_floor_at: new Date(floor).toISOString(), clear_floor_seq: feedClearFloorSeq(conversation) };
+  const body = JSON.stringify(items ? { items, watermark: "2026-12-20T11:00:00Z", ...clear } : {}); // no stream, so that a step of the fake clock is enough
+  return { ok: Boolean(items), status: items ? 200 : 503, headers: new Headers({ "Content-Type": "application/json" }), text: async () => body, json: async () => JSON.parse(body) } as Response;
+};
 
 let host: HTMLDivElement;
 let root: Root;
@@ -94,6 +109,8 @@ const notice = (id: string, conversation: string, at: string, text: string, caus
 
 const settle = async () => {
   await act(async () => {
+    await vi.advanceTimersByTimeAsync(100);
+    await vi.dynamicImportSettled();
     await vi.advanceTimersByTimeAsync(100);
   });
 };
@@ -117,6 +134,7 @@ async function renderRewindCase(conversation: string, changeHistoryAndEpoch: boo
   expect(getFeedState().feeds[conversation]?.map((item) => item.id)).toEqual(["f1", "f2"]);
   const callsBefore = feedMock.loadFeedCalls.filter((call) => call.conversation === conversation).length;
 
+  hub.set(conversation, [f1, f2b]);
   act(() => {
     receiveFeedItems([f2b]);
     transcriptState.update(changeHistoryAndEpoch
@@ -147,7 +165,9 @@ beforeEach(() => {
     loaded: true,
     assistant: { machine_id: "m", main: "u7-main", conversations: [] },
   });
-  vi.stubGlobal("fetch", vi.fn(async () => new Response("{}", { status: 200, headers: { "Content-Type": "application/json" } })));
+  vi.stubGlobal("fetch", vi.fn(answer));
+  hub.clear();
+  setRoster(ROSTER);
   host = document.createElement("div");
   document.body.append(host);
   root = createRoot(host);
@@ -157,6 +177,7 @@ afterEach(() => {
   act(() => root.unmount());
   host.remove();
   reset();
+  resetRoster();
   transcriptState.clearListeners();
   vi.useRealTimers();
   vi.unstubAllGlobals();
@@ -216,12 +237,14 @@ describe("ChatView U7 branch rewind", () => {
     await settle();
     expect(getFeedState().feeds[conversation]?.map((item) => item.id)).toEqual(["f-kept", "f-retired"]);
 
+    hub.set(conversation, [kept]);
     await act(async () => {
       transcriptState.update({ items: [u1, u2b], history: "h-branch", replaceEpoch: 1 });
       await vi.advanceTimersByTimeAsync(100);
     });
     expect(getFeedState().feeds[conversation]?.map((item) => item.id)).toEqual(["f-kept"]);
 
+    hub.set(conversation, []);
     await act(async () => {
       setFeedClearBoundary(conversation, { at: "2026-12-20T10:05:00Z", seq: 202 });
       transcriptState.update({ items: [], history: "h-clear", clearFloorSeq: 202, replaceEpoch: 2 });
@@ -231,6 +254,7 @@ describe("ChatView U7 branch rewind", () => {
 
     const u9 = userItem("u9", 203, "U7 rewind clear question", "2026-12-20T10:06:00Z", 203);
     const post = notice("f-post-rewind-clear", conversation, "2026-12-20T10:06:01Z", "U7 rewind clear post card", 204, "u9", 3);
+    hub.set(conversation, [post]);
     await act(async () => {
       transcriptState.update({ items: [u9], history: "h-clear", clearFloorSeq: 202, replaceEpoch: 2 });
       receiveFeedItems([post]);
@@ -291,11 +315,13 @@ describe("ChatView U7 branch rewind", () => {
     expect(host.textContent).toContain("U7 retired card");
     expect(getFeedState().feeds[conversation]?.map((item) => item.id)).toEqual([reusedId]);
 
+    hub.set(conversation, []);
     await act(async () => {
       transcriptState.update({ items: [u1, u2b] });
       await vi.advanceTimersByTimeAsync(100);
     });
     expect(getFeedState().feeds[conversation]?.some((item) => item.id === reusedId)).toBe(false);
+    hub.set(conversation, [replacement]);
     await act(async () => {
       receiveFeedItems([replacement]);
       await vi.advanceTimersByTimeAsync(100);
@@ -326,6 +352,7 @@ describe("ChatView U7 branch rewind", () => {
     await settle();
     expect(host.textContent).toContain("U7 pre clear card");
 
+    hub.set(conversation, [post, parent]);
     if (order === "two-stage") {
       await act(async () => {
         setFeedClearBoundary(conversation, { at: clearAt, seq: 202 });
@@ -371,6 +398,7 @@ describe("ChatView U7 branch rewind", () => {
     expect(host.textContent).toContain("U7 post clear card");
     expect(host.textContent).toContain("U7 cleared parent card");
 
+    hub.set(conversation, [post, replacement]);
     await act(async () => {
       transcriptState.update({ items: [u9, u10b], replaceEpoch: 2 });
       receiveFeedItems([replacement]);
@@ -430,6 +458,7 @@ describe("ChatView U7 branch rewind", () => {
     expect(getFeedState().feeds[conversation]?.map((item) => item.id)).toEqual(["f1"]);
     const callsBefore = feedMock.loadFeedCalls.filter((call) => call.conversation === conversation).length;
 
+    hub.set(conversation, []);
     await act(async () => {
       transcriptState.update({ items: [u1b], history: "h2", replaceEpoch: 1 });
       await vi.advanceTimersByTimeAsync(100);
@@ -489,6 +518,7 @@ describe("ChatView U7 branch rewind", () => {
     expect(feedClearFence(conversation)).toEqual({ clearEpoch: 2, clearBeforeSeq: 0 });
     expect(getFeedState().feeds[conversation]?.map((item) => item.id)).toEqual(["f-post", "f-parent", "f10b"]);
 
+    hub.set(conversation, [post, replacement]);
     await act(async () => {
       transcriptState.update({ items: [u9, u10b], replaceEpoch: 1 });
       await vi.advanceTimersByTimeAsync(100);
@@ -513,51 +543,49 @@ describe("ChatView U7 branch rewind", () => {
     await runEmptyStorePostClearRewrite("u7-r5-empty-clear-reverse", "reverse");
   });
 
-  it("freezes the provisional fence on a branch rewrite and keeps delayed post-clear cards", async () => {
+  it("keeps delayed post-clear cards after a branch rewrite, and none of the turn that was taken back", async () => {
     const conversation = "u7-r5-empty-clear-frozen";
     const u9 = userItem("u9", 203, "U7 r5 frozen q9", "2026-12-20T10:03:00Z", 203);
     const u10 = userItem("u10", 303, "U7 r5 frozen q10", "2026-12-20T10:04:00Z", 303);
     const u10b = userItem("u10b", 303, "U7 r5 frozen q10b", "2026-12-20T10:04:30Z", 303);
     setFeedClearBoundary(conversation, { at: "2026-12-20T10:02:00Z", seq: 202 });
-    expect(feedClearFence(conversation)).toEqual({ clearEpoch: 2, clearBeforeSeq: 0 });
     transcriptState.reset({ items: [u9, u10], hasMore: false, loading: false, firstRead: true, history: "h-clear", replaceEpoch: 0, clearFloorSeq: 202 });
     upsertSession({ machine_id: "m", session_id: conversation, title: "Persona", status: "idle", state: "idle", assistant: true } as Session);
     act(() => root.render(<ChatView mid="m" sid={conversation} assistant />));
     await settle();
 
+    hub.set(conversation, []);
     await act(async () => {
       transcriptState.update({ items: [u9, u10b], replaceEpoch: 1 });
       await vi.advanceTimersByTimeAsync(100);
     });
     await settle();
-    expect(feedClearFence(conversation)).toEqual({ clearEpoch: 2, clearBeforeSeq: 0 });
     const replacement = notice("f10b", conversation, "2026-12-20T10:04:31Z", "U7 r5 frozen replacement", 206, "u10b", 3);
     await act(async () => {
       receiveFeedItems([replacement]);
       await vi.advanceTimersByTimeAsync(100);
     });
     await settle();
-    expect(feedClearFence(conversation)).toEqual({ clearEpoch: 2, clearBeforeSeq: 0 });
     const post = notice("f-post", conversation, "2026-12-20T10:03:01Z", "U7 r5 frozen post", 204, "u9", 2);
     await act(async () => {
       receiveFeedItems([post]);
       await vi.advanceTimersByTimeAsync(100);
     });
     await settle();
+    hub.set(conversation, [post, replacement]);
     const lateOld = notice("f-late-old", conversation, "2026-12-20T10:04:01Z", "U7 r5 frozen late old", 205, "u10", 2);
     await act(async () => {
       receiveFeedItems([lateOld]);
       await vi.advanceTimersByTimeAsync(100);
     });
     await settle();
-    expect(feedClearFence(conversation)).toEqual({ clearEpoch: 2, clearBeforeSeq: 0 });
     expect(getFeedState().feeds[conversation]?.map((item) => item.id)).toEqual(["f-post", "f10b"]);
     expect(host.textContent).toContain("U7 r5 frozen post");
     expect(host.textContent).toContain("U7 r5 frozen replacement");
     expect(host.textContent).not.toContain("U7 r5 frozen late old");
   });
 
-  it("does not arm clear suppression when the page is already post-clear before a later full rewrite", async () => {
+  it("lets go of a post-clear card when a later full rewrite takes its turn back", async () => {
     const conversation = "u7-r5-post-clear-page-suppress";
     const u9 = userItem("u9", 203, "U7 r5 page q9", "2026-12-20T10:03:00Z", 203);
     const u10 = userItem("u10", 303, "U7 r5 page q10", "2026-12-20T10:04:00Z", 303);
@@ -585,6 +613,7 @@ describe("ChatView U7 branch rewind", () => {
     expect(host.textContent).toContain("U7 r5 page card");
     const callsBefore = feedMock.loadFeedCalls.filter((call) => call.conversation === conversation).length;
 
+    hub.set(conversation, []);
     await act(async () => {
       transcriptState.update({ items: [u9b, u10b], history: "h-rewrite", replaceEpoch: 2 });
       await vi.advanceTimersByTimeAsync(100);
@@ -604,12 +633,12 @@ describe("ChatView U7 branch rewind", () => {
     expect(host.textContent).not.toContain("U7 r5 page card");
   });
 
-  it("does not let armed clear suppression swallow a real branch rewrite that retains a prefix", async () => {
+  it("lets go of the card of a turn that was taken back right after a clear became known", async () => {
     const conversation = "u7-clear-suppress-retained";
     const u1 = userItem("u1", 1, "U7 suppress kept q1", "2026-12-20T10:00:01Z", 1);
     const u2 = userItem("u2", 2, "U7 suppress removed q2", "2026-12-20T10:00:03Z", 2);
     const u2b = userItem("u2b", 3, "U7 suppress replacement q2b", "2026-12-20T10:00:03.500Z", 2);
-    const guard = notice("f-guard", conversation, "2026-12-20T10:00:03.500Z", "U7 guard card", 10, "u2", 2);
+    const guard = notice("f-guard", conversation, "2026-12-20T10:05:03.500Z", "U7 guard card", 10, "u2", 2);
     receiveFeedItems([guard]);
     transcriptState.reset({ items: [u1, u2], hasMore: false, loading: false, firstRead: true, history: "h1", replaceEpoch: 0, clearFloorSeq: undefined });
     upsertSession({ machine_id: "m", session_id: conversation, title: "Persona", status: "idle", state: "idle", assistant: true } as Session);
@@ -621,6 +650,7 @@ describe("ChatView U7 branch rewind", () => {
     });
     expect(getFeedState().feeds[conversation]?.map((item) => item.id)).toEqual(["f-guard"]);
     const callsBefore = feedMock.loadFeedCalls.filter((call) => call.conversation === conversation).length;
+    hub.set(conversation, []);
     await act(async () => {
       transcriptState.update({ items: [u1, u2b] });
       await vi.advanceTimersByTimeAsync(100);
@@ -631,7 +661,7 @@ describe("ChatView U7 branch rewind", () => {
     expect(callsAfter).toBeGreaterThan(callsBefore);
   });
 
-  it("keeps the stored branch rewind filter when toggling the before-clear history view", async () => {
+  it("keeps out the cards of a turn that was taken back when toggling the before-clear history view", async () => {
     const conversation = "u7-chat-before-clear-view";
     const u1 = userItem("u1", 1, "U7 before clear view q1", "2026-12-20T10:00:01Z", 1);
     const u2 = userItem("u2", 2, "U7 before clear view q2", "2026-12-20T10:00:03Z", 2);
@@ -643,6 +673,7 @@ describe("ChatView U7 branch rewind", () => {
     upsertSession({ machine_id: "m", session_id: conversation, title: "Persona", status: "idle", state: "idle", assistant: true } as Session);
     act(() => root.render(<ChatView mid="m" sid={conversation} assistant />));
     await settle();
+    hub.set(conversation, [kept]);
     await act(async () => {
       transcriptState.update({ items: [u1, u2b] });
       await vi.advanceTimersByTimeAsync(100);

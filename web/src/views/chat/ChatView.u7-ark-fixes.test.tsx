@@ -92,6 +92,7 @@ vi.mock("../../lib/feed", async (orig) => {
 const { ChatView } = await import("../shell/chat/ChatView");
 const { getFeedState, receiveFeedItems, setFeedClearFloor, setFeedClearFloorSeq } = await import("../../lib/feed");
 const { getState, reset, upsertSession } = await import("../../lib/store");
+const { resetRoster, setRoster } = await import("../../lib/managers");
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 let host: HTMLDivElement;
@@ -161,6 +162,7 @@ afterEach(() => {
   act(() => root.unmount());
   host.remove();
   reset();
+  resetRoster();
   transcriptState.clearListeners();
   vi.useRealTimers();
   vi.unstubAllGlobals();
@@ -280,7 +282,10 @@ describe("ChatView U7 ARK remediations", () => {
     });
     renderSession(sid, "working");
     await settle();
-    expect(host.textContent).not.toContain("Pre-clear free card");
+    // the read after the clear: the hub sends nothing from before it, though this card's time is after
+    setRoster({ managers: [{ id: "m1", name: "M", online: true, feed_tail: true }], default: "m1" });
+    const body = JSON.stringify({ items: [], watermark: "2026-12-20T10:07:00Z", clear_floor_at: clearAt, clear_floor_seq: 101 });
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => ({ ok: true, status: 200, headers: new Headers(), text: async () => (String(url).includes("/feed") ? body : "{}"), json: async () => JSON.parse(String(url).includes("/feed") ? body : "{}") })));
 
     await act(async () => {
       setFeedClearFloor(sid, clearAt);

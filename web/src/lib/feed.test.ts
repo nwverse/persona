@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { t } from "../i18n";
 import {
+  applyDraftReceipt,
   answeredItems,
   cardFiled,
   cardSent,
@@ -14,6 +15,7 @@ import {
   loadEarlierFeed,
   loadFeed,
   loadToday,
+  markDraftSent,
   mergeInto,
   onFeedClearFloor,
   quickResult,
@@ -325,6 +327,62 @@ describe("negotiated feed windows", () => {
     expect(queries).toEqual(["?tail=200&plans=ref", "?older_cursor=invalidated&plans=ref", "?tail=200&plans=ref", `?paginate=1&since=${encodeURIComponent(at("41"))}`]);
     expect(getFeedState().feeds[conversation]).toEqual([after]);
     expect(getFeedState().plans[beforePlan.id]).toBeUndefined();
+  });
+
+  describe("a chat that was cleared, with a hub that counts its cards", () => {
+    const floor = at("35");
+    const open = async (conversation: string, after: FeedItem[], tie: Partial<FeedItem> = {}) => {
+      const counted = (id: string, minute: string, causal_seq: number, causal_epoch: number): FeedItem => ({ ...item(conversation, id, minute), causal_seq, causal_epoch });
+      const before = { ...counted("before", "30", 1, 1), ...tie }, rows = after.map((card) => ({ ...card, conversation }));
+      let cleared = false;
+      setup(conversation, (query) => Response.json(!cleared ? { items: [before], watermark: at("31") }
+        : query.has("before_clear") ? { items: [before], next_cursor: "", clear_floor_at: floor, clear_floor_seq: 9 }
+          : query.has("tail") ? { items: rows, watermark: at("41"), clear_floor_at: floor, clear_floor_seq: 9 }
+            : { items: [], watermark: at("41"), next_cursor: "", clear_floor_at: floor, clear_floor_seq: 9 }));
+      await loadFeed(conversation);
+      cleared = true;
+      return { before, shown: () => getFeedState().feeds[conversation].map((card) => card.id) };
+    };
+    const later: FeedItem = { ...item("", "later", "40"), causal_seq: 3, causal_epoch: 2 };
+
+    it("keeps what a read brings, though the clock went back and a card's time is before the clear", async () => {
+      const early: FeedItem = { ...item("", "early", "33"), causal_seq: 2, causal_epoch: 2 };
+      const { shown } = await open("tail-clear-skew", [early, later]);
+      for (let refresh = 0; refresh < 3; refresh++) {
+        await loadFeed("tail-clear-skew");
+        expect(shown()).toEqual(["early", "later"]);
+      }
+    });
+
+    it.each([["a card that names no row", {}], ["a card that names its row", { after_item_id: "u1", turn_id: "u1" }]])("leaves out %s from before the clear when it is pushed again", async (_, tie) => {
+      const conversation = `tail-clear-again-${Object.keys(tie).length}`;
+      const { before, shown } = await open(conversation, [later], tie);
+      await loadFeed(conversation);
+      expect(shown()).toEqual(["later"]);
+      let socket!: { onmessage?: (message: { data: string }) => void };
+      vi.stubGlobal("location", { protocol: "http:", host: "localhost" });
+      vi.stubGlobal("WebSocket", class {
+        onmessage?: (message: { data: string }) => void;
+        constructor() { socket = this; }
+        close() {}
+      });
+      connect();
+      try {
+        for (const pushed of [{ ...before, body: { sent_at: at("50") } }, { ...later, conversation, id: "new", at: at("50"), causal_seq: 4 }]) {
+          socket.onmessage?.({ data: JSON.stringify({ type: "assistant_feed", item: pushed, manager: manager.id }) });
+        }
+      } finally {
+        disconnect();
+      }
+      expect(shown()).toEqual(["later", "new"]);
+      markDraftSent(before, "Sent from the part before the clear");
+      applyDraftReceipt(before, before.body, { ...before, body: { sent_at: at("51") } }, manager.id);
+      expect(shown()).toEqual(["later", "new"]);
+      await loadFeed(conversation);
+      expect(shown()).toEqual(["later", "new"]);
+      await loadBeforeClearFeed(conversation, new AbortController().signal);
+      expect(getFeedState().beforeClearFeeds[conversation].map((card) => card.id)).toEqual(["before"]);
+    });
   });
 
   it("restarts the tail after a clear learned from an incremental response, then drops it on deletion", async () => {
