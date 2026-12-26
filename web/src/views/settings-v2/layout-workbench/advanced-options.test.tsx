@@ -306,6 +306,9 @@ describe("what the workbench shows", () => {
       expect(off.canvas.has(id), id).toBe(true);
     }
     expect(off.lists.has("core/conversation.question-outline")).toBe(true);
+    // Locked entries come and go with their region.
+    expect(off.lists.has("protected/sidebar.main-chat")).toBe(true);
+    expect(off.lists.has("protected/interaction.approve")).toBe(false);
     for (const trigger of ["uil-preview-hover-card-trigger", "uil-preview-conv-menu-trigger", "uil-preview-usage-popover-trigger"]) expect(byId(trigger), trigger).toBeNull();
     await click(advancedSwitch());
     const on = shownIds();
