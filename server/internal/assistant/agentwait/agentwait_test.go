@@ -489,6 +489,9 @@ func TestObservePassesARefusalInTheTurn(t *testing.T) {
 	if it, ok := FindInput(items, "mine"); !ok || it.ID != "u" {
 		t.Fatalf("the input: %+v, %v", it, ok)
 	}
+	if !readInputStillUnanswered(items[:2], "mine") || readInputStillUnanswered(items, "mine") || !readHasInputBefore(items, 3, "mine") {
+		t.Fatal("the refusal counts as an answer, or as another input")
+	}
 	items[1].Text = "Something else first."
 	if _, _, _, ok := Observe(items, "mine", c); ok {
 		t.Fatal("another input's reply was taken for this one's")

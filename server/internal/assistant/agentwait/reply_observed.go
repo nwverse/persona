@@ -4,6 +4,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -30,7 +31,7 @@ func readHasInputBefore(items []proto.Item, endIdx int, inputID string) bool {
 	seen := false
 	for i := 0; i < endIdx && i < len(items); i++ {
 		it := items[i]
-		if it.Role != "user" {
+		if it.Role != "user" || prompts.IsRefusalLine(it) {
 			continue
 		}
 		if it.ClientMsgID == inputID {
@@ -58,6 +59,7 @@ func readInputStillUnanswered(items []proto.Item, inputID string) bool {
 	}
 	for _, it := range items[idx+1:] {
 		switch {
+		case prompts.IsRefusalLine(it): // said within the turn
 		case it.Kind == "turn_duration",
 			it.Kind == proto.KindNotice && it.Text == transcript.InterruptedNotice,
 			it.Role == "assistant" && it.Kind == proto.KindText && !it.Narration && strings.TrimSpace(it.Text) != "",

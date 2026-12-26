@@ -117,7 +117,7 @@ func SaidWithinTurn(in *proto.Injected) bool { return in != nil && in.State == "
 // (assistant/refused_by_persona): a user line to the runtime, and neither the owner's word nor the start or the end of anything.
 func IsRefusalLine(it proto.Item) bool {
 	in := it.Injected
-	if in == nil && it.Role == "user" && it.Kind == proto.KindText && it.ClientMsgID == "" && it.From == "" {
+	if in == nil && it.Role == "user" && it.Kind == proto.KindText && it.ClientMsgID == "" && it.From == "" && it.Source == nil {
 		in = ParseInjected(it.Text)
 	}
 	return SaidWithinTurn(in)

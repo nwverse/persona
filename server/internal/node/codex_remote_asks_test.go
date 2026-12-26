@@ -196,6 +196,7 @@ func TestCodexRemoteAskComesBackAndIsAnswered(t *testing.T) {
 // passes the answer on. The owner is not asked again, nor is another question given the answer.
 func TestCodexRemoteAnswerOutlivesItsConnection(t *testing.T) {
 	n, hub, f, c, _ := codexRemoteAskFixture(t)
+	n.codexKept = &codexask.KeptAnswers{}
 	no := false
 	up := func(ready bool) { c.mu.Lock(); c.ready = ready; c.mu.Unlock() }
 	hub.mu.Lock()

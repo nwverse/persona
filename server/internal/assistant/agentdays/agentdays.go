@@ -26,6 +26,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/closeout"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
@@ -233,6 +234,7 @@ func turnsOf(items []proto.Item, from, to time.Time, idle bool) []turn {
 		switch {
 		case it.Kind == turnEndKind:
 			end(it.TS)
+		case prompts.IsRefusalLine(*it): // said within the turn
 		case it.Role == "user" && it.Kind == proto.KindText && (reply != nil || narration != nil):
 			if reply != nil {
 				end(reply.TS)

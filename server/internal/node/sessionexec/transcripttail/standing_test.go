@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
 
@@ -132,6 +133,11 @@ func TestStandingWordsAnswered(t *testing.T) {
 		c.say("NO_REPLY")
 		if s := c.standing(); s.Text != "Which one first?" || s.Answered {
 			t.Fatalf("codex %v: after a run: %+v", codex, s)
+		}
+		c.ask(prompts.RenderRefusedByPersona("Read only.")) // nor by why an action was refused
+		c.say("NO_REPLY")
+		if s := c.standing(); s.Text != "Which one first?" || s.Answered {
+			t.Fatalf("codex %v: after a refusal: %+v", codex, s)
 		}
 		c.ask("The first one.")
 		c.say("NO_REPLY")

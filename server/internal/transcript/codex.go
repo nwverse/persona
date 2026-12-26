@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/tokenuse"
 )
@@ -653,15 +654,17 @@ func codexItemLines(seq int, ts time.Time, turnID string, it *codexItem, meta *M
 		}
 		u := mk(0, it.ID, "user", proto.KindText)
 		u.From, u.Source = imgFrom, imgSource
-		u.Queued = midTurn
 		clipUserText(&u, fullText)
 		if visibleParts == 1 {
 			u.QuestionReplies = quoted
 		}
-		if meta.codexUserID == "" {
+		// Why an action was refused is never what a turn is about, also when nobody wrote the turn's input (a goal's).
+		refusal := prompts.IsRefusalLine(u)
+		u.Queued = midTurn || refusal
+		if meta.codexUserID == "" && !refusal {
 			meta.codexUserID = u.ID
 		}
-		if meta.FirstUser == "" && (u.Source == nil || u.Source.Kind != proto.SourceNotice) {
+		if meta.FirstUser == "" && !refusal && (u.Source == nil || u.Source.Kind != proto.SourceNotice) {
 			meta.FirstUser = u.Text
 		}
 		return []proto.Item{u}

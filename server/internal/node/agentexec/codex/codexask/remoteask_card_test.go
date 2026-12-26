@@ -328,10 +328,14 @@ func TestTellTurnNeitherLosesNorRepeatsInATurnOfItsOwn(t *testing.T) {
 		unsaid, failed bool
 	}{
 		"taken":                              {steers: []error{nil}},
-		"the turn is over":                   {steers: []error{codexSaidNo{}}, unsaid: true, failed: true},
+		"the turn is over":                   {steers: []error{codexSaidNo{}}, turns: []map[string]any{turn("turn-7", "completed", "")}, unsaid: true, failed: true},
+		"over, and nothing lists it":         {steers: []error{codexSaidNo{}}, unsaid: true, failed: true},
+		"over, two refusals in one wording":  {steers: []error{codexSaidNo{}}, turns: []map[string]any{turn("turn-7", "completed", words)}, unsaid: true, failed: true},
+		"stopped before they came":           {steers: []error{codexSaidNo{}}, turns: []map[string]any{turn("turn-7", "interrupted", "")}, failed: true},
+		"Codex takes no words in this turn":  {steers: []error{codexSaidNo{}}, turns: []map[string]any{turn("turn-7", "inProgress", "")}, unsaid: true, failed: true},
 		"a rule's, the turn is over":         {steers: []error{codexSaidNo{}}, rule: true, failed: true},
 		"no answer, then taken":              {steers: []error{silent, nil}},
-		"no answer, and they are there":      {steers: over, turns: []map[string]any{turn("turn-8", "inProgress", ""), turn("turn-7", "completed", words)}},
+		"no answer, and they are there":      {steers: over, turns: []map[string]any{turn("turn-8", "inProgress", ""), turn("turn-7", "completed", words)}, failed: true},
 		"over without them":                  {steers: over, turns: []map[string]any{turn("turn-7", "completed", "something else")}, unsaid: true, failed: true},
 		"only an earlier turn has the words": {steers: over, turns: []map[string]any{turn("turn-7", "completed", ""), turn("turn-6", "completed", words)}, unsaid: true, failed: true},
 		"the owner stopped the turn":         {steers: over, turns: []map[string]any{turn("turn-7", "interrupted", "")}, failed: true},
