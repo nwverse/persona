@@ -227,9 +227,9 @@ func TestResolveCodexStartModel(t *testing.T) {
 
 		t.Run("later page RPC failure or sub-timeout preserves page-1 candidate", func(t *testing.T) {
 			for _, tc := range []struct {
-				name        string
-				page2       func(callCtx context.Context) error
-				timeout     time.Duration
+				name    string
+				page2   func(callCtx context.Context) error
+				timeout time.Duration
 			}{
 				{
 					name:    "page 2 RPC error",
