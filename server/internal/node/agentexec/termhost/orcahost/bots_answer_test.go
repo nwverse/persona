@@ -423,6 +423,31 @@ func answerBridge(t *testing.T, o *orcaisotest.Bots) (*Bridge, *orcaItemAsk, pro
 		Question: &proto.OrcaItemQuestion{EventID: "e4", Text: orcaisotest.BotQuestion}}
 }
 
+// A refusal can arrive after a read retired the question. Its answer must not start a new send into the chat.
+func TestOrcaItemAnswerStopsWhenTheQuestionChanges(t *testing.T) {
+	o := orcaisotest.NewBots(t)
+	o.Set(func(o *orcaisotest.Bots) { o.OwnerOnly = true })
+	b, a, it := answerBridge(t, o)
+	ready, release := o.Fake.Hold(itemCommentMethod)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		b.answerItem(t.Context(), "q", a, it, "orcaitem_1", "Yes")
+	}()
+	select {
+	case <-ready:
+		b.settleItemCards(nil, map[string]bool{orcaisotest.BotID: true})
+	case <-done:
+		release()
+		t.Fatal("answer ended before the comment reached Orca")
+	}
+	release()
+	<-done
+	if sent := o.Fake.Count(itemMessageMethod); sent != 0 || len(b.bots.asks) != 0 {
+		t.Fatalf("retired question: %d chat sends, asks %v", sent, b.bots.asks)
+	}
+}
+
 type pausedItemStore struct {
 	listLocal
 	resume chan struct{}
