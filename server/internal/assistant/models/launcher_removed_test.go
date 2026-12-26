@@ -497,16 +497,42 @@ func TestTaskFollowupAfterRemoval(t *testing.T) {
 }
 
 // A message that names a model runs on the default as it is set, not on what stands in for it. When that was deleted, a
-// conversation that follows it goes to the default's backup all the same, before any substitute, with the model asked for.
+// conversation that follows it goes to the default's backup all the same, before any substitute, with the model asked for:
+// whatever it ran last, the backup and that model included. The note names the default.
 func TestDeletedDefaultWithAModelAskedGoesToItsBackup(t *testing.T) {
 	for _, substitutes := range [][]string{nil, {"shell"}} {
-		for picked, want := range map[bool]string{false: "gw-key", true: strings.Join(substitutes, "")} {
-			tc := afterRemoval{def: "own", backup: "gw-key", substitutes: substitutes}
-			p := map[string]any{"text": "continue", "launcher": "own", "model": "m-asked"}
-			err := tc.sideFixture(t).FinishAndCheckSendModel(t.Context(), "server", "side", "assistant", p, picked, true)
-			if want != "" && (err != nil || p["launcher"] != want || p["launcher"] == "gw-key" && p["model"] != "m-asked") || want == "" && err == nil {
-				t.Errorf("picked %v, substitutes %v: on %v with %v (%v), want %q", picked, substitutes, p["launcher"], p["model"], err, want)
+		for _, ran := range []proto.Session{{Launcher: "own", Model: "m-old"}, {Launcher: "own", Model: "m-asked"}, {Launcher: "gw-key", Model: "m-old"}, {Launcher: "gw-key", Model: "m-asked"}, {Launcher: "claude"}} {
+			for picked, want := range map[bool]string{false: "gw-key", true: strings.Join(substitutes, "")} {
+				if picked && ran.Launcher == "gw-key" {
+					want = "" // the substitute would take it out of the private profile it runs in now
+				}
+				c := afterRemoval{def: "own", backup: "gw-key", substitutes: substitutes}.sideFixture(t)
+				ran.SessionID, ran.Assistant, ran.Agent = "side", true, "claude"
+				c.host.(sideHost).serviceHost.setSessions("server", ran)
+				ctx, note := WithLauncherNote(t.Context())
+				p := map[string]any{"text": "continue", "launcher": "own", "model": "m-asked"}
+				err := c.FinishAndCheckSendModel(ctx, "server", "side", "assistant", p, picked, true)
+				if want != "" && (err != nil || p["launcher"] != want || p["launcher"] == "gw-key" && p["model"] != "m-asked") || want == "" && err == nil {
+					t.Errorf("last on %s with %q, picked %v, substitutes %v: on %v with %v (%v), want %q", ran.Launcher, ran.Model, picked, substitutes, p["launcher"], p["model"], err, want)
+				}
+				if swapped := i18n.T(c.host.Lang(ctx), "assistant-start.launcher_swapped", i18n.Args{"launcher": "own", "machine": "server", "to": "gw-key"}); want == "gw-key" && *note != swapped {
+					t.Errorf("last on %s, substitutes %v: the note says %q, want %q", ran.Launcher, substitutes, *note, swapped)
+				}
 			}
+		}
+	}
+}
+
+// Without a backup for the deleted default the refusal says that nothing replaces it, not that the default itself would
+// take the conversation out of its private profile.
+func TestDeletedDefaultWithoutABackupIsRefusedForItself(t *testing.T) {
+	for _, on := range []string{"own", "gw-key", "claude"} {
+		c := afterRemoval{def: "own"}.sideFixture(t)
+		c.host.(sideHost).serviceHost.setSessions("server", proto.Session{SessionID: "side", Assistant: true, Agent: "claude", Launcher: on})
+		err := c.FinishAndCheckSendModel(t.Context(), "server", "side", "assistant", map[string]any{"launcher": "own", "model": "m-asked"}, false, true)
+		var refusal *i18n.Message
+		if !errors.As(err, &refusal) || refusal.Key != "assistant-start.launcher_no_substitute" {
+			t.Errorf("last on %s: %v, want launcher_no_substitute", on, err)
 		}
 	}
 }

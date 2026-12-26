@@ -252,7 +252,7 @@ func (c *Component) recoverSegmentLauncher(ctx context.Context, t segmentTurn) (
 		return nil, err
 	}
 	if to != "" {
-		return c.substituteInstead(ctx, t, to, true)
+		return c.substituteInstead(ctx, t, args, to, true)
 	}
 	if !missing {
 		return nil, nil
@@ -269,12 +269,14 @@ func (c *Component) recoverSegmentLauncher(ctx context.Context, t segmentTurn) (
 	return nil, noSubstitute(args, !t.follows && !(removed && t.byDefault))
 }
 
-// substituteInstead is t's message on launcher to in place of the segment's: with the message's or the segment's model
-// where to has it, else to's own default (picked) or what the purpose is set to on it, and the note that says so.
-func (c *Component) substituteInstead(ctx context.Context, t segmentTurn, to string, picked bool) (map[string]any, error) {
+// substituteInstead is t's message on launcher to in place of args' launcher, which can't run it: with the message's or
+// the segment's model where to has it, else to's own default (picked) or what the purpose is set to on it, and the note
+// that says so.
+func (c *Component) substituteInstead(ctx context.Context, t segmentTurn, args i18n.Args, to string, picked bool) (map[string]any, error) {
 	next := t.params(true)
+	gone, _ := args["launcher"].(string)
 	if err := PreservePermissionMode(next, func() error {
-		_, err := c.runInstead(ctx, t.exec, t.purpose, t.cur.Launcher, to, picked, next)
+		_, err := c.runInstead(ctx, t.exec, t.purpose, gone, to, picked, next)
 		return err
 	}); err != nil {
 		return nil, err
@@ -293,7 +295,7 @@ func (c *Component) followedInstead(ctx context.Context, t segmentTurn, args i18
 	to, _ := next["launcher"].(string)
 	if t.askedModel != "" {
 		def.ReleaseProbe()
-		return c.substituteInstead(ctx, t, to, true)
+		return c.substituteInstead(ctx, t, args, to, true)
 	}
 	args["to"] = to
 	LeaveLauncherNote(ctx, i18n.T(c.host.Lang(ctx), "assistant-start.launcher_swapped", args))

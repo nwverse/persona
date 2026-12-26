@@ -425,9 +425,14 @@ func (c *Component) finishConversationModel(ctx context.Context, machine, sid, p
 	d, _ := c.host.Device(ctx, machine)
 	where := textfmt.FirstNonEmpty(d.Name, machine)
 	follows := !picked
-	if from, known := c.host.Session(ctx, machine, sid); removed && known && from.Launcher == name && !(c.policy != nil && c.policy.IsVisitorConversation(ctx, machine, sid)) {
+	// One that follows the default comes here when the message names a model: that goes to the default as it is set. The
+	// conversation may already run what stands in for it.
+	if from, known := c.host.Session(ctx, machine, sid); removed && known && (follows || from.Launcher == name) && !(c.policy != nil && c.policy.IsVisitorConversation(ctx, machine, sid)) {
 		t := c.sideTurn(ctx, machine, purpose, from, params)
-		t.byDefault = t.byDefault || !picked
+		if follows {
+			t.byDefault = true
+			t.askedModel, _ = params["model"].(string)
+		}
 		if follows = t.byDefault; follows || len(fallbacks) == 0 {
 			next, left, err := c.removedInstead(ctx, t, i18n.Args{"launcher": name, "machine": where})
 			if err != nil {
@@ -438,7 +443,7 @@ func (c *Component) finishConversationModel(ctx context.Context, machine, sid, p
 				maps.Copy(params, next)
 				return "", nil
 			}
-			if left != "" && len(fallbacks) == 0 {
+			if left != "" && left != name && len(fallbacks) == 0 {
 				return "", i18n.Err("assistant-start.launcher_substitute_leaves_profile", i18n.Args{"launcher": name, "machine": where, "to": left})
 			}
 		}

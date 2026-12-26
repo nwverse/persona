@@ -184,7 +184,7 @@ func (c *Component) removedInstead(ctx context.Context, t segmentTurn, args i18n
 		return nil, left, nil
 	}
 	t.model, t.effort = "", "" // the default's, as after the move
-	next, err = c.substituteInstead(ctx, t, name, false)
+	next, err = c.substituteInstead(ctx, t, args, name, false)
 	return next, "", err
 }
 
