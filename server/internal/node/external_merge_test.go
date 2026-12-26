@@ -292,6 +292,8 @@ func TestExternalMergeBusyRoleChangeRefusesWithoutDelivery(t *testing.T) {
 			p.mu.Lock()
 			p.busy = true
 			p.mu.Unlock()
+			// Mark compaction completed so the revised policy takes effect on this frozen conversation.
+			f.n.contextCompacted(p.id)
 			before := f.file("external-stdin")
 			execution.SupervisionInstructions = next
 			_, err := nodeCall(t, f.n, "session.send", externalMergeParams(launcher, execution, "must not run under the old policy"))
@@ -323,6 +325,8 @@ func TestExternalMergePolicyChangeUsesCurrentRevision(t *testing.T) {
 			execution.External, execution.SupervisionInstructions = &binding, policy
 			update(binding.Revision)
 			f.n.external.launchers(t.Context(), true)
+			// Mark compaction completed so the revised policy takes effect on this frozen conversation.
+			f.n.contextCompacted(id)
 			if _, err := nodeCall(t, f.n, "session.send", externalMergeParams(launcher, execution, "continue under the current policy")); err != nil {
 				t.Fatalf("an idle policy change pinned the old revision instead of starting the current one: %v", err)
 			}
