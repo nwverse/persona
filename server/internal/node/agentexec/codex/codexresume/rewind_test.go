@@ -13,7 +13,7 @@ func turn(id, status string, texts ...string) codexresume.Turn {
 }
 
 func TestPlanTargetCountsUserInputsFromTheEnd(t *testing.T) {
-	after := 4
+	after := 3
 	turns := []codexresume.Turn{
 		turn("a", "completed", "repeat"),
 		turn("b", "completed", "image follows", ""),
@@ -24,7 +24,7 @@ func TestPlanTargetCountsUserInputsFromTheEnd(t *testing.T) {
 	if err != nil || idx != 0 || prompt != "repeat" {
 		t.Fatalf("target %d %q %v", idx, prompt, err)
 	}
-	after = 3
+	after = 4 // with the one that came into turn b
 	if _, _, err := codexresume.PlanTarget(turns, codexresume.NewOptions("repeat", 2, &after)); err == nil {
 		t.Fatal("a moved message was accepted")
 	}

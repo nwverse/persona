@@ -87,9 +87,9 @@ func TestResolveItemAlignsWithCodexTurns(t *testing.T) {
 		{"t6", [][2]string{{"u-t6", context + "second ask"}}},
 	}
 	f := rollout(t, spec)
-	spec[0].users = spec[0].users[:2] // Persona's word on a refused action counts on neither side (Items.UserTexts)
+	spec[0].users = spec[0].users[:2] // Persona's word on a refused action is in neither (Items.UserTexts)
 	prompt, occ, after, id, err := codexresume.ResolveItem(f, "u-t1#0")
-	if err != nil || prompt != "first ask" || occ != 2 || after != 6 || id != "u-t1#0" {
+	if err != nil || prompt != "first ask" || occ != 1 || after != 5 || id != "u-t1#0" {
 		t.Fatalf("ResolveItem = %q occ=%d after=%d id=%q, %v", prompt, occ, after, id, err)
 	}
 	o := codexresume.NewOptions(prompt, occ, &after)

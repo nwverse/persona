@@ -78,7 +78,7 @@ type Items []struct {
 // UserTexts is what each user message among them says. Persona's word on a refused action is none, as in the parsed conversation
 // that the counts are compared with.
 func (items Items) UserTexts() (texts []string) {
-	for _, item := range items {
+	for i, item := range items {
 		if item.Type != "userMessage" {
 			continue
 		}
@@ -88,7 +88,7 @@ func (items Items) UserTexts() (texts []string) {
 				parts = append(parts, part.Text)
 			}
 		}
-		if text := strings.Join(parts, "\n"); !prompts.SaidByPersona(text, item.ClientID, len(texts) == 0) {
+		if text := strings.Join(parts, "\n"); !prompts.SaidByPersona(text, item.ClientID, i == 0) {
 			texts = append(texts, text)
 		}
 	}
@@ -179,8 +179,8 @@ func ReadTurns[T any](ctx context.Context, c Caller, threadID string, missing Me
 }
 
 // PlanTarget selects the turn index and prompt text to rewind to. A target's
-// occurrence and prompts_after count user inputs, while legacy rollback counts
-// turns. The match ignores all whitespace.
+// occurrence and prompts_after count the first user input of each turn, as the
+// apps do: one that came into a running turn is queued there and in no list. The match ignores all whitespace.
 func PlanTarget(turns []Turn, o Options) (int, string, error) {
 	return planTarget(turns, o, func(text string) (string, bool) { return text, squash(text) == squash(o.prompt) })
 }
@@ -190,16 +190,21 @@ func squash(s string) string { return strings.Join(strings.Fields(s), "") }
 // planTarget is PlanTarget with match saying whether an input is the prompt, and the words it goes back as.
 func planTarget(turns []Turn, o Options, match func(text string) (prompt string, same bool)) (int, string, error) {
 	type input struct {
-		turn, inTurn int
-		text         string
+		turn int
+		text string
 	}
 	var inputs []input
+	steered := false // a message that came into a running turn has these words
 	for ti, turn := range turns {
 		if turn.status == "inProgress" {
 			return 0, "", rewindError(CodeBusy, "Codex has an unfinished turn.")
 		}
 		for n, text := range turn.userTexts {
-			inputs = append(inputs, input{ti, n, text})
+			if n == 0 {
+				inputs = append(inputs, input{ti, text})
+			} else if _, same := match(text); same {
+				steered = true
+			}
 		}
 	}
 	occurrence := 0
@@ -216,10 +221,10 @@ func planTarget(turns []Turn, o Options, match func(text string) (prompt string,
 		if o.promptsAfter != nil && len(inputs)-1-i != *o.promptsAfter {
 			break
 		}
-		if p.inTurn != 0 {
-			return 0, "", rewindError(CodeUnsupported, "Codex can rewind to the first message of a turn. Select that message to rewind this turn.")
-		}
 		return p.turn, prompt, nil
+	}
+	if steered {
+		return 0, "", rewindError(CodeUnsupported, "Codex can rewind to the first message of a turn. Select that message to rewind this turn.")
 	}
 	return 0, "", rewindError(CodeMismatch, "The selected message moved. Reload the conversation before rewinding.")
 }
