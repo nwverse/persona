@@ -77,8 +77,12 @@ export function doubleTapView(v: View, p: Point, fit: Rect, area: Size, natural?
   return zoomAt(v, Math.max(real, DOUBLE_TAP_SCALE), p, fit, area);
 }
 
-/** A wheel step as a zoom factor: up zooms in. A trackpad pinch arrives as ctrl + small pixel deltas, so it counts more per pixel. */
+/** The most one wheel event zooms: a mouse's notch comes as 100 px at once, a pinch as a few at a time. */
+const WHEEL_MAX = 0.25;
+
+/** ⌘ / Ctrl + wheel as a zoom factor: up zooms in. A trackpad pinch arrives as Ctrl + small pixel deltas that follow the
+ *  fingers at 0.01 a pixel; a scroll with ⌘ held covers far more pixels, so each counts less. */
 export function wheelFactor(e: { deltaY: number; deltaMode: number; ctrlKey: boolean }): number {
   const px = e.deltaY * (e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? 400 : 1);
-  return Math.exp(-px * (e.ctrlKey ? 0.01 : 0.002));
+  return Math.exp(Math.min(Math.max(-px * (e.ctrlKey ? 0.01 : 0.002), -WHEEL_MAX), WHEEL_MAX));
 }

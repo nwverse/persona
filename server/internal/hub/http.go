@@ -1787,7 +1787,7 @@ func startBudget(async bool) time.Duration {
 	if async {
 		return 15 * time.Second
 	}
-	return 100 * time.Second
+	return nodeproto.DirectStartSeconds * time.Second
 }
 
 // claudeDesktopLauncher is the node's launcher that starts a session in Claude's desktop app (node/claudedesktop_new.go).

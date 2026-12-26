@@ -53,27 +53,40 @@ test.describe("on a phone", () => {
   test.use({ hasTouch: true, isMobile: true, viewport: { width: 390, height: 844 } });
 
   test("the text stays under a finger that holds it, and the empty row above closes after", async ({ page, browserName }) => {
+    test.setTimeout(90_000);
     test.skip(browserName !== "chromium", "touches are sent through Chromium's own protocol");
     // a kind this client does not know draws nothing, and only its height tells
     await open(page, [{ kind: "a_kind_of_tomorrow", at: at(405) }]);
     const cdp = await page.context().newCDPSession(page);
     const touch = (type: string, y?: number) => cdp.send("Input.dispatchTouchEvent", { type: type as "touchStart", touchPoints: y === undefined ? [] : [{ x: 195, y }] });
-    // up to just below it, then a slow drag that brings it in above the view
-    await page.locator("[data-chat-scroll]").evaluate((el) => { el.dispatchEvent(new WheelEvent("wheel", { deltaY: -100, bubbles: true })); });
-    for (let i = 0; i < 80 && !(await page.getByText("Question 42", { exact: true }).count()); i++) {
-      await page.locator("[data-chat-scroll]").evaluate((el) => { el.scrollTop -= 300; });
-      await page.waitForTimeout(60);
-    }
-    await page.waitForTimeout(400);
+    // Read up to a few exchanges below it, and stay until that holds: rows are drawn a moment after a scroll.
+    const readTo = (turn: number, to: number) => page.evaluate(({ turn, to }) => {
+      const view = document.querySelector<HTMLElement>("[data-chat-scroll]")!, from = view.getBoundingClientRect().top;
+      const drawn = [...view.querySelectorAll("[data-user-bubble]")].map((el) => ({ el, turn: Number(/Question (\d+)/.exec(el.textContent ?? "")?.[1]) }));
+      view.dispatchEvent(new WheelEvent("wheel", { deltaY: -100, bubbles: true }));
+      const bubble = drawn.find((one) => one.turn === turn)?.el;
+      if (!bubble) { view.scrollTop += drawn.length && drawn.at(-1)!.turn < turn ? 250 : -250; return null; }
+      const off = Math.round(bubble.getBoundingClientRect().top - from - to);
+      view.scrollTop += off;
+      return off;
+    }, { turn, to });
+    await expect(async () => {
+      await expect.poll(() => readTo(45, 60), { intervals: [80], timeout: 15_000 }).toBe(0);
+      await page.waitForTimeout(400);
+      expect(await readTo(45, 60)).toBe(0);
+    }).toPass({ timeout: 40_000 });
+    await expect(row(page, "feed-f0")).toHaveCount(0);
+    // then a slow drag that brings it in above the view
     await touch("touchStart", 200);
     let y = 200;
-    for (; y < 700 && !(await row(page, "feed-f0").count()); y += 12) {
+    for (; y < 800 && !(await row(page, "feed-f0").count()); y += 12) {
       await touch("touchMove", y);
       await page.waitForTimeout(30);
     }
     await expect(row(page, "feed-f0")).toHaveCount(1);
-    const line = "Question 42";
     await page.waitForTimeout(100);
+    const line = await page.evaluate(() => [...document.querySelectorAll("[data-chat-scroll] [data-user-bubble]")]
+      .find((el) => { const { top } = el.getBoundingClientRect(); return top > 150 && top < 700; })!.textContent!.match(/Question \d+/)![0]);
     const held = await top(page, line);
     const seen: number[] = [];
     for (let i = 0; i < 24; i++) {

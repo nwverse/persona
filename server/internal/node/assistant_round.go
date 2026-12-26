@@ -353,6 +353,7 @@ func (n *Node) noteRoundFork(forkID, baseID string) {
 				SupervisionInstructions: st.SupervisionInstructions,
 				SupervisionRole:         st.SupervisionRole,
 				StyleInstructions:       st.StyleInstructions,
+				Opening:                 st.Opening.Clone(),
 				FollowsSetting:          st.FollowsSetting,
 				AppMode:                 st.AppMode,
 				AppModeExplicit:         st.AppModeExplicit,

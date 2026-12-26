@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/turnread"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/db/todohistory"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -253,6 +254,7 @@ type briefState struct {
 // TaskBrief is a brief as the apps get it on a to-do (brief) and on a plan's task before it starts: the record, its
 // log, and what is in effect now.
 type TaskBrief struct {
+	history todohistory.Summary
 	briefRecord
 	Log    []BriefEvent `json:"log"`
 	Result *BriefResult `json:"result,omitempty"`
@@ -305,6 +307,7 @@ type LineageStep struct {
 }
 
 type taskBrief struct {
+	history  todohistory.Summary
 	rec      briefRecord
 	st       briefState
 	revision uint64 // process-local optimistic-concurrency revision for continuation rollback
@@ -346,7 +349,7 @@ func (s *Service) loadTaskBriefs(ctx context.Context) error {
 		return nil
 	}
 	hot, history, links, err := records.LoadBriefs(ctx, st, func(r db.TaskBriefRow) *taskBrief {
-		tb := &taskBrief{}
+		tb := &taskBrief{history: r.History}
 		if json.Unmarshal(r.Brief, &tb.rec) != nil {
 			return nil
 		}
@@ -572,7 +575,7 @@ func (tb *taskBrief) dropped() []BriefCriterion {
 func (tb *taskBrief) view() TaskBrief {
 	_, source, clock := tb.estimateState()
 	contract := tb.contract()
-	v := TaskBrief{briefRecord: tb.rec, Log: slices.Clone(tb.st.Log), Criteria: tb.criteria(), ExpectNow: tb.expect(),
+	v := TaskBrief{history: tb.history, briefRecord: tb.rec, Log: slices.Clone(tb.st.Log), Criteria: tb.criteria(), ExpectNow: tb.expect(),
 		WorkModeNow: contract.WorkMode, CompletionModeNow: contract.CompletionMode,
 		EstimateSourceNow: source, EstimateEvidenceNow: tb.estimateEvidence(), ClockAt: tb.clockAt(), DueAt: tb.dueAt(), Overdue: tb.overdueAt()}
 	if source != "" && v.ExpectNow > 0 {
@@ -784,7 +787,7 @@ func (s *Service) briefLinksNow() briefLinks {
 			head, _ := b.history.Header(l.Brief)
 			cs := head.Conversations
 			if tb := b.briefs[l.Brief]; tb != nil {
-				cs = briefConversationsOf(tb.rec, tb.st.Log)
+				cs = append(briefConversationsOf(tb.rec, tb.st.Log), tb.history.Conversations...)
 			}
 			if len(cs) > 0 {
 				out.Convs[l.Brief] = cs
@@ -1137,12 +1140,13 @@ func (s *Service) changeBriefLocked(ctx context.Context, id string, change func(
 	v := tb.view()
 	b.mu.Unlock()
 	if err == nil {
-		if st := s.taskBriefDB(); st != nil {
-			_, err = st.PutTaskBriefState(ctx, id, raw, time.Now().UTC())
-		}
+		v.Log, err = records.SaveBrief(ctx, s.taskBriefDB(), id, raw, v.Log, &v.history)
 	}
 	b.mu.Lock()
 	tb.pending--
+	if err == nil {
+		tb.st.Log, tb.history = slices.Clone(v.Log), v.history
+	}
 	if err != nil {
 		tb.st = before
 		tb.revision++
@@ -1152,6 +1156,9 @@ func (s *Service) changeBriefLocked(ctx context.Context, id string, change func(
 		b.cond.Broadcast()
 	}
 	b.mu.Unlock()
+	if records.RoundRecorded(err) {
+		return TaskBrief{}, false, nil
+	}
 	if err != nil {
 		return TaskBrief{}, false, err
 	}

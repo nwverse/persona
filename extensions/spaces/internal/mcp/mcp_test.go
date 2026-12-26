@@ -28,7 +28,8 @@ var t0 = time.Date(2026, 11, 10, 9, 0, 0, 0, time.UTC)
 func clock() func() time.Time { return func() time.Time { return t0 } }
 
 // wantTools is the order the server lists its tools in.
-var wantTools = []string{"schema", "query", "space_write", "type_write", "entity_write", "entity_derive", "delete"}
+var wantTools = []string{"schema", "query", "space_write", "type_write", "entity_write", "entity_derive", "delete",
+	"trip_report", "trip_calendar", "trip_preview", "trip_setup", "trip_shift"}
 
 // ---- JSON helpers ----
 
@@ -656,8 +657,8 @@ func TestToolTable(t *testing.T) {
 	if !slices.Equal(names, wantTools) {
 		t.Errorf("tools = %v, want %v", names, wantTools)
 	}
-	// The manifest allows exactly these two tools, so only they may be read-only.
-	if want := []string{"schema", "query"}; !slices.Equal(read, want) {
+	// Only these tools may be granted without write confirmation.
+	if want := []string{"schema", "query", "trip_report", "trip_calendar", "trip_preview"}; !slices.Equal(read, want) {
 		t.Errorf("read-only tools = %v, want %v", read, want)
 	}
 
@@ -670,7 +671,7 @@ func TestToolTable(t *testing.T) {
 
 	// Annotations: readOnlyHint for the read-only tools; destructiveHint for every write except entity_derive, which only
 	// adds a record.
-	wantDestructive := []string{"space_write", "type_write", "entity_write", "delete"}
+	wantDestructive := []string{"space_write", "type_write", "entity_write", "delete", "trip_setup", "trip_shift"}
 	for _, it := range asList(t, get(t, norm(t, toolList()), "tools")) {
 		name := asStr(t, get(t, it, "name"))
 		ann := asMap(t, get(t, it, "annotations"))
