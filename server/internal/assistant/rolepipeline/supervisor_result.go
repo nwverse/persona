@@ -87,6 +87,9 @@ func taskAllowsResult(ctx context.Context, h ManagerHost, todoID string, p *assi
 	case facts.Waiting:
 		return fmt.Errorf("%w: the task is waiting for something else; end that wait first", ErrNotAllowed)
 	}
+	if turn := p.PersonalTurn; turn != nil && turn.ID != "" { // followed until its answer is in, also after a hand-over
+		return fmt.Errorf("%w: the stage's personal Agent is still working; its answer ends the stage, or have the owner switch the role", ErrNotAllowed)
+	}
 	seated := slices.ContainsFunc(p.Stages[p.Current].VerifySeats, func(seat assistantwire.RolePipelineVerifySeat) bool { return seat.SessionID != "" })
 	if source, ok := host.(SessionSource); ok && (seated || currentBoundStage(p)) { // one of an earlier round or role too
 		sessions, known := source.StageSessions(ctx, p)
@@ -121,7 +124,7 @@ func decideForSupervisor(p *assistantwire.RolePipeline, by assistantwire.RolePip
 	}
 	p.State = activeStateOf(p)
 	clearBlocked(p)
-	p.PersonalTurn = nil // its late receipt is refused, as after a role switch
+	p.PersonalTurn = nil // one that was not sent
 	receipt := assistantwire.RolePipelineReceipt{
 		StageIndex: p.Current, Kind: assistantwire.RoleReceiptDone, Head: in.Head, ArtifactRef: in.ArtifactRef, Verdict: verdict,
 		Summary: reviewed, Findings: in.Findings, Supervisor: by,

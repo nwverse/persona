@@ -339,6 +339,26 @@ func TestSupervisorResultWaitsForTheOwner(t *testing.T) {
 	if _, err := h.hand(in); err != nil {
 		t.Fatal(err)
 	}
+	// A personal Agent is not among the task's sessions: its turn says that it works, until its answer is in.
+	p = testPipeline(t, 2)
+	p.Stages[0].PersonalAgent = &assistantwire.RolePersonalAgent{AccountID: "a", SessionKey: "chat"}
+	p.PersonalTurn = &assistantwire.RolePersonalTurn{ID: "turn", SessionKey: "chat", StartedAt: time.Now()}
+	if _, err := ApplyRecovery(p, assistantwire.RolePipelineRecoverRequest{Action: assistantwire.RolePipelineRecoveryActionHandoffSupervisor},
+		TaskFacts{SupervisorSession: supervisorID}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	h = newSupervisorHost(p)
+	if _, err := h.hand(in); !errors.Is(err, ErrNotAllowed) || !strings.Contains(err.Error(), "still working") || h.doc(t).PersonalTurn == nil || h.dispatched != 0 {
+		t.Fatalf("beside a personal Agent that works: %v", err)
+	}
+	p = h.doc(t)
+	if _, err := Decide(p, assistantwire.RolePipelineReceipt{StageIndex: 0, Kind: assistantwire.RoleReceiptBlocked, Summary: "it needs a file"}, time.Now()); err != nil || p.PersonalTurn != nil {
+		t.Fatalf("its answer did not end the turn: %+v, %v", p.PersonalTurn, err)
+	}
+	p.PersonalTurn = &assistantwire.RolePersonalTurn{} // not sent: it waits for the owner's tap
+	if _, err := newSupervisorHost(p).hand(in); err != nil {
+		t.Fatalf("with no turn under way: %v", err)
+	}
 	// The Agent of the stage before may still be finishing its turn: it is not this stage's.
 	h = newSupervisorHost(reviewNotStarted(t))
 	h.sessions = []proto.Session{{MachineID: "box", SessionID: "s_dev", State: proto.StateWorking}}
