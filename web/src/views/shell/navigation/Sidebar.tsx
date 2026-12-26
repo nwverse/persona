@@ -50,7 +50,7 @@ import { backgroundWaiting, baseName, sessionTitle, stateOf, tabLabel } from "..
 import { cardState } from "../../../lib/card-focus";
 import { agentKey, isSpacePinned, pinnedSessions } from "../../../lib/pins";
 import { firstAndCurrent } from "../../../lib/persona-nav";
-import { autoOrigin, isAside } from "../../../lib/conversation-origin-reads";
+import { isAside } from "../../../lib/conversation-origin-reads";
 import { availableConversation } from "../../../lib/conversation-deleted";
 import { groupsSupported, useGroupPreview } from "../../../lib/conversation-groups";
 import { isBackgroundSupervisor } from "../../../lib/background-supervisor";
@@ -474,13 +474,11 @@ function SidebarDefault({ route, onSearch: rawOnSearch, onNewAgent, onNavigate, 
       matchesDisplayedPinnedConversation(filed, pinnedChats, assistantMachine),
     [pinnedChats, assistantMachine],
   );
-  const inNoGroup = (c: Session) =>
-    !assistant?.recent_task_chats && autoOrigin(c, assistant?.background_supervisor, taskChats) === "task"
-      ? "task"
-      : pinnedChats.some((p) => p.session_id === c.session_id && p.machine_id === c.machine_id)
-        ? "pinned"
-        : undefined;
-  const groups = useSidebarGroups(assistant, groupList, groupableChats, undefined, inNoGroup);
+  const groups = useSidebarGroups(assistant, groupList, groupableChats, undefined, {
+    taskChats,
+    showPinnedSection: convPlacement.showPinnedSection,
+    displayedPins: pinnedChats,
+  });
   // The groups a drag can reach are the ones drawn in this block. Recent sorted by time keeps its order but still gives and
   // takes chats; under their projects in the Agents block, chats only change places.
   const dropsInGroups = canGroup && convPlacement.showTagGroups && pinnedTagGroups.length > 0;

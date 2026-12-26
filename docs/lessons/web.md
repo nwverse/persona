@@ -1664,6 +1664,12 @@ model read it (`model_input: "read"`, `modelInput` in `web/src/lib/outbox-receip
 from sinking is its place. It stands before the messages sent after it, told by this tab's own times or by the receipts'
 `created_at`, one clock at the hub, and it no longer counts as on its way.
 
+The other way round, the same words in the chat are no answer to a send (#41269). Three places matched by words, each with
+its own book, and dropped a message whose send was refused or lost because somebody had typed "Continue" at the computer
+just before. Two fixes that each covered the case a review had named opened others. What worked was a table first: every
+answer × receipt × what the chat holds × when it was sent, run on the old code (1,488 cells, 40 seconds), then one rule read
+off the table, then the same cells again to see that none that was right went wrong.
+
 An item marked `queued` is that copy: the owner's message, absorbed by the running turn. What still waits is
 `Session.queued`. Skipping `queued` items left the bubble under its own message for good. And the two ends of a reload:
 
