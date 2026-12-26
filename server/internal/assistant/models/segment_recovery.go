@@ -211,9 +211,7 @@ func (c *Component) recoverSegmentLauncher(ctx context.Context, t segmentTurn) (
 	}
 	missing := r.Fit == MainChatGone && r.Transient
 	if missing && ctx.Value(recoveryWaitedKey{}) == true {
-		if r = c.MainChatFitState(ctx, machine, name, true); r.Fit != MainChatGone || r.DiscoveryErr != nil {
-			return nil, nil
-		}
+		r = c.MainChatFitState(ctx, machine, name, true)
 	} else if missing && wait > 0 && !c.ranInstead(ctx, t, substitutes) {
 		c.host.Logf("[%s] switched conversation's launcher %s is missing; refreshing discovery for up to %s", machine, name, wait)
 		r = c.WaitMainChatLauncher(ctx, machine, name, wait)
@@ -225,10 +223,11 @@ func (c *Component) recoverSegmentLauncher(ctx context.Context, t segmentTurn) (
 		} else if segment != "" && segment != name {
 			return nil, c.host.LogicalRefusal(ctx, "segment_clear_epoch_changed")
 		}
-		if r.Fit != MainChatGone || r.DiscoveryErr != nil {
-			return nil, nil
-		}
 	}
+	if r.Fit == MainChatFits || r.DiscoveryErr != nil || LocalNodeRefused(r.refusal) {
+		return nil, nil // it is back, or the list can't be read
+	}
+	missing = missing && r.Fit == MainChatGone // else it is back, but can't run the assistant: a substitute takes over
 	launchers := r.Launchers
 	if !missing {
 		cctx, cancel := context.WithTimeout(ctx, 10*time.Second)

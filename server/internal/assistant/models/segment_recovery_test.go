@@ -290,6 +290,31 @@ func TestSwitchedConversationTakesWhatStandsInForTheDefault(t *testing.T) {
 	}
 }
 
+// A launcher that comes back while the message waits, but can't run the assistant now, gives way to a substitute like one
+// that was there so from the start; for a queued message, which only looks once more, as well.
+func TestLauncherThatComesBackUnfitGivesWay(t *testing.T) {
+	shortenM7(t, &launcherRecoverySecond, 100*time.Millisecond)
+	shortenM7(t, &launcherRecoveryPoll, time.Millisecond)
+	for _, queued := range []bool{false, true} {
+		tc := segmentCase{listed: []string{"same"}, def: "other", model: "m-kept", substitutes: []string{"same"}}
+		c := tc.component(t)
+		if _, err := c.PickerLaunchers(t.Context(), "server"); err != nil { // the list it is missing from is read
+			t.Fatal(err)
+		}
+		f := c.host.(segmentHost).serviceHost
+		f.mu.Lock()
+		f.launcherList = append(f.launcherList, proto.Launcher{Name: "own", Agent: "claude", Source: "adapter"}) // a runtime without the capability
+		f.mu.Unlock()
+		ctx := t.Context()
+		if queued {
+			ctx = context.WithValue(ctx, recoveryWaitedKey{}, true)
+		}
+		if got, p, err := tc.send(ctx, c); err != nil || got != "same" {
+			t.Errorf("queued %v: on %q with %v (%v), want the substitute same", queued, got, p, err)
+		}
+	}
+}
+
 // A conversation that switches while its message waits for the launcher: the message goes to the queue while the switch is
 // on its way, and is refused as sent to a conversation that changed once it is done.
 func TestSwitchWhileAMessageWaitsForTheLauncher(t *testing.T) {
