@@ -147,12 +147,16 @@ func TestAnsweredOrcaItemLeavesTheBotsRow(t *testing.T) {
 	}
 	w.reads()
 	row("the card is up", 1)
-	told := w.local.told
+	told := func() int {
+		w.local.mu.Lock()
+		defer w.local.mu.Unlock()
+		return w.local.told
+	}
+	before := told()
 	w.answers("words 1")
 	row("the bot has the answer", 0)
-	if w.local.told == told {
-		t.Fatal("the manager was not told to read the bots again")
-	}
+	// The bridge tells the manager after it has kept the answer, so this may still be on its way when all else rests.
+	w.until("the manager to be told to read the bots again", func() bool { return told() > before })
 	w.goesAway("the node")
 	row("the node restarts", 0)
 	w.nodeRuns(true)
@@ -565,7 +569,13 @@ func (w *itemWorld) nodeRuns(on bool) {
 	served.Go(func() { _ = hub.Serve(ctx, hubEnd) })
 	served.Go(func() { _ = b.peer.Serve(ctx, bridgeEnd) })
 	w.bridge, w.life = b, ctx
-	w.stop = func() { cancel(); _ = hubEnd.Close(); _ = bridgeEnd.Close(); served.Wait() }
+	w.stop = func() {
+		cancel()
+		_ = hubEnd.Close()
+		_ = bridgeEnd.Close()
+		served.Wait()
+		b.bots.wg.Wait() // like Run, finish keeping answers before the next bridge starts
+	}
 }
 
 func (w *itemWorld) hubLink(on bool) {
