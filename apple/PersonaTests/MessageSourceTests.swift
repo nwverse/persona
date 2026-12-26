@@ -187,7 +187,7 @@ struct MessageSourceTests {
     }
 
     /// A long source message never opened in the chat, and what lifts it, on a screen.
-    private func onScreen(_ menu: MessageMenu, _ hub: Hub, compact: String?) -> UIWindow {
+    private func onScreen(_ menu: MessageMenu, _ hub: Hub, compact: String?, pin: ChatPin? = nil) -> UIWindow {
         var message = Item(id: "sup#0", seq: 1, role: "user", kind: .text, text: "First line: two tasks need a look")
         message.fullSize = 90_000
         let page = ZStack {
@@ -196,6 +196,7 @@ struct MessageSourceTests {
         }
         .environment(menu)
         .environment(\.loadFullText, { _ in try await hub.read() })
+        .environment(\.chatPin, pin)
         let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
         let window = scene.map { UIWindow(windowScene: $0) } ?? UIWindow()
         window.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
@@ -506,5 +507,189 @@ struct MessageSourceTests {
         try await until(window) { model.composerContexts[key]?.isEmpty == false }
         let words = try #require(model.composerContexts[key]?.first?.text)
         #expect(words.contains("First line") && words.contains(Self.ending))
+    }
+
+    // MARK: Reading the rest of a cut message leaves the chat where it is
+
+    /// Lifting a cut message, and Copy and Quote on it, read the rest of it: its row stays closed, so the chat is not told
+    /// that a row opened (it would stop following the newest end).
+    @Test(arguments: [nil, .copy, .quote] as [MessageFooterPlacement?])
+    func readingTheRestOfAClosedMessageOpensNothing(_ action: MessageFooterPlacement?) async throws {
+        let menu = MessageMenu(), hub = Hub(), pin = ChatPin()
+        var toggles: [Bool] = []
+        pin.toggled = { toggles.append($0); return (keep: false, rise: false) }
+        var quoted: [String] = []
+        menu.quote = { text, _, _, _ in quoted.append(text) }
+        let window = onScreen(menu, hub, compact: nil, pin: pin)
+        defer { window.isHidden = true }
+        try await press(window, menu)
+        try await until(window) { hub.asked > 0 }
+        if let action { try tap(action, menu) }
+        try #require(hub.asked == 1)
+        hub.answer(.success(whole))
+        try await until(window) { action == nil ? menu.lift?.reading == .read(whole) : menu.lift == nil }
+        #expect(action == nil ? menu.lift?.reading == .read(whole) : menu.lift == nil)
+        if action == .quote { #expect(quoted.first?.contains(Self.ending) == true) }
+        #expect(toggles.isEmpty)
+    }
+
+    /// Opened, also while Quote reads the rest: the row opens in place, and so does the rest under it, once.
+    @Test(arguments: [false, true]) func openingACutMessageHoldsItsPlace(whileQuoteReads: Bool) async throws {
+        try automation(true)
+        defer { try? automation(false) }
+        let menu = MessageMenu(), hub = Hub(), pin = ChatPin()
+        var toggles: [Bool] = []
+        pin.toggled = { toggles.append($0); return (keep: false, rise: false) }
+        var quoted: [String] = []
+        menu.quote = { text, _, _, _ in quoted.append(text) }
+        menu.swipeQuotes = true
+        let window = onScreen(menu, hub, compact: nil, pin: pin)
+        defer { window.isHidden = true }
+        if whileQuoteReads {
+            try await until(window) { quoteAction(window) != nil }
+            let quote = try #require(quoteAction(window))
+            _ = quote.actionHandler?(quote)
+            try await until(window) { hub.asked == 1 }
+        }
+        #expect(toggles.isEmpty)
+        try await until(window) { element("message-source-toggle-sup#0", window) != nil }
+        #expect(try #require(element("message-source-toggle-sup#0", window)).object.accessibilityActivate())
+        let asks = whileQuoteReads ? 2 : 1
+        try await until(window) { hub.asked == asks }
+        try #require(hub.asked == asks)
+        #expect(toggles == [false])
+        hub.answer(.success(whole))
+        try await until(window) { toggles.count > 1 }
+        #expect(toggles == [false, false])
+        if whileQuoteReads {
+            hub.answer(.success(whole)) // the same words again: nothing more opens
+            try await until(window) { !quoted.isEmpty }
+            try await Task.sleep(for: .milliseconds(200))
+            #expect(quoted.count == 1 && quoted[0].contains(Self.ending))
+            #expect(toggles == [false, false])
+        }
+    }
+
+    private enum Reader: String, CaseIterable { case following, readingUp }
+
+    /// In the chat: Quote on a cut message at the newest end leaves the chat following, and the replies after it come into
+    /// view; further up, it leaves the list where it was read.
+    @Test(arguments: Reader.allCases) private func quoteOnACutMessageLeavesTheChatWhereItIs(_ reader: Reader) async throws {
+        let chat = try await CutChat(self)
+        defer { chat.close() }
+        if reader == .readingUp { try await chat.scroll(up: 120) }
+        let top = try #require(chat.pin.screenY("source-cut#0"))
+        try await until(chat.window) { quoteAction(chat.window) != nil }
+        let quote = try #require(quoteAction(chat.window))
+        _ = quote.actionHandler?(quote)
+        try await until(chat.window) { chat.model.composerContexts[chat.key]?.isEmpty == false }
+        #expect(chat.model.composerContexts[chat.key]?.first?.text.contains(Self.ending) == true)
+        try await Task.sleep(for: .milliseconds(500))
+        #expect(!chat.pin.holding)
+        if reader == .readingUp {
+            #expect(try #require(chat.pin.measuredNewestGap) > 60)
+            #expect(try abs(#require(chat.pin.screenY("source-cut#0")) - top) < 2)
+        } else {
+            try await chat.reply()
+            #expect(try #require(chat.pin.measuredNewestGap) < 2)
+        }
+    }
+
+    /// In the chat: opened at the newest end, the message is held where the user reads it, as before.
+    @Test func openingACutMessageInTheChatHoldsIt() async throws {
+        let chat = try await CutChat(self)
+        defer { chat.close() }
+        try await until(chat.window) { element("message-source-toggle-cut#0", chat.window) != nil }
+        #expect(try #require(element("message-source-toggle-cut#0", chat.window)).object.accessibilityActivate())
+        try await until(chat.window) { chat.asked }
+        try await Task.sleep(for: .milliseconds(500))
+        #expect(chat.pin.holding)
+        try await chat.reply()
+        #expect(try #require(chat.pin.measuredNewestGap) > 100)
+    }
+
+    private func element(_ id: String, _ window: UIWindow) -> RuntimeCLI.Element? {
+        RuntimeCLI.elements(matching: ["id": id]).first { RuntimeCLI.view(of: $0.object)?.window === window }
+    }
+
+    private func quoteAction(_ window: UIWindow) -> UIAccessibilityCustomAction? {
+        let name = String(localized: "Quote")
+        return RuntimeCLI.elements(matching: ["idPrefix": "message-source"]).filter { RuntimeCLI.view(of: $0.object)?.window === window }
+            .lazy.compactMap { ($0.object.accessibilityCustomActions ?? []).first { $0.name == name } }.first
+    }
+
+    /// A chat at its newest end, whose last message is a relayed one the page cut.
+    @MainActor private final class CutChat {
+        let window: UIWindow, model: AppModel, key: SessionKey, pin: ChatPin
+        private let hub = FakeHub(), folder: URL, tests: MessageSourceTests
+        /// A chat of its own: where one was left is remembered for the next time it opens.
+        private let id = "conv-cut-" + UUID().uuidString.lowercased()
+        private var path: String { "/api/v1/sessions/box/\(id)/items" }
+        var asked: Bool { !hub.sent("GET", path + "/cut%230/full").isEmpty }
+
+        init(_ tests: MessageSourceTests) async throws {
+            self.tests = tests
+            let path = "/api/v1/sessions/box/\(id)/items"
+            try tests.automation(true)
+            folder = FileManager.default.temporaryDirectory.appending(path: "cut-chat-\(UUID().uuidString)")
+            model = AppModel(stateFolder: folder)
+            model.linkHooksForTests = (transport: hub.client.transport!, socket: { SyncSocket() })
+            model.connectOnly(.demo)
+            model.forgetRestoredForTests()
+            model.apiForTests = hub.client
+            model.linksUpForTests = true
+            let group = try #require(model.hub?.group)
+            key = SessionKey(group: group, machineID: "box", sessionID: id)
+            let session = #"{"machine_id":"box","session_id":"\#(id)","title":"Main","status":"idle","state":"idle","cwd":"/tmp","agent":"claude"}"#
+            // As much of it as the page brings: more than the closed row shows.
+            let start = tests.whole.split(separator: "\n").prefix(20).joined(separator: "\\n")
+            let cut = #"{"id":"cut#0","seq":30,"role":"user","kind":"text","text":"\#(start)","full_size":90000,"source":{"kind":"conversation","id":"source-1","title":"Release review"}}"#
+            let earlier = (1..<30).map { #"{"id":"m\#($0)#0","seq":\#($0),"role":"\#($0 % 2 == 0 ? "assistant" : "user")","kind":"text","text":"Earlier reply \#($0)\n\nIts second paragraph"}"# }
+            hub.on("GET", path, json: #"{"items":[\#((earlier + [cut]).joined(separator: ","))],"has_more":false}"#)
+            let words = tests.whole.replacingOccurrences(of: "\n", with: "\\n")
+            hub.on("GET", path + "/cut%230/full", json: #"{"id":"cut#0","seq":30,"role":"user","kind":"text","text":"\#(words)"}"#)
+            model.applySessions([MachineRef(group: group, id: "box"): [try JSON.decoder.decode(Session.self, from: Data(session.utf8))]])
+            await model.loadInitial(key)
+            try #require(model.chat(key).items.last?.fullSize == 90_000)
+            let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+            let window = UIWindow(windowScene: scene), shown = key
+            window.rootViewController = UIHostingController(rootView: NavigationStack { ChatView(key: shown) }
+                .environment(model).environment(\.tabIsActive, true).environment(\.scenePhase, .active))
+            window.makeKeyAndVisible()
+            self.window = window
+            func probe(in view: UIView) -> ChatPin? {
+                (view as? ChatPin.Finder.Probe)?.pin ?? view.subviews.lazy.compactMap(probe).first
+            }
+            try await tests.until(window) { probe(in: window)?.screenY("source-cut#0") != nil }
+            pin = try #require(probe(in: window))
+            try await Task.sleep(for: .seconds(1)) // the chat settles where it was opened
+            try #require(try #require(pin.measuredNewestGap) < 2 && !pin.holding)
+        }
+
+        /// The user's finger takes the list, moves it and lets go.
+        func scroll(up: CGFloat) async throws {
+            let list = try #require(pin.list), touch = try #require(PagePerf.touchers[ObjectIdentifier(pin)])
+            touch(list, true)
+            list.contentOffset.y += up
+            try await Task.sleep(for: .milliseconds(200))
+            touch(list, false)
+            try await Task.sleep(for: .milliseconds(300))
+        }
+
+        /// More than a screen of replies comes in.
+        func reply() async throws {
+            for seq in 31...36 {
+                let text = (1...12).map { "Line \($0) of reply \(seq)" }.joined(separator: "\n\n")
+                model.chat(key).merge([Item(id: "m\(seq)#0", seq: seq, role: "assistant", kind: .text, text: text)])
+                try await Task.sleep(for: .milliseconds(150))
+            }
+            try await Task.sleep(for: .milliseconds(700))
+        }
+
+        func close() {
+            window.isHidden = true
+            try? tests.automation(false)
+            try? FileManager.default.removeItem(at: folder)
+        }
     }
 }

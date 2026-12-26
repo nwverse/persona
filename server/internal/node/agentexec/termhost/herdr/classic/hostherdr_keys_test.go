@@ -1,4 +1,4 @@
-package node
+package classic
 
 import (
 	"context"
@@ -12,7 +12,7 @@ import (
 // pane.send_text, in order among the named keys, which herdr is given by name as before (#4537).
 func TestHerdrSendKeysWritesKeysWithoutHerdrNames(t *testing.T) {
 	f := newFakeHerdr(t)
-	h := newTestHerdrHost(&herdr.Client{Socket: f.sock}, nil)
+	h := NewHost(&herdr.Client{Socket: f.sock}, nil)
 	pane := host.PaneRef{Kind: host.Herdr, ID: "w1:p1"}
 	if err := h.SendKeys(context.Background(), pane, "ctrl+x", "ctrl+s"); err != nil {
 		t.Fatal(err)

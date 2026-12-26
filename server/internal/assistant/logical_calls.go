@@ -966,6 +966,7 @@ func (s *Service) resolveLogicalSendModel(ctx context.Context, machine, session 
 	if a.Ordinal == 1 {
 		return false, nil
 	}
+	follows := followsSetting && !s.schedule().KeepsFollowupModel(ctx, machine, session, p)
 	inherited, _ := p[larkAgentInheritedModelKey].(bool)
 	askedLauncher, _ := p["launcher"].(string)
 	askedModel, _ := p["model"].(string)
@@ -979,7 +980,7 @@ func (s *Service) resolveLogicalSendModel(ctx context.Context, machine, session 
 				}
 			}
 		}
-		if followsSetting && !hasLeadPin && (strings.TrimSpace(a.Model) == "" || s.models().FollowsDefaults(ctx, machine, session)) {
+		if follows && !hasLeadPin && (strings.TrimSpace(a.Model) == "" || s.models().FollowsDefaults(ctx, machine, session)) {
 			_ = s.followHandoff(ctx, machine, session, p)
 		}
 	}
@@ -995,10 +996,7 @@ func (s *Service) resolveLogicalSendModel(ctx context.Context, machine, session 
 		}
 	}
 	purpose := s.conversationModelPurpose(ctx, machine, session)
-	launcher, done, err := s.models().ApplyLogicalSegmentDefault(ctx, purpose, machine, session, a.MachineID, a.Launcher, a.Engine, route.Runtime, route.Channel, a.Model, a.Effort, a.PermissionMode, askedLauncher, askedModel, inherited, p, func(l string) (string, error) {
-		t, err := s.logicalTarget(ctx, a.MachineID, l)
-		return t.Engine, err
-	})
+	launcher, done, err := s.models().ApplyLogicalSegmentDefault(ctx, purpose, machine, session, a.MachineID, a.Launcher, a.Engine, route.Runtime, route.Channel, a.Model, a.Effort, a.PermissionMode, askedLauncher, askedModel, inherited, follows, p, s.segmentEngine(ctx, a.MachineID))
 	if done {
 		return true, err
 	}
@@ -1028,7 +1026,9 @@ func (s *Service) resolveLogicalSendModel(ctx context.Context, machine, session 
 }
 
 func (s *Service) sendOnLogicalPin(ctx context.Context, machine, sid string, p map[string]any, a logwire.Segment, pin models.ModelPick, lang i18n.Lang) error {
-	if err := s.models().ModelPickRefusal(ctx, pin.MachineID, pin.Launcher, lang, true); err != nil {
+	if err := s.models().ModelPickRefusal(ctx, pin.MachineID, pin.Launcher, lang, true); err != nil && s.models().PickWaitsForSwitch(machine, sid, p, pin) {
+		return nil
+	} else if err != nil {
 		return err
 	}
 	if mode, _ := p["permission_mode"].(string); mode == "" {
