@@ -205,16 +205,7 @@ function pctWidth(value: number, total: number) {
   return total > 0 ? `${100 * value / total}%` : "0%";
 }
 
-function ModelCompareBlock({ summaries, phone, selected, onPick, pending, showUsage }: {
-  summaries: PrimaryModelSummary[]; phone: boolean; selected: string;
-  onPick: (model: string) => void; pending: boolean; showUsage: boolean;
-}) {
-  const publicPlacements = usePublicUIPlacements();
-  const projected = projectTaskOutcomes(publicPlacements, phone ? "compact" : "regular");
-  const [sort, setSort] = useState("net");
-  if (!summaries.length) return null;
-  const key = !projected.sortVisible || (pending && sort === "first") || (!showUsage && sort === "net")
-    ? (showUsage ? "net" : "tasks") : sort;
+function sortedModels(summaries: PrimaryModelSummary[], key: string) {
   const value = (s: PrimaryModelSummary) => {
     switch (key) {
       case "first": return s.smallSample ? -1 : s.firstPass?.value ?? -1;
@@ -224,47 +215,11 @@ function ModelCompareBlock({ summaries, phone, selected, onPick, pending, showUs
       default: return s.netTokens;
     }
   };
-  const sorted = [...summaries].sort((a, b) => value(b) - value(a));
-  return (
-    <section className="rounded-card bg-surface shadow-card" data-model-compare>
-      <div className="flex flex-wrap items-center gap-2 px-3 pt-3">
-        <h3 className="mr-auto text-card-title font-semibold text-ink">{t("dispatch.review.group")}</h3>
-        {showUsage && <div className="flex flex-wrap items-center gap-x-3 text-submeta text-ink-2">
-          <span><span className="mr-1 inline-block size-2 rounded-sm bg-accent" />{t("dispatch.review.plain")}</span>
-          <span><span className="mr-1 inline-block size-2 rounded-sm bg-orange" />{t("dispatch.review.hot")}</span>
-        </div>}
-        {projected.sortVisible && (
-          <select data-ui-placement={TASK_OUTCOMES_SORT} className={selectClass} aria-label={t("dispatch.review.modelsort")}
-            value={key} onChange={e => setSort(e.target.value)}>
-            {showUsage && <option value="net">{t("dispatch.compare.col_net")} ↓</option>}
-            <option value="tasks">{t("dispatch.compare.col_tasks")} ↓</option>
-            {!pending && <option value="first">{t("dispatch.compare.col_first_pass")} ↓</option>}
-            <option value="rework">{t("dispatch.review.allRework")} ↓</option>
-            <option value="time">{t("dispatch.compare.col_p50")} ↓</option>
-          </select>
-        )}
-      </div>
-      <p className="px-3 py-2 text-submeta text-ink-3">{t("dispatch.review.groupHelp")}</p>
-      {!phone && <div className={cx(modelGrid, "bg-page px-3 py-2 text-submeta text-ink-3")}>
-        <span className="text-left">{t("dispatch.compare.col_model")}</span>
-        <span>{t("dispatch.compare.col_net")}</span><span>{t("dispatch.compare.col_tasks")}</span>
-        <span>{pending ? "—" : t("dispatch.compare.col_first_pass")}</span>
-        <span>{t("dispatch.review.allRework")}</span><span>{t("dispatch.compare.col_p50")}</span>
-      </div>}
-      <div className="divide-y divide-line" data-model-compare-cards={phone || undefined}>
-        {sorted.map(row => <ModelRow key={row.model} row={row} max={summaries[0].netTokens} phone={phone}
-          selected={row.model === selected} onPick={onPick} pending={pending} showUsage={showUsage} />)}
-      </div>
-    </section>
-  );
+  return [...summaries].sort((a, b) => value(b) - value(a));
 }
 
-function ReviewSummary({ groups, tasks, pending, phone, showUsage, onFocus }: {
-  groups: PrimaryModelSummary[]; tasks: OutcomeTask[]; pending: boolean; phone: boolean;
-  showUsage: boolean; onFocus: (model: string) => void;
-}) {
-  const publicPlacements = usePublicUIPlacements();
-  const projected = projectTaskOutcomes(publicPlacements, phone ? "compact" : "regular");
+
+function reviewSummary(groups: PrimaryModelSummary[], pending: boolean, showUsage: boolean) {
   const net = groups.reduce((sum, group) => sum + group.netTokens, 0);
   const reworked = groups.reduce((sum, group) => sum + group.reworkTokens, 0);
   const n = groups.reduce((sum, group) => sum + group.reworkTasks, 0);
@@ -279,26 +234,9 @@ function ReviewSummary({ groups, tasks, pending, phone, showUsage, onFocus }: {
     : small ? t("dispatch.review.few", { n })
     : showUsage && net ? t("dispatch.review.headline", { n, share: pct(reworked / net) })
     : t("dispatch.review.single", { n });
-  return (
-    <div className="rounded-card bg-surface px-4 py-3 shadow-card">
-      <h3 className="text-base font-semibold text-ink" data-outcome-headline>{headline}</h3>
-      {!pending && n > 0 && showUsage && <p className="mt-1 text-meta text-ink-2">
-        {lead && t("dispatch.review.lead", { model: outcomeModelLabel(lead.model), n: lead.reworkTasks, net: formatTokens(lead.reworkTokens) })}
-        {" "}{t("dispatch.review.whole")}
-      </p>}
-      <p className="mt-1 text-label text-ink-2">{t("dispatch.review.caution")}</p>
-      <div className="mt-3 flex flex-wrap items-center gap-x-5 gap-y-2 border-t border-line pt-2 text-label text-ink-2 tabular-nums">
-        {showUsage && <span>{t("dispatch.review.net")} <b className="text-ink">{formatTokens(net)}</b></span>}
-        {!pending && <span>{t("dispatch.metric.first_pass")} <b className="text-ink">{small ? t("dispatch.sample.small") : pct(passed / judged)}</b> {passed} / {judged}</span>}
-        <span>{t("dispatch.review.median")} <b className="text-ink">{durationText(medianSeconds(tasks.map(t => t.durationSeconds ?? 0)))}</b></span>
-        {projected.focusVisible && projected.resetVisible && n > 0 && !pending && (
-          <button type="button" data-ui-placement={TASK_OUTCOMES_FOCUS} className="ml-auto text-accent-ink"
-            onClick={() => onFocus(lead?.model ?? "")}>{t("dispatch.review.focus")} →</button>
-        )}
-      </div>
-    </div>
-  );
+  return { net, reworked, n, judged, passed, small, lead, headline };
 }
+
 
 function ReconcileStrip({ data }: { data: TaskOutcomesResponse }) {
   const state = reconciliationState(data);
@@ -585,15 +523,15 @@ export function TaskOutcomesSection({ range }: { range: number }) {
   }, [days, clearFilters]);
   useEffect(() => setLimit(TASK_LIST_PREVIEW), [filter, search, order]);
   const all = useMemo(() => data ? [...data.tasks, ...data.openTasks] : [], [data]);
-  const projects = useMemo(() => new Map(all.map(task => [projectId(task), task.projectName || task.projectKey || t("dispatch.review.none")])), [all]);
+  const projects = useMemo(() => new Map(all.map(task => [projectId(task), { id: projectId(task), name: task.projectName || task.projectKey || t("dispatch.review.none") }])), [all]);
   const types = Array.from(new Set(all.map(task => task.taskType)));
-  const scoped = useMemo(() => all.filter(task =>
+  const visibleTasks = useMemo(() => all.filter(task =>
     (!projected.projectVisible || !project || projectId(task) === project) &&
     (!projected.typeFilterVisible || typeFilter === "all" || task.taskType === typeFilter) &&
     (!projected.natureVisible || nature === "all" || (task.nature === "drill") === (nature === "drill"))
   ), [all, project, typeFilter, nature, projected.projectVisible, projected.typeFilterVisible, projected.natureVisible]);
-  const delivered = useMemo(() => scoped.filter(task => task.status !== "open"), [scoped]);
-  const open = useMemo(() => scoped.filter(task => task.status === "open"), [scoped]);
+  const delivered = useMemo(() => visibleTasks.filter((x) => x.status !== "open"), [visibleTasks]);
+  const open = useMemo(() => visibleTasks.filter((x) => x.status === "open"), [visibleTasks]);
   const isOpen = projected.filterOpenVisible && pending;
   const cohort = isOpen ? open : delivered;
   const groups = useMemo(() => summarizeByPrimaryModel(cohort), [cohort]);
@@ -612,6 +550,11 @@ export function TaskOutcomesSection({ range }: { range: number }) {
     return showUsage ? sortTasksByNet(matches) : matches;
   }, [cohort, selected, filter, activeOrder, search, showUsage]);
   const toggleExpanded = () => setLimit(v => v >= tasks.length ? TASK_LIST_PREVIEW : v + TASK_LIST_PREVIEW);
+  const [sort, setSort] = useState("net");
+  const key = !projected.sortVisible || (isOpen && sort === "first") || (!showUsage && sort === "net")
+    ? (showUsage ? "net" : "tasks") : sort;
+  const sorted = useMemo(() => sortedModels(groups, key), [groups, key]);
+  const { net, n, judged, passed, small, lead, headline } = reviewSummary(groups, isOpen, showUsage);
   const rates = data?.rates;
   const route = rates?.routeFulfillmentRate;
   if (!enabled || unavailable) return null;
@@ -640,7 +583,7 @@ export function TaskOutcomesSection({ range }: { range: number }) {
             <select data-ui-placement={TASK_OUTCOMES_PROJECT} aria-label={t("dispatch.detail.project")}
               value={project} className={cx(selectClass, "max-w-48")} onChange={e => { setProject(e.target.value); clearFilters(); }}>
               <option value="">{t("dispatch.review.projects")}</option>
-              {Array.from(projects, ([id, name]) => <option key={id} value={id}>{name}</option>)}
+              {Array.from(projects.values()).map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
             </select>
           )}
           {projected.filterOpenVisible && (
@@ -663,8 +606,53 @@ export function TaskOutcomesSection({ range }: { range: number }) {
         <div className="flex flex-col gap-3">
           {!showUsage && (data.reconciliation ? <ReconcileStrip data={data} /> : <p className="text-meta text-ink-2">{t("dispatch.tasks.rate_na")}</p>)}
           {cohort.length ? <>
-            <ReviewSummary tasks={cohort} groups={groups} phone={phone} pending={isOpen} showUsage={showUsage} onFocus={key => drill(key, true)} />
-            <ModelCompareBlock summaries={groups} phone={phone} pending={isOpen} showUsage={showUsage} selected={model} onPick={drill} />
+            <div className="rounded-card bg-surface px-4 py-3 shadow-card">
+              <h3 className="text-base font-semibold text-ink" data-outcome-headline>{headline}</h3>
+              {!isOpen && n > 0 && showUsage && <p className="mt-1 text-meta text-ink-2">
+                {lead && t("dispatch.review.lead", { model: outcomeModelLabel(lead.model), n: lead.reworkTasks, net: formatTokens(lead.reworkTokens) })}
+                {" "}{t("dispatch.review.whole")}
+              </p>}
+              <p className="mt-1 text-label text-ink-2">{t("dispatch.review.caution")}</p>
+              <div className="mt-3 flex flex-wrap items-center gap-x-5 gap-y-2 border-t border-line pt-2 text-label text-ink-2 tabular-nums">
+                {showUsage && <span>{t("dispatch.review.net")} <b className="text-ink">{formatTokens(net)}</b></span>}
+                {!isOpen && <span>{t("dispatch.metric.first_pass")} <b className="text-ink">{small ? t("dispatch.sample.small") : pct(passed / judged)}</b> {passed} / {judged}</span>}
+                <span>{t("dispatch.review.median")} <b className="text-ink">{durationText(medianSeconds(cohort.map(t => t.durationSeconds ?? 0)))}</b></span>
+                {n > 0 && !isOpen && projected.resetVisible && projected.focusVisible && (
+                  <button type="button" data-ui-placement={TASK_OUTCOMES_FOCUS} className="ml-auto text-accent-ink"
+                    onClick={() => drill(lead?.model ?? "", true)}>{t("dispatch.review.focus")} →</button>
+                )}
+              </div>
+            </div>
+            <section className="rounded-card bg-surface shadow-card" data-model-compare>
+              <div className="flex flex-wrap items-center gap-2 px-3 pt-3">
+                <h3 className="mr-auto text-card-title font-semibold text-ink">{t("dispatch.review.group")}</h3>
+                {showUsage && <div className="flex flex-wrap items-center gap-x-3 text-submeta text-ink-2">
+                  <span><span className="mr-1 inline-block size-2 rounded-sm bg-accent" />{t("dispatch.review.plain")}</span>
+                  <span><span className="mr-1 inline-block size-2 rounded-sm bg-orange" />{t("dispatch.review.hot")}</span>
+                </div>}
+                {projected.sortVisible && (
+                  <select data-ui-placement={TASK_OUTCOMES_SORT} className={selectClass} aria-label={t("dispatch.review.modelsort")}
+                    value={key} onChange={e => setSort(e.target.value)}>
+                    {showUsage && <option value="net">{t("dispatch.compare.col_net")} ↓</option>}
+                    <option value="tasks">{t("dispatch.compare.col_tasks")} ↓</option>
+                    {!isOpen && <option value="first">{t("dispatch.compare.col_first_pass")} ↓</option>}
+                    <option value="rework">{t("dispatch.review.allRework")} ↓</option>
+                    <option value="time">{t("dispatch.compare.col_p50")} ↓</option>
+                  </select>
+                )}
+              </div>
+              <p className="px-3 py-2 text-submeta text-ink-3">{t("dispatch.review.groupHelp")}</p>
+              {!phone && <div className={cx(modelGrid, "bg-page px-3 py-2 text-submeta text-ink-3")}>
+                <span className="text-left">{t("dispatch.compare.col_model")}</span>
+                <span>{t("dispatch.compare.col_net")}</span><span>{t("dispatch.compare.col_tasks")}</span>
+                <span>{isOpen ? "—" : t("dispatch.compare.col_first_pass")}</span>
+                <span>{t("dispatch.review.allRework")}</span><span>{t("dispatch.compare.col_p50")}</span>
+              </div>}
+              <div className="divide-y divide-line" data-model-compare-cards={phone || undefined}>
+                {sorted.map(row => <ModelRow key={row.model} row={row} max={groups[0].netTokens} phone={phone}
+                  selected={row.model === model} onPick={drill} pending={isOpen} showUsage={showUsage} />)}
+              </div>
+            </section>
             <div className="scroll-mt-4 rounded-card bg-surface px-3 py-3 shadow-card" ref={list} tabIndex={-1}>
               <div className="flex flex-wrap items-center gap-2">
                 <h3 className="text-card-title font-semibold text-ink">{t("dispatch.review.tasks")} · {tasks.length}</h3>

@@ -337,17 +337,6 @@ function AdviceSection({ advice }: { advice: DispatchAdvice[] }) {
 
 function OpenTaskPath({ todoId }: { todoId: string }) {
   const pathValue = `${BASE}/todos/${encodeURIComponent(todoId)}`;
-  const publicPlacements = usePublicUIPlacements();
-  const phone = useMedia(SHEET_QUERY);
-  const projected = projectTaskOutcomes(publicPlacements, phone ? "compact" : "regular");
-  if (projected.originalVisible) {
-    return (
-      <a data-ui-placement={TASK_OUTCOMES_ORIGINAL} className="text-meta text-accent-ink hover:underline"
-        href={pathValue} target="_blank" rel="noopener noreferrer">
-        {t("dispatch.review.original")}
-      </a>
-    );
-  }
   return (
     <span className="flex min-w-0 items-center gap-1.5 text-submeta text-ink-3" data-open-task-path={todoId}>
       <span className="shrink-0">{t("dispatch.detail.task_path")}</span>
@@ -356,8 +345,9 @@ function OpenTaskPath({ todoId }: { todoId: string }) {
   );
 }
 
-export function TaskDetailBody({ todoId, days, cutoffAt, onResolvedTitle }: {
+export function TaskDetailBody({ todoId, showPath = true, days, cutoffAt, onResolvedTitle }: {
   todoId: string;
+  showPath?: boolean;
   days: number;
   cutoffAt?: string | null;
   onResolvedTitle?: (title: string) => void;
@@ -406,9 +396,7 @@ export function TaskDetailBody({ todoId, days, cutoffAt, onResolvedTitle }: {
   const requestCount = detail.requests.length - shardCount;
   return (
     <div className="px-4 pb-5" data-task-detail={todoId}>
-      <div className="mb-2 flex justify-end">
-        <OpenTaskPath todoId={linkTodoId} />
-      </div>
+      {showPath && <div className="mb-2 flex justify-end"><OpenTaskPath todoId={linkTodoId} /></div>}
       {task && (
         <div className="tu-dhead">
           <div className="flex flex-wrap gap-x-5 gap-y-2">
@@ -496,10 +484,19 @@ export function TaskDetailDialog({
   const [resolvedTitle, setResolvedTitle] = useState<string | null>(null);
   useEffect(() => { setResolvedTitle(null); }, [taskId]);
   const handleTitle = useCallback((next: string) => setResolvedTitle((prev) => prev ?? next), []);
+  const publicPlacements = usePublicUIPlacements();
+  const phone = useMedia(SHEET_QUERY);
+  const projected = projectTaskOutcomes(publicPlacements, phone ? "compact" : "regular");
   const dialogTitle = title || resolvedTitle || t("dispatch.detail.title");
   return (
     <Dialog open={!!taskId} onClose={onClose} width={760} closeOnBack title={dialogTitle}>
-      {taskId && <TaskDetailBody todoId={taskId} days={days} cutoffAt={cutoffAt} onResolvedTitle={handleTitle} />}
+      {taskId && projected.originalVisible && (
+        <a data-ui-placement={TASK_OUTCOMES_ORIGINAL} className="mx-4 mb-2 inline-flex text-meta text-accent-ink hover:underline"
+          href={`${BASE}/todos/${encodeURIComponent(taskId)}`} target="_blank" rel="noopener noreferrer">
+          {t("dispatch.review.original")}
+        </a>
+      )}
+      {taskId && <TaskDetailBody todoId={taskId} showPath={!projected.originalVisible} days={days} cutoffAt={cutoffAt} onResolvedTitle={handleTitle} />}
     </Dialog>
   );
 }
