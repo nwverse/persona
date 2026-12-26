@@ -524,6 +524,39 @@ describe("markdown", () => {
     }
   });
 
+  it("preserves fenced code blocks nested inside list items with column >= 4", () => {
+    const ordered = "10. item\n\n    ```html\n    <b>keep</b>\n    ```\n\n<p><b>after</b></p>";
+    expect(simplifyHTML(ordered)).toBe("10. item\n\n    ```html\n    <b>keep</b>\n    ```\n\nafter");
+
+    const tightOrdered = "10. item\n    ```html\n        ```\n    <b>keep</b>\n    ```\n<p><b>after</b></p>";
+    expect(simplifyHTML(tightOrdered)).toBe("10. item\n    ```html\n        ```\n    <b>keep</b>\n    ```\nafter");
+
+    const onMarkerLine = "10. ```html\n    <b>keep</b>\n    ```\n<p><b>after</b></p>";
+    expect(simplifyHTML(onMarkerLine)).toBe("10. ```html\n    <b>keep</b>\n    ```\nafter");
+
+    const nestedBullets = "- outer\n  - inner\n    ```html\n    <b>keep</b>\n    ```\n<p><b>after</b></p>";
+    expect(simplifyHTML(nestedBullets)).toBe("- outer\n  - inner\n    ```html\n    <b>keep</b>\n    ```\nafter");
+
+    const outdentedClose = "10. item\n\n    ```html\n    <b>keep</b>\n\n<p><b>outside</b></p>";
+    expect(simplifyHTML(outdentedClose)).toBe("10. item\n\n    ```html\n    <b>keep</b>\n\noutside");
+
+    const listIndentedCode = "10. item\n\n        ```html\n\n<p><b>after</b></p>";
+    expect(simplifyHTML(listIndentedCode)).toBe("10. item\n\n        ```html\n\nafter");
+
+    const thematicBreak = "- - -\n\n    ```html\n<p><b>after</b></p>";
+    expect(simplifyHTML(thematicBreak)).toBe("- - -\n\n    ```html\nafter");
+
+    const para = (n: number) => Array.from({ length: n }, (_, i) => `line ${i}`).join("\n");
+    const longListFence = `${para(5)}\n\n10. item\n\n    \`\`\`md\n    [fenced]: https://example.com/fenced\n\n    still fenced\n    \`\`\`\n\n${para(5)}\n\n[real]: https://example.com/real`;
+    const chunks = markdownChunks(longListFence, 4);
+    expect(chunks.length).toBeGreaterThan(1);
+    expect(chunks.some((c) => c.includes("    ```md\n    [fenced]: https://example.com/fenced\n\n    still fenced\n    ```"))).toBe(true);
+    for (const c of chunks) {
+      expect(c.endsWith("[real]: https://example.com/real")).toBe(true);
+      expect(c.split("\n\n").at(-1)).not.toContain("[fenced]:");
+    }
+  });
+
   it("pairs quotes and ignores prefixed attributes in inlineHTML, and skips fenced link defs in markdownChunks", () => {
     expect(inlineHTML('<img data-src="lazy.png" src="real.png" alt="User\'s guide">')).toBe("![User's guide](real.png)");
     expect(inlineHTML(`<img src='real.png' alt='Say "hi"'>`)).toBe('![Say "hi"](real.png)');
