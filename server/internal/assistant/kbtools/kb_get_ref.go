@@ -4,6 +4,7 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/kb"
 )
@@ -23,14 +24,17 @@ var errKBGetKind = errors.New(`kind is required: one of ` + strings.Join(kbGetKi
 	`. For a kb_search path such as chats/<id>/summary.md send kind "chats" and id "<id>" (section "summary")`)
 
 // kbGetRef reads a kb_get reference the way the model sends it (#36517): kb_search prints entities as paths, so a
-// kind/id[/file] path in id (or in path) with no kind names the kind, the id and, through the file, the section;
-// a singular kind is its plural. A kind that is still empty is refused with the kinds and an example. Any other
-// kind passes through, so the engine keeps refusing an unknown one as before.
-func kbGetRef(kind, id, path, section string) (string, string, string, error) {
+// kind/id[/file] path in id (or in path) with no kind names the kind, the id and, through the file, the section
+// (and for chats/<id>/messages/YYYY-MM-DD.md, the day and messages section); a singular kind is its plural.
+// Explicit section or day arguments always win over values inferred from the path. A kind that is still empty is
+// refused with the kinds and an example. Any other kind passes through, so the engine keeps refusing an unknown one
+// as before.
+func kbGetRef(kind, id, path, section, day string) (string, string, string, string, error) {
 	kind = strings.TrimSpace(kind)
 	if plural, ok := kbGetSingular[strings.ToLower(kind)]; ok {
 		kind = plural
 	}
+	day = strings.TrimSpace(day)
 	ref := strings.TrimSpace(id)
 	if ref == "" {
 		ref = strings.TrimSpace(path)
@@ -51,6 +55,17 @@ func kbGetRef(kind, id, path, section string) (string, string, string, error) {
 				continue
 			}
 			kind, ref = k, parts[i+1]
+			if k == kb.KindChat && i+3 == len(parts)-1 && parts[i+2] == "messages" {
+				if pathDay, ok := strings.CutSuffix(parts[i+3], ".md"); ok && isStrictChatDay(pathDay) {
+					if day == "" {
+						day = pathDay
+					}
+					if section == "" {
+						section = "messages"
+					}
+					break
+				}
+			}
 			if section == "" && i+2 < len(parts) {
 				section = kbGetFileSections[parts[len(parts)-1]]
 			}
@@ -58,7 +73,15 @@ func kbGetRef(kind, id, path, section string) (string, string, string, error) {
 		}
 	}
 	if kind == "" {
-		return "", "", "", errKBGetKind
+		return "", "", "", "", errKBGetKind
 	}
-	return kind, ref, section, nil
+	return kind, ref, section, day, nil
+}
+
+func isStrictChatDay(s string) bool {
+	if len(s) != len("2006-01-02") {
+		return false
+	}
+	t, err := time.Parse("2006-01-02", s)
+	return err == nil && t.Format("2006-01-02") == s
 }
