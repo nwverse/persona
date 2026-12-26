@@ -32,6 +32,8 @@ import persona.core.contracts.UIPlacementEditor
 import persona.core.contracts.UIPlacementEditorState
 import persona.core.contracts.UIPlacementEntryPresentationFeature
 import persona.core.contracts.UIPlacementSnapshot
+import persona.core.contracts.UIPlacementTimelineFeature
+import persona.core.contracts.UIPlacementTimelineV2Feature
 import persona.core.contracts.UIPlacementsChangedEvent
 import persona.core.contracts.UIPlacementsFeature
 import persona.core.contracts.api.AssistantManagerChoice
@@ -209,7 +211,10 @@ class UIPlacementsReader internal constructor(
 
         private suspend fun readLatest() {
             val loaded = try {
-                read(socket, owner)?.copy(entryPresentation = socket.entryPresentation(owner))
+                read(socket, owner)?.copy(
+                    entryPresentation = socket.entryPresentation(owner),
+                    timelineV2 = socket.timelineV2(owner),
+                )
             } catch (failure: IOException) {
                 if ((failure as? HubFailure)?.status == 404 && current) {
                     editor.value = UIPlacementEditorState(access = UIPlacementAccess.Unsupported, assistant = source.assistant)
@@ -254,6 +259,14 @@ private fun HubFailure?.layoutEditResult(): UIPlacementEditResult {
 private fun SocketHello.entryPresentation(owner: UIPlacementOwnerRef) =
     owner.kind == UIPlacementOwnerKind.HubPublic && UIPlacementsFeature in hello.features && UIPlacementEntryPresentationFeature in hello.features
 
+private fun SocketHello.timelineNegotiated(owner: UIPlacementOwnerRef) =
+    owner.kind == UIPlacementOwnerKind.HubPublic && UIPlacementsFeature in hello.features &&
+        (UIPlacementTimelineFeature in hello.features || UIPlacementTimelineV2Feature in hello.features)
+
+private fun SocketHello.timelineV2(owner: UIPlacementOwnerRef) =
+    owner.kind == UIPlacementOwnerKind.HubPublic && UIPlacementsFeature in hello.features &&
+        UIPlacementTimelineV2Feature in hello.features
+
 private fun UIPlacementPatch.requiresEntryPresentation() = operations.any { operation ->
     when (operation) {
         is UIPlacementSetSlot, is UIPlacementSetEntryVariant -> true
@@ -276,9 +289,14 @@ private suspend inline fun <reified T> OkHttpHubConnection.placementRequest(
     val path = if (owner.kind == UIPlacementOwnerKind.AssistantPrivate) {
         HttpUrl.Builder().scheme("https").host("example.com").addPathSegments("api/v1/managers")
             .addPathSegment(owner.managerId.raw).addPathSegments("navigation/placements").build().encodedPath
-    } else if (socket.entryPresentation(owner)) {
-        "/api/v1/navigation/placements?view=$UIPlacementEntryPresentationFeature"
-    } else "/api/v1/navigation/placements"
+    } else {
+        val params = buildList {
+            if (socket.entryPresentation(owner)) add("view=$UIPlacementEntryPresentationFeature")
+            if (socket.timelineNegotiated(owner)) add("timeline=1")
+        }
+        if (params.isEmpty()) "/api/v1/navigation/placements"
+        else "/api/v1/navigation/placements?${params.joinToString("&")}"
+    }
     request(
         path,
         method = if (patch == null) "GET" else "PATCH",
