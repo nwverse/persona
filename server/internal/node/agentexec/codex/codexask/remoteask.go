@@ -464,7 +464,7 @@ func TellTurn(ctx context.Context, call func(ctx context.Context, method string,
 	}
 	for _, turn := range page.Data {
 		var items any
-		if turn.ID != r.TurnID || json.Unmarshal(turn.Items, &items) != nil {
+		if turn.ID != r.TurnID || turn.Status != "interrupted" && json.Unmarshal(turn.Items, &items) != nil {
 			continue
 		}
 		if !refused && strings.Contains(string(marshalJSON(items)), string(marshalJSON(text))) {
