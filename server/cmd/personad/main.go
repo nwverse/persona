@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 
@@ -33,6 +34,7 @@ import (
 	"github.com/nwverse/persona/server/internal/settingscli"
 	"github.com/nwverse/persona/server/internal/todocli"
 
+	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extension/sandbox"
 	"github.com/nwverse/persona/server/internal/extension/sourcevalidate"
 	"github.com/nwverse/persona/server/internal/hubcli"
@@ -306,6 +308,19 @@ func standardBuiltinManifest(name string) ([]byte, bool) {
 		}
 	}
 	return nil, false
+}
+
+// standardBuiltinIDs are the ids of the standard extensions this binary ships, in order, whatever the module switches
+// say (as in standardBuiltinManifest). Never nil: a binary without any has an empty list.
+func standardBuiltinIDs() []string {
+	ids := []string{}
+	for _, desc := range builtinext.StandardExtensions(moduleswitch.Set{}) {
+		if m, err := extension.Parse(desc.Manifest); err == nil {
+			ids = append(ids, m.ID)
+		}
+	}
+	slices.Sort(ids)
+	return slices.Compact(ids)
 }
 
 // finish reports how a command ended: a usage mistake with exit 2, -h with 0, any other error fatally.

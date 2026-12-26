@@ -32,7 +32,7 @@ func PollPendingTodo[T any](ctx context.Context, pending map[string]*assistantwi
 		}
 		// Retired assignments can outlive a round. A new generation's
 		// claimed starts still need a wake after a manager restart.
-		recovering := HasPendingRecovery(p)
+		recovering := HasPendingRecovery(p) || mayHandOver(p)
 		if p.Delivery != nil || automaticNudgeNeedsProbe(p) ||
 			(!recovering || PendingParallelStarts(p)) && !FactsBlockAuto(factsOf(t)) {
 			if err := reconcileDelivery(ctx, id, t, p, now); err != nil {

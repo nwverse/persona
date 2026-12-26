@@ -367,7 +367,7 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 			continue
 		}
 		p.Tasks[i].rememberKind = remember
-		if schedule.ScheduleGrants(ctx) && ownerStarts(ctx) && p.Tasks[i].Schedule != "" && !p.Tasks[i].Readonly && !s.selfPolicy(ctx, p.Conversation).ConfirmOutbound {
+		if schedule.ScheduleGrants(ctx) && ownerStarts(ctx) && p.Tasks[i].Schedule != "" && !p.Tasks[i].Readonly && !s.selfPolicy(ctx, p.Conversation).ConfirmsOutbound() {
 			p.Tasks[i].grantSchedule = p.Tasks[i].Schedule
 		}
 	}
@@ -425,7 +425,7 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 	}
 	pendingPlacementBatchIdx := 0
 	var createdTodos []Todo
-	initialRoleStages := map[int]assistantwire.RolePipelineStage{}
+	initialRolePipelines := map[int]*assistantwire.RolePipeline{}
 	for i := range p.Tasks {
 		t := &p.Tasks[i]
 		if opts.excluded[i] || t.Skipped {
@@ -563,7 +563,7 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 			}
 			if t.ReuseTodo == "" && saved != nil && len(saved.Stages) > 0 && saved.Stages[0].PersonalAgent == nil {
 				if stage := saved.Stages[0]; rolepipeline.PreserveWritablePlanTask(stage.ReadOnly, readonly) {
-					initialRoleStages[i] = stage
+					initialRolePipelines[i] = saved
 				} else {
 					s.prepareRolePlanStart(ctx, t, stage, rolepipeline.StageMessage(saved, 0, string(s.lang(ctx)), t.Title, t.Prompt))
 				}
@@ -708,9 +708,8 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 				req := *opts.shareDelegation
 				task.shareDelegation = &req
 			}
-			if stage, ok := initialRoleStages[i]; ok {
-				saved, _ := s.loadRolePipeline(ctx, task.TodoID)
-				s.prepareRolePlanStart(ctx, &task, stage, rolepipeline.StageMessage(saved, 0, string(s.lang(ctx)), task.Title, task.Prompt))
+			if saved := initialRolePipelines[i]; saved != nil && len(saved.Stages) > 0 {
+				s.prepareRolePlanStart(ctx, &task, saved.Stages[0], rolepipeline.StageMessage(saved, 0, string(s.lang(ctx)), task.Title, task.Prompt))
 			}
 			s.startPlanTaskAsync(p.ID, p.Conversation, i, task, false, func() { s.releaseTakenTodo(held) })
 		}
@@ -2545,7 +2544,7 @@ func (s *Service) reconcileBeforeManualRetry(ctx context.Context, planID string,
 	var live []proto.Session
 	for _, c := range list {
 		if !liveWorkspaceSession(c) || startfailure.SessionBelongsToOtherTodo(c, cur.ID, linked) ||
-			!sessionMatchesTaskDir(dirKey, c, wsDir) || !startfailure.FreshForDedicatedReconcile(c, since) {
+			!taskapp.SessionInDir(dirKey, c, wsDir) || !startfailure.FreshForDedicatedReconcile(c, since) {
 			continue
 		}
 		if c.SourceKind != proto.SourceRuntime && !c.StartedByPersona {

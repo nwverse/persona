@@ -229,7 +229,7 @@ func Decide(p *assistantwire.RolePipeline, in assistantwire.RolePipelineReceipt,
 		return decision, fmt.Errorf("%w: %s", ErrInvalid, reason)
 	}
 	if in.Kind == assistantwire.RoleReceiptBlocked {
-		attempt.Accepted, attempt.Reason, attempt.NotStarted = false, "blocked", in.NotStarted
+		attempt.Accepted, attempt.Reason, attempt.NotStarted, attempt.StartRefusal = false, "blocked", in.NotStarted, in.StartRefusal
 		p.Attempts = appendAttempt(p.Attempts, attempt)
 		p.State, p.BlockedAt = assistantwire.RolePipelineNeedsUser, now
 		p.UpdatedAt = now
@@ -405,8 +405,7 @@ func PrepareHotSwap(p *assistantwire.RolePipeline, in assistantwire.RolePipeline
 			p.State = stageActiveState(p)
 		}
 		p.ReceiptNudge = nil
-		p.HandedOffToSupervisor, p.HandoffPriorState, p.HandoffNote = false, "", ""
-		p.Supervisor, p.HandoffNotifiedAt = "", time.Time{}
+		endHandoff(p)
 		p.UpdatedAt = now
 	}
 	return idx, from, true, nil

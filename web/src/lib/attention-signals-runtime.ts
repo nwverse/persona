@@ -21,7 +21,7 @@ import {
   type Turn,
 } from "./attention";
 import { stripBase } from "./base";
-import { requestRoute } from "./card-focus";
+import { requestRoute } from "./request-route";
 import { homeKey } from "./folded-rows";
 import { interactionCanAnswer } from "./answer-target";
 import { attentionReason, sessionTitle, activityOf } from "./format";

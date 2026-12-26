@@ -19,7 +19,7 @@ func (h *Host) MatchesShellLineage(ctx context.Context, pane string, line, node 
 	}
 	c := route.Client()
 	shell, fg, err := c.PaneShellProcesses(ctx, route.PaneID())
-	if err != nil || len(fg) != 0 {
+	if err != nil || shell <= 1 || len(fg) != 0 {
 		return false
 	}
 	shell, ok := h.deps.translatePID(c, shell)
@@ -50,6 +50,15 @@ func programUnderShell(line []int, shell, server int, node []int, isProgram func
 	i := slices.Index(line, shell)
 	if shell <= 1 || server <= 1 || i < 1 || i+1 >= len(line) || line[i+1] != server || slices.Contains(node, shell) {
 		return false
+	}
+	// A kernel ancestry walk excludes init and cannot visit a PID twice.
+	// Reject the whole observation if the process tree changed under us.
+	seen := make(map[int]bool, len(line))
+	for _, pid := range line {
+		if pid <= 1 || seen[pid] {
+			return false
+		}
+		seen[pid] = true
 	}
 	return slices.ContainsFunc(line[1:i+1], isProgram)
 }
