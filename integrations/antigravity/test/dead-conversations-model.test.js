@@ -24,6 +24,7 @@ test('a conversation is never called dead while whoever wrote to it last lives, 
     t.mock.timers.reset()
     t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_800_000_000_000 })
     let pids = 0, broken = false
+    const wrong = []
     const agys = new Map(), all = new Map(), trace = []
     const start = () => { agys.set(++pids, { pid: pids, at: Date.now() }); return pids }
     const write = (c, by) => Object.assign(c, { steps: c.steps + 1, writtenAt: Date.now(), by })
@@ -32,17 +33,18 @@ test('a conversation is never called dead while whoever wrote to it last lives, 
     const lookSoon = createDeadConversations({
       suspects: () => [...all.values()].filter((c) => !c.known).map(({ id, waits, steps, writtenAt }) => ({ id, waits, steps, writtenAt })),
       dead: (s) => {
-        assert.ok(!agys.has(all.get(s.id)?.by), `seed ${seed}: ${s.id} was called dead at work\n${trace.join('\n')}`)
+        if (agys.has(all.get(s.id)?.by)) wrong.push(`${s.id} was called dead at work`)
         all.delete(s.id)
         died++
       },
       processes: async () => {
         if (broken) return undefined
         const oldest = [...agys.values()].sort((x, y) => x.at - y.at)[0]
+        await new Promise((ok) => setTimeout(ok, r() * 10_000)) // meanwhile things happen
         return { oldest_agy: oldest ?? null, commands: null }
       },
       lives: (pid) => agys.has(pid) || pid % 7 === 0, // a number may have been given to something else
-      log: (line) => assert.fail(`seed ${seed}: ${line}`),
+      log: (line) => wrong.push(line),
     })
     lookSoon()
     for (let step = 0; step < 60; step++) {
@@ -55,6 +57,7 @@ test('a conversation is never called dead while whoever wrote to it last lives, 
       if (r() < 0.3) lookSoon()
       for (let left = pick([1, 2, 5, 16, 36]); left > 0; left--) { t.mock.timers.tick(2500); await settle() }
     }
+    assert.deepEqual(wrong, [], `seed ${seed}\n${trace.join('\n')}`)
     // Nothing more happens. What is dead by its times is found soon; what is not stays.
     broken = false
     for (const c of all.values()) c.known = false
@@ -87,6 +90,7 @@ test('what a cut turn left is never called gone while it runs, and nobody is war
     if (runs) assert.ok(left === 'running' || left === 'unknown', `${left}: ${world}`)
     if (unsureRuns) assert.ok(left === 'running' && waited.length || left === 'unknown', `${left}: ${world}`)
     if (!running.length) assert.equal(left, waited.length ? 'ended' : undefined, world)
+    if (!runs && !unsureRuns) assert.notEqual(left, 'running', `a service is not a command: ${world}`)
     assert.equal(told, waited.length || unsure.length ? 'unknown' : undefined, world)
     said[left] = (said[left] ?? 0) + 1
   }

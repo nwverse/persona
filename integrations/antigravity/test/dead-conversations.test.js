@@ -113,6 +113,7 @@ test('a command runs when something runs that started with it, and what else run
   assert.equal(commandLeft([at], [at - 3000], [at - 2900]), 'ended', 'nor one that started just before it')
   assert.equal(commandLeft([at], [at - 3000], [at - 2900, at + 100]), 'running')
   assert.equal(commandLeft([at], [at - 3000], [at - 2900, at - 2000]), 'running', 'a service is one process')
+  assert.equal(commandLeft([at], [at + 100], [at + 150]), 'unknown', 'a service that ended at once must not hide the command that started with it')
   assert.equal(commandLeft([Number.NaN], [], [at]), 'unknown')
   assert.equal(commandLeft([at], [], [], [at + 900]), 'unknown', 'what started with it may be it, and does not say so')
   assert.equal(commandLeft([at], [], [], [at - hour]), 'ended')

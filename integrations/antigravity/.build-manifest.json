@@ -15,9 +15,9 @@
       "outSha256": "8d17d75fb9d813e660bbc196d1a5d296ce9e4d0667f9d47d7f961fd9553b339b"
     },
     "src/background.js": {
-      "srcSha256": "66186b1684571acc15c2c1a8d6a52f204bfd9967dd1a1a0a41eba8121ee2e193",
+      "srcSha256": "606d1c6318f3c929063df838727c0e0758f799da80f83dfbbeb3414224b8b3f4",
       "out": "lib/background.js",
-      "outSha256": "32c699a26bd83cdb9a7bcb034df8aa166497d47aa1d77e659d1343cd51cd85bd"
+      "outSha256": "769fec27ed68b7984bacbdce729bcd5cf06677413f092a15d5d4ead0900c948b"
     },
     "src/cold-history.ts": {
       "srcSha256": "55c6e20b7b9460023b0cd50bcfe8de6cd69e88a74e717213606014a5a26e0689",
@@ -25,9 +25,9 @@
       "outSha256": "34274cdd6fbe509510bf64fe826c85692b269043f7586f36c49f27277f4d9e80"
     },
     "src/dead-conversations.ts": {
-      "srcSha256": "2239ad58afe081b7ece1830dfc01b9ec21d8f7f0229ecdecdecc65136dfd4090",
+      "srcSha256": "51bccf5c32ee74c5bdb376ff94e7091c93a13f051c975f5648bed067abb2fef0",
       "out": "lib/dead-conversations.js",
-      "outSha256": "857422548502fcbf9ed0333b0acf03af298614a7ec2fe7d3047e06fadedb201d"
+      "outSha256": "ee8f77c6de53f08dca954327da7b5d74f398696a2283c07409297143e4908126"
     },
     "src/desktop-errors.ts": {
       "srcSha256": "abe5c4e07d913937cd54ed5f2d33b08f469beeba92268ca18b95e76f5b8baa8a",

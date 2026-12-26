@@ -891,17 +891,25 @@ async function lookAtCutTurn(rawId, mark, before) {
   try {
     const still = () => !stopped && readStaleWorking(rawId)?.mark === mark && !hasLiveWork(toPersonaId(rawId));
     if (Number(readCutTurn(rawId)) !== mark || !still()) return;
-    const tasks = backgroundTasks(rawId, exportedTranscriptOf(rawId).steps);
+    const steps = exportedTranscriptOf(rawId).steps, tasks = backgroundTasks(rawId, steps);
     const fresh = !before && settleSubagents(tasks.allSubagents, fileMtimeMs(join(brainDirOf(rawId), STALE_WORKING)));
-    // true: the turn waited for it; false: it was started as a service; undefined: the record does not say which
+    // true: the turn waited for it; false: it did not; undefined: the record does not say, which counts in this turn alone
     const startsOf = foreground => tasks.running.filter(task => task.kind === "shell" && task[nonDaemonShell] === foreground).map(task => Date.parse(task.started_at));
-    const waited = startsOf(true), unsure = startsOf(undefined);
+    const began = Date.parse(steps.findLast(step => step.type === "USER_INPUT")?.created_at);
+    const waited = startsOf(true), unsure = startsOf(undefined).filter(at => !(at < began));
     const settled = () => void (fresh || writePrivate(brainDirOf(rawId), CUT_TURN, "")); // the next companion settles fresh ones
     if (!waited.length && !unsure.length) return settled();
     const commands = (await processes())?.commands; // null: it cannot be told here; undefined: not this time
     const left = cutTurnLeft(waited, unsure, startsOf(false), commands && (commands[rawId.toLowerCase()] ?? []), commands?.[""]);
     if (!still()) return;
-    if (!left) return settled();
+    if (!left) {
+      if (before) { // what may have been its command is gone
+        cutCommands.set(rawId, void 0);
+        if (promptFailures.get(rawId)?.cut) promptFailures.delete(rawId);
+        rt.sessionsChanged(0);
+      }
+      return settled();
+    }
     if (left !== before) {
       cutCommands.set(rawId, left);
       if ((promptFailures.get(rawId) ?? { cut: true }).cut) promptFailures.set(rawId, { cut: true, input: inputKey(rawId), fields: {

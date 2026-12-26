@@ -1212,8 +1212,9 @@ for (const [name, kept] of Object.entries({
     await until('it says that a command may still run', () => fx.row()?.turn_error === cutCommandText.unknown, SLOW)
     assert.notEqual(fx.row().status, 'working')
     running = commandsOf()
-    await fx.restart(opts)
+    await until('the words go with the command', () => fx.row()?.turn_error === undefined, SLOW)
     await until('nothing is left to look after', () => readFileSync(join(fx.brainDir, CUT_TURN), 'utf8').trim() === '', SLOW)
+    await fx.restart(opts)
     assert.equal(fx.row()?.turn_error, undefined)
   })
 }
@@ -1228,6 +1229,19 @@ for (const [name, setup] of Object.entries({
   'what runs is a service': async (t) => {
     const fx = await setupSession(t, { triggerStale: 'none', summaryStatus: 'CASCADE_RUN_STATUS_IDLE' })
     startsBackgroundCommand(fx, { IsDaemon: true })
+    writeFileSync(join(fx.brainDir, STALE_WORKING), 'p:999991:999992\n')
+    return fx
+  },
+  'what runs is of another tool': async (t) => {
+    const fx = await setupSession(t, { triggerStale: 'none', summaryStatus: 'CASCADE_RUN_STATUS_IDLE' })
+    startsBackgroundCommand(fx, {}, ([input, calls, started]) => [input, { ...calls, tool_calls: [{ name: 'example_tool', args: {} }] }, started])
+    writeFileSync(join(fx.brainDir, STALE_WORKING), 'p:999991:999992\n')
+    return fx
+  },
+  'what the record does not place is of an earlier turn': async (t) => {
+    const fx = await setupSession(t, { triggerStale: 'none', summaryStatus: 'CASCADE_RUN_STATUS_IDLE' })
+    startsBackgroundCommand(fx, {}, (steps) => steps.filter((step) => step.type !== 'PLANNER_RESPONSE'))
+    appendFileSync(join(fx.brainDir, '.system_generated/logs/transcript_full.jsonl'), JSON.stringify({ step_index: 7, type: 'USER_INPUT', status: 'DONE', created_at: new Date(Date.now() + 50).toISOString(), content: 'Something else' }) + '\n')
     writeFileSync(join(fx.brainDir, STALE_WORKING), 'p:999991:999992\n')
     return fx
   },

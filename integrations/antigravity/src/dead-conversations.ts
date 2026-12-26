@@ -80,12 +80,15 @@ export function commandLeft(tasks: number[], services: number[], running: number
   if (!running) return "unknown";
   const far = (at: number | undefined, starts: number[]) => Math.min(...starts.map(start => Math.abs(at! - start)));
   const others = [...running];
+  let doubt = false; // a service that ended at once leaves what started with it, which may be the command
   for (const service of services) {
     others.sort((a, b) => far(a, [service]) - far(b, [service]));
-    if (far(others[0], [service]) < Math.min(START_MS, far(others[0], tasks))) others.shift();
+    if (far(others[0], [service]) >= Math.min(START_MS, far(others[0], tasks))) continue;
+    const own = others.shift()!;
+    doubt ||= tasks.some(at => own >= at && own < at + START_MS);
   }
   const near = (at: number) => far(at, tasks) < START_MS;
-  return others.some(near) ? "running" : others.length || hidden.some(near) ? "unknown" : "ended";
+  return others.some(near) ? "running" : doubt || others.length || hidden.some(near) ? "unknown" : "ended";
 }
 
 /**
