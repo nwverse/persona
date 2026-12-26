@@ -225,14 +225,86 @@ func TestMergeRequestStatus(t *testing.T) {
 	}
 }
 
+// The instance in the settings, on its own port and under a path. Its token goes there and nowhere else, and an address
+// is read before there is a token.
+func TestSelfManagedInstance(t *testing.T) {
+	const base = "https://git.example.test:8443/code"
+	a, asked := gitlabAt(t, base, testToken, map[string]string{
+		"/projects/group%2Fsub%2Fapp":                  `{"id": 17, "path_with_namespace": "group/sub/app"}`,
+		"/projects/group%2Fsub%2Fapp/merge_requests/7": `{"iid": 7, "title": "Fix the build", "state": "opened", "draft": true}`,
+	})
+	const canonical = base + "/group/sub/app"
+	for url, clone := range map[string]string{canonical: "", "https://GIT.example.test:8443/Code/group/sub/app/-/merge_requests/7": "",
+		"ssh://git@git.example.test:2222/group/sub/app.git": "ssh://git@git.example.test:2222/group/sub/app.git",
+		"git@git.example.test:group/sub/app.git":            "git@git.example.test:group/sub/app.git"} {
+		got, code := repo[wire.RepoParseResult](t, a, "parse", map[string]any{"url": url})
+		if code != "" || got.InstanceURL != "https://git.example.test:8443" || got.Path != "code/group/sub/app" || got.CanonicalURL != canonical || got.CloneURL != clone {
+			t.Errorf("%s: %+v %q", url, got, code)
+		}
+	}
+	for _, url := range []string{"https://git.example.test/code/group/app", "https://git.example.test:9443/code/group/app", "https://git.example.test:8443/group/app",
+		"https://git.example.test:8443/code/group", "https://other.example.test:8443/code/group/app"} {
+		if got, code := repo[wire.RepoParseResult](t, a, "parse", map[string]any{"url": url}); code != "refused" {
+			t.Errorf("%s: %+v %q", url, got, code)
+		}
+	}
+	if _, code := repo[wire.Empty](t, a, "check", map[string]any{"canonical_url": canonical}); code != "" {
+		t.Errorf("check: %q", code)
+	}
+	if got, code := repo[wire.RepoPRStatusResult](t, a, "pr_status", map[string]any{"canonical_url": canonical + "/-/merge_requests/7"}); code != "" ||
+		got.State != "open" || got.Readiness != "draft" {
+		t.Errorf("status: %+v %q", got, code)
+	}
+	sent := len(*asked)
+	for method, url := range map[string]string{"check": "https://gitlab.com/group/app", "describe": "https://gitlab.com/group/app/-/issues/3",
+		"pr_status": "https://gitlab.com/group/app/-/merge_requests/7"} {
+		if _, err := program(a).Namespaces[ext.RepositoryNamespace](t.Context(), method,
+			json.RawMessage(`{"contribution": "gitlab", "canonical_url": "`+url+`"}`)); err == nil || err.(*ext.Error).Code != "refused" {
+			t.Errorf("%s on gitlab.com with this instance's token: %v", method, err)
+		}
+	}
+	if len(*asked) != sent {
+		t.Errorf("the token went elsewhere: %v", (*asked)[sent:])
+	}
+	for _, url := range *asked {
+		if !strings.HasPrefix(url, base+"/api/v4/") {
+			t.Errorf("asked %s", url)
+		}
+	}
+	unsigned, _ := gitlabAt(t, base, "", nil)
+	if got, code := repo[wire.RepoParseResult](t, unsigned, "parse", map[string]any{"url": canonical}); code != "" || got.CanonicalURL != canonical {
+		t.Errorf("without a token: %+v %q", got, code)
+	}
+	local, _ := gitlabAt(t, "http://127.0.0.1:8080", testToken, nil)
+	if _, code := repo[wire.RepoParseResult](t, local, "parse", map[string]any{"url": "https://127.0.0.1:8080/group/app"}); code != "refused" {
+		t.Errorf("an instance on this machine is no source: %q", code)
+	}
+}
+
 func TestRepositoryDeclaration(t *testing.T) {
 	var m wire.Manifest
 	if err := json.Unmarshal(manifest, &m); err != nil {
 		t.Fatal(err)
 	}
 	items := m.Contributes.RepositoryProviders
-	if len(items) != 1 || items[0].ID != repositoryID || !slices.Equal(items[0].Hosts, []string{"gitlab.com", "altssh.gitlab.com"}) ||
+	if len(items) != 1 || items[0].ID != repositoryID || !slices.Equal(items[0].Hosts, []string{"gitlab.com", "altssh.gitlab.com", "config:instance_url"}) ||
 		!slices.Equal(items[0].Capabilities, []string{"pr_status"}) {
 		t.Fatalf("%+v", items)
+	}
+}
+
+// Started without a token, the extension still reads addresses on the instance in its settings.
+func TestInstanceIsKnownBeforeTheToken(t *testing.T) {
+	a := newApp()
+	if _, err := a.init(t.Context(), &ext.Init{InitializeParams: wire.InitializeParams{
+		Config: json.RawMessage(`{"instance_url": "https://git.example.test"}`)}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	const canonical = "https://git.example.test/group/app"
+	if got, code := repo[wire.RepoParseResult](t, a, "parse", map[string]any{"url": canonical}); code != "" || got.CanonicalURL != canonical {
+		t.Errorf("%+v %q", got, code)
+	}
+	if _, code := repo[wire.Empty](t, a, "check", map[string]any{"canonical_url": canonical}); code != "not_signed_in" || a.status()["state"] != "not_configured" {
+		t.Errorf("%q %v", code, a.status())
 	}
 }

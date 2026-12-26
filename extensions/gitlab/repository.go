@@ -15,7 +15,7 @@ import (
 )
 
 // GitLab as a source of repositories (the repository_providers extension point): Persona asks about addresses,
-// projects and links on gitlab.com. Addresses are read from their text alone, the way Persona's built-in GitLab rules
+// projects and links on gitlab.com and on the instance in the settings. Addresses are read from their text alone, the way Persona's built-in GitLab rules
 // read them, so that one project has one identity whoever reads it. Only repo.check, repo.describe and repo.pr_status
 // ask GitLab, and only the instance the token was given for.
 

@@ -21,9 +21,11 @@ The token arrives through the encrypted extension-secret flow and is sent only i
 
 ## Repositories
 
-The extension is also a [repository source](../../docs/extensions/repository-providers.md) for `gitlab.com`. It reads project, clone and ssh addresses in any subgroup, checks that your account can see a project (private ones included), and reads the titles of issues and merge requests. For a merge request it also reads the state, whether it is a draft, and when it was merged.
+The extension is also a [repository source](../../docs/extensions/repository-providers.md) for `gitlab.com` and for the instance in its settings. It reads project, clone and ssh addresses in any subgroup, checks that your account can see a project (private ones included), and reads the titles of issues and merge requests. For a merge request it also reads the state, whether it is a draft, and when it was merged.
 
 - Reading an address or a link asks GitLab nothing. Checks, titles and states use your token, with `GET` only and only on the instance the token is for.
+- A self-managed instance needs an `https` address with a host name; an IP address or an instance on this machine is not a source. Persona refuses an address on a host another source has. Once claimed, addresses there are read by this extension unless you pick the built-in GitLab for one.
+- Set the instance URL before the token. Changing the address later deletes the saved token and switches the extension off: enter a token for the new address, check the permissions and switch it on again.
 - Persona still reads `gitlab.com` addresses with its built-in rules. A token saved for the built-in GitLab connection is not copied: enter one in this extension's settings.
 
 ## Server version
