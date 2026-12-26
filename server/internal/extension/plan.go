@@ -46,6 +46,18 @@ func (r *Registry) beginOperation() (func(), error) {
 	return sync.OnceFunc(r.operationMu.Unlock), nil
 }
 
+// WithOperationFence runs fn while holding the registry's operation fence (the same lock that serializes
+// installs, upgrades, rollbacks, uninstalls, and record updates). Callers must not invoke Registry mutators
+// from inside fn.
+func (r *Registry) WithOperationFence(fn func() error) error {
+	unlock, err := r.beginOperation()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return fn()
+}
+
 // PlanError identifies the failure boundary without claiming that a committed program's external effects can roll back.
 type PlanError struct {
 	Stage string
