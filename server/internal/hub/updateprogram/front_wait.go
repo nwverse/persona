@@ -66,6 +66,9 @@ func (w *FrontWait) WatchSlot(slot idleSlot, idle, release func() error) {
 // Handover runs an update's switch, which asks the slot's checks. refusal is the check's own answer, which names the
 // computer, when the switch was refused for that; the edge passes it on as text only.
 func (w *FrontWait) Handover(switchTo func() error) (refusal, err error) {
+	if w == nil {
+		return nil, switchTo()
+	}
 	w.trying()
 	if err = switchTo(); err == nil {
 		return nil, nil

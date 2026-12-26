@@ -81,6 +81,11 @@ func TestHubOnlySlotKeepsRemoteAgentsIndependent(t *testing.T) {
 	if len(h.updateBusy()) != 0 {
 		t.Fatal("resident node should survive transport reconnect")
 	}
+	h.slot = nil
+	if len(h.updateBusy()) != 1 {
+		t.Fatal("without the edge a restart interrupts the resident node's assistant")
+	}
+	h.slot = &hubedge.Slot{}
 	m.info.NodeUpdate = false
 	setSessions(m, proto.Session{SessionID: "long-task", Status: proto.StatusWorking, Host: proto.EngineHerdr})
 	h.cfg.AutoUpdateNodes = true
