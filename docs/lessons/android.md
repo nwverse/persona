@@ -1,5 +1,12 @@
 # Lessons: Android
 
+## A task read receipt can change without changing activity (#42022)
+
+Overview reads the narrow task list. A seen mark on the detail alone left completions in Unread after a refresh.
+Read `seen_at` even when `updated_at` is unchanged. If a previously known mark disappears from the summary, an
+older manager may have omitted it. Use the bounded detail read to distinguish that case from an explicit undo.
+Check both directions with the same completion time, then finish the task again after the mark.
+
 ## A pane that fits has no priority on a smaller screen (#32644)
 
 The Tasks workspace saved both fold flags as false on first use and after reopening a conversation. Those flags
