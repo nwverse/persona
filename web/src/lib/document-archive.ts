@@ -29,6 +29,7 @@ export async function readDocumentZip(data: ArrayBuffer, signal: AbortSignal, li
   const result = new JSZip();
   const header = new DataView(data);
   let remaining = limits.totalBytes;
+  let refundable = limits.totalBytes;
   const byName = new Map(entries.map(entry => [entry.name, entry]));
   const loaded = new Map<string, Promise<Uint8Array>>();
   async function unpack(entry: ZipEntry) {
@@ -47,7 +48,10 @@ export async function readDocumentZip(data: ArrayBuffer, signal: AbortSignal, li
       if (!payload || payload.length !== entry.size) throw new DocumentPreviewLimit();
       return payload;
     } catch (error) {
-      remaining += entry.size;
+      if (entry.size <= refundable) {
+        refundable -= entry.size;
+        remaining += entry.size;
+      }
       throw error;
     }
   }
