@@ -3,7 +3,7 @@
 
 // OSC, DCS, SOS, PM and APC (a title, a link and other payloads), each to its end or the end of the line.
 // eslint-disable-next-line no-control-regex
-const PAYLOADS = /(\x1b[\]PX^_]|[\x90\x98\x9d-\x9f]).*?(\x07|\x1b\\|\x9c|$)/gm;
+const PAYLOADS = /(\x1b[\]PX^_]|[\x90\x98\x9d-\x9f])[^\n]*?(\x07|\x1b\\|\x9c|(?![^\n]))/g;
 // CSI (colours, the cursor), also one that is cut off; any other sequence; and the control characters but LF and TAB.
 // eslint-disable-next-line no-control-regex
 const REST = /(\x1b\[|\x9b)[0-?]*[ -/]*[@-~]?|\x1b[ -/]*[0-~]|[\0-\x08\v-\x1f\x7f-\x9f]/g;

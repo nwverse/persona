@@ -156,8 +156,8 @@ describe("plainAnsi", () => {
 
   it("does so for sequences in any order", () => {
     let seed = 42683;
-    const pick = <T,>(list: readonly T[]): T => list[(seed = (seed * 1103515245 + 12345) % 2147483648) % list.length];
-    const words = ["ok", " ", "[32m", "]0;", "进度 😀", "a;b", "\\", "100%", "~"];
+    const pick = <T,>(list: readonly T[]): T => list[((seed = Math.imul(seed ^ (seed >>> 15), 0x2c1b3c6d) + 0x9e3779b9 | 0) >>> 8) % list.length];
+    const words = ["ok", " ", "\u2028", "[32m", "]0;", "进度 😀", "a;b", "\\", "100%", "~"];
     for (let i = 0; i < 4000; i++) {
       const text = E + "[1m" + Array.from({ length: 1 + (i % 9) }, () => pick([() => pick(words), () => pick(others), () => pick(payloads) + pick(ends.slice(0, 4))])()).join("");
       expect(plainAnsi(text), JSON.stringify(text)).toBe(drawn(text));
