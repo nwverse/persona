@@ -170,7 +170,7 @@ struct AssistantTopBar: View {
 
     @ViewBuilder private var directionHandoffShortcut: some View {
         #if os(iOS)
-        if showsDirectionHandoffShortcut {
+        if headerVisibility(.directionHandoff) == .pinned, model.canPresentHandoff(key) {
             ShellCircleButton(symbol: Theme.Icon.directions, label: String(localized: "Hand Off Direction"),
                               id: "assistant-direction-handoff", action: presentDirectionHandoff)
         }

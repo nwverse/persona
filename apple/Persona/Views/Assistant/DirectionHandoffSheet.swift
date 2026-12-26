@@ -8,6 +8,7 @@ extension AppModel {
     /// conversation. An inferred default from a disconnected hub is insufficient.
     func handoffScope(for key: SessionKey) -> DirectionHandoffScope? {
         guard let api, api.group == key.group, !isDemo,
+              let placement = hub?.headerShellPlacements.headerVisibility(.directionHandoff), placement != .hidden,
               let state = assistantConfig, inboxViewerRole == "full",
               assistantManagerOffline == nil else { return nil }
         let scope = DirectionHandoffScope(source: key, manager: assistantManagerID,
@@ -56,7 +57,7 @@ struct DirectionHandoffSheet: View {
 
     var body: some View {
         NavigationStack {
-            List {
+            List(selection: selection) {
                 if !current {
                     unavailable
                 } else {
@@ -76,11 +77,28 @@ struct DirectionHandoffSheet: View {
             .navigationTitle("Hand Off Direction")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                if !flow.isBusy { SheetClose { dismissSheet() } }
+                SheetClose(disabled: flow.isBusy) { dismissSheet() }
+                if sourceAvailable, flow.phase == .editing {
+                    SheetConfirm(id: "direction-handoff-review", name: String(localized: "Review handoff"),
+                                 disabled: !flow.canReview, action: flow.review)
+                }
+            }
+            .task(id: flow.draft.destination) {
+                guard flow.draft.destination == .existing, flow.phase == .editing else { return }
+                await loadDestinations()
             }
             .interactiveDismissDisabled(flow.isBusy)
             .accessibilityIdentifier("direction-handoff-sheet")
         }
+    }
+
+    /// Selection edits the form only. Changing a row never submits a handoff.
+    private var selection: Binding<SessionKey?> {
+        Binding(get: { flow.draft.target?.key }, set: { key in
+            guard sourceAvailable, flow.phase == .editing, flow.draft.destination == .existing,
+                  let key, let choice = flow.visibleDestinations.first(where: { $0.key == key }) else { return }
+            flow.draft.target = choice
+        })
     }
 
     @ViewBuilder private var content: some View {
@@ -110,7 +128,6 @@ struct DirectionHandoffSheet: View {
             Section {
                 Text("This chat no longer leads the direction. Open Directions to see where the work continued.")
                     .themedRow()
-                Button("Done") { dismissSheet() }.themedRow()
             }
         case .unavailable:
             unavailable
@@ -119,11 +136,10 @@ struct DirectionHandoffSheet: View {
 
     @ViewBuilder private var editor: some View {
         Section {
-            Picker("Continue in", selection: $flow.draft.destination) {
-                Text("New chat [Direction Handoff]").tag(DirectionHandoffFlow.Draft.Destination.fresh)
-                Text("Existing chat [Direction Handoff]").tag(DirectionHandoffFlow.Draft.Destination.existing)
-            }
-            .pickerStyle(.segmented)
+            SegmentedChoice(String(localized: "Continue in"), [
+                (.fresh, String(localized: "New chat [Direction Handoff]")),
+                (.existing, String(localized: "Existing chat [Direction Handoff]"))
+            ], selection: $flow.draft.destination)
             .themedRow()
             .accessibilityIdentifier("direction-handoff-destination")
             if flow.draft.destination == .fresh {
@@ -134,18 +150,6 @@ struct DirectionHandoffSheet: View {
                 if !flow.draft.canConfirm {
                     Text("Shorten the first message to continue.").foregroundStyle(.secondary).themedRow()
                 }
-            } else {
-                NavigationLink {
-                    DirectionHandoffPicker(flow: flow)
-                } label: {
-                    if let selected = flow.draft.target {
-                        Label { choiceName(selected) } icon: { ThemedIcon(Theme.Icon.conversation) }
-                    } else {
-                        Label("Choose a conversation", systemImage: Theme.Icon.conversation)
-                    }
-                }
-                .themedRow()
-                .accessibilityIdentifier("direction-handoff-choose")
             }
         } header: { Text("Continue in") } footer: {
             if flow.draft.destination == .fresh {
@@ -156,12 +160,12 @@ struct DirectionHandoffSheet: View {
         }
 
         Section {
-            Toggle("Carry over recent context", isOn: $flow.draft.carryContext)
+            SettingsSwitchRow(title: String(localized: "Carry over recent context"), symbol: Theme.Icon.recent,
+                              titleLines: 2, accessibilityID: "direction-handoff-carry", isOn: $flow.draft.carryContext)
                 .themedRow()
-                .accessibilityIdentifier("direction-handoff-carry")
-            Toggle("Archive the original chat", isOn: $flow.draft.archiveSource)
+            SettingsSwitchRow(title: String(localized: "Archive the original chat"), symbol: Theme.Icon.archive,
+                              titleLines: 2, accessibilityID: "direction-handoff-archive", isOn: $flow.draft.archiveSource)
                 .themedRow()
-                .accessibilityIdentifier("direction-handoff-archive")
         } header: { Text("What moves") } footer: {
             VStack(alignment: .leading, spacing: Theme.Space.s) {
                 if flow.draft.carryContext {
@@ -178,11 +182,13 @@ struct DirectionHandoffSheet: View {
         }
 
         failure
-        Section {
-            Button("Review handoff") { flow.review() }
-                .disabled(!flow.canReview)
-                .themedRow()
-                .accessibilityIdentifier("direction-handoff-review")
+        if flow.draft.destination == .existing {
+            Section {
+                TextField("Search conversations", text: $flow.query)
+                    .themedRow()
+                    .accessibilityIdentifier("direction-handoff-query")
+                destinations
+            } header: { Text("Choose a conversation") }
         }
     }
 
@@ -212,10 +218,10 @@ struct DirectionHandoffSheet: View {
             } header: { Text("First message") }
         }
         Section {
-            Button("Hand off now") { submit() }
+            Button("Hand off now", role: .destructive, action: confirm)
                 .themedRow()
                 .accessibilityIdentifier("direction-handoff-confirm")
-            Button("Back to choices") { flow.edit() }
+            Button("Back to choices", role: .cancel) { flow.edit() }
                 .themedRow()
                 .accessibilityIdentifier("direction-handoff-edit")
         }
@@ -239,35 +245,42 @@ struct DirectionHandoffSheet: View {
             }
         }
         failure
-        Section {
-            if let target = flow.confirmedTarget {
-                Button("Open the new lead chat") {
+        if let target = flow.confirmedTarget {
+            Section {
+                Label("Open the new lead chat", systemImage: Theme.Icon.conversation)
+                    .themedRow()
+            }
+            .toolbar {
+                SheetConfirm(id: "direction-handoff-open", name: String(localized: "Open the new lead chat")) {
                     guard current, flow.confirmedTarget == target else { return }
                     dismiss()
                     model.openAssistantConversation(target, manager: flow.scope.owner)
                 }
-                .themedRow()
-                .accessibilityIdentifier("direction-handoff-open")
-            } else {
-                checkButton
             }
-        } footer: {
-            if flow.confirmedTarget == nil {
+        } else {
+            Section { checkButton } footer: {
                 Text("The handoff is saved. Refreshing only looks for the new conversation.")
             }
         }
     }
 
     private var checkButton: some View {
-        Button("Check handoff status") {
-            guard current, let api = model.api else { return }
-            Task {
+        Button("Check handoff status", action: retry)
+            .themedRow()
+            .accessibilityIdentifier("direction-handoff-check")
+    }
+
+    /// Retry only a read. Once a write has started the UI has no resend button.
+    private func retry() {
+        guard current, let api = model.api else { return }
+        Task {
+            if flow.phase == .editing {
+                await loadDestinations()
+            } else {
                 await flow.check(api: api) { current }
                 if current { await model.refreshAssistant() }
             }
         }
-        .themedRow()
-        .accessibilityIdentifier("direction-handoff-check")
     }
 
     @ViewBuilder private var failure: some View {
@@ -280,11 +293,10 @@ struct DirectionHandoffSheet: View {
         Section {
             Text((current ? flow.failure ?? .unavailable : .changedAssistant).message)
                 .themedRow()
-            Button("Close") { dismissSheet() }.themedRow()
         }
     }
 
-    private func submit() {
+    private func confirm() {
         guard sourceAvailable, let api = model.api else { return }
         Task {
             await flow.submit(api: api) { sourceAvailable }
@@ -302,60 +314,28 @@ struct DirectionHandoffSheet: View {
         }
         dismiss()
     }
-}
-
-private struct DirectionHandoffPicker: View {
-    @Environment(AppModel.self) private var model
-    @Environment(\.dismiss) private var dismiss
-    @Bindable var flow: DirectionHandoffFlow
-
-    private var current: Bool {
-        model.handoffScope(for: flow.scope.source) == flow.scope && model.canPresentHandoff(flow.scope.source)
-    }
-
-    var body: some View {
-        List {
-            if current {
-                destinations
-            } else {
-                Text("The active assistant changed. Reopen the direction to continue.").themedRow()
-            }
-        }
-        .themedGroupedPage()
-        .navigationTitle("Choose a conversation")
-        .navigationBarTitleDisplayMode(.inline)
-        .searchable(text: $flow.query, prompt: "Search conversations")
-        .task { await reload() }
-    }
 
     @ViewBuilder private var destinations: some View {
         switch flow.destinations {
         case .idle, .loading:
             ProgressView("Loading conversations…").themedRow()
         case .failed:
-            Section {
-                Text("Conversations couldn’t be loaded.").themedRow()
-                Button("Try Again") { Task { await reload() } }.themedRow()
-            }
+            Text("Conversations couldn’t be loaded.").themedRow()
+            Button("Try Again", action: retry).themedRow()
         case .loaded:
             let rows = flow.visibleDestinations
             if rows.isEmpty {
                 Text("No matching conversations").foregroundStyle(.secondary).themedRow()
             } else {
                 ForEach(rows) { choice in
-                    Button {
-                        guard current else { return }
-                        flow.draft.target = choice
-                        dismiss()
-                    } label: {
-                        HStack(spacing: Theme.Space.s) {
-                            choiceName(choice).foregroundStyle(.primary)
-                            Spacer()
-                            if choice == flow.draft.target {
-                                ThemedIcon(Theme.Icon.done).foregroundStyle(Theme.accent)
-                            }
+                    HStack(spacing: Theme.Space.s) {
+                        choiceName(choice).foregroundStyle(.primary)
+                        Spacer()
+                        if choice == flow.draft.target {
+                            ThemedIcon(Theme.Icon.done).foregroundStyle(Theme.accent)
                         }
                     }
+                    .tag(choice.key)
                     .themedRow()
                     .accessibilityAddTraits(choice == flow.draft.target ? .isSelected : [])
                 }
@@ -363,9 +343,9 @@ private struct DirectionHandoffPicker: View {
         }
     }
 
-    private func reload() async {
-        guard current, let api = model.api else { return }
-        await flow.loadDestinations(api: api) { current }
+    private func loadDestinations() async {
+        guard sourceAvailable, let api = model.api else { return }
+        await flow.loadDestinations(api: api) { sourceAvailable }
     }
 }
 
