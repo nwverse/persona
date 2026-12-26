@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/hub/clientop"
+	"github.com/nwverse/persona/server/internal/hub/fastsend"
 	"github.com/nwverse/persona/server/internal/hub/hubttft"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
@@ -84,13 +85,23 @@ func (h *Hub) withClientOp(kind string, next http.HandlerFunc) http.HandlerFunc 
 		var timing *hubttft.Timing
 		timing, r = hubttft.Admitted(r, h.logger, kind == "message", id, started)
 		caller := principalOf(r.Context()).ID
-		op, claimed, err := h.store.BeginClientOp(r.Context(), db.ClientOp{
+		opCtx := opDBCtx(r.Context(), kind)
+		promoteAdmit, doneAdmit := h.clientOps.active.EnterAdmit(id)
+		op, claimed, err := h.store.BeginClientOp(opCtx, db.ClientOp{
 			ID: id, DeviceID: caller, Kind: kind, Target: target, Digest: digest,
 		})
 		timing.Mark("admission_done", err == nil && op != nil)
 		if err != nil || op == nil {
+			doneAdmit()
 			writeErr(w, http.StatusServiceUnavailable, errors.New("operation receipt unavailable"))
 			return
+		}
+		var releaseExec func()
+		if claimed {
+			releaseExec = promoteAdmit()
+			defer releaseExec()
+		} else {
+			doneAdmit()
 		}
 		// Before manager binding, only the client's query entered the digest. Replay these receipts locally.
 		if !claimed && kind == "assistant_start" && op.DeviceID == caller && op.Digest != digest {
@@ -108,11 +119,19 @@ func (h *Hub) withClientOp(kind string, next http.HandlerFunc) http.HandlerFunc 
 		}
 		var original *clientOpResult
 		if !claimed && !h.rerunClientOp(op) && !h.reopenMessageOp(op) {
-			original = h.reopenAssistantStart(r, op)
-			if original == nil {
-				h.waitClientOp(w, r, op)
+			if answered, taken := h.recoverOrphanMessageOp(opCtx, w, op); answered {
 				return
+			} else if !taken {
+				original = h.reopenAssistantStart(r, op)
+				if original == nil {
+					h.waitClientOp(w, r, op)
+					return
+				}
 			}
+		}
+		if releaseExec == nil {
+			releaseExec = h.clientOps.active.BeginExec(id)
+			defer releaseExec()
 		}
 		h.executeClientOp(w, r, kind, id, next, original)
 	}
@@ -165,43 +184,10 @@ type clientOpForgetter interface {
 }
 
 // Forget only safe retries. Keep uncertain starts bound and message refusals available until the next POST.
-func clientOpRetry(kind string, body []byte) bool {
-	var res struct {
-		Code      string `json:"code"`
-		Delivered string `json:"delivered"`
-		Retryable bool   `json:"retryable"`
-	}
-	_ = json.Unmarshal(body, &res)
-	offline, inDoubt := res.Code == assistantwire.CodeAssistantOffline, res.Code == assistantwire.CodeAssistantInDoubt
-	gotNothing := res.Delivered == "none" && res.Retryable
-	switch kind {
-	case todoAnswerOp, todoCreateOp:
-		return offline || res.Code == assistantwire.CodeTaskContractsUnavailable
-	case "choose", "message", meetingJustMeOp, meetingFollowupOp, todoRouteOp:
-		return offline
-	case "modes":
-		return offline || gotNothing
-	case "assistant_start":
-		return gotNothing && !inDoubt
-	case "clarify", "inbox_handoff":
-		return offline || inDoubt || gotNothing
-	case "inbox_reply":
-		return offline || inDoubt
-	}
-	return false
-}
-
-// Match messageSendState: explicit none and legacy bodies without unknown/yes may retry; unknown stays ambiguous.
-func messageTypedNothing(status int, body []byte) bool {
-	if status >= 200 && status < 300 {
-		return false
-	}
-	var reply struct {
-		Delivered string `json:"delivered"`
-	}
-	_ = json.Unmarshal(body, &reply)
-	return reply.Delivered != sendUnknown && reply.Delivered != "yes"
-}
+var (
+	clientOpRetry       = clientop.Retry
+	messageTypedNothing = clientop.MessageTypedNothing
+)
 
 type assistantStartOpIDKey struct{}
 
@@ -236,10 +222,44 @@ func (h *Hub) reopenClientOp(op *db.ClientOp) bool {
 	if !ok {
 		return false
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(opDBCtx(context.Background(), op.Kind), 5*time.Second)
 	defer cancel()
 	taken, err := re.ReopenClientOp(ctx, op.ID, op.State)
 	return err == nil && taken
+}
+
+type clientOpOrphanClaimer interface {
+	ClaimOrphanClientOp(ctx context.Context, id string, expectedUpdatedAt time.Time) (bool, error)
+}
+
+func opDBCtx(ctx context.Context, kind string) context.Context {
+	if kind == "message" {
+		return db.Send(ctx)
+	}
+	return ctx
+}
+
+func (h *Hub) recoverOrphanMessageOp(ctx context.Context, w http.ResponseWriter, op *db.ClientOp) (answered, taken bool) {
+	if op.Kind != "message" || op.State != "pending" || h.clientOps.active.HasActive(op.ID) {
+		return false, false
+	}
+	if h.fastSends != nil {
+		if exists, err := h.fastSends.Has(ctx, op.ID); err == nil && exists {
+			saved := clientOpResult{Status: http.StatusOK, Body: fastsend.AcceptedBody, ContentType: "application/json; charset=utf-8"}
+			raw, _ := json.Marshal(saved)
+			fctx, cancel := context.WithTimeout(db.Send(context.Background()), 5*time.Second)
+			_ = h.store.FinishClientOp(fctx, op.ID, "done", raw)
+			cancel()
+			writeClientOpResultForKind(w, op.Kind, saved)
+			return true, false
+		}
+	}
+	claimer, ok := h.store.(clientOpOrphanClaimer)
+	if !ok {
+		return false, false
+	}
+	claimed, err := claimer.ClaimOrphanClientOp(ctx, op.ID, op.UpdatedAt)
+	return false, err == nil && claimed
 }
 
 func clientOpRetryFor(kind string, capture *clientOpWriter) bool {
@@ -259,7 +279,7 @@ func (h *Hub) executeClientOp(w http.ResponseWriter, r *http.Request, kind, id s
 	finished := false
 	persist := func() error {
 		// A disconnected caller must not prevent the operation's outcome from being recorded.
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(opDBCtx(context.Background(), kind), 5*time.Second)
 		defer cancel()
 		return h.store.FinishClientOp(ctx, id, state, result)
 	}
@@ -288,7 +308,7 @@ func (h *Hub) executeClientOp(w http.ResponseWriter, r *http.Request, kind, id s
 	result, _ = json.Marshal(saved)
 	var err error
 	if f, ok := h.store.(clientOpForgetter); ok && forget {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(opDBCtx(context.Background(), kind), 5*time.Second)
 		err = f.ForgetClientOp(ctx, id)
 		cancel()
 		if err != nil { // kept, then: the stored answer comes back
@@ -369,7 +389,7 @@ func (h *Hub) waitClientOp(w http.ResponseWriter, r *http.Request, op *db.Client
 			writeErrorBody(w, http.StatusAccepted, map[string]any{"state": "pending"})
 			return
 		case <-ticker.C:
-			fresh, err := h.store.ClientOp(ctx, op.ID)
+			fresh, err := h.store.ClientOp(opDBCtx(ctx, op.Kind), op.ID)
 			if ctx.Err() != nil {
 				writeErrorBody(w, http.StatusAccepted, map[string]any{"state": "pending"})
 				return
@@ -422,6 +442,7 @@ type clientOpsWake struct {
 	mu       sync.Mutex
 	wake     chan struct{}
 	deferred bool
+	active   fastsend.ActiveOps
 }
 
 func (c *clientOpsWake) channel() chan struct{} {

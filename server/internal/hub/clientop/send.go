@@ -1,13 +1,21 @@
 package clientop
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // KeepableConflictCode reports whether a 409 send refusal should be handed to assistant.keep_undelivered so the
@@ -132,3 +140,210 @@ func ensureDeliveredUnknown(body []byte) []byte {
 	}
 	return []byte(`{"code":"delivery_unknown","delivered":"unknown","error":"delivery outcome unknown"}` + "\n")
 }
+
+// WithoutControls drops control characters that act on a terminal rather than being read: line breaks and tabs stay.
+func WithoutControls(s string) string {
+	return strings.Map(func(c rune) rune {
+		if unicode.IsControl(c) && c != '\n' && c != '\t' {
+			return -1
+		}
+		return c
+	}, s)
+}
+
+var reservedSendFields = []string{
+	"creation_id",
+	"incarnation",
+	"caller",
+	"submission",
+	"share_authority",
+	"skill_owner",
+	"owner_subject",
+	"owner_approval_handled",
+	"launcher_note",
+	"todo_creation_id",
+	"share_mode",
+	"share_delegation",
+	"relay_from",
+	"relay_from_machine", "relay_from_runtime", "clear_content_taint", "content_taint",
+	"relay_from_session",
+}
+
+// StripReservedSendFields removes internal hub/manager/share metadata fields case-insensitively so
+// neither HTTP callers nor direct internal callers can spoof them into downstream Go struct unmarshals.
+func StripReservedSendFields(p map[string]any) {
+	for k := range p {
+		for _, reserved := range reservedSendFields {
+			if strings.EqualFold(k, reserved) {
+				delete(p, k)
+				break
+			}
+		}
+	}
+}
+
+// SendReturnedQueued reports whether a node send response marked the message as queued.
+func SendReturnedQueued(out json.RawMessage) bool {
+	if len(out) == 0 {
+		return false
+	}
+	var flag struct {
+		Queued bool `json:"queued"`
+	}
+	return json.Unmarshal(out, &flag) == nil && flag.Queued
+}
+
+// KeepableMessage extracts the app's message as it came for keepUndelivered.
+func KeepableMessage(p map[string]any) map[string]any {
+	out := map[string]any{}
+	for _, k := range []string{"text", "images", "launcher", "model", "effort", "client_msg_id"} {
+		if v, ok := p[k]; ok {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+// LaterBody builds the 202 delivered:"later" JSON answer when a manager keeps a message to send later.
+func LaterBody(kept *proto.UndeliveredMessage) (int, []byte) {
+	out := map[string]any{"delivered": "later"}
+	if kept != nil {
+		out["undelivered"] = kept
+	}
+	b, _ := json.Marshal(out)
+	return http.StatusAccepted, append(b, '\n')
+}
+
+// ErrorCodeOf extracts the code field from a JSON error response body ("" for none).
+func ErrorCodeOf(body []byte) string {
+	var e struct {
+		Code string `json:"code"`
+	}
+	_ = json.Unmarshal(body, &e)
+	return e.Code
+}
+
+// SendOutcome reads a node call's error and classifies what may have reached the terminal.
+func SendOutcome(err, offlineErr error) string {
+	if err == nil {
+		return db.SendStateDelivered
+	}
+	if offlineErr != nil && errors.Is(err, offlineErr) {
+		return ""
+	}
+	var re *rpc.Error
+	if errors.As(err, &re) {
+		var d struct {
+			Delivered string `json:"delivered"`
+		}
+		_ = json.Unmarshal(re.Data, &d)
+		if d.Delivered == db.SendStateUnknown || re.Code == devicewire.CodeDeadline && d.Delivered != "none" {
+			return db.SendStateUnknown
+		}
+		return ""
+	}
+	return db.SendStateUnknown
+}
+
+// HasDelivered reports whether err is an RPC error carrying an explicit "delivered" field in its data.
+func HasDelivered(err error) bool {
+	var re *rpc.Error
+	return errors.As(err, &re) && bytes.Contains(re.Data, []byte(`"delivered"`))
+}
+
+// ResumesWithoutLauncher reports whether sending to s resumes an offline non-assistant Claude session without a launcher.
+func ResumesWithoutLauncher(s proto.Session) bool {
+	return s.Status == proto.StatusOffline && s.Launcher == "" && !s.Assistant && s.SourceKind == "" &&
+		(s.Agent == "" || s.Agent == "claude")
+}
+
+// Retry reports whether a claimed operation receipt may be safely forgotten and retried.
+func Retry(kind string, body []byte) bool {
+	var res struct {
+		Code      string `json:"code"`
+		Delivered string `json:"delivered"`
+		Retryable bool   `json:"retryable"`
+	}
+	_ = json.Unmarshal(body, &res)
+	offline, inDoubt := res.Code == assistantwire.CodeAssistantOffline, res.Code == assistantwire.CodeAssistantInDoubt
+	gotNothing := res.Delivered == "none" && res.Retryable
+	switch kind {
+	case "todo_answer", "todo_create":
+		return offline || res.Code == assistantwire.CodeTaskContractsUnavailable
+	case "choose", "message", "meeting_just_me", "meeting_followup", "todo_route":
+		return offline
+	case "modes":
+		return offline || gotNothing
+	case "assistant_start":
+		return gotNothing && !inDoubt
+	case "clarify", "inbox_handoff":
+		return offline || inDoubt || gotNothing
+	case "inbox_reply":
+		return offline || inDoubt
+	}
+	return false
+}
+
+// MessageTypedNothing reports whether a message send response proved nothing was typed and may reopen.
+func MessageTypedNothing(status int, body []byte) bool {
+	if status >= 200 && status < 300 {
+		return false
+	}
+	var reply struct {
+		Delivered string `json:"delivered"`
+	}
+	_ = json.Unmarshal(body, &reply)
+	return reply.Delivered != db.SendStateUnknown && reply.Delivered != "yes"
+}
+
+type holdKey struct{}
+
+type heldSend struct {
+	hold bool
+	lang i18n.Lang
+}
+
+// WithOrdered marks ctx's session.send as one that never overtakes messages held for its Agent.
+func WithOrdered(ctx context.Context) context.Context {
+	return context.WithValue(ctx, holdKey{}, heldSend{})
+}
+
+// WithHold is WithOrdered for a message its manager may hold itself, its answer worded in l.
+func WithHold(ctx context.Context, l i18n.Lang) context.Context {
+	return context.WithValue(ctx, holdKey{}, heldSend{hold: true, lang: l})
+}
+
+// OrderedOf reports whether WithOrdered or WithHold marked ctx.
+func OrderedOf(ctx context.Context) bool {
+	_, ok := ctx.Value(holdKey{}).(heldSend)
+	return ok
+}
+
+// HoldOf returns the devicewire.Hold carried on ctx when WithHold marked it, or nil otherwise.
+func HoldOf(ctx context.Context) *devicewire.Hold {
+	m, ok := ctx.Value(holdKey{}).(heldSend)
+	if !ok || !m.hold {
+		return nil
+	}
+	return &devicewire.Hold{Lang: string(m.lang)}
+}
+
+// HeldBody decodes a machine-held refusal error into a 202 delivered:"later" answer.
+func HeldBody(err error) (int, []byte) {
+	var held devicewire.HeldAnswer
+	var re *rpc.Error
+	if errors.As(err, &re) {
+		_ = json.Unmarshal(re.Data, &held)
+	}
+	return LaterBody(held.Undelivered)
+}
+
+// RPCCodeOf extracts the RPC error code from err, or "" if err is not an *rpc.Error.
+func RPCCodeOf(err error) string {
+	var re *rpc.Error
+	if errors.As(err, &re) {
+		return re.Code
+	}
+	return ""
+}
+
