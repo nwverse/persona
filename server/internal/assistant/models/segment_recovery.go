@@ -158,15 +158,27 @@ func (c *Component) runsDefault(ctx context.Context, t segmentTurn) bool {
 	return bad || c.MainChatFitState(ctx, t.exec, t.cur.Launcher, false).Fit == MainChatGone
 }
 
-// defaultInstead is t's message on what def runs on right now, nil when that is the segment's own launcher or can't go on
-// with the segment. A backup may be another model of the same launcher.
+// defaultInstead is t's message on what def runs on right now, nil when that is what the segment runs on anyway or can't go
+// on with the segment. What stands in for the default may be another model of the same launcher.
 func (c *Component) defaultInstead(ctx context.Context, t segmentTurn, def *Default) (map[string]any, error) {
 	b, err := def.resolve(WithPoolMachine(ctx, t.exec))
 	if err != nil {
 		return nil, nil
 	}
 	name, _ := strings.CutPrefix(b.Provider, "launcher.")
-	if ok, _ := c.segmentRuns(ctx, t, name); !ok && (name != t.cur.Launcher || def.sel.fallbackLabel == "") || c.ModelPickRefusal(ctx, t.exec, name, c.host.Lang(ctx), false) != nil {
+	ok, _ := c.segmentRuns(ctx, t, name)
+	if !ok && name == t.cur.Launcher {
+		set, err := c.ResolveModel(ctx, t.purpose)
+		if err != nil {
+			return nil, nil
+		}
+		own := set.Model
+		if set.Provider != b.Provider {
+			own = "" // a member of the composite the default is set to
+		}
+		ok = def.sel.fallbackLabel != "" || b.Model != own
+	}
+	if !ok || c.ModelPickRefusal(ctx, t.exec, name, c.host.Lang(ctx), false) != nil {
 		return nil, nil
 	}
 	next := t.params(false)
@@ -273,6 +285,7 @@ func (c *Component) followedInstead(ctx context.Context, t segmentTurn, args i18
 		return c.substituteInstead(ctx, t, to)
 	}
 	args["to"] = to
+	c.host.Logf("[%s] switched conversation's launcher %s can't run it, using the default's %s", t.exec, t.cur.Launcher, to)
 	LeaveLauncherNote(ctx, i18n.T(c.host.Lang(ctx), "assistant-start.launcher_swapped", args))
 	return next, nil
 }
@@ -283,8 +296,8 @@ type recoveryWaitedKey struct{}
 // was resolved when it was queued no longer counts: only its content travels, and it runs on the segment's launcher and
 // settings, or, while that launcher can't take it, on what a message sent now would run on (segmentInstead), but without
 // its wait: the message waited when it was sent, or for the switch. own reports a segment with a model or an external
-// launcher of its own, whose execution the caller puts on p. A choice that no longer checks goes on as before rather than
-// holding the queue.
+// launcher of its own, whose execution the caller puts on p. A choice that no longer checks goes to the segment's launcher
+// all the same, which the computer judges, rather than holding the queue.
 func (c *Component) QueuedSegmentSend(ctx context.Context, purpose, machine, sid, execMachine string, cur ModelPick, engine, mode string, follows bool, p map[string]any, checkEngine func(string) (string, error)) (own bool) {
 	for _, key := range []string{"launcher", "model", "effort", "permission_mode", "config_dir", "model_fingerprint", "proc_fingerprint", "runtime", "external", "exec"} {
 		delete(p, key)
@@ -294,14 +307,20 @@ func (c *Component) QueuedSegmentSend(ctx context.Context, purpose, machine, sid
 	if err != nil {
 		c.host.Logf("[%s] %s: queued input's segment model: %v", machine, textfmt.Short(sid), err)
 	}
-	if done && err == nil {
-		if _, set := p["model"]; !set {
-			p["model"] = "" // the launcher's own default, sent as before
+	if !done || err != nil {
+		p["launcher"], p["model"], p["effort"], p["permission_mode"] = cur.Launcher, cur.Model, cur.Effort, mode
+		if cur.Model != "" || cur.Launcher == "" || proto.IsExternalLauncher(cur.Launcher) {
+			return true
 		}
-		return false
+		delete(p, "model")
+		if err := PreservePermissionMode(p, func() error { return c.ApplyModel(ctx, purpose, p) }); err != nil {
+			c.host.Logf("[%s] %s: queued input's segment model: %v", machine, textfmt.Short(sid), err)
+		}
 	}
-	p["launcher"], p["model"], p["effort"], p["permission_mode"] = cur.Launcher, cur.Model, cur.Effort, mode
-	return true
+	if _, set := p["model"]; !set {
+		p["model"] = "" // the launcher's own default, sent as before
+	}
+	return false
 }
 
 // ranInstead reports whether t's conversation last ran on one of substitutes, or on the default it follows, in place of

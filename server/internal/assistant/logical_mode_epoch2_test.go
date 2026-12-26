@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/db"
 )
 
@@ -113,6 +114,21 @@ func TestLogicalModelPickAfterSwitchReachesTheNextSend(t *testing.T) {
 	}
 	if next.Epoch != c.Epoch {
 		t.Fatalf("a pick moved the epoch: %d -> %d", c.Epoch, next.Epoch)
+	}
+}
+
+// A follow-up moves the conversation to a default of another agent, unless its task has a model or tier of its own.
+func TestLogicalTaskFollowupWithItsOwnTierStays(t *testing.T) {
+	for tier, moves := range map[string]bool{"": true, "deep": false} {
+		s, _, d := acceptedPair(t, "codex")
+		setSettings(t, s, func(cfg *Settings) { cfg.FollowDefaultsAcrossAgents = new(true) })
+		setTasks(s, schedule.Task{ID: "routine", Tier: tier, RunMachineID: "server", RunSessionID: "side-chat"})
+		clearErr := d.SetConversationPick(t.Context(), "server", "side-chat", 2, db.ConversationPick{Launcher: "codex"})
+		source := schedule.TaskMessageSource(schedule.Task{Repeat: schedule.RepeatOnce, SessionID: "side-chat"})
+		err := s.sendModel(t.Context(), "server", "side-chat", map[string]any{"text": "report", "message_source": source}, s.lang(t.Context()))
+		if c, _ := d.LogicalConversation(t.Context(), "server", "side-chat"); clearErr != nil || err != nil || (c.Switch != nil) != moves {
+			t.Fatalf("tier %q: switch %+v (%v, %v), want one %v", tier, c.Switch, clearErr, err, moves)
+		}
 	}
 }
 

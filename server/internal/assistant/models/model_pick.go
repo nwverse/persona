@@ -419,10 +419,11 @@ func (c *Component) ApplySendOnPick(ctx context.Context, machine, sid, purpose s
 		}
 	} else {
 		if err := c.ModelPickRefusal(ctx, machine, pick.Launcher, lang, true); err != nil {
-			if switching, _ := c.conversationMoving(machine, sid); switching {
-				return nil // the message waits in the queue for the switch away from it, and runs on that one's launcher
+			if switching, _ := c.conversationMoving(machine, sid); !switching {
+				return err
 			}
-			return err
+			// The message waits in the queue for the switch away from this launcher, and runs on that one's. It names this
+			// one all the same: should the switch fail, it goes there and nowhere else.
 		}
 		pick.MachineID = machine
 	}

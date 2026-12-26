@@ -68,6 +68,7 @@ type segmentCase struct {
 	members     []string // of the composite launcher "combo"
 	substitutes []string // the owner's recovery for own
 	def, backup string   // the purpose's default and that one's backup
+	defModel    string   // the default's model
 	follows     bool     // the conversation follows the default
 	model       string   // the segment's pinned model
 	asked       string   // the model this message names
@@ -105,7 +106,7 @@ func (tc segmentCase) component(t *testing.T) *Component {
 		}
 		managed = append(managed, StoredLauncher{ManagedLauncher: combo})
 	}
-	record := ModelRecord{Revision: 1, Binding: assistantwire.ModelBinding{Provider: "launcher." + tc.def}}
+	record := ModelRecord{Revision: 1, Binding: assistantwire.ModelBinding{Provider: "launcher." + tc.def, Model: tc.defModel}}
 	if tc.backup != "" {
 		record.Fallbacks = &[]assistantwire.PurposeFallbackBinding{{Provider: "launcher." + tc.backup}}
 	}
@@ -523,6 +524,27 @@ func TestSwitchedConversationTakesABackupModelOfItsLauncher(t *testing.T) {
 	}
 }
 
+// So may the background supervisor's role fallback.
+func TestSwitchedSupervisorTakesARoleModelOfItsLauncher(t *testing.T) {
+	tc := segmentCase{listed: []string{"own"}, def: "own", follows: true, failing: true}
+	c := tc.component(t)
+	if err := c.PutSetting(t.Context(), ModelRecordKey(PurposeSupervise), ModelRecord{
+		Revision: 1, Binding: assistantwire.ModelBinding{Provider: "launcher.own", Model: "m-main"},
+		Role: &supervisionRole{Fallbacks: []TierCandidate{{Launcher: "own", Model: "m-role"}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	b, err := c.DefaultOf(PurposeSupervise).resolve(WithPoolMachine(t.Context(), "server"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := map[string]any{"text": "continue"}
+	if _, _, err := c.ApplyLogicalSegmentDefault(t.Context(), PurposeSupervise, "server", "chat", "server",
+		"own", "claude", "claude", "shell:own", "", "", "", "", "", false, true, p, segmentEngine); err != nil || p["model"] != b.Model {
+		t.Fatalf("sent with %v (%v); one that never switched runs on %s", p, err, b.Model)
+	}
+}
+
 // Clearing the pick of a conversation whose default is an execution pool writes the pool's candidate, not the model record
 // under it.
 func TestResetLogicalPickWritesThePoolsCandidate(t *testing.T) {
@@ -555,6 +577,7 @@ func TestQueuedSegmentSend(t *testing.T) {
 		"with a model of its own":    {segmentCase: segmentCase{listed: []string{"own"}, def: "same", model: "m"}, want: "own", model: "m", own: true},
 		"a substitute":               {segmentCase: segmentCase{listed: []string{"same"}, def: "other", model: "m-kept", substitutes: []string{"same"}}, want: "same", model: "m-kept"},
 		"no substitute":              {segmentCase: segmentCase{listed: []string{"same"}, def: "same", model: "m"}, want: "own", model: "m", own: true},
+		"refused, on the default":    {segmentCase: segmentCase{listed: []string{"same"}, def: "own", defModel: "m-default", follows: true}, want: "own", model: "m-default"},
 		"the default's backup":       {segmentCase: segmentCase{listed: []string{"same"}, def: "own", backup: "same", follows: true}, want: "same"},
 		"it follows, on another one": {segmentCase: segmentCase{listed: []string{"same"}, def: "same", follows: true}, want: "same"},
 	} {
@@ -572,9 +595,13 @@ func TestQueuedSegmentSend(t *testing.T) {
 func TestPickedLauncherGoneDuringASwitch(t *testing.T) {
 	for phase, refused := range map[string]bool{"": true, "preparing": false} {
 		tc := segmentCase{listed: []string{"same"}, def: "same", moving: phase}
-		err := tc.component(t).ApplySendOnPick(t.Context(), "server", "chat", "assistant", map[string]any{"text": "continue"}, ModelPick{MachineID: "server", Launcher: "own"}, i18n.En)
+		p := map[string]any{"text": "continue"}
+		err := tc.component(t).ApplySendOnPick(t.Context(), "server", "chat", "assistant", p, ModelPick{MachineID: "server", Launcher: "own", Model: "m", Effort: "high"}, i18n.En)
 		if (err != nil) != refused {
 			t.Errorf("switch %q: %v, want refused %v", phase, err, refused)
+		}
+		if !refused && (p["launcher"] != "own" || p["model"] != "m" || p["effort"] != "high") {
+			t.Errorf("queued with %v: should the switch fail, it would run on another launcher than the picked one", p)
 		}
 	}
 }

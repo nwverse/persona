@@ -966,6 +966,7 @@ func (s *Service) resolveLogicalSendModel(ctx context.Context, machine, session 
 	if a.Ordinal == 1 {
 		return false, nil
 	}
+	follows := followsSetting && !s.schedule().KeepsFollowupModel(ctx, machine, session, p)
 	inherited, _ := p[larkAgentInheritedModelKey].(bool)
 	askedLauncher, _ := p["launcher"].(string)
 	askedModel, _ := p["model"].(string)
@@ -979,7 +980,7 @@ func (s *Service) resolveLogicalSendModel(ctx context.Context, machine, session 
 				}
 			}
 		}
-		if followsSetting && !hasLeadPin && (strings.TrimSpace(a.Model) == "" || s.models().FollowsDefaults(ctx, machine, session)) {
+		if follows && !hasLeadPin && (strings.TrimSpace(a.Model) == "" || s.models().FollowsDefaults(ctx, machine, session)) {
 			_ = s.followHandoff(ctx, machine, session, p)
 		}
 	}
@@ -995,7 +996,7 @@ func (s *Service) resolveLogicalSendModel(ctx context.Context, machine, session 
 		}
 	}
 	purpose := s.conversationModelPurpose(ctx, machine, session)
-	launcher, done, err := s.models().ApplyLogicalSegmentDefault(ctx, purpose, machine, session, a.MachineID, a.Launcher, a.Engine, route.Runtime, route.Channel, a.Model, a.Effort, a.PermissionMode, askedLauncher, askedModel, inherited, followsSetting && !s.schedule().KeepsFollowupModel(ctx, machine, session, p), p, s.segmentEngine(ctx, a.MachineID))
+	launcher, done, err := s.models().ApplyLogicalSegmentDefault(ctx, purpose, machine, session, a.MachineID, a.Launcher, a.Engine, route.Runtime, route.Channel, a.Model, a.Effort, a.PermissionMode, askedLauncher, askedModel, inherited, follows, p, s.segmentEngine(ctx, a.MachineID))
 	if done {
 		return true, err
 	}

@@ -202,6 +202,45 @@ func TestQueuedMessageGoesToTheSubstitute(t *testing.T) {
 	}
 }
 
+// A conversation that never switched, on a picked launcher that is gone: a message sent while it moves to another one names
+// the picked one still. When the switch fails, the message goes there, and not to what the session last ran on.
+func TestQueuedMessageKeepsThePickWhenTheSwitchFails(t *testing.T) {
+	ctx := t.Context()
+	hub := newSwitchHealthTestHub(proto.LauncherCheck{OK: true}, "chat")
+	hub.launchers = slices.DeleteFunc(hub.launchers, func(l proto.Launcher) bool { return l.Name == "claude-work" })
+	hub.launchers = append(hub.launchers, proto.Launcher{Name: "codex", Source: "zshrc", Agent: "codex"}) // the computer's own list came
+	svc, st := setupSwitchHealthService(t, hub, nil, nil)
+	must(t, st.PutSetting(ctx, models.ModelPicksKey, map[string]models.ModelPick{"chat": {MachineID: "server", Launcher: "claude-work", At: time.Now()}}))
+	conv := aliasRoot("server")
+	conv.Switch = &db.ConversationSwitch{OperationID: "change", ExpectedEpoch: 1, SourceSegment: "first", Phase: "preparing", Request: json.RawMessage(`{"launcher":"codex"}`), CreatedAt: time.Now()}
+	st.putConv(conv)
+
+	p, err := svc.SendParams(ctx, assistant.SendParams{MachineID: "server", SessionID: "chat", Params: map[string]any{"text": "continue"}})
+	must(t, err)
+	p["session_id"], p["client_msg_id"] = "chat", "message"
+	var reply struct {
+		Queued bool `json:"queued"`
+	}
+	if err := svc.Call(ctx, "server", assistant.DeviceAssistantSend, p, &reply); err != nil || !reply.Queued {
+		t.Fatalf("send: queued %v (%v), want it queued", reply.Queued, err)
+	}
+	if ok, err := st.CancelConversationSwitch(ctx, "server", "chat", "change", 1, "cancelled"); err != nil || !ok {
+		t.Fatalf("cancel the switch: %v %v", ok, err)
+	}
+	runCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() { defer close(done); svc.Run(runCtx) }()
+	t.Cleanup(func() { cancel(); <-done })
+	select {
+	case sent := <-hub.sendCh:
+		if sent.ClientMsgID != "message" || sent.Launcher != "claude-work" {
+			t.Fatalf("delivered %+v, want the message on the picked claude-work", sent)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the queued message was not delivered")
+	}
+}
+
 // Deleting a managed launcher moves its switched conversations to a default of the same agent, unless the owner
 // configured substitutes for it: their next message takes those.
 func TestSwitchedConversationAfterItsLauncherIsDeleted(t *testing.T) {
