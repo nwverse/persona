@@ -170,4 +170,72 @@ describe("ChatView U7 branch rewind", () => {
   it("retires the old branch card when only the transcript tail changes and clearFloorSeq is undefined", async () => {
     await renderRewindCase("u7-chat-rewind-tail", false);
   });
+
+  // Turns 1 to `last` of a chat, a question and its card each.
+  const T0 = Date.parse("2026-12-20T10:00:00Z");
+  const turn = (n: number) => userItem(`t${n}`, n, `Question ${n}:`, new Date(T0 + n * 60_000).toISOString(), n);
+  const turns = (from: number, last: number) => Array.from({ length: last - from + 1 }, (_, i) => turn(from + i));
+  const cardOf = (conversation: string, n: number) => notice(`c${n}`, conversation, new Date(T0 + n * 60_000 + 1000).toISOString(), `Card ${n}!`, n, `t${n}`);
+  const cardsShown = () => [...(host.textContent ?? "").matchAll(/Card (\d+)!/g)].map((m) => Number(m[1]));
+  const kept = (conversation: string) => getFeedState().feeds[conversation]?.map((item) => item.id).join(" ");
+  async function open(conversation: string, items: Item[], cards: FeedItem[]) {
+    receiveFeedItems(cards);
+    transcriptState.reset({ items, history: "h1", hasMore: true });
+    upsertSession({ machine_id: "m", session_id: conversation, title: "Persona", status: "idle", state: "idle", assistant: true } as Session);
+    act(() => root.render(<ChatView mid="m" sid={conversation} assistant />));
+    await settle();
+  }
+  const change = async (patch: Partial<Transcript>) => { act(() => transcriptState.update(patch)); await settle(); };
+
+  it.each([[1, 4], [3, 6]])("keeps the cards of older turns when the newest page takes their place %i turns later", async (more, from) => {
+    const sid = `went-on-${more}`;
+    await open(sid, turns(1, 4), [1, 2, 3, 4].map((n) => cardOf(sid, n)));
+    expect(cardsShown()).toEqual([1, 2, 3, 4]);
+    await change({ items: turns(from, from + 1), replaceEpoch: 1 });
+    expect(kept(sid)).toBe("c1 c2 c3 c4");
+    await change({ items: turns(1, from + 1) }); // the reader went up
+    expect(cardsShown()).toEqual([1, 2, 3, 4]);
+  });
+
+  it("takes only the cards of the turns that a rewind cut, not those of turns that are not loaded", async () => {
+    const sid = "cut";
+    await open(sid, turns(3, 6), [1, 2, 3, 4, 5, 6].map((n) => cardOf(sid, n)));
+    await change({ items: turns(4, 4), history: "h2", replaceEpoch: 1 });
+    expect(kept(sid)).toBe("c1 c2 c3 c4");
+    await change({ items: turns(1, 4) });
+    expect(cardsShown()).toEqual([1, 2, 3, 4]);
+  });
+
+  // Every turn of the main chat ends so: the Agent's record gives the live rows other ids, numbers and times.
+  it("keeps the card of a turn that is recorded in other rows, and does not read the feed again for it", async () => {
+    const sid = "recorded";
+    const live = [turn(5), { ...turn(6), id: "live-reply", role: "assistant", text: "The answer" } as Item];
+    await open(sid, [...turns(1, 4), ...live], [1, 2, 3, 4, 5].map((n) => cardOf(sid, n)));
+    const reads = () => feedMock.loadFeedCalls.filter((call) => call.conversation === sid).length;
+    const before = reads();
+    const recorded = live.map((item) => ({ ...item, id: `rec-${item.id}`, seq: item.seq + 3, ts: new Date(Date.parse(item.ts!) + 2_000).toISOString() }));
+    await change({ items: [...turns(1, 4), ...recorded], history: "h2", replaceEpoch: 1, hasMore: false });
+    expect(reads()).toBe(before);
+    expect(kept(sid)).toBe("c1 c2 c3 c4 c5");
+    expect(cardsShown()).toEqual([1, 2, 3, 4, 5]);
+  });
+
+  it("gives a card back with its turn, after a rewritten history and after a rewind that did not happen", async () => {
+    const sid = "back";
+    await open(sid, turns(1, 4), [1, 2, 3, 4].map((n) => cardOf(sid, n)));
+    await change({ items: turns(8, 9), history: "h2", replaceEpoch: 1 }); // nobody can tell what this is
+    expect(cardsShown()).toEqual([]);
+    await change({ items: turns(3, 9) });
+    expect(cardsShown()).toEqual([3, 4]);
+    await change({ items: turns(1, 9) });
+    expect(cardsShown()).toEqual([1, 2, 3, 4]);
+    expect(kept(sid)).toBe("c1 c2 c3 c4");
+    await change({ items: turns(1, 2) }); // the page hides what the owner takes back before the computer has done it
+    expect(cardsShown()).toEqual([1, 2]);
+    act(() => receiveFeedItems([cardOf(sid, 3)])); // an answer from before the rewind does not bring one back
+    await settle();
+    expect(cardsShown()).toEqual([1, 2]);
+    await change({ items: turns(1, 9) });
+    expect(cardsShown()).toEqual([1, 2, 3, 4]);
+  });
 });
