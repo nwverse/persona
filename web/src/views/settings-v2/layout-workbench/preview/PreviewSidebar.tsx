@@ -265,7 +265,9 @@ export function PreviewSidebar({
   const localMaskedRowMeta = (entry: ReturnType<typeof entryOf>, localAllowed: boolean) =>
     Boolean(entry && entry.visibility !== "hidden" && !localAllowed);
 
-  const localRowMaskCount = isDefaultRowDisplay(localRowDisplay)
+  // These details are all advanced options: say nothing about them while those are left out.
+  const rowDetailsShown = Boolean(entryOf(sidebarConvRegion, "core/navigation.conversation-row-timestamp"));
+  const localRowMaskCount = !rowDetailsShown || isDefaultRowDisplay(localRowDisplay)
     ? 0
     : (localRowDisplay.todoTag ? 0 : 1) +
       (localRowDisplay.directionBadge ? 0 : 1) +

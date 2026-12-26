@@ -276,6 +276,8 @@ export interface ResolvedWorkbenchRegion {
   hubBacked: boolean;
   /** True when the region has explicit overrides in the active scope. */
   modified: boolean;
+  /** True when those overrides include the region's own order, limit, style or indentation, not only its entries. */
+  areaModified?: boolean;
   /** Live entry IDs in projected order (anchors valid for move_before and copyUIPlacementRegion). */
   liveEntryIds: readonly UIPlacementID[];
   /** Allowed indentation bounds & defaults when declared for this exact scope and region. */
@@ -525,9 +527,9 @@ function overrideState(
     }
   }
   const indentOverridden = buckets.some((bucket) => hasIndentFields(bucket.indent));
-  const modified = overriddenEntryIds.size > 0 || indentOverridden || buckets.some((bucket) =>
+  const areaModified = indentOverridden || buckets.some((bucket) =>
     bucket.order?.length || bucket.limit !== undefined || bucket.variant !== undefined);
-  return { overriddenEntryIds, indentOverridden, modified };
+  return { overriddenEntryIds, indentOverridden, areaModified, modified: overriddenEntryIds.size > 0 || areaModified };
 }
 
 function workbenchOrderGroups(regionId: string, ids: string[]): string[][] {
@@ -663,7 +665,7 @@ export function resolveWorkbenchRegion(
   };
 
   const primaryMeta = regionMeta(regionId);
-  const { indentOverridden, modified: primaryModified } = overrideState(overrideBucketsAt(snapshot, regionId, scope), availableIds);
+  const { indentOverridden, areaModified, modified: primaryModified } = overrideState(overrideBucketsAt(snapshot, regionId, scope), availableIds);
   const liveOrder: UIPlacementID[] = [];
   for (const entry of projectedBucket?.entries ?? []) {
     if (!entry.binding?.hosts.includes("web") || !entry.visibility) continue;
@@ -779,6 +781,7 @@ export function resolveWorkbenchRegion(
     offeredVariants,
     hubBacked,
     modified,
+    areaModified,
     liveEntryIds: liveOrder,
     indentChoices,
     indent,
