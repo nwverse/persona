@@ -208,10 +208,16 @@ func hostRegions(cat Catalog, scopes []assistantwire.UIPlacementScope) []hostRel
 				if !ok {
 					continue
 				}
+				vis, slot, variant, realMounts := se.released.EffectiveReleased()
 				hr.entries = append(hr.entries, hostReleasedEntry{
 					id:        id.String(),
 					protected: ed.protected || ed.visibilityLocked,
-					state:     se.released,
+					state: EntryState{
+						visibility: vis,
+						slot:       slot,
+						variant:    variant,
+						mounts:     realMounts,
+					},
 				})
 			}
 			if len(hr.entries) > 0 {

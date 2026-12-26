@@ -78,6 +78,35 @@ func (s EntryState) Mount(name string) (MountState, bool) {
 	return m, ok
 }
 
+// EffectiveReleased resolves the true unmounted pre-adoption presentation for runtime consumers
+// (ReleasedForHost and generated client constants) and returns only genuine multi-surface mounts
+// (excluding governance-only "pre_adoption" and "fixed" markers).
+func (s EntryState) EffectiveReleased() (assistantwire.UIPlacementVisibility, assistantwire.UIPlacementSlotID, assistantwire.UIPlacementEntryVariantID, map[string]MountState) {
+	vis, slot, variant := s.visibility, s.slot, s.variant
+	for _, marker := range []string{"pre_adoption", "fixed"} {
+		if m, ok := s.mounts[marker]; ok {
+			vis = m.visibility
+			if m.slot != "" {
+				slot = m.slot
+			}
+			if m.variant != "" {
+				variant = m.variant
+			}
+		}
+	}
+	var realMounts map[string]MountState
+	for name, m := range s.mounts {
+		if name == "pre_adoption" || name == "fixed" {
+			continue
+		}
+		if realMounts == nil {
+			realMounts = make(map[string]MountState)
+		}
+		realMounts[name] = m
+	}
+	return vis, slot, variant, realMounts
+}
+
 // ScopeEntry pairs the immutable released behavior and mutable recommended value for one scope.
 type ScopeEntry struct {
 	released    EntryState
@@ -213,6 +242,7 @@ type regionDecl struct {
 	domain         string
 	countRule      CountRule
 	globalLimit    *int
+	releasedLimits map[assistantwire.UIPlacementScope]*int
 	scopedVariants map[assistantwire.UIPlacementScope]assistantwire.UIPlacementVariantID
 	releasedOrders map[assistantwire.UIPlacementScope][]assistantwire.UIPlacementID
 	entries        []entryDecl
@@ -334,6 +364,30 @@ func (e entryDecl) webPreAdoptionMount(vis assistantwire.UIPlacementVisibility) 
 	return e.webMounts(map[string]MountState{"pre_adoption": mountState(vis)})
 }
 
+func (e entryDecl) hostPreAdoption(host string, vis assistantwire.UIPlacementVisibility) entryDecl {
+	if e.releasedMounts == nil {
+		e.releasedMounts = map[assistantwire.UIPlacementScope]map[string]MountState{}
+	}
+	var scopes []assistantwire.UIPlacementScope
+	if host == "macos" {
+		scopes = []assistantwire.UIPlacementScope{"macos:regular"}
+	} else {
+		scopes = []assistantwire.UIPlacementScope{
+			assistantwire.UIPlacementScope(host + ":compact"),
+			assistantwire.UIPlacementScope(host + ":regular"),
+		}
+	}
+	for _, s := range scopes {
+		cp := make(map[string]MountState, len(e.releasedMounts[s])+1)
+		for k, v := range e.releasedMounts[s] {
+			cp[k] = v
+		}
+		cp["pre_adoption"] = mountState(vis)
+		e.releasedMounts[s] = cp
+	}
+	return e
+}
+
 func limitPtr(v int) *int { return &v }
 
 // allRegionDecls returns every Core region declaration in canonical public-recommendation order.
@@ -447,11 +501,13 @@ func (r regionDecl) resolveRegion() RegionDef {
 			countRule: r.countRule,
 			order:     slices.Clone(ids),
 		}
+		if lim := r.releasedLimits[scope]; lim != nil {
+			v := *lim
+			relReg.limit = &v
+		}
 		if r.globalLimit != nil {
 			v := *r.globalLimit
-			relReg.limit = &v
-			v2 := *r.globalLimit
-			recReg.limit = &v2
+			recReg.limit = &v
 		}
 		if variant, ok := r.scopedVariants[scope]; ok {
 			relReg.variant = variant

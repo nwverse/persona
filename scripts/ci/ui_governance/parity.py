@@ -753,10 +753,14 @@ def snapshot(files, *, include_legacy=True):
         if not server.supported:
             continue
         if using_generated:
-            effective_protected = server.protected and client.protected
-            projection[key] = server._replace(protected=effective_protected)
-            if key in released:
-                released[key] = released[key]._replace(protected=effective_protected)
+            if server.protected != client.protected:
+                problems.append(
+                    f"{key} protection mismatch: catalog protected={server.protected} but client protected={client.protected}"
+                )
+            if server.protected or client.protected:
+                projection[key] = server._replace(protected=True)
+                if key in released:
+                    released[key] = released[key]._replace(protected=True)
         elif client.protected:
             projection[key] = server._replace(protected=True)
         if using_generated:

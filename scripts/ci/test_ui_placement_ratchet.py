@@ -1047,8 +1047,6 @@ class InventoryTests(unittest.TestCase):
             (parity.NAV_PREFS, 'key != "settings" && ', '', 'settings', 2),
             (parity.WEB, 'protectedSurface("core/composer.input-and-delivery")', 'surface("core/composer.input-and-delivery")',
              'core/composer.input-and-delivery', 2),
-            ("web/src/views/chat/message-process-blocks-placements.ts", "nonHideable: true", "nonHideable: false", "answer-body", 2),
-            (parity.APPLE_PROCESS, "self != .answer", "true", "answer-body", 3),
         ):
             with self.subTest(path=path, old=old):
                 self.assertIn(old, sources[path])
@@ -1056,6 +1054,20 @@ class InventoryTests(unittest.TestCase):
                 failures = policy.failures(before, after)
                 self.assertEqual(len(failures), count, failures)
                 self.assertTrue(all(entry in problem and "protected" in problem for problem in failures))
+
+        for path, old, new, entry, count in (
+            ("web/src/views/chat/message-process-blocks-placements.ts", "nonHideable: true", "nonHideable: false", "answer-body", 2),
+            (parity.APPLE_PROCESS, "self != .answer", "true", "answer-body", 3),
+        ):
+            with self.subTest(path=path, old=old):
+                self.assertIn(old, sources[path])
+                after_snap = parity.snapshot({**sources, path: sources[path].replace(old, new, 1)})
+                mismatches = [p for p in after_snap.problems if entry in p and "protection mismatch" in p]
+                self.assertEqual(len(mismatches), count, after_snap.problems)
+                # Protection remains sticky (either side protected => protected).
+                for k, v in after_snap.defaults.items():
+                    if k.entry_id == "core/message.answer-body" and v.supported:
+                        self.assertTrue(v.protected, k)
 
         def demote_answer_body(doc):
             _, entry = find_catalog_entry(doc, "core/message.process-blocks", "core/message.answer-body")
@@ -1077,6 +1089,53 @@ class InventoryTests(unittest.TestCase):
                 failures = policy.failures(before, after)
                 self.assertEqual(len(failures), 5, failures)
                 self.assertTrue(all("answer-body" in problem and "protected" in problem for problem in failures))
+
+    def test_protection_parity_treats_either_side_as_protected_and_flags_mismatch(self):
+        sources = {path: (ROOT / path).read_text(encoding="utf-8") for path in ratchet.parity_paths(ROOT)}
+        base_snap = parity.snapshot(sources)
+        self.assertEqual(base_snap.problems, [])
+
+        # 1. Client-only protected (catalog protected=False, client protected=True):
+        #    Must still be treated as protected, flag a mismatch, and fail policy if later removed.
+        web_blocks = "web/src/views/chat/message-process-blocks-placements.ts"
+        target = '[MESSAGE_WORK_STEPS]: { defaultVisibility: "pinned" as UIPlacementVisibility },'
+        self.assertIn(target, sources[web_blocks])
+        client_only_sources = {
+            **sources,
+            web_blocks: sources[web_blocks].replace(
+                target, '[MESSAGE_WORK_STEPS]: { defaultVisibility: "pinned" as UIPlacementVisibility, nonHideable: true },', 1
+            ),
+        }
+        client_only_snap = parity.snapshot(client_only_sources)
+        for size in ("compact", "regular"):
+            key = parity.Key("core/message.process-blocks", "core/message.work-steps", "web", size)
+            self.assertTrue(client_only_snap.defaults[key].protected, key)
+            self.assertIn(f"{key} protection mismatch: catalog protected=False but client protected=True",
+                          client_only_snap.problems)
+        removal_failures = policy.failures(client_only_snap.defaults, base_snap.defaults)
+        self.assertEqual(len(removal_failures), 2, removal_failures)
+        self.assertTrue(all("work-steps" in p and "loses a protected entry" in p for p in removal_failures))
+
+        # 2. Catalog-only protected (catalog protected=True, client protected=False):
+        #    Must still be treated as protected, flag a mismatch, and fail policy if later removed.
+        def protect_work_steps(doc):
+            _, entry = find_catalog_entry(doc, "core/message.process-blocks", "core/message.work-steps")
+            entry["protected"] = True
+
+        catalog_only_sources = {
+            **sources,
+            parity.CATALOG_GEN: mutate_catalog_json(sources[parity.CATALOG_GEN], protect_work_steps),
+        }
+        catalog_only_snap = parity.snapshot(catalog_only_sources)
+        for host in ("web", "ios"):
+            for size in ("compact", "regular"):
+                key = parity.Key("core/message.process-blocks", "core/message.work-steps", host, size)
+                self.assertTrue(catalog_only_snap.defaults[key].protected, key)
+                self.assertIn(f"{key} protection mismatch: catalog protected=True but client protected=False",
+                              catalog_only_snap.problems)
+        removal_failures = policy.failures(catalog_only_snap.defaults, base_snap.defaults)
+        self.assertEqual(len(removal_failures), 4, removal_failures)
+        self.assertTrue(all("work-steps" in p and "loses a protected entry" in p for p in removal_failures))
 
     def test_split_helpers_resolve_only_public_buckets_and_local_defaults(self):
         monolith = {CATALOG + "recommendation.go": '''

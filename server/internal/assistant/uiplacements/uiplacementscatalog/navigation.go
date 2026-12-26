@@ -50,6 +50,11 @@ func navigationRegionDecls() []regionDecl {
 		},
 		{
 			id: "core/navigation.sidebar-conversations", domain: "navigation", countRule: CountRuleContent, globalLimit: limitPtr(5),
+			// Web's released default RECENT_DEFAULT is 5; non-Web hosts have no managed limit here.
+			releasedLimits: map[assistantwire.UIPlacementScope]*int{
+				"web:compact": limitPtr(5),
+				"web:regular": limitPtr(5),
+			},
 			scopedVariants: map[assistantwire.UIPlacementScope]assistantwire.UIPlacementVariantID{
 				"web:compact": "default",
 				"web:regular": "default",

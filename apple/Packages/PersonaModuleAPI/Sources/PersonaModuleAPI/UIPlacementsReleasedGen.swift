@@ -44,7 +44,6 @@ public enum UIPlacementsReleasedGen {
                 regionId: "core/conversation.header",
                 scope: "ios:compact",
                 countRule: .overflow,
-                limit: 4,
                 entries: [
                     UIPlacementReleasedEntry(id: "core/conversation.terminal", visibility: .more),
                     UIPlacementReleasedEntry(id: "core/conversation.new-chat", visibility: .pinned),
@@ -59,7 +58,6 @@ public enum UIPlacementsReleasedGen {
                 regionId: "core/conversation.header",
                 scope: "ios:regular",
                 countRule: .overflow,
-                limit: 4,
                 entries: [
                     UIPlacementReleasedEntry(id: "core/conversation.rename", visibility: .more),
                     UIPlacementReleasedEntry(id: "core/conversation.share", visibility: .more),
@@ -73,7 +71,6 @@ public enum UIPlacementsReleasedGen {
                 regionId: "core/conversation.header",
                 scope: "macos:regular",
                 countRule: .overflow,
-                limit: 4,
                 entries: [
                     UIPlacementReleasedEntry(id: "core/conversation.terminal", visibility: .pinned),
                 ]
@@ -85,7 +82,7 @@ public enum UIPlacementsReleasedGen {
                 scope: "ios:compact",
                 countRule: .none,
                 entries: [
-                    UIPlacementReleasedEntry(id: "core/model.agy-manage-accounts", visibility: .hidden),
+                    UIPlacementReleasedEntry(id: "core/model.agy-manage-accounts", visibility: .pinned),
                 ]
             ),
             "ios:regular": UIPlacementReleasedRegion(
@@ -93,7 +90,7 @@ public enum UIPlacementsReleasedGen {
                 scope: "ios:regular",
                 countRule: .none,
                 entries: [
-                    UIPlacementReleasedEntry(id: "core/model.agy-manage-accounts", visibility: .hidden),
+                    UIPlacementReleasedEntry(id: "core/model.agy-manage-accounts", visibility: .pinned),
                 ]
             ),
         ],
@@ -117,7 +114,7 @@ public enum UIPlacementsReleasedGen {
                     UIPlacementReleasedEntry(id: "core/message.rewind-conversation", visibility: .more),
                     UIPlacementReleasedEntry(id: "core/message.rewind-code", visibility: .more),
                     UIPlacementReleasedEntry(id: "core/message.delete", visibility: .more),
-                    UIPlacementReleasedEntry(id: "core/message.select-messages", visibility: .hidden),
+                    UIPlacementReleasedEntry(id: "core/message.select-messages", visibility: .more),
                 ]
             ),
             "ios:regular": UIPlacementReleasedRegion(
@@ -139,7 +136,7 @@ public enum UIPlacementsReleasedGen {
                     UIPlacementReleasedEntry(id: "core/message.rewind-conversation", visibility: .more),
                     UIPlacementReleasedEntry(id: "core/message.rewind-code", visibility: .more),
                     UIPlacementReleasedEntry(id: "core/message.delete", visibility: .more),
-                    UIPlacementReleasedEntry(id: "core/message.select-messages", visibility: .hidden),
+                    UIPlacementReleasedEntry(id: "core/message.select-messages", visibility: .more),
                 ]
             ),
         ],
@@ -191,15 +188,15 @@ public enum UIPlacementsReleasedGen {
                     UIPlacementReleasedEntry(id: "core/composer.attach-local", visibility: .more),
                     UIPlacementReleasedEntry(id: "core/composer.reference-file", visibility: .more),
                     UIPlacementReleasedEntry(id: "core/composer.reference-session", visibility: .more),
-                    UIPlacementReleasedEntry(id: "core/composer.reference-knowledge", visibility: .hidden),
-                    UIPlacementReleasedEntry(id: "core/composer.reference-todo", visibility: .hidden),
-                    UIPlacementReleasedEntry(id: "core/composer.reference-inbox", visibility: .hidden),
-                    UIPlacementReleasedEntry(id: "core/composer.camera", visibility: .hidden),
-                    UIPlacementReleasedEntry(id: "core/composer.scan-document", visibility: .hidden),
-                    UIPlacementReleasedEntry(id: "module/glasses/photo", visibility: .hidden),
-                    UIPlacementReleasedEntry(id: "core/composer.extension-prompts", visibility: .hidden),
-                    UIPlacementReleasedEntry(id: "module/voice/call", visibility: .hidden),
-                    UIPlacementReleasedEntry(id: "core/composer.pin-conversation-model", visibility: .hidden),
+                    UIPlacementReleasedEntry(id: "core/composer.reference-knowledge", visibility: .more),
+                    UIPlacementReleasedEntry(id: "core/composer.reference-todo", visibility: .more),
+                    UIPlacementReleasedEntry(id: "core/composer.reference-inbox", visibility: .more),
+                    UIPlacementReleasedEntry(id: "core/composer.camera", visibility: .more),
+                    UIPlacementReleasedEntry(id: "core/composer.scan-document", visibility: .more),
+                    UIPlacementReleasedEntry(id: "module/glasses/photo", visibility: .more),
+                    UIPlacementReleasedEntry(id: "core/composer.extension-prompts", visibility: .more),
+                    UIPlacementReleasedEntry(id: "module/voice/call", visibility: .pinned),
+                    UIPlacementReleasedEntry(id: "core/composer.pin-conversation-model", visibility: .pinned),
                 ]
             ),
             "ios:regular": UIPlacementReleasedRegion(
@@ -214,15 +211,15 @@ public enum UIPlacementsReleasedGen {
                     UIPlacementReleasedEntry(id: "core/composer.attach-local", visibility: .more),
                     UIPlacementReleasedEntry(id: "core/composer.reference-file", visibility: .more),
                     UIPlacementReleasedEntry(id: "core/composer.reference-session", visibility: .more),
-                    UIPlacementReleasedEntry(id: "core/composer.reference-knowledge", visibility: .hidden),
-                    UIPlacementReleasedEntry(id: "core/composer.reference-todo", visibility: .hidden),
-                    UIPlacementReleasedEntry(id: "core/composer.reference-inbox", visibility: .hidden),
-                    UIPlacementReleasedEntry(id: "core/composer.camera", visibility: .hidden),
-                    UIPlacementReleasedEntry(id: "core/composer.scan-document", visibility: .hidden),
-                    UIPlacementReleasedEntry(id: "module/glasses/photo", visibility: .hidden),
-                    UIPlacementReleasedEntry(id: "core/composer.extension-prompts", visibility: .hidden),
-                    UIPlacementReleasedEntry(id: "module/voice/call", visibility: .hidden),
-                    UIPlacementReleasedEntry(id: "core/composer.pin-conversation-model", visibility: .hidden),
+                    UIPlacementReleasedEntry(id: "core/composer.reference-knowledge", visibility: .more),
+                    UIPlacementReleasedEntry(id: "core/composer.reference-todo", visibility: .more),
+                    UIPlacementReleasedEntry(id: "core/composer.reference-inbox", visibility: .more),
+                    UIPlacementReleasedEntry(id: "core/composer.camera", visibility: .more),
+                    UIPlacementReleasedEntry(id: "core/composer.scan-document", visibility: .more),
+                    UIPlacementReleasedEntry(id: "module/glasses/photo", visibility: .more),
+                    UIPlacementReleasedEntry(id: "core/composer.extension-prompts", visibility: .more),
+                    UIPlacementReleasedEntry(id: "module/voice/call", visibility: .pinned),
+                    UIPlacementReleasedEntry(id: "core/composer.pin-conversation-model", visibility: .pinned),
                 ]
             ),
         ],
@@ -259,7 +256,6 @@ public enum UIPlacementsReleasedGen {
                 regionId: "core/navigation.sidebar-conversations",
                 scope: "ios:compact",
                 countRule: .content,
-                limit: 5,
                 entries: [
                     UIPlacementReleasedEntry(id: "core/navigation.conversation-row-direction-badge", visibility: .hidden),
                 ]
@@ -268,7 +264,6 @@ public enum UIPlacementsReleasedGen {
                 regionId: "core/navigation.sidebar-conversations",
                 scope: "ios:regular",
                 countRule: .content,
-                limit: 5,
                 entries: [
                     UIPlacementReleasedEntry(id: "core/navigation.conversation-row-direction-badge", visibility: .hidden),
                 ]
@@ -277,7 +272,6 @@ public enum UIPlacementsReleasedGen {
                 regionId: "core/navigation.sidebar-conversations",
                 scope: "macos:regular",
                 countRule: .content,
-                limit: 5,
                 entries: [
                     UIPlacementReleasedEntry(id: "core/navigation.conversation-row-direction-badge", visibility: .hidden),
                 ]
@@ -288,7 +282,6 @@ public enum UIPlacementsReleasedGen {
                 regionId: "core/navigation.mobile-tab-bar",
                 scope: "ios:compact",
                 countRule: .protectedTotal,
-                limit: 4,
                 entries: [
                     UIPlacementReleasedEntry(id: "core/navigation.phone-messages", visibility: .hidden),
                 ]

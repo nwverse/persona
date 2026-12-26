@@ -68,8 +68,8 @@ func agentRegionDecls() []regionDecl {
 				hostedEntry("core/agents.row-archive", more, "web", "android"),
 				hostedEntry("core/agents.row-close", more, "web", "android", "harmony", "ios"),
 				hostedEntry("core/agents.row-delete", more, "web", "android", "harmony", "ios"),
-				hostedEntry("core/agents.row-share", hidden, "android"),
-				hostedEntry("core/agents.row-fork", hidden, "android"),
+				hostedEntry("core/agents.row-share", hidden, "android").hostPreAdoption("android", more),
+				hostedEntry("core/agents.row-fork", hidden, "android").hostPreAdoption("android", more),
 			},
 		},
 		{

@@ -20,7 +20,7 @@ func filePreviewRegionDecls() []regionDecl {
 				hostedEntry("core/files.archive-entry-download", pinned, "web", "harmony", "ios").
 					recAtBoth("ios", more),
 				hostedEntry("core/files.archive-filter", pinned, "web", "harmony", "ios"),
-				hostedEntry("core/files.preview-share", hidden, "android"),
+				hostedEntry("core/files.preview-share", hidden, "android").hostPreAdoption("android", more),
 			},
 		},
 	}
@@ -67,10 +67,10 @@ func workspaceRegionDecls() []regionDecl {
 					recAtBoth("ios", more).
 					recAtBoth("android", more),
 				hostedEntry("core/files.delete", more, "web", "android", "harmony", "ios"),
-				hostedEntry("core/files.open-terminal-here", hidden, "android"),
-				hostedEntry("core/files.download-folder-zip", hidden, "android"),
-				hostedEntry("core/files.compress", hidden, "android"),
-				hostedEntry("core/files.browser-share", hidden, "android"),
+				hostedEntry("core/files.open-terminal-here", hidden, "android").hostPreAdoption("android", more),
+				hostedEntry("core/files.download-folder-zip", hidden, "android").hostPreAdoption("android", more),
+				hostedEntry("core/files.compress", hidden, "android").hostPreAdoption("android", more),
+				hostedEntry("core/files.browser-share", hidden, "android").hostPreAdoption("android", more),
 			},
 		},
 		{
@@ -142,8 +142,8 @@ func linkPreviewRegionDecls() []regionDecl {
 				hostedEntry("core/web-and-document-preview.open-tab", pinned, "web", "android", "ios").
 					recAtBoth("android", more).
 					recAtBoth("ios", more),
-				hostedEntry("core/web-and-document-preview.open-app", hidden, "android"),
-				hostedEntry("core/web-and-document-preview.share", hidden, "android"),
+				hostedEntry("core/web-and-document-preview.open-app", hidden, "android").hostPreAdoption("android", more),
+				hostedEntry("core/web-and-document-preview.share", hidden, "android").hostPreAdoption("android", more),
 			},
 		},
 	}

@@ -10,7 +10,6 @@
         "android:compact": {
           "released": {
             "count_rule": "overflow",
-            "limit": 4,
             "order": [
               "core/conversation.session-overview",
               "core/conversation.files",
@@ -42,7 +41,6 @@
         "android:regular": {
           "released": {
             "count_rule": "overflow",
-            "limit": 4,
             "order": [
               "core/conversation.session-overview",
               "core/conversation.files",
@@ -74,7 +72,6 @@
         "harmony:compact": {
           "released": {
             "count_rule": "overflow",
-            "limit": 4,
             "order": [
               "core/conversation.new-chat",
               "core/conversation.share",
@@ -102,7 +99,6 @@
         "harmony:regular": {
           "released": {
             "count_rule": "overflow",
-            "limit": 4,
             "order": [
               "core/conversation.new-chat",
               "core/conversation.share",
@@ -126,7 +122,6 @@
         "ios:compact": {
           "released": {
             "count_rule": "overflow",
-            "limit": 4,
             "order": [
               "core/conversation.terminal",
               "core/conversation.new-chat",
@@ -154,7 +149,6 @@
         "ios:regular": {
           "released": {
             "count_rule": "overflow",
-            "limit": 4,
             "order": [
               "core/conversation.rename",
               "core/conversation.share",
@@ -180,7 +174,6 @@
         "macos:regular": {
           "released": {
             "count_rule": "overflow",
-            "limit": 4,
             "order": [
               "core/conversation.terminal"
             ]
@@ -196,7 +189,6 @@
         "web:compact": {
           "released": {
             "count_rule": "overflow",
-            "limit": 4,
             "order": [
               "core/conversation.locate-in-sidebar",
               "core/conversation.session-overview",
@@ -268,7 +260,6 @@
         "web:regular": {
           "released": {
             "count_rule": "overflow",
-            "limit": 4,
             "order": [
               "core/conversation.locate-in-sidebar",
               "core/conversation.session-overview",
@@ -3495,7 +3486,12 @@
           "scopes": {
             "ios:compact": {
               "released": {
-                "visibility": "hidden"
+                "visibility": "hidden",
+                "mounts": {
+                  "pre_adoption": {
+                    "visibility": "pinned"
+                  }
+                }
               },
               "recommended": {
                 "visibility": "hidden"
@@ -3503,7 +3499,12 @@
             },
             "ios:regular": {
               "released": {
-                "visibility": "hidden"
+                "visibility": "hidden",
+                "mounts": {
+                  "pre_adoption": {
+                    "visibility": "pinned"
+                  }
+                }
               },
               "recommended": {
                 "visibility": "hidden"
@@ -5265,7 +5266,12 @@
             },
             "ios:compact": {
               "released": {
-                "visibility": "hidden"
+                "visibility": "hidden",
+                "mounts": {
+                  "pre_adoption": {
+                    "visibility": "more"
+                  }
+                }
               },
               "recommended": {
                 "visibility": "hidden"
@@ -5273,7 +5279,12 @@
             },
             "ios:regular": {
               "released": {
-                "visibility": "hidden"
+                "visibility": "hidden",
+                "mounts": {
+                  "pre_adoption": {
+                    "visibility": "more"
+                  }
+                }
               },
               "recommended": {
                 "visibility": "hidden"
@@ -5307,7 +5318,12 @@
           "scopes": {
             "harmony:compact": {
               "released": {
-                "visibility": "hidden"
+                "visibility": "hidden",
+                "mounts": {
+                  "pre_adoption": {
+                    "visibility": "more"
+                  }
+                }
               },
               "recommended": {
                 "visibility": "hidden"
@@ -5315,7 +5331,12 @@
             },
             "harmony:regular": {
               "released": {
-                "visibility": "hidden"
+                "visibility": "hidden",
+                "mounts": {
+                  "pre_adoption": {
+                    "visibility": "more"
+                  }
+                }
               },
               "recommended": {
                 "visibility": "hidden"
@@ -5328,7 +5349,12 @@
           "scopes": {
             "harmony:compact": {
               "released": {
-                "visibility": "hidden"
+                "visibility": "hidden",
+                "mounts": {
+                  "pre_adoption": {
+                    "visibility": "more"
+                  }
+                }
               },
               "recommended": {
                 "visibility": "hidden"
@@ -5336,7 +5362,12 @@
             },
             "harmony:regular": {
               "released": {
-                "visibility": "hidden"
+                "visibility": "hidden",
+                "mounts": {
+                  "pre_adoption": {
+                    "visibility": "more"
+                  }
+                }
               },
               "recommended": {
                 "visibility": "hidden"
@@ -7132,7 +7163,12 @@
           "scopes": {
             "harmony:compact": {
               "released": {
-                "visibility": "hidden"
+                "visibility": "hidden",
+                "mounts": {
+                  "pre_adoption": {
+                    "visibility": "more"
+                  }
+                }
               },
               "recommended": {
                 "visibility": "hidden"
@@ -7140,7 +7176,12 @@
             },
             "harmony:regular": {
               "released": {
-                "visibility": "hidden"
+                "visibility": "hidden",
+                "mounts": {
+                  "pre_adoption": {
+                    "visibility": "more"
+                  }
+                }
               },
               "recommended": {
                 "visibility": "hidden"
@@ -7148,7 +7189,12 @@
             },
             "ios:compact": {
               "released": {
-                "visibility": "hidden"
+                "visibility": "hidden",
+                "mounts": {
+                  "pre_adoption": {
+                    "visibility": "more"
+                  }
+                }
               },
               "recommended": {
                 "visibility": "hidden"
@@ -7156,7 +7202,12 @@
             },
             "ios:regular": {
               "released": {
-                "visibility": "hidden"
+                "visibility": "hidden",
+                "mounts": {
+                  "pre_adoption": {
+                    "visibility": "more"
+                  }
+                }
               },
               "recommended": {
                 "visibility": "hidden"
@@ -7169,7 +7220,12 @@
           "scopes": {
             "harmony:compact": {
               "released": {
-                "visibility": "hidden"
+                "visibility": "hidden",
+                "mounts": {
+                  "pre_adoption": {
+                    "visibility": "more"
+                  }
+                }
               },
               "recommended": {
                 "visibility": "hidden"
@@ -7177,7 +7233,12 @@
             },
             "harmony:regular": {
               "released": {
-                "visibility": "hidden"
+                "visibility": "hidden",
+                "mounts": {
+                  "pre_adoption": {
+                    "visibility": "more"
+                  }
+                }
               },
               "recommended": {
                 "visibility": "hidden"
@@ -7185,7 +7246,12 @@
             },
             "ios:compact": {
               "released": {
-                "visibility": "hidden"
+                "visibility": "hidden",
+                "mounts": {
+                  "pre_adoption": {
+                    "visibility": "more"
+                  }
+                }
               },
               "recommended": {
                 "visibility": "hidden"
@@ -7193,7 +7259,12 @@
             },
             "ios:regular": {
               "released": {
-                "visibility": "hidden"
+                "visibility": "hidden",
+                "mounts": {
+                  "pre_adoption": {
+                    "visibility": "more"
+                  }
+                }
               },
               "recommended": {
                 "visibility": "hidden"
@@ -7206,7 +7277,12 @@
           "scopes": {
             "harmony:compact": {
               "released": {
-                "visibility": "hidden"
+                "visibility": "hidden",
+                "mounts": {
+                  "pre_adoption": {
+                    "visibility": "more"
+                  }
+                }
               },
               "recommended": {
                 "visibility": "hidden"
@@ -7214,7 +7290,12 @@
             },
             "harmony:regular": {
               "released": {
-                "visibility": "hidden"
+                "visibility": "hidden",
+                "mounts": {
+                  "pre_adoption": {
+                    "visibility": "more"
+                  }
+                }
               },
               "recommended": {
                 "visibility": "hidden"
@@ -7222,7 +7303,12 @@
             },
             "ios:compact": {
               "released": {
-                "visibility": "hidden"
+                "visibility": "hidden",
+                "mounts": {
+                  "pre_adoption": {
+                    "visibility": "more"
+                  }
+                }
               },
               "recommended": {
                 "visibility": "hidden"
@@ -7230,7 +7316,12 @@
             },
             "ios:regular": {
               "released": {
-                "visibility": "hidden"
+                "visibility": "hidden",
+                "mounts": {
+                  "pre_adoption": {
+                    "visibility": "more"
+                  }
+                }
               },
               "recommended": {
                 "visibility": "hidden"
@@ -7243,7 +7334,12 @@
           "scopes": {
             "harmony:compact": {
               "released": {
-                "visibility": "hidden"
+                "visibility": "hidden",
+                "mounts": {
+                  "pre_adoption": {
+                    "visibility": "more"
+                  }
+                }
               },
               "recommended": {
                 "visibility": "hidden"
@@ -7251,7 +7347,12 @@
             },
             "harmony:regular": {
               "released": {
-                "visibility": "hidden"
+                "visibility": "hidden",
+                "mounts": {
+                  "pre_adoption": {
+                    "visibility": "more"
+                  }
+                }
               },
               "recommended": {
                 "visibility": "hidden"
@@ -7264,7 +7365,12 @@
           "scopes": {
             "harmony:compact": {
               "released": {
-                "visibility": "hidden"
+                "visibility": "hidden",
+                "mounts": {
+                  "pre_adoption": {
+                    "visibility": "more"
+                  }
+                }
               },
               "recommended": {
                 "visibility": "hidden"
@@ -7272,7 +7378,12 @@
             },
             "harmony:regular": {
               "released": {
-                "visibility": "hidden"
+                "visibility": "hidden",
+                "mounts": {
+                  "pre_adoption": {
+                    "visibility": "more"
+                  }
+                }
               },
               "recommended": {
                 "visibility": "hidden"
@@ -7285,7 +7396,12 @@
           "scopes": {
             "ios:compact": {
               "released": {
-                "visibility": "hidden"
+                "visibility": "hidden",
+                "mounts": {
+                  "pre_adoption": {
+                    "visibility": "more"
+                  }
+                }
               },
               "recommended": {
                 "visibility": "hidden"
@@ -7293,7 +7409,12 @@
             },
             "ios:regular": {
               "released": {
-                "visibility": "hidden"
+                "visibility": "hidden",
+                "mounts": {
+                  "pre_adoption": {
+                    "visibility": "more"
+                  }
+                }
               },
               "recommended": {
                 "visibility": "hidden"
@@ -7306,7 +7427,12 @@
           "scopes": {
             "ios:compact": {
               "released": {
-                "visibility": "hidden"
+                "visibility": "hidden",
+                "mounts": {
+                  "pre_adoption": {
+                    "visibility": "more"
+                  }
+                }
               },
               "recommended": {
                 "visibility": "hidden"
@@ -7314,7 +7440,12 @@
             },
             "ios:regular": {
               "released": {
-                "visibility": "hidden"
+                "visibility": "hidden",
+                "mounts": {
+                  "pre_adoption": {
+                    "visibility": "more"
+                  }
+                }
               },
               "recommended": {
                 "visibility": "hidden"
@@ -7327,7 +7458,12 @@
           "scopes": {
             "ios:compact": {
               "released": {
-                "visibility": "hidden"
+                "visibility": "hidden",
+                "mounts": {
+                  "pre_adoption": {
+                    "visibility": "more"
+                  }
+                }
               },
               "recommended": {
                 "visibility": "hidden"
@@ -7335,7 +7471,12 @@
             },
             "ios:regular": {
               "released": {
-                "visibility": "hidden"
+                "visibility": "hidden",
+                "mounts": {
+                  "pre_adoption": {
+                    "visibility": "more"
+                  }
+                }
               },
               "recommended": {
                 "visibility": "hidden"
@@ -7348,7 +7489,12 @@
           "scopes": {
             "ios:compact": {
               "released": {
-                "visibility": "hidden"
+                "visibility": "hidden",
+                "mounts": {
+                  "pre_adoption": {
+                    "visibility": "more"
+                  }
+                }
               },
               "recommended": {
                 "visibility": "hidden"
@@ -7356,7 +7502,12 @@
             },
             "ios:regular": {
               "released": {
-                "visibility": "hidden"
+                "visibility": "hidden",
+                "mounts": {
+                  "pre_adoption": {
+                    "visibility": "more"
+                  }
+                }
               },
               "recommended": {
                 "visibility": "hidden"
@@ -7369,7 +7520,12 @@
           "scopes": {
             "ios:compact": {
               "released": {
-                "visibility": "hidden"
+                "visibility": "hidden",
+                "mounts": {
+                  "pre_adoption": {
+                    "visibility": "pinned"
+                  }
+                }
               },
               "recommended": {
                 "visibility": "hidden"
@@ -7377,7 +7533,12 @@
             },
             "ios:regular": {
               "released": {
-                "visibility": "hidden"
+                "visibility": "hidden",
+                "mounts": {
+                  "pre_adoption": {
+                    "visibility": "pinned"
+                  }
+                }
               },
               "recommended": {
                 "visibility": "hidden"
@@ -7390,7 +7551,12 @@
           "scopes": {
             "ios:compact": {
               "released": {
-                "visibility": "hidden"
+                "visibility": "hidden",
+                "mounts": {
+                  "pre_adoption": {
+                    "visibility": "pinned"
+                  }
+                }
               },
               "recommended": {
                 "visibility": "hidden"
@@ -7398,7 +7564,12 @@
             },
             "ios:regular": {
               "released": {
-                "visibility": "hidden"
+                "visibility": "hidden",
+                "mounts": {
+                  "pre_adoption": {
+                    "visibility": "pinned"
+                  }
+                }
               },
               "recommended": {
                 "visibility": "hidden"
@@ -7469,17 +7640,17 @@
     {
       "region_id": "core/composer.trailing-actions",
       "domain": "chat",
-      "count_rule": "none",
+      "count_rule": "overflow",
       "scopes": {
         "web:compact": {
           "released": {
-            "count_rule": "none",
+            "count_rule": "overflow",
             "order": [
               "module/voice/call"
             ]
           },
           "recommended": {
-            "count_rule": "none",
+            "count_rule": "overflow",
             "order": [
               "module/voice/call"
             ]
@@ -7487,13 +7658,13 @@
         },
         "web:regular": {
           "released": {
-            "count_rule": "none",
+            "count_rule": "overflow",
             "order": [
               "module/voice/call"
             ]
           },
           "recommended": {
-            "count_rule": "none",
+            "count_rule": "overflow",
             "order": [
               "module/voice/call"
             ]
@@ -7714,11 +7885,11 @@
     {
       "region_id": "core/composer.status-bar",
       "domain": "chat",
-      "count_rule": "none",
+      "count_rule": "overflow",
       "scopes": {
         "web:compact": {
           "released": {
-            "count_rule": "none",
+            "count_rule": "overflow",
             "order": [
               "core/composer.status-source",
               "core/composer.status-workspace",
@@ -7726,7 +7897,7 @@
             ]
           },
           "recommended": {
-            "count_rule": "none",
+            "count_rule": "overflow",
             "order": [
               "core/composer.status-source",
               "core/composer.status-workspace",
@@ -7736,7 +7907,7 @@
         },
         "web:regular": {
           "released": {
-            "count_rule": "none",
+            "count_rule": "overflow",
             "order": [
               "core/composer.status-source",
               "core/composer.status-workspace",
@@ -7744,7 +7915,7 @@
             ]
           },
           "recommended": {
-            "count_rule": "none",
+            "count_rule": "overflow",
             "order": [
               "core/composer.status-source",
               "core/composer.status-workspace",
@@ -8440,7 +8611,12 @@
           "scopes": {
             "android:compact": {
               "released": {
-                "visibility": "hidden"
+                "visibility": "hidden",
+                "mounts": {
+                  "pre_adoption": {
+                    "visibility": "more"
+                  }
+                }
               },
               "recommended": {
                 "visibility": "hidden"
@@ -8448,7 +8624,12 @@
             },
             "android:regular": {
               "released": {
-                "visibility": "hidden"
+                "visibility": "hidden",
+                "mounts": {
+                  "pre_adoption": {
+                    "visibility": "more"
+                  }
+                }
               },
               "recommended": {
                 "visibility": "hidden"
@@ -8615,7 +8796,6 @@
         "android:compact": {
           "released": {
             "count_rule": "content",
-            "limit": 5,
             "order": [
               "core/navigation.conversation-row-direction-badge"
             ]
@@ -8631,7 +8811,6 @@
         "android:regular": {
           "released": {
             "count_rule": "content",
-            "limit": 5,
             "order": [
               "core/navigation.conversation-row-direction-badge"
             ]
@@ -8647,7 +8826,6 @@
         "harmony:compact": {
           "released": {
             "count_rule": "content",
-            "limit": 5,
             "order": [
               "core/navigation.conversation-row-direction-badge"
             ]
@@ -8663,7 +8841,6 @@
         "harmony:regular": {
           "released": {
             "count_rule": "content",
-            "limit": 5,
             "order": [
               "core/navigation.conversation-row-direction-badge"
             ]
@@ -8679,7 +8856,6 @@
         "ios:compact": {
           "released": {
             "count_rule": "content",
-            "limit": 5,
             "order": [
               "core/navigation.conversation-row-direction-badge"
             ]
@@ -8695,7 +8871,6 @@
         "ios:regular": {
           "released": {
             "count_rule": "content",
-            "limit": 5,
             "order": [
               "core/navigation.conversation-row-direction-badge"
             ]
@@ -8711,7 +8886,6 @@
         "macos:regular": {
           "released": {
             "count_rule": "content",
-            "limit": 5,
             "order": [
               "core/navigation.conversation-row-direction-badge"
             ]
@@ -10608,7 +10782,6 @@
         "ios:compact": {
           "released": {
             "count_rule": "protected_total",
-            "limit": 4,
             "order": [
               "core/navigation.phone-messages"
             ]
@@ -10624,7 +10797,6 @@
         "web:compact": {
           "released": {
             "count_rule": "protected_total",
-            "limit": 4,
             "order": [
               "core/navigation.phone-messages",
               "core/navigation.phone-external-chats"
@@ -10642,7 +10814,6 @@
         "web:regular": {
           "released": {
             "count_rule": "protected_total",
-            "limit": 4,
             "order": [
               "core/navigation.phone-messages",
               "core/navigation.phone-external-chats"
@@ -13536,7 +13707,12 @@
           "scopes": {
             "android:compact": {
               "released": {
-                "visibility": "hidden"
+                "visibility": "hidden",
+                "mounts": {
+                  "pre_adoption": {
+                    "visibility": "more"
+                  }
+                }
               },
               "recommended": {
                 "visibility": "hidden"
@@ -13544,7 +13720,12 @@
             },
             "android:regular": {
               "released": {
-                "visibility": "hidden"
+                "visibility": "hidden",
+                "mounts": {
+                  "pre_adoption": {
+                    "visibility": "more"
+                  }
+                }
               },
               "recommended": {
                 "visibility": "hidden"
@@ -13557,7 +13738,12 @@
           "scopes": {
             "android:compact": {
               "released": {
-                "visibility": "hidden"
+                "visibility": "hidden",
+                "mounts": {
+                  "pre_adoption": {
+                    "visibility": "more"
+                  }
+                }
               },
               "recommended": {
                 "visibility": "hidden"
@@ -13565,7 +13751,12 @@
             },
             "android:regular": {
               "released": {
-                "visibility": "hidden"
+                "visibility": "hidden",
+                "mounts": {
+                  "pre_adoption": {
+                    "visibility": "more"
+                  }
+                }
               },
               "recommended": {
                 "visibility": "hidden"
@@ -16239,7 +16430,12 @@
           "scopes": {
             "android:compact": {
               "released": {
-                "visibility": "hidden"
+                "visibility": "hidden",
+                "mounts": {
+                  "pre_adoption": {
+                    "visibility": "more"
+                  }
+                }
               },
               "recommended": {
                 "visibility": "hidden"
@@ -16247,7 +16443,12 @@
             },
             "android:regular": {
               "released": {
-                "visibility": "hidden"
+                "visibility": "hidden",
+                "mounts": {
+                  "pre_adoption": {
+                    "visibility": "more"
+                  }
+                }
               },
               "recommended": {
                 "visibility": "hidden"
@@ -16260,7 +16461,12 @@
           "scopes": {
             "android:compact": {
               "released": {
-                "visibility": "hidden"
+                "visibility": "hidden",
+                "mounts": {
+                  "pre_adoption": {
+                    "visibility": "more"
+                  }
+                }
               },
               "recommended": {
                 "visibility": "hidden"
@@ -16268,7 +16474,12 @@
             },
             "android:regular": {
               "released": {
-                "visibility": "hidden"
+                "visibility": "hidden",
+                "mounts": {
+                  "pre_adoption": {
+                    "visibility": "more"
+                  }
+                }
               },
               "recommended": {
                 "visibility": "hidden"
@@ -16281,7 +16492,12 @@
           "scopes": {
             "android:compact": {
               "released": {
-                "visibility": "hidden"
+                "visibility": "hidden",
+                "mounts": {
+                  "pre_adoption": {
+                    "visibility": "more"
+                  }
+                }
               },
               "recommended": {
                 "visibility": "hidden"
@@ -16289,7 +16505,12 @@
             },
             "android:regular": {
               "released": {
-                "visibility": "hidden"
+                "visibility": "hidden",
+                "mounts": {
+                  "pre_adoption": {
+                    "visibility": "more"
+                  }
+                }
               },
               "recommended": {
                 "visibility": "hidden"
@@ -16302,7 +16523,12 @@
           "scopes": {
             "android:compact": {
               "released": {
-                "visibility": "hidden"
+                "visibility": "hidden",
+                "mounts": {
+                  "pre_adoption": {
+                    "visibility": "more"
+                  }
+                }
               },
               "recommended": {
                 "visibility": "hidden"
@@ -16310,7 +16536,12 @@
             },
             "android:regular": {
               "released": {
-                "visibility": "hidden"
+                "visibility": "hidden",
+                "mounts": {
+                  "pre_adoption": {
+                    "visibility": "more"
+                  }
+                }
               },
               "recommended": {
                 "visibility": "hidden"
@@ -21810,7 +22041,12 @@
           "scopes": {
             "android:compact": {
               "released": {
-                "visibility": "hidden"
+                "visibility": "hidden",
+                "mounts": {
+                  "pre_adoption": {
+                    "visibility": "more"
+                  }
+                }
               },
               "recommended": {
                 "visibility": "hidden"
@@ -21818,7 +22054,12 @@
             },
             "android:regular": {
               "released": {
-                "visibility": "hidden"
+                "visibility": "hidden",
+                "mounts": {
+                  "pre_adoption": {
+                    "visibility": "more"
+                  }
+                }
               },
               "recommended": {
                 "visibility": "hidden"
@@ -21831,7 +22072,12 @@
           "scopes": {
             "android:compact": {
               "released": {
-                "visibility": "hidden"
+                "visibility": "hidden",
+                "mounts": {
+                  "pre_adoption": {
+                    "visibility": "more"
+                  }
+                }
               },
               "recommended": {
                 "visibility": "hidden"
@@ -21839,7 +22085,12 @@
             },
             "android:regular": {
               "released": {
-                "visibility": "hidden"
+                "visibility": "hidden",
+                "mounts": {
+                  "pre_adoption": {
+                    "visibility": "more"
+                  }
+                }
               },
               "recommended": {
                 "visibility": "hidden"

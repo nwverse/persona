@@ -191,39 +191,222 @@ func TestReleasedForHostMatchesDecoderContractForAllFiveHosts(t *testing.T) {
 			}
 		}
 		if host == assistantwire.UIPlacementHostWeb {
-			// Verify multi-mount buckets on core/message.more (desktop vs context).
-			var foundDesktop, foundContext bool
+			// Verify multi-mount buckets on core/message.more (desktop vs context vs side, no unmounted bucket).
+			var foundDesktop, foundContext, foundSide, foundUnmounted bool
 			for _, b := range buckets {
-				if b.Scope == "web:regular" && b.RegionID == "core/message.more" && b.Mount == "desktop" {
-					foundDesktop = true
-					for _, e := range b.Entries {
-						if e.ID == "core/message.promote-side-question" && e.Visibility != assistantwire.UIPlacementVisibilityPinned {
-							t.Errorf("desktop promote-side-question = %q, want pinned", e.Visibility)
+				if b.Scope == "web:regular" && b.RegionID == "core/message.more" {
+					switch b.Mount {
+					case "":
+						foundUnmounted = true
+					case "desktop":
+						foundDesktop = true
+						for _, e := range b.Entries {
+							if e.ID == "core/message.promote-side-question" && e.Visibility != assistantwire.UIPlacementVisibilityPinned {
+								t.Errorf("desktop promote-side-question = %q, want pinned", e.Visibility)
+							}
+							if e.ID == "core/message.send-to-parent" && e.Visibility != assistantwire.UIPlacementVisibilityPinned {
+								t.Errorf("desktop send-to-parent = %q, want pinned", e.Visibility)
+							}
 						}
-						if e.ID == "core/message.send-to-parent" && e.Visibility != assistantwire.UIPlacementVisibilityPinned {
-							t.Errorf("desktop send-to-parent = %q, want pinned", e.Visibility)
+					case "context":
+						foundContext = true
+						for _, e := range b.Entries {
+							if e.ID == "core/message.promote-side-question" && e.Visibility != assistantwire.UIPlacementVisibilityHidden {
+								t.Errorf("context promote-side-question = %q, want hidden", e.Visibility)
+							}
+							if e.ID == "core/message.send-to-parent" && e.Visibility != assistantwire.UIPlacementVisibilityMore {
+								t.Errorf("context send-to-parent = %q, want more", e.Visibility)
+							}
 						}
-					}
-				}
-				if b.Scope == "web:regular" && b.RegionID == "core/message.more" && b.Mount == "context" {
-					foundContext = true
-					for _, e := range b.Entries {
-						if e.ID == "core/message.promote-side-question" && e.Visibility != assistantwire.UIPlacementVisibilityHidden {
-							t.Errorf("context promote-side-question = %q, want hidden", e.Visibility)
-						}
-						if e.ID == "core/message.send-to-parent" && e.Visibility != assistantwire.UIPlacementVisibilityMore {
-							t.Errorf("context send-to-parent = %q, want more", e.Visibility)
-						}
+					case "side":
+						foundSide = true
 					}
 				}
 			}
-			if !foundDesktop || !foundContext {
-				t.Errorf("expected desktop and context mount buckets for core/message.more (desktop=%v, context=%v)", foundDesktop, foundContext)
+			if !foundDesktop || !foundContext || !foundSide || foundUnmounted {
+				t.Errorf("core/message.more mounts: desktop=%v context=%v side=%v unmounted=%v, want true/true/true/false",
+					foundDesktop, foundContext, foundSide, foundUnmounted)
+			}
+		}
+		for _, b := range buckets {
+			if b.Mount == "pre_adoption" || b.Mount == "fixed" {
+				t.Errorf("host %s %s %s: governance-only mount %q must never appear in ReleasedForHost", host, b.Scope, b.RegionID, b.Mount)
+			}
+			if b.Limit != nil {
+				if !(host == assistantwire.UIPlacementHostWeb && b.RegionID == "core/navigation.sidebar-conversations" && *b.Limit == 5) {
+					t.Errorf("host %s %s %s: unexpected released limit %d (only web sidebar-conversations has released limit 5)",
+						host, b.Scope, b.RegionID, *b.Limit)
+				}
 			}
 		}
 	}
 	if got := source.ReleasedForHost("unknown"); got != nil {
 		t.Errorf("unknown host returned %d buckets, want nil", len(got))
+	}
+}
+
+func TestReleasedForHostMatchesFreshUnadoptedReality(t *testing.T) {
+	source := uiplacementscatalog.DefaultReleasedSource()
+	findBucket := func(buckets []assistantwire.UIPlacementResolvedBucket, scope assistantwire.UIPlacementScope, region assistantwire.UIPlacementRegionID, mount assistantwire.UIPlacementMountID) assistantwire.UIPlacementResolvedBucket {
+		t.Helper()
+		for _, b := range buckets {
+			if b.Scope == scope && b.RegionID == region && b.Mount == mount {
+				return b
+			}
+		}
+		t.Fatalf("missing bucket %s %s mount=%q", scope, region, mount)
+		return assistantwire.UIPlacementResolvedBucket{}
+	}
+	visMap := func(b assistantwire.UIPlacementResolvedBucket) map[assistantwire.UIPlacementID]assistantwire.UIPlacementVisibility {
+		out := make(map[assistantwire.UIPlacementID]assistantwire.UIPlacementVisibility, len(b.Entries))
+		for _, e := range b.Entries {
+			out[e.ID] = e.Visibility
+		}
+		return out
+	}
+
+	web := source.ReleasedForHost(assistantwire.UIPlacementHostWeb)
+
+	// 1. Desktop conversation header: 5 pinned buttons in BUNDLED_HEADER_ORDER, no released limit.
+	headerReg := findBucket(web, "web:regular", uiplacementscatalog.ConversationHeader, "")
+	if headerReg.Limit != nil {
+		t.Errorf("web:regular conversation.header limit = %d, want nil", *headerReg.Limit)
+	}
+	var pinnedHeader []assistantwire.UIPlacementID
+	for _, e := range headerReg.Entries {
+		if e.Visibility == assistantwire.UIPlacementVisibilityPinned {
+			pinnedHeader = append(pinnedHeader, e.ID)
+		}
+	}
+	wantPinnedHeader := []assistantwire.UIPlacementID{
+		uiplacementscatalog.ConversationLocate,
+		uiplacementscatalog.ConversationOverview,
+		uiplacementscatalog.ConversationFiles,
+		uiplacementscatalog.ConversationNewChat,
+		uiplacementscatalog.ConversationTasks,
+	}
+	if !slices.Equal(pinnedHeader, wantPinnedHeader) {
+		t.Errorf("web:regular conversation.header pinned = %v, want %v", pinnedHeader, wantPinnedHeader)
+	}
+
+	// 2. Sidebar conversations: Web released limit 5 (RECENT_DEFAULT), non-Web hosts have no released limit.
+	for _, scope := range []assistantwire.UIPlacementScope{"web:compact", "web:regular"} {
+		sb := findBucket(web, scope, "core/navigation.sidebar-conversations", "")
+		if sb.Limit == nil || *sb.Limit != 5 {
+			t.Errorf("%s sidebar-conversations limit = %v, want 5", scope, sb.Limit)
+		}
+	}
+
+	// 3. Sidebar Agents section: pre-adoption archives and mark-all-seen are pinned unmounted.
+	agents := findBucket(web, "web:regular", "core/navigation.sidebar-agents", "")
+	if agents.Limit != nil {
+		t.Errorf("web:regular sidebar-agents limit = %d, want nil", *agents.Limit)
+	}
+	agentsVis := visMap(agents)
+	for _, id := range []assistantwire.UIPlacementID{"core/navigation.sidebar-agents-archives", "core/navigation.sidebar-agents-mark-all-seen"} {
+		if agentsVis[id] != assistantwire.UIPlacementVisibilityPinned {
+			t.Errorf("sidebar-agents %s = %q, want pinned", id, agentsVis[id])
+		}
+	}
+
+	// 4. Tasks detail toolbar: pre-adoption overflow actions are "more" unmounted.
+	taskDetail := findBucket(web, "web:regular", "core/tasks.detail-toolbar", "")
+	taskVis := visMap(taskDetail)
+	for _, id := range []assistantwire.UIPlacementID{
+		"core/tasks.split", "core/tasks.merge", "core/tasks.parent", "core/tasks.subtask",
+		"core/tasks.trace", "core/tasks.add-gate", "core/tasks.add-decision", "core/tasks.external-run",
+	} {
+		if taskVis[id] != assistantwire.UIPlacementVisibilityMore {
+			t.Errorf("tasks.detail-toolbar %s = %q, want more", id, taskVis[id])
+		}
+	}
+
+	// 5. Schedules attention: pre-adoption actions are "pinned" unmounted.
+	sched := findBucket(web, "web:regular", "core/schedules.attention", "")
+	schedVis := visMap(sched)
+	for _, id := range []assistantwire.UIPlacementID{
+		"core/schedules.attention-open-chat", "core/schedules.attention-discuss-main",
+		"core/schedules.attention-mark-handled", "core/schedules.attention-mark-seen",
+		"core/schedules.attention-toggle-quiet",
+	} {
+		if schedVis[id] != assistantwire.UIPlacementVisibilityPinned {
+			t.Errorf("schedules.attention %s = %q, want pinned", id, schedVis[id])
+		}
+	}
+
+	// 6. Mobile tab bar: no released limit, protected_total rule, phone-external-chats pinned & phone-messages hidden.
+	tabBar := findBucket(web, "web:compact", uiplacementscatalog.MobileTabBar, "")
+	if tabBar.Limit != nil {
+		t.Errorf("mobile-tab-bar limit = %d, want nil", *tabBar.Limit)
+	}
+	if tabBar.CountRule != assistantwire.UIPlacementCountRuleProtectedTotal {
+		t.Errorf("mobile-tab-bar count_rule = %q, want protected_total", tabBar.CountRule)
+	}
+	tabVis := visMap(tabBar)
+	if tabVis[uiplacementscatalog.PhoneMessages] != assistantwire.UIPlacementVisibilityHidden ||
+		tabVis["core/navigation.phone-external-chats"] != assistantwire.UIPlacementVisibilityPinned {
+		t.Errorf("mobile-tab-bar vis = %v, want phone-messages=hidden phone-external-chats=pinned", tabVis)
+	}
+
+	// 7. Composer status-bar & trailing-actions count_rule = overflow, voice call is pinned unmounted.
+	statusBar := findBucket(web, "web:regular", "core/composer.status-bar", "")
+	if statusBar.CountRule != assistantwire.UIPlacementCountRuleOverflow {
+		t.Errorf("composer.status-bar count_rule = %q, want overflow", statusBar.CountRule)
+	}
+	trailing := findBucket(web, "web:regular", "core/composer.trailing-actions", "")
+	if trailing.CountRule != assistantwire.UIPlacementCountRuleOverflow {
+		t.Errorf("composer.trailing-actions count_rule = %q, want overflow", trailing.CountRule)
+	}
+	if visMap(trailing)["module/voice/call"] != assistantwire.UIPlacementVisibilityPinned {
+		t.Errorf("composer.trailing-actions module/voice/call = %q, want pinned", visMap(trailing)["module/voice/call"])
+	}
+
+	// 8. core/message.more: exactly 3 mounts (desktop, context, side) and no unmounted bucket.
+	for _, scope := range []assistantwire.UIPlacementScope{"web:compact", "web:regular"} {
+		desktop := visMap(findBucket(web, scope, "core/message.more", "desktop"))
+		context := visMap(findBucket(web, scope, "core/message.more", "context"))
+		side := visMap(findBucket(web, scope, "core/message.more", "side"))
+		if desktop["core/message.send-to-parent"] != assistantwire.UIPlacementVisibilityPinned ||
+			desktop["core/message.promote-side-question"] != assistantwire.UIPlacementVisibilityPinned ||
+			desktop["core/message.pick-for-forward"] != assistantwire.UIPlacementVisibilityHidden {
+			t.Errorf("%s message.more desktop = %v", scope, desktop)
+		}
+		if context["core/message.send-to-parent"] != assistantwire.UIPlacementVisibilityMore ||
+			context["core/message.promote-side-question"] != assistantwire.UIPlacementVisibilityHidden ||
+			context["core/message.pick-for-forward"] != assistantwire.UIPlacementVisibilityMore {
+			t.Errorf("%s message.more context = %v", scope, context)
+		}
+		if side["core/message.send-to-parent"] != assistantwire.UIPlacementVisibilityMore ||
+			side["core/message.promote-side-question"] != assistantwire.UIPlacementVisibilityHidden ||
+			side["core/message.pick-for-forward"] != assistantwire.UIPlacementVisibilityHidden {
+			t.Errorf("%s message.more side = %v", scope, side)
+		}
+	}
+
+	// 9. Native pre-adoption visibility (Android 9, iOS 11, Harmony 7) is projected directly unmounted.
+	android := source.ReleasedForHost(assistantwire.UIPlacementHostAndroid)
+	if visMap(findBucket(android, "android:compact", "core/agents.row-menu", ""))["core/agents.row-share"] != assistantwire.UIPlacementVisibilityMore {
+		t.Error("android core/agents.row-share must release as more")
+	}
+	if visMap(findBucket(android, "android:compact", "core/files.browser-toolbar", ""))["core/files.open-terminal-here"] != assistantwire.UIPlacementVisibilityMore {
+		t.Error("android core/files.open-terminal-here must release as more")
+	}
+	ios := source.ReleasedForHost(assistantwire.UIPlacementHostIos)
+	if visMap(findBucket(ios, "ios:compact", "core/composer.actions", ""))["module/voice/call"] != assistantwire.UIPlacementVisibilityPinned {
+		t.Error("ios module/voice/call must release as pinned")
+	}
+	if visMap(findBucket(ios, "ios:compact", "core/message.footer", ""))["core/message.select-messages"] != assistantwire.UIPlacementVisibilityMore {
+		t.Error("ios core/message.select-messages must release as more")
+	}
+	if visMap(findBucket(ios, "ios:compact", "core/model.agy-accounts", ""))["core/model.agy-manage-accounts"] != assistantwire.UIPlacementVisibilityPinned {
+		t.Error("ios core/model.agy-manage-accounts must release as pinned")
+	}
+	harmony := source.ReleasedForHost(assistantwire.UIPlacementHostHarmony)
+	if visMap(findBucket(harmony, "harmony:compact", "core/message.footer", ""))["core/message.ask-on-side"] != assistantwire.UIPlacementVisibilityMore {
+		t.Error("harmony core/message.ask-on-side must release as more")
+	}
+	if visMap(findBucket(harmony, "harmony:compact", "core/composer.actions", ""))["core/composer.mention"] != assistantwire.UIPlacementVisibilityMore {
+		t.Error("harmony core/composer.mention must release as more")
 	}
 }
 

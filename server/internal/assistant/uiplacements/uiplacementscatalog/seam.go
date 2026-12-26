@@ -104,36 +104,38 @@ func ReleasedForHost(host assistantwire.UIPlacementHost) []assistantwire.UIPlace
 				if !ok {
 					continue
 				}
-				rel := se.released
+				vis, slot, variant, realMounts := se.released.EffectiveReleased()
 				baseEntries = append(baseEntries, assistantwire.UIPlacementResolvedEntry{
 					ID:         id,
-					Visibility: rel.visibility,
-					Slot:       rel.slot,
-					Variant:    rel.variant,
+					Visibility: vis,
+					Slot:       slot,
+					Variant:    variant,
 					Source:     assistantwire.UIPlacementResolvedSourceReleased,
 				})
-				for m := range rel.mounts {
+				for m := range realMounts {
 					mountSet[m] = true
 				}
 			}
 			if len(baseEntries) == 0 {
 				continue
 			}
-			var limitCopy *int
-			if sr.released.limit != nil {
-				v := *sr.released.limit
-				limitCopy = &v
-			}
-			buckets = append(buckets, assistantwire.UIPlacementResolvedBucket{
-				Scope:     scope,
-				RegionID:  region.regionID,
-				CountRule: assistantwire.UIPlacementCountRule(sr.released.countRule.String()),
-				Limit:     limitCopy,
-				Variant:   sr.released.variant,
-				Indent:    releasedIndent(region.regionID, scope),
-				Entries:   baseEntries,
-			})
+			// Genuine multi-mount regions (such as core/message.more with desktop/context/side) emit only
+			// their explicit mount buckets, never an unmounted bucket.
 			if len(mountSet) == 0 {
+				var limitCopy *int
+				if sr.released.limit != nil {
+					v := *sr.released.limit
+					limitCopy = &v
+				}
+				buckets = append(buckets, assistantwire.UIPlacementResolvedBucket{
+					Scope:     scope,
+					RegionID:  region.regionID,
+					CountRule: assistantwire.UIPlacementCountRule(sr.released.countRule.String()),
+					Limit:     limitCopy,
+					Variant:   sr.released.variant,
+					Indent:    releasedIndent(region.regionID, scope),
+					Entries:   baseEntries,
+				})
 				continue
 			}
 			mountNames := slices.Collect(maps.Keys(mountSet))
@@ -149,9 +151,8 @@ func ReleasedForHost(host assistantwire.UIPlacementHost) []assistantwire.UIPlace
 					if !ok {
 						continue
 					}
-					rel := se.released
-					vis, slot, variant := rel.visibility, rel.slot, rel.variant
-					if override, hasMount := rel.mounts[mountName]; hasMount {
+					vis, slot, variant, realMounts := se.released.EffectiveReleased()
+					if override, hasMount := realMounts[mountName]; hasMount {
 						vis = override.visibility
 						if override.slot != "" {
 							slot = override.slot

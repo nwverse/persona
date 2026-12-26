@@ -30,7 +30,6 @@ object UIPlacementsReleasedGen {
                 regionId = "core/conversation.header",
                 scope = "android:compact",
                 countRule = UIPlacementCountRule.Overflow,
-                limit = 4,
                 entries = listOf(
                     UIPlacementReleasedEntry(id = "core/conversation.session-overview", visibility = UIPlacementVisibility.More),
                     UIPlacementReleasedEntry(id = "core/conversation.files", visibility = UIPlacementVisibility.More),
@@ -47,7 +46,6 @@ object UIPlacementsReleasedGen {
                 regionId = "core/conversation.header",
                 scope = "android:regular",
                 countRule = UIPlacementCountRule.Overflow,
-                limit = 4,
                 entries = listOf(
                     UIPlacementReleasedEntry(id = "core/conversation.session-overview", visibility = UIPlacementVisibility.More),
                     UIPlacementReleasedEntry(id = "core/conversation.files", visibility = UIPlacementVisibility.More),
@@ -167,7 +165,7 @@ object UIPlacementsReleasedGen {
                 entries = listOf(
                     UIPlacementReleasedEntry(id = "core/files.view-mode", visibility = UIPlacementVisibility.More),
                     UIPlacementReleasedEntry(id = "core/files.preview-reload", visibility = UIPlacementVisibility.More),
-                    UIPlacementReleasedEntry(id = "core/files.preview-share", visibility = UIPlacementVisibility.Hidden),
+                    UIPlacementReleasedEntry(id = "core/files.preview-share", visibility = UIPlacementVisibility.More),
                 ),
             ),
             "android:regular" to UIPlacementReleasedRegion(
@@ -177,7 +175,7 @@ object UIPlacementsReleasedGen {
                 entries = listOf(
                     UIPlacementReleasedEntry(id = "core/files.view-mode", visibility = UIPlacementVisibility.More),
                     UIPlacementReleasedEntry(id = "core/files.preview-reload", visibility = UIPlacementVisibility.More),
-                    UIPlacementReleasedEntry(id = "core/files.preview-share", visibility = UIPlacementVisibility.Hidden),
+                    UIPlacementReleasedEntry(id = "core/files.preview-share", visibility = UIPlacementVisibility.More),
                 ),
             ),
         ),
@@ -186,7 +184,6 @@ object UIPlacementsReleasedGen {
                 regionId = "core/navigation.sidebar-conversations",
                 scope = "android:compact",
                 countRule = UIPlacementCountRule.Content,
-                limit = 5,
                 entries = listOf(
                     UIPlacementReleasedEntry(id = "core/navigation.conversation-row-direction-badge", visibility = UIPlacementVisibility.Hidden),
                 ),
@@ -195,7 +192,6 @@ object UIPlacementsReleasedGen {
                 regionId = "core/navigation.sidebar-conversations",
                 scope = "android:regular",
                 countRule = UIPlacementCountRule.Content,
-                limit = 5,
                 entries = listOf(
                     UIPlacementReleasedEntry(id = "core/navigation.conversation-row-direction-badge", visibility = UIPlacementVisibility.Hidden),
                 ),
@@ -284,8 +280,8 @@ object UIPlacementsReleasedGen {
                     UIPlacementReleasedEntry(id = "core/agents.row-close", visibility = UIPlacementVisibility.More),
                     UIPlacementReleasedEntry(id = "core/agents.row-delete", visibility = UIPlacementVisibility.More),
                     UIPlacementReleasedEntry(id = "core/agents.row-archive", visibility = UIPlacementVisibility.More),
-                    UIPlacementReleasedEntry(id = "core/agents.row-share", visibility = UIPlacementVisibility.Hidden),
-                    UIPlacementReleasedEntry(id = "core/agents.row-fork", visibility = UIPlacementVisibility.Hidden),
+                    UIPlacementReleasedEntry(id = "core/agents.row-share", visibility = UIPlacementVisibility.More),
+                    UIPlacementReleasedEntry(id = "core/agents.row-fork", visibility = UIPlacementVisibility.More),
                 ),
             ),
             "android:regular" to UIPlacementReleasedRegion(
@@ -306,8 +302,8 @@ object UIPlacementsReleasedGen {
                     UIPlacementReleasedEntry(id = "core/agents.row-close", visibility = UIPlacementVisibility.More),
                     UIPlacementReleasedEntry(id = "core/agents.row-delete", visibility = UIPlacementVisibility.More),
                     UIPlacementReleasedEntry(id = "core/agents.row-archive", visibility = UIPlacementVisibility.More),
-                    UIPlacementReleasedEntry(id = "core/agents.row-share", visibility = UIPlacementVisibility.Hidden),
-                    UIPlacementReleasedEntry(id = "core/agents.row-fork", visibility = UIPlacementVisibility.Hidden),
+                    UIPlacementReleasedEntry(id = "core/agents.row-share", visibility = UIPlacementVisibility.More),
+                    UIPlacementReleasedEntry(id = "core/agents.row-fork", visibility = UIPlacementVisibility.More),
                 ),
             ),
         ),
@@ -401,10 +397,10 @@ object UIPlacementsReleasedGen {
                     UIPlacementReleasedEntry(id = "core/files.rename", visibility = UIPlacementVisibility.More),
                     UIPlacementReleasedEntry(id = "core/files.move", visibility = UIPlacementVisibility.More),
                     UIPlacementReleasedEntry(id = "core/files.delete", visibility = UIPlacementVisibility.More),
-                    UIPlacementReleasedEntry(id = "core/files.open-terminal-here", visibility = UIPlacementVisibility.Hidden),
-                    UIPlacementReleasedEntry(id = "core/files.download-folder-zip", visibility = UIPlacementVisibility.Hidden),
-                    UIPlacementReleasedEntry(id = "core/files.compress", visibility = UIPlacementVisibility.Hidden),
-                    UIPlacementReleasedEntry(id = "core/files.browser-share", visibility = UIPlacementVisibility.Hidden),
+                    UIPlacementReleasedEntry(id = "core/files.open-terminal-here", visibility = UIPlacementVisibility.More),
+                    UIPlacementReleasedEntry(id = "core/files.download-folder-zip", visibility = UIPlacementVisibility.More),
+                    UIPlacementReleasedEntry(id = "core/files.compress", visibility = UIPlacementVisibility.More),
+                    UIPlacementReleasedEntry(id = "core/files.browser-share", visibility = UIPlacementVisibility.More),
                 ),
             ),
             "android:regular" to UIPlacementReleasedRegion(
@@ -418,10 +414,10 @@ object UIPlacementsReleasedGen {
                     UIPlacementReleasedEntry(id = "core/files.rename", visibility = UIPlacementVisibility.More),
                     UIPlacementReleasedEntry(id = "core/files.move", visibility = UIPlacementVisibility.More),
                     UIPlacementReleasedEntry(id = "core/files.delete", visibility = UIPlacementVisibility.More),
-                    UIPlacementReleasedEntry(id = "core/files.open-terminal-here", visibility = UIPlacementVisibility.Hidden),
-                    UIPlacementReleasedEntry(id = "core/files.download-folder-zip", visibility = UIPlacementVisibility.Hidden),
-                    UIPlacementReleasedEntry(id = "core/files.compress", visibility = UIPlacementVisibility.Hidden),
-                    UIPlacementReleasedEntry(id = "core/files.browser-share", visibility = UIPlacementVisibility.Hidden),
+                    UIPlacementReleasedEntry(id = "core/files.open-terminal-here", visibility = UIPlacementVisibility.More),
+                    UIPlacementReleasedEntry(id = "core/files.download-folder-zip", visibility = UIPlacementVisibility.More),
+                    UIPlacementReleasedEntry(id = "core/files.compress", visibility = UIPlacementVisibility.More),
+                    UIPlacementReleasedEntry(id = "core/files.browser-share", visibility = UIPlacementVisibility.More),
                 ),
             ),
         ),
@@ -637,8 +633,8 @@ object UIPlacementsReleasedGen {
                 entries = listOf(
                     UIPlacementReleasedEntry(id = "core/web-and-document-preview.copy-link", visibility = UIPlacementVisibility.More),
                     UIPlacementReleasedEntry(id = "core/web-and-document-preview.open-tab", visibility = UIPlacementVisibility.More),
-                    UIPlacementReleasedEntry(id = "core/web-and-document-preview.open-app", visibility = UIPlacementVisibility.Hidden),
-                    UIPlacementReleasedEntry(id = "core/web-and-document-preview.share", visibility = UIPlacementVisibility.Hidden),
+                    UIPlacementReleasedEntry(id = "core/web-and-document-preview.open-app", visibility = UIPlacementVisibility.More),
+                    UIPlacementReleasedEntry(id = "core/web-and-document-preview.share", visibility = UIPlacementVisibility.More),
                 ),
             ),
             "android:regular" to UIPlacementReleasedRegion(
@@ -648,8 +644,8 @@ object UIPlacementsReleasedGen {
                 entries = listOf(
                     UIPlacementReleasedEntry(id = "core/web-and-document-preview.copy-link", visibility = UIPlacementVisibility.More),
                     UIPlacementReleasedEntry(id = "core/web-and-document-preview.open-tab", visibility = UIPlacementVisibility.More),
-                    UIPlacementReleasedEntry(id = "core/web-and-document-preview.open-app", visibility = UIPlacementVisibility.Hidden),
-                    UIPlacementReleasedEntry(id = "core/web-and-document-preview.share", visibility = UIPlacementVisibility.Hidden),
+                    UIPlacementReleasedEntry(id = "core/web-and-document-preview.open-app", visibility = UIPlacementVisibility.More),
+                    UIPlacementReleasedEntry(id = "core/web-and-document-preview.share", visibility = UIPlacementVisibility.More),
                 ),
             ),
         ),

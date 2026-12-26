@@ -230,7 +230,9 @@ func chatRegionDecls() []regionDecl {
 		{
 			id: "core/model.agy-accounts", domain: "chat", countRule: CountRuleNone,
 			entries: []entryDecl{
-				hostedEntry("core/model.agy-manage-accounts", hidden, "web", "ios").webPreAdoptionMount(pinned),
+				hostedEntry("core/model.agy-manage-accounts", hidden, "web", "ios").
+					webPreAdoptionMount(pinned).
+					hostPreAdoption("ios", pinned),
 			},
 		},
 		{
@@ -310,10 +312,10 @@ func chatRegionDecls() []regionDecl {
 				webEntry("core/message.add-to-outline", hidden),
 				hostedEntry("core/message.react", hidden, "web", "android", "ios"),
 				hostedEntry("core/message.delete", more, "web", "android", "ios"),
-				hostedEntry("core/message.select-messages", hidden, "android", "ios"),
+				hostedEntry("core/message.select-messages", hidden, "android", "ios").hostPreAdoption("ios", more),
 				hostedEntry("core/message.export-image", hidden, "android"),
-				hostedEntry("core/message.ask-on-side", hidden, "harmony"),
-				hostedEntry("core/message.send-to-main", hidden, "harmony"),
+				hostedEntry("core/message.ask-on-side", hidden, "harmony").hostPreAdoption("harmony", more),
+				hostedEntry("core/message.send-to-main", hidden, "harmony").hostPreAdoption("harmony", more),
 			},
 		},
 		{
@@ -384,17 +386,17 @@ func chatRegionDecls() []regionDecl {
 				webEntry("core/composer.reference-skill", more).webSlot("in-composer-right"),
 				webEntry("core/composer.permission-mode", pinned).webSlot("in-composer-left").webVariant("label"),
 				webEntry("core/composer.follow-up-mode", hidden).webSlot("in-composer-right"),
-				hostedEntry("core/composer.reference-knowledge", hidden, "harmony", "ios"),
-				hostedEntry("core/composer.reference-todo", hidden, "harmony", "ios"),
-				hostedEntry("core/composer.reference-inbox", hidden, "harmony", "ios"),
-				hostedEntry("core/composer.ask-on-side", hidden, "harmony"),
-				hostedEntry("core/composer.mention", hidden, "harmony"),
-				hostedEntry("core/composer.camera", hidden, "ios"),
-				hostedEntry("core/composer.scan-document", hidden, "ios"),
-				hostedEntry("module/glasses/photo", hidden, "ios"),
-				hostedEntry("core/composer.extension-prompts", hidden, "ios"),
-				hostedEntry("module/voice/call", hidden, "ios"),
-				hostedEntry("core/composer.pin-conversation-model", hidden, "ios"),
+				hostedEntry("core/composer.reference-knowledge", hidden, "harmony", "ios").hostPreAdoption("harmony", more).hostPreAdoption("ios", more),
+				hostedEntry("core/composer.reference-todo", hidden, "harmony", "ios").hostPreAdoption("harmony", more).hostPreAdoption("ios", more),
+				hostedEntry("core/composer.reference-inbox", hidden, "harmony", "ios").hostPreAdoption("harmony", more).hostPreAdoption("ios", more),
+				hostedEntry("core/composer.ask-on-side", hidden, "harmony").hostPreAdoption("harmony", more),
+				hostedEntry("core/composer.mention", hidden, "harmony").hostPreAdoption("harmony", more),
+				hostedEntry("core/composer.camera", hidden, "ios").hostPreAdoption("ios", more),
+				hostedEntry("core/composer.scan-document", hidden, "ios").hostPreAdoption("ios", more),
+				hostedEntry("module/glasses/photo", hidden, "ios").hostPreAdoption("ios", more),
+				hostedEntry("core/composer.extension-prompts", hidden, "ios").hostPreAdoption("ios", more),
+				hostedEntry("module/voice/call", hidden, "ios").hostPreAdoption("ios", pinned),
+				hostedEntry("core/composer.pin-conversation-model", hidden, "ios").hostPreAdoption("ios", pinned),
 			},
 		},
 		{
@@ -404,7 +406,8 @@ func chatRegionDecls() []regionDecl {
 			},
 		},
 		{
-			id: "core/composer.trailing-actions", domain: "chat", countRule: CountRuleNone,
+			// In composer-layout/resolve.ts, module/voice/call overflows into the composer "more" menu when set to more.
+			id: "core/composer.trailing-actions", domain: "chat", countRule: CountRuleOverflow,
 			entries: []entryDecl{
 				webEntry("module/voice/call", hidden).webSlot("in-composer-right").webFixedMount(pinned),
 			},
@@ -419,7 +422,8 @@ func chatRegionDecls() []regionDecl {
 			},
 		},
 		{
-			id: "core/composer.status-bar", domain: "chat", countRule: CountRuleNone,
+			// Matches Web runtime composer-layout/resolve.ts (verified 600/600 parity with overflow).
+			id: "core/composer.status-bar", domain: "chat", countRule: CountRuleOverflow,
 			entries: []entryDecl{
 				webEntry("core/composer.status-source", pinned).webSlot("bottom-bar").webVariant("label"),
 				webEntry("core/composer.status-workspace", pinned).webSlot("bottom-bar").webVariant("workspace-branch"),
