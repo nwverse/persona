@@ -418,6 +418,13 @@ func main() {
 		}
 		return
 	}
+	if len(os.Args) > 1 && os.Args[1] == "relabel-domain" {
+		if err := domainRelabelCmd(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, "enkeep-memory relabel-domain:", err)
+			os.Exit(1)
+		}
+		return
+	}
 	if len(os.Args) > 1 && (os.Args[1] == "hard-restore" || os.Args[1] == "hard-review") {
 		cmd := map[string]func([]string) error{"hard-restore": hardRestoreCmd, "hard-review": hardReviewCmd}[os.Args[1]]
 		if err := cmd(os.Args[2:]); err != nil {
