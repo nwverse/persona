@@ -133,7 +133,7 @@ type nodeRPCFixture struct {
 
 func startNodeRPC(t *testing.T, opts nodeRPCOptions) *nodeRPCFixture {
 	t.Helper()
-	host, err := node.New("test")
+	host, err := node.New("test", node.WithCodexScanForTest(func() bool { return true }))
 	if err != nil {
 		t.Fatal(err)
 	}

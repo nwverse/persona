@@ -383,7 +383,7 @@ func (c *computer) startAsync() {
 		c.startManaged()
 		return
 	}
-	n, err := node.New("test")
+	n, err := node.New("test", node.WithCodexScanForTest(func() bool { return true }))
 	if err != nil {
 		c.t.Fatal(err)
 	}

@@ -934,7 +934,7 @@ func startHarnessWithSeed(t *testing.T, opts harnessOpts, seed func(*harness) (i
 		t.Setenv("CODEX_HOME", emptyCodex)
 	}
 
-	n, err := node.New("0.15.0-test")
+	n, err := node.New("0.15.0-test", node.WithCodexScanForTest(func() bool { return true }))
 	if err != nil {
 		t.Fatalf("node.New: %v", err)
 	}
