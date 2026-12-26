@@ -50,13 +50,8 @@ A settings-revision mismatch returns `409 stale_settings`; a wrong password or a
 
 ### Runner nodes and Hub self-update
 
-During a blue-green Hub switch, sessions on a remote resident node (`node_update: true`)
-that explicitly announces the optional `node_runner_v1` capability do not block Hub self-update,
-including when automatic node updates are enabled. A deploying computer still blocks. Local
-nodes, ephemeral nodes, missing capabilities and non-slot restarts keep their existing policy.
-This does not authorize a node hot update: that separately requires `node_hot_update_v1`.
-There is no protocol-floor change; older hubs ignore the optional capability and newer hubs
-keep the conservative behavior for older nodes.
+The [Hub restart rules](../operations/hub-update.md#runner-nodes-and-hub-self-update) distinguish `session_host_v1`
+from the older `node_runner_v1`. See [node handover](#capability-gated-runner-handover) for changes to the node binary.
 
 
 ### Typed to-do conditions
@@ -10921,8 +10916,13 @@ commands remain compatible; the additive manager table can remain in place.
 
 ### Capability-gated Runner handover
 
-All additions are optional and leave the node protocol floor unchanged. Old nodes keep
-`waiting_idle` and, when supported, `draining`; missing capabilities never authorize a hot switch.
+The [current node](../../server/internal/node/assistant_runner.go) advertises `session_host_v1` when it can
+hand over hosted sessions. The [manager](../../server/internal/devices/deploy_rpc.go) verifies `node.info.handover`
+and the new process instance before confirming a [session host update](../operations/node-update.md#session-host-handover).
+
+The [older deployment path](../../server/internal/devices/deploy_legacy.go) below applies when the predecessor
+lacks `session_host_v1`. These optional fields leave the node protocol floor unchanged. Older nodes without
+the hot-update capability keep `waiting_idle` and, when supported, `draining`.
 A node may announce `node_hot_update_v1` only when its commit path bounds starting work to
 30 seconds and admitted RPCs to 10 seconds, returning `node_update_busy` before switching
 if either cannot safely finish. The hub skips its idle polling only for that capability.
@@ -10950,7 +10950,7 @@ reported Runners whose nonempty version differs from the current node version. O
 is hidden. Machines explains that these conversations continue on the previous version and
 switch after finishing; it does not imply that the node update is still waiting for them.
 Old clients ignore added fields and unknown phases; new clients keep their generic deployment
-fallback for unknown phases. Capability production and Runner retirement are separate node work.
+fallback for unknown phases. See [node update operations](../operations/node-update.md#capability-gated-runner-handover) when troubleshooting this path.
 
 ### Queued question delivery feedback (#19397)
 

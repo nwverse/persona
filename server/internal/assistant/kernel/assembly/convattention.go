@@ -20,6 +20,13 @@ type convAttentionPorts struct {
 
 // NewConvAttention constructs the main conversation's unread-cache component on the root's narrow ports.
 func NewConvAttention(base platform.Base, sessions platform.SessionLookup, p ConvAttentionPorts) *convattention.Component {
+	requirePorts("NewConvAttention",
+		portCheck{"Base", base != nil},
+		portCheck{"SessionLookup", sessions != nil},
+		portCheck{"NodeLayer", p.NodeLayer != nil},
+		portCheck{"PublishSessions", p.PublishSessions != nil},
+		portCheck{"SettingsMainRoute", p.SettingsMainRoute != nil},
+	)
 	return convattention.New(convAttentionHost{Base: base, SessionLookup: sessions, convAttentionPorts: p})
 }
 

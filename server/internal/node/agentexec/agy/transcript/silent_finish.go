@@ -101,7 +101,11 @@ func (t *silentFinishTracker) reset(text, clientID string) {
 }
 
 func (t *silentFinishTracker) clearPending() {
-	t.pending = t.pending[:0]
+	if len(t.pending) > 0 {
+		// Leaving a sibling tool unresolved breaks the clean silent boundary.
+		t.silent = false
+		t.pending = t.pending[:0]
+	}
 }
 
 // noteSteeredInput records a user interjection delivered into the live turn. It
@@ -181,7 +185,7 @@ func (t *silentFinishTracker) observeGeneric(step AgyStep) {
 }
 
 func (t *silentFinishTracker) suppressFailure(kind, text string) bool {
-	if kind != promptnotice.FailureError || !t.silent || t.promoted || t.toolError || t.invalid || t.interjected {
+	if kind != promptnotice.FailureError || !t.silent || t.promoted || t.toolError || t.invalid || t.interjected || len(t.pending) > 0 {
 		return false
 	}
 	return isSilentFinishTailNoise(text)

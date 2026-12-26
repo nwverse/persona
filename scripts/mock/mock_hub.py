@@ -544,6 +544,9 @@ import code_intel_mock  # noqa: E402  the file viewer's semantic navigation (cod
 import add_computer_mock  # noqa: E402
 import feishu_chat_mock  # noqa: E402
 MACHINE_ALERT_METRICS = machine_alerts.install_machines(MACHINES, SYSTEMS) if machine_alerts.ON else {}
+import machine_cloud_mock  # noqa: E402  a rented computer that went offline (MOCK_MACHINE_CLOUD=1)
+if machine_cloud_mock.ON:
+    machine_cloud_mock.install(MACHINES)
 # The hub's own build (hello server_version, /api/v1/health version): a dated build in that mode, so the alert sheet
 # can say how far apart a node's build is.
 SERVER_VERSION = machine_alerts.HUB_VERSION if machine_alerts.ON else "mock"
@@ -28753,6 +28756,7 @@ class H(BaseHTTPRequestHandler):
             return self.send_json(listing)
         if doctor_route(self, p, "GET"): return
         if machine_alerts.route(self, "GET", MACHINES, SYSTEMS, metric_latest, broadcast): return
+        if machine_cloud_mock.route(self, "GET", MACHINES, lambda: broadcast({"type": "machines", "machines": out_machines()})): return
         if text_lookup_mock.route(self, "GET", p, q, b"", broadcast): return
         if code_intel_mock.route(self, "GET", p, q, b"", broadcast): return
         if p.startswith("/api/v1/machines/") and p.endswith("/launchers"):
@@ -29116,6 +29120,7 @@ class H(BaseHTTPRequestHandler):
         if providers_route(self, self.command, p, parse_qs(urlparse(self.path).query), self.last_body): return
         if chat_pins_route(self, p, parse_qs(urlparse(self.path).query)): return
         if doctor_route(self, p, "POST"): return
+        if machine_cloud_mock.route(self, self.command, MACHINES, lambda: broadcast({"type": "machines", "machines": out_machines()})): return
         if machine_alerts.handoff_route(self, self.command, p, MACHINES, SESSIONS, ASSISTANT_CONFIG["main"], TASK_FEED, broadcast): return
         if self.command == "POST" and machine_alerts.route(self, "POST", MACHINES, SYSTEMS, metric_latest, broadcast): return
         if text_lookup_mock.route(self, self.command, p, {}, self.last_body, broadcast): return

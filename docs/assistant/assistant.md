@@ -1,7 +1,13 @@
-# Assistant (the "Persona" tab, formerly "Chat")
+<a id="assistant-the-persona-tab-formerly-chat"></a>
+# Assistant
 
-Persona in the "Persona" tab is Claude Code running **headlessly** in `~/.persona/assistant` on the hub machine (`claude -p` + stream-json; see
-`docs/integrations/claude-integration.md` ("Headless assistant")). A Codex launcher uses `codex app-server` instead ("Codex" below); a launcher for an assistant-capable Agent runtime (DSH) runs in that runtime ("Agent runtime (DSH)" below). This doc covers what it can do, how it works, and the trade-offs behind its design; what it lacked before the 2026-10-26 capability upgrade is in `docs/archive/assistant/assistant-records.md`.
+The **Assistant** view opens the main conversation. The assistant manager coordinates it with the
+[computer running the conversation](#assistant-machine-authorization). The configured launcher determines
+the runtime. Claude Code uses
+[headless mode](../integrations/claude-integration.md) (`claude -p` with stream-json), Codex uses
+[app-server](../integrations/codex-app-server.md), and an assistant-capable runtime such as
+[DSH](../integrations/dsh.md) uses its own integration. See the [earlier capability record](../archive/assistant/assistant-records.md)
+for the state before the October 2026 upgrade.
 
 ## Scoped outward messages (#9762)
 
@@ -869,16 +875,15 @@ merges such a message into the turn with `turn/steer` ("Codex" below); a Claude 
   node lists the tasks. A Persona message is then kept by the hub and offers **Stop background tasks and send**; a
   queued one's Send now asks first, and `stop_background: true` ends the held request and sends the queue's head as a
   new turn.
-  A model alone does not keep a message out for good, because the work may never end. A supervision message goes in at
-  once on the model in effect: its own model is a preference, and it only counts as another model when it differs from
-  the conversation's. Any other message whose model differs is refused first, and goes in on the model in effect at its
-  first try after the request has been held for 5 minutes (`modelYieldMs`). If that one was
-  borrowed by a supervision turn, a context resource beside the message (`BORROWED_MODEL_CONTEXT`) says so in the
-  transcript, so that it never counts as the conversation's own, whatever is restarted, rewound or branched later. The
-  message's own text does not change. Permission mode, guest and inbox scope, account, environment and rules never yield.
-  For supervision, and for a message with another model, the check is strict: one that names no account is for the default
-  one, and none goes in while a permission change is on its way. An orchestrator the message names never yields either;
-  one that names none goes in under the request's roles.
+  A model alone does not keep a message out for good, because the work may never end. The manager sends an existing
+  conversation its own execution (#41500), so a supervision delivery names the model in effect rather than a borrowed
+  one; supervision remains a source identity (`message_source`) for cancellation, recovery and policy, not a model
+  override. A message whose model differs is refused first, and goes in on the model in effect at its first try after
+  the request has been held for 5 minutes (`modelYieldMs`), whatever its source. The message's own text does not change.
+  Permission mode, guest and inbox scope, account, environment and rules never yield. While background work holds the
+  request, and for a message that joins on another model, the check is strict: one that names no account is for the
+  default one, and none goes in while a permission change is on its way. An orchestrator the message names never yields
+  either; one that names none goes in under the request's roles.
 - **A round the owner did not start is always preempted** (#4926, `assistant/owner_preempt.go`). The default in one sentence:
   Persona answers you first when you write into a round you did not start. On a round of the background supervisor
   ([unified-entry.md](unified-entry.md) "Each round starts clean"), your message first waits for the round's turn to end, up to
@@ -1038,13 +1043,10 @@ Rules for the hub-made one:
 
 ## Side chats
 
-Assistant side questions may explicitly relay a concise handover to their recorded source with `conversation_send` and `wake: true`, on user request or when the source clearly needs to take over. The relay preserves the side sender and wakes the source through the ordinary conversation relay flow. Other side messages stay private to the side; the existing Send to main chat button remains available.
-
-The owner can ask a question beside an assistant chat (the main chat, a direction's lead, an ordinary chat) without
-interrupting it: **Ask on the side…** in the chat's menu opens a side chat that knows the chat and answers in the chat's
-Side sessions panel. The chat itself is untouched: nothing is written to its transcript, a turn it is running goes on,
-and its compaction, follow-ups, unread marks and counts do not change. The wire and the node's part are in
-[protocol.md](../protocol/protocol.md) "Assistant side chats"; this is the assistant's part.
+Choose **Ask on the side…** in the main chat, a direction lead's chat or an ordinary chat. The side session
+answers in its own panel. Opening it leaves the original turn, transcript, compaction, follow-ups and unread counts
+untouched. Messages stay in the side session unless the owner uses **Send to main chat** or the side assistant
+[explicitly relays a handover](../protocol/protocol.md#assistant-side-chats-assistant_aside) to its source.
 
 - **Same permissions, read-only by default.** A side inherits its source's launcher, model, effort, configuration
   directory and permission mode. Claude uses the same built-ins and configured MCP servers; Codex uses the same
@@ -1077,7 +1079,7 @@ and its compaction, follow-ups, unread marks and counts do not change. The wire 
 Prompts live in `server/internal/prompts/assistant/` (`docs/assistant/prompts.md`): CLAUDE.md is `claude_md.md`, snapshots `snapshot.md` (main-chat sentence in `context.md`), due-task messages `task_run.md`, default morning briefing / evening review `routine_*.md`.
 
 
-- **Main chat**: the first chat becomes main chat (assistant settings `assistant.main`), opened by default in the Persona tab. Snapshot begins "This is the main chat"; prompts require continuing prior work.
+- **Main chat**: the first chat becomes main chat (assistant settings `assistant.main`), opened by default in Assistant. Snapshot begins "This is the main chat"; prompts require continuing prior work.
   node offline lists only the latest 80 sessions within 7 days; on a busy machine, a main chat quiet for two days was crowded out, removing "Main chat" from the sidebar (2026-11-01).
   The assistant reports these sessions in profile `keep`; its device layer (hub before 2026-11-04) supplies `node.configure` with `keep_sessions` on node connection and changes, listing them regardless of age.
   Handoffs from other pages (Agents long-press "Hand to Persona", knowledge "Ask Persona") enter main chat as `<persona-context>`.

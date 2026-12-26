@@ -37,30 +37,22 @@ func NewPageRoutine(base platform.Base, sessions platform.SessionLookup, p PageR
 }
 
 func requirePageRoutinePorts(base platform.Base, sessions platform.SessionLookup, p PageRoutinePorts) {
-	checks := []struct {
-		name string
-		ok   bool
-	}{
-		{"Base", base != nil},
-		{"SessionLookup", sessions != nil},
-		{"CanonicalMachine", p.CanonicalMachine != nil},
-		{"GuestOf", p.GuestOf != nil},
-		{"BackgroundSupervisor", p.BackgroundSupervisor != nil},
-		{"OutwardReader", p.OutwardReader != nil},
-		{"Starts", p.Starts != nil},
-		{"StartingCount", p.StartingCount != nil},
-		{"AccessChanged", p.AccessChanged != nil},
-		{"DiscoveryChanged", p.DiscoveryChanged != nil},
-		{"SameMachine", p.SameMachine != nil},
-		{"Schedule", p.Schedule != nil},
-		{"SessionOrigin", p.SessionOrigin != nil},
-		{"Pages", p.Pages != nil},
-	}
-	for _, check := range checks {
-		if !check.ok {
-			panic("assembly.NewPageRoutine: missing required port " + check.name)
-		}
-	}
+	requirePorts("NewPageRoutine",
+		portCheck{"Base", base != nil},
+		portCheck{"SessionLookup", sessions != nil},
+		portCheck{"CanonicalMachine", p.CanonicalMachine != nil},
+		portCheck{"GuestOf", p.GuestOf != nil},
+		portCheck{"BackgroundSupervisor", p.BackgroundSupervisor != nil},
+		portCheck{"OutwardReader", p.OutwardReader != nil},
+		portCheck{"Starts", p.Starts != nil},
+		portCheck{"StartingCount", p.StartingCount != nil},
+		portCheck{"AccessChanged", p.AccessChanged != nil},
+		portCheck{"DiscoveryChanged", p.DiscoveryChanged != nil},
+		portCheck{"SameMachine", p.SameMachine != nil},
+		portCheck{"Schedule", p.Schedule != nil},
+		portCheck{"SessionOrigin", p.SessionOrigin != nil},
+		portCheck{"Pages", p.Pages != nil},
+	)
 }
 
 type pageRoutineHost struct {

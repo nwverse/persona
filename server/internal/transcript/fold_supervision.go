@@ -463,9 +463,8 @@ func silentSupervisionRoundHasInvalidReceipt(items []proto.Item, uses map[string
 
 // silentSupervisionFinishIndex returns the index of the last paired successful
 // supervision_finish(visibility="silent") tool result in items, or -1 if none
-// occurred or if an InterruptedNotice preceded it. An InterruptedNotice or
-// empty-reply/generation error emitted after the silent receipt is trailing
-// noise from a completed silent round rather than an interrupted turn.
+// occurred, if an InterruptedNotice preceded it, or if subsequent tool work
+// resumed after the receipt without another valid silent finish.
 func silentSupervisionFinishIndex(items []proto.Item, uses map[string]proto.Item) int {
 	silentIdx := -1
 	for i, it := range items {
@@ -475,15 +474,23 @@ func silentSupervisionFinishIndex(items []proto.Item, uses map[string]proto.Item
 			}
 			continue
 		}
-		if it.Kind != proto.KindToolResult || it.IsError || it.ToolUseID == "" {
+		if it.Kind == proto.KindToolUse {
+			silentIdx = -1
 			continue
 		}
-		if use, ok := uses[it.ToolUseID]; ok {
-			name, _ := supervisionToolCall(use)
-			if silentSupervisionFinish(name, it) {
-				silentIdx = i
+		if it.Kind != proto.KindToolResult {
+			continue
+		}
+		if !it.IsError && it.ToolUseID != "" {
+			if use, ok := uses[it.ToolUseID]; ok {
+				name, _ := supervisionToolCall(use)
+				if silentSupervisionFinish(name, it) {
+					silentIdx = i
+					continue
+				}
 			}
 		}
+		silentIdx = -1
 	}
 	return silentIdx
 }
