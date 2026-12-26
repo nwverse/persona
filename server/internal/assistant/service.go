@@ -128,9 +128,8 @@ import (
 	"time"
 )
 
-// Options are what a Service runs with.
-// OrcaChats is what the models ask of the computers' switches: the devices'. OrcaChatStarts says the switch is on for
-// machine id and Orca is in its engine set (models/orca_chat_default.go).
+// Options are what a Service runs with. OrcaChats is what the models ask of the computers' switches: the devices'.
+// OrcaChatStarts says the switch is on for machine id and Orca is in its engine set (models/orca_chat_default.go).
 type OrcaChats interface {
 	OrcaChatStarts(ctx context.Context, id string) bool
 }
@@ -922,7 +921,7 @@ func New(o Options) *Service {
 	s.sessionReviewComp().Routes()
 	s.workspaceBoardRoutes()
 	s.navigationRoutes()
-	uiplacementshttp.Routes(s.handle, s.managerIdentity(), s.uiPlacementsStore, s.publishPlacements, uiplacementshttp.UpgradeBaseline, uiplacementshttp.WithUsagePool(db.Background), uiplacementshttp.WithBackgroundActivityBridge(uiplacementshttp.NewStoreBackgroundActivityBridge(s.uiPlacementsStore, s.settingsChanged)))
+	uiplacementshttp.Routes(s.handle, s.managerIdentity(), s.uiPlacementsStore, s.publishPlacements, uiplacementshttp.UpgradeBaseline, uiplacementshttp.WithUsagePool(db.Background), uiplacementshttp.WithBackgroundActivityBridge(uiplacementshttp.NewStoreBackgroundActivityBridge(s.uiPlacementsStore, s.settingsChanged)), uiplacementshttp.WithBots(s.listsBot))
 	webfonts.Routes(s.handle, func() webfonts.Store { return s.store() })
 	s.channelRoutes()
 	// The recording module's layer, before its routes (kbRoutes) and its hello capabilities (recording.go).
@@ -1022,6 +1021,7 @@ func (s *Service) uiPlacementsStore() uiplacementshttp.Store {
 	st, _ := s.store().(uiplacementshttp.Store)
 	return st
 }
+func (s *Service) listsBot() bool { return fleetinventory.ListsBot(s.devs) } // the default of Android's Bots section (#42489)
 
 // storeInstalled: a store accessor is installed (New installs one; a bare Service has none).
 func (s *Service) storeInstalled() bool { return s.storeFn.Load() != nil }

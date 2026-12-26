@@ -9884,6 +9884,12 @@ the current Manager cannot serve the contract.
   tool execution collapsed by default and apply the existing Changed files after each reply setting.
   New entries and host bindings appear in the recommendation. An existing owner's accepted baseline gains them
   only through a confirmed `adopt_recommendation` operation.
+  One default follows the user's computers (#42489): `core/agents.directory-bots`, the Bots section of the Agents list on
+  Android, is `hidden` in the catalog. While one of the computers lists a session with `bot`, `effective` has it as `pinned`
+  in `android:compact` and `android:regular`, except in a scope whose layers hold the user's own visibility for it. It can
+  stand in `effective` without being in `layout`; an edit accepts it first, as any entry the layout does not have. The
+  Manager works it out for each GET and stores nothing, so the revision stays and no event is sent: a first bot brings the
+  section the next time an app connects.
 - PATCH takes a `UIPlacementPatch` with the owner's reference, the revision read by the client and up to 64 named
   operations. The server accepts at most 256 confirmed leaves per batch, a 64 KiB request, and a 256 KiB JSON record.
   `adopt_recommendation` also checks the preview revision and recommendation digest inside the transaction.
