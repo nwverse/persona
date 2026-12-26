@@ -35,6 +35,7 @@ import (
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/softfail"
 	"github.com/nwverse/persona/server/internal/stoploss"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
@@ -1277,6 +1278,39 @@ func (s *Service) resolveTaskRepo(ctx context.Context, t *PlanTask) {
 		st = &got
 	}
 	t.Repo = repoOfStatus(*st)
+}
+
+// askReposAhead asks which repositories a plan's tasks run in while the check of its start goes on, which does not need to
+// know that of a task in place. The answers are kept for resolveTaskRepo. silent: this computer did not say in the time
+// that the question has, so there is no use in asking it again right after.
+func (s *Service) askReposAhead(ctx context.Context, tasks, edits []PlanTask) (silent func(machine string) bool) {
+	var mu sync.Mutex
+	missed := map[string]bool{}
+	for i, t := range tasks {
+		if i < len(edits) {
+			t.Machine, t.Cwd = cmp.Or(edits[i].Machine, t.Machine), cmp.Or(edits[i].Cwd, t.Cwd)
+		}
+		if t.Machine == "" || t.Cwd == "" || t.scratchWorkspace() || t.spaceWorkspace() || !s.placeTask(ctx, &t) {
+			continue
+		}
+		go func() {
+			var err error
+			defer func() {
+				if errors.Is(err, context.DeadlineExceeded) {
+					mu.Lock()
+					missed[t.Machine] = true
+					mu.Unlock()
+				}
+			}()
+			defer rpc.CatchHandlerPanic("asking for a task's repository ahead", &err)
+			_, err = s.taskWorktreeStatus(ctx, t.Machine, taskRunDir(t), repoLookup)
+		}()
+	}
+	return func(machine string) bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return missed[machine]
+	}
 }
 
 func repoOfStatus(st proto.WorktreeStatus) string { return planproposal.RepoOfStatus(st) }

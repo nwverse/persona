@@ -33,6 +33,7 @@ type slowBox struct {
 	mu     sync.Mutex
 	after  func(method string) time.Duration
 	models []proto.AgentModel // what launchers.models answers
+	repo   string             // the repository that every folder is in ("": none)
 	asked  []string           // "<method> <launcher>" of every question to it, in order
 	since  time.Time          // of the last change of answers
 	times  []string           // asked, each with when it came
@@ -51,7 +52,7 @@ func (h *slowBox) DeviceCall(ctx context.Context, p assistant.DeviceCall) (json.
 	h.mu.Lock()
 	h.asked = append(h.asked, strings.TrimSpace(p.Method+" "+in.Name))
 	h.times = append(h.times, fmt.Sprintf("%.1fs %s", time.Since(h.since).Seconds(), h.asked[len(h.asked)-1]))
-	after, list, change := h.after, h.models, h.change
+	after, list, repo, change := h.after, h.models, h.repo, h.change
 	h.open++
 	h.mu.Unlock()
 	defer func() { h.mu.Lock(); h.open--; h.mu.Unlock() }()
@@ -71,6 +72,9 @@ func (h *slowBox) DeviceCall(ctx context.Context, p assistant.DeviceCall) (json.
 		return nil, errors.New("the connection broke off")
 	case <-ctx.Done():
 		return nil, ctx.Err()
+	}
+	if p.Method == "worktree.status" && repo != "" {
+		return json.Marshal(proto.WorktreeStatus{Path: repo, Branch: "main"})
 	}
 	if p.Method == w.DeviceLaunchersModels {
 		return json.Marshal(proto.LauncherModels{Agent: "claude", Models: list})
@@ -432,5 +436,38 @@ func TestAChangeStartsAfresh(t *testing.T) {
 	permHTTP(t, svc, http.MethodPut, "/api/v1/assistant", map[string]any{"default_permission_mode": "acceptEdits"}, "", http.StatusOK)
 	if !prepared(nil) {
 		t.Error("the default permission changed")
+	}
+}
+
+// A task in place starts without anything known of its folder. Its computer is late with the launchers, but says at once
+// which repository the folder is in: the started task has it, as it had when Start waited for each question. A pipeline
+// gives a later writing stage a worktree of its own only then.
+func TestATaskInPlaceKeepsItsRepository(t *testing.T) {
+	t.Parallel()
+	h, svc, id := slowCard(t, slowCards["in place, by role"], slowCards["in place, by role"])
+	h.answers(only(w.DeviceLaunchersList, never))
+	h.mu.Lock()
+	h.repo = "/code/app"
+	h.mu.Unlock()
+	review := look(t.Context(), svc, id, nil)
+	if review.ReadyCount != 2 || !slices.Equal(review.Unanswered, []string{"Box"}) {
+		t.Fatalf("%s, unanswered %v", review.row(), review.Unanswered)
+	}
+	if started := start(t.Context(), svc, id, review); started.code != http.StatusOK || started.took > checkTime+aBitMore {
+		t.Fatalf("Start after %s: %d; asked %s", started.took, started.code, h.timeline())
+	}
+	var plan struct {
+		Tasks []struct {
+			Repo string `json:"repo"`
+		} `json:"tasks"`
+	}
+	_ = json.Unmarshal(permHTTP(t, svc, http.MethodGet, "/api/v1/task-plans/"+id, nil, "", http.StatusOK), &plan)
+	for i, task := range plan.Tasks {
+		if task.Repo != "/code/app" {
+			t.Errorf("task %d runs in repository %q; asked %s", i, task.Repo, h.timeline())
+		}
+	}
+	if len(plan.Tasks) != 2 {
+		t.Errorf("%d tasks", len(plan.Tasks))
 	}
 }

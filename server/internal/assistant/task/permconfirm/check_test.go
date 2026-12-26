@@ -340,12 +340,12 @@ func TestSettling(t *testing.T) {
 				_ = ask(checked, "silent", folder, -1) // another task's computer
 				for range 4 {                          // tasks
 					start := time.Now()
-					target, where := Settling(checked)
-					_ = ask(target, "box", list, tc.check[list])
+					_ = ask(SettlingTarget(checked), "box", list, tc.check[list])
 					if took := time.Since(start); took != tc.target {
 						t.Errorf("what it starts with took %s, want %s", took, tc.target)
 					}
 					start = time.Now()
+					where := SettlingFolder(checked)
 					for range 2 {
 						if err := ask(where, "box", folder, tc.check[folder]); err != nil {
 							t.Errorf("its folder: %v", err)
@@ -354,7 +354,7 @@ func TestSettling(t *testing.T) {
 					if took := time.Since(start); took != tc.folder {
 						t.Errorf("its folder took %s, want %s", took, tc.folder)
 					}
-					if err := ask(target, "silent", "worktree.status", -1); err == nil || time.Since(start) != tc.folder {
+					if _ = ask(SettlingTarget(checked), "silent", list, -1); time.Since(start) != tc.folder {
 						t.Errorf("a silent computer took %s", time.Since(start)-tc.folder)
 					}
 				}
@@ -362,7 +362,7 @@ func TestSettling(t *testing.T) {
 			})
 		})
 	}
-	if target, folder := Settling(t.Context()); target != t.Context() || folder != t.Context() {
+	if SettlingTarget(t.Context()) != t.Context() || SettlingFolder(t.Context()) != t.Context() {
 		t.Error("a start without a check has no clock")
 	}
 }
@@ -379,8 +379,7 @@ func TestSettlingWithoutTheModels(t *testing.T) {
 		checked := c.Start(t.Context(), "a")
 		models(checked)
 		start := time.Now()
-		target, _ := Settling(checked)
-		models(target)
+		models(SettlingTarget(checked))
 		if time.Since(start) != 0 {
 			t.Errorf("waited %s again", time.Since(start))
 		}

@@ -22,6 +22,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/livesnapshot"
 	"github.com/nwverse/persona/server/internal/assistant/managerhost"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/stallpolicy"
@@ -175,12 +176,13 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 		}
 	}
 	supervisors := make([]string, len(p.Tasks))
-	checked := ctx // the review's, not longer than a card may take
+	checked, silent := ctx, func(string) bool { return false } // the review's context, not longer than a card may take
 	if opts.permissions != nil {
 		if !ownerStarts(ctx) || automatic != nil {
 			return nil, planInvalid{i18n.Err("assistant-tasks.review_permissions")}
 		}
 		checked = s.tasks.checks.Start(ctx, s.cardChoices(ctx, p, edits, opts))
+		silent = s.askReposAhead(platform.Unhurried(checked), p.Tasks, edits)
 		if err := s.confirmPlanPermissions(checked, p, edits, &opts); err != nil {
 			return nil, err
 		}
@@ -269,14 +271,13 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 		if err := s.models().PreflightTaskDraft(ctx, models.LaunchResolveReq{Draft: draftIn, Lang: s.lang(ctx), Space: s.taskDispatchSpace(ctx, task.Supervisor)}); err != nil {
 			return nil, planInvalid{err}
 		}
-		target, folder := permconfirm.Settling(checked)
 		if p.Tasks[i].Machine != "" {
 			if !s.placeTask(ctx, &p.Tasks[i]) {
 				return nil, i18n.Err("assistant-tasks.task_no_machine", i18n.Args{"task": p.Tasks[i].Title, "machine": strconv.Quote(p.Tasks[i].Machine)})
 			}
 			needPreResolve := proto.FasterSpeed(strings.TrimSpace(task.Speed)) || strings.TrimSpace(task.Tier) != "" || task.Continues != ""
 			if (needPreResolve || ownerStarts(ctx) || preview.Resolved == nil) && (task.TodoID == "" || !s.taskStartOnWay(task.TodoID)) {
-				resolved, _, _, _, rerr := s.resolvePlanTask(target, &preview, launchadapt.DraftFromTaskPlan, s.taskKeep(ctx, &preview))
+				resolved, _, _, _, rerr := s.resolvePlanTask(permconfirm.SettlingTarget(checked), &preview, launchadapt.DraftFromTaskPlan, s.taskKeep(ctx, &preview))
 				if rerr == nil && needPreResolve {
 					preview.Launcher = cmp.Or(resolved.LegacyLauncher, resolved.Runtime)
 					p.Tasks[i].Resolved = preview.Resolved
@@ -316,6 +317,7 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 				return nil, planInvalid{err}
 			}
 		}
+		folder := permconfirm.SettlingFolder(checked)
 		if err := s.normalizeDispatchWorkspace(folder, "", p.Conversation, task); err != nil {
 			return nil, planInvalid{err}
 		}
@@ -326,7 +328,10 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 			if err := s.resolveTaskWorkspace(folder, &p.Tasks[i]); err != nil {
 				return nil, planInvalid{err}
 			}
-			s.resolveTaskRepo(target, &p.Tasks[i]) // where it runs after the card's edits (its workspace, not the plan's cwd)
+			if silent(p.Tasks[i].Machine) {
+				platform.PassOver(folder, p.Tasks[i].Machine)
+			}
+			s.resolveTaskRepo(folder, &p.Tasks[i]) // where it runs after the card's edits (its workspace, not the plan's cwd)
 		} else if p.Tasks[i].ReservedTodoID == "" {
 			p.Tasks[i].ReservedTodoID = firstNonEmpty(p.Tasks[i].ReuseTodo, p.Tasks[i].TodoID, "todo_"+randomHex(8))
 		}
