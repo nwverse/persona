@@ -1282,3 +1282,27 @@ func TestSweepNativeRestartBeforeHistoryRefresh(t *testing.T) {
 		})
 	}
 }
+
+func TestLateCodexTaskCompleteSettlesOnlyVerifiedAnswer(t *testing.T) {
+	h := newResumeHarness()
+	row := proto.Session{SessionID: "s1", Assistant: true, Status: proto.StatusDone}
+	before := h.row().State
+	h.comp.CheckAnswer(t.Context(), "m1", row)
+	if h.row().State != before || h.sends() != 0 {
+		t.Fatal("tool output settled or resumed a turn")
+	}
+	var meta transcript.Meta
+	for i, line := range []string{
+		`{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"AgentMessage","id":"answer","phase":"final_answer","content":[{"type":"text","text":"All checks passed."}]}}}`,
+		`{"type":"event_msg","payload":{"type":"task_complete","turn_id":"turn","duration_ms":42}}`,
+	} {
+		h.fh.items = append(h.fh.items, transcript.ParseLine(13+i, []byte(line), &meta)...)
+	}
+	if meta.CodexClosedTurnID != "turn" {
+		t.Fatal("missing completion boundary")
+	}
+	h.comp.CheckAnswer(t.Context(), "m1", row)
+	if h.row().State != db.TurnDone || h.sends() != 0 {
+		t.Fatalf("state=%s sends=%d", h.row().State, h.sends())
+	}
+}

@@ -244,7 +244,12 @@ func (p *assistantProc) stop() { p.stopOwned(false) }
 // Only a shutdown that wins the stop race for a registered, busy process
 // may leave restart evidence. Ordinary retirement and warm spares never do.
 func (p *assistantProc) stopOwned(restart bool) {
-	if p.stopped.Swap(true) {
+	var trace *nodeassistant.RunnerTrace
+	var pid int
+	if p.runner != nil {
+		trace, pid = &p.runner.trace, p.runner.childPID
+	}
+	if !nodeassistant.BeginStop(&p.stopped, p.id, p.cmd, restart, trace, pid) {
 		return
 	}
 	if n := p.owner.Load(); restart && n != nil && p.attributable() {

@@ -429,3 +429,33 @@ func AppendSessionsRowsWithCompleteness(b []byte, offs []int, list []proto.Sessi
 	}
 	return append(b, "]}"...), offs, nil
 }
+
+// SendExit publishes one previously visible working row without waiting for a
+// full inventory. Serialize it with patches and invalidate the base so the next
+// inventory always replaces this provisional failure, even after a failed write.
+func (s *SentList) SendExit(peer *rpc.Peer, list []proto.Session, id, failure, kind string) {
+	if peer == nil || failure == "" {
+		return
+	}
+	for i := range list {
+		if list[i].SessionID != id {
+			continue
+		}
+		row := list[i]
+		if !row.Assistant || row.Status != proto.StatusWorking || row.IsDeleted() {
+			return
+		}
+		row.Status, row.State, row.Starting = proto.StatusUnknown, proto.StateUnknown, false
+		row.TurnError, row.TurnErrorKind = failure, kind
+		row.Queued = nil
+		b, _, err := AppendSessionsRowsWithCompleteness(nil, nil, []proto.Session{row}, true)
+		if err != nil {
+			return
+		}
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.unknown()
+		_ = peer.Notify("sessions.changed", rpc.Marshaled(b))
+		return
+	}
+}
