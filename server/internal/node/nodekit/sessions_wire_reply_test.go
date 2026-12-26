@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"sync"
 	"testing"
 	"time"
 
@@ -17,11 +18,37 @@ type answerWire struct {
 	s      *SentList
 	fail   bool
 	during chan int32
+
+	ctxMu  sync.Mutex
+	reqCtx context.Context
+}
+
+func (w *answerWire) setReqCtx(ctx context.Context) {
+	w.ctxMu.Lock()
+	w.reqCtx = ctx
+	w.ctxMu.Unlock()
 }
 
 func (w *answerWire) Write(b []byte) (int, error) {
 	if bytes.HasPrefix(b, []byte(`{"id":`)) {
-		time.Sleep(20 * time.Millisecond) // time for a request ended too early to show
+		w.ctxMu.Lock()
+		reqCtx := w.reqCtx
+		w.ctxMu.Unlock()
+		if reqCtx != nil && reqCtx.Err() != nil {
+			// Request context already ended before write: wait briefly for AfterFunc to decrement pending.
+			deadline := time.NewTimer(time.Second)
+			ticker := time.NewTicker(time.Millisecond)
+			for w.s.PendingCounter().Load() != 0 {
+				select {
+				case <-deadline.C:
+					goto doneWait
+				case <-ticker.C:
+				}
+			}
+		doneWait:
+			deadline.Stop()
+			ticker.Stop()
+		}
 		w.during <- w.s.PendingCounter().Load()
 		if w.fail {
 			return 0, io.ErrClosedPipe
@@ -42,6 +69,7 @@ func TestAnsweringLastsUntilTheReplyWrite(t *testing.T) {
 			peer := rpc.New("n", w)
 			peer.TrackReplies = tc.track
 			peer.OnRequest = func(ctx context.Context, _ string, _ json.RawMessage) (any, error) {
+				w.setReqCtx(ctx)
 				s.Answering(ctx)
 				return true, nil
 			}
@@ -61,9 +89,15 @@ func TestAnsweringLastsUntilTheReplyWrite(t *testing.T) {
 			case <-time.After(5 * time.Second):
 				t.Fatal("no answer")
 			}
-			for deadline := time.Now().Add(5 * time.Second); s.PendingCounter().Load() != 0; time.Sleep(time.Millisecond) {
-				if time.Now().After(deadline) {
+			deadline := time.NewTimer(5 * time.Second)
+			defer deadline.Stop()
+			ticker := time.NewTicker(time.Millisecond)
+			defer ticker.Stop()
+			for s.PendingCounter().Load() != 0 {
+				select {
+				case <-deadline.C:
 					t.Fatal("the answer is still pending")
+				case <-ticker.C:
 				}
 			}
 			if e := s.epoch.Load(); e != 1 {
