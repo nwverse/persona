@@ -175,7 +175,7 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 		}
 	}
 	supervisors := make([]string, len(p.Tasks))
-	checking := ctx // for settling where and with what each task runs: with the owner's review, all within one check's time
+	checking := ctx // for the review, and for settling where and with what each task runs: not longer than a card may take
 	if opts.permissions != nil {
 		if !ownerStarts(ctx) || automatic != nil {
 			return nil, planInvalid{i18n.Err("assistant-tasks.review_permissions")}
@@ -184,6 +184,7 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 		if err := s.confirmPlanPermissions(checking, p, edits, &opts); err != nil {
 			return nil, err
 		}
+		checking = permconfirm.Settling(checking)
 	} else {
 		for i := range min(len(edits), len(p.Tasks)) {
 			if err := applyTaskEdit(&p.Tasks[i], edits[i]); err != nil {

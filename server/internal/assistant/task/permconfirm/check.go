@@ -156,8 +156,13 @@ func AskComputersAhead(ctx context.Context, logf func(string, ...any), machines 
 	asked.Wait()
 }
 
-// Start is ctx for the check that a start makes of its card, and for the targets and folders that it settles before the
-// plan is saved: the same questions and as much time in all.
+// Settling is ctx for the targets and folders that a start settles after its check (Start), before the plan is saved. The
+// tasks that the check admitted have their own time for that: another task's silent computer has used up the check's.
+func Settling(ctx context.Context) context.Context {
+	return platform.NextStep(ctx, checkTime, settleTime)
+}
+
+// Start is ctx for the check that a start makes of its card: the same questions, and time for what a card can do without.
 func (c *Checks) Start(ctx context.Context, choices string) context.Context {
 	c.mu.Lock()
 	defer c.mu.Unlock()

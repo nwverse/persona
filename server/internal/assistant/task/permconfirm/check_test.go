@@ -290,3 +290,57 @@ func TestOneSlowAnswerDoesNotSilenceTheRest(t *testing.T) {
 		synctest.Sleep(time.Minute)
 	})
 }
+
+// What is asked after the models or the usage took all the time of asking ahead is not held against a computer: it was not
+// even asked.
+func TestAskingTooLateBlamesNobody(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var c Checks
+		ctx := c.Start(t.Context(), "a")
+		AskComputersAhead(ctx, t.Logf, []string{"a", "b"}, func(ctx context.Context, machine string) {
+			<-ctx.Done()
+			if _, err := platform.Ask(ctx, machine, assistantwire.DeviceClaudeSettings, nil, nil, answer(0)); err == nil {
+				t.Error("answered without being asked")
+			}
+		})
+		if _, err := platform.Ask(ctx, "a", "workspace.scratch.prepare", nil, nil, answer(time.Second)); err != nil || len(platform.Unanswered(ctx)) > 0 {
+			t.Errorf("%v, unanswered %v", err, platform.Unanswered(ctx))
+		}
+		synctest.Sleep(time.Minute)
+	})
+}
+
+// One task is ready on a computer that is well, another is on a silent one that used up the check's time. The ready one
+// still has time to settle its folder. The silent computer gets no more, and neither do models that did not come.
+func TestSettlingNextToASilentComputer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var c Checks
+		ctx := c.Start(t.Context(), "a")
+		models := func(ctx context.Context) {
+			ctx, cancel := platform.Extra(ctx, 10*time.Second)
+			defer cancel()
+			_, _ = platform.Ask(ctx, "well", assistantwire.DeviceLaunchersModels, nil, nil, answer(-1))
+		}
+		models(ctx)
+		_, _ = platform.Ask(ctx, "silent", "worktree.status", nil, nil, answer(-1))
+		if !slices.Equal(platform.Unanswered(ctx), []string{"silent"}) {
+			t.Errorf("unanswered %v", platform.Unanswered(ctx))
+		}
+		start := time.Now()
+		ctx = Settling(ctx)
+		models(ctx)
+		_, _ = platform.Ask(ctx, "silent", "worktree.prepare", nil, nil, answer(-1))
+		if time.Since(start) != 0 {
+			t.Errorf("waited %s again", time.Since(start))
+		}
+		for range 3 {
+			if _, err := platform.Ask(ctx, "well", "worktree.prepare", nil, nil, answer(400*time.Millisecond)); err != nil {
+				t.Errorf("the ready task's folder: %v after %s", err, time.Since(start))
+			}
+		}
+		if Settling(t.Context()) != t.Context() {
+			t.Error("a start without a check has no clock")
+		}
+		synctest.Sleep(time.Minute)
+	})
+}

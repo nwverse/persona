@@ -88,6 +88,21 @@ func WithQuestions(ctx context.Context, q *Questions, limit, extra time.Duration
 	return context.WithValue(context.WithValue(ctx, questionsKey{}, q), clockKey{}, &checkClock{end: time.Now().Add(limit), extra: extra})
 }
 
+// NextStep is ctx for what follows a check in the same request: with limit and extra again, but nothing more for what the
+// check waited for already. A computer that did not answer then is passed over, and an extra answer that was still to
+// come is not waited for.
+func NextStep(ctx context.Context, limit, extra time.Duration) context.Context {
+	c := clockOf(ctx)
+	if c == nil {
+		return ctx
+	}
+	if Owed(ctx) {
+		extra = 0
+	}
+	silent := Unanswered(ctx)
+	return context.WithValue(ctx, clockKey{}, &checkClock{end: time.Now().Add(limit), extra: extra, missed: silent, passed: slices.Clone(silent)})
+}
+
 func clockOf(ctx context.Context) *checkClock {
 	c, _ := ctx.Value(clockKey{}).(*checkClock)
 	return c
@@ -241,9 +256,14 @@ func Ask(ctx context.Context, machine, method string, params, out any, ask func(
 	if err != nil {
 		return true, err
 	}
+	late := ctx.Err() != nil // whoever asks has no time left of their own: that says nothing of the computer
 	ctx, cancel := InTime(ctx, machine)
 	defer cancel()
-	defer func() { Waited(ctx, machine, err) }()
+	defer func() {
+		if !late {
+			Waited(ctx, machine, err)
+		}
+	}()
 	revision, _ := ctx.Value(revisionKey{}).(string)
 	key := machine + "\x00" + method + "\x00" + string(body) + "\x00" + revision
 	q.mu.Lock()
