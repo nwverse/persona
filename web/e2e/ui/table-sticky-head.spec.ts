@@ -354,3 +354,43 @@ test("a table wider than the chat fades at its right edge until it is scrolled t
   expect(end.edge).toBeLessThan(1);
   expect((await edge(1, 0)).mask, "a table that fits").toBe(false);
 });
+
+/** Which sides of the first table have their line: a pixel on the edge, beside a row, that is not the page's color. */
+async function lines(page: Page) {
+  const box = await page.locator(TABLE).first().evaluate((table) => {
+    const { x, y, width, height } = table.getBoundingClientRect();
+    return { x: x - 4, y: y - 4, width: width + 8, height: height + 8 };
+  });
+  const picture = (await page.screenshot({ clip: box })).toString("base64");
+  return page.evaluate(async ({ data, width }) => {
+    const image = new Image();
+    image.src = `data:image/png;base64,${data}`;
+    await image.decode();
+    const canvas = document.createElement("canvas");
+    canvas.width = image.width;
+    canvas.height = image.height;
+    const draw = canvas.getContext("2d")!, scale = image.width / width, middle = Math.round(image.height * 0.6);
+    draw.drawImage(image, 0, 0);
+    const at = (x: number, y: number) => [...draw.getImageData(x, y, 1, 1).data].slice(0, 3);
+    const page = at(1, middle);
+    const line = (point: (i: number) => [number, number]) => Array.from({ length: Math.round(4 * scale) }, (_, i) => at(...point(Math.round(2.5 * scale) + i)))
+      .some((px) => px.some((c, k) => Math.abs(c - page[k]!) > 5));
+    return { left: line((i) => [i, middle]), right: line((i) => [image.width - 1 - i, middle]) };
+  }, { data: picture, width: box.width });
+}
+
+for (const theme of ["light", "dark"] as const) {
+  test(`a wide table keeps its outline beside the fade: ${theme}`, async ({ openApp }) => {
+    const page = await openApp({ theme, path: `/persona/${MAIN_ID}`, viewport: { width: 1280, height: 800 }, apiOverride: chat(table(6)) });
+    const first = page.locator(TABLE).first();
+    await first.waitFor();
+    const scroll = (left: number) => first.evaluate(async (el, to) => {
+      el.scrollLeft = to;
+      await new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)));
+    }, left);
+    await scroll(0);
+    expect(await lines(page), "it goes on to the right").toEqual({ left: true, right: false });
+    await scroll(99_999);
+    expect(await lines(page), "at its end").toEqual({ left: true, right: true });
+  });
+}
