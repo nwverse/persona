@@ -227,9 +227,9 @@ func (c *Component) recoverSegmentLauncher(ctx context.Context, t segmentTurn) (
 	if r.Fit == MainChatFits || r.DiscoveryErr != nil || LocalNodeRefused(r.refusal) {
 		return nil, nil // it is back, or the list can't be read
 	}
-	missing = missing && r.Fit == MainChatGone // else it is back, but can't run the assistant: a substitute takes over
+	missing = missing && r.Fit == MainChatGone && r.Transient // else it is back, but can't run it: a substitute takes over
 	launchers := r.Launchers
-	if !missing {
+	if !missing && launchers == nil {
 		cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		launchers, _ = c.AssistantLaunchers(cctx, machine)
 		cancel()
