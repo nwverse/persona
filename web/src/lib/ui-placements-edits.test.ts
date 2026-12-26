@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import type { PublicPlacements } from "./ui-placements-client";
 import { ApiError } from "./api";
 import {
   buildApplyPlanEdit,
@@ -313,7 +314,7 @@ describe("server diff plan and timeline takeover helpers (#42204)", () => {
 
   it("extracts inactive timeline choices and prepends take_over_timeline before follow-up edits", () => {
     const base = state();
-    const snap = {
+    const snap: PublicPlacements = {
       ...base,
       layout: {
         ...base.layout,
@@ -323,8 +324,8 @@ describe("server diff plan and timeline takeover helpers (#42204)", () => {
           overrides: [
             {
               scope: from,
-              entries: [{ class_id: "mode_change" as const, position: "inside" as const }],
-              grouping: "turn" as const,
+              entries: [{ class_id: "mode_change", position: "inside" }],
+              grouping: "adjacent",
             },
           ],
         },
@@ -332,8 +333,11 @@ describe("server diff plan and timeline takeover helpers (#42204)", () => {
       recommendation: {
         ...base.recommendation,
         timeline: {
-          catalog: [{ class_id: "mode_change" as const, hosts: ["web"], default_position: "outside" as const }],
-          baseline: [{ scope: uIPlacementScope("global"), entries: [{ class_id: "mode_change" as const, position: "outside" as const }] }],
+          catalog: [{ class_id: "mode_change", hosts: ["web"], default_position: "outside" }],
+          baseline: [{ scope: uIPlacementScope("global"), entries: [{ class_id: "mode_change", position: "outside" }] }],
+          disclosures: ["collapsed"],
+          groupings: ["adjacent"],
+          styles: ["compact"],
         },
       },
     };
@@ -349,7 +353,7 @@ describe("server diff plan and timeline takeover helpers (#42204)", () => {
         key: "web:regular:grouping",
         scope: from,
         kind: "grouping",
-        value: "turn",
+        value: "adjacent",
       },
     ]);
 
@@ -364,7 +368,7 @@ describe("server diff plan and timeline takeover helpers (#42204)", () => {
       keep_inactive_choices: false,
     });
     expect(batch).toHaveLength(2);
-    expect(canReplayPlacementEdits(snap, snap, batch)).toBe(false);
+    expect(canReplayPlacementEdits(snap, snap, batch.map((op) => scopePlacementEdit(op, from)))).toBe(false);
   });
 
   it("chunks operation batches at MAX_UI_PLACEMENT_OPERATIONS", () => {
