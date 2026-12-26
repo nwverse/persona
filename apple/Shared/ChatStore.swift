@@ -42,6 +42,16 @@ nonisolated extension ChatRow {
 
     var isUserInput: Bool { userInput != nil }
 
+    /// The item of an assistant answer row (words or HTML page, matching `ItemKind.answerKinds`, #41874).
+    var answerItem: Item? {
+        switch self {
+        case .assistant(let i), .page(let i): i
+        default: nil
+        }
+    }
+
+    var isAnswer: Bool { answerItem != nil }
+
     /// The transcript items the row was built from.
     var items: [Item] {
         switch self {
@@ -374,9 +384,11 @@ nonisolated enum ChatBlock: Identifiable, Hashable, Sendable {
             ownerStart = nil
             guard var t = current else { return }
             // The answer is the last thing the assistant said; everything before it is process.
+            // Prefer the last text reply when a reply has companion pages, falling back to a page-only answer (#41874).
             // (Steps after the final words, rare trailing tool calls, stay in the process.)
             t.steps = t.process
-            if let i = t.process.lastIndex(where: { if case .assistant = $0 { true } else { false } }) {
+            if let i = t.process.lastIndex(where: { if case .assistant = $0 { true } else { false } })
+                ?? t.process.lastIndex(where: \.isAnswer) {
                 t.answer = t.process.remove(at: i)
             }
             blocks.append(.turn(t))

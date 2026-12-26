@@ -1,10 +1,10 @@
 // Settings › General › Appearance › Assistant and hub reply language (docs/protocol/i18n.md): account-wide, explicit,
 // and separate from this browser's UI language. Only this control calls the Hub setting; LanguageRow stays local.
 import { useCallback, useEffect, useRef, useState } from "react";
-import { LANG_NAMES, LANGS, t } from "../../i18n";
+import { t } from "../../i18n";
 import { api, errorText, isAbort, onCredentialChange } from "../../lib/api";
 import { Button, cx, Spinner, toast } from "../../ui/atoms";
-import { controlClass } from "./LanguageRow";
+import { controlClass, LanguageOptions } from "./LanguageRow";
 import { Row, RowFailed } from "./SettingsParts";
 
 type AccountLanguage = { locale: string; configured: boolean };
@@ -90,11 +90,7 @@ export function AccountLanguageRow() {
             className={cx(controlClass, "min-w-[140px] disabled:opacity-60 max-sm:w-full")}
             aria-label={label}
           >
-            {LANGS.map((l) => (
-              <option key={l} value={l} lang={l}>
-                {LANG_NAMES[l]}
-              </option>
-            ))}
+            <LanguageOptions />
           </select>
           {state.configured ? null : (
             <Button tone="secondary" disabled={busy} onClick={() => void save(state.locale, true)} className="max-sm:w-full">

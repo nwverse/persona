@@ -10,11 +10,14 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // Pure Cursor pane/transcript/assistant-send helpers extracted from internal/node so node root
@@ -315,6 +318,18 @@ func WithAssistantCap(ls []proto.Launcher, capable bool) []proto.Launcher {
 	return ls
 }
 
+// LendsAssistantCap: runtime names no launcher in its hello, but its connection makes the shell's Cursor launcher an
+// assistant (WithAssistantCap). The hub has to list the launchers again when it connects, else it goes on refusing Cursor.
+func LendsAssistantCap(runtime string) bool { return runtime == cursorACPRuntimeID }
+
+// SwitchACP sets the manager's cursor_acp switch. What the launchers can run changes with it, so a change is announced
+// to hub (nil: none connected) as launchers.changed.
+func SwitchACP(off *atomic.Bool, on bool, hub *rpc.Peer) {
+	if off.Swap(!on) == on && hub != nil {
+		_ = hub.Notify("launchers.changed", buswire.None{})
+	}
+}
+
 // ValidateAssistantSend checks Cursor ACP assistant pre-flight constraints before starting or sending a turn.
 func ValidateAssistantSend(
 	ctx context.Context,
@@ -347,6 +362,39 @@ func ValidateAssistantSend(
 	return nil
 }
 
+// AssistantError words an expired cursor-agent sign-in for an assistant chat; every other error passes as it is. The
+// message is never moved to another launcher. The bridge refuses with this code only before it queues the prompt, so
+// nothing reached Cursor: without saying so the send would count as one that may have gone in (sessionexec.Uncertain).
+func AssistantError(ctx context.Context, err error) error {
+	var re *rpc.Error
+	if !errors.As(err, &re) || re.Code != codeCursorACPAuthRequired {
+		return err
+	}
+	return &rpc.Error{Code: codeCursorACPAuthRequired, Message: i18n.T(i18n.From(ctx), "rpc-errors.assistant_cursor_signed_out"), Data: json.RawMessage(`{"delivered":"none","retryable":false}`)}
+}
+
+type noticeLangKey struct{}
+
+// WithNoticeLang carries the reader's language for signedOutNotice alone. It is not i18n.With: the node's other texts,
+// other launchers' among them, keep the language they had.
+func WithNoticeLang(ctx context.Context, lang i18n.Lang) context.Context {
+	return context.WithValue(ctx, noticeLangKey{}, lang)
+}
+
+func noticeLang(ctx context.Context) i18n.Lang {
+	lang, _ := ctx.Value(noticeLangKey{}).(i18n.Lang)
+	return lang
+}
+
+// signedOutNotice is what a turn that found cursor-agent signed out says in an assistant chat: AssistantError's words.
+// Without a language it knows (an older manager names none) it stays text.
+func signedOutNotice(lang i18n.Lang, text string) string {
+	if !i18n.Valid(lang) {
+		return text
+	}
+	return i18n.T(lang, "rpc-errors.assistant_cursor_signed_out")
+}
+
 // NormalizeAssistantMode normalizes an assistant permission mode or applies defaultMode for new sessions.
 func NormalizeAssistantMode(mode string, isNew bool, defaultMode func() string) string {
 	if mode != "" {
@@ -372,6 +420,7 @@ type AssistantSendParams struct {
 	permissionMode     string
 	model              string
 	effort             string
+	lang               i18n.Lang
 }
 
 // MarshalJSON encodes the Cursor ACP assistant session.send RPC payload.
@@ -385,6 +434,7 @@ func (p AssistantSendParams) MarshalJSON() ([]byte, error) {
 		PermissionMode     string        `json:"permission_mode,omitempty"`
 		Model              string        `json:"model,omitempty"`
 		Effort             string        `json:"effort,omitempty"`
+		Lang               i18n.Lang     `json:"lang,omitempty"`
 	}
 	return json.Marshal(wire{
 		SessionID:          p.sessionID,
@@ -395,11 +445,12 @@ func (p AssistantSendParams) MarshalJSON() ([]byte, error) {
 		PermissionMode:     p.permissionMode,
 		Model:              p.model,
 		Effort:             p.effort,
+		Lang:               p.lang,
 	})
 }
 
 // BuildAssistantSendParams builds the typed session.send RPC payload for a Cursor ACP assistant turn.
-func BuildAssistantSendParams(id, text, liveContext string, images []proto.Image, callerModeExplicit bool, mode, resolvedModel, effort string) AssistantSendParams {
+func BuildAssistantSendParams(ctx context.Context, id, text, liveContext string, images []proto.Image, callerModeExplicit bool, mode, resolvedModel, effort string) AssistantSendParams {
 	p := AssistantSendParams{
 		sessionID:          id,
 		text:               text,
@@ -407,6 +458,7 @@ func BuildAssistantSendParams(id, text, liveContext string, images []proto.Image
 		liveContext:        liveContext,
 		model:              resolvedModel,
 		effort:             effort,
+		lang:               noticeLang(ctx),
 	}
 	if len(images) > 0 {
 		p.images = images

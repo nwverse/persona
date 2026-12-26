@@ -100,6 +100,42 @@ func TestDedicatedSupervisionModelPausesAndResumesForBackground(t *testing.T) {
 	})
 }
 
+// The background supervisor session runs assistant.supervise's dedicated model (#41500: "only an actual background
+// supervisor session ... may resolve assistant.supervise"), while a conversation's own pick serves the supervision
+// relays sent to it (internal/assistant TestSupervisionRelayKeepsMainChatsPick).
+func TestBackgroundSupervisorRunsTheDedicatedSupervisionModel(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const bg, once = "bg", "supervision-dedicated"
+		st := newSetupTestStore()
+		st.seedSetting("assistant", map[string]any{
+			"main":                             "main",
+			"machine_id":                       "server",
+			"background_supervisor":            bg,
+			"background_supervisor_machine_id": "server",
+		})
+		st.seedSetting(models.ModelRecordKey(models.PurposeSupervise), models.ModelRecord{
+			Binding: assistantwire.ModelBinding{Provider: "launcher.claude", Model: "haiku"},
+		})
+		st.seedSetting(relaySettingKey, map[string]any{"queue": map[string][]map[string]any{
+			bg: {{"from": "supervise", "tool": "supervise", "text": "Review progress", "at": time.Now(), "once_id": once}},
+		}})
+		hub := newSetupTestHub(newFakeClock(time.Now()))
+		hub.launchers = []proto.Launcher{{Name: "claude", Agent: "claude", Source: "claude", Assistant: true}}
+		hub.sessions = []proto.Session{{
+			SessionID: bg, MachineID: "server", Title: "Background", Assistant: true, Status: proto.StatusIdle,
+			SourceKind: proto.SourceRuntime, Agent: "claude", Launcher: "claude",
+			Capabilities: &proto.SessionCapabilities{Read: true, Send: true, SupervisionPolicy: true},
+		}}
+		svc := assistant.New(assistant.Options{Hub: hub, Store: func() assistant.Store { return st }, Logf: t.Logf})
+		defer svc.Close()
+		svc.SessionsChanged(t.Context(), assistant.DeviceSessions{MachineID: "server", Sessions: hub.sessions})
+		synctest.Wait()
+		if sent := hub.deliveredTo(bg); len(sent) != 1 || sent[0].OnceID != once || sent[0].Model != "haiku" {
+			t.Fatalf("background supervision sends = %+v, want one on the dedicated haiku", sent)
+		}
+	})
+}
+
 func TestSupervisionRelayUsesAttestedBackgroundForkPurpose(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const base, fork, once, review = "bg", "fork", "fork-review", "fork-review-model"

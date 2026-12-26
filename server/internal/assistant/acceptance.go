@@ -416,8 +416,8 @@ func acceptAskEndedForPolicy(a *acceptAsk, t Todo, policy string) bool {
 }
 
 // decisionOpen says a is a decision still waiting for the owner on task t as the caller read it: asked, not answered,
-// not from before the to-do's latest reopen. t may be a moment old (its review state is not asked: the decision's
-// review is what made it needs_user).
+// not from before the to-do's latest reopen. t may be a moment old, but not from before the review that raised a: an old
+// owner-priority park still on top of its reviews makes a stale (withReviewsNow).
 func decisionOpen(a *acceptAsk, t Todo) bool {
 	return decideAsk(a) && !a.AskedAt.IsZero() && a.AcceptedAt.IsZero() && t.DoneAt == nil && !acceptAskStale(a, t)
 }

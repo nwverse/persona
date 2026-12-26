@@ -288,8 +288,11 @@ func (s *Component) ExecutionRoutes() {
 		out, err := s.updateDiscoveredOptIn(r.Context(), in)
 		if err != nil {
 			status := http.StatusInternalServerError
-			if errors.Is(err, errInvalidDiscoveredRequest) {
+			switch {
+			case errors.Is(err, errInvalidDiscoveredRequest):
 				status = http.StatusBadRequest
+			case errors.Is(err, errOptInUnread):
+				status = http.StatusConflict // the apps show their own line for a 5xx, not this one
 			}
 			apierr.Write(w, status, err)
 			return
