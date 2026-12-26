@@ -1713,8 +1713,8 @@ winds the cut down. The companion looks at the record before it goes on (`giveBa
   before that, because it can still arrive while the message waits.
 - **Nobody can say**, or it came back twice in a row: it goes back in `queued_unconfirmed`.
 
-Only an answer that means a cut counts: cancelled, an interrupted stream, a canceled context, or a companion process that
-ended right after a cut. Any other error is shown as the turn's error, and the message is not sent again.
+Only an answer that means a cut counts: cancelled, an interrupted stream, a canceled context, or an Antigravity process
+that ended right after a cut. Any other error is shown as the turn's error, and the message is not sent again.
 
 The message that Send Now was pressed for goes first. A message that Send Now cut before it was written goes back too.
 Stop brings nothing back. What waited behind a message in doubt does not go past it by itself, also after a restart: the

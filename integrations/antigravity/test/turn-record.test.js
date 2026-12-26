@@ -13,6 +13,8 @@ for (const [what, sent, recorded, options, want] of [
   ['recorded without an id, by its words', [one], [input('Look at the logs')], {}, ['read']],
   ['recorded with other line breaks', [{ text: 'Look\r\nat the logs' }], [input('Look\nat the logs')], { before: [], settled: true }, ['read']],
   ['a long one, recorded without its middle', [{ text: `Look ${'at '.repeat(50)}the logs` }], [input('Look at \n<truncated 120 bytes>\nat the logs')], { before: [], settled: true }, ['read']],
+  ['a message without words, and an input that nobody knows', [{ text: '' }], [input('typed somewhere else')], { before: [], settled: true }, ['unknown']],
+  ['a short message, and an input that only has it in the middle', [{ text: 'ok' }], [input('is this ok now')], { before: [], settled: true }, ['unknown']],
   ['an input that reads like something else: it can be this one or not', [one], [input('photo 1')], { before: [], settled: true }, ['unknown']],
   ['recorded with its quote, after a turn that was cut with all of its messages recorded', [one], [input('Look at the logs\n\nContent of a quote')], { before: [], work: 'maybe', settled: true }, ['read']],
   ['the same when a message of the turn before is not recorded yet', [two], [input('Then the tests\n\nContent of a quote')], { before: [one], settled: true }, ['unknown']],

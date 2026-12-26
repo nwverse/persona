@@ -8,7 +8,11 @@ interface SentMessage { id?: string; text: string }
 export type Taken = "read" | "unread" | "unknown";
 
 const flat = (text: string) => comparablePromptText(text).replace(/\s+/g, " ");
-const partsOf = (text: string) => text.split(/ ?<truncated \d+ bytes> ?/);
+/** With its quote after it, or without its middle. */
+const isRewritten = (text: string, sent: string) => {
+  const parts = text.split(/ ?<truncated \d+ bytes> ?/);
+  return text.startsWith(sent) || parts.length > 1 && parts.every(part => sent.includes(part));
+};
 
 /** What Antigravity's record says about the messages of a turn that it answered as cancelled, in the order they went out.
  *  - recorded: the inputs in the record past the turn's start.
@@ -45,7 +49,7 @@ export function takenMessages(sent: readonly SentMessage[], recorded: readonly T
   return sent.map((message, i) => {
     if (read[i]) return "read";
     const other = others.shift(), one = flat(message.text);
-    if (other) return before && late.every(Boolean) && (flat(other.text).includes(one) || partsOf(flat(other.text)).every(part => one.includes(part))) ? "read" : "unknown";
+    if (other) return before && late.every(Boolean) && one && isRewritten(flat(other.text), one) ? "read" : "unknown";
     return !settled || contested.has(words(message)) || i === 0 && work ? "unknown" : "unread";
   });
 }

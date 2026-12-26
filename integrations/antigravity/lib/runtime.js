@@ -1967,11 +1967,14 @@ function backgroundTasks(rawId,steps,now=Date.now()){let tasks=backgroundCache.g
   const noteWork = turn => { if (turn?.written) turn.worked = Date.now() < turn.sureAt ? turn.worked ?? "maybe" : "sure"; };
   // A message came back, and nobody can say whether it was read. What waited behind it stays until the user moves on.
   const inDoubt = pid => queuedTurns.get(pid)?.some(entry => returned(entry) === "unknown");
-  const heldBack = (pid, entry) => entry?.behind && inDoubt(pid);
+  const heldBack = (pid, entry) => {
+    const queue = queuedTurns.get(pid) ?? [];
+    return entry?.behind && queue.slice(0, queue.indexOf(entry)).some(each => returned(each) === "unknown");
+  };
   function markBehind(pid, asked) {
     let doubt;
     for (const entry of queuedTurns.get(pid) ?? []) {
-      if (doubt && entry !== asked) entry.behind = true;
+      if (doubt && entry !== asked && sendable(entry)) entry.behind = true;
       doubt ||= returned(entry) === "unknown";
     }
   }
@@ -5812,7 +5815,7 @@ async function sendTurn(params, preserveLatest = false, policyFollowUpCount = 0)
     }
     const ready = release && !waiting && promiseForEntry(entry);
     if (!ready) entry.input = acceptedInput(rawId, entry);
-    entry.behind = heldBack(pid, queue.at(-1));
+    entry.behind = heldBack(pid, queue.findLast(sendable)); // it queues up behind those that wait
     const autoDrain = !runner && waiting?.parkedBeforeWrite && !waiting.recovered && !hasLiveWork(pid) && !isNativeBusy(rawId);
     replaceQueue(pid, [...queue, entry]);
     if (autoDrain) {
