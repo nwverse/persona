@@ -19,7 +19,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // Pictures in a message to T3 Code (docs/integrations/engines.md "T3 Code"). `t3 thread send` and `t3 thread start`
@@ -84,7 +83,7 @@ func t3codePicturesOf(images []proto.Image) ([]t3codePicture, error) {
 }
 
 func errT3CodePictures(message string) error {
-	return &rpc.Error{Code: "image_input_unsupported", Message: message}
+	return refusal("image_input_unsupported", message, nil)
 }
 
 // sendPictures sends text with pics to the thread threadID (text may be empty); T3 Code's answer goes into out.
