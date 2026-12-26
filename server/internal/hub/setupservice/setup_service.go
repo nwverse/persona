@@ -1,4 +1,8 @@
-package updateprogram
+// Package setupservice installs and starts the hub's own system service for `personad hub setup`: the systemd user units
+// or the launchd agent, their text, the former unit and program names, and the restarts a changed program needs.
+//
+//persona:layer application
+package setupservice
 
 import (
 	"context"
@@ -16,6 +20,7 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/compat"
+	"github.com/nwverse/persona/server/internal/hub/updateprogram"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/pgdocker"
@@ -191,7 +196,7 @@ func ProgramVersion(env SetupServiceEnv, ctx context.Context, path string) (stri
 // paths; "" when this run cannot tell); restarted: this run restarted the hub and the report does not say so yet;
 // child: the built-in manager restarted with it, as the hub's child. In l, with the separator that joins it on.
 func switchNote(l i18n.Lang, before, after string, restarted, child bool) string {
-	if before == "" || after == "" || ResolvePath(before) == ResolvePath(after) {
+	if before == "" || after == "" || updateprogram.ResolvePath(before) == updateprogram.ResolvePath(after) {
 		return ""
 	}
 	key := "hub-setup.switched"
@@ -212,9 +217,9 @@ func (s *setupService) ownProgram(p string) bool {
 	if p == "" {
 		return false
 	}
-	r := ResolvePath(p)
+	r := updateprogram.ResolvePath(p)
 	for _, name := range []string{"personad", compat.DaemonBinary, "persona-hub"} {
-		if r == ResolvePath(filepath.Join(s.Root, "bin", name)) {
+		if r == updateprogram.ResolvePath(filepath.Join(s.Root, "bin", name)) {
 			return true
 		}
 	}
@@ -226,9 +231,9 @@ func (s *setupService) runsPersonad(p string) bool {
 	if p == "" {
 		return false
 	}
-	r := ResolvePath(p)
+	r := updateprogram.ResolvePath(p)
 	for _, name := range []string{"personad", compat.DaemonBinary} {
-		if r == ResolvePath(filepath.Join(s.Root, "bin", name)) {
+		if r == updateprogram.ResolvePath(filepath.Join(s.Root, "bin", name)) {
 			return true
 		}
 	}
@@ -417,18 +422,18 @@ func UnitDir(env SetupServiceEnv) string {
 }
 
 // unitProgram is the program the user's systemd starts for the unit name ("personad.service"): the unit and its
-// drop-ins read as systemd reads them (UnitPrograms, over the user scope systemServices looks at); "" for none.
+// drop-ins read as systemd reads them (updateprogram.UnitPrograms, over the user scope systemServices looks at); "" for none.
 func (s *setupService) unitProgram(name string) string {
 	data := os.Getenv("XDG_DATA_HOME")
 	if data == "" {
 		data = filepath.Join(s.Home, ".local", "share")
 	}
-	scope := NewUnitScope(true, s.unitDir(), "/etc/systemd/user", filepath.Join(data, "systemd", "user"), "/usr/lib/systemd/user")
+	scope := updateprogram.NewUnitScope(true, s.unitDir(), "/etc/systemd/user", filepath.Join(data, "systemd", "user"), "/usr/lib/systemd/user")
 	u, ok := scope.Units()[name]
 	if !ok {
 		return ""
 	}
-	programs := UnitPrograms(u.Path(), u.Dropins(), s.Home)
+	programs := updateprogram.UnitPrograms(u.Path(), u.Dropins(), s.Home)
 	if len(programs) == 0 {
 		return ""
 	}
@@ -591,7 +596,7 @@ func (s *setupService) systemdService(ctx context.Context, bin string) error {
 		targetBin = programAfter
 	}
 	targetSum, targetChanged := "", false
-	if ResolvePath(targetBin) != ResolvePath(bin) {
+	if updateprogram.ResolvePath(targetBin) != updateprogram.ResolvePath(bin) {
 		var ok bool
 		targetSum, targetChanged, ok = update.BinaryStampChanged(binaryStampFor(targetBin), targetBin)
 		if !ok {
@@ -599,7 +604,7 @@ func (s *setupService) systemdService(ctx context.Context, bin string) error {
 		}
 	}
 	// The owner changed the program in a drop-in of their own since the service started.
-	runsOther := running != "" && s.ownProgram(programAfter) && ResolvePath(running) != ResolvePath(programAfter)
+	runsOther := running != "" && s.ownProgram(programAfter) && updateprogram.ResolvePath(running) != updateprogram.ResolvePath(programAfter)
 	steps := [][]string{{"daemon-reload"}, {"enable", "personad"}}
 	serviceActive := s.systemctl(ctx, "is-active", "--quiet", "personad") == nil
 	socketActive := s.systemctl(ctx, "is-active", "--quiet", s.compatibleHubName("personad.socket")) == nil
@@ -669,7 +674,7 @@ func (s *setupService) systemdService(ctx context.Context, bin string) error {
 	if next != "" {
 		detail += s.Sep() + i18n.T(s.Lang, "hub-setup.no_linger")
 	}
-	if !units.legacy && programAfter != "" && ResolvePath(programAfter) != ResolvePath(wantProgram) {
+	if !units.legacy && programAfter != "" && updateprogram.ResolvePath(programAfter) != updateprogram.ResolvePath(wantProgram) {
 		// Another drop-in (the owner's) sets ExecStart: the service runs what it says, which setup leaves alone.
 		detail += s.Sep() + i18n.T(s.Lang, "hub-setup.dropin_program", i18n.Args{"program": programAfter})
 		fix := i18n.T(s.Lang, "hub-setup.dropin_fix", i18n.Args{"program": wantProgram})
@@ -763,19 +768,19 @@ func HubPlist(home, root, bin, split string, splitOff bool) string {
 // this root's persona-hub with no arguments, "run" or "hub" (launchdJob), the binary resolved through symlinks and ~,
 // so an agent naming ~/.persona/bin/personad is found when ~/.persona and ~/.persona are the same directory.
 func (s *setupService) otherHubAgent(bin string) string {
-	personad, split := ResolvePath(bin), ResolvePath(filepath.Join(s.Root, "bin", "persona-hub"))
+	personad, split := updateprogram.ResolvePath(bin), updateprogram.ResolvePath(filepath.Join(s.Root, "bin", "persona-hub"))
 	files, _ := filepath.Glob(filepath.Join(s.Home, "Library", "LaunchAgents", "*.plist"))
 	sort.Strings(files)
 	for _, f := range files {
 		if filepath.Base(f) == hubLaunchdLabel+".plist" {
 			continue
 		}
-		job, ok := ReadLaunchdJob(f)
+		job, ok := updateprogram.ReadLaunchdJob(f)
 		if !ok || len(job.Args()) == 0 {
 			continue
 		}
-		label, prog := job.Label(), HomePath(job.Args()[0], s.Home)
-		prog = ResolvePath(prog)
+		label, prog := job.Label(), updateprogram.HomePath(job.Args()[0], s.Home)
+		prog = updateprogram.ResolvePath(prog)
 		switch {
 		case prog == personad && len(job.Args()) >= 2 && job.Args()[1] == "hub":
 		case prog == split && (len(job.Args()) == 1 || job.Args()[1] == "run" || job.Args()[1] == "hub"):
@@ -835,7 +840,7 @@ func Kickstart(env SetupServiceEnv, ctx context.Context, target string) error {
 func (s *setupService) launchdBinaryChanged(ctx context.Context, printOut, bin, targetBin string) (sum, targetSum string, changed bool) {
 	sum, changed = BinaryChanged(bin)
 	targetChanged := false
-	if targetBin != "" && ResolvePath(targetBin) != ResolvePath(bin) {
+	if targetBin != "" && updateprogram.ResolvePath(targetBin) != updateprogram.ResolvePath(bin) {
 		var ok bool
 		targetSum, targetChanged, ok = update.BinaryStampChanged(binaryStampFor(targetBin), targetBin)
 		if !ok {
@@ -864,8 +869,8 @@ func (s *setupService) launchdService(ctx context.Context, bin string) error {
 	domain := "gui/" + strconv.Itoa(s.UID)
 	if label := s.otherHubAgent(bin); label != "" {
 		targetBin := bin
-		if job, ok := ReadLaunchdJob(s.agentPlist(label)); ok && len(job.Args()) > 0 {
-			targetBin = HomePath(job.Args()[0], s.Home)
+		if job, ok := updateprogram.ReadLaunchdJob(s.agentPlist(label)); ok && len(job.Args()) > 0 {
+			targetBin = updateprogram.HomePath(job.Args()[0], s.Home)
 		}
 		detail := i18n.T(s.Lang, "hub-setup.launchd_existing", i18n.Args{"label": label})
 		printOut, loadedErr := s.Run(ctx, nil, "launchctl", "print", domain+"/"+label)
@@ -892,8 +897,8 @@ func (s *setupService) launchdService(ctx context.Context, bin string) error {
 	file := s.plistPath()
 	before, beforeErr := os.ReadFile(file)
 	programBefore := ""
-	if job, ok := ReadLaunchdJob(file); ok && len(job.Args()) > 0 {
-		programBefore = HomePath(job.Args()[0], s.Home)
+	if job, ok := updateprogram.ReadLaunchdJob(file); ok && len(job.Args()) > 0 {
+		programBefore = updateprogram.HomePath(job.Args()[0], s.Home)
 	}
 	// The program, as on Linux (splitHub), but for an agent that ran personad before (an installed Mac): it stays on
 	// personad (MacStaysNote). One that runs it for the opt-out keeps the variable, and so is not that.

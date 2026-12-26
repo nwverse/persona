@@ -1403,6 +1403,9 @@ var movedClusters = []struct {
 	// coexistence is the public hub.AdmitDirectSwitch CLI entry hubcli calls; it delegates to the package and is
 	// recorded in autoScanNameSkip.
 	{"hub", "hub/updateprogram", nil, nil},
+	// The system service installer of `personad hub setup` left hub/updateprogram for its own package (#42316). It reads
+	// the service files through updateprogram; updateprogram never imports it. The root keeps the setupEnv adapter.
+	{"hub", "hub/setupservice", nil, nil},
 	// Stage 2 SESS-1 (#34788): the session-list pure convergence core moved from the seven
 	// sessions_*.go root stems into the existing hub/sessioncache library beside its transcript
 	// tail cache: encoded row/delta projection (SentRow/Encode*/Delta/Unchanged/SameRows), the

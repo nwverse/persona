@@ -142,7 +142,7 @@ older deployment paths such as `releases/`, `deps/`, and `hub.json.bak-*` on exi
 | `web.prev/` | [Hub updater](../../server/internal/update/webdev.py) | Yes | No | Previous Web override. Only an active Web target or an explicitly configured source here is collected. |
 | `web.old/` | [Deployment script](../../scripts/deploy/deploy.sh) | Yes | No | Previous Web bundle left by the deploy script. |
 | `web.new/` | [Deployment script](../../scripts/deploy/deploy.sh) | Yes | No | Incoming Web bundle used as deployment staging. |
-| `bin/` | [Installer and updater](../../server/internal/hub/setup_service.go) | Yes | No | Installation directory. Selected programs and matching platform packages have dedicated snapshot artifacts. |
+| `bin/` | [Installer and updater](../../server/internal/hub/setupservice/setup_service.go) | Yes | No | Installation directory. Selected programs and matching platform packages have dedicated snapshot artifacts. |
 | `apps/` | [Client release distribution](../../server/internal/hub/androidapp.go) | No | No | Client release downloads and caches have their own release versions. |
 | `deps/` | Installer or operator | No | No | Installed or staged tool dependencies can be provisioned again. |
 | `*.log` | [Local services](../../server/internal/node/machineops/probe/storage.go) | No | No | Top-level service logs are operational diagnostics. |
