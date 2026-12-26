@@ -1,7 +1,6 @@
 package modelswitch
 
 import (
-	"context"
 	"fmt"
 	"strings"
 
@@ -54,7 +53,7 @@ func RuntimeModeDecision(in RuntimeModeInput, launcher, from string) (handled bo
 		own = in.OwnLauncher
 	}
 	launcher, from = strings.TrimSpace(launcher), strings.TrimSpace(from)
-	if current := FirstNonEmpty(own, from); current != "" && launcher != current {
+	if current := firstNonEmpty(own, from); current != "" && launcher != current {
 		return true, proto.CodeLauncherIncompatible, "runtime_launcher_switch_unsupported"
 	}
 	if own != "" && from != "" && from != own {
@@ -62,15 +61,3 @@ func RuntimeModeDecision(in RuntimeModeInput, launcher, from string) (handled bo
 	}
 	return true, "", ""
 }
-
-// FirstNonEmpty returns the first non-empty string.
-func FirstNonEmpty(values ...string) string {
-	for _, v := range values {
-		if v != "" {
-			return v
-		}
-	}
-	return ""
-}
-
-var _ = context.Background

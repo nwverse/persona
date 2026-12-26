@@ -8,6 +8,8 @@ The Web queue summary offers **Deliver now** when quiet or deferred messages are
 
 The existing relay drain wakes idle receivers and waits behind busy turns. Its durable queue and delivery identity retain retry/restart behavior. Promoted deferred sends cancel their `wake_by` waits; a timer racing the promotion sees no remaining matching kept row. Empty/repeated delivery requests are harmless.
 
+A message relayed from another conversation, kept or queued, does not hold a hub update back on its own: the manager keeps it across the restart. The planned-switch check (`server/internal/hub/updateprogram/switch_idle.go`) leaves the relayed part of a row's queue out. Input in the runtime's own queue still holds the update back.
+
 ## After a safety refusal
 
 When the latest turn of an assistant conversation ended in a provider's safety refusal, what was refused is still in the conversation, so every turn an automatic message starts is refused as well. Such messages therefore wait (`server/internal/assistant/safetyrefusal`): relays, notices, supervision, extension events and watch wakes in the relay queue, scheduled runs in the schedule, A2A messages in their own store. The gate only decides whether a message is taken; it changes nothing about one that waits, and nothing in a conversation without a refusal. It is read off the conversation's row, so a restart changes nothing.

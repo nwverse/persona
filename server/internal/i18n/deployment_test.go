@@ -16,6 +16,7 @@ func TestDeploymentText(t *testing.T) {
 			args := Args{
 				"os": "example-os", "arch": "example-arch", "version": "example-build", "target": "example-target",
 				"capability": "session_host_v1", "before": "2", "reattached": "1", "expected": "2",
+				"limit": "256", "size": "258.00",
 				"err": "disk failed\nextra detail", "why": "connection refused",
 				"wait": T(ZhHans, "devices-deploy.minutes", Args{"count": 2}), "count": 2,
 			}
@@ -170,6 +171,38 @@ func TestTemplatesCompileOnFirstFit(t *testing.T) {
 }
 
 var unknownTexts = []string{"ssh: connect to host example port 22: Connection refused", "connection reset by peer", "Ready"}
+
+func TestBootstrapSizeCliffLocaleTerminology(t *testing.T) {
+	const codePrefix = "node_update_bootstrap_size_cliff: "
+	keys := []string{
+		"devices-deploy.bootstrap_size_cliff",
+		"devices-deploy.bootstrap_size_cliff_ssh_failed",
+	}
+	requiredTerms := map[Lang][]string{
+		En:     {"Persona on this computer", "Persona’s background service"},
+		ZhHans: {"这台电脑上的 Persona", "Persona 后台服务"},
+		Ja:     {"このコンピューターの Persona", "Persona のバックグラウンドサービス"},
+	}
+	prohibitedNodeWord := regexp.MustCompile(`(?i)\bnode\b`)
+
+	for _, l := range []Lang{En, ZhHans, Ja} {
+		for _, key := range keys {
+			text := T(l, key, Args{"limit": "256", "size": "258.00", "err": "permission denied"})
+			if !strings.HasPrefix(text, codePrefix) {
+				t.Fatalf("%s %s = %q, want prefix %q", l, key, text, codePrefix)
+			}
+			prose := strings.TrimPrefix(text, codePrefix)
+			if prohibitedNodeWord.MatchString(prose) || strings.Contains(prose, "节点") || strings.Contains(prose, "ノード") {
+				t.Errorf("%s %s contains prohibited node terminology in user-visible text: %q", l, key, prose)
+			}
+			for _, want := range requiredTerms[l] {
+				if !strings.Contains(prose, want) {
+					t.Errorf("%s %s = %q, want glossary term %q", l, key, prose, want)
+				}
+			}
+		}
+	}
+}
 
 func catalogIndexes() map[string]*templateIndex {
 	return map[string]*templateIndex{"deployment": deploymentTemplates(), "inbox": inboxTemplates(), "computer": computerTemplates()}

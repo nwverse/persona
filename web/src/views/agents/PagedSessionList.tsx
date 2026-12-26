@@ -29,7 +29,7 @@ import { nestUnderParents, type StableRowOrder } from "../../lib/side-sessions";
 import { sameValue } from "../../lib/stable-lines";
 import { lazyPage } from "../../lib/lazy-page";
 import { NeedsCount, ShowMoreRow } from "../SidebarSection";
-import type { GroupedSessionsProps, GroupedSource, HeldSeenGroups } from "./GroupedSessions";
+import type { GroupedSessionsProps, GroupedSource, HeldSeenGroups, SectionVisibleRows } from "./GroupedSessions";
 import { useSessionGroups } from "./use-session-groups";
 
 // The list drawn by group is a chunk of its own, loaded when a Browse by is chosen (or was, last time): the default
@@ -83,6 +83,10 @@ export interface PagedSessionListProps<T> {
   parentOf?: (row: T) => string | undefined;
   /** Row identities excluded from both flat rows and grouped sections (e.g. in-flight launches shown under Starting). */
   excludeIdentities?: ReadonlySet<string>;
+  /** Row predicate excluded from both flat rows and grouped sections (e.g. bot Home Chats listed under Bots). */
+  excludeRow?: (row: T) => boolean;
+  /** Reports currently matching row identities while filtered, or null when unfiltered / unmounted. */
+  onVisibleRows?: (ids: ReadonlySet<string> | null) => void;
   /** The sidebar's groupings (#6662): the caller chooses the dimension with its own bar, the complete list's, so both
    *  lists show the same control; this list draws that bar first, then the state chips and what ⌘K put on it, as the
    *  complete list does, with no value pill or search field of its own. A search lists its matches flat. `label` names
@@ -147,7 +151,7 @@ export function scrollParent(el: HTMLElement | null): HTMLElement | null {
   return null;
 }
 
-export function PagedSessionList<T>({ root, path, identity, compare, removeIdentity, event, renderRow, personal = false, label, accountMark, providerOptions = [], machineOrder, catalog = false, justFinished = false, placeOf, activeAt, needsYou, isOpen, openSession, locating = false, onLocateMiss, parentOf, excludeIdentities, grouping, holdCounts, noteRows, orderMark }: PagedSessionListProps<T>) {
+export function PagedSessionList<T>({ root, path, identity, compare, removeIdentity, event, renderRow, personal = false, label, accountMark, providerOptions = [], machineOrder, catalog = false, justFinished = false, placeOf, activeAt, needsYou, isOpen, openSession, locating = false, onLocateMiss, parentOf, excludeIdentities, excludeRow, onVisibleRows, grouping, holdCounts, noteRows, orderMark }: PagedSessionListProps<T>) {
   const [query, setQuery] = useState("");
   const [typed, setTyped] = useState("");
   // the sidebar's groupings take ⌘K's words (#6589); every other list its own field's, once typing pauses
@@ -416,14 +420,59 @@ export function PagedSessionList<T>({ root, path, identity, compare, removeIdent
   }, [allGroups, picked]);
 
   const rawTransportRows = list.getTransportRows();
+  const rowExcluded = useCallback(
+    (row: T) => Boolean((excludeIdentities?.size && excludeIdentities.has(identity(row))) || excludeRow?.(row)),
+    [excludeIdentities, excludeRow, identity],
+  );
+  const filteringRows = Boolean(excludeIdentities?.size || excludeRow);
   const transportRows = useMemo(
-    () => excludeIdentities?.size ? rawTransportRows.filter((row) => !excludeIdentities.has(identity(row))) : rawTransportRows,
-    [rawTransportRows, excludeIdentities, identity],
+    () => (filteringRows ? rawTransportRows.filter((row) => !rowExcluded(row)) : rawTransportRows),
+    [rawTransportRows, filteringRows, rowExcluded],
   );
   const visibleRows = useMemo(
-    () => excludeIdentities?.size ? page.rows.filter((row) => !excludeIdentities.has(identity(row))) : page.rows,
-    [page.rows, excludeIdentities, identity],
+    () => (filteringRows ? page.rows.filter((row) => !rowExcluded(row)) : page.rows),
+    [page.rows, filteringRows, rowExcluded],
   );
+  const sectionRowsRef = useRef(new Map<string, SectionVisibleRows>());
+  const reportGrouped = Boolean(onVisibleRows && filtered && sections && displayGroups && displayGroups.length > 0 && !grouped.error);
+  const reportGroupedRef = useRef(false);
+  useLayoutEffect(() => {
+    reportGroupedRef.current = reportGrouped;
+    if (!reportGrouped) sectionRowsRef.current.clear();
+    return () => { reportGroupedRef.current = false; };
+  }, [reportGrouped]);
+  const emitGroupedVisible = useCallback(() => {
+    if (!onVisibleRows || !reportGroupedRef.current) return;
+    for (const entry of sectionRowsRef.current.values()) {
+      if (!entry.settled) return;
+    }
+    const ids = new Set<string>();
+    for (const entry of sectionRowsRef.current.values()) {
+      for (const id of entry.ids) ids.add(id);
+    }
+    onVisibleRows(ids);
+  }, [onVisibleRows]);
+  const onSectionVisibleRows = useCallback((groupKey: string, next: SectionVisibleRows | null) => {
+    if (next === null) sectionRowsRef.current.delete(groupKey);
+    else sectionRowsRef.current.set(groupKey, next);
+    emitGroupedVisible();
+  }, [emitGroupedVisible]);
+  useEffect(() => {
+    if (!onVisibleRows) return;
+    if (!filtered) { onVisibleRows(null); return; }
+    if (sections) {
+      if (grouped.error || (displayGroups && !displayGroups.length)) {
+        sectionRowsRef.current.clear();
+        onVisibleRows(new Set());
+        return;
+      }
+      if (displayGroups && displayGroups.length > 0) emitGroupedVisible();
+      return;
+    }
+    if (!page.loaded) return;
+    onVisibleRows(new Set(visibleRows.map(identity)));
+  }, [onVisibleRows, filtered, sections, grouped.error, displayGroups, emitGroupedVisible, page.loaded, visibleRows, identity]);
+  useEffect(() => () => { onVisibleRows?.(null); }, [onVisibleRows]);
   // held still while someone uses the sidebar under the activity order: a row updates in place, it does not move.
   // When opt-in stabilized time sorting is enabled under byUpdate, bucket & refresh cadence layer on top of hover hold.
   const stabilizedVisibleRows = useStabilizedTimeOrder(
@@ -610,8 +659,8 @@ export function PagedSessionList<T>({ root, path, identity, compare, removeIdent
   };
   const chooseGroup = (key: string) => setPicked(key ? groups.find((g) => g.key === key) ?? null : null);
   // an open section reads the collection as the list above it does
-  const source: GroupedSource<T> = useMemo(() => ({ path, identity, compare, removeIdentity, event, summary: summaryMode, roots: rootsMode, crossMachineHierarchy: crossMachineMode, parentOf, rowOrder, excludeIdentities, hold: Boolean(grouping?.hold), byUpdate: Boolean(grouping?.byUpdate), activeAt, noteRows }),
-    [path, identity, compare, removeIdentity, event, summaryMode, rootsMode, crossMachineMode, parentOf, rowOrder, excludeIdentities, grouping?.hold, grouping?.byUpdate, activeAt, noteRows]);
+  const source: GroupedSource<T> = useMemo(() => ({ path, identity, compare, removeIdentity, event, summary: summaryMode, roots: rootsMode, crossMachineHierarchy: crossMachineMode, parentOf, rowOrder, excludeIdentities, excludeRow, hold: Boolean(grouping?.hold), byUpdate: Boolean(grouping?.byUpdate), activeAt, noteRows }),
+    [path, identity, compare, removeIdentity, event, summaryMode, rootsMode, crossMachineMode, parentOf, rowOrder, excludeIdentities, excludeRow, grouping?.hold, grouping?.byUpdate, activeAt, noteRows]);
   const openRow = sections && isOpen && placeOf ? (rootPage.rows.find(isOpen) ?? openSession) : undefined;
   const autoMore = useRef(0);
   useEffect(() => {
@@ -727,7 +776,7 @@ export function PagedSessionList<T>({ root, path, identity, compare, removeIdent
       {sections && <>
         {displayGroups && displayGroups.length > 0 && <Suspense fallback={loadingLine}>
           <GroupedSessions groups={displayGroups} dimension={dimension as GroupDimension} kind={personal ? "personal" : "runtime"} scope={groupScope} source={source}
-            renderRow={renderRow} groupName={groupName} groupLead={groupLead} groupTip={groupTip} machineName={machineName} open={openPlace} isOpen={isOpen} locating={locating} onLocateMiss={onLocateMiss} foldScope={grouping?.foldScope} heldSeen={heldSeen} placeOf={placeOf} justFinished={justFinished} chipless={chipless} byComputer={byComputer} machineOrder={machineOrder} />
+            renderRow={renderRow} groupName={groupName} groupLead={groupLead} groupTip={groupTip} machineName={machineName} open={openPlace} isOpen={isOpen} locating={locating} onLocateMiss={onLocateMiss} foldScope={grouping?.foldScope} heldSeen={heldSeen} placeOf={placeOf} justFinished={justFinished} chipless={chipless} byComputer={byComputer} machineOrder={machineOrder} onSectionVisibleRows={reportGrouped ? onSectionVisibleRows : undefined} />
         </Suspense>}
         {!displayGroups && !grouped.error && loadingLine}
         {grouped.error && <ListError text={t("sidebar.agents_read_failed")} original={grouped.error} onRetry={grouped.retry} />}
