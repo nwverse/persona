@@ -3,7 +3,9 @@
 // Timeline editing is offered only when the public placement owner advertises
 // `ui_placements_timeline_v2` and provides `recommendation.timeline`.
 // HarmonyOS exposes per-class inside/outside position editing only; initial disclosure, grouping,
-// and style are not yet read by HarmonyOS rendering and are intentionally omitted.
+// and style are not yet read by HarmonyOS rendering and are intentionally omitted from editing
+// (pre-existing overrides for those scene leaves are still surfaced in the first-edit takeover
+// sheet so the user can choose whether to keep or discard them via `keep_inactive_choices`).
 // Before the first edit (`layout.timeline?.adopted !== true`), the UI explains that changes apply
 // to all assistants, previews any pre-existing inactive choices, and submits `take_over_timeline`
 // as the first operation of the batch followed by the user's edit. Once adopted, subsequent edits
@@ -19,9 +21,13 @@ import type {
   UIPlacementTimelineBucket,
   UIPlacementTimelineCatalogEntry,
   UIPlacementTimelineClassID,
+  UIPlacementTimelineDisclosure,
   UIPlacementTimelineEntry,
+  UIPlacementTimelineGrouping,
   UIPlacementTimelinePosition,
+  UIPlacementTimelineStyle,
 } from '../models/UIPlacementsWire';
+import { effectiveTimelineForFormFactor } from './TimelinePolicy';
 import { harmonyPlacementScope, placementEditorWritable } from './UIPlacementProjection';
 import type { UIPlacementFormFactor } from './UIPlacementProjection';
 import type { UIPlacementEditorStatus } from './UIPlacementReads';
@@ -35,10 +41,16 @@ export interface HarmonyTimelineClassRow {
   readonly canRestore: boolean;
 }
 
+export type HarmonyTimelineInactiveChoiceKind = 'position' | 'initial_disclosure' | 'grouping' | 'style';
+
 export interface HarmonyTimelineInactiveChoice {
   readonly scope: UIPlacementScope;
-  readonly classId: UIPlacementTimelineClassID;
-  readonly position: UIPlacementTimelinePosition;
+  readonly kind: HarmonyTimelineInactiveChoiceKind;
+  readonly classId?: UIPlacementTimelineClassID;
+  readonly position?: UIPlacementTimelinePosition;
+  readonly disclosure?: UIPlacementTimelineDisclosure;
+  readonly grouping?: UIPlacementTimelineGrouping;
+  readonly style?: UIPlacementTimelineStyle;
 }
 
 export interface HarmonyTimelineEditor {
@@ -77,18 +89,6 @@ export function timelineClassLabelKey(classId: UIPlacementTimelineClassID): stri
   }
 }
 
-function effectiveBucketForScope(
-  buckets: readonly UIPlacementTimelineBucket[] | undefined,
-  formFactor: UIPlacementFormFactor,
-): UIPlacementTimelineBucket | undefined {
-  if (!Array.isArray(buckets)) return undefined;
-  for (const scope of [harmonyPlacementScope(formFactor), formFactor, 'global']) {
-    const match = buckets.find((candidate: UIPlacementTimelineBucket) => candidate?.scope === scope);
-    if (match) return match;
-  }
-  return undefined;
-}
-
 function harmonyCatalogEntries(read: UIPlacementRead): UIPlacementTimelineCatalogEntry[] {
   const catalog = read.recommendation.timeline?.catalog;
   if (!Array.isArray(catalog)) return [];
@@ -109,18 +109,32 @@ function hasExactClassOverride(
     entry?.class_id === classId && (entry.position === 'inside' || entry.position === 'outside'));
 }
 
-/** Pre-existing overrides stored before adoption that are currently inactive and can be kept or discarded. */
+/**
+ * Pre-existing overrides stored before adoption that are currently inactive and can be kept or discarded,
+ * including both per-class positions and scene leaves (`initial_disclosure`, `grouping`, `style`).
+ */
 export function timelineInactiveChoices(read: UIPlacementRead | undefined): HarmonyTimelineInactiveChoice[] {
   if (!read || read.layout.timeline?.adopted === true) return [];
   const overrides = read.layout.timeline?.overrides;
   if (!Array.isArray(overrides)) return [];
   const choices: HarmonyTimelineInactiveChoice[] = [];
   for (const bucket of overrides) {
-    if (!bucket || typeof bucket.scope !== 'string' || !Array.isArray(bucket.entries)) continue;
-    for (const entry of bucket.entries) {
-      if (!entry || typeof entry.class_id !== 'string') continue;
-      if (entry.position !== 'inside' && entry.position !== 'outside') continue;
-      choices.push({ scope: bucket.scope, classId: entry.class_id, position: entry.position });
+    if (!bucket || typeof bucket.scope !== 'string' || !bucket.scope) continue;
+    if (Array.isArray(bucket.entries)) {
+      for (const entry of bucket.entries) {
+        if (!entry || typeof entry.class_id !== 'string') continue;
+        if (entry.position !== 'inside' && entry.position !== 'outside') continue;
+        choices.push({ scope: bucket.scope, kind: 'position', classId: entry.class_id, position: entry.position });
+      }
+    }
+    if (bucket.initial_disclosure === 'collapsed' || bucket.initial_disclosure === 'expanded') {
+      choices.push({ scope: bucket.scope, kind: 'initial_disclosure', disclosure: bucket.initial_disclosure });
+    }
+    if (bucket.grouping === 'adjacent' || bucket.grouping === 'same_class' || bucket.grouping === 'single') {
+      choices.push({ scope: bucket.scope, kind: 'grouping', grouping: bucket.grouping });
+    }
+    if (bucket.style === 'compact' || bucket.style === 'card') {
+      choices.push({ scope: bucket.scope, kind: 'style', style: bucket.style });
     }
   }
   return choices;
@@ -141,8 +155,8 @@ export function harmonyTimelineEditor(
   const scope = harmonyPlacementScope(formFactor);
   const adopted = read.layout.timeline?.adopted === true;
   const canEdit = placementEditorWritable(status);
-  const effective = effectiveBucketForScope(read.effectiveTimeline, formFactor) ??
-    effectiveBucketForScope(read.recommendation.timeline.baseline, formFactor);
+  const effective = effectiveTimelineForFormFactor(read.effectiveTimeline, formFactor) ??
+    effectiveTimelineForFormFactor(read.recommendation.timeline.baseline, formFactor);
 
   const positions = new Map<UIPlacementTimelineClassID, UIPlacementTimelinePosition>();
   if (effective && Array.isArray(effective.entries)) {

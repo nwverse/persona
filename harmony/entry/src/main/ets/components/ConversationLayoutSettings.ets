@@ -698,6 +698,32 @@ export struct ConversationLayoutSettings {
     }
   }
 
+  private timelineInactiveChoiceLabel(choice: HarmonyTimelineInactiveChoice): string {
+    if (choice.kind === 'position' && choice.classId && choice.position) {
+      return tr(timelineClassLabelKey(choice.classId)) + ' · ' + this.timelinePositionLabel(choice.position);
+    }
+    if (choice.kind === 'initial_disclosure' && choice.disclosure) {
+      return tr('timeline_editor_disclosure') + ' · ' +
+        tr(choice.disclosure === 'expanded' ? 'timeline_editor_disclosure_expanded' : 'timeline_editor_disclosure_collapsed');
+    }
+    if (choice.kind === 'grouping' && choice.grouping) {
+      const valueKey = choice.grouping === 'same_class'
+        ? 'timeline_editor_grouping_same_class'
+        : (choice.grouping === 'single' ? 'timeline_editor_grouping_single' : 'timeline_editor_grouping_adjacent');
+      return tr('timeline_editor_grouping') + ' · ' + tr(valueKey);
+    }
+    if (choice.kind === 'style' && choice.style) {
+      return tr('timeline_editor_style') + ' · ' +
+        tr(choice.style === 'card' ? 'timeline_editor_style_card' : 'timeline_editor_style_compact');
+    }
+    return '';
+  }
+
+  private timelineInactiveChoiceKey(choice: HarmonyTimelineInactiveChoice): string {
+    return choice.scope + ':' + choice.kind + ':' + (choice.classId ?? '') + ':' +
+      (choice.position ?? choice.disclosure ?? choice.grouping ?? choice.style ?? '');
+  }
+
   private requestTimelinePosition(row: HarmonyTimelineClassRow, index: number, key: string): void {
     if (!this.active || key !== this.editorKey() || this.model.viewerRole !== 'full') return;
     const editor = this.timelineEditor;
@@ -789,11 +815,11 @@ export struct ConversationLayoutSettings {
           Column() {
             ForEach(this.timelineEditor.inactiveChoices, (choice: HarmonyTimelineInactiveChoice, index: number) => {
               if (index > 0) Divider().strokeWidth(Tokens.divider).color(Colors.divider)
-              Text(tr(timelineClassLabelKey(choice.classId)) + ' · ' + this.timelinePositionLabel(choice.position))
+              Text(this.timelineInactiveChoiceLabel(choice))
                 .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
                 .minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
                 .fontColor(Colors.secondary).width('100%').padding(Tokens.inset)
-            }, (choice: HarmonyTimelineInactiveChoice) => choice.scope + ':' + choice.classId + ':' + choice.position)
+            }, (choice: HarmonyTimelineInactiveChoice) => this.timelineInactiveChoiceKey(choice))
           }.backgroundColor(Colors.surface).borderRadius(Tokens.card).width('100%')
           Row({ space: Tokens.gap }) {
             this.rowTitle(tr('timeline_takeover_keep_inactive'))

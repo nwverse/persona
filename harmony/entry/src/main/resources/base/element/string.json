@@ -14849,6 +14849,46 @@
       "value": "Show separately"
     },
     {
+      "name": "timeline_editor_disclosure",
+      "value": "Default state"
+    },
+    {
+      "name": "timeline_editor_disclosure_collapsed",
+      "value": "Collapsed"
+    },
+    {
+      "name": "timeline_editor_disclosure_expanded",
+      "value": "Expanded"
+    },
+    {
+      "name": "timeline_editor_grouping",
+      "value": "Grouping"
+    },
+    {
+      "name": "timeline_editor_grouping_adjacent",
+      "value": "Adjacent"
+    },
+    {
+      "name": "timeline_editor_grouping_same_class",
+      "value": "Same category"
+    },
+    {
+      "name": "timeline_editor_grouping_single",
+      "value": "Separate"
+    },
+    {
+      "name": "timeline_editor_style",
+      "value": "Style"
+    },
+    {
+      "name": "timeline_editor_style_compact",
+      "value": "Compact"
+    },
+    {
+      "name": "timeline_editor_style_card",
+      "value": "Card"
+    },
+    {
       "name": "timeline_takeover_title",
       "value": "Enable shared timeline folding"
     },

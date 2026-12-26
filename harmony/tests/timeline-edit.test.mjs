@@ -121,7 +121,7 @@ test('timeline-compat.json fixture: pre-adoption inactive choices and take_over_
   // Pre-existing overrides stored before adoption are surfaced as inactive choices.
   const inactive = timelineInactiveChoices(read);
   assert.deepEqual(inactive, [
-    { scope: 'web:regular', classId: 'mode_change', position: 'inside' },
+    { scope: 'web:regular', kind: 'position', classId: 'mode_change', position: 'inside' },
   ]);
 
   const editor = harmonyTimelineEditor(read, 'compact', 'ready');
@@ -158,6 +158,49 @@ test('timeline-compat.json fixture: pre-adoption inactive choices and take_over_
   assert.equal(patchDiscard.operations[0].keep_inactive_choices, false);
   const patchOmitted = timelinePositionEditPatch(read, 'compact', 'supervision', 'outside');
   assert.equal('keep_inactive_choices' in patchOmitted.operations[0], false);
+});
+
+test('pre-adoption overrides containing only grouping (or disclosure/style) surface in inactiveChoices so user can choose keep_inactive_choices', () => {
+  const groupingOnlyRead = makeRead({
+    adopted: false,
+    overrides: [
+      { scope: 'web:regular', grouping: 'same_class' },
+    ],
+  });
+  assert.deepEqual(timelineInactiveChoices(groupingOnlyRead), [
+    { scope: 'web:regular', kind: 'grouping', grouping: 'same_class' },
+  ]);
+  const editor = harmonyTimelineEditor(groupingOnlyRead, 'compact', 'ready');
+  assert.ok(editor);
+  assert.equal(editor.needsTakeover, true);
+  assert.equal(editor.inactiveChoices.length, 1);
+  assert.deepEqual(editor.inactiveChoices[0], { scope: 'web:regular', kind: 'grouping', grouping: 'same_class' });
+
+  const patchKeep = timelinePositionEditPatch(groupingOnlyRead, 'compact', 'supervision', 'outside', true);
+  assert.equal(patchKeep?.operations[0]?.op, 'take_over_timeline');
+  assert.equal(patchKeep?.operations[0]?.keep_inactive_choices, true);
+  const patchDiscard = timelinePositionEditPatch(groupingOnlyRead, 'compact', 'supervision', 'outside', false);
+  assert.equal(patchDiscard?.operations[0]?.keep_inactive_choices, false);
+
+  // All three scene override leaves are surfaced alongside position overrides.
+  const mixedRead = makeRead({
+    adopted: false,
+    overrides: [
+      {
+        scope: 'global',
+        initial_disclosure: 'expanded',
+        grouping: 'single',
+        style: 'card',
+        entries: [{ class_id: 'mode_change', position: 'inside' }],
+      },
+    ],
+  });
+  assert.deepEqual(timelineInactiveChoices(mixedRead), [
+    { scope: 'global', kind: 'position', classId: 'mode_change', position: 'inside' },
+    { scope: 'global', kind: 'initial_disclosure', disclosure: 'expanded' },
+    { scope: 'global', kind: 'grouping', grouping: 'single' },
+    { scope: 'global', kind: 'style', style: 'card' },
+  ]);
 });
 
 test('subsequent adopted edits omit take_over_timeline and allow restoring overridden positions', () => {
@@ -311,7 +354,7 @@ test('UIPlacementReads negotiates timeline_v2 with (view, resolvedHost, timeline
   assert.equal(decoded?.effectiveTimeline?.[0]?.entries?.[0]?.position, 'outside');
 });
 
-test('all HarmonyOS locales ship every timeline class label and the all-assistants takeover notice without unsupported scene keys', () => {
+test('all HarmonyOS locales ship timeline class labels, takeover notice, and scene display labels for inactive choices', () => {
   const allClasses = [
     'supervision', 'conversation_relay', 'patrol_followup', 'scheduled_task', 'settled_dispatch',
     'settled_approval', 'inbox_auto_forward', 'extension_info', 'task_done_notice', 'auto_rollover',
@@ -321,13 +364,6 @@ test('all HarmonyOS locales ship every timeline class label and the all-assistan
   const requiredUiKeys = [
     'timeline_editor_position_inside',
     'timeline_editor_position_outside',
-    'timeline_takeover_title',
-    'timeline_takeover_all_assistants_notice',
-    'timeline_takeover_inactive_heading',
-    'timeline_takeover_keep_inactive',
-    'timeline_takeover_confirm',
-  ];
-  const removedSceneKeys = [
     'timeline_editor_disclosure',
     'timeline_editor_disclosure_collapsed',
     'timeline_editor_disclosure_expanded',
@@ -338,6 +374,11 @@ test('all HarmonyOS locales ship every timeline class label and the all-assistan
     'timeline_editor_style',
     'timeline_editor_style_compact',
     'timeline_editor_style_card',
+    'timeline_takeover_title',
+    'timeline_takeover_all_assistants_notice',
+    'timeline_takeover_inactive_heading',
+    'timeline_takeover_keep_inactive',
+    'timeline_takeover_confirm',
   ];
 
   for (const locale of ['base', 'en_US', 'zh_CN', 'ja_JP']) {
@@ -356,9 +397,6 @@ test('all HarmonyOS locales ship every timeline class label and the all-assistan
     for (const key of requiredUiKeys) {
       assert.ok(byName.get(key), `${locale} missing timeline UI key ${key}`);
     }
-    for (const key of removedSceneKeys) {
-      assert.equal(byName.has(key), false, `${locale} must not carry unsupported scene key ${key}`);
-    }
     if (locale === 'zh_CN') {
       assert.match(byName.get('timeline_takeover_all_assistants_notice'), /将应用到所有助手/);
     }
@@ -368,16 +406,20 @@ test('all HarmonyOS locales ship every timeline class label and the all-assistan
   }
 });
 
-test('ConversationLayoutSettings wires per-class position editing and takeover sheet without unsupported scene controls', () => {
+test('ConversationLayoutSettings wires per-class position editing and takeover sheet without scene editing controls', () => {
   const editsSource = fs.readFileSync(path.join(coreDir, 'TimelineEdits.ts'), 'utf8');
   assert.equal(editsSource.includes('timelineSceneEditPatch'), false);
+  assert.equal(editsSource.includes('effectiveBucketForScope'), false);
+  assert.match(editsSource, /effectiveTimelineForFormFactor/);
 
   const source = fs.readFileSync(path.join(componentsDir, 'ConversationLayoutSettings.ets'), 'utf8');
   assert.match(source, /harmonyTimelineEditor/);
   assert.match(source, /timelinePositionEditPatch/);
   assert.match(source, /timelineClearOverridePatch/);
+  assert.match(source, /timelineInactiveChoiceLabel/);
   assert.equal(source.includes('timelineSceneEditPatch'), false);
   assert.equal(source.includes('timelineSceneCard'), false);
+  assert.equal(source.includes('requestTimelineScene'), false);
   assert.match(source, /timeline_takeover_all_assistants_notice/);
   assert.match(source, /timelineTakeoverSheet/);
   assert.match(source, /timelineKeepInactive/);
