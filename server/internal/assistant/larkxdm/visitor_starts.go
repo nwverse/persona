@@ -292,6 +292,9 @@ func (s *Service) KeepStart(ctx context.Context, root, from, machine, method str
 		setting = models.PurposeLarkxGuest
 	}
 	agent, engine, ownID := runs(models.WithVisitorStart(ctx, setting), machine, launcher)
+	if agent == models.UnreadLauncher {
+		return "", nil, unconfirmed("what %s is on that computer cannot be told now (its launchers cannot be read); nothing was started, try again shortly", launcher)
+	}
 	host, _ := p["host"].(string)
 	own := host == "" && !ownID && proto.RuntimeTakesSessionID(agent) // the launcher's own runtime, wherever others start
 	if method != assistantwire.DeviceAssistantSend && proto.RuntimeEngine(cmp.Or(host, engine)) && !own {

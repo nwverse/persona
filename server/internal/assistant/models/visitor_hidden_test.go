@@ -61,6 +61,9 @@ func TestAVisitorsStartRunsOnAHiddenLauncherOnlyWhereItsSettingDoes(t *testing.T
 		{"set for Agents", map[string]ModelRecord{agents: on("kiro"), conversations: on("opencode")}, agents, []string{"kiro"}},
 		{"what Agents follow", map[string]ModelRecord{"agent.new": on("codex"), conversations: on("opencode")}, agents, []string{"codex"}},
 		{"nothing is set", nil, conversations, []string{"claude"}},
+		{"a fallback that names none", map[string]ModelRecord{conversations: on("kiro", "")}, conversations, []string{"kiro"}},
+		{"one of what conversations follow", map[string]ModelRecord{"assistant": on("opencode", "", "kiro")}, conversations, []string{"opencode", "kiro"}},
+		{"one of the Agents' setting", map[string]ModelRecord{agents: on("kiro", "")}, agents, []string{"kiro"}},
 		{"no visitor's setting", map[string]ModelRecord{"assistant": on("kiro")}, "", nil},
 	} {
 		s := hiding(t, c.settings, proto.Launcher{Name: "claude", Source: "path", Agent: "claude"}, proto.Launcher{Name: "codex", Source: "path", Agent: "codex"}, ownRuntime("opencode", "opencode"), ownRuntime("kiro", "kiro"))
@@ -77,24 +80,41 @@ func TestAVisitorsStartRunsOnAHiddenLauncherOnlyWhereItsSettingDoes(t *testing.T
 	}
 }
 
-// Hiding a launcher does not hide what it is: a computer that cannot hold a visitor's conversation, and the user's own
-// OpenCode server, refuse one as they do when it is not hidden.
-func TestAHiddenLauncherIsCheckedAsAShownOne(t *testing.T) {
-	old := func(capability string) bool { return capability != nodeproto.VisitorOpencode }
+// OpenCode runs a visitor's conversation where it is Persona's own on a computer that can hold one, hidden or not. The user's
+// own server, and one that the computer's list does not tell what it is, are refused, and so is every other one while the
+// list cannot be read, as something to ask again.
+func TestAVisitorsOpenCodeIsToldByItsSource(t *testing.T) {
+	able, old := func(string) bool { return true }, func(capability string) bool { return capability != nodeproto.VisitorOpencode }
+	listed := func(source string) []proto.Launcher { return []proto.Launcher{ownRuntime("opencode", source)} }
 	for _, c := range []struct {
-		name, source, agent string
-		announced           func(string) bool
+		name      string
+		launchers []proto.Launcher // nil: the list cannot be read
+		announced func(string) bool
+		agent     string
+		runs      bool
 	}{
-		{"a computer that is too old", "opencode", "opencode", old},
-		{"the user's own server", "opencode-4242", "", func(string) bool { return true }},
+		{"Persona's own", listed("opencode"), able, "opencode", true},
+		{"a computer that is too old", listed("opencode"), old, "opencode", false},
+		{"the user's own server", listed("opencode-4242"), able, "", false},
+		{"the user's own server on an old computer", listed("opencode-4242"), old, "", false},
+		{"a script of that name", listed("path"), able, "", false},
+		{"an alias of that name on an old computer", listed("zshrc"), old, "", false},
+		{"no source", listed(""), able, "", false},
+		{"not in the list", []proto.Launcher{ownRuntime("kiro", "kiro")}, able, "", false},
+		{"a list that cannot be read", nil, able, UnreadLauncher, false},
+		{"a list that cannot be read, on an old computer", nil, old, UnreadLauncher, false},
 	} {
-		s := hiding(t, map[string]ModelRecord{"assistant": on("opencode")}, ownRuntime("opencode", c.source))
 		for _, hidden := range [][]string{{}, {"opencode"}} {
+			s := hiding(t, map[string]ModelRecord{"assistant": on("opencode")}, c.launchers...)
 			if err := s.PutSetting(t.Context(), LaunchersHiddenKey, hidden); err != nil {
 				t.Fatal(err)
 			}
-			if agent, _, own := s.VisitorStartLauncher(WithVisitorStart(t.Context(), PurposeLarkxGuest), "server", "opencode", "", false, true, true, c.announced); agent != c.agent || !own {
-				t.Errorf("%s, hidden %v: runs as %q (its own id: %v)", c.name, hidden, agent, own)
+			if c.launchers == nil {
+				s.host.(*serviceHost).zshrc = nil
+			}
+			agent, _, own := s.VisitorStartLauncher(WithVisitorStart(t.Context(), PurposeLarkxGuest), "server", "opencode", "", false, true, true, c.announced)
+			if agent != c.agent || own == c.runs {
+				t.Errorf("%s, hidden %v: runs as %q (its own id: %v), want %q, run: %v", c.name, hidden, agent, own, c.agent, c.runs)
 			}
 		}
 	}

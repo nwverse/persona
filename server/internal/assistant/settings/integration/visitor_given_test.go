@@ -217,6 +217,7 @@ func TestVisitorsUseAHiddenLauncherOnlyWhereTheOwnerSetIt(t *testing.T) {
 		{name: "not the Main chat's once they have their own", settings: settings{"assistant": on("opencode"), conversations: on("kiro")}, on: "kiro"},
 		{name: "a fallback", settings: settings{conversations: on("codex", "kiro")}, on: "kiro"},
 		{name: "for their Agents", settings: settings{conversations: on("kiro"), agents: on("hermes")}, on: "kiro", agents: map[string]string{"": "hermes", "hermes": "hermes", "kiro": "", "codex": "", "claude": ""}},
+		{name: "a fallback of theirs that names none", settings: settings{conversations: on("kiro"), agents: {Revision: 1, Binding: assistantwire.ModelBinding{Provider: "launcher.hermes"}, Fallbacks: &[]assistantwire.PurposeFallbackBinding{{}}}}, on: "kiro", agents: map[string]string{"": "hermes", "claude": ""}},
 		{name: "for the owner's new Agents, which theirs follow", settings: settings{conversations: on("kiro"), "agent.new": on("hermes")}, on: "kiro", agents: map[string]string{"": "hermes", "codex": "", "claude": ""}},
 		{name: "OpenCode on a computer that is too old", settings: settings{"assistant": on("opencode")}, old: true, refused: outdated},
 		{name: "the user's own OpenCode server", settings: settings{"assistant": on("opencode")}, opencode: "opencode-4242", refused: launcher},
@@ -354,5 +355,61 @@ func TestAVisitorsFollowUpRunsOnTheOwnersHiddenDefault(t *testing.T) {
 				t.Errorf("the owner's did not run: %s", body)
 			}
 		})
+	}
+}
+
+// A visitor's conversation on OpenCode starts where the computer's list says it is Persona's own, hidden or not. Where the
+// list cannot be read, or does not say, it is refused before the computer is asked, with the reason that fits.
+func TestAVisitorsOpenCodeIsRefusedWhereItCannotBeTold(t *testing.T) {
+	const again, launcher, outdated = "", "_launcher", "_outdated"
+	for _, c := range []struct {
+		name, source string // the source it is listed with ("" the list cannot be read)
+		old, runs    bool
+		told         string
+	}{
+		{name: "Persona's own", source: "opencode", runs: true},
+		{name: "a list that cannot be read", told: again},
+		{name: "a list that cannot be read on an old computer", old: true, told: again},
+		{name: "a source that is no runtime", source: "path", told: launcher},
+		{name: "a computer that is too old", source: "opencode", old: true, told: outdated},
+		{name: "the user's own server", source: "opencode-4242", told: launcher},
+	} {
+		for _, hidden := range []bool{false, true} {
+			t.Run(c.name+map[bool]string{true: ", hidden"}[hidden], func(t *testing.T) {
+				w, devices, on := refusalWorld(t)
+				on("launcher.opencode")
+				w.hub.fleetTestHub.mu.Lock()
+				w.hub.launchers["server"] = []proto.Launcher{{Name: "opencode", Source: c.source, Agent: "opencode", Assistant: true, PromptOptional: true}}
+				w.hub.fleetTestHub.mu.Unlock()
+				if hidden {
+					must(t, w.db.PutSetting(t.Context(), models.LaunchersHiddenKey, []string{"opencode"}))
+				}
+				w.restart(w.db)
+				if c.source == "" {
+					w.hub.node("launchers.list", func(map[string]any) (any, error) { return nil, errors.New("the launchers cannot be read") })
+				}
+				full := ""
+				w.hub.on(func(method, id string) {
+					if method == assistant.DeviceAssistantSend {
+						full = id
+					}
+				}, nil)
+				var at assistant.Devices = piVisitorDevices{devices}
+				if c.old {
+					at = noOpencodeDevices{devices}
+				}
+				err := overBusWithDevices(w, at).Call(t.Context(), assistantwire.MethodLarkxDMGuest, assistantwire.LarkxDMGuestTurn{RequestID: "req_told", MessageID: "om_1", ChatID: "oc_told",
+					SenderID: "ou_told", Question: "How is the project?", Mode: "auto", Review: "rules", FullSession: true, MaxAnswer: 500, IdleHours: 24, ExpiresAt: time.Now().Add(time.Hour)}, nil)
+				w.hub.settle()
+				var re *rpc.Error
+				if want := i18n.T(i18n.En, "assistant-feishu.larkx_dm_start_refused"+c.told); c.runs {
+					if err != nil || !strings.HasPrefix(full, "opencode-") {
+						t.Errorf("did not run: %q, %v", full, err)
+					}
+				} else if full != "" || !errors.As(err, &re) || re.Message != want {
+					t.Errorf("ran as %q, told %v, want %q", full, err, want)
+				}
+			})
+		}
 	}
 }

@@ -158,8 +158,7 @@ func WithVisitorStart(ctx context.Context, purpose string) context.Context {
 }
 
 // visitorsLauncher says whether launcher is one the owner's setting of purpose, which visitors' starts are under, runs on
-// machine: its first one or a fallback, of its own or of the setting it follows while it is empty. An empty launcher is
-// plain claude.
+// machine: its first one or a fallback, of its own or of the setting it follows while it is empty.
 func (c *Component) visitorsLauncher(ctx context.Context, purpose, machine, launcher string) bool {
 	if !visitorsPurpose(purpose) {
 		return false
@@ -170,9 +169,7 @@ func (c *Component) visitorsLauncher(ctx context.Context, purpose, machine, laun
 	}
 	p.MachineID = machine
 	ctx = c.withVisitorsHidden(ctx, purpose)
-	is := func(provider string) bool {
-		return cmp.Or(provider, LauncherProvider("claude")) == LauncherProvider(launcher)
-	}
+	is := func(provider string) bool { return provider == LauncherProvider(launcher) }
 	first, record, err := c.resolveModelRecord(ctx, purpose, nil)
 	if err != nil {
 		return false
@@ -224,6 +221,10 @@ func (c *Component) scheduledDefault(ctx context.Context, launcher string) bool 
 	return err == nil && b.Provider == LauncherProvider(launcher)
 }
 
+// UnreadLauncher is the agent VisitorStartLauncher answers for a launcher that only the computer's list tells what it is,
+// while that list cannot be read. The start may be asked again.
+const UnreadLauncher = "unread"
+
 // VisitorStartLauncher resolves the route and the node capabilities needed to keep a visitor start. For a runtime that
 // takes the id it is given it answers that runtime as the agent. A launcher the owner hid is refused, whoever names it,
 // unless the setting the start is under (WithVisitorStart, WithScheduledDefault) runs on it.
@@ -254,11 +255,15 @@ func (c *Component) VisitorStartLauncher(ctx context.Context, machine, name, eng
 		if capability := proto.VisitorRuntimeCapability(source); capability != "" {
 			return source, engine, old || !announced(capability)
 		}
-		own := name == ClaudeDesktopLauncher || proto.IsExternalLauncher(name) || source != ""
-		if own && proto.RuntimeTakesSessionID(agent) {
-			agent = "" // another runtime of that agent (a user's own server): it takes no id, whatever the computer can do
+		if proto.RuntimeTakesSessionID(agent) {
+			// Only that agent's own runtime takes the id. This is another one of it (a user's own server), or what it is
+			// cannot be told.
+			if _, known, err := c.PickerLaunchersKnown(ctx, machine, ""); err != nil || !known {
+				return UnreadLauncher, engine, true
+			}
+			return "", engine, true
 		}
-		return agent, engine, old || own
+		return agent, engine, old || name == ClaudeDesktopLauncher || proto.IsExternalLauncher(name) || source != ""
 	}
 	if !old && binding && !proto.IsExternalLauncher(name) {
 		list, _, known, err := c.MachineLaunchersOn(ctx, machine, "")
