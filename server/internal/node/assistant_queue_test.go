@@ -31,7 +31,7 @@ func TestAssistantQueueFollowsCommandLifecycle(t *testing.T) {
 		t.Fatalf("user lines %+v, want each with an id of its own", lines)
 	}
 	list := n.assistantSessions()
-	if len(list) != 1 || !slices.Equal(list[0].Queued, []string{"first", "second"}) {
+	if len(list) != 1 || !list[0].Capabilities.QueueExpected || !slices.Equal(list[0].Queued, []string{"first", "second"}) {
 		t.Fatalf("listed %+v, want first and second queued", list)
 	}
 	lifecycle(n, p, lines[0].id, "started")
