@@ -182,7 +182,7 @@ func TestWhoStandsInForReadonlyWork(t *testing.T) {
 		{name: "the role's first one is not on this computer", role: []string{"elsewhere-only", "agy-first"}, want: "claude", outside: true},
 		{name: "a swap to the role", draft: own, want: "claude", outside: true},
 		{name: "a swap to the role as it is stored", draft: assistantwire.LaunchDraftInput{Launcher: "agy-first", Model: "the-role-s-model"}, want: "claude", outside: true},
-		{name: "a swap to the role on another Agent", draft: assistantwire.LaunchDraftInput{Launcher: "agy-first", Runtime: "codex"}, chosen: true, unsure: true},
+		{name: "a swap to the role on another Agent", draft: assistantwire.LaunchDraftInput{Launcher: "agy-first", Runtime: "codex"}, chosen: true},
 		{name: "a swap to a role with another candidate", role: []string{"agy-first", "codex"}, draft: own, want: "codex"},
 		{name: "a swap to the role with another model", draft: assistantwire.LaunchDraftInput{Launcher: "agy-first", Model: "their-model"}, chosen: true, unsure: true},
 		{name: "a swap to an Agent that is not the role's", launchers: []proto.Launcher{{Name: "agy-other", Agent: "agy", Source: "zshrc"}},
