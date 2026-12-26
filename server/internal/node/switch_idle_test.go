@@ -69,7 +69,8 @@ func TestSwitchIdleWithoutAHerdrServer(t *testing.T) {
 		{"a claude at work in its pane", "busy", "w1:p1", false},
 		{"a claude waiting in its pane", "waiting", "w1:p1", false},
 		{"a claude at rest in its pane", "idle", "w1:p1", false},
-		{"a claude in a terminal of the user's", "busy", "", true}, // no update touches it, with herdr or without
+		{"a claude at rest in a terminal of the user's", "idle", "", true},
+		{"a claude at work in a terminal of the user's", "busy", "", false}, // the session list says so
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			n, _, cwd := codexHistoryNode(t)
