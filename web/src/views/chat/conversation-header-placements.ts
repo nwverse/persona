@@ -4,7 +4,7 @@ import { t } from "../../i18n";
 import { onDemand } from "../../lib/on-demand";
 import { bundledConversationTasks } from "../../lib/ui-placements-legacy-compat";
 import { projectUIPlacements, webUIPlacementScope, type UIPlacementFormFactor } from "../../lib/ui-placements-projection";
-import { releasedConversationHeaderSpec } from "../../lib/ui-placements-released";
+import { releasedConversationHeaderSpec } from "../ui-placements-released";
 import {
   findResolvedRegion,
   resolveRegionPlacements,

@@ -49,7 +49,7 @@ export const SIDEBAR_HOVER_DETAIL_ORDER: readonly SidebarHoverDetailEntryID[] = 
   NAV_HOVER_TODO,
 ];
 
-// Kept here, not in lib/ui-placements-released.ts, which would bring this file onto the first screen.
+// Kept here, not in views/ui-placements-released.ts, which would bring this file onto the first screen.
 export function releasedSidebarHoverCardSpec(): ReleasedRegionSpec<SidebarHoverCardEntryID> {
   const entries = (Object.entries(sidebarHoverCardPlacementBinding.entries) as [
     SidebarHoverCardEntryID,
