@@ -30,7 +30,8 @@ export function StartPageGroup() {
   const boardKnown = useWorkspaceBoardSetting().enabled !== null;
   const byKey = new Map(all.map((p) => [p.k, p]));
   const pages = ordered(all.map((p) => p.k), order).filter((k) => k !== "settings").map((k) => byKey.get(k)!);
-  const listed = !key || byKey.has(key);
+  const resolvedKey = key === "health" && !byKey.has("health") && byKey.has("p:health/home") ? "p:health/home" : key;
+  const listed = !resolvedKey || byKey.has(resolvedKey);
   const gone = !listed && online && startPageGone(key, false, { extensions: extensionsKnown || !slots, board: boardKnown, starred: starredKnown }) === true;
   // an extension's page with the extension it comes from (its NavPage.title is "Page · Extension", as in Sidebar pages)
   const name = (p: (typeof all)[number]) => (p.k.startsWith("p:") && p.title?.startsWith(`${p.label} · `) ? p.title : p.label);
@@ -40,7 +41,7 @@ export function StartPageGroup() {
       <Row label={t("settings.start_page_open_on")} hint={gone ? t("settings.start_page_gone") : t("settings.start_page_hint")} wrapHint stackOnNarrow anchor="open-on">
         {/* on a phone under its sentence, the width of the row (as Language) */}
         <select
-          value={key}
+          value={resolvedKey}
           onChange={(e) => void chooseStartPage(e.target.value)}
           aria-label={t("settings.start_page_open_on")}
           className={cx(settingsFieldClass, "min-w-36 max-sm:w-full")}
@@ -53,7 +54,7 @@ export function StartPageGroup() {
           ))}
           {/* the chosen page while the sidebar does not list it: not there now, or not known yet */}
           {!listed && (
-            <option value={key} disabled>
+            <option value={resolvedKey} disabled>
               {gone ? t("settings.start_page_unavailable") : t("settings.start_page_checking")}
             </option>
           )}

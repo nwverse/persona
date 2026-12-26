@@ -24,6 +24,11 @@
   the same day. Test a redraw and a second save from the same old page state, and
   check the write guard again from a separate storage handle.
 
+- Deriving a plan also copies compatible fields (#42377). A copied calendar link
+  makes the next update ambiguous. Keep the duplicate as an independent plan,
+  then test that an import still finds only the original booking. Validate the
+  reverse label in every field language. It has a shorter limit than a field name.
+
 - Keep hub calls outside the usage store lock (#42218). A pending notification or quota lookup
   can otherwise block a local card. In tests, have the fake hub wait for a local read before replying.
 
