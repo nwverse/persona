@@ -18,8 +18,10 @@ import {
   overallRecommendationDismissKey,
   placementEditorWritable,
   placementMovePatch,
+  planAllKeys,
   planGlobalChangeCount,
   planOverrideCount,
+  planTotalChangeCount,
   protectedUndoPatch,
 } from '../core/UIPlacementProjection';
 import type {
@@ -28,7 +30,7 @@ import type {
   UIPlacementFormFactor,
   UIPlacementRow,
 } from '../core/UIPlacementProjection';
-import type { UIPlacementPlan, UIPlacementPlanChange } from '../models/UIPlacementsWire';
+import type { UIPlacementPlan, UIPlacementPlanChange, UIPlacementTimelineClassID, UIPlacementTimelinePlanChange } from '../models/UIPlacementsWire';
 import type { UIPlacementEditorStatus, UIPlacementOverallOutcome } from '../core/UIPlacementReads';
 import { Colors } from '../design/Colors';
 import { ButtonStyles, SelectStyles } from '../design/Controls';
@@ -241,7 +243,7 @@ export struct ConversationLayoutSettings {
 
   @Computed get showOverallRecommendation(): boolean {
     const plan = this.overallRecommendationPlan;
-    if (!this.overallWritable() || !plan || plan.changes.length === 0) return false;
+    if (!this.overallWritable() || !plan || planTotalChangeCount(plan) === 0) return false;
     const key = overallRecommendationDismissKey(this.overallScopeKey(), this.formFactor, plan.plan_digest);
     return !this.dismissedRecommendationKeys.includes(key);
   }
@@ -346,7 +348,25 @@ export struct ConversationLayoutSettings {
       case 'hidden': return tr('conversation_layout_hidden');
       case 'full': return tr('conversation_layout_model_full');
       case 'compact': return tr('conversation_layout_model_compact');
+      case 'inside': return tr('conversation_layout_background_fold');
+      case 'outside': return tr('agent_expand');
       default: return value;
+    }
+  }
+
+  private timelineClassLabel(classId: UIPlacementTimelineClassID): string {
+    switch (classId) {
+      case 'supervision': return tr('bg_cat_supervision');
+      case 'conversation_relay': return tr('bg_cat_conversation');
+      case 'patrol_followup': return tr('bg_cat_patrol');
+      case 'scheduled_task': return tr('bg_cat_scheduled_task');
+      case 'settled_dispatch': return tr('bg_cat_internal_review');
+      case 'settled_approval': return tr('bg_cat_settled_approval');
+      case 'inbox_auto_forward': return tr('bg_cat_auto_forward');
+      case 'extension_info': return tr('bg_cat_extension');
+      case 'task_done_notice': return tr('bg_cat_notice');
+      case 'auto_rollover': return tr('bg_cat_auto_section');
+      default: return classId.replace(/_/g, ' ');
     }
   }
 
@@ -382,13 +402,22 @@ export struct ConversationLayoutSettings {
   }
 
   private overallChangeDetail(change: UIPlacementPlanChange): string {
-    const currentRaw = formatPlanValue(change.current);
-    const targetRaw = formatPlanValue(change.target);
+    const currentRaw = formatPlanValue(change.current, change.leaf);
+    const targetRaw = formatPlanValue(change.target, change.leaf);
     const current = currentRaw === undefined ? tr('conversation_layout_recommendation_new') :
       tr('conversation_layout_recommendation_current')
         .replace('{value}', this.overallValueLabel(currentRaw));
     const recommended = tr('conversation_layout_recommendation_next')
       .replace('{value}', this.overallValueLabel(targetRaw));
+    return current + ' · ' + recommended;
+  }
+
+  private timelineChangeDetail(change: UIPlacementTimelinePlanChange): string {
+    const current = change.current === undefined ? tr('conversation_layout_recommendation_new') :
+      tr('conversation_layout_recommendation_current')
+        .replace('{value}', this.overallValueLabel(change.current));
+    const recommended = tr('conversation_layout_recommendation_next')
+      .replace('{value}', this.overallValueLabel(change.target));
     return current + ' · ' + recommended;
   }
 
@@ -649,7 +678,7 @@ export struct ConversationLayoutSettings {
     if (!read || !this.canEditStyle() || key !== this.editorKey() || plan !== this.compactFocus || undo !== this.undoFocus) return;
     const patch = undo
       ? protectedUndoPatch(read)
-      : (plan ? applyServerPlanPatch(read, plan, plan.changes.map((change: UIPlacementPlanChange) => change.key)) : undefined);
+      : (plan ? applyServerPlanPatch(read, plan, planAllKeys(plan)) : undefined);
     if (patch) void this.model.movePlacement(patch);
   }
 
@@ -660,7 +689,7 @@ export struct ConversationLayoutSettings {
       } else if (plan) {
         Text(tr(isSingularCount(planOverrideCount(plan))
           ? 'conversation_layout_compact_preview_one' : 'conversation_layout_compact_preview')
-          .replace('{count}', String(plan.changes.length))
+          .replace('{count}', String(planTotalChangeCount(plan)))
           .replace('{custom}', String(planOverrideCount(plan))))
           .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
           .minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
@@ -813,7 +842,7 @@ export struct ConversationLayoutSettings {
           Column({ space: Tokens.fine }) {
             this.rowTitle(tr('conversation_layout_recommendation_title'))
             Text(tr('conversation_layout_recommendation_changes')
-              .replace('{count}', String(this.overallRecommendationPlan?.changes.length ?? 0)))
+              .replace('{count}', String(this.overallRecommendationPlan ? planTotalChangeCount(this.overallRecommendationPlan) : 0)))
               .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
               .minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
               .fontColor(Colors.secondary)
@@ -823,7 +852,7 @@ export struct ConversationLayoutSettings {
       }.attributeModifier(ButtonStyles.quiet).width('100%')
       .accessibilityText(tr('conversation_layout_recommendation_title') + ' · ' +
         tr('conversation_layout_recommendation_changes')
-          .replace('{count}', String(this.overallRecommendationPlan?.changes.length ?? 0)))
+          .replace('{count}', String(this.overallRecommendationPlan ? planTotalChangeCount(this.overallRecommendationPlan) : 0)))
       .onClick(() => this.onExpand())
       .id('settings.conversation-layout.recommendation')
       Button(tr('conversation_layout_recommendation_dismiss'))
@@ -875,6 +904,46 @@ export struct ConversationLayoutSettings {
     }.width('100%').alignItems(HorizontalAlign.Start)
   }
 
+  @Builder overallTimelineChangeRow(change: UIPlacementTimelinePlanChange) {
+    Row({ space: Tokens.gap }) {
+      Checkbox({ name: change.key })
+        .select(this.overallSelected.includes(change.key))
+        .selectedColor(Colors.action).unselectedColor(Colors.secondary)
+        .enabled(!this.overallApplying)
+        .accessibilityText(this.timelineClassLabel(change.class_id))
+        .onChange((selected: boolean) => this.toggleOverallChange(change.key, selected))
+      Column({ space: Tokens.fine }) {
+        Text(this.timelineClassLabel(change.class_id))
+          .fontSize(Tokens.typeSize('cardTitle', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('cardTitle')).maxFontScale(Tokens.typeMaxScale('cardTitle'))
+          .fontColor(Colors.ink).width('100%')
+        Text(this.timelineChangeDetail(change))
+          .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
+          .fontColor(Colors.secondary).width('100%')
+        if (change.state === 'overrides' || change.state === 'dormant') {
+          Text(tr('conversation_layout_recommendation_override'))
+            .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
+            .fontColor(Colors.secondary).width('100%')
+        }
+      }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+    }.width('100%').padding(Tokens.inset)
+  }
+
+  @Builder overallTimelineGroup(changes: readonly UIPlacementTimelinePlanChange[]) {
+    Column({ space: Tokens.fine }) {
+      this.sectionHeading('background_activity')
+      Column() {
+        ForEach(changes, (change: UIPlacementTimelinePlanChange, index: number) => {
+          if (index > 0) Divider().strokeWidth(Tokens.divider).color(Colors.divider)
+          this.overallTimelineChangeRow(change)
+        }, (change: UIPlacementTimelinePlanChange) => change.key + ':' +
+          String(this.overallSelected.includes(change.key)))
+      }.backgroundColor(Colors.surface).borderRadius(Tokens.card).width('100%')
+    }.width('100%').alignItems(HorizontalAlign.Start)
+  }
+
   @Builder overallSheet() {
     Scroll() {
       Column({ space: Tokens.gap }) {
@@ -884,6 +953,9 @@ export struct ConversationLayoutSettings {
           ForEach(groupPlanChangesByRegion(this.overallRecommendationPlan), (group: ServerPlanRegionGroup) => {
             this.overallRegionGroup(group)
           }, (group: ServerPlanRegionGroup) => group.regionId)
+          if (this.overallRecommendationPlan.timeline_changes && this.overallRecommendationPlan.timeline_changes.length > 0) {
+            this.overallTimelineGroup(this.overallRecommendationPlan.timeline_changes)
+          }
         }
         Row({ space: Tokens.gap }) {
           Button(tr('cancel')).attributeModifier(ButtonStyles.secondary).layoutWeight(1)
@@ -919,7 +991,7 @@ export struct ConversationLayoutSettings {
             .onClick(() => { if (this.active) void this.model.retryPublicPlacements(); })
             .id('settings.conversation-layout.retry')
         }
-        if (this.canEditStyle() && (this.undoFocus || (this.compactFocus !== undefined && this.compactFocus.changes.length > 0))) {
+        if (this.canEditStyle() && (this.undoFocus || (this.compactFocus !== undefined && planTotalChangeCount(this.compactFocus) > 0))) {
           this.focusSection(this.compactFocus, this.undoFocus, this.editorKey())
         }
         this.publicSection('composer', 'conversation_layout_composer')

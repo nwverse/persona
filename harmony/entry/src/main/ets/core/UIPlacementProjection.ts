@@ -7,6 +7,7 @@ import type {
   UIPlacementEntryChoices,
   UIPlacementID,
   UIPlacementLayout,
+  UIPlacementLeaf,
   UIPlacementOp,
   UIPlacementPatch,
   UIPlacementPlan,
@@ -16,12 +17,15 @@ import type {
   UIPlacementRecommendation,
   UIPlacementRegionID,
   UIPlacementTarget,
+  UIPlacementTimelinePlanChange,
   UIPlacementUndoGroupedAdoption,
   UIPlacementVariantID,
   UIPlacementVisibility,
 } from '../models/UIPlacementsWire';
 import type { UIPlacementEditorStatus } from './UIPlacementReads';
 import type { UIPlacementRead } from './UIPlacementsLegacyCompat';
+import { findResolvedRegion, resolveRegionWithFallback } from './UIPlacementResolve';
+import type { HarmonyReleasedEntry, HarmonyReleasedRegion } from './UIPlacementResolve';
 
 export type UIPlacementFormFactor = 'compact' | 'regular';
 
@@ -178,7 +182,7 @@ export interface NativePlacementActions {
   presentation?: ProjectedPlacementBucket;
 }
 
-/** Use the bundled positions until the Hub accepts a binding. Native order stays until an order leaf is accepted. */
+/** Use server `resolved` when present; otherwise merge released constants with `effective`/projected layout. */
 export function nativePlacementActions(read: UIPlacementRead | undefined, region: UIPlacementRegion,
   formFactor: UIPlacementFormFactor, options: readonly UIPlacementOption[], pinOnlyOnEdit: boolean): NativePlacementActions {
   const visibility = new Map<UIPlacementID, UIPlacementVisibility>();
@@ -186,6 +190,49 @@ export function nativePlacementActions(read: UIPlacementRead | undefined, region
   const edited = new Set<UIPlacementID>();
   const orders: UIPlacementID[][] = [];
   if (!read) return { visibility, edited, orders };
+  const clientScope = harmonyPlacementScope(formFactor);
+  const serverResolved = findResolvedRegion(read.resolved, clientScope, region.id);
+  if (serverResolved) {
+    const released: HarmonyReleasedRegion = {
+      regionId: region.id,
+      countRule: 'none',
+      entries: options.map((option: UIPlacementOption): HarmonyReleasedEntry => ({
+        id: option.id,
+        visibility: option.unboundVisibility ?? option.defaultVisibility,
+      })),
+    };
+    const resolved = resolveRegionWithFallback(read, clientScope, released).bucket;
+    const presentationEntries: UIPlacementEntry[] = [];
+    const resolvedOrder: UIPlacementID[] = [];
+    for (const entry of resolved.entries) {
+      resolvedOrder.push(entry.id);
+      if (entry.source === 'override') edited.add(entry.id);
+      if (pinOnlyOnEdit && entry.visibility === 'pinned' && visibility.get(entry.id) === 'more' && entry.source !== 'override') {
+        // Preserve native menu-only safety until explicitly overridden.
+      } else {
+        visibility.set(entry.id, entry.visibility);
+      }
+      const wireEntry: UIPlacementEntry = { id: entry.id, visibility: entry.visibility, binding: { hosts: ['harmony'] } };
+      if (entry.slot !== undefined) wireEntry.slot = entry.slot;
+      if (entry.variant !== undefined) wireEntry.variant = entry.variant;
+      presentationEntries.push(wireEntry);
+    }
+    if (resolvedOrder.length > 0) orders.push(resolvedOrder);
+    let presentation: ProjectedPlacementBucket | undefined;
+    if (read.entryPresentation) {
+      const projected = projectUIPlacements(read.layout, read.recommendation, region, formFactor);
+      presentation = {
+        scope: resolved.scope,
+        region_id: resolved.region_id,
+        entries: presentationEntries,
+        limit: resolved.limit,
+        variant: resolved.variant,
+        indent: resolved.indent,
+        entry_choices: projected.entry_choices,
+      };
+    }
+    return { visibility, edited, orders, presentation };
+  }
   const projected = projectUIPlacements(read.layout, read.recommendation, region, formFactor);
   const overrides = resolveUIPlacementBuckets(region, formFactor, [], read.layout.overrides);
   for (const entry of projected.entries ?? []) {
@@ -194,7 +241,7 @@ export function nativePlacementActions(read: UIPlacementRead | undefined, region
     if (pinOnlyOnEdit && entry.visibility === 'pinned' && visibility.get(entry.id) === 'more' && !edited.has(entry.id)) continue;
     if (entry.visibility) visibility.set(entry.id, entry.visibility);
   }
-  const scopes = ['global', formFactor, harmonyPlacementScope(formFactor)];
+  const scopes = ['global', formFactor, clientScope];
   for (const bucket of [...layers(read.layout.baseline, region.id, scopes), ...layers(read.layout.overrides, region.id, scopes)]) {
     if (Array.isArray(bucket.order) && bucket.order.length) orders.push(bucket.order);
   }
@@ -342,11 +389,26 @@ export interface ServerPlanRegionGroup {
   readonly changes: readonly UIPlacementPlanChange[];
 }
 
-/** Default-checked opaque keys from a server plan: `new` and `update` are selected; `overrides` and `dormant` are unchecked. */
+/** Return every opaque key in a server plan across both `changes` and optional `timeline_changes`. */
+export function planAllKeys(plan: UIPlacementPlan): string[] {
+  const keys = plan.changes.map((change: UIPlacementPlanChange) => change.key);
+  for (const timelineChange of plan.timeline_changes ?? []) keys.push(timelineChange.key);
+  return keys;
+}
+
+/** Total number of selectable changes in a server plan (`changes` + `timeline_changes`). */
+export function planTotalChangeCount(plan: UIPlacementPlan): number {
+  return plan.changes.length + (plan.timeline_changes?.length ?? 0);
+}
+
+/** Default-checked opaque keys from a server plan (`changes` and `timeline_changes`): `new`/`update` selected. */
 export function defaultSelectedPlanKeys(plan: UIPlacementPlan): Set<string> {
   const keys = new Set<string>();
   for (const change of plan.changes) {
     if (change.state === 'new' || change.state === 'update') keys.add(change.key);
+  }
+  for (const timelineChange of plan.timeline_changes ?? []) {
+    if (timelineChange.state === 'new' || timelineChange.state === 'update') keys.add(timelineChange.key);
   }
   return keys;
 }
@@ -375,6 +437,9 @@ export function planOverrideCount(plan: UIPlacementPlan): number {
   for (const change of plan.changes) {
     if (change.state === 'overrides') count++;
   }
+  for (const timelineChange of plan.timeline_changes ?? []) {
+    if (timelineChange.state === 'overrides') count++;
+  }
   return count;
 }
 
@@ -383,14 +448,20 @@ export function planGlobalChangeCount(plan: UIPlacementPlan): number {
   for (const change of plan.changes) {
     if (change.write_scope === 'global') count++;
   }
+  for (const timelineChange of plan.timeline_changes ?? []) {
+    if (timelineChange.write_scope === 'global') count++;
+  }
   return count;
 }
 
 /** Format a server plan leaf value (`current` or `target`) into a compact raw token for UI labeling. */
-export function formatPlanValue(value: UIPlacementPlanValue | undefined): string | undefined {
+export function formatPlanValue(value: UIPlacementPlanValue | undefined, leaf?: UIPlacementLeaf): string | undefined {
   if (!value) return undefined;
+  if (leaf === 'entry_variant' && value.entry_variant !== undefined) return value.entry_variant;
+  if (leaf === 'slot' && value.slot !== undefined) return value.slot;
+  if (leaf === 'variant' && value.variant !== undefined) return value.variant;
   if (value.visibility !== undefined) return value.visibility;
-  if (value.position !== undefined) return value.position;
+  if (value.entry_variant !== undefined) return value.entry_variant;
   if (value.variant !== undefined) return value.variant;
   if (value.slot !== undefined) return value.slot;
   if (value.limit !== undefined) return String(value.limit);
@@ -404,9 +475,10 @@ export function formatPlanValue(value: UIPlacementPlanValue | undefined): string
 }
 
 /**
- * Build the batch-exclusive `apply_plan` PATCH for selected opaque keys from a server-computed plan.
+ * Build the batch-exclusive `apply_plan` PATCH for selected opaque keys from a server-computed plan
+ * across both `plan.changes` and optional `plan.timeline_changes`.
  * Fails closed (`undefined`) when the Hub lacks `ui_placements_plan_v1`, the plan owner/revision is stale,
- * or no valid opaque keys from `plan.changes` are selected.
+ * or no valid opaque keys from the plan are selected.
  */
 export function applyServerPlanPatch(
   read: UIPlacementRead | undefined,
@@ -420,7 +492,7 @@ export function applyServerPlanPatch(
     plan.owner.manager_id !== read.layout.owner.manager_id) {
     return undefined;
   }
-  const validKeys = new Set<string>(plan.changes.map((change: UIPlacementPlanChange) => change.key));
+  const validKeys = new Set<string>(planAllKeys(plan));
   const selected: string[] = [];
   const seen = new Set<string>();
   for (const key of selectedKeys) {

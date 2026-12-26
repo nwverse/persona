@@ -17,7 +17,7 @@ const read = path => readFileSync(new URL(path, main), 'utf8');
 const component = name => read(`ets/components/${name}.ets`);
 const { ClientModel } = await import('../entry/src/main/ets/models/ClientModel.ets');
 const { HeldAgentMessage, HubProfile, ResourceRow } = await import('../entry/src/main/ets/models/Wire.ets');
-const { applyServerPlanPatch, protectedUndoPatch } = await import('../entry/src/main/ets/core/UIPlacementProjection.ts');
+const { applyServerPlanPatch, planAllKeys, protectedUndoPatch } = await import('../entry/src/main/ets/core/UIPlacementProjection.ts');
 const recordingHooks = registerHooks({
   resolve(specifier, context, next) {
     if (specifier === '../platform/NativeRecording') return { url: 'data:text/javascript,export class NativeRecording {}', shortCircuit: true };
@@ -66,8 +66,8 @@ test('plan permission snapshots preserve the cause; stale owner confirmation can
 test('Compact Focus settings apply only the reviewed owner and revision via server apply_plan, and offer an exact protected undo', () => {
   const source = component('ConversationLayoutSettings');
   const method = source.slice(source.indexOf('  private changeFocus('), source.indexOf('  @Builder focusSection('));
-  const Editor = Function('protectedUndoPatch', 'applyServerPlanPatch',
-    `return ${stripTypeScriptTypes(`class Editor {\n${method}\n}`)}`)(protectedUndoPatch, applyServerPlanPatch);
+  const Editor = Function('protectedUndoPatch', 'applyServerPlanPatch', 'planAllKeys',
+    `return ${stripTypeScriptTypes(`class Editor {\n${method}\n}`)}`)(protectedUndoPatch, applyServerPlanPatch, planAllKeys);
   const id = 'core/message.background-activity', region_id = 'core/message.process-blocks';
   const owner = { kind: 'hub_public', hub_scope: 'a', manager_id: 'one' };
   const read = {
@@ -91,6 +91,14 @@ test('Compact Focus settings apply only the reviewed owner and revision via serv
       target: { visibility: 'hidden' },
       state: 'update',
     }],
+    timeline_changes: [{
+      key: 'opaque-timeline-bg',
+      class_id: 'mode_change',
+      write_scope: 'global',
+      current: 'outside',
+      target: 'inside',
+      state: 'update',
+    }],
   };
   const writes = [];
   const editor = Object.assign(new Editor(), { compactFocus: plan, undoFocus: false, editorKey: () => 'owner',
@@ -101,7 +109,7 @@ test('Compact Focus settings apply only the reviewed owner and revision via serv
   editor.changeFocus('owner', plan, false);
   assert.equal(writes[0].operations[0].op, 'apply_plan');
   assert.equal(writes[0].operations[0].source.preset_id, 'compact_focus');
-  assert.deepEqual(writes[0].operations[0].selected, ['opaque-bg']);
+  assert.deepEqual(writes[0].operations[0].selected, ['opaque-bg', 'opaque-timeline-bg']);
   read.layout.revision = 'r2';
   editor.changeFocus('owner', plan, false);
   assert.equal(writes.length, 1);

@@ -16,8 +16,10 @@ registerHooks({
 const {
   applyServerPlanPatch,
   COMPACT_FOCUS_PRESET_ID,
+  planAllKeys,
   planGlobalChangeCount,
   planOverrideCount,
+  planTotalChangeCount,
   protectedUndoPatch,
 } = await import('../entry/src/main/ets/core/UIPlacementProjection.ts');
 const {
@@ -44,7 +46,7 @@ function makeRead(options = {}) {
 }
 
 function presetPlan(options = {}) {
-  return {
+  const plan = {
     owner: options.owner ?? OWNER,
     revision: options.revision ?? 'rev-1',
     scope: options.scope ?? 'harmony:compact',
@@ -61,18 +63,20 @@ function presetPlan(options = {}) {
         target: { visibility: 'more' },
         state: 'overrides',
       },
-      {
-        key: 'opaque-preset-key-2',
-        region_id: 'core/message.process-blocks',
-        id: 'core/message.background-activity',
-        leaf: 'timeline_position',
-        write_scope: 'global',
-        current: { position: 'outside' },
-        target: { position: 'inside' },
-        state: 'update',
-      },
     ],
   };
+  const timelineChanges = options.timeline_changes !== undefined ? options.timeline_changes : [
+    {
+      key: 'opaque-timeline-key-2',
+      class_id: 'mode_change',
+      write_scope: 'global',
+      current: 'outside',
+      target: 'inside',
+      state: 'update',
+    },
+  ];
+  if (timelineChanges !== null) plan.timeline_changes = timelineChanges;
+  return plan;
 }
 
 const hello = (features = [UI_PLACEMENTS_FEATURE, UI_PLACEMENTS_PLAN_FEATURE]) => ({
@@ -87,12 +91,22 @@ const receipt = (revision, protectedUndo) => {
   return body;
 };
 
-test('decodePlacementPlan parses shared plan.json fixtures and preserves opaque keys', () => {
+test('decodePlacementPlan parses shared plan.json fixtures, preserves opaque keys, and rejects duplicate keys across changes and timeline_changes', () => {
   for (const testCase of planFixture.cases) {
     const expected = testCase.expected.plan;
     const decoded = decodePlacementPlan(expected, expected.owner, expected.scope, expected.source);
     assert.deepEqual(decoded, expected, testCase.name);
   }
+  const dup = presetPlan({
+    timeline_changes: [{
+      key: 'opaque-preset-key-1',
+      class_id: 'mode_change',
+      write_scope: 'global',
+      target: 'inside',
+      state: 'new',
+    }],
+  });
+  assert.equal(decodePlacementPlan(dup, OWNER, 'harmony:compact', dup.source), undefined);
 });
 
 test('decode retains protected_undo only while its revision matches', () => {
@@ -168,6 +182,8 @@ test('applyPreset fetches server preset plan, submits batch-exclusive apply_plan
   );
 
   const plan = await reads.fetchPlan('compact', { kind: 'preset', preset_id: COMPACT_FOCUS_PRESET_ID });
+  assert.equal(planTotalChangeCount(plan), 2);
+  assert.deepEqual(planAllKeys(plan), ['opaque-preset-key-1', 'opaque-timeline-key-2']);
   assert.equal(planOverrideCount(plan), 1);
   assert.equal(planGlobalChangeCount(plan), 1);
   assert.equal(await reads.applyPreset('compact'), 'applied');
@@ -183,7 +199,7 @@ test('applyPreset fetches server preset plan, submits batch-exclusive apply_plan
       plan_digest: 'plan-digest-preset-1',
       scope: 'harmony:compact',
       source: { kind: 'preset', preset_id: COMPACT_FOCUS_PRESET_ID },
-      selected: ['opaque-preset-key-1', 'opaque-preset-key-2'],
+      selected: ['opaque-preset-key-1', 'opaque-timeline-key-2'],
     }],
   });
   assert.equal(current.layout.revision, 'rev-2');
@@ -208,7 +224,7 @@ test('applyPreset treats empty server plan as noop and handles plan_conflict wit
     OWNER.hub_scope,
     async () => makeRead(),
     async req => { writes.push(req); return receipt('rev-2'); },
-    async () => presetPlan({ changes: [] }),
+    async () => presetPlan({ changes: [], timeline_changes: [] }),
   );
   assert.equal(await reads.applyPreset('compact'), 'noop');
   assert.equal(writes.length, 0);

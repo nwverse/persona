@@ -64,8 +64,8 @@ function recommendationPlan(overrides = {}) {
         id: 'core/composer.model',
         leaf: 'entry_variant',
         write_scope: SCOPE,
-        current: { variant: 'full' },
-        target: { variant: 'compact' },
+        current: { entry_variant: 'full' },
+        target: { entry_variant: 'compact' },
         state: 'overrides',
       },
       {
@@ -77,6 +77,23 @@ function recommendationPlan(overrides = {}) {
         current: { visibility: 'hidden' },
         target: { visibility: 'pinned' },
         state: 'dormant',
+      },
+    ],
+    timeline_changes: overrides.timeline_changes ?? [
+      {
+        key: 'opaque-t-new',
+        class_id: 'patrol_followup',
+        write_scope: 'global',
+        target: 'inside',
+        state: 'new',
+      },
+      {
+        key: 'opaque-t-override',
+        class_id: 'mode_change',
+        write_scope: 'global',
+        current: 'outside',
+        target: 'inside',
+        state: 'overrides',
       },
     ],
   };
@@ -97,18 +114,20 @@ const hello = (features = [UI_PLACEMENTS_FEATURE, UI_PLACEMENTS_PLAN_FEATURE]) =
   features,
 });
 
-test('server plan default selection checks new and update while keeping overrides and dormant unchecked', () => {
+test('server plan default selection checks new and update across changes and timeline_changes while keeping overrides and dormant unchecked', () => {
   const plan = recommendationPlan();
-  assert.deepEqual([...defaultSelectedPlanKeys(plan)], ['opaque-k-new', 'opaque-k-update']);
+  assert.deepEqual([...defaultSelectedPlanKeys(plan)], ['opaque-k-new', 'opaque-k-update', 'opaque-t-new']);
 
   const groups = groupPlanChangesByRegion(plan);
   assert.deepEqual(groups.map(g => g.regionId), ['core/conversation.header', 'core/composer.actions']);
   assert.equal(groups[0].changes.length, 2);
   assert.equal(groups[1].changes.length, 2);
-  assert.equal(formatPlanValue({ visibility: 'pinned' }), 'pinned');
-  assert.equal(formatPlanValue({ limit: 3 }), '3');
-  assert.equal(formatPlanValue({ position: 'inside' }), 'inside');
-  assert.equal(formatPlanValue({ indent: { heading_units: 1, row_units: 2, anchor: 'dot' } }), '1:2:dot');
+  assert.equal(formatPlanValue({ visibility: 'pinned' }, 'visibility'), 'pinned');
+  assert.equal(formatPlanValue({ limit: 3 }, 'limit'), '3');
+  assert.equal(formatPlanValue({ variant: 'dense' }, 'variant'), 'dense');
+  assert.equal(formatPlanValue({ entry_variant: 'compact' }, 'entry_variant'), 'compact');
+  assert.equal(formatPlanValue({ visibility: 'hidden', entry_variant: 'compact' }, 'entry_variant'), 'compact');
+  assert.equal(formatPlanValue({ indent: { heading_units: 1, row_units: 2, anchor: 'dot' } }, 'indent'), '1:2:dot');
 });
 
 test('dismissal keys bind the owner scope, form factor and exact plan digest', () => {
@@ -156,7 +175,7 @@ test('applyRecommendationAdoption sends one batch-exclusive apply_plan with opaq
       plan_digest: 'plan-digest-rec-1',
       scope: SCOPE,
       source: { kind: 'recommendation' },
-      selected: ['opaque-k-new', 'opaque-k-update'],
+      selected: ['opaque-k-new', 'opaque-k-update', 'opaque-t-new'],
     }],
   });
 
@@ -220,6 +239,8 @@ test('local planning algorithms are removed from UIPlacementProjection.ts and se
   assert.match(component, /applyServerPlanPatch/);
   assert.match(component, /defaultSelectedPlanKeys/);
   assert.match(component, /overallRecommendationDismissKey/);
+  assert.match(component, /overallTimelineGroup/);
+  assert.match(component, /timeline_changes/);
 
   assert.equal(layoutSectionTitleKey('header'), 'conversation_layout_header');
   assert.equal(layoutSectionTitleKey('messages'), 'conversation_layout_messages');

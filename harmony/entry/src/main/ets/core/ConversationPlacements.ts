@@ -2,6 +2,8 @@ import { entryIn, harmonyPlacementRows, harmonyPlacementScope, nativePlacementAc
   placementResetPatch, placementVisibilityPatch, projectUIPlacements, scopedOverride } from './UIPlacementProjection';
 import type { NativePlacementActions, UIPlacementChoice, UIPlacementFormFactor, UIPlacementOption, UIPlacementRegion, UIPlacementRow } from './UIPlacementProjection';
 import type { UIPlacementRead } from './UIPlacementsLegacyCompat';
+import { applyResolvedCountRule, findResolvedRegion, resolveRegionWithFallback } from './UIPlacementResolve';
+import type { HarmonyReleasedEntry, HarmonyReleasedRegion } from './UIPlacementResolve';
 import type { UIPlacementEditorStatus } from './UIPlacementReads';
 import type { UIPlacementEntryChoices, UIPlacementID, UIPlacementOp, UIPlacementPatch, UIPlacementTarget, UIPlacementVisibility } from '../models/UIPlacementsWire';
 
@@ -53,6 +55,32 @@ export interface ConversationHeaderLayout {
 export function conversationHeaderLayout(read: UIPlacementRead | undefined,
   formFactor: UIPlacementFormFactor): ConversationHeaderLayout {
   const actions = headerActions(formFactor);
+  const capacity = formFactor === 'compact' ? 1 : 2;
+  const scope = harmonyPlacementScope(formFactor);
+  const released: HarmonyReleasedRegion = {
+    regionId: headerID,
+    countRule: 'overflow',
+    limit: capacity,
+    entries: actions.map((action: ConversationHeaderBinding): HarmonyReleasedEntry => ({
+      id: action.id,
+      visibility: action.defaultVisibility,
+    })),
+  };
+  const serverResolved = findResolvedRegion(read?.resolved, scope, headerID);
+  if (serverResolved) {
+    const { bucket, fromServerResolved } = resolveRegionWithFallback(read, scope, released);
+    const applied = applyResolvedCountRule(bucket, fromServerResolved);
+    const visibility = new Map<ConversationHeaderAction, UIPlacementVisibility>();
+    for (const entry of bucket.entries) visibility.set(entry.id as ConversationHeaderAction, entry.visibility);
+    const pinned: ConversationHeaderAction[] = bucket.entries
+      .filter((entry) => entry.visibility === 'pinned')
+      .map((entry) => entry.id as ConversationHeaderAction);
+    return {
+      visibility,
+      pinned,
+      limit: Math.min(applied.limit ?? capacity, capacity),
+    };
+  }
   const projection = read ? projectUIPlacements(read.layout, read.recommendation, headerRegion(actions), formFactor) : undefined;
   const visibility = new Map<ConversationHeaderAction, UIPlacementVisibility>();
   for (const action of actions) visibility.set(action.id, action.defaultVisibility);
@@ -68,7 +96,6 @@ export function conversationHeaderLayout(read: UIPlacementRead | undefined,
     pinned.unshift(NEW_CHAT_PLACEMENT);
   }
   // These are the additional native title slots available alongside navigation and More.
-  const capacity = formFactor === 'compact' ? 1 : 2;
   return { visibility, pinned, limit: Math.min(projection?.limit ?? capacity, capacity) };
 }
 
@@ -130,6 +157,11 @@ export function backgroundActivityPlacementVisibility(
   formFactor: UIPlacementFormFactor,
 ): UIPlacementVisibility | undefined {
   if (!read) return undefined;
+  const serverResolved = findResolvedRegion(read.resolved, harmonyPlacementScope(formFactor), messageProcessBlocksRegion);
+  if (serverResolved) {
+    const entry = serverResolved.entries.find((candidate) => candidate.id === BACKGROUND_ACTIVITY_PLACEMENT_ID);
+    if (entry) return entry.visibility;
+  }
   const projection = projectUIPlacements(read.layout, read.recommendation, backgroundActivityRegion, formFactor);
   return entryIn(projection, BACKGROUND_ACTIVITY_PLACEMENT_ID)?.visibility;
 }
