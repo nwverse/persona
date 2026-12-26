@@ -910,7 +910,7 @@ func TestOrcaChatAnswersInvariants(t *testing.T) {
 		w := &answersWorld{
 			TB: t, o: o, runs: true, personOnly: true, dropProbe: true,
 			clock:  time.UnixMilli(1795756224333).UTC(),
-			reqs:   []ansRequest{{itemID: "it-1", revision: 1, kind: "approval"}},
+			reqs:   []ansRequest{{itemID: "it-1", revision: 1, kind: "approval"}, {itemID: "it-2", revision: 1, kind: "approval"}},
 			probes: map[string]int{}, inOrcaLearned: map[string]bool{},
 			sawReqs: map[string]ansRequest{}, lastCardForReq: map[string]string{},
 		}
@@ -920,24 +920,35 @@ func TestOrcaChatAnswersInvariants(t *testing.T) {
 		defer w.end()
 
 		w.reads()
-		if len(w.cards) != 1 || w.cards[0].ix.TerminalOnly {
+		if len(w.cards) != 2 || w.cards[0].ix.TerminalOnly || w.cards[1].ix.TerminalOnly {
 			t.Fatalf("before refusal: %s", w)
 		}
-		// Owner answers -> Orca refuses with PersonOnly -> bridge switches to card to read!
-		c := w.cards[0]
-		c.over = ansCardAnswered
-		c.waiting <- ansReply{res: proto.Resolution{Allow: proto.Bool(true)}}
-		c.waiting = nil
-		w.settle()
+		// The first answer teaches the bridge. The other card is still up until the next read.
+		for _, c := range w.cards[:2] {
+			w.mu.Lock()
+			c.over = ansCardAnswered
+			c.waiting <- ansReply{res: proto.Resolution{Allow: proto.Bool(true)}}
+			c.waiting = nil
+			w.mu.Unlock()
+			w.settle()
+			if w.realAnswers != 1 {
+				t.Fatalf("sent %d answers, want only the first: %s", w.realAnswers, w)
+			}
+		}
 		w.reads()
-		if len(w.cards) != 2 || !w.cards[1].ix.AnsweredElsewhere() || w.cards[1].ix.Reason != "" || w.realAnswers != 1 {
+		if len(w.cards) != 4 || w.realAnswers != 1 {
 			t.Fatalf("after PersonOnly refusal: %s", w)
+		}
+		for _, c := range w.cards[2:] {
+			if !c.ix.AnsweredElsewhere() || c.ix.Reason != "" {
+				t.Fatalf("want a card to read after PersonOnly refusal: %s", w)
+			}
 		}
 		// Subsequent reads neither re-probe TakesAnswers nor send another real answer.
 		for range 3 {
 			w.reads()
 		}
-		if w.probes["rt-1"] != 0 || w.realAnswers != 1 || len(w.cards) != 2 {
+		if w.probes["rt-1"] != 0 || w.realAnswers != 1 || len(w.cards) != 4 {
 			t.Fatalf("steady state after learning: probes=%v answers=%d cards=%d", w.probes, w.realAnswers, len(w.cards))
 		}
 	})
