@@ -329,7 +329,7 @@ func TestQuietTaskPushesOnlyASharedCodexPlan(t *testing.T) {
 	setMutes(e.s, Pins{Sessions: []string{"mac/worker-1"}})
 	muted := card("ix_1a1b2c3d4e5f6071", proto.IxPlan, "ExitPlanMode", "1. Sort the pages")
 	e.raise(muted)
-	e.noticeWith("lead1", "Read the notes")
+	e.noticeWith("lead1", "Do not alert them again.")
 	e.noticeWith("lead1", "Sort the pages")
 	if got := rang(plan.ID); len(got) != 1 || len(rang(question.ID))+len(rang(muted.ID)) != 0 || got[0].Interaction != nil || got[0].DeviceID != "server" || got[0].SessionID != "conv1" ||
 		!strings.Contains(got[0].Body, todo.Title) || strings.Contains(string(mustJSON(got)), "Read the notes") {

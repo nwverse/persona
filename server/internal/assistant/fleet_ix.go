@@ -429,10 +429,8 @@ func (s *Service) tell(ix proto.Interaction) {
 	s.tellUser(ix, true)
 }
 
-// pushQuietPlan is the one push of a quiet task's card, a plan that only the owner can answer (cardpolicy.QuietPlan), and says whether
-// ix is one. It names the main conversation: the apps show no push about a quiet task's own, and what the owner sends back from
-// one there would take the plan back. Once for a card, whoever asks again, and taken back with it. Without its calls every
-// card of a quiet task is quiet.
+// pushQuietPlan is the one push of a quiet task's card, a plan that only the owner can answer (cardpolicy.PlanRings), and says whether ix is
+// one. It names the main conversation: the apps show no push about a quiet task's Agent, and a reply to one would take the plan back.
 func (s *Service) pushQuietPlan(ix proto.Interaction) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()

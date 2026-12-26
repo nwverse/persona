@@ -1197,10 +1197,6 @@ func (h *Hub) deliverPush(n assistantwire.Notification) error {
 	return err
 }
 
-func relatedTodoID(key string, allowAsk bool) string {
-	return pushburst.RelatedTodoID(key, allowAsk)
-}
-
 // mutedPushRef applies the session and space mute rules to the same full or session-only references
 // ownsRef accepts. A session-only reference is checked against its recorded machine and every own
 // machine currently listing it; any matching muted session suppresses the push. An Allowed entry is
@@ -1288,20 +1284,24 @@ func (h *Hub) deliverPushFrom(from string, n assistantwire.Notification) (out *p
 			allowed := err == nil && out != nil && out.held == "" && out.dropped == ""
 			h.push.settleTodoPush(todoReservation, allowed)
 		}()
-		policy := pushPolicy{kind: assistantwire.NotifyPush, level: levelFor(n.Kind, n.Level), relatedKey: n.RelatedKey, notificationID: n.ID, todoID: relatedTodoID(n.RelatedKey, !n.Asked),
+		policy := pushPolicy{kind: assistantwire.NotifyPush, level: levelFor(n.Kind, n.Level), relatedKey: n.RelatedKey, notificationID: n.ID, todoID: pushburst.RelatedTodoID(n.RelatedKey, !n.Asked),
 			depth: n.Depth, track: n.Track, cardID: n.CardID, derivedLevel: n.Level == "", asked: n.Asked, mainConv: h.isMainForManager(from, n.DeviceID, n.SessionID), gateClass: n.GateClass,
 			scheduledBriefing: from == assistantwire.AssistantID && n.Asked && n.ScheduledBriefing && h.push.pushGradingOn(),
 			unverifiedP0:      n.UnverifiedP0}
 		if assistantwire.PushLinkOK(n.Link) {
 			policy.link = n.Link // anything else is dropped: the push opens what it would without one
 		}
-		o := h.notifyDoneUnder(from, "assistant", n.DeviceID, n.Subtitle, n.SessionID, n.Title, n.Body, pushWants{}, managerPushCollapseID(from, n.ID),
+		wants := pushWants{}
+		if ix, ok := h.pendingInteraction(n.CardID); ok && ix.Kind == proto.IxPlan {
+			wants.Kind = "input" // it stands for an Agent's plan: a device's settings for cards hold, and so do its quiet hours
+		}
+		o := h.notifyDoneUnder(from, "assistant", n.DeviceID, n.Subtitle, n.SessionID, n.Title, n.Body, wants, managerPushCollapseID(from, n.ID),
 			pushRecordingID(n.RecordingID), policy)
 		out = &o
 	case assistantwire.NotifyDone:
 		o := h.notifyDoneUnder(from, "done", n.DeviceID, n.Subtitle, n.SessionID, n.Title, n.Body,
 			pushWants{Kind: "done", Took: time.Duration(n.TookMS) * time.Millisecond, Long: time.Duration(n.LongMS) * time.Millisecond},
-			"", "", pushPolicy{kind: assistantwire.NotifyDone, level: levelFor(n.Kind, n.Level), relatedKey: n.RelatedKey, notificationID: n.ID, todoID: relatedTodoID(n.RelatedKey, false),
+			"", "", pushPolicy{kind: assistantwire.NotifyDone, level: levelFor(n.Kind, n.Level), relatedKey: n.RelatedKey, notificationID: n.ID, todoID: pushburst.RelatedTodoID(n.RelatedKey, false),
 				done: true, track: n.Track, gateClass: n.GateClass, scheduledBriefing: from == assistantwire.AssistantID && n.ScheduledBriefing && h.push.pushGradingOn()})
 		out = &o
 	case assistantwire.NotifyReply:

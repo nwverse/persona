@@ -22,9 +22,12 @@ func TestQuietPlanIsOnlyASharedCodexPlan(t *testing.T) {
 	command.ID, command.Kind = "codex-1", proto.IxPermission
 	claudes.Agent, hook.ID, private.Private, untitled.TaskTitle = "claude", "hook-1", true, ""
 	for name, ix := range map[string]proto.Interaction{"a question": question, "a command": command, "another Agent's plan": claudes, "a Codex of its own": hook, "a private turn": private} {
-		if _, _, ok := QuietPlan(i18n.En, ix); ok {
+		if _, _, ok := QuietPlan(i18n.En, ix); ok || PlanRings(ix, true) || AlertedNote(ix) != "" {
 			t.Errorf("%s breaks the quiet of its task", name)
 		}
+	}
+	if note := AlertedNote(plan); !PlanRings(plan, true) || PlanRings(plan, false) || !strings.Contains(note, "Do not alert them again.") {
+		t.Errorf("its supervisor is told %q", note)
 	}
 	if _, body, _ := QuietPlan(i18n.En, untitled); !strings.Contains(body, "Worker") {
 		t.Errorf("without a task it says %q", body)
