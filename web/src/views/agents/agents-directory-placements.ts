@@ -31,10 +31,10 @@ export const AGENTS_DIRECTORY_ENTRY_IDS = [
   AGENTS_DIR_GROUPING,
   AGENTS_DIR_SORT,
   AGENTS_DIR_STYLE,
+  AGENTS_DIR_TERMINAL_HISTORY,
   AGENTS_DIR_NEW_AGENT,
   AGENTS_DIR_NEW_TERMINAL,
   AGENTS_DIR_SHELL,
-  AGENTS_DIR_TERMINAL_HISTORY,
   AGENTS_DIR_NEW_IN_GROUP,
   AGENTS_DIR_GROUP_ACTIONS,
 ] as const satisfies readonly WebUIPlacementEntryID[];
@@ -170,7 +170,7 @@ export function projectAgentsDirectory(
   if (!placements) return fallback;
   const scope = webUIPlacementScope(formFactor);
   const resolved = resolveRegionPlacements(placements, formFactor, releasedAgentsDirectorySpec(formFactor));
-  if (!resolved.fromServerResolved && !resolved.live) return fallback;
+  if (!resolved.live) return fallback;
 
   const liveById = new Map<AgentsDirectoryEntryID, UIPlacementVisibility>();
   const liveOrder: AgentsDirectoryEntryID[] = [];
@@ -222,9 +222,9 @@ export function projectAgentsDirectory(
   }
 
   const layers = scopeLayers(scope);
-  const hasOrderOverride = placements.layout.overrides.some(
+  const hasOrderOverride = resolved.fromServerResolved || placements.layout.overrides.some(
     (b) => b.region_id === AGENTS_DIRECTORY_REGION && layers.includes(b.scope) && (b.order?.length ?? 0) > 0,
   );
 
-  return buildProjected(true, order, visibility, hasOrderOverride, limit);
+  return buildProjected(resolved.live, order, visibility, hasOrderOverride, limit);
 }
