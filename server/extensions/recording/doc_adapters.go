@@ -157,6 +157,31 @@ func (d captureDocs) PutRecording(ctx context.Context, req docwriter.PutRecordin
 	return out, err
 }
 
+// The explainer reads the live log: it wakes on every line that joins it.
+func (d captureDocs) UpdateLive(ctx context.Context, id string, fn func(*docwriter.Live) (bool, error)) (docwriter.Live, error) {
+	l, err := d.Service.UpdateLive(ctx, id, fn)
+	if err == nil {
+		d.app.onLiveLines(id)
+	}
+	return l, err
+}
+
+func (d captureDocs) AppendHubLive(ctx context.Context, id string, sg docwriter.LiveSegment, exact bool) (docwriter.Live, int, bool, error) {
+	l, at, back, err := d.Service.AppendHubLive(ctx, id, sg, exact)
+	if at >= 0 {
+		d.app.onLiveLines(id)
+	}
+	return l, at, back, err
+}
+
+func (d captureDocs) FillLiveFromDevice(ctx context.Context, id string) (docwriter.Live, int, error) {
+	l, added, err := d.Service.FillLiveFromDevice(ctx, id)
+	if added > 0 {
+		d.app.onLiveLines(id)
+	}
+	return l, added, err
+}
+
 func (d captureDocs) AddArtifact(ctx context.Context, id string, in docwriter.ArtifactInput) (*docwriter.ArtifactOutcome, error) {
 	out, err := d.Service.AddArtifact(ctx, id, in)
 	if err == nil && out != nil && out.Material {

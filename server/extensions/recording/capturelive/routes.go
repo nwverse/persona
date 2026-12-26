@@ -118,7 +118,7 @@ func (s *Service) handleActive(w http.ResponseWriter, r *http.Request) {
 			Attendance:    st.attendance,
 			Transcription: st.transcription,
 			Capture:       st.capture,
-			Segments:      toSegmentWires(st.live),
+			Segments:      st.segments,
 		})
 	}
 	s.recMu.RUnlock()

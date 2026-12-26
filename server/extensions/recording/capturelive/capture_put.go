@@ -134,14 +134,14 @@ func (s *Service) handlePut(w http.ResponseWriter, r *http.Request, id string) {
 			st.attendance = out.Attendance
 			st.transcription = out.Transcription
 		}
-		if len(req.Segments) > 0 {
-			st.live = append(st.live, toLiveSegments(req.Segments)...)
-			st.liveNext = len(st.live)
-		}
+		st.segments = req.Segments
 		st.updatedAt = now
 	}
 	rec := *st
 	s.recMu.Unlock()
+	if !stale && rec.transcription == docwriter.TranscriptionHub {
+		s.deviceUploaded(r.Context(), id)
+	}
 
 	resp := putResponse{
 		Status:        "stored",
