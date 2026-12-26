@@ -474,8 +474,8 @@ func (r *reading) stoppedUnfinished() (placement, bool) {
 // runAsk is run rn's ask, at home in its session, its id following the moment the session came to wait: what its
 // pending card asks (cardKind), with the card's id to answer it by, safe to answer in place only when a notification
 // may answer it too (proto.Interaction.OneTapQuestion: one question with options, no fields, not a Just me turn's or a
-// health conversation's, and its asker did not say going ahead cannot be undone); a question, open, while the hub
-// holds no card for it (the session list says that it waits, not on what).
+// health conversation's, and its asker did not say going ahead cannot be undone). While the hub holds no card for it,
+// a question that its reply asked, and otherwise terminal: nothing here can be answered, its terminal shows what it waits for.
 func runAsk(rn run) assistantwire.OwnerAsk {
 	text := rn.s.Asks
 	if text == "" {
@@ -488,6 +488,9 @@ func runAsk(rn run) assistantwire.OwnerAsk {
 	}
 	a.Run.Title = rn.title()
 	risk := assistantwire.OwnerAskRiskOpen
+	if rn.card == nil && rn.s.Asks == "" && rn.s.PaneID != "" {
+		a.Kind = assistantwire.OwnerAskKindTerminal
+	}
 	if c := rn.card; c != nil {
 		a.Kind, a.Interaction = cardKind(c), wireids.InteractionID(c.ID)
 		if _, ok := c.OneTapQuestion(); ok {

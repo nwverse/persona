@@ -395,6 +395,28 @@ func TestRunAskKindAndRiskFromItsCard(t *testing.T) {
 		a.Lockscreen != assistantwire.OwnerAskLockscreenOpenOnly {
 		t.Errorf("a run whose card the hub does not hold: %+v", a)
 	}
+	// Without a card nothing here takes an answer: only a question that the reply asked is one, and only a session with a
+	// terminal can be sent to it. A card always says what it is itself.
+	for _, tc := range []struct {
+		name, pane, asks string
+		card             bool
+		want             string
+	}{
+		{"waits in its terminal", "p1", "", false, assistantwire.OwnerAskKindTerminal},
+		{"asked in its reply", "p1", "Which office?", false, assistantwire.OwnerAskKindQuestion},
+		{"has no terminal", "", "", false, assistantwire.OwnerAskKindQuestion},
+		{"has a card and a terminal", "p1", "", true, assistantwire.OwnerAskKindTool},
+	} {
+		f := Facts{ID: "todo_c", CreatedAt: hours(-5), UpdatedAt: hours(-5), Origin: "conv_main",
+			Agents:   []Agent{{MachineID: "m1", SessionID: "s1"}},
+			Sessions: []proto.Session{{MachineID: "m1", SessionID: "s1", State: proto.StateNeedsYou, StateSince: hours(-1), PaneID: tc.pane, Asks: tc.asks}}}
+		if tc.card {
+			f.Interactions = one(proto.IxPermission, nil)
+		}
+		if v := View(f, testNow); len(v.Asks) != 1 || v.Asks[0].Kind != tc.want || v.Asks[0].Text != tc.asks || v.Asks[0].Risk != open {
+			t.Errorf("%s: %+v, want kind %s", tc.name, v.Asks, tc.want)
+		}
+	}
 
 	for listed, want := range map[string]string{safe: safe, open: open, "": open, "later": open} {
 		f := Facts{ID: "todo_d", CreatedAt: hours(-5), UpdatedAt: hours(-5), Origin: "conv_main", Agents: []Agent{},
