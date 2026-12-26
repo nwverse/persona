@@ -410,7 +410,15 @@ func TestAssistantSupervisionStoppedCompactionRefreshesRole(t *testing.T) {
 	if err := f.n.assistantCompact(ctx, id, false); err != nil {
 		t.Fatal(err)
 	}
-	f.idle(t, id)
+	cliWait(t, "compaction finished", func() bool {
+		p := f.proc(id)
+		if p == nil {
+			return false
+		}
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		return !p.busy && !p.compacting && !p.manual
+	})
 	// During cold /compact itself, the frozen policy is preserved; after compaction completes, the next send adopts the refreshed role.
 	if f.proc(id).model.SupervisionInstructions != ex.SupervisionInstructions {
 		t.Fatal("cold compaction altered frozen policy before compaction finished")

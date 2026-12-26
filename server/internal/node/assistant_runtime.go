@@ -387,16 +387,16 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 	// deliver on the running policy while working and apply the new text once idle.
 	revision := supportsPolicy && id != "" && known && roleKnown && prompts.SameRolePolicyRevision(prevPolicy, policy, st.SupervisionRole, role)
 	revisionDeferred := false
-	if supportsPolicy && id != "" && known && prevPolicy != policy && n.runtimeStatus(h, id) == proto.StatusWorking {
-		if !revision && !(roleKnown && policy != "" && nodeassistant.FirstRegistrationBaseline(st.SupervisionRole, prevPolicy)) {
+	if supportsPolicy && id != "" && known && (prevFixed != effFixed || prevPolicy != policy || st.StyleInstructions != style || st.SystemPrompt != customPrompt) && n.runtimeStatus(h, id) == proto.StatusWorking {
+		if prevPolicy != policy && !revision && !(roleKnown && policy != "" && nodeassistant.FirstRegistrationBaseline(st.SupervisionRole, prevPolicy)) {
 			n.logf("assistant %s: refused a message: its task follow-up role changed (%q to %q) while the runtime works", short(id), st.SupervisionRole, role)
 			return "", refusal(assistantwire.CodeConversationBusy, i18n.T(i18n.From(ctx), "rpc-errors.assistant_supervision_busy"), nil)
 		}
-		policy, revisionDeferred, nextOpening = prevPolicy, true, nil
-		n.logf("assistant %s: %s", short(id), nodeassistant.DeferredPolicyNotice(revision, role))
-	}
-	if supportsPolicy && id != "" && known && st.StyleInstructions != style && n.runtimeStatus(h, id) == proto.StatusWorking {
-		style, nextOpening = st.StyleInstructions, nil
+		if prevPolicy != policy {
+			revisionDeferred = true
+			n.logf("assistant %s: %s", short(id), nodeassistant.DeferredPolicyNotice(revision, role))
+		}
+		effFixed, policy, style, customPrompt, nextOpening = prevFixed, prevPolicy, st.StyleInstructions, st.SystemPrompt, nil
 	}
 	// Fold the effective opening (deferred revisions included) into the execution the warm circuit binds.
 	execMeta.Execution = nodeassistant.EffectiveCacheWarmExecution(execMeta.Execution, policy, style, customPrompt)

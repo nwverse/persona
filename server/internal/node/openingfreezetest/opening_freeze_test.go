@@ -1125,6 +1125,8 @@ if (mode === 'runtime') {
       recordPolicy('session/prompt', rawId, text)
       if (text.startsWith('/compact')) {
         writeStep(rawId, { type: 'CHECKPOINT', source: 'SYSTEM', status: 'DONE', content: '# Compacted', input_tokens: 1000, cache_read_tokens: 500, output_tokens: 100 })
+        writeStep(rawId, { type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', content: 'Compacted.' })
+        send({ method: 'session/update', params: { sessionId: rawId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Compacted.' } } } })
         return send({ id: msg.id, result: { stopReason: 'end_turn' } })
       }
       writeStep(rawId, { type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', content: '<USER_REQUEST>\n' + text + '\n</USER_REQUEST>' })
@@ -1345,11 +1347,12 @@ if (mode === 'runtime') {
 	}
 	wantV2 := promptsB[0].Text
 
-	// 5. Compact conversation A -> next send refreshes A to v2 (and cleans up stale p2 dir!).
+	// 5. Compact conversation A -> wait for compaction turn to go idle -> next send refreshes A to v2 (and cleans up stale p2 dir!).
 	h.mustCall("assistant.compact", map[string]any{"session_id": startA.SessionID}, nil)
 	waitUntil(t, 10*time.Second, "agy needs_refresh persisted after compact", func() bool {
 		return strings.Contains(string(store.getState(startA.SessionID)), `"needs_refresh":true`)
 	})
+	h.waitIdle(startA.SessionID)
 	h.mustCall("assistant.send", map[string]any{
 		"session_id":               startA.SessionID,
 		"cwd":                      cwd,
