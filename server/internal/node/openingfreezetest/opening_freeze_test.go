@@ -80,6 +80,8 @@ type hubStore struct {
 	modelGate   <-chan struct{}
 	contextText string
 	tools       []proto.Tool // the manager's catalog; none answers an empty, unfolded one
+	probesFail  bool         // a catalog check (catalog_only) gets an error
+	failed      int          // the checks that did
 }
 
 func newHubStore() *hubStore {
@@ -168,7 +170,7 @@ func startNodeHarness(t *testing.T, store *hubStore, withRuntimeHost bool, confi
 			}
 			return nil, fmt.Errorf("unknown method %s", method)
 		case "mcp.tools":
-			return store.discoveryLocked(params), nil
+			return store.discoveryLocked(params)
 		default:
 			return map[string]any{}, nil
 		}
@@ -403,6 +405,7 @@ while IFS= read -r line; do
       printf '{"type":"result","subtype":"success","session_id":"%s","result":"compacted"}\n' "$sid"
       ;;
     *'"type":"user"'*)
+      printf '%s\n' "$line" >> "$CAPTURE_DIR/$sid.said"
       [ -n "$MCP_LIST" ] && [ -z "$listed" ] && listed=1 && PERSONA_ASSISTANT=1 PERSONA_SESSION_ID="$sid" "$MCP_LIST" mcp-list "$CAPTURE_DIR/$sid.tools"
       printf '{"type":"result","subtype":"success","session_id":"%s","result":"ok"}\n' "$sid"
       ;;
