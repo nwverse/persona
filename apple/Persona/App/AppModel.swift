@@ -3033,7 +3033,7 @@ final class AppModel {
         if key.sessionID == assistantMain?.sessionID, assistantConfig?.mainBackgroundToNotifications == true {
             return nil
         }
-        guard let target = key.group.flatMap({ link($0) }) ?? hub else { return nil }
+        guard let target = link(key.group) ?? hub else { return nil }
         return target.activeTimelinePolicy(historySupportsFoldClasses: historySupportsFoldClasses(for: key.group))
     }
 

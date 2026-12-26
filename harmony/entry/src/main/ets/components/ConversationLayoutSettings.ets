@@ -10,7 +10,7 @@ import { isSidebarDerivedNavEnabled } from '../core/LabsSettings';
 import { layoutSectionTitleKey } from '../core/LayoutSections';
 import type { LayoutSection } from '../core/LayoutSections';
 import { harmonyTimelineEditor, resolveTimelineTakeoverOutcome, timelineClearOverridePatch,
-  timelineInactiveChoiceLabelKeys, timelinePositionEditPatch, timelineTakeoverFailureKey } from '../core/TimelineEdits';
+  timelineInactiveChoiceLabelKeys, timelinePositionEditPatch, timelineTakeoverStillCurrent } from '../core/TimelineEdits';
 import type { HarmonyTimelineClassRow, HarmonyTimelineEditor, HarmonyTimelineInactiveChoice,
   HarmonyTimelinePositionChoice } from '../core/TimelineEdits';
 import { COMPACT_FOCUS_PRESET_ID, overallDefaultSelectedKeys, overallRecommendationDismissKey,
@@ -18,8 +18,9 @@ import { COMPACT_FOCUS_PRESET_ID, overallDefaultSelectedKeys, overallRecommendat
   protectedUndoPatch } from '../core/UIPlacementProjection';
 import type { HarmonyOverallAdoptionChange, HarmonyOverallAdoptionPlan, HarmonyOverallAdoptionRegion,
   HarmonyPresetApplyPlan, UIPlacementChoice, UIPlacementFormFactor, UIPlacementRegion, UIPlacementRow } from '../core/UIPlacementProjection';
-import type { UIPlacementEditorStatus, UIPlacementOverallOutcome } from '../core/UIPlacementReads';
-import type { UIPlacementPatch, UIPlacementTimelinePosition } from '../models/UIPlacementsWire';
+import { placementEditorNoticeKey } from '../core/UIPlacementReads';
+import type { UIPlacementOverallOutcome } from '../core/UIPlacementReads';
+import type { UIPlacementPatch, UIPlacementScope, UIPlacementTimelinePosition } from '../models/UIPlacementsWire';
 import { Colors } from '../design/Colors';
 import { ButtonStyles, SelectStyles } from '../design/Controls';
 import { PhoneSettingsRow } from '../design/PhoneStyle';
@@ -75,6 +76,7 @@ export struct ConversationLayoutSettings {
   @Local private timelineTakeoverInset: number = 0;
   private overallRevision: string = '';
   private overallDigest: string = '';
+  private timelineTakeoverScope: UIPlacementScope = '';
   private timelineTakeoverRevision: string = '';
   private timelineTakeoverDigest: string = '';
   private styleOwner: string = '';
@@ -105,19 +107,6 @@ export struct ConversationLayoutSettings {
   @Monitor('active', 'model', 'model.profile', 'model.connected')
   loadPrompts(): void {
     if (this.active) this.promptStore.configure(this.model);
-  }
-
-  private noticeKey(status: UIPlacementEditorStatus): string {
-    switch (status) {
-      case 'loading': return 'conversation_layout_checking';
-      case 'saving': return 'saving';
-      case 'legacy': return 'conversation_layout_legacy';
-      case 'offline':
-      case 'unavailable': return 'conversation_layout_offline';
-      case 'conflict': return 'conversation_layout_conflict';
-      case 'failed': return 'conversation_layout_unconfirmed';
-      case 'ready': return '';
-    }
   }
 
   private choices(row: UIPlacementRow): UIPlacementChoice[] {
@@ -193,9 +182,9 @@ export struct ConversationLayoutSettings {
   @Monitor('active', 'model', 'model.connected', 'formFactor', 'model.publicPlacementRead')
   closeTimelineTakeoverOnChange(): void {
     if (!this.timelineTakeoverOpen || this.timelineApplying) return;
-    const editor = this.timelineEditor;
-    if (!this.active || !this.model.connected || !editor || !editor.needsTakeover ||
-      editor.revision !== this.timelineTakeoverRevision || editor.recommendationDigest !== this.timelineTakeoverDigest) {
+    if (!this.active || !this.model.connected ||
+      !timelineTakeoverStillCurrent(this.timelineEditor, this.timelineTakeoverScope,
+        this.timelineTakeoverRevision, this.timelineTakeoverDigest)) {
       this.resetTimelineTakeover();
     }
   }
@@ -291,6 +280,9 @@ export struct ConversationLayoutSettings {
     this.timelinePendingEdit = undefined;
     this.timelineKeepInactive = false;
     this.timelineTakeoverError = '';
+    this.timelineTakeoverScope = '';
+    this.timelineTakeoverRevision = '';
+    this.timelineTakeoverDigest = '';
   }
 
   private onCancel(): void {
@@ -551,7 +543,9 @@ export struct ConversationLayoutSettings {
   @Builder styleSheet() {
     Scroll() {
       Column({ space: Tokens.gap }) {
-        if (this.noticeKey(this.model.publicPlacementEditorStatus)) this.detail(this.noticeKey(this.model.publicPlacementEditorStatus))
+        if (placementEditorNoticeKey(this.model.publicPlacementEditorStatus)) {
+          this.detail(placementEditorNoticeKey(this.model.publicPlacementEditorStatus))
+        }
         if (this.modelStyle && this.modelRow) {
           this.modelSample(this.pendingStyle ?? this.modelStyle.variant)
           this.detail('conversation_layout_model_hint')
@@ -735,6 +729,7 @@ export struct ConversationLayoutSettings {
       };
       this.timelineKeepInactive = false;
       this.timelineTakeoverError = '';
+      this.timelineTakeoverScope = editor.scope;
       this.timelineTakeoverRevision = editor.revision;
       this.timelineTakeoverDigest = editor.recommendationDigest;
       this.timelineTakeoverOpen = true;
@@ -749,13 +744,14 @@ export struct ConversationLayoutSettings {
     const editor = this.timelineEditor;
     const read = this.model.publicPlacementRead;
     const pending = this.timelinePendingEdit;
-    if (!this.active || !this.model.connected || !editor || !read || !pending || !editor.needsTakeover ||
-      editor.revision !== this.timelineTakeoverRevision || editor.recommendationDigest !== this.timelineTakeoverDigest) {
+    if (!this.active || !this.model.connected || !editor || !read || !pending ||
+      !timelineTakeoverStillCurrent(editor, this.timelineTakeoverScope,
+        this.timelineTakeoverRevision, this.timelineTakeoverDigest)) {
       this.resetTimelineTakeover();
       return;
     }
-    if (!editor.canEdit) {
-      this.timelineTakeoverError = timelineTakeoverFailureKey(this.model.publicPlacementEditorStatus);
+    if (this.model.viewerRole !== 'full' || !editor.canEdit) {
+      this.timelineTakeoverError = placementEditorNoticeKey(this.model.publicPlacementEditorStatus);
       return;
     }
     const keepInactive = editor.inactiveChoices.length > 0 ? this.timelineKeepInactive : undefined;
@@ -776,6 +772,7 @@ export struct ConversationLayoutSettings {
     const outcome = resolveTimelineTakeoverOutcome(
       saved,
       this.active && this.model.connected ? this.timelineEditor : undefined,
+      this.timelineTakeoverScope,
       this.timelineTakeoverRevision,
       this.timelineTakeoverDigest,
       this.model.publicPlacementEditorStatus,
@@ -879,9 +876,7 @@ export struct ConversationLayoutSettings {
         },
         onDisappear: (): void => {
           if (!this.timelineTakeoverOpen && !this.timelineApplying) {
-            this.timelinePendingEdit = undefined;
-            this.timelineKeepInactive = false;
-            this.timelineTakeoverError = '';
+            this.resetTimelineTakeover();
           }
         }
       })
@@ -981,8 +976,8 @@ export struct ConversationLayoutSettings {
     } else if (this.promptStore.state === 'ready') {
       this.detail('conversation_layout_no_prompts')
     }
-    if (this.noticeKey(this.model.privatePlacementEditorStatus)) {
-      this.detail(this.noticeKey(this.model.privatePlacementEditorStatus))
+    if (placementEditorNoticeKey(this.model.privatePlacementEditorStatus)) {
+      this.detail(placementEditorNoticeKey(this.model.privatePlacementEditorStatus))
     }
     if (this.promptStore.state === 'failed') {
       Text(this.promptStore.error)
@@ -1115,7 +1110,9 @@ export struct ConversationLayoutSettings {
         this.placementRows('sidebarConversations')
         this.areaHeading('conversation_layout_chat')
         this.detail(this.formFactor === 'compact' ? 'conversation_layout_scope_compact' : 'conversation_layout_scope_regular')
-        if (this.noticeKey(this.model.publicPlacementEditorStatus)) this.detail(this.noticeKey(this.model.publicPlacementEditorStatus))
+        if (placementEditorNoticeKey(this.model.publicPlacementEditorStatus)) {
+          this.detail(placementEditorNoticeKey(this.model.publicPlacementEditorStatus))
+        }
         if (this.model.publicPlacementEditorStatus === 'unavailable') {
           Button(tr('retry'))
             .attributeModifier(ButtonStyles.quiet)

@@ -4,6 +4,11 @@
   Reject unknown fields and duplicate model and span pairs before selecting reminders.
   Verify the original bytes survive a failed check and a corrected file works on the next read.
 
+- An archive keyed by ISO week can hold overlapping rolling reviews (#42429).
+  Compare their actual local start dates and end times before taking differences.
+  Test a year with week 53, the same local cutoff across a clock change and a
+  replacement between index reads. Do not match task identities by title alone.
+
 - An omitted model selects the global budget (#42229). Check tool arguments against the advertised
   field names before decoding into a struct. A typo or a null value can otherwise look like omission.
   Test the saved limits after a rejected call and a corrected retry in the same session.

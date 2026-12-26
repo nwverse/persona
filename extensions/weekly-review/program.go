@@ -63,9 +63,10 @@ func (svc *service) inZone(name string) *service {
 func Program() ext.Program { return newService().program() }
 
 func (svc *service) program() ext.Program {
-	return ext.Program{ID: "weekly-review", Version: "1.0.0", Manifest: manifest,
+	return ext.Program{ID: "weekly-review", Version: "1.1.0", Manifest: manifest,
 		Init: svc.initialize, HTTP: svc.routes(),
-		UI: map[string]ext.Page{"reviews": {Render: svc.render, Action: svc.action}},
+		Namespaces: map[string]ext.Handler{ext.MCPToolsNamespace: svc.historyCall},
+		UI:         map[string]ext.Page{"reviews": {Render: svc.render, Action: svc.action}},
 	}
 }
 

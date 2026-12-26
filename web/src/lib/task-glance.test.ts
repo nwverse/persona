@@ -456,6 +456,171 @@ describe("planned role, runtime, model, and reasoning effort on unstarted tasks 
     expect(glanceWhoEngine(olderHub.who!)).toBe("Codex");
   });
 
+  it("renders full role, runtime, model, and effort from planned_run alone without feed plan cache", () => {
+    const fullRun = {
+      machine_id: "m1" as never,
+      runtime: "codex",
+      model: "gpt-5.4",
+      preset: "dev",
+      effort: "medium",
+    };
+    const unstarted = page({ phase: "idle", idle: { reason: "not_started" }, planned_run: fullRun });
+    expect(unstarted.who).toEqual({
+      role: "@dev",
+      runtime: "Codex",
+      model: "GPT-5.4",
+      effort: "Medium",
+      machine: "Mac Studio",
+      offline: undefined,
+      folder: undefined,
+      more: 0,
+      planned: "will",
+    });
+    expect(glanceWhoEngine(unstarted.who!)).toBe("@dev · Codex · GPT-5.4 (Medium)");
+
+    const row = coreDetailRow({
+      id: "t1",
+      manager: "assistant",
+      title: "Refund API",
+      phase: "idle",
+      idle: { reason: "not_started" },
+      updated_at: iso(5),
+      created_at: iso(600),
+      notes: "",
+      quiet: false,
+      agents: [],
+      done_at: null,
+      planned_run: fullRun,
+    } as unknown as TaskDetailRow)!;
+    expect(rowGlance(row, { now: NOW, machines, session: () => undefined, status: "not_started" }).who).toEqual(unstarted.who);
+
+    const waiting = page({
+      phase: "waiting",
+      wait: { kind: "dependency", blocked_by: [{ id: "t0", title: "Setup" }] } as never,
+      planned_run: fullRun,
+    });
+    expect(waiting.who).toEqual(unstarted.who);
+
+    const queued = page({ phase: "idle", idle: { reason: "queued" }, planned_run: fullRun });
+    expect(queued.who).toEqual(unstarted.who);
+
+    const failed = page({ phase: "needs_you", needs: { kind: "retry" }, start_error: "refused", planned_run: fullRun });
+    expect(failed.who).toMatchObject({ role: "@dev", runtime: "Codex", model: "GPT-5.4", effort: "Medium", planned: "was" });
+
+    expect(page({ phase: "done", done_at: iso(5), planned_run: fullRun }).who).toBeUndefined();
+    expect(page({ phase: "cancelled", cancelled_at: iso(5), planned_run: fullRun }).who).toBeUndefined();
+    const liveWho = page({ phase: "working", agents: [agent], planned_run: fullRun }, live).who;
+    expect(liveWho).toMatchObject({ runtime: "Claude Code", model: "Sonnet 4.5" });
+    expect(liveWho?.planned).toBeUndefined();
+    expect(liveWho?.role).toBeUndefined();
+    expect(liveWho?.effort).toBeUndefined();
+  });
+
+  it("handles partial fields, role-only planned_run, normalization, and placeholder effort filtering", () => {
+    const presetAndRuntime = page({ planned_run: { machine_id: "m1" as never, runtime: "codex", preset: " @Dev " } });
+    expect(presetAndRuntime.who).toMatchObject({ role: "@dev", runtime: "Codex", model: undefined });
+    expect(presetAndRuntime.who?.effort).toBeUndefined();
+    expect(glanceWhoEngine(presetAndRuntime.who!)).toBe("@dev · Codex");
+
+    const noPreset = page({ planned_run: { machine_id: "m1" as never, runtime: "codex", model: "gpt-5.4", effort: "  HIGH  " } });
+    expect(noPreset.who).toMatchObject({ runtime: "Codex", model: "GPT-5.4", effort: "High" });
+    expect(noPreset.who?.role).toBeUndefined();
+    expect(glanceWhoEngine(noPreset.who!)).toBe("Codex · GPT-5.4 (High)");
+
+    const noModel = page({ planned_run: { machine_id: "m1" as never, runtime: "codex", preset: "fast", effort: "xhigh" } });
+    expect(noModel.who).toMatchObject({ role: "@fast", runtime: "Codex", model: undefined, effort: "XHigh" });
+    expect(glanceWhoEngine(noModel.who!)).toBe("@fast · Codex (XHigh)");
+
+    const presetOnly = page({ planned_run: { machine_id: "m1" as never, runtime: "", preset: "dev" } });
+    expect(presetOnly.who).toMatchObject({ role: "@dev", runtime: "", model: undefined, planned: "will" });
+    expect(glanceWhoEngine(presetOnly.who!)).toBe("@dev");
+
+    const presetAndEffortOnly = page({ planned_run: { machine_id: "m1" as never, runtime: "unknown", preset: "dev", effort: "low" } });
+    expect(presetAndEffortOnly.who).toMatchObject({ role: "@dev", runtime: "", effort: "Low", planned: "will" });
+    expect(glanceWhoEngine(presetAndEffortOnly.who!)).toBe("@dev (Low)");
+
+    expect(page({ planned_run: { machine_id: "m1" as never, runtime: "", effort: "high" } }).who).toBeUndefined();
+
+    for (const placeholder of ["launcher_default", "LAUNCHER_DEFAULT", "auto", " Auto ", "default", "DEFAULT", "   "]) {
+      const got = page({
+        planned_run: { machine_id: "m1" as never, runtime: "codex", model: "gpt-5.4", preset: "dev", effort: placeholder },
+      });
+      expect(got.who?.effort, placeholder).toBeUndefined();
+      expect(glanceWhoEngine(got.who!), placeholder).toBe("@dev · Codex · GPT-5.4");
+    }
+  });
+
+  it("prefers authoritative planned_run preset and effort over cached plans without resurrecting stale fields", () => {
+    const staleCached = planOf({
+      tier: "fast",
+      launcher: "claude",
+      model: "claude-sonnet-4-5",
+      effort: "low",
+      dispatch: { tier: "fast", launcher: "claude", model: "claude-sonnet-4-5", effort: "low" },
+      resolved: {
+        runtime: "claude",
+        model: "claude-sonnet-4-5",
+        preset: "fast",
+        effort: "low",
+        sources: { model: "preset", effort: "launcher_default" },
+      },
+    });
+    const runWins = page(
+      { planned_run: { machine_id: "m1" as never, runtime: "codex", model: "gpt-5.4", preset: "review", effort: "high" } },
+      { planned: staleCached },
+    );
+    expect(runWins.who).toMatchObject({ role: "@review", runtime: "Codex", model: "GPT-5.4", effort: "High" });
+    expect(glanceWhoEngine(runWins.who!)).toBe("@review · Codex · GPT-5.4 (High)");
+
+    // Explicit placeholder effort on planned_run never resurrects stale cached effort.
+    const cachedWithEffort = planOf({
+      effort: "high",
+      dispatch: { effort: "high" },
+      resolved: { runtime: "codex", model: "gpt-5.4", preset: "dev", effort: "high", sources: { model: "preset", effort: "preset" } },
+    });
+    for (const placeholder of ["launcher_default", "auto", "default"]) {
+      const got = page(
+        { planned_run: { machine_id: "m1" as never, runtime: "codex", model: "gpt-5.4", preset: "dev", effort: placeholder } },
+        { planned: cachedWithEffort },
+      );
+      expect(got.who?.effort, placeholder).toBeUndefined();
+    }
+
+    // When planned_run omits preset/effort (older hub or server omission) and planned.resolved exists,
+    // never fall back to requested_preset, dispatch.tier, planned.tier, dispatch.effort, or planned.effort.
+    const resolvedOmitted = planOf({
+      tier: "dev",
+      effort: "high",
+      dispatch: { tier: "dev", effort: "high" },
+      resolved: {
+        runtime: "codex",
+        requested_preset: "requested",
+        model: "gpt-5.4",
+        effort: "high",
+        sources: { model: "preset", effort: "launcher_default" },
+      },
+    });
+    const noResurrect = page(
+      { planned_run: { machine_id: "m1" as never, runtime: "codex", model: "gpt-5.4" } },
+      { planned: resolvedOmitted },
+    );
+    expect(noResurrect.who?.role).toBeUndefined();
+    expect(noResurrect.who?.effort).toBeUndefined();
+    expect(glanceWhoEngine(noResurrect.who!)).toBe("Codex · GPT-5.4");
+
+    // Legacy plan without resolved still fills missing preset/effort when talking to an older hub.
+    const legacyPlan = planOf({
+      tier: "fast",
+      effort: "low",
+      dispatch: { tier: "dev", effort: "medium" },
+    });
+    const legacyFallback = page(
+      { planned_run: { machine_id: "m1" as never, runtime: "codex", model: "gpt-5.4" } },
+      { planned: legacyPlan },
+    );
+    expect(legacyFallback.who).toMatchObject({ role: "@dev", runtime: "Codex", model: "GPT-5.4", effort: "Medium" });
+  });
+
   it("provides complete task-glance planned-who copy across en, zh-Hans, and ja", async () => {
     for (const language of ["en", "zh-Hans", "ja"]) {
       const catalog = (await import(`../i18n/locales/${language}/task-glance.json`)).default as Record<string, string>;
