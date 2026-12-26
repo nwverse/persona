@@ -729,7 +729,7 @@ func (h *Hub) markSettledReplyPlaceholders(ctx context.Context, m *Machine, sid 
 	call := transcripttext.Caller(h.managerCaller(owner))
 	callCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	return transcripttext.MarkSettled(callCtx, m.cfg.ID, sid, rows, call)
+	return transcripttext.MarkPage(callCtx, m.cfg.ID, sid, rows, m.call, call)
 }
 
 // refreshSettledReplyProjection publishes only the changed item after the manager's missing-reply notice settles a
