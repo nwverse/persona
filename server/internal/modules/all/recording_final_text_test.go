@@ -60,7 +60,7 @@ func (f *finalMeeting) passEnds(state string, lines ...string) {
 		}
 	}
 	if err := f.docs.FinishTranscription(f.t.Context(), cutoverReplayID, func(tr *docwriter.TranscriptionInfo) {
-		tr.State, tr.FinalAt = state, f.now
+		tr.State, tr.FinalAt, tr.ReleaseAudio = state, f.now, true
 	}); err != nil {
 		f.t.Fatal(err)
 	}
@@ -280,6 +280,200 @@ func TestRecordingExtensionKeepsTheHostsMinutesRules(t *testing.T) {
 		}
 		if got, want := docwriter.MinutesHeld(ours, now), recordingwire.TranscriptionHolds(host, now); got != want {
 			t.Fatalf("MinutesHeld = %t, the host says %t", got, want)
+		}
+	})
+}
+
+// AudioDue over every mix of the fields it reads, against the state recordingwire.PlanMinutes gives the same record:
+// the audio goes when the pass has ended and that state is anything but pending. The revisions and failures are drawn,
+// the closed fields are gone through whole.
+func TestAudioIsDueExactlyWhenNoMinutesArePending(t *testing.T) {
+	at := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	both := []bool{false, true}
+	rapid.Check(t, func(t *rapid.T) {
+		revision, minutesRev := rapid.Int64Range(1, 3).Draw(t, "revision"), rapid.Int64Range(0, 3).Draw(t, "minutes revision")
+		failRev := rapid.Int64Range(0, 3).Draw(t, "failed revision")
+		fails, timeouts := rapid.IntRange(0, 3).Draw(t, "fails"), rapid.IntRange(0, 4).Draw(t, "timeouts")
+		seconds, asked := rapid.SampledFrom([]float64{299, 300}).Draw(t, "seconds"), rapid.Bool().Draw(t, "asked")
+		matched := rapid.Bool().Draw(t, "matched")
+		// An upload leaves minutes_state as it was, so pending minutes may be stored as "", or as ready for an older revision.
+		stored := []string{"pending", ""}
+		if minutesRev < revision {
+			stored = append(stored, "ready")
+		}
+		pendingAs := docwriter.MinutesState(rapid.SampledFrom(stored).Draw(t, "pending stored as"))
+
+		check := func(kind string, complete bool, chars int, trimmed bool, mode, state string, gone bool) {
+			host := &recordingwire.Recording{Kind: recordingwire.RecordingKind(kind), MinutesAsked: asked, Duration: seconds,
+				Complete: complete, Chars: chars, Revision: revision, MinutesRev: minutesRev,
+				MinutesFailRev: failRev, MinutesFails: fails, MinutesTimeouts: timeouts}
+			meta := &docwriter.Meta{Kind: docwriter.Kind(kind), MinutesAsked: asked, Duration: seconds,
+				Complete: complete, Chars: chars, Revision: revision, MinutesRev: minutesRev}
+			if matched {
+				host.Meeting, meta.Meeting = &recordingwire.MeetingRef{Name: "Sync"}, &docwriter.MeetingRef{Name: "Sync"}
+			}
+			if trimmed {
+				host.TrimmedAt, meta.TrimmedAt = &at, at
+			}
+			recordingwire.PlanMinutes(host)
+			pending := host.MinutesState == recordingwire.MinutesPending
+			if meta.MinutesState = docwriter.MinutesState(host.MinutesState); pending {
+				meta.MinutesState = pendingAs
+			}
+			tr := &docwriter.TranscriptionInfo{Mode: mode, State: state}
+			if gone {
+				tr.AudioGoneAt = at
+			}
+			ended := mode == "hub" && (state == "final" || state == "failed")
+			want := ended && !gone && !trimmed && (!complete || !pending)
+			if got := docwriter.AudioDue(&docwriter.RecordingState{Meta: meta, Transcription: tr}); got != want {
+				t.Fatalf("AudioDue = %t, want %t; the host plans %q for %+v with %+v", got, want, host.MinutesState, meta, tr)
+			}
+		}
+		for _, kind := range []string{"note", "meeting", "day"} {
+			for _, state := range []string{"", "live", "finishing", "final", "failed"} {
+				for _, complete := range both {
+					for _, trimmed := range both {
+						for _, gone := range both {
+							for chars := range 2 {
+								check(kind, complete, chars, trimmed, "hub", state, gone)
+								check(kind, complete, chars, trimmed, "device", state, gone)
+							}
+						}
+					}
+				}
+			}
+		}
+	})
+}
+
+// Any run of uploads, requests, photos, waits, rounds and the end of the pass, some while the model writes, over the
+// real store. The audio is due exactly when the pass has ended and nothing the minutes have to know is still to be
+// written; then the minutes stored were made of the final transcript. Once deleted it is never due again.
+func TestAudioDueProperty(t *testing.T) {
+	rapid.Check(t, func(rt *rapid.T) {
+		f := newFinalMeeting(t)
+		ctx := t.Context()
+		// wanted counts what the minutes have to know, made how much of it the stored ones do.
+		wanted, made, tries, sent := 0, 0, 0, int64(0)
+		var lines []string
+		var completeAt time.Time
+		complete, written, ended, final, gone, madeOf := false, false, false, false, false, ""
+		hasText := func() bool { return len(lines) > 0 || final }
+		again := func() { wanted, tries = wanted+1, 0 }
+		neverWritten := func() bool { return tries == 3 && !written }
+		send := func(newText bool) {
+			if newText {
+				lines = append(lines, "phone entry "+strings.Repeat("i", len(lines)+1))
+			}
+			if settled := complete && written && made == wanted; newText || !settled {
+				again()
+			}
+			if complete && completeAt.IsZero() {
+				completeAt = f.now
+			}
+			sent++
+			f.phoneSends(sent, complete, lines...)
+		}
+		happens := func(event string) {
+			switch event {
+			case "new text", "same text":
+				send(event == "new text")
+			case "stops":
+				if !complete {
+					complete = true
+					send(false)
+				}
+			case "request":
+				if complete && hasText() {
+					if err := f.summaries.ArmMinutes(ctx, cutoverReplayID); err != nil {
+						rt.Fatal(err)
+					}
+					again()
+				}
+			case "photo":
+				if err := f.summaries.MaterialChanged(ctx, cutoverReplayID); err != nil {
+					rt.Fatal(err)
+				}
+				if complete && hasText() && !neverWritten() {
+					again()
+				}
+			case "pass ends final", "pass ends failed":
+				if ended {
+					return
+				}
+				ended, final = true, event == "pass ends final"
+				if !final {
+					f.passEnds("failed")
+					return
+				}
+				f.passEnds("final", "server heard walrus")
+				if complete && !neverWritten() {
+					again()
+				}
+			case "half an hour":
+				f.now = f.now.Add(30 * time.Minute)
+			}
+		}
+		event := rapid.SampledFrom([]string{"new text", "same text", "stops", "request", "photo", "pass ends final", "pass ends failed", "half an hour"})
+		check := func(after string) {
+			st, err := f.docs.ReadRecordingState(ctx, cutoverReplayID)
+			if err != nil {
+				rt.Fatal(err)
+			}
+			settled := !complete || !hasText() || tries == 3 || written && made == wanted
+			due := docwriter.AudioDue(st)
+			if want := ended && !gone && settled; due != want {
+				rt.Fatalf("after %s: due %t, want %t; ended %t, complete %t, %d of %d known, %d tries; %+v", after, due, want, ended, complete, made, wanted, tries, st.Meta)
+			}
+			if due && final && complete && tries < 3 && !strings.Contains(madeOf, "walrus") {
+				rt.Fatalf("after %s: due, but the minutes were made of:\n%s", after, madeOf)
+			}
+		}
+		send(rapid.Bool().Draw(rt, "text at first"))
+		check("the first upload")
+		for range rapid.IntRange(1, 14).Draw(rt, "steps") {
+			switch step := rapid.SampledFrom([]string{"event", "event", "round", "unusable round", "delete"}).Draw(rt, "step"); step {
+			case "event":
+				e := event.Draw(rt, "event")
+				happens(e)
+				check(e)
+			case "delete":
+				st, err := f.docs.ReadRecordingState(ctx, cutoverReplayID)
+				if err != nil {
+					rt.Fatal(err)
+				}
+				if docwriter.AudioDue(st) {
+					gone = true
+					if err := f.docs.UpdateTranscription(ctx, cutoverReplayID, func(tr *docwriter.TranscriptionInfo) (bool, error) {
+						tr.AudioGoneAt = f.now
+						return true, nil
+					}); err != nil {
+						rt.Fatal(err)
+					}
+				}
+				check(step)
+			default:
+				f.model.mute = step == "unusable round"
+				held := !ended && f.now.Before(completeAt.Add(45*time.Minute))
+				open := complete && hasText() && !held && tries < 3 && !(written && made == wanted)
+				known, during := wanted, ""
+				if open && !f.model.mute && rapid.Bool().Draw(rt, "something happens meanwhile") {
+					during = event.Draw(rt, "meanwhile")
+					f.model.during = func() { happens(during) }
+				}
+				calls := f.round()
+				f.model.during = nil
+				if (calls == 1) != open {
+					rt.Fatalf("%s: %d calls, want one: %t", step, calls, open)
+				}
+				if open && f.model.mute {
+					tries++
+				} else if open {
+					made, written, tries, madeOf = known, true, 0, f.model.read
+				}
+				check(step + " with " + during)
+			}
 		}
 	})
 }

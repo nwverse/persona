@@ -130,6 +130,9 @@ func (f *finalCoordinator) run(ctx context.Context) {
 		}
 		t := state.Transcription
 		if t.State == "final" || t.State == "failed" {
+			if t.ReleaseAudio {
+				f.app.releaseAudio(ctx, id, state)
+			}
 			continue
 		}
 		complete := state.Meta.Complete || state.Meta.Stopped() || !t.CompleteAt.IsZero()
@@ -389,6 +392,7 @@ func (f *finalCoordinator) finalize(ctx context.Context, id string, t *docwriter
 		if tr.FinalFrom.IsZero() {
 			tr.FinalFrom = now
 		}
+		tr.ReleaseAudio = true
 	}); err != nil && !errors.Is(err, docwriter.ErrNotFound) {
 		return // the text is stored: only this is done again on the next tick
 	}
@@ -665,6 +669,22 @@ func (a *runtimeApp) finishTranscription(ctx context.Context, id string, end fun
 		return docwriter.ErrNotFound
 	}
 	return st.FinishTranscription(ctx, id, end)
+}
+
+// releaseAudio deletes the hub's audio of recording id once its minutes need it no more (docwriter.AudioDue) and notes
+// when. What fails is tried again by the coordinator's next look: deleting twice is no error.
+func (a *runtimeApp) releaseAudio(ctx context.Context, id string, state *docwriter.RecordingState) {
+	if a.audio == nil || !docwriter.AudioDue(state) || a.audio.Delete(ctx, id) != nil {
+		return
+	}
+	now := time.Now().UTC()
+	_ = a.updateTranscription(ctx, id, func(tr *docwriter.TranscriptionInfo) (bool, error) {
+		if !tr.AudioGoneAt.IsZero() {
+			return false, nil
+		}
+		tr.AudioGoneAt = now
+		return true, nil
+	})
 }
 
 func (a *runtimeApp) readHubTranscript(ctx context.Context, id string) (docwriter.HubTranscript, error) {
