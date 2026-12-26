@@ -38,7 +38,15 @@ struct LoneFormulaTests {
         #expect(abs(shown.width - source.width) <= 1 && shown.height > 10)
     }
 
-    /// The whole way of a reply: two formula cells make their column as wide as the wider formula.
+    /// Wider than its column, it gets smaller rather than run over the words beside it.
+    @Test func oneWiderThanItsColumnGetsSmaller() async throws {
+        let wide = "a_1 + a_2 + a_3 + a_4 + a_5 + a_6", url = try formula(wide)
+        let drawn = try await MarkdownRenderer.shared.image(.inlineMath, wide, dark: false, points: RenderedText.points)
+        let shown = size(WebMarkdownImages().makeImage(url: url).frame(width: 80))
+        #expect(drawn.size.width > 100 && shown.height < drawn.size.height, "\(shown) for a drawing of \(drawn.size)")
+    }
+
+    /// Two formula cells make their column as wide as the wider formula.
     @Test func aTableIsAsWideAsItsFormulas() async throws {
         let wide = "a_1 + a_2 + a_3 + a_4 + a_5"
         let drawn = try await MarkdownRenderer.shared.image(.inlineMath, wide, dark: false, points: RenderedText.points)

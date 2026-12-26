@@ -393,7 +393,11 @@ struct LoneFormula: View {
         let points = RenderedText.points
         Group {
             if let image = drawn ?? MarkdownRenderer.shared.cached(.inlineMath, tex, dark: false, points: points) {
-                Text(InlineFormula.lineImage(image, points: points)) // on the line's baseline, as `formulaBaselines` sets it
+                ViewThatFits(in: .horizontal) {
+                    Text(InlineFormula.lineImage(image, points: points)) // on the line's baseline, as `formulaBaselines` sets it
+                    // Wider than its column it would run over the next one's words.
+                    Image(uiImage: image).renderingMode(.template).resizable().scaledToFit()
+                }
             } else {
                 Text(tex).font(Theme.Font.code)
             }
