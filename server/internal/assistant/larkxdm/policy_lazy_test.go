@@ -3,6 +3,7 @@ package larkxdm
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -259,98 +260,112 @@ func TestARepeatedHandOverReadsNoSettings(t *testing.T) {
 	}
 }
 
-// While one hand-over reads this computer's name outside the book's lock, another hand-over of the same request
-// takes it and starts it. The first sees that when it locks again and does not start the request twice.
-func TestAHandOverTakenMeanwhileStartsOnce(t *testing.T) {
-	ctx := context.Background()
-	h := &slowMachineHost{testHost: &testHost{store: &testStore{}}, entered: make(chan struct{}), release: make(chan struct{})}
-	s := &Service{newID: h.allocSessionID}
-	s.Bind(h)
-	b := s.larkxDMBook()
-	b.records, b.loaded = map[string]*record{}, true
-	var starts atomic.Int32
-	started, finish := make(chan struct{}), make(chan struct{})
-	h.startReturnID = func(req testStartCall) string {
-		if starts.Add(1) == 1 {
-			close(started)
-			<-finish
-		}
-		return req.sessionID
-	}
-	turn := basePhase1Turn()
-	turn.RequestID = "om_twice"
-
-	firstDone := make(chan error, 1)
-	go func() { firstDone <- s.Start(ctx, turn) }()
+// A second hand-over of a request whose first hand-over is under way (here: reading this computer's name) waits for
+// it: it neither starts the request beside it nor gives up, and once the first one has started it, it finds the
+// request started and delivers nothing.
+func TestASecondHandOverWaitsForTheOneUnderWay(t *testing.T) {
+	h := newGatedHost(nil)
+	h.machineIn, h.machineGate = make(chan struct{}), make(chan struct{})
+	s := gatedService(h)
+	first := handOver(s, 1, "om_a")
+	<-h.machineIn
+	second := handOver(s, 2, "om_a")
 	select {
-	case <-h.entered:
-	case err := <-firstDone:
-		t.Fatalf("the first hand-over did not read the computer's name: %v", err)
+	case err := <-second:
+		t.Fatalf("the second hand-over ended (%v) while the first was under way", err)
+	case d := <-h.deliveries:
+		t.Fatalf("hand-over %d delivered while the first was still reading", d.handover)
+	case <-time.After(200 * time.Millisecond):
 	}
-	secondDone := make(chan error, 1)
-	go func() { secondDone <- s.Start(ctx, turn) }()
-	select {
-	case <-started:
-	case err := <-secondDone:
-		close(h.release)
-		t.Fatalf("the second hand-over did not start the request: %v", err)
-	case <-time.After(5 * time.Second):
-		close(h.release)
-		t.Fatal("the second hand-over waited for the first one's settings read")
+	close(h.machineGate)
+	d := <-h.deliveries
+	if d.handover != 1 {
+		t.Fatalf("hand-over %d delivered first, want the first one", d.handover)
 	}
-
-	close(h.release)
+	d.answer <- nil
+	if err := <-first; err != nil {
+		t.Fatalf("first: %v", err)
+	}
 	select {
-	case err := <-firstDone:
+	case err := <-second:
 		if err != nil {
-			t.Fatalf("first hand-over: %v", err)
+			t.Fatalf("second: %v", err)
 		}
+	case d := <-h.deliveries:
+		t.Fatalf("hand-over %d delivered the started request again", d.handover)
 	case <-time.After(5 * time.Second):
-		close(finish)
-		t.Fatal("the first hand-over waited for the second one's start")
-	}
-	close(finish)
-	if err := <-secondDone; err != nil {
-		t.Fatalf("second hand-over: %v", err)
-	}
-	rec := b.records[key(string(turn.SenderID), string(turn.ChatID))]
-	// h.starts holds every start prompt and every text sent to a session: the first hand-over must add neither.
-	if len(h.startReqs) != 1 || len(h.starts) != 1 || rec == nil || !rec.Started || rec.RequestID != "om_twice" {
-		t.Fatalf("starts %d, prompts and sends %d, record %+v; want the request started once and nothing else sent",
-			len(h.startReqs), len(h.starts), rec)
+		t.Fatal("the second hand-over did not end after the first one")
 	}
 }
 
-// A start of the same request that fails while this hand-over reads outside the lock is retried by this hand-over,
-// not taken for one that goes on.
-func TestAHandOverRetriesAStartThatFailedMeanwhile(t *testing.T) {
-	ctx := context.Background()
-	h := &slowMachineHost{testHost: &testHost{store: &testStore{}}, entered: make(chan struct{}), release: make(chan struct{})}
-	s := &Service{newID: h.allocSessionID}
-	s.Bind(h)
-	b := s.larkxDMBook()
-	turn := basePhase1Turn()
-	turn.RequestID = "om_retry"
-	k := key(string(turn.SenderID), string(turn.ChatID))
-	b.records = map[string]*record{k: {Key: k, ChatID: string(turn.ChatID), SenderID: string(turn.SenderID),
-		SessionID: "sess_old", RequestID: "om_retry", State: stateAsked, Mode: "auto", At: time.Now()}}
-	b.loaded = true
-
-	done := make(chan error, 1)
-	go func() { done <- s.Start(ctx, turn) }()
+// When the first hand-over's start fails, the second hand-over that waited for it starts the request itself.
+func TestASecondHandOverRetriesAFailedStart(t *testing.T) {
+	h := newGatedHost(nil)
+	s := gatedService(h)
+	first := handOver(s, 1, "om_a")
+	d := <-h.deliveries
+	second := handOver(s, 2, "om_a")
 	select {
-	case <-h.entered:
-	case err := <-done:
-		t.Fatalf("the hand-over did not read the computer's name: %v", err)
+	case err := <-second:
+		t.Fatalf("the second hand-over ended (%v) while the first one's start was under way", err)
+	case d2 := <-h.deliveries:
+		t.Fatalf("hand-over %d delivered beside the first one's start", d2.handover)
+	case <-time.After(200 * time.Millisecond): // it waits
 	}
-	b.mu.Lock()
-	b.records[k].State = "failed" // the earlier start of this request failed meanwhile
-	b.mu.Unlock()
-	close(h.release)
-	if err := <-done; err != nil {
-		t.Fatalf("retry: %v", err)
+	d.answer <- errors.New("start failed")
+	if err := <-first; err == nil {
+		t.Fatal("the failed start ended without an error")
 	}
-	if len(h.startReqs) != 1 || !b.records[k].Started {
-		t.Fatalf("starts %d, record %+v; want the request started by the retry", len(h.startReqs), b.records[k])
+	select {
+	case d = <-h.deliveries:
+	case err := <-second:
+		t.Fatalf("the second hand-over ended (%v) without retrying the failed start", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the second hand-over did not retry")
+	}
+	if d.handover != 2 {
+		t.Fatalf("hand-over %d retried, want the second one", d.handover)
+	}
+	d.answer <- nil
+	if err := <-second; err != nil {
+		t.Fatalf("second: %v", err)
+	}
+}
+
+// When the first hand-over fails before it starts anything (its record cannot be saved), the second hand-over that
+// waited for it starts the request itself rather than taking the failed one for a start under way.
+func TestASecondHandOverRetriesAfterAFailureBeforeTheStart(t *testing.T) {
+	st := &onceFailStore{testStore: &testStore{}}
+	h := newGatedHost(st)
+	h.machineIn, h.machineGate = make(chan struct{}), make(chan struct{})
+	s := gatedService(h)
+	first := handOver(s, 1, "om_a")
+	<-h.machineIn
+	second := handOver(s, 2, "om_a")
+	select {
+	case err := <-second:
+		t.Fatalf("the second hand-over ended (%v) while the first was under way", err)
+	case d := <-h.deliveries:
+		t.Fatalf("hand-over %d delivered while the first was still reading", d.handover)
+	case <-time.After(200 * time.Millisecond): // it waits
+	}
+	st.failNext.Store(true)
+	close(h.machineGate)
+	if err := <-first; err == nil {
+		t.Fatal("a hand-over whose record could not be saved ended without an error")
+	}
+	select {
+	case d := <-h.deliveries:
+		if d.handover != 2 {
+			t.Fatalf("hand-over %d delivered, want the second one", d.handover)
+		}
+		d.answer <- nil
+	case err := <-second:
+		t.Fatalf("the second hand-over ended (%v) without starting the request", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the second hand-over did not start the request")
+	}
+	if err := <-second; err != nil {
+		t.Fatalf("second: %v", err)
 	}
 }

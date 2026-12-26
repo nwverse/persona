@@ -89,7 +89,18 @@ type larkxDMBook struct {
 	mu      sync.Mutex
 	loaded  bool
 	records map[string]*record
+
+	// handovers holds, by conversation and request (handoverKey), the hand-over of each request that is under way in
+	// Start. It lives in memory only (a restart ends every hand-over) and has its own lock, taken after mu when both
+	// are, so a hand-over's end never waits for mu.
+	hmu       sync.Mutex
+	handovers map[string]*handover
 }
+
+// handover is one Start of a request under way; done closes when it returns, however it ends.
+type handover struct{ done chan struct{} }
+
+func handoverKey(conversation, request string) string { return conversation + "\x00" + request }
 
 func (b *larkxDMBook) load(ctx context.Context, h Host) error {
 	if b.loaded {
@@ -180,20 +191,47 @@ func (s *Service) Start(ctx context.Context, turn assistantwire.LarkxDMGuestTurn
 		}
 		return true
 	}
-	b.mu.Lock()
-	if err := b.load(ctx, h); err != nil {
+	// One hand-over of a request runs at a time. Another hand-over of the same request (the manager hands it over again
+	// when its call timed out) waits for that one to end, under its own context, and then decides again: it replays a
+	// request that started and retries one that did not, so it neither starts a request twice nor gives up on a start
+	// that failed.
+	hk := handoverKey(k, requestID)
+	for {
+		b.mu.Lock()
+		if err := b.load(ctx, h); err != nil {
+			b.mu.Unlock()
+			return tellRefusal(ctx, h, turn, "", RecordsUnavailable(err))
+		}
+		if replayed() {
+			return nil
+		}
+		b.hmu.Lock()
+		other := b.handovers[hk]
+		if other == nil {
+			break
+		}
+		b.hmu.Unlock()
 		b.mu.Unlock()
-		return tellRefusal(ctx, h, turn, "", RecordsUnavailable(err))
+		select {
+		case <-other.done:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
-	if replayed() {
-		return nil
+	mine := &handover{done: make(chan struct{})}
+	if b.handovers == nil {
+		b.handovers = map[string]*handover{}
 	}
-	seen := b.records[k]
-	var seenRequest, seenState string
-	var seenAt time.Time
-	if seen != nil {
-		seenRequest, seenState, seenAt = seen.RequestID, seen.State, seen.At
-	}
+	b.handovers[hk] = mine
+	b.hmu.Unlock()
+	defer func() {
+		b.hmu.Lock()
+		if b.handovers[hk] == mine { // by request: a later request's hand-over is never ended here
+			delete(b.handovers, hk)
+		}
+		b.hmu.Unlock()
+		close(mine.done)
+	}()
 	b.mu.Unlock()
 	// The owner's switch is read once for the turn: its record and every start it makes use this one decision. The
 	// switch and this computer's name are read after the replay check, which needs neither, and outside the book's
@@ -201,17 +239,7 @@ func (s *Service) Start(ctx context.Context, turn assistantwire.LarkxDMGuestTurn
 	unrestricted := fullSession && s.unrestrictedEnabled(ctx)
 	machine := h.MachineID(ctx)
 	b.mu.Lock()
-	if replayed() {
-		return nil
-	}
 	rec := b.records[k]
-	if rec != nil && rec.RequestID == requestID && rec.State != "failed" &&
-		(rec != seen || rec.RequestID != seenRequest || rec.State != seenState || !rec.At.Equal(seenAt)) {
-		// While the lock was released, this same request moved on in another hand-over of it (taken and being started,
-		// or already further): this one must not start it twice. A start of it that failed meanwhile is retried here.
-		b.mu.Unlock()
-		return nil
-	}
 	idleHours := turn.IdleHours
 	if idleHours <= 0 {
 		idleHours = 24
