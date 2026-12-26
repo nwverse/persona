@@ -148,6 +148,55 @@ func TestUnimplementedContractOperationsAndResolvedQueryAreRejected(t *testing.T
 		})
 	}
 
+	// Legacy confirm and clear_override reject the removed timeline_position leaf.
+	for _, tc := range []struct {
+		name string
+		ops  []assistantwire.UIPlacementOp
+	}{
+		{
+			name: "adopt_recommendation_timeline_position_leaf",
+			ops: []assistantwire.UIPlacementOp{{
+				Op:                   assistantwire.UIPlacementOpAdoptRecommendation,
+				Revision:             initial.Layout.Revision,
+				RecommendationDigest: initial.Recommendation.Digest,
+				Confirmed: []assistantwire.UIPlacementConfirmation{{
+					Target: assistantwire.UIPlacementTarget{Scope: "web:regular", RegionID: ConversationHeader},
+					Leaf:   assistantwire.UIPlacementLeaf("timeline_position"),
+				}},
+			}},
+		},
+		{
+			name: "clear_override_timeline_position_leaf",
+			ops: []assistantwire.UIPlacementOp{{
+				Op:     assistantwire.UIPlacementOpClearOverride,
+				Target: &assistantwire.UIPlacementTarget{Scope: "web:regular", RegionID: ConversationHeader},
+				Leaf:   assistantwire.UIPlacementLeaf("timeline_position"),
+			}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if assistantwire.UIPlacementLeaf("timeline_position").Valid() {
+				t.Fatal("timeline_position must not be a valid UIPlacementLeaf")
+			}
+			patch := assistantwire.UIPlacementPatch{
+				Owner:      initial.Layout.Owner,
+				Revision:   initial.Layout.Revision,
+				Operations: tc.ops,
+			}
+			body, err := json.Marshal(patch)
+			if err != nil {
+				t.Fatal(err)
+			}
+			w := uiPlacementRequest(mux, http.MethodPatch,
+				assistantwire.UIPlacementsPath+"?view="+assistantwire.CapabilityUIPlacementsEntryPresentationV1,
+				"home-hub", "full", body)
+			got := response[assistantwire.UIPlacementRejection](t, w, http.StatusBadRequest)
+			if got.Code != assistantwire.UIPlacementRejectCodeInvalidOperation || got.Reread {
+				t.Fatalf("PATCH %s rejection = %+v, want invalid_operation without reread", tc.name, got)
+			}
+		})
+	}
+
 	if published != 0 {
 		t.Fatalf("rejected operations published %d invalidations", published)
 	}

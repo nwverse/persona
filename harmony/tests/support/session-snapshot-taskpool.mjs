@@ -38,7 +38,7 @@ export function registerSnapshotTaskpool() {
           '../core/SavedPrompts', '../core/ChatDiagnostics', '../core/MentionMenu', '../core/LocalRagEngine'].includes(specifier))
         return { url: new URL(specifier + '.ts', context.parentURL).href, shortCircuit: true };
       if (context.parentURL && specifier.startsWith('.') &&
-        ['/UIPlacementReads.ts', '/ConversationPlacements.ts', '/UIPlacementProjection.ts',
+        ['/UIPlacementReads.ts', '/ConversationPlacements.ts', '/UIPlacementProjection.ts', '/UIPlacementResolve.ts',
           '/SavedPromptPlacements.ts', '/SecondaryPlacements.ts'].some(path => context.parentURL.endsWith(path)))
         return resolveArkTSImport(specifier, context.parentURL);
       if (context.parentURL?.includes('/ets/core/') && /^\.\.?\/[\w-]+$/.test(specifier))

@@ -411,9 +411,9 @@ test('carrier bounce out-of-order GET after post-write reread cannot overwrite n
   assert.equal(gets, 3);
   assert.equal(current.layout.revision, 'reconnected-latest');
 
-  // The slow pre-bounce post-write GET resolves late and must be ignored.
+  // The slow pre-bounce post-write GET resolves late and must be ignored, while the committed save stays reported saved.
   resolveStalePostWriteGet(response(owner, 'stale-pre-bounce'));
-  assert.equal(await saving, false);
+  assert.equal(await saving, true, 'valid receipt already confirmed the save');
   assert.equal(current.layout.revision, 'reconnected-latest');
 
   // Cache holds the reconnected authoritative snapshot, never the stale pre-bounce GET.
@@ -438,7 +438,7 @@ test('disconnect, hub switch, and 503 during post-write reread never poison cach
   reads.disconnect();
   assert.equal(status, 'offline');
   resolveReread(response(owner, 'late-after-disconnect'));
-  assert.equal(await saving, false);
+  assert.equal(await saving, true, 'a committed receipt reports saved even if the reread disconnects');
   await reads.connect(hello(owner, []), owner.hub_scope, unavailable, write);
   assert.equal(current.layout.revision, 'initial-auth', 'preview and late GET after disconnect never poison the cache');
 
@@ -450,12 +450,12 @@ test('disconnect, hub switch, and 503 during post-write reread never poison cach
   const otherHub = { ...owner, hub_scope: 'other-hub' };
   await reads.connect(hello(otherHub), otherHub.hub_scope, async () => response(otherHub, 'other-hub-rev'));
   resolveReread(response(owner, 'late-old-hub'));
-  assert.equal(await savingSwitch, false);
+  assert.equal(await savingSwitch, true, 'valid receipt remains saved even after switching Hubs during reread');
   assert.deepEqual(current, response(otherHub, 'other-hub-rev'));
   await reads.connect(hello(owner, []), owner.hub_scope, unavailable, write);
   assert.equal(current.layout.revision, 'initial-auth', 'old Hub cache remains untouched');
 
-  // 3. 503 during post-write GET keeps preview visible, marks unavailable, blocks further writes until retry succeeds.
+  // 3. 503 during post-write GET reports saved (valid receipt), surfaces unavailable status, and blocks further writes until retry succeeds.
   let rereadAttempts = 0;
   let writeCount = 0;
   const rereadReads = new UIPlacementReads(value => { current = value; }, value => { status = value; });
@@ -473,7 +473,7 @@ test('disconnect, hub switch, and 503 during post-write reread never poison cach
       return { layout: response(owner, 'rev-2-preview').layout };
     },
   );
-  assert.equal(await rereadReads.patch(patch('rev-1')), false, 'failed post-write reread does not confirm readiness');
+  assert.equal(await rereadReads.patch(patch('rev-1')), true, 'valid receipt confirms the save even when the follow-up reread returns 503');
   assert.equal(status, 'unavailable');
   assert.equal(current.layout.revision, 'rev-2-preview', 'instant preview stays visible until authoritative reread succeeds');
   assert.equal(await rereadReads.patch(patch('rev-2-preview')), false, 'further writes stay blocked until reread recovers');
