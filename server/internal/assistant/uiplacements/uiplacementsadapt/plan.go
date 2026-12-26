@@ -15,7 +15,7 @@ import (
 // UIPlacementPlanCatalog supplies plan-specific catalog metadata (preset global targets, protected/locked entries,
 // and legacy fold target). Frozen released behavior is supplied through ReleasedSource.
 type UIPlacementPlanCatalog interface {
-	PresetGlobalEntries(id assistantwire.UIPlacementPresetID) []assistantwire.UIPlacementID
+	PresetGlobalTargets(id assistantwire.UIPlacementPresetID) []assistantwire.UIPlacementTarget
 	ProtectedEntries() []assistantwire.UIPlacementTarget
 	VisibilityLockedEntries() []assistantwire.UIPlacementTarget
 	LegacyFoldTarget() *assistantwire.UIPlacementTarget
@@ -250,8 +250,10 @@ func buildPlanCatalog(current Record, recommendation assistantwire.UIPlacementRe
 			return emptyPlanCatalog(), d.err
 		}
 		var globals []uiplacements.Key
-		for _, id := range source.PresetGlobalEntries(wirePreset.ID) {
-			globals = append(globals, read(&d, uiplacements.ParseKey(id.String())))
+		for _, target := range source.PresetGlobalTargets(wirePreset.ID) {
+			if target.ID != "" {
+				globals = append(globals, read(&d, uiplacements.ParseKey(target.ID.String())))
+			}
 		}
 		if d.err != nil {
 			return emptyPlanCatalog(), d.err

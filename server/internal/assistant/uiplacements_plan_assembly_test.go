@@ -1,7 +1,6 @@
 package assistant
 
 import (
-	"bytes"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -9,20 +8,23 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
+	"github.com/nwverse/persona/server/internal/assistant/uiplacements/uiplacementscatalog"
+	"github.com/nwverse/persona/server/internal/assistant/uiplacements/uiplacementshttp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
 // TestProductionAssemblyUIPlacementPlanCapabilityMatchesCatalog guards the production Manager assembly:
-//   - Without real ReleasedSource and PlanCatalogSource wired, ui_placements_plan_v1 must not be announced, and both
-//     GET /plan and PATCH apply_plan must return 503 ui_placements_unavailable.
-//   - Whenever ui_placements_plan_v1 is announced in production assembly, both ReleasedSource and PlanCatalogSource
-//     must be non-nil, with non-empty host released buckets and non-empty protected entries consistent with the catalog.
+//   - Production New(...) injects uiplacementscatalog.DefaultReleasedSource() once via Service.uiPlacementsReleased,
+//     satisfying both ReleasedSource and PlanCatalogSource, and announces ui_placements_plan_v1.
+//   - All five hosts have non-empty released buckets consistent with the public catalog, and ProtectedEntries,
+//     VisibilityLockedEntries, LegacyFoldTarget, and PresetGlobalTargets match the catalog.
+//   - When Service.uiPlacementsReleased is nil (not injected), ui_placements_plan_v1 is not announced.
 func TestProductionAssemblyUIPlacementPlanCapabilityMatchesCatalog(t *testing.T) {
 	store := &platformtest.MemStore{}
 	svc, _ := navigationService(t, store)
 
 	// Read the real production public placement state through Service.ServeHTTP.
-	getReq := httptest.NewRequest(http.MethodGet, assistantwire.UIPlacementsPath, nil)
+	getReq := httptest.NewRequest(http.MethodGet, assistantwire.UIPlacementsPath+"?view="+assistantwire.CapabilityUIPlacementsEntryPresentationV1+"&composer_slots=1", nil)
 	getReq.Header.Set(assistantwire.UIPlacementHubHeader, "example-hub")
 	getW := httptest.NewRecorder()
 	svc.ServeHTTP(getW, getReq)
@@ -42,79 +44,62 @@ func TestProductionAssemblyUIPlacementPlanCapabilityMatchesCatalog(t *testing.T)
 	})
 	bh.svc = svc
 	caps := bh.status.Hello().Capabilities
-	announced := slices.Contains(caps, assistantwire.CapabilityUIPlacementsPlanV1)
-	released := svc.uiPlacementsReleasedSource()
-	catalog := svc.uiPlacementsPlanCatalog()
+	if !slices.Contains(caps, assistantwire.CapabilityUIPlacementsPlanV1) {
+		t.Fatalf("production assembly with real catalog must announce %s, got %v", assistantwire.CapabilityUIPlacementsPlanV1, caps)
+	}
+	if svc.uiPlacementsReleased == nil {
+		t.Fatalf("production assembly announced %s with nil uiPlacementsReleased", assistantwire.CapabilityUIPlacementsPlanV1)
+	}
+	planCatalog, ok := svc.uiPlacementsReleased.(uiplacementshttp.PlanCatalogSource)
+	if !ok {
+		t.Fatalf("production uiPlacementsReleased (%T) must implement PlanCatalogSource", svc.uiPlacementsReleased)
+	}
 
-	if announced {
-		if released == nil || catalog == nil {
-			t.Fatalf("production assembly announced %s without both ReleasedSource and PlanCatalogSource", assistantwire.CapabilityUIPlacementsPlanV1)
+	expected := uiplacementscatalog.DefaultReleasedSource()
+	for _, host := range assistantwire.UIPlacementHosts {
+		buckets := svc.uiPlacementsReleased.ReleasedForHost(host)
+		wantBuckets := expected.ReleasedForHost(host)
+		if len(buckets) == 0 {
+			t.Fatalf("production assembly announced %s with empty ReleasedForHost(%q)", assistantwire.CapabilityUIPlacementsPlanV1, host)
 		}
-		knownRegions := make(map[assistantwire.UIPlacementRegionID]bool, len(state.Recommendation.Baseline))
-		for _, bucket := range state.Recommendation.Baseline {
-			knownRegions[bucket.RegionID] = true
+		if len(buckets) != len(wantBuckets) {
+			t.Fatalf("ReleasedForHost(%q) len=%d, want %d", host, len(buckets), len(wantBuckets))
 		}
-		totalReleased := 0
-		for _, host := range assistantwire.UIPlacementHosts {
-			buckets := released.ReleasedForHost(host)
-			totalReleased += len(buckets)
-			for _, bucket := range buckets {
-				if !knownRegions[bucket.RegionID] {
-					t.Fatalf("released bucket region %q for host %q is absent from public recommendation catalog", bucket.RegionID, host)
-				}
+		for i := range buckets {
+			if buckets[i].Scope != wantBuckets[i].Scope || buckets[i].RegionID != wantBuckets[i].RegionID || buckets[i].Mount != wantBuckets[i].Mount {
+				t.Fatalf("ReleasedForHost(%q)[%d] = (%s,%s,%s), want (%s,%s,%s)",
+					host, i, buckets[i].Scope, buckets[i].RegionID, buckets[i].Mount,
+					wantBuckets[i].Scope, wantBuckets[i].RegionID, wantBuckets[i].Mount)
 			}
 		}
-		if totalReleased == 0 {
-			t.Fatalf("production assembly announced %s with empty ReleasedSource", assistantwire.CapabilityUIPlacementsPlanV1)
-		}
-		if len(catalog.ProtectedEntries()) == 0 {
-			t.Fatalf("production assembly announced %s with empty ProtectedEntries", assistantwire.CapabilityUIPlacementsPlanV1)
-		}
-		return
+	}
+	if !slices.Equal(planCatalog.ProtectedEntries(), expected.ProtectedEntries()) {
+		t.Fatalf("ProtectedEntries = %+v, want catalog match %+v", planCatalog.ProtectedEntries(), expected.ProtectedEntries())
+	}
+	if !slices.Equal(planCatalog.VisibilityLockedEntries(), expected.VisibilityLockedEntries()) || len(planCatalog.VisibilityLockedEntries()) == 0 {
+		t.Fatalf("VisibilityLockedEntries = %+v, want non-empty catalog match %+v", planCatalog.VisibilityLockedEntries(), expected.VisibilityLockedEntries())
+	}
+	if planCatalog.LegacyFoldTarget() == nil || *planCatalog.LegacyFoldTarget() != *expected.LegacyFoldTarget() {
+		t.Fatalf("LegacyFoldTarget = %+v, want %+v", planCatalog.LegacyFoldTarget(), expected.LegacyFoldTarget())
+	}
+	if !slices.Equal(planCatalog.PresetGlobalTargets(uiplacementscatalog.CompactFocusPresetID), expected.PresetGlobalTargets(uiplacementscatalog.CompactFocusPresetID)) ||
+		len(planCatalog.PresetGlobalTargets(uiplacementscatalog.CompactFocusPresetID)) == 0 {
+		t.Fatalf("PresetGlobalTargets(compact_focus) = %+v, want non-empty catalog match", planCatalog.PresetGlobalTargets(uiplacementscatalog.CompactFocusPresetID))
 	}
 
-	if catalog != nil {
-		t.Fatalf("production assembly wired a PlanCatalogSource without announcing %s", assistantwire.CapabilityUIPlacementsPlanV1)
-	}
-
-	// While unannounced, both GET /plan and PATCH apply_plan must return 503 ui_placements_unavailable.
-	planReq := httptest.NewRequest(http.MethodGet, assistantwire.UIPlacementsPlanPath+"?scope=web:regular&source=recommendation", nil)
+	// GET /plan works end-to-end through production Service.ServeHTTP.
+	planReq := httptest.NewRequest(http.MethodGet,
+		assistantwire.UIPlacementsPlanPath+"?scope=web:regular&source=recommendation&view="+assistantwire.CapabilityUIPlacementsEntryPresentationV1+"&composer_slots=1", nil)
 	planReq.Header.Set(assistantwire.UIPlacementHubHeader, "example-hub")
 	planW := httptest.NewRecorder()
 	svc.ServeHTTP(planW, planReq)
-	if planW.Code != http.StatusServiceUnavailable {
-		t.Fatalf("GET /plan without catalog: status=%d, want 503 (body=%s)", planW.Code, planW.Body.String())
-	}
-	var errBody struct {
-		Code string `json:"code"`
-	}
-	if err := json.Unmarshal(planW.Body.Bytes(), &errBody); err != nil || errBody.Code != assistantwire.CodeUIPlacementsUnavailable {
-		t.Fatalf("GET /plan body=%s, want code %q", planW.Body.String(), assistantwire.CodeUIPlacementsUnavailable)
+	if planW.Code != http.StatusOK {
+		t.Fatalf("production GET /plan: status=%d body=%s", planW.Code, planW.Body.String())
 	}
 
-	patchBytes, err := json.Marshal(assistantwire.UIPlacementPatch{
-		Owner:    state.Layout.Owner,
-		Revision: state.Layout.Revision,
-		Operations: []assistantwire.UIPlacementOp{{
-			Op:         assistantwire.UIPlacementOpApplyPlan,
-			Revision:   state.Layout.Revision,
-			PlanDigest: "digest-1",
-			Scope:      "web:regular",
-			Source:     &assistantwire.UIPlacementPlanSource{Kind: assistantwire.UIPlacementPlanSourceKindRecommendation},
-			Selected:   []string{"core/conversation.header:core/conversation.tasks:visibility"},
-		}},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	patchReq := httptest.NewRequest(http.MethodPatch, assistantwire.UIPlacementsPath, bytes.NewReader(patchBytes))
-	patchReq.Header.Set(assistantwire.UIPlacementHubHeader, "example-hub")
-	patchW := httptest.NewRecorder()
-	svc.ServeHTTP(patchW, patchReq)
-	if patchW.Code != http.StatusServiceUnavailable {
-		t.Fatalf("PATCH apply_plan without catalog: status=%d, want 503 (body=%s)", patchW.Code, patchW.Body.String())
-	}
-	if err := json.Unmarshal(patchW.Body.Bytes(), &errBody); err != nil || errBody.Code != assistantwire.CodeUIPlacementsUnavailable {
-		t.Fatalf("PATCH apply_plan body=%s, want code %q", patchW.Body.String(), assistantwire.CodeUIPlacementsUnavailable)
+	// Without uiPlacementsReleased injected, BusHub must not announce ui_placements_plan_v1.
+	svc.uiPlacementsReleased = nil
+	if slices.Contains(bh.status.Hello().Capabilities, assistantwire.CapabilityUIPlacementsPlanV1) {
+		t.Fatalf("BusHub announced %s when uiPlacementsReleased was nil", assistantwire.CapabilityUIPlacementsPlanV1)
 	}
 }

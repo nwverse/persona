@@ -52,19 +52,18 @@ func TestValidUIPlacementResolvedQuery(t *testing.T) {
 
 func TestUIPlacementCapabilitiesIncludesNegotiatedExtrasOnlyWhenPresent(t *testing.T) {
 	all := []string{
-		CapabilityUIPlacementsEntryPresentationV1, CapabilityUIPlacementsTimelineV1, CapabilityUIPlacementsComposerSlotsV1, CapabilityUIPlacementsResolvedV1,
+		CapabilityUIPlacementsEntryPresentationV1, CapabilityUIPlacementsTimelineV1, CapabilityUIPlacementsComposerSlotsV1, CapabilityUIPlacementsResolvedV1, CapabilityUIPlacementsPlanV1,
 	}
-	if got := UIPlacementCapabilities(all); len(got) != 5 {
+	if got := UIPlacementCapabilities(all); len(got) != 6 {
 		t.Fatalf("capabilities = %v", got)
 	}
 	if got := UIPlacementCapabilities(nil); len(got) != 1 || got[0] != CapabilityUIPlacementsV1 {
 		t.Fatalf("base capabilities = %v", got)
 	}
 	// Unimplemented convergence capabilities are never advertised yet.
-	future := append(slices.Clone(all),
-		CapabilityUIPlacementsPlanV1, CapabilityUIPlacementsTimelineV2)
+	future := append(slices.Clone(all), CapabilityUIPlacementsTimelineV2)
 	got := UIPlacementCapabilities(future)
-	for _, unreleased := range []string{CapabilityUIPlacementsPlanV1, CapabilityUIPlacementsTimelineV2} {
+	for _, unreleased := range []string{CapabilityUIPlacementsTimelineV2} {
 		if slices.Contains(got, unreleased) {
 			t.Fatalf("unimplemented capability %q advertised in %v", unreleased, got)
 		}

@@ -20,14 +20,25 @@ import (
 // provided by catalog task C. Frozen released defaults are supplied through WithReleasedCatalog.
 type PlanCatalogSource = uiplacementsadapt.UIPlacementPlanCatalog
 
-// WithPlanCatalogSource supplies a real plan catalog source. Both WithReleasedCatalog and WithPlanCatalogSource must
-// be wired for planning reads and apply_plan; otherwise they fail closed with 503 ui_placements_unavailable.
+// WithPlanCatalogSource optionally supplies a separate plan catalog source when the injected ReleasedSource
+// does not itself implement PlanCatalogSource. Production assembly injects uiplacementscatalog.DefaultReleasedSource()
+// once via WithReleasedCatalog, which satisfies both ReleasedSource and PlanCatalogSource.
 func WithPlanCatalogSource(source PlanCatalogSource) RouteOption {
 	return func(h *handler) { h.planCatalog = source }
 }
 
+func (h handler) resolvedPlanCatalog() PlanCatalogSource {
+	if h.planCatalog != nil {
+		return h.planCatalog
+	}
+	if source, ok := h.released.(PlanCatalogSource); ok {
+		return source
+	}
+	return nil
+}
+
 func (h handler) planReady() bool {
-	return h.released != nil && h.planCatalog != nil
+	return h.released != nil && h.resolvedPlanCatalog() != nil
 }
 
 func (h handler) servePlan(w http.ResponseWriter, r *http.Request) {
@@ -77,7 +88,7 @@ func (h handler) servePlan(w http.ResponseWriter, r *http.Request) {
 		}
 		record.TimelineFold = &folded
 	}
-	plan, rej, err := uiplacementsadapt.Plan(record, view.recommendation, h.released, h.planCatalog, scope, source)
+	plan, rej, err := uiplacementsadapt.Plan(record, view.recommendation, h.released, h.resolvedPlanCatalog(), scope, source)
 	if err != nil {
 		unavailable(w)
 		return
@@ -230,7 +241,7 @@ func (h handler) patchApplyPlan(w http.ResponseWriter, r *http.Request, st Store
 			beforeRaw = append(json.RawMessage(nil), current...)
 			record := view.record(current)
 			record.TimelineFold = legacyFold
-			update, applyErr := uiplacementsadapt.ApplyPlan(record, view.recommendation, h.released, h.planCatalog, req, newRevision())
+			update, applyErr := uiplacementsadapt.ApplyPlan(record, view.recommendation, h.released, h.resolvedPlanCatalog(), req, newRevision())
 			if applyErr != nil {
 				return nil, applyErr
 			}
@@ -304,7 +315,7 @@ func (h handler) patchApplyPlanChecked(w http.ResponseWriter, ctx context.Contex
 
 		record := view.record(beforeRaw)
 		record.TimelineFold = legacyFold
-		update, err := uiplacementsadapt.ApplyPlan(record, view.recommendation, h.released, h.planCatalog, req, newRevision())
+		update, err := uiplacementsadapt.ApplyPlan(record, view.recommendation, h.released, h.resolvedPlanCatalog(), req, newRevision())
 		if err != nil {
 			unavailable(w)
 			return

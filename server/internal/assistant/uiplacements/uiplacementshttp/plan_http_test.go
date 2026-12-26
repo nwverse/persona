@@ -8,72 +8,18 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
+	"github.com/nwverse/persona/server/internal/assistant/uiplacements/uiplacementscatalog"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
-type testReleasedCatalogSource struct {
-	byHost map[assistantwire.UIPlacementHost][]assistantwire.UIPlacementResolvedBucket
-}
+// releasedOnlySource implements only ReleasedSource (not PlanCatalogSource) to test fail-closed partial wiring.
+type releasedOnlySource struct{}
 
-func newTestReleasedCatalogSource() testReleasedCatalogSource {
-	return testReleasedCatalogSource{
-		byHost: map[assistantwire.UIPlacementHost][]assistantwire.UIPlacementResolvedBucket{
-			assistantwire.UIPlacementHostWeb: {
-				{
-					Scope:     "web:regular",
-					RegionID:  ConversationHeader,
-					CountRule: assistantwire.UIPlacementCountRuleOverflow,
-					Limit:     new(4),
-					Entries: []assistantwire.UIPlacementResolvedEntry{
-						{ID: ConversationTasks, Visibility: pinned, Source: assistantwire.UIPlacementResolvedSourceReleased},
-					},
-				},
-			},
-		},
-	}
-}
-
-func (s testReleasedCatalogSource) ReleasedForHost(host assistantwire.UIPlacementHost) []assistantwire.UIPlacementResolvedBucket {
-	return s.byHost[host]
-}
-
-type testPlanCatalogSource struct{}
-
-func newTestPlanCatalogSource() testPlanCatalogSource {
-	return testPlanCatalogSource{}
-}
-
-func (testPlanCatalogSource) PresetGlobalEntries(id assistantwire.UIPlacementPresetID) []assistantwire.UIPlacementID {
-	if id == CompactFocusPresetID {
-		return []assistantwire.UIPlacementID{messageBackgroundActivity}
-	}
-	return nil
-}
-
-func (testPlanCatalogSource) ProtectedEntries() []assistantwire.UIPlacementTarget {
-	return []assistantwire.UIPlacementTarget{{
-		Scope:    "global",
-		RegionID: ConversationHeader,
-		ID:       "protected/header.more",
-	}}
-}
-
-func (testPlanCatalogSource) VisibilityLockedEntries() []assistantwire.UIPlacementTarget {
-	return []assistantwire.UIPlacementTarget{{
-		Scope:    "global",
-		RegionID: messageProcessBlocks,
-		ID:       "core/message.answer-body",
-	}}
-}
-
-func (testPlanCatalogSource) LegacyFoldTarget() *assistantwire.UIPlacementTarget {
-	return &assistantwire.UIPlacementTarget{
-		Scope:    "global",
-		RegionID: messageProcessBlocks,
-		ID:       messageBackgroundActivity,
-	}
+func (releasedOnlySource) ReleasedForHost(host assistantwire.UIPlacementHost) []assistantwire.UIPlacementResolvedBucket {
+	return uiplacementscatalog.ReleasedForHost(host)
 }
 
 func TestPlanUnavailableWithoutCatalogSource(t *testing.T) {
@@ -127,8 +73,8 @@ func TestPlanUnavailableWithoutCatalogSource(t *testing.T) {
 		name string
 		opt  RouteOption
 	}{
-		{name: "released-only", opt: WithReleasedCatalog(newTestReleasedCatalogSource())},
-		{name: "plan-only", opt: WithPlanCatalogSource(newTestPlanCatalogSource())},
+		{name: "released-only", opt: WithReleasedCatalog(releasedOnlySource{})},
+		{name: "plan-only", opt: WithPlanCatalogSource(uiplacementscatalog.DefaultReleasedSource())},
 	} {
 		partialMux := http.NewServeMux()
 		Routes(muxBinder(partialMux), "carrier", func() Store { return store }, func(context.Context, assistantwire.UIPlacementInvalidation) {
@@ -157,7 +103,7 @@ func TestPlanFailsClosedOnBackgroundFoldReadError(t *testing.T) {
 	)
 	mux := http.NewServeMux()
 	Routes(muxBinder(mux), "carrier", func() Store { return store }, func(context.Context, assistantwire.UIPlacementInvalidation) {},
-		UpgradeBaseline, WithReleasedCatalog(newTestReleasedCatalogSource()), WithPlanCatalogSource(newTestPlanCatalogSource()), WithBackgroundActivityBridge(bridge))
+		UpgradeBaseline, WithReleasedCatalog(uiplacementscatalog.DefaultReleasedSource()), WithBackgroundActivityBridge(bridge))
 
 	// GET /plan must fail closed with 503 rather than computing a plan missing the legacy fold input.
 	planResp := uiPlacementRequest(mux, http.MethodGet,
@@ -198,7 +144,7 @@ func TestPlanGetAndApplyPlanRecommendationFullCatalogCapacity(t *testing.T) {
 	mux := http.NewServeMux()
 	Routes(muxBinder(mux), "carrier", func() Store { return store }, func(_ context.Context, ev assistantwire.UIPlacementInvalidation) {
 		events = append(events, ev)
-	}, UpgradeBaseline, WithReleasedCatalog(newTestReleasedCatalogSource()), WithPlanCatalogSource(newTestPlanCatalogSource()))
+	}, UpgradeBaseline, WithReleasedCatalog(uiplacementscatalog.DefaultReleasedSource()))
 
 	query := "?scope=web:regular&source=recommendation&view=" + assistantwire.CapabilityUIPlacementsEntryPresentationV1 + "&composer_slots=1"
 	planResp := uiPlacementRequest(mux, http.MethodGet, assistantwire.UIPlacementsPlanPath+query, "home-hub", "full", nil)
@@ -296,7 +242,7 @@ func TestPlanCompactFocusWithBackgroundBridgeAndOutOfBandConflict(t *testing.T) 
 	mux := http.NewServeMux()
 	Routes(muxBinder(mux), "carrier", func() Store { return store }, func(_ context.Context, ev assistantwire.UIPlacementInvalidation) {
 		events = append(events, ev)
-	}, nil, WithReleasedCatalog(newTestReleasedCatalogSource()), WithPlanCatalogSource(newTestPlanCatalogSource()), WithBackgroundActivityBridge(bridge))
+	}, nil, WithReleasedCatalog(uiplacementscatalog.DefaultReleasedSource()), WithBackgroundActivityBridge(bridge))
 
 	planURL := assistantwire.UIPlacementsPlanPath + "?scope=web:regular&source=preset&preset=compact_focus"
 	planResp := uiPlacementRequest(mux, http.MethodGet, planURL, "home-hub", "full", nil)
@@ -394,7 +340,7 @@ func TestPlanHTTPNegotiatedViewIsolationAndRejections(t *testing.T) {
 	store := &platformtest.MemStore{}
 	mux := http.NewServeMux()
 	Routes(muxBinder(mux), "carrier", func() Store { return store }, func(context.Context, assistantwire.UIPlacementInvalidation) {},
-		UpgradeBaseline, WithReleasedCatalog(newTestReleasedCatalogSource()), WithPlanCatalogSource(newTestPlanCatalogSource()))
+		UpgradeBaseline, WithReleasedCatalog(uiplacementscatalog.DefaultReleasedSource()))
 
 	// Answer-only role is forbidden.
 	forbidden := uiPlacementRequest(mux, http.MethodGet, assistantwire.UIPlacementsPlanPath+"?scope=web:regular&source=recommendation", "home-hub", "answer-only", nil)
@@ -548,7 +494,7 @@ func TestPlanHTTPCompactFocusPostTakeoverTimelineChangesAndUndo(t *testing.T) {
 	mux := http.NewServeMux()
 	Routes(muxBinder(mux), "carrier", func() Store { return store }, func(_ context.Context, ev assistantwire.UIPlacementInvalidation) {
 		events = append(events, ev)
-	}, UpgradeBaseline, WithReleasedCatalog(newTestReleasedCatalogSource()), WithPlanCatalogSource(newTestPlanCatalogSource()), WithBackgroundActivityBridge(bridge))
+	}, UpgradeBaseline, WithReleasedCatalog(uiplacementscatalog.DefaultReleasedSource()), WithBackgroundActivityBridge(bridge))
 
 	// Initialize public row, then adopt timeline via stored layout update with global override setting
 	// supervision and patrol_followup to outside (while other legacy fold classes default to inside).
@@ -664,4 +610,370 @@ func TestPlanHTTPCompactFocusPostTakeoverTimelineChangesAndUndo(t *testing.T) {
 	if !foundSupervisionAgain {
 		t.Fatalf("undo_grouped_adoption must restore pre-plan timeline override for supervision, got %+v", revertedPlan.TimelineChanges)
 	}
+}
+
+func TestPlanEndToEndRealCatalogAllHostsAndPresets(t *testing.T) {
+	catalog := uiplacementscatalog.DefaultReleasedSource()
+	protectedSet := make(map[string]bool)
+	for _, target := range catalog.ProtectedEntries() {
+		protectedSet[string(target.RegionID)+":"+string(target.ID)] = true
+	}
+	lockedSet := make(map[string]bool)
+	for _, target := range catalog.VisibilityLockedEntries() {
+		lockedSet[string(target.RegionID)+":"+string(target.ID)] = true
+	}
+
+	hostScopes := []struct {
+		host   assistantwire.UIPlacementHost
+		scopes []assistantwire.UIPlacementScope
+	}{
+		{host: assistantwire.UIPlacementHostWeb, scopes: []assistantwire.UIPlacementScope{"web:compact", "web:regular"}},
+		{host: assistantwire.UIPlacementHostIos, scopes: []assistantwire.UIPlacementScope{"ios:compact", "ios:regular"}},
+		{host: assistantwire.UIPlacementHostMacos, scopes: []assistantwire.UIPlacementScope{"macos:regular"}},
+		{host: assistantwire.UIPlacementHostAndroid, scopes: []assistantwire.UIPlacementScope{"android:compact", "android:regular"}},
+		{host: assistantwire.UIPlacementHostHarmony, scopes: []assistantwire.UIPlacementScope{"harmony:compact", "harmony:regular"}},
+	}
+
+	emptyBaseline := func() []assistantwire.UIPlacementBucket { return nil }
+	viewQuery := "&view=" + assistantwire.CapabilityUIPlacementsEntryPresentationV1 + "&composer_slots=1"
+	patchQuery := "?view=" + assistantwire.CapabilityUIPlacementsEntryPresentationV1 + "&composer_slots=1"
+
+	var maxPlanBytes, maxReqBytes, maxStoredBytes int
+	var maxPlanScope string
+	var maxPlanDur, maxApplyDur time.Duration
+
+	// 1. All 5 hosts x recommendation + every curated preset on a fresh unadopted layout:
+	//    - Current values equal released values (and match ?resolved=<host>).
+	//    - Protected entries never appear; visibility-locked entries never get visibility changes.
+	//    - Full apply converges to an empty plan and stays under 64 KiB request / 256 KiB stored record.
+	for _, hs := range hostScopes {
+		for _, scope := range hs.scopes {
+			t.Run("recommendation/"+string(scope), func(t *testing.T) {
+				store := &platformtest.MemStore{}
+				mux := http.NewServeMux()
+				Routes(muxBinder(mux), "carrier", func() Store { return store }, func(context.Context, assistantwire.UIPlacementInvalidation) {},
+					emptyBaseline, WithReleasedCatalog(catalog))
+
+				// Read server-resolved effective buckets for this host on the fresh layout.
+				resolvedResp := uiPlacementRequest(mux, http.MethodGet,
+					assistantwire.UIPlacementsPath+patchQuery+"&resolved="+string(hs.host), "home-hub", "full", nil)
+				state := response[assistantwire.UIPlacementState](t, resolvedResp, http.StatusOK)
+
+				// Build canonical released lookup matching defaultReleasedRegion (unmounted, else desktop/first mount).
+				canonicalResolved := make(map[assistantwire.UIPlacementRegionID]assistantwire.UIPlacementResolvedBucket)
+				for _, b := range state.Resolved {
+					if b.Scope != scope {
+						continue
+					}
+					if b.Mount == "" {
+						canonicalResolved[b.RegionID] = b
+						continue
+					}
+					prev, exists := canonicalResolved[b.RegionID]
+					if !exists || (prev.Mount != "" && b.Mount == "desktop") {
+						canonicalResolved[b.RegionID] = b
+					}
+				}
+
+				planURL := assistantwire.UIPlacementsPlanPath + "?scope=" + string(scope) + "&source=recommendation" + viewQuery
+				startPlan := time.Now()
+				planResp := uiPlacementRequest(mux, http.MethodGet, planURL, "home-hub", "full", nil)
+				planDur := time.Since(startPlan)
+				plan := response[assistantwire.UIPlacementPlan](t, planResp, http.StatusOK)
+				if planResp.Body.Len() > maxPlanBytes {
+					maxPlanBytes = planResp.Body.Len()
+					maxPlanScope = "recommendation/" + string(scope)
+				}
+				if planDur > maxPlanDur {
+					maxPlanDur = planDur
+				}
+				if plan.PlanDigest == "" {
+					t.Fatalf("empty plan_digest for %s", scope)
+				}
+
+				selected := make([]string, 0, len(plan.Changes)+len(plan.TimelineChanges))
+				seenKeys := make(map[string]bool, len(plan.Changes)+len(plan.TimelineChanges))
+				for _, ch := range plan.Changes {
+					if seenKeys[ch.Key] {
+						t.Fatalf("duplicate plan key %q in %s", ch.Key, scope)
+					}
+					seenKeys[ch.Key] = true
+					selected = append(selected, ch.Key)
+
+					// Protected and visibility-locked guards.
+					if ch.ID != "" {
+						pair := string(ch.RegionID) + ":" + string(ch.ID)
+						if protectedSet[pair] {
+							t.Fatalf("protected entry %s appeared in recommendation plan for %s: %+v", pair, scope, ch)
+						}
+						if lockedSet[pair] && ch.Leaf == assistantwire.UIPlacementLeafVisibility {
+							t.Fatalf("visibility-locked entry %s received visibility change for %s: %+v", pair, scope, ch)
+						}
+					}
+
+					// On a fresh unadopted layout, every change's current value must match the released/resolved value.
+					if resBucket, ok := canonicalResolved[ch.RegionID]; ok {
+						switch ch.Leaf {
+						case assistantwire.UIPlacementLeafLimit:
+							if resBucket.Limit == nil && ch.Current != nil && ch.Current.Limit != nil {
+								t.Fatalf("%s %s limit current = %v, want nil (released has no limit)", scope, ch.RegionID, *ch.Current.Limit)
+							}
+							if resBucket.Limit != nil && (ch.Current == nil || ch.Current.Limit == nil || *ch.Current.Limit != *resBucket.Limit) {
+								t.Fatalf("%s %s limit current = %+v, want released %d", scope, ch.RegionID, ch.Current, *resBucket.Limit)
+							}
+						case assistantwire.UIPlacementLeafVariant:
+							if resBucket.Variant == "" && ch.Current != nil && ch.Current.Variant != "" {
+								t.Fatalf("%s %s variant current = %q, want empty", scope, ch.RegionID, ch.Current.Variant)
+							}
+							if resBucket.Variant != "" && (ch.Current == nil || ch.Current.Variant != resBucket.Variant) {
+								t.Fatalf("%s %s variant current = %+v, want released %q", scope, ch.RegionID, ch.Current, resBucket.Variant)
+							}
+						case assistantwire.UIPlacementLeafBinding, assistantwire.UIPlacementLeafVisibility, assistantwire.UIPlacementLeafSlot, assistantwire.UIPlacementLeafEntryVariant:
+							for _, re := range resBucket.Entries {
+								if re.ID != ch.ID {
+									continue
+								}
+								if re.Source != assistantwire.UIPlacementResolvedSourceReleased {
+									t.Fatalf("%s %s:%s source=%q, want released on fresh layout", scope, ch.RegionID, ch.ID, re.Source)
+								}
+								if ch.Leaf == assistantwire.UIPlacementLeafVisibility && (ch.Current == nil || ch.Current.Visibility != re.Visibility) {
+									t.Fatalf("%s %s:%s current visibility = %+v, want released %q", scope, ch.RegionID, ch.ID, ch.Current, re.Visibility)
+								}
+								if ch.Leaf == assistantwire.UIPlacementLeafBinding {
+									if ch.Current == nil || ch.Current.Visibility != re.Visibility || ch.Current.Slot != re.Slot || ch.Current.EntryVariant != re.Variant {
+										t.Fatalf("%s %s:%s binding current = %+v, want released (%q,%q,%q)", scope, ch.RegionID, ch.ID, ch.Current, re.Visibility, re.Slot, re.Variant)
+									}
+								}
+							}
+						}
+					}
+				}
+				for _, tc := range plan.TimelineChanges {
+					if seenKeys[tc.Key] {
+						t.Fatalf("duplicate timeline key %q in %s", tc.Key, scope)
+					}
+					seenKeys[tc.Key] = true
+					selected = append(selected, tc.Key)
+				}
+
+				if len(selected) == 0 {
+					return
+				}
+				body, err := json.Marshal(assistantwire.UIPlacementPatch{
+					Owner:    plan.Owner,
+					Revision: plan.Revision,
+					Operations: []assistantwire.UIPlacementOp{{
+						Op:         assistantwire.UIPlacementOpApplyPlan,
+						Revision:   plan.Revision,
+						PlanDigest: plan.PlanDigest,
+						Scope:      plan.Scope,
+						Source:     &plan.Source,
+						Selected:   selected,
+					}},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(body) >= assistantwire.UIPlacementBodyMax {
+					t.Fatalf("%s recommendation apply_plan body = %d bytes, exceeds 64 KiB cap", scope, len(body))
+				}
+				if len(body) > maxReqBytes {
+					maxReqBytes = len(body)
+				}
+				startApply := time.Now()
+				applyResp := uiPlacementRequest(mux, http.MethodPatch, assistantwire.UIPlacementsPath+patchQuery, "home-hub", "full", body)
+				applyDur := time.Since(startApply)
+				_ = response[assistantwire.UIPlacementReceipt](t, applyResp, http.StatusOK)
+				if applyDur > maxApplyDur {
+					maxApplyDur = applyDur
+				}
+
+				var stored json.RawMessage
+				if found, err := store.Setting(context.Background(), settingKey(plan.Owner), &stored); err != nil || !found {
+					t.Fatalf("read stored row: found=%v err=%v", found, err)
+				}
+				if len(stored) >= maxRecordBytes {
+					t.Fatalf("%s stored record with protected_undo = %d bytes, exceeds 256 KiB cap", scope, len(stored))
+				}
+				if len(stored) > maxStoredBytes {
+					maxStoredBytes = len(stored)
+				}
+
+				// Re-planning immediately after full apply must return an empty plan.
+				afterPlan := response[assistantwire.UIPlacementPlan](t, uiPlacementRequest(mux, http.MethodGet, planURL, "home-hub", "full", nil), http.StatusOK)
+				if len(afterPlan.Changes) != 0 || len(afterPlan.TimelineChanges) != 0 {
+					t.Fatalf("%s recommendation plan not empty after full apply: changes=%+v timeline=%+v", scope, afterPlan.Changes, afterPlan.TimelineChanges)
+				}
+			})
+
+			for _, preset := range uiplacementscatalog.PublicPresets() {
+				t.Run("preset/"+string(preset.ID)+"/"+string(scope), func(t *testing.T) {
+					store := &platformtest.MemStore{}
+					folded := false
+					bridge := NewBackgroundActivityBridge(
+						func(context.Context) (bool, error) { return folded, nil },
+						func(_ context.Context, next bool) error { folded = next; return nil },
+					)
+					mux := http.NewServeMux()
+					Routes(muxBinder(mux), "carrier", func() Store { return store }, func(context.Context, assistantwire.UIPlacementInvalidation) {},
+						emptyBaseline, WithReleasedCatalog(catalog), WithBackgroundActivityBridge(bridge))
+
+					planURL := assistantwire.UIPlacementsPlanPath + "?scope=" + string(scope) + "&source=preset&preset=" + string(preset.ID) + viewQuery
+					startPlan := time.Now()
+					planResp := uiPlacementRequest(mux, http.MethodGet, planURL, "home-hub", "full", nil)
+					planDur := time.Since(startPlan)
+					plan := response[assistantwire.UIPlacementPlan](t, planResp, http.StatusOK)
+					if planResp.Body.Len() > maxPlanBytes {
+						maxPlanBytes = planResp.Body.Len()
+						maxPlanScope = "preset/" + string(preset.ID) + "/" + string(scope)
+					}
+					if planDur > maxPlanDur {
+						maxPlanDur = planDur
+					}
+					if plan.PlanDigest == "" {
+						t.Fatalf("empty plan_digest for preset %s on %s", preset.ID, scope)
+					}
+					selected := make([]string, 0, len(plan.Changes)+len(plan.TimelineChanges))
+					for _, ch := range plan.Changes {
+						if ch.ID != "" {
+							pair := string(ch.RegionID) + ":" + string(ch.ID)
+							if protectedSet[pair] {
+								t.Fatalf("protected entry %s appeared in preset %s for %s", pair, preset.ID, scope)
+							}
+							if lockedSet[pair] && ch.Leaf == assistantwire.UIPlacementLeafVisibility {
+								t.Fatalf("visibility-locked entry %s received visibility change in preset %s for %s", pair, preset.ID, scope)
+							}
+						}
+						selected = append(selected, ch.Key)
+					}
+					for _, tc := range plan.TimelineChanges {
+						selected = append(selected, tc.Key)
+					}
+					if len(selected) == 0 {
+						return
+					}
+
+					body, err := json.Marshal(assistantwire.UIPlacementPatch{
+						Owner:    plan.Owner,
+						Revision: plan.Revision,
+						Operations: []assistantwire.UIPlacementOp{{
+							Op:         assistantwire.UIPlacementOpApplyPlan,
+							Revision:   plan.Revision,
+							PlanDigest: plan.PlanDigest,
+							Scope:      plan.Scope,
+							Source:     &plan.Source,
+							Selected:   selected,
+						}},
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
+					if len(body) >= assistantwire.UIPlacementBodyMax {
+						t.Fatalf("preset %s on %s apply_plan body = %d bytes, exceeds 64 KiB cap", preset.ID, scope, len(body))
+					}
+					if len(body) > maxReqBytes {
+						maxReqBytes = len(body)
+					}
+					startApply := time.Now()
+					applyResp := uiPlacementRequest(mux, http.MethodPatch, assistantwire.UIPlacementsPath+patchQuery, "home-hub", "full", body)
+					applyDur := time.Since(startApply)
+					_ = response[assistantwire.UIPlacementReceipt](t, applyResp, http.StatusOK)
+					if applyDur > maxApplyDur {
+						maxApplyDur = applyDur
+					}
+
+					var stored json.RawMessage
+					if found, err := store.Setting(context.Background(), settingKey(plan.Owner), &stored); err != nil || !found {
+						t.Fatalf("read stored row: found=%v err=%v", found, err)
+					}
+					if len(stored) >= maxRecordBytes {
+						t.Fatalf("preset %s on %s stored record = %d bytes, exceeds 256 KiB cap", preset.ID, scope, len(stored))
+					}
+					if len(stored) > maxStoredBytes {
+						maxStoredBytes = len(stored)
+					}
+
+					afterPlan := response[assistantwire.UIPlacementPlan](t, uiPlacementRequest(mux, http.MethodGet, planURL, "home-hub", "full", nil), http.StatusOK)
+					if len(afterPlan.Changes) != 0 || len(afterPlan.TimelineChanges) != 0 {
+						t.Fatalf("preset %s on %s plan not empty after full apply: changes=%+v timeline=%+v", preset.ID, scope, afterPlan.Changes, afterPlan.TimelineChanges)
+					}
+				})
+			}
+		}
+	}
+
+	// 2. Unbound legacy override on real catalog: marked state="dormant" (default-unchecked) while current matches released.
+	t.Run("dormant_unbound_override", func(t *testing.T) {
+		store := &platformtest.MemStore{}
+		mux := http.NewServeMux()
+		Routes(muxBinder(mux), "carrier", func() Store { return store }, func(context.Context, assistantwire.UIPlacementInvalidation) {},
+			emptyBaseline, WithReleasedCatalog(catalog))
+
+		initState := response[assistantwire.UIPlacementState](t, uiPlacementRequest(mux, http.MethodGet, assistantwire.UIPlacementsPath+patchQuery+"&resolved=web", "home-hub", "full", nil), http.StatusOK)
+		key := settingKey(initState.Layout.Owner)
+		var raw map[string]any
+		var rawBytes json.RawMessage
+		if found, err := store.Setting(context.Background(), key, &rawBytes); err != nil || !found {
+			t.Fatalf("read row: found=%v err=%v", found, err)
+		}
+		if err := json.Unmarshal(rawBytes, &raw); err != nil {
+			t.Fatal(err)
+		}
+		// Seed a dormant override on an unadopted entry (core/conversation.tasks has no baseline binding yet).
+		raw["overrides"] = []any{
+			map[string]any{
+				"scope":     "web:regular",
+				"region_id": string(ConversationHeader),
+				"entries": []any{
+					map[string]any{"id": string(ConversationTasks), "visibility": string(hidden)},
+				},
+			},
+		}
+		seeded, err := json.Marshal(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.UpdateSetting(context.Background(), key, func(json.RawMessage) (json.RawMessage, error) {
+			return seeded, nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Verify ?resolved=web still reports released (pinned) despite the unbound dormant override.
+		resolvedState := response[assistantwire.UIPlacementState](t, uiPlacementRequest(mux, http.MethodGet, assistantwire.UIPlacementsPath+patchQuery+"&resolved=web", "home-hub", "full", nil), http.StatusOK)
+		var resolvedVis assistantwire.UIPlacementVisibility
+		for _, b := range resolvedState.Resolved {
+			if b.Scope == "web:regular" && b.RegionID == ConversationHeader {
+				for _, e := range b.Entries {
+					if e.ID == ConversationTasks {
+						resolvedVis = e.Visibility
+					}
+				}
+			}
+		}
+		if resolvedVis == "" || resolvedVis == hidden {
+			t.Fatalf("unbound override must remain inactive in ?resolved=web, got %q", resolvedVis)
+		}
+
+		plan := response[assistantwire.UIPlacementPlan](t, uiPlacementRequest(mux, http.MethodGet,
+			assistantwire.UIPlacementsPlanPath+"?scope=web:regular&source=recommendation"+viewQuery, "home-hub", "full", nil), http.StatusOK)
+		foundDormant := false
+		for _, ch := range plan.Changes {
+			if ch.RegionID == ConversationHeader && ch.ID == ConversationTasks {
+				foundDormant = true
+				if ch.State != assistantwire.UIPlacementPlanChangeStateDormant {
+					t.Fatalf("unbound override state = %q, want dormant", ch.State)
+				}
+				if ch.Current == nil || ch.Current.Visibility != resolvedVis {
+					t.Fatalf("dormant change current = %+v, want released/resolved %q", ch.Current, resolvedVis)
+				}
+			}
+		}
+		if !foundDormant {
+			t.Fatalf("expected dormant change for unbound override on %s:%s", ConversationHeader, ConversationTasks)
+		}
+	})
+
+	t.Logf("real-catalog metrics: max_plan_response=%d bytes (%s), max_apply_request=%d bytes (cap %d), max_stored_record=%d bytes (cap %d), max_plan_dur=%s, max_apply_dur=%s",
+		maxPlanBytes, maxPlanScope, maxReqBytes, assistantwire.UIPlacementBodyMax, maxStoredBytes, maxRecordBytes, maxPlanDur, maxApplyDur)
 }

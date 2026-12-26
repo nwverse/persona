@@ -38,7 +38,7 @@ const (
 	UIPlacementResolvedQuery         = "resolved"
 
 	// CapabilityUIPlacementsPlanV1 advertises stateless server diff plans (GET /api/v1/navigation/placements/plan)
-	// and the batch-exclusive apply_plan PATCH operation. Defined in the wire contract ahead of server activation.
+	// and the batch-exclusive apply_plan PATCH operation. Published only by the public layout owner when its catalog is wired.
 	CapabilityUIPlacementsPlanV1 = "ui_placements_plan_v1"
 	UIPlacementsPlanPath         = "/api/v1/navigation/placements/plan"
 	RouteUIPlacementsPlanGet     = "GET " + UIPlacementsPlanPath
@@ -59,7 +59,7 @@ const (
 // UIPlacementCapabilities returns the public capability list supported by a live Manager connection.
 func UIPlacementCapabilities(present []string) []string {
 	capabilities := []string{CapabilityUIPlacementsV1}
-	for _, capability := range []string{CapabilityUIPlacementsEntryPresentationV1, CapabilityUIPlacementsTimelineV1, CapabilityUIPlacementsComposerSlotsV1, CapabilityUIPlacementsResolvedV1, CapabilityUIPlacementsUsageV1} {
+	for _, capability := range []string{CapabilityUIPlacementsEntryPresentationV1, CapabilityUIPlacementsTimelineV1, CapabilityUIPlacementsComposerSlotsV1, CapabilityUIPlacementsResolvedV1, CapabilityUIPlacementsPlanV1, CapabilityUIPlacementsUsageV1} {
 		if slices.Contains(present, capability) {
 			capabilities = append(capabilities, capability)
 		}

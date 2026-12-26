@@ -29,6 +29,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projecttodo"
+	"github.com/nwverse/persona/server/internal/assistant/uiplacements/uiplacementshttp"
 	placementusage "github.com/nwverse/persona/server/internal/assistant/uiplacements/usage"
 	"github.com/nwverse/persona/server/internal/assistant/urgentcall"
 	"github.com/nwverse/persona/server/internal/assistant/views"
@@ -322,6 +323,9 @@ func NewBusHub(o BusOptions) *BusHub {
 			caps = append(caps, assistantwire.CapabilityUIPlacementsV1, assistantwire.CapabilityUIPlacementsEntryPresentationV1, assistantwire.CapabilityUIPlacementsTimelineV1, assistantwire.CapabilityUIPlacementsComposerSlotsV1)
 			if svc.uiPlacementsReleased != nil {
 				caps = append(caps, assistantwire.CapabilityUIPlacementsResolvedV1)
+				if _, ok := svc.uiPlacementsReleased.(uiplacementshttp.PlanCatalogSource); ok {
+					caps = append(caps, assistantwire.CapabilityUIPlacementsPlanV1)
+				}
 			}
 			if _, ok := svc.uiPlacementsStore().(placementusage.Database); ok {
 				caps = append(caps, assistantwire.CapabilityUIPlacementsUsageV1)

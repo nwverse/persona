@@ -96,10 +96,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/traytell"
 	"github.com/nwverse/persona/server/internal/assistant/turnchanges"
 	"github.com/nwverse/persona/server/internal/assistant/uiplacements/uiplacementsadapt"
-<<<<<<< HEAD
-=======
 	"github.com/nwverse/persona/server/internal/assistant/uiplacements/uiplacementscatalog"
->>>>>>> origin/feat/ui-placement-resolved
 	"github.com/nwverse/persona/server/internal/assistant/uiplacements/uiplacementshttp"
 	"github.com/nwverse/persona/server/internal/assistant/urgentcall"
 	"github.com/nwverse/persona/server/internal/assistant/views"
