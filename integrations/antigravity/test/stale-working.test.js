@@ -1155,10 +1155,11 @@ test('with its data on a shared disk, a conversation without an owner stays at w
   const fx = await setupSession(t, { triggerStale: 'none', summaryStatus: 'CASCADE_RUN_STATUS_IDLE' })
   nativeState(fx, 'IDLE', 6, { ago: 3600_000 })
   let looks = 0, asked
-  const opts = { ...deadOwner, deadLook, cutCommandMs: 40, staleNativeWorkingMs: 24 * 3600_000, ownDisk: (dir) => { asked = dir; return false },
+  const opts = { ...deadOwner, deadLook, cutCommandMs: 40, staleNativeWorkingMs: 24 * 3600_000, ownDisk: (paths) => { asked = paths; return false },
     processes: async () => { looks++; return { oldest_agy: null, commands: {} } } }
   await fx.restart(opts)
-  await until('it was asked where the data is', () => asked === fx.config, SLOW)
+  await until('it was asked where the data is', () => asked, SLOW)
+  assert.deepEqual(asked, [fx.config, join(fx.config, 'brain'), join(fx.config, 'conversations')])
   await new Promise((ok) => setTimeout(ok, 5 * deadLook.betweenMs))
   assert.deepEqual([fx.row()?.status, looks], ['working', 0])
   startsBackgroundCommand(fx)

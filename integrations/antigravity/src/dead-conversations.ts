@@ -1,6 +1,5 @@
-import { readFileSync, readlinkSync, statSync } from "node:fs";
+import { readFileSync, readlinkSync, realpathSync, statSync } from "node:fs";
 import { uptime } from "node:os";
-import { join } from "node:path";
 
 // Antigravity keeps a conversation's status in its database, and nobody corrects it when the process that worked on it
 // is killed. Persona knows the owner of the turns it drives (STALE_WORKING); of a subagent's or a terminal's conversation
@@ -28,26 +27,42 @@ export function bootedAt(): number {
 /** The first process namespace of a Linux host (PROC_PID_INIT_INO): whoever is in it sees every process, a container's too. */
 const HOST_PIDS = "pid:[4026531836]";
 
-/** What onOwnDisk asks the system: the device a directory is on once its links are followed, and this process's namespace. */
+/** What onOwnDisk asks the system. */
 interface Disks {
   platform: NodeJS.Platform;
-  device(path: string): number;
+  /** a path with its links followed, and the number of the disk that it is on */
+  real(path: string): string;
+  disk(path: string): number;
+  /** /proc/self/mountinfo, and the process namespace that this process is in */
+  mounts(): string;
   pids(): string;
 }
-const disks: Disks = { platform: process.platform, device: path => statSync(path).dev, pids: () => readlinkSync("/proc/self/ns/pid") };
+const disks: Disks = {
+  platform: process.platform, real: realpathSync, disk: path => statSync(path).dev,
+  mounts: () => readFileSync("/proc/self/mountinfo", "utf8"), pids: () => readlinkSync("/proc/self/ns/pid"),
+};
 
 /**
- * Whether what runs here is all that can write to Antigravity's data. Another computer or container that shares a
- * directory has an agy that nobody here sees, and its conversations would look dead. So the data must be on the disk of
- * the system, or, for a process that sees the whole host, on a disk that the host has itself: a network's file system has
- * a device number without a driver. What cannot be told counts as shared.
+ * Whether all paths are on this system's own disk. Another computer or container that shares Antigravity's data has an agy
+ * that nobody here sees, and its conversations would look dead. In a container only its own file system is its own, and not
+ * what is mounted into it. A host has its disks too: those with a driver, and btrfs and ZFS, which number each volume by
+ * itself. Of a Mac it is the disk with the homes. What cannot be told counts as shared. That a folder of this disk is
+ * lent to a container or over the network does not show here.
  */
-export function onOwnDisk(dir: string, { platform, device, pids }: Disks = disks): boolean {
+export function onOwnDisk(paths: string[], { platform, real, disk, mounts, pids }: Disks = disks): boolean {
   try {
-    const system = device(platform === "darwin" ? "/private/var" : "/"); // a Mac's own "/" is read-only and a disk apart
-    return ["", "brain", "conversations"].every(name => { // each can be a link to somewhere else
-      const at = device(join(dir, name));
-      return at === system || platform === "linux" && pids() === HOST_PIDS && (at >> 8 & 0xfff) > 0;
+    if (platform === "darwin") return paths.every(path => disk(real(path)) === disk("/private/var"));
+    if (platform !== "linux") return false;
+    const host = pids() === HOST_PIDS;
+    const table = mounts().trim().split("\n").map(line => {
+      const fields = line.split(" ");
+      return { at: fields[4]!.replace(/\\(\d{3})/g, (_, code) => String.fromCharCode(parseInt(code, 8))), number: fields[2]!, type: fields[fields.indexOf("-") + 1]! };
+    });
+    return paths.every(path => {
+      const file = real(path);
+      const { at, number, type } = table.filter(mount => mount.at === "/" || `${file}/`.startsWith(`${mount.at}/`))
+        .reduce((last, mount) => mount.at.length < last.at.length ? last : mount); // of two at one place the later one is seen
+      return at === "/" || host && (!number.startsWith("0:") || type === "btrfs" || type === "zfs");
     });
   } catch { return false; }
 }

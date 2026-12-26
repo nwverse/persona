@@ -1027,7 +1027,8 @@ function settleDead({ id, waits, steps, writtenAt }) {
 const lookForDead = createDeadConversations({
   suspects: () => {
     const found = stopped ? [] : [...readConversationStates()].flatMap(([id, native]) => ownerlessAtWork(id, native) ?? []);
-    return found.length && (options.ownDisk ?? onOwnDisk)(agyDir) ? found : []; // else an agy elsewhere may be at work on them
+    // Where somebody else can write, an agy that nobody here sees may be at work on them.
+    return found.filter(({ id }) => (options.ownDisk ?? onOwnDisk)([agyDir, join(agyDir, "brain"), join(conversationDir(id), "conversations")]));
   },
   dead: settleDead, processes, lives: pid => !pidDead(pid), log,
 }, options.deadLook);
