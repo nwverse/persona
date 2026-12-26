@@ -21,7 +21,7 @@ func TestVisitorStartsOnRuntimesThatTakeAnID(t *testing.T) {
 	world := func() (*Service, *stopHost) {
 		h := &stopHost{testHost: &testHost{store: &testStore{}}, stopped: &[]string{}}
 		s := &Service{}
-		s.Bind(h)
+		s.Bind(h, WithWorkspaceHost(h))
 		return s, h
 	}
 	able := true
@@ -123,7 +123,7 @@ func TestAVisitorsStartThatTheSystemRefusesSaysWhy(t *testing.T) {
 		for method, launcher := range map[string]string{assistantwire.DeviceSessionStart: "hermes", assistantwire.DeviceAssistantSend: "kiro"} {
 			h := &stopHost{testHost: &testHost{store: &testStore{}, lang: lang}, stopped: &[]string{}}
 			s := &Service{}
-			s.Bind(h)
+			s.Bind(h, WithWorkspaceHost(h))
 			p := map[string]any{"launcher": launcher}
 			root, known, err := s.KeepStart(t.Context(), "root", "", "box", method, p,
 				func(context.Context, string, string) (string, string, bool) { return launcher, "", false },
@@ -159,7 +159,7 @@ func TestAVisitorsStartIsAskedAgain(t *testing.T) {
 	} {
 		h := &stopHost{testHost: &testHost{store: &testStore{}}, stopped: &[]string{}}
 		s := &Service{}
-		s.Bind(h)
+		s.Bind(h, WithWorkspaceHost(h))
 		there := map[string]bool{"owner": true}
 		before := func(context.Context, string) (func(string) (bool, error), error) {
 			return func(id string) (bool, error) { return there[id], nil }, nil
@@ -204,7 +204,7 @@ func TestAVisitorsStartIsAskedAgain(t *testing.T) {
 		there[given] = true
 		again("its answer was lost", s, given)
 		later := &Service{}
-		later.Bind(h)
+		later.Bind(h, WithWorkspaceHost(h))
 		again("after the manager started again", later, given)
 		if _, err := keep(s, "another", request(given)); err == nil {
 			t.Errorf("%s: another visitor's start went on under its id", c.name)
