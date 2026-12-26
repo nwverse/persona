@@ -312,3 +312,59 @@ func TestEdgeControlledClaimResumesAtTheNextStart(t *testing.T) {
 		t.Fatalf("no rollback receipt: %v", err)
 	}
 }
+
+// Only the pending build can restore its prior binaries and record rollback.
+func TestRestoreUpdate(t *testing.T) {
+	dir := t.TempDir()
+	target := dir + "/personad"
+	os.WriteFile(target, []byte("new"), 0o755)
+	os.WriteFile(target+".prev", []byte("old"), 0o755)
+	pending := update.Pending{FromVersion: "v1", FromBuild: 1, ToVersion: "v2", ToBuild: 2, Target: target, Prev: target + ".prev", Auto: true}
+	if err := update.Save(update.PendingPath(dir), pending); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := RestoreEdgeUpdate(dir, 3, nil, nil); ok || err != nil {
+		t.Fatal("restored for another build")
+	}
+	bin, ok, err := RestoreEdgeUpdate(dir, 2, errors.New("cannot migrate"), nil)
+	if err != nil || !ok || bin != target {
+		t.Fatalf("restore = %q %v", bin, ok)
+	}
+	if b, _ := os.ReadFile(target); string(b) != "old" {
+		t.Fatal("the old binary is not back")
+	}
+	var rb update.RolledBack
+	if ok, _ := update.Load(update.RolledBackPath(dir), &rb); !ok || rb.ToBuild != 2 || !strings.Contains(rb.Reason, "cannot migrate") || !rb.Auto {
+		t.Fatalf("rollback marker %+v", rb)
+	}
+	if _, err := os.Stat(update.PendingPath(dir)); !os.IsNotExist(err) {
+		t.Fatal("the pending marker stayed")
+	}
+	if _, ok, err := RestoreEdgeUpdate(dir, 2, nil, nil); ok || err != nil {
+		t.Fatal("restored twice")
+	}
+}
+
+// Restore the executable the previous slot actually ran.
+func TestRestoreUpdateRunsTheHubsProgram(t *testing.T) {
+	dir := t.TempDir()
+	target, hubBin := filepath.Join(dir, "personad"), filepath.Join(dir, "persona-hub")
+	for path, old := range map[string]string{target: "old personad", hubBin: "old persona-hub"} {
+		os.WriteFile(path, []byte("new"), 0o755)
+		os.WriteFile(path+".prev", []byte(old), 0o755)
+	}
+	pending := update.Pending{FromBuild: 1, ToBuild: 2, Target: target, Prev: target + ".prev", Run: hubBin,
+		Programs: []update.Swapped{{Target: hubBin, Prev: hubBin + ".prev"}}}
+	if err := update.Save(update.PendingPath(dir), pending); err != nil {
+		t.Fatal(err)
+	}
+	bin, ok, err := RestoreEdgeUpdate(dir, 2, nil, nil)
+	if err != nil || !ok || bin != hubBin {
+		t.Fatalf("restore = %q %v, want %q", bin, ok, hubBin)
+	}
+	for path, want := range map[string]string{target: "old personad", hubBin: "old persona-hub"} {
+		if b, _ := os.ReadFile(path); string(b) != want {
+			t.Fatalf("%s is %q after going back", filepath.Base(path), b)
+		}
+	}
+}
