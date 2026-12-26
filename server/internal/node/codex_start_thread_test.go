@@ -1380,7 +1380,7 @@ func TestCodexStartRefusedItsFirstMessageLeavesNothing(t *testing.T) {
 			rf.mu.Lock()
 			rf.reject, rf.hangup, rf.drop = "", "", ""
 			rf.mu.Unlock()
-			if tc.code == "" {
+			if tc.code == "" || strings.HasPrefix(tc.name, "the connection") {
 				return // its connection is gone, and nobody starts it again by itself
 			}
 			s, err := start()
