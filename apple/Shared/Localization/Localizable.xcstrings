@@ -195808,6 +195808,28 @@
       },
       "extractionState": "manual"
     },
+    "Remaining quota": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Remaining quota"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "残りの利用枠"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "剩余额度"
+          }
+        }
+      }
+    },
     "Remaining": {
       "comment": "Chart card: what the total leaves over the parts",
       "localizations": {

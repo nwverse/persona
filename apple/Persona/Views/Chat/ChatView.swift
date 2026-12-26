@@ -8691,6 +8691,32 @@ struct Composer: View, Equatable {
         #endif
     }
 
+    #if os(iOS)
+    private var quotaSelection: ComposerQuotaSelection? {
+        guard let session = model.session(key) else { return nil }
+        let machine = session.executionMachineRef
+        let launcher: String
+        let engine: String?
+        let selected: String?
+        if let (effective, response) = resolveAssistantEffective() {
+            launcher = effective.providerID
+            let row = response?.launchers.first { $0.name == launcher }
+            engine = row.flatMap { AssistantModelChoice.launcherEngine($0) } ?? effective.runtime ?? launcher
+            selected = effective.model ?? assistantEffectiveName
+        } else {
+            let pending = session.pendingSwitch
+            launcher = pending?.launcher ?? (session.isAgy ? session.launcher ?? "agy" : SessionModes.launcher(session))
+            engine = pending?.agent?.rawValue ?? AssistantModelChoice.sessionEngine(session)
+            selected = pending?.model ?? (session.requestedModel?.isEmpty == false ? session.requestedModel : session.model)
+        }
+        guard let engine, !engine.isEmpty else { return nil }
+        let provider = launcher.hasPrefix("agy@") ? "agy" : AssistantModelChoice.agentID(engine)
+        let target = ComposerQuotaTarget(machineID: machine.id, machineName: model.machine(machine)?.name,
+                                         launcher: launcher, provider: provider, model: selected)
+        return ComposerQuotaSelection(group: key.group, multi: model.isMultiHub, target: target)
+    }
+    #endif
+
     /// The model button's title; with nothing to show or pick, no button. The main conversation names its *effective*
     /// model (pick > Main chat default > running), so a hub-side change shows after the picker refreshes (#6542).
     private var modesTitle: SessionModes.ComposerTitle? {
@@ -8733,16 +8759,18 @@ struct Composer: View, Equatable {
             #endif
             .readinessSheets($failureRoute)
             .modifier(MainReadinessRefresh(enabled: isMain))
-            // The Claude quota beside ultracode's switch (#1307): kept no older than two minutes while the chat offers the
-            // switch and is in front, so a menu opened after a long stay in the chat says where the quota is now.
-            .tabActiveTask(id: ultracodeOffered && phase == .active) {
-                guard ultracodeOffered, phase == .active else { return }
+            .tabActiveTask(id: needsUsage && phase == .active) {
+                guard needsUsage, phase == .active else { return }
                 await UsageWindowsStore.shared.keepFresh(model)
             }
     }
 
-    /// This chat offers Claude Code's ultracode switch (#1307).
-    private var ultracodeOffered: Bool { Ultracode.offered(model.session(key), features: model.features(key.group)) }
+    private var needsUsage: Bool {
+        #if os(iOS)
+        if modesTitle != nil { return true }
+        #endif
+        return Ultracode.offered(model.session(key), features: model.features(key.group))
+    }
 
     /// Persona's main conversation: it carries the readiness card and the send gate (as the web, `useReadinessGate`).
     private var isMain: Bool { model.assistantMain == key && model.session(key)?.assistant == true }
@@ -9040,6 +9068,7 @@ struct Composer: View, Equatable {
                 }
                 #if os(iOS)
                 .environment(\.composerPlacement, composerPlacement)
+                .environment(\.composerQuotaSelection, quotaSelection)
                 #endif
                 .environment(\.composerListKeys, activeListKeys)
             } else if AppStyle.current.usesBeautifulUI {
