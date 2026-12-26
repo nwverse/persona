@@ -65,6 +65,7 @@ final class AppController {
             guard let self else { return }
             self.window.secondaryLayoutChanged()
             self.window.recommendationChanged()
+            self.window.timelineLayoutChanged()
             let placement = self.shellPlacements.effectiveHeaderVisibility(.terminal)
             guard placement != self.sessionTerminalPlacement else { return }
             self.sessionTerminalPlacement = placement
@@ -75,6 +76,7 @@ final class AppController {
             self.window.placementEditorChanged(self.placementEditorValue())
             self.window.secondaryLayoutChanged()
             self.window.recommendationChanged()
+            self.window.timelineLayoutChanged()
         }
         return reader
     }()
@@ -917,6 +919,58 @@ final class AppController {
     func undoProtectedChange() async {
         _ = await uiPlacements.undoProtectedChange()
         window.recommendationChanged()
+    }
+
+    func timelineEditorValue() -> Value {
+        let state = uiPlacements.timelineEditor
+        return .record([
+            "available": .bool(state.available),
+            "adopted": .bool(state.adopted),
+            "status": .string(state.status.rawValue),
+            "feedback": .string(state.feedback?.rawValue ?? ""),
+            "canEdit": .bool(state.canEdit),
+            "canRetry": .bool(state.canRetry),
+            "hasAnyOverride": .bool(state.hasAnyOverride),
+            "hasInactiveChoices": .bool(state.hasInactiveChoices),
+            "inactiveCount": .int(state.inactiveChoices.count),
+            "disclosure": .string(state.disclosure.rawValue),
+            "grouping": .string(state.grouping.rawValue),
+            "style": .string(state.style.rawValue),
+            "entryIDs": .list(state.entries.map { .string($0.classId.rawValue) }),
+            "entries": .list(state.entries.map { entry in
+                .record([
+                    "id": .string(entry.classId.rawValue),
+                    "position": .string(entry.position.rawValue),
+                    "hasOverride": .bool(entry.hasOverride),
+                ])
+            }),
+        ])
+    }
+
+    func editTimeline(kind: String, id: String, value: String, keepInactive: Bool) async {
+        let keep: Bool? = uiPlacements.timelineEditor.hasInactiveChoices ? keepInactive : nil
+        switch kind {
+        case "retry":
+            uiPlacements.retry()
+        case "restore":
+            _ = await uiPlacements.restoreTimelineDefaults()
+        case "position":
+            let classId = UIPlacementTimelineClassID(rawValue: id)
+            let position = UIPlacementTimelinePosition(rawValue: value)
+            _ = await uiPlacements.editTimeline([.setPosition(classId, position)], keepInactiveChoices: keep)
+        case "disclosure":
+            let disclosure = UIPlacementTimelineDisclosure(rawValue: value)
+            _ = await uiPlacements.editTimeline([.setScene(initialDisclosure: disclosure)], keepInactiveChoices: keep)
+        case "grouping":
+            let grouping = UIPlacementTimelineGrouping(rawValue: value)
+            _ = await uiPlacements.editTimeline([.setScene(grouping: grouping)], keepInactiveChoices: keep)
+        case "style":
+            let style = UIPlacementTimelineStyle(rawValue: value)
+            _ = await uiPlacements.editTimeline([.setScene(style: style)], keepInactiveChoices: keep)
+        default:
+            break
+        }
+        window.timelineLayoutChanged()
     }
 
     private func applySettings() {

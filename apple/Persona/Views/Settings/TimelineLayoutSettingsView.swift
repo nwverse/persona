@@ -1,0 +1,521 @@
+#if os(iOS)
+import PersonaModuleAPI
+import PersonaWire
+import SwiftUI
+
+/// Localized display names for configurable timeline classes and scene options.
+enum TimelineLayoutText {
+    static func classTitle(_ id: UIPlacementTimelineClassID) -> String {
+        switch id {
+        case .supervision: String(localized: "Supervision [Timeline Layout]")
+        case .conversationRelay: String(localized: "Conversation Relay [Timeline Layout]")
+        case .patrolFollowup: String(localized: "Patrol Follow-ups [Timeline Layout]")
+        case .scheduledTask: String(localized: "Scheduled Tasks [Timeline Layout]")
+        case .settledDispatch: String(localized: "Settled Dispatches [Timeline Layout]")
+        case .settledApproval: String(localized: "Settled Approvals [Timeline Layout]")
+        case .inboxAutoForward: String(localized: "Inbox Auto-Forwards [Timeline Layout]")
+        case .extensionInfo: String(localized: "Extension Updates [Timeline Layout]")
+        case .taskDoneNotice: String(localized: "Task Completion Notices [Timeline Layout]")
+        case .autoRollover: String(localized: "Automatic Sections [Timeline Layout]")
+        case .todayBriefing: String(localized: "Today Briefings [Timeline Layout]")
+        case .activeTaskCard: String(localized: "Active Task Cards [Timeline Layout]")
+        case .answeredReceipt: String(localized: "Answered Receipts [Timeline Layout]")
+        case .draftSuggestion: String(localized: "Draft Suggestions [Timeline Layout]")
+        case .dynamicViewReport: String(localized: "Dynamic View Reports [Timeline Layout]")
+        case .compactionRecap: String(localized: "Compaction Recaps [Timeline Layout]")
+        case .modeChange: String(localized: "Mode Changes [Timeline Layout]")
+        case .deviceHandoff: String(localized: "Device Handoffs [Timeline Layout]")
+        case .unknown(let raw): raw
+        }
+    }
+
+    static func positionTitle(_ position: UIPlacementTimelinePosition) -> String {
+        switch position {
+        case .inside: String(localized: "Fold in Group [Timeline Layout]")
+        case .outside: String(localized: "Show in Timeline [Timeline Layout]")
+        case .unknown(let raw): raw
+        }
+    }
+
+    static func disclosureTitle(_ disclosure: UIPlacementTimelineDisclosure) -> String {
+        switch disclosure {
+        case .collapsed: String(localized: "Collapsed [Timeline Layout]")
+        case .expanded: String(localized: "Expanded [Timeline Layout]")
+        case .unknown(let raw): raw
+        }
+    }
+
+    static func groupingTitle(_ grouping: UIPlacementTimelineGrouping) -> String {
+        switch grouping {
+        case .adjacent: String(localized: "Adjacent Entries [Timeline Layout]")
+        case .sameClass: String(localized: "Same Type [Timeline Layout]")
+        case .single: String(localized: "One Per Group [Timeline Layout]")
+        case .unknown(let raw): raw
+        }
+    }
+
+    static func styleTitle(_ style: UIPlacementTimelineStyle) -> String {
+        switch style {
+        case .compact: String(localized: "Compact [Timeline Layout]")
+        case .card: String(localized: "Card [Timeline Layout]")
+        case .unknown(let raw): raw
+        }
+    }
+
+    static func previewLine(for edit: UIPlacementReader.TimelineEdit) -> String {
+        switch edit {
+        case .setPosition(let classId, let position, _):
+            return "\(classTitle(classId)) → \(positionTitle(position))"
+        case .setScene(let disclosure, let grouping, let style, _):
+            var parts: [String] = []
+            if let disclosure {
+                parts.append("\(String(localized: "Initial State [Timeline Layout]")) → \(disclosureTitle(disclosure))")
+            }
+            if let grouping {
+                parts.append("\(String(localized: "Grouping [Timeline Layout]")) → \(groupingTitle(grouping))")
+            }
+            if let style {
+                parts.append("\(String(localized: "Style [Timeline Layout]")) → \(styleTitle(style))")
+            }
+            return parts.joined(separator: " · ")
+        case .clearOverride(let leaf, let classId, _):
+            if let classId {
+                return "\(classTitle(classId)) → \(String(localized: "Default"))"
+            }
+            return "\(leaf.rawValue) → \(String(localized: "Default"))"
+        }
+    }
+}
+
+struct TimelineLayoutEntryRow: View {
+    let onExpand: () -> Void
+
+    var body: some View {
+        Button {
+            expand()
+        } label: {
+            HStack(spacing: Theme.Space.s) {
+                Text("Timeline Folding [Timeline Layout]")
+                    .foregroundStyle(Color.primary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: Theme.Space.s)
+                ThemedIcon(Theme.Icon.disclosure)
+                    .font(Theme.Font.caption)
+                    .foregroundStyle(.tertiary)
+                    .accessibilityHidden(true)
+            }
+            .tapTargetHeight()
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("conversation-layout-timeline")
+    }
+
+    private func expand() {
+        onExpand()
+    }
+}
+
+struct TimelineLayoutSettingsSheet: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+    let reader: UIPlacementReader
+    @State private var pendingTakeoverEdits: [UIPlacementReader.TimelineEdit]?
+    @State private var keepInactiveChoices = true
+
+    var body: some View {
+        let state = reader.timelineEditor
+        NavigationStack {
+            SettingsForm {
+                statusSection(state: state)
+                if state.available {
+                    if !state.adopted {
+                        Section {
+                            VStack(alignment: .leading, spacing: Theme.Space.xxs) {
+                                Text("Applies to all assistants [Timeline Layout]")
+                                    .font(Theme.Font.bodyStrong)
+                                    .foregroundStyle(.primary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                Text("Each assistant currently keeps its own folding setting. Your first change adopts a shared timeline layout for all assistants on this hub. [Timeline Layout]")
+                                    .font(Theme.Font.caption)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            .accessibilityIdentifier("timeline-layout-takeover-notice")
+                        }
+                    }
+                    Section {
+                        ForEach(state.entries) { entry in
+                            classRow(entry, state: state)
+                        }
+                    } header: {
+                        Text("Fold Into Background Group [Timeline Layout]")
+                    } footer: {
+                        Text("Failures, pending approvals, unfinished work, and unknown message types always stay visible outside groups. [Timeline Layout]")
+                    }
+                    if state.disclosures.count > 1 {
+                        Section("Initial State [Timeline Layout]") {
+                            ForEach(state.disclosures, id: \.self) { choice in
+                                choiceRow(title: TimelineLayoutText.disclosureTitle(choice),
+                                          selected: state.disclosure == choice,
+                                          enabled: state.canEdit,
+                                          id: "timeline-scene-disclosure-\(choice.rawValue)") {
+                                    confirm(.setScene(initialDisclosure: choice), state: state)
+                                }
+                            }
+                        }
+                    }
+                    if state.groupings.count > 1 {
+                        Section("Grouping [Timeline Layout]") {
+                            ForEach(state.groupings, id: \.self) { choice in
+                                choiceRow(title: TimelineLayoutText.groupingTitle(choice),
+                                          selected: state.grouping == choice,
+                                          enabled: state.canEdit,
+                                          id: "timeline-scene-grouping-\(choice.rawValue)") {
+                                    confirm(.setScene(grouping: choice), state: state)
+                                }
+                            }
+                        }
+                    }
+                    if state.styles.count > 1 {
+                        Section("Style [Timeline Layout]") {
+                            ForEach(state.styles, id: \.self) { choice in
+                                choiceRow(title: TimelineLayoutText.styleTitle(choice),
+                                          selected: state.style == choice,
+                                          enabled: state.canEdit,
+                                          id: "timeline-scene-style-\(choice.rawValue)") {
+                                    confirm(.setScene(style: choice), state: state)
+                                }
+                            }
+                        }
+                    }
+                    if state.adopted {
+                        Section {
+                            Button {
+                                restore()
+                            } label: {
+                                Text("Restore Defaults").lineLimit(1)
+                            }
+                            .disabled(!state.canEdit || !state.hasAnyOverride)
+                            .accessibilityIdentifier("timeline-layout-restore")
+                        } footer: {
+                            LayoutScopeNote()
+                        }
+                    }
+                }
+            }
+            .themedGroupedPage()
+            .navigationTitle(Text("Timeline Folding [Timeline Layout]"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button {
+                        close()
+                    } label: {
+                        Text("Done").lineLimit(1)
+                    }
+                    .disabled(state.status == .saving)
+                }
+            }
+        }
+        .sheet(isPresented: Binding(
+            get: { pendingTakeoverEdits != nil },
+            set: { if !$0 { pendingTakeoverEdits = nil } }
+        )) {
+            if let edits = pendingTakeoverEdits {
+                TimelineTakeoverSheet(
+                    reader: reader,
+                    state: reader.timelineEditor,
+                    edits: edits,
+                    keepInactiveChoices: $keepInactiveChoices
+                ) {
+                    pendingTakeoverEdits = nil
+                }
+            }
+        }
+        .interactiveDismissDisabled(state.status == .saving)
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+    }
+
+    @ViewBuilder
+    private func statusSection(state: UIPlacementReader.TimelineEditorState) -> some View {
+        let editor = UIPlacementReader.Editor(
+            status: state.status, visibility: nil, hasOverride: state.hasAnyOverride,
+            visibilities: [], variants: [], hasVariantOverride: false,
+            canRetry: state.canRetry, feedback: state.feedback
+        )
+        if state.status != .ready || state.feedback != nil {
+            Section {
+                LayoutPlacementStatus(editor: editor, id: "timeline-layout-status")
+                if state.canRetry {
+                    Button {
+                        retry()
+                    } label: {
+                        Text("Try Again").lineLimit(1)
+                    }
+                    .accessibilityIdentifier("timeline-layout-retry")
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func classRow(_ entry: UIPlacementReader.TimelineEntryState,
+                          state: UIPlacementReader.TimelineEditorState) -> some View {
+        let folded = entry.position == .inside
+        let title = TimelineLayoutText.classTitle(entry.classId)
+        let detail = TimelineLayoutText.positionTitle(entry.position)
+        let label = HStack(spacing: Theme.Space.s) {
+            VStack(alignment: .leading, spacing: Theme.Space.xxs) {
+                Text(verbatim: title)
+                    .foregroundStyle(Color.primary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(verbatim: detail)
+                    .font(Theme.Font.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: Theme.Space.s)
+            ThemedIcon(folded ? Theme.Icon.checkedBox : Theme.Icon.uncheckedBox)
+                .foregroundStyle(folded ? Theme.accent : .secondary)
+                .accessibilityHidden(true)
+        }
+        .tapTargetHeight()
+        .contentShape(.rect)
+
+        if folded {
+            Button {
+                cancel(entry.classId, state: state)
+            } label: {
+                label
+            }
+            .buttonStyle(.plain)
+            .disabled(!state.canEdit)
+            .accessibilityLabel(Text(verbatim: title))
+            .accessibilityValue(Text(verbatim: detail))
+            .accessibilityAddTraits(.isSelected)
+            .accessibilityIdentifier("timeline-class-\(entry.classId.rawValue)")
+        } else {
+            Button {
+                approve(entry.classId, state: state)
+            } label: {
+                label
+            }
+            .buttonStyle(.plain)
+            .disabled(!state.canEdit)
+            .accessibilityLabel(Text(verbatim: title))
+            .accessibilityValue(Text(verbatim: detail))
+            .accessibilityIdentifier("timeline-class-\(entry.classId.rawValue)")
+        }
+    }
+
+    private func choiceRow(title: String, selected: Bool, enabled: Bool, id: String,
+                           action: @escaping () -> Void) -> some View {
+        Button {
+            confirm(action)
+        } label: {
+            HStack(spacing: Theme.Space.s) {
+                Text(verbatim: title)
+                    .foregroundStyle(Color.primary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: Theme.Space.s)
+                ThemedIcon(selected ? Theme.Icon.checkedBox : Theme.Icon.uncheckedBox)
+                    .foregroundStyle(selected ? Theme.accent : .secondary)
+                    .accessibilityHidden(true)
+            }
+            .tapTargetHeight()
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .disabled(!enabled)
+        .accessibilityLabel(Text(verbatim: title))
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .accessibilityIdentifier(id)
+    }
+
+    private func approve(_ classId: UIPlacementTimelineClassID, state: UIPlacementReader.TimelineEditorState) {
+        submit([.setPosition(classId, .inside)], state: state)
+    }
+
+    private func cancel(_ classId: UIPlacementTimelineClassID, state: UIPlacementReader.TimelineEditorState) {
+        submit([.setPosition(classId, .outside)], state: state)
+    }
+
+    private func confirm(_ edit: UIPlacementReader.TimelineEdit, state: UIPlacementReader.TimelineEditorState) {
+        submit([edit], state: state)
+    }
+
+    private func confirm(_ action: () -> Void) {
+        action()
+    }
+
+    private func restore() {
+        guard model.hub?.uiPlacementEditor === reader else { return }
+        Task { _ = await reader.restoreTimelineDefaults() }
+    }
+
+    private func retry() {
+        reader.retry()
+    }
+
+    private func close() {
+        dismiss()
+    }
+
+    private func submit(_ edits: [UIPlacementReader.TimelineEdit],
+                        state: UIPlacementReader.TimelineEditorState) {
+        guard model.hub?.uiPlacementEditor === reader, state.canEdit else { return }
+        if !state.adopted {
+            keepInactiveChoices = true
+            pendingTakeoverEdits = edits
+            return
+        }
+        Task {
+            guard model.hub?.uiPlacementEditor === reader else { return }
+            _ = await reader.editTimeline(edits)
+        }
+    }
+}
+
+private struct TimelineTakeoverSheet: View {
+    @Environment(AppModel.self) private var model
+    let reader: UIPlacementReader
+    let state: UIPlacementReader.TimelineEditorState
+    let edits: [UIPlacementReader.TimelineEdit]
+    @Binding var keepInactiveChoices: Bool
+    let onDismiss: () -> Void
+
+    var body: some View {
+        NavigationStack {
+            SettingsForm {
+                Section {
+                    VStack(alignment: .leading, spacing: Theme.Space.xs) {
+                        Text("Applies to all assistants [Timeline Layout]")
+                            .font(Theme.Font.bodyStrong)
+                            .foregroundStyle(.primary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Text("Enabling shared timeline folding replaces each assistant's separate folding setting with one shared layout across all assistants on this hub. [Timeline Layout]")
+                            .font(Theme.Font.secondary)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .accessibilityIdentifier("timeline-takeover-all-assistants")
+                }
+                Section("Planned Change [Timeline Layout]") {
+                    ForEach(Array(edits.enumerated()), id: \.offset) { _, edit in
+                        Text(verbatim: TimelineLayoutText.previewLine(for: edit))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                if state.hasInactiveChoices {
+                    Section {
+                        inactiveChoiceToggle
+                        ForEach(state.inactiveChoices) { choice in
+                            HStack(spacing: Theme.Space.s) {
+                                Text(verbatim: TimelineLayoutText.classTitle(choice.classId))
+                                    .fixedSize(horizontal: false, vertical: true)
+                                Spacer(minLength: Theme.Space.s)
+                                Text(verbatim: TimelineLayoutText.positionTitle(choice.position))
+                                    .font(Theme.Font.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    } header: {
+                        Text("Previous Inactive Choices [Timeline Layout]")
+                    } footer: {
+                        Text("These choices were saved earlier before shared timeline folding was active. Turn off to discard them. [Timeline Layout]")
+                    }
+                }
+                Section {
+                    Button {
+                        confirm()
+                    } label: {
+                        HStack(spacing: Theme.Space.s) {
+                            Text("Apply to All Assistants [Timeline Layout]").lineLimit(1)
+                            if state.status == .saving { RowProgress() }
+                        }
+                    }
+                    .disabled(!state.canEdit)
+                    .accessibilityIdentifier("timeline-takeover-confirm")
+                }
+            }
+            .themedGroupedPage()
+            .navigationTitle(Text("Shared Timeline Folding [Timeline Layout]"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button {
+                        cancel()
+                    } label: {
+                        Text("Cancel").lineLimit(1)
+                    }
+                    .disabled(state.status == .saving)
+                }
+            }
+        }
+        .interactiveDismissDisabled(state.status == .saving)
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+    }
+
+    @ViewBuilder
+    private var inactiveChoiceToggle: some View {
+        let label = HStack(spacing: Theme.Space.s) {
+            Text("Keep previous choices [Timeline Layout]")
+                .foregroundStyle(Color.primary)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: Theme.Space.s)
+            ThemedIcon(keepInactiveChoices ? Theme.Icon.checkedBox : Theme.Icon.uncheckedBox)
+                .foregroundStyle(keepInactiveChoices ? Theme.accent : .secondary)
+                .accessibilityHidden(true)
+        }
+        .tapTargetHeight()
+        .contentShape(.rect)
+
+        if keepInactiveChoices {
+            Button {
+                dismiss()
+            } label: {
+                label
+            }
+            .buttonStyle(.plain)
+            .disabled(state.status == .saving)
+            .accessibilityAddTraits(.isSelected)
+            .accessibilityIdentifier("timeline-takeover-keep-inactive")
+        } else {
+            Button {
+                approve()
+            } label: {
+                label
+            }
+            .buttonStyle(.plain)
+            .disabled(state.status == .saving)
+            .accessibilityIdentifier("timeline-takeover-keep-inactive")
+        }
+    }
+
+    private func approve() {
+        keepInactiveChoices = true
+    }
+
+    private func dismiss() {
+        keepInactiveChoices = false
+    }
+
+    private func cancel() {
+        onDismiss()
+    }
+
+    private func confirm() {
+        guard model.hub?.uiPlacementEditor === reader, state.canEdit else { return }
+        let keep: Bool? = state.hasInactiveChoices ? keepInactiveChoices : nil
+        Task {
+            let outcome = await reader.editTimeline(edits, keepInactiveChoices: keep)
+            if outcome == .saved {
+                onDismiss()
+            }
+        }
+    }
+}
+#endif

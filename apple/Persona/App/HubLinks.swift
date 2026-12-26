@@ -431,6 +431,9 @@ extension APIClient {
                 if patch == nil, hello?.advertisesResolved == true, let resolvedHost {
                     query["resolved"] = resolvedHost.rawValue
                 }
+                if patch == nil, hello?.advertisesTimeline == true {
+                    query["timeline"] = "1"
+                }
             }
             return try await request(patch == nil ? "GET" : "PATCH", path, query: query,
                                      body: patch, followRedirects: false)
