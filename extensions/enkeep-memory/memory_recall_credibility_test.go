@@ -41,6 +41,7 @@ func TestRecallSourceFromEntry_MixedNoiseSessionClassGate(t *testing.T) {
 		name       string
 		domain     string
 		evs        []entry.Evidence
+		seen       map[string]*store.SeenSession
 		wantOK     bool
 		wantReason string
 	}{
@@ -257,6 +258,105 @@ func TestRecallSourceFromEntry_MixedNoiseSessionClassGate(t *testing.T) {
 			wantReason: "noise_session_class",
 		},
 		{
+			name:   "s1_non_user_role_even_with_self_who_excluded",
+			domain: "work",
+			evs: []entry.Evidence{
+				noiseEv,
+				{Source: entry.SrcAssistant, Ref: "chats/persona-conv-other", Role: "other", Who: entry.WhoSelf, Day: "2026-12-12"},
+			},
+			wantOK:     false,
+			wantReason: "noise_session_class",
+		},
+		{
+			name:   "s2_non_user_role_even_with_self_who_excluded",
+			domain: "work",
+			evs: []entry.Evidence{
+				noiseEv,
+				{Source: entry.SrcAsk, Ref: "asks/2026-12-12", Role: "other", Who: entry.WhoSelf, Day: "2026-12-12"},
+			},
+			wantOK:     false,
+			wantReason: "noise_session_class",
+		},
+		{
+			name:   "non_s3_noise_with_zero_owner_and_zero_s3_rejected",
+			domain: "work",
+			evs: []entry.Evidence{
+				{Source: entry.SrcChat, Ref: "chats/github-org-repo-9", Role: "user", Who: entry.WhoSelf, SessionClass: entry.SessionMetaDev, Day: "2026-12-10"},
+			},
+			wantOK:     false,
+			wantReason: "noise_session_class",
+		},
+		{
+			name:   "non_s3_noise_with_s3_direct_human_rejected",
+			domain: "work",
+			evs: []entry.Evidence{
+				{Source: entry.SrcChat, Ref: "chats/github-org-repo-10", Role: "user", Who: entry.WhoSelf, SessionClass: entry.SessionMetaDev, Day: "2026-12-10"},
+				{
+					Source:       entry.SrcAgent,
+					Ref:          "agents/host-a/sess-s3-dh",
+					Role:         "user",
+					Who:          entry.WhoSelf,
+					SessionClass: entry.SessionDirectHuman,
+					Authority:    entry.AuthDirectSelfStatement,
+					Day:          "2026-12-12",
+				},
+			},
+			wantOK:     false,
+			wantReason: "noise_session_class",
+		},
+		{
+			name:   "seen_sessions_hint_meta_dev_wired_through_state_rejected",
+			domain: "work",
+			evs: []entry.Evidence{
+				noiseEv,
+				{Source: entry.SrcAssistant, Ref: "agents/host-a/sess-asst-meta", Role: "user", Who: entry.WhoSelf, Day: "2026-12-12"},
+			},
+			seen: map[string]*store.SeenSession{
+				"host-a/sess-asst-meta": {SessionClass: entry.SessionMetaDev},
+			},
+			wantOK:     false,
+			wantReason: "noise_session_class",
+		},
+		{
+			name:   "seen_sessions_hint_dispatched_task_wired_through_state_rejected",
+			domain: "work",
+			evs: []entry.Evidence{
+				noiseEv,
+				{Source: entry.SrcAssistant, Ref: "agents/host-a/sess-asst-disp", Role: "user", Who: entry.WhoSelf, Day: "2026-12-12"},
+			},
+			seen: map[string]*store.SeenSession{
+				"host-a/sess-asst-disp": {SessionClass: entry.SessionDispatchedTask},
+			},
+			wantOK:     false,
+			wantReason: "noise_session_class",
+		},
+		{
+			name:   "seen_sessions_hint_scheduled_wired_through_state_rejected",
+			domain: "work",
+			evs: []entry.Evidence{
+				noiseEv,
+				{Source: entry.SrcAssistant, Ref: "agents/host-a/sess-asst-sched", Role: "user", Who: entry.WhoSelf, Day: "2026-12-12"},
+			},
+			seen: map[string]*store.SeenSession{
+				"host-a/sess-asst-sched": {SessionClass: entry.SessionScheduled},
+			},
+			wantOK:     false,
+			wantReason: "noise_session_class",
+		},
+		{
+			name:   "seen_sessions_hint_by_persona_wired_through_state_rejected",
+			domain: "work",
+			evs: []entry.Evidence{
+				noiseEv,
+				{Source: entry.SrcAssistant, Ref: "agents/host-a/sess-asst-persona", Role: "user", Who: entry.WhoSelf, Day: "2026-12-12"},
+			},
+			seen: map[string]*store.SeenSession{
+				"host-a/sess-asst-persona": {ByPersona: true},
+			},
+			wantOK:     false,
+			wantReason: "noise_session_class",
+		},
+		{
 			name:   "mixed_health_domain_still_blocked",
 			domain: "health",
 			evs: []entry.Evidence{
@@ -271,7 +371,10 @@ func TestRecallSourceFromEntry_MixedNoiseSessionClassGate(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			e := makeEntry("e-"+tc.name, tc.domain, tc.evs)
-			st := &store.State{Entries: map[string]*entry.Entry{e.ID: e}}
+			st := &store.State{
+				Entries:      map[string]*entry.Entry{e.ID: e},
+				SeenSessions: tc.seen,
+			}
 			src := recallSourceFromEntry(st, e)
 			_, reason, ok := memsrc.ProjectRecallSource(src, opts, opts.NowDay)
 			if ok != tc.wantOK {
@@ -279,34 +382,6 @@ func TestRecallSourceFromEntry_MixedNoiseSessionClassGate(t *testing.T) {
 			}
 			if !tc.wantOK && reason != tc.wantReason {
 				t.Fatalf("reason=%q, want %q", reason, tc.wantReason)
-			}
-		})
-	}
-}
-
-func TestIsOrdinaryUserEvidenceWithHintRejectsNoiseHints(t *testing.T) {
-	ev := entry.Evidence{
-		Source: entry.SrcAssistant,
-		Ref:    "chats/persona-conv-hint",
-		Role:   "user",
-		Who:    entry.WhoSelf,
-		Day:    "2026-12-12",
-	}
-	if !isOrdinaryUserEvidenceWithHint(ev, entry.SessionQuoteHint{}) {
-		t.Fatalf("expected direct S1 evidence with zero hint to pass")
-	}
-	for _, tc := range []struct {
-		name string
-		hint entry.SessionQuoteHint
-	}{
-		{name: "hint_dispatched_task", hint: entry.SessionQuoteHint{SessionClass: entry.SessionDispatchedTask}},
-		{name: "hint_meta_dev", hint: entry.SessionQuoteHint{SessionClass: entry.SessionMetaDev}},
-		{name: "hint_scheduled", hint: entry.SessionQuoteHint{SessionClass: entry.SessionScheduled}},
-		{name: "hint_by_persona", hint: entry.SessionQuoteHint{ByPersona: true}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if isOrdinaryUserEvidenceWithHint(ev, tc.hint) {
-				t.Fatalf("expected %s to be rejected", tc.name)
 			}
 		})
 	}

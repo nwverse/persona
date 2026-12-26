@@ -792,27 +792,28 @@ func recallSourceFromEntryWithLookup(st *store.State, e *entry.Entry, entityName
 // human channel (S1 assistant chat, S2 ask card, or S8 instant chat — never S3
 // agent sessions, code-hosting comments, S12 ledger, or unknown channels),
 // represents a direct non-excluded owner utterance, and carries no noise
-// session class.
+// session class. Source and role checks run before st.QuoteHint so S3 and
+// non-allowlisted rows skip the session-hint lookup.
 func isOrdinaryUserEvidence(st *store.State, ev entry.Evidence) bool {
-	return isOrdinaryUserEvidenceWithHint(ev, st.QuoteHint(ev.Ref))
-}
-
-func isOrdinaryUserEvidenceWithHint(ev entry.Evidence, hint entry.SessionQuoteHint) bool {
 	channel := provenance.DirectHumanSourceClass(ev.Source, ev.Ref)
 	if channel == "" {
 		return false
 	}
 	role := strings.ToLower(strings.TrimSpace(ev.Role))
+	if role != "" && role != "user" {
+		return false
+	}
 	who := strings.TrimSpace(ev.Who)
 	if channel == entry.SrcChat {
 		// Group quote blocks in instant chats clear Who while leaving Role="user"
 		// (curate/observe.go); require explicit self attribution on S8 chats.
-		if who != entry.WhoSelf || (role != "" && role != "user") {
+		if who != entry.WhoSelf {
 			return false
 		}
-	} else if role == "agent" || (role != "user" && who != entry.WhoSelf) {
+	} else if role != "user" && who != entry.WhoSelf {
 		return false
 	}
+	hint := st.QuoteHint(ev.Ref)
 	if entry.IsExcludedOwnerQuote(ev, hint, entry.ProfileDefault) {
 		return false
 	}
