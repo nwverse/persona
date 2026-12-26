@@ -1671,7 +1671,7 @@ func (c *codexRemote) message(m codexMessage) {
 			delete(c.asks, key)
 		}
 		c.mu.Unlock()
-		c.n.codexKept.Settled(ev.ThreadID, key)
+		c.n.codices.kept.Settled(ev.ThreadID, key)
 		c.n.cx.settleChildApproval(c, codexApprovalRequest{thread: ev.ThreadID, id: key})
 		if a != nil && a.thread == ev.ThreadID {
 			if c.n.peer != nil {

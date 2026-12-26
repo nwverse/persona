@@ -106,7 +106,7 @@ func (c *codexRemote) request(m codexMessage, second bool) {
 		}
 		supervisorAnswers, supervisorDecline := r.SupervisorDecisionPolicy(m.Method)
 		supervisorAnswers = commandOrFileApproval && supervisorAnswers
-		res, given := c.n.codexKept.Answer(r, key, m.Params) // the last connection went before Codex had it
+		res, given := c.n.codices.kept.Answer(r, key, m.Params) // the last connection went before Codex had it
 		if !given {
 			if res, why, again = c.askRemote(ctx, ix, parentSession, supervisorAnswers, supervisorDecline); why != "" {
 				return
@@ -122,7 +122,7 @@ func (c *codexRemote) request(m codexMessage, second bool) {
 			return
 		}
 		if commandOrFileApproval && !given {
-			c.n.codexKept.Keep(r, key, m.Params, res)
+			c.n.codices.kept.Keep(r, key, m.Params, res)
 		}
 		// Whichever other connection lists the thread too, this one was asked and has the question open.
 		c.mu.Lock()

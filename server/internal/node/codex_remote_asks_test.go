@@ -196,7 +196,6 @@ func TestCodexRemoteAskComesBackAndIsAnswered(t *testing.T) {
 // numbers its questions from zero once it was restarted: every question has the number 17.
 func codexRemoteLostAnswer(t *testing.T, allow bool) (c *codexRemote, hub *fakeHub, again func(command string) (codexMessage, string)) {
 	n, hub, f, c, _ := codexRemoteAskFixture(t)
-	n.codexKept = &codexask.KeptAnswers{}
 	up := func(ready bool) { c.mu.Lock(); c.ready = ready; c.finished = map[string]bool{}; c.mu.Unlock() }
 	connected := func(ready bool, answer *bool) {
 		hub.mu.Lock()
@@ -230,7 +229,7 @@ func codexRemoteLostAnswer(t *testing.T, allow bool) (c *codexRemote, hub *fakeH
 }
 
 func codexRemoteKept(c *codexRemote, m codexMessage) bool {
-	_, ok := c.n.codexKept.Answer(codexask.RemoteRequest{Request: codexask.Request{ThreadID: remoteRaw}}, codexRequestKey(m.ID), m.Params)
+	_, ok := c.n.codices.kept.Answer(codexask.RemoteRequest{Request: codexask.Request{ThreadID: remoteRaw}}, codexRequestKey(m.ID), m.Params)
 	return ok
 }
 
