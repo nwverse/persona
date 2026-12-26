@@ -705,6 +705,7 @@ export struct QuickCommandSheet {
           .fontColor(Colors.secondary)
           .padding({ left: Tokens.spaceL, right: Tokens.spaceL, bottom: Tokens.spaceM })
           .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
           .id('quick.palette.hint')
       }
     }

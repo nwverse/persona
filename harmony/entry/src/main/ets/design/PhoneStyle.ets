@@ -158,6 +158,7 @@ export struct PhoneIconButton {
   @Param identity: string = '';
   @Param controlDiameter: number = PhoneStyle.bar;
   @Param tint: ResourceColor = Colors.ink;
+  @Param elevated: boolean = false;
   @Param active: boolean = true;
   @Event action: () => void = () => {};
   @Local private env: NativeEnvironment = nativeEnvironment;
@@ -171,9 +172,9 @@ export struct PhoneIconButton {
       }
     }.width(this.controlDiameter).height(this.controlDiameter).padding(0)
       .responseRegion(ButtonStyles.touchRegion(this.controlDiameter))
-      .backgroundColor(PhoneStyle.usesBlurMaterial() ? (Colors.styleID === 'beautiful' ? Colors.beautifulSurface : Colors.elevatedGlass) : Colors.surface)
-      .backgroundBlurStyle(PhoneStyle.usesBlurMaterial() ? BlurStyle.COMPONENT_THICK : BlurStyle.NONE)
-      .border({ width: PhoneStyle.surfaceEdgeWidth(.5), color: PhoneStyle.floatingBorder(this.env.dark), radius: this.controlDiameter / 2 })
+      .backgroundColor(this.elevated ? Colors.sheetControl : PhoneStyle.usesBlurMaterial() ? (Colors.styleID === 'beautiful' ? Colors.beautifulSurface : Colors.elevatedGlass) : Colors.surface)
+      .backgroundBlurStyle(!this.elevated && PhoneStyle.usesBlurMaterial() ? BlurStyle.COMPONENT_THICK : BlurStyle.NONE)
+      .border({ width: PhoneStyle.surfaceEdgeWidth(.5), color: this.elevated ? Colors.pairControlRim : PhoneStyle.floatingBorder(this.env.dark), radius: this.controlDiameter / 2 })
       .shadow(PhoneStyle.floatingElevation(this.env.dark))
       .scale({ x: this.pressed ? MotionTokens.pressScale : 1, y: this.pressed ? MotionTokens.pressScale : 1 })
       .animation(Motion.release(this.env.reduceMotion))

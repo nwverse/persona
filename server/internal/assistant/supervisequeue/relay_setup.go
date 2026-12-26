@@ -95,6 +95,7 @@ var RelaySetupCodes = append([]string{
 	proto.CodeClaudeMissing, proto.CodeLauncherMissing, assistantwire.CodeNoDevice,
 	proto.CodeNodeOutdated, proto.CodeLauncherOutOfScope, proto.CodeLauncherOwnService,
 	assistantwire.CodeLauncherOtherKind, "assistant_launcher_profile_switch", "assistant_model_unresolved",
+	"codex_default_model_unavailable",
 	proto.CodeAgyNotLoggedIn, "agy_signin_timeout",
 }, RelayAdapterSetupCodes...)
 

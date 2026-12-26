@@ -1057,6 +1057,36 @@ func TestUnresolvedModelRefusalSpeaksTheClientsLanguage(t *testing.T) {
 	}
 }
 
+func TestCodexDefaultModelUnavailableSpeaksTheClientsLanguage(t *testing.T) {
+	data := json.RawMessage(`{"delivered":"none","retryable":false,"launcher":"relay-codex"}`)
+	baseErr := &rpc.Error{
+		Code:    "codex_default_model_unavailable",
+		Message: i18n.T(i18n.ZhHans, "rpc-errors.codex_default_model_unavailable", i18n.Args{"launcher": "relay-codex"}),
+		Data:    data,
+	}
+	wrappedErr := fmt.Errorf("relay-codex (codex app-server) failed to start: %w", baseErr)
+
+	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
+		want := i18n.T(lang, "rpc-errors.codex_default_model_unavailable", i18n.Args{"launcher": "relay-codex"})
+		for name, err := range map[string]error{"direct": baseErr, "wrapped": wrappedErr} {
+			body := CallStatusBodyFor(lang, "Studio", http.StatusConflict, err)
+			if body["code"] != "codex_default_model_unavailable" || body["error"] != want ||
+				body["delivered"] != "none" || body["retryable"] != false || body["detail"] != nil {
+				t.Fatalf("%s/%s: body=%v, want error=%q", lang, name, body, want)
+			}
+		}
+		// Missing launcher metadata keeps the original message rather than leaking unexpanded placeholders.
+		fallback := CallStatusBodyFor(lang, "Studio", http.StatusConflict, &rpc.Error{
+			Code:    "codex_default_model_unavailable",
+			Message: "explicit fallback",
+		})
+		if fallback["error"] != "explicit fallback" || strings.Contains(fallback["error"].(string), "{") ||
+			fallback["delivered"] != "none" || fallback["retryable"] != false {
+			t.Fatalf("fallback %s: %v", lang, fallback)
+		}
+	}
+}
+
 type fakeNetErr struct {
 	msg     string
 	timeout bool
