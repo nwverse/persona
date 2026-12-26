@@ -7891,6 +7891,17 @@ test('a message cut before it was written keeps its place over a restart', async
   assert.deepEqual(fx.row().queued.filter(text => text !== 'Second'), ['First', 'Third'])
 })
 
+test('the order of the presses holds over a restart also when the cut message came from the queue', async t => {
+  const { fx, call } = await realQueue(t, { hold: ['Opening turn'] })
+  fx.setControl({ setModeDelayMs: 2_500, real: {} })
+  await call('session.queue.send_now')
+  await until('the first is being prepared', () => fx.row()?.queued?.join() === 'Second', SLOW)
+  await call('session.queue.send_now') // the first takes too long and goes behind the second
+  await until('the first waits again', () => fx.row()?.queued?.includes('First'), SLOW)
+  await fx.restart() // before the second is written
+  assert.deepEqual(fx.row().queued, ['Second', 'First'])
+})
+
 for (const step of ['ensureSessionLoaded', 'setMode']) test(`a message whose own preparation fails (${step}) after Send now cut it is not sent later, as its sender heard that it was not sent`, async t => {
   const fx = await startFixture(t)
   const history = heldPromptExport(fx)

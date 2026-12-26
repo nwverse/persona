@@ -1990,7 +1990,7 @@ function backgroundTasks(rawId,steps,now=Date.now()){let tasks=backgroundCache.g
     for (const entry of fresh) entry.input = acceptedInput(toAgyId(pid), entry);
     try {
       const inputs = next.map(entry => entry.input).filter(Boolean);
-      if (fresh.length) queuedInputs.replace(toAgyId(pid), inputs, inputs); // saved in this order
+      if (inputs.length) queuedInputs.replace(toAgyId(pid), inputs, inputs); // saved in this order
     } catch { // the saved queue cannot be written: they wait here all the same
       for (const entry of fresh) entry.input = undefined;
     }
