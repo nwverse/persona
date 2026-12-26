@@ -98,27 +98,65 @@ func asciiFoldChanges(raw, lower string) uint32 {
 	return mask
 }
 
-// forWords is equivalent to fold(raw) for substring tests of these
-// already folded words. Only a caller doing boundary checks needs the
-// entire canonical string unconditionally.
-func (t *findText) forWords(ws []string) string {
-	if t.same {
-		return t.raw
+// matchesWords accepts the whole file or one of its lines. An uppercase
+// letter shared with a missing term (such as the T in a timestamp) does
+// not justify allocating a lowercase copy of the entire file.
+func (t *findText) matchesWords(text string, ws []string, anyWord bool) bool {
+	if t.asciiChanges == 0 {
+		if !t.same {
+			text = fold(text)
+		}
+		if anyWord {
+			return hasAny(text, ws)
+		}
+		return hasAll(text, ws)
 	}
-	if t.asciiChanges != 0 {
-		for _, w := range ws {
-			for i := 0; i < len(w); i++ {
-				if ch := w[i]; ch >= 'a' && ch <= 'z' && t.asciiChanges&(1<<(ch-'a')) != 0 {
-					if !strings.Contains(t.raw, w) {
-						return fold(t.raw)
-					}
-					break
-				}
+	for _, w := range ws {
+		if containsASCIIChanges(text, w, t.asciiChanges) == anyWord {
+			return anyWord
+		}
+	}
+	return !anyWord
+}
+
+// Only ASCII uppercase bytes can differ from the canonical text here.
+// Search the longest unchanged prefix with the standard substring matcher,
+// then check the rest in place. Advance one byte to retain overlapping hits.
+func containsASCIIChanges(text, word string, changes uint32) bool {
+	prefix := 0
+	for ; prefix < len(word); prefix++ {
+		ch := word[prefix]
+		if ch >= 'a' && ch <= 'z' && changes&(1<<(ch-'a')) != 0 {
+			break
+		}
+	}
+	if prefix == len(word) {
+		return strings.Contains(text, word)
+	}
+	for len(text) >= len(word) {
+		if prefix > 0 {
+			i := strings.Index(text, word[:prefix])
+			if i < 0 || i > len(text)-len(word) {
+				return false
+			}
+			text = text[i:]
+		}
+		j := prefix
+		for ; j < len(word); j++ {
+			ch := text[j]
+			if ch >= 'A' && ch <= 'Z' {
+				ch += 'a' - 'A'
+			}
+			if ch != word[j] {
+				break
 			}
 		}
-		return t.raw
+		if j == len(word) {
+			return true
+		}
+		text = text[1:]
 	}
-	return fold(t.raw)
+	return false
 }
 
 // findCache is what Find keeps between searches: each file's text, and the entries of the lists while no JSON file
@@ -523,12 +561,17 @@ func (e *Engine) searchText(p string, gen uint64, recording *recordingSearchCach
 
 // searchTextObserved is searchText with internal non-recording stat accounting.
 func (e *Engine) searchTextObserved(p string, gen uint64, recording *recordingSearchCache, stats *searchRunStats) (*findText, fileStat, bool) {
-	rel, err := filepath.Rel(e.Store.Dir, p)
-	if err == nil {
-		parts := strings.Split(filepath.ToSlash(rel), "/")
-		if len(parts) == 3 && parts[0] == KindRecording && (parts[2] == "meta.json" || parts[2] == "transcript.md") {
+	rel, _ := filepath.Rel(e.Store.Dir, p)
+	return e.searchTextAtRel(p, filepath.ToSlash(rel), gen, recording, stats)
+}
+
+// Ranked walks already have a slash-separated relative path. Reuse it
+// instead of rebuilding and splitting a path for every candidate.
+func (e *Engine) searchTextAtRel(p, rel string, gen uint64, recording *recordingSearchCache, stats *searchRunStats) (*findText, fileStat, bool) {
+	if rest, ok := strings.CutPrefix(rel, KindRecording+"/"); ok {
+		if id, name, found := strings.Cut(rest, "/"); found && (name == "meta.json" || name == "transcript.md") {
 			if recording != nil {
-				if t := recording.projection(parts[1]).texts[parts[2]]; t != nil {
+				if t := recording.projection(id).texts[name]; t != nil {
 					return t, t.stat, true
 				}
 			}

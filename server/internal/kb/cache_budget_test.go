@@ -53,20 +53,35 @@ func TestReceiptCacheChargesMapGrowthAndPayload(t *testing.T) {
 
 func TestFindTextSingleCopyAndFoldParity(t *testing.T) {
 	for _, raw := range []string{
-		"Title: SAMPLE Notes", "already lower", "CAF\u00c9\nCafe\u0301", "\u212aelvin \u0130tem",
+		"Title: SAMPLE Notes", "already lower", "aAaAb", "aaAaAAB", "xxAAaB", "X@y [test]", "CAF\u00c9\nCafe\u0301", "\u212aelvin \u0130tem",
 		"\u03a3\u03af\u03b3\u03bc\u03b1", "\u6771\u4eac Build", "a\xffB", strings.Repeat("UPPER ", 4096),
 	} {
 		tx := newFindText(fileStat{path: "notes.md"}, raw)
 		if tx.raw != raw || tx.cost() != len(raw)+len("notes.md")+256 {
 			t.Fatalf("unexpected text or retained charge: %d for %d bytes", tx.cost(), len(raw))
 		}
-		for _, q := range []string{"sample title", "lower", "cafe\u0301", "kelvin", "item", "\u03c3\u03af", "\u6771\u4eac build", "upper absent", "a\ufffdb", "notes", "!?"} {
+		for _, q := range []string{"sample title", "lower", "aaab", "xxa", "aab", "ab", "x@y", "[TEST]", "x`y", "cafe\u0301", "kelvin", "item", "\u03c3\u03af", "\u6771\u4eac build", "upper absent", "a\ufffdb", "notes", "!?"} {
 			ws := words(q)
-			got, want := tx.forWords(ws), fold(raw)
-			if hasAll(got, ws) != hasAll(want, ws) || hasAny(got, ws) != hasAny(want, ws) {
+			want := fold(raw)
+			if tx.matchesWords(raw, ws, false) != hasAll(want, ws) || tx.matchesWords(raw, ws, true) != hasAny(want, ws) {
 				t.Fatalf("fold mismatch for query %q", q)
 			}
 		}
+	}
+}
+
+func TestFindTextMixedCaseLiteralAllocations(t *testing.T) {
+	// A timestamp overlaps a letter in the absent term. A miss used to
+	// lowercase and copy each document on every warm search.
+	line := `{"title":"Archive","modified_at":"2026-03-10T00:00:00Z"}`
+	tx := newFindText(fileStat{}, strings.Repeat(line+"\n", 32))
+	miss, hit := words("quarryvisit"), words("archive 10t00")
+	if allocs := testing.AllocsPerRun(100, func() {
+		if tx.matchesWords(tx.raw, miss, false) || !tx.matchesWords(line, hit, false) || !tx.matchesWords(line, hit, true) {
+			t.Fatal("unexpected mixed-case literal match")
+		}
+	}); allocs != 0 {
+		t.Fatalf("warm literal checks allocated %v times", allocs)
 	}
 }
 

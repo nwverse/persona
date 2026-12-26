@@ -416,11 +416,7 @@ func (s *tieredScan) scanTextForRank(rel string, t *findText, ok, rank bool) {
 	if !ok {
 		return
 	}
-	if s.mode == fallbackRelaxedOR {
-		if !hasAny(t.forWords(s.ws), s.ws) {
-			return
-		}
-	} else if !hasAll(t.forWords(s.ws), s.ws) {
+	if !t.matchesWords(t.raw, s.ws, s.mode == fallbackRelaxedOR) {
 		return
 	}
 	var decoded hitJSON
@@ -476,11 +472,7 @@ func (s *tieredScan) scanTextForRank(rel string, t *findText, ok, rank bool) {
 	uniform := !strings.HasSuffix(rel, ".json")
 	matched := 0
 	for l := range strings.SplitSeq(t.raw, "\n") {
-		fl := l
-		if !t.same {
-			fl = fold(l)
-		}
-		if !hasAll(fl, s.ws) || lineSkipped(l, s.skips) {
+		if !t.matchesWords(l, s.ws, false) || lineSkipped(l, s.skips) {
 			continue
 		}
 		s.coverage.matchDecoded(rel, metadata, metaDecoded)
@@ -508,7 +500,7 @@ func (s *tieredScan) scanFile(p, rel string) {
 		return
 	}
 	readStart := time.Now()
-	t, _, ok := s.engine.searchTextObserved(p, s.gen, s.recording, s.stats)
+	t, _, ok := s.engine.searchTextAtRel(p, rel, s.gen, s.recording, s.stats)
 	s.stats.readDone(readStart, ok)
 	s.scanText(rel, t, ok)
 }
