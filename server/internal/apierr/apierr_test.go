@@ -1273,3 +1273,77 @@ func TestTerminalUnsupportedCall(t *testing.T) {
 		t.Fatalf("terminal refusal: %d %s", w.Code, w.Body)
 	}
 }
+
+func TestCallStatusNodeDisconnectCodes(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		err             error
+		wantStatus      int
+		wantCode        string
+		wantMachineName string
+		wantUserMessage string
+		wantError       string
+	}{
+		{
+			name:            "node_closed maps to 502 instead of 409",
+			err:             &rpc.Error{Code: "node_closed", Message: "connection closed"},
+			wantStatus:      http.StatusBadGateway,
+			wantCode:        "node_closed",
+			wantUserMessage: i18n.T(i18n.En, "apierr-apierr.computer_unreachable_here"),
+		},
+		{
+			name:            "machine_offline maps to 503 instead of 409",
+			err:             &rpc.Error{Code: "machine_offline", Message: "machine offline"},
+			wantStatus:      http.StatusServiceUnavailable,
+			wantCode:        "machine_offline",
+			wantUserMessage: i18n.T(i18n.En, "apierr-apierr.computer_offline_here"),
+		},
+		{
+			name:            "no_device maps to 503 instead of 409",
+			err:             &rpc.Error{Code: "no_device", Message: "no device"},
+			wantStatus:      http.StatusServiceUnavailable,
+			wantCode:        "no_device",
+			wantUserMessage: i18n.T(i18n.En, "apierr-apierr.computer_offline_here"),
+		},
+		{
+			name: "node_reconnecting with machine_name in Data maps to 503 with named user_message",
+			err: &rpc.Error{
+				Code:    "node_reconnecting",
+				Message: ErrReconnecting.Error(),
+				Data:    json.RawMessage(`{"delivered":"none","retryable":true,"machine_name":"node-alpha"}`),
+			},
+			wantStatus:      http.StatusServiceUnavailable,
+			wantCode:        "node_reconnecting",
+			wantMachineName: "node-alpha",
+			wantUserMessage: i18n.T(i18n.En, "apierr-apierr.computer_reconnecting", i18n.Args{"machine": "node-alpha"}),
+			wantError:       i18n.T(i18n.En, "rpc-errors.reconnecting"),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			Call(langWriter{rec, i18n.En}, tc.err)
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("status = %d, want %d (body: %s)", rec.Code, tc.wantStatus, rec.Body.String())
+			}
+			var body map[string]any
+			if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+				t.Fatalf("unmarshal: %v", err)
+			}
+			if body["code"] != tc.wantCode {
+				t.Fatalf("code = %v, want %q (body: %v)", body["code"], tc.wantCode, body)
+			}
+			if tc.wantMachineName != "" && body["machine_name"] != tc.wantMachineName {
+				t.Fatalf("machine_name = %v, want %q (body: %v)", body["machine_name"], tc.wantMachineName, body)
+			}
+			if tc.wantUserMessage != "" && body["user_message"] != tc.wantUserMessage {
+				t.Fatalf("user_message = %q, want %q (body: %v)", body["user_message"], tc.wantUserMessage, body)
+			}
+			if tc.wantError != "" && body["error"] != tc.wantError {
+				t.Fatalf("error = %q, want %q (body: %v)", body["error"], tc.wantError, body)
+			}
+			if body["action"] == "connect_model" {
+				t.Fatalf("disconnect error must never emit connect_model action: %v", body)
+			}
+		})
+	}
+}

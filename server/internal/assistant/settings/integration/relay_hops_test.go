@@ -1,6 +1,9 @@
 package integration_test
 
 import (
+	"encoding/json"
+	"net/http"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -25,6 +28,16 @@ func TestRelayHopSetting(t *testing.T) {
 		result := callSettingsTool(ctx, service, "c1", map[string]any{"action": "get", "key": key})
 		if result.IsError || result.Content[0].Text != want {
 			t.Fatalf("get %s = %+v, want %s", key, result, want)
+		}
+		response := assistantHTTPRequest(t, service, http.MethodGet, "/api/v1/assistant", "assistant", "full", "")
+		var view struct {
+			RelayMaxHops int `json:"relay_max_hops"`
+		}
+		if err := json.Unmarshal(response.Body.Bytes(), &view); err != nil || response.Code != http.StatusOK {
+			t.Fatalf("read Assistant profile: status %d, error %v", response.Code, err)
+		}
+		if strconv.Itoa(view.RelayMaxHops) != want {
+			t.Fatalf("profile reports %d hops, settings tool reports %s", view.RelayMaxHops, want)
 		}
 	}
 	set := func(value any) proto.ToolResult {
@@ -71,9 +84,13 @@ func TestRelayHopSetting(t *testing.T) {
 	service, hub = newManager()
 	check("10")
 	approve("default", "10", "3")
+	if status, policy, _ := putPolicyHTTP(t, service, `{"orchestration_policy":"autonomous","confirm_autonomous":true}`); status != http.StatusOK || policy != settings.OrchestrationAutonomous {
+		t.Fatalf("switch to autonomous: status %d, policy %q", status, policy)
+	}
+	check("5")
 	var profile map[string]any
-	if _, err := store.Setting(ctx, settings.ProfileKey, &profile); err != nil {
-		t.Fatal(err)
+	if found, err := store.Setting(ctx, settings.ProfileKey, &profile); err != nil || !found {
+		t.Fatalf("read persisted profile: found %t, error %v", found, err)
 	}
 	if _, exists := profile["relay_max_hops"]; exists {
 		t.Fatal("reset left a stored override")

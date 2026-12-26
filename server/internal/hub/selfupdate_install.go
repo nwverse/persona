@@ -410,7 +410,7 @@ func (u *updater) installCandidate(parent context.Context, auto bool, candidate 
 			// One ceiling for automatic and manual updates: past it, give up this round with the busy notice instead of
 			// waiting forever. The next check tries again.
 			if time.Since(waitStarted) > u.manualIdle {
-				fail(errUpdateBusy)
+				fail(updateprogram.WaitEnded(shown, errUpdateBusy))
 				return
 			}
 			u.set("waiting_idle", "", "")
