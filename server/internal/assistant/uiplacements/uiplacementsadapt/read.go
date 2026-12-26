@@ -2,11 +2,13 @@ package uiplacementsadapt
 
 import (
 	"errors"
+	"slices"
 
 	"github.com/nwverse/persona/server/internal/assistant/uiplacements"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/domainkit/opt"
 	"github.com/nwverse/persona/server/internal/domainkit/outcome"
+	"github.com/nwverse/persona/server/internal/settingshape"
 )
 
 // ReleasedSource supplies the frozen released behavior for a host across all of its form factors.
@@ -25,11 +27,17 @@ func ReadResolved(current Record, recommendation assistantwire.UIPlacementRecomm
 	if failure != nil {
 		return assistantwire.UIPlacementState{}, failureError("host", failure)
 	}
-	state, layout, rec, err := readDecoded(current, recommendation)
+	state, row, layout, rec, err := readDecoded(current, recommendation)
 	if err != nil {
 		return assistantwire.UIPlacementState{}, err
 	}
-	catalog, err := decodeReleasedCatalog(released.ReleasedForHost(host))
+	releasedRows := released.ReleasedForHost(host)
+	var mergedComposerScopes map[assistantwire.UIPlacementScope]bool
+	var composerStatusSet map[assistantwire.UIPlacementID]bool
+	if current.EntryPresentation {
+		releasedRows, mergedComposerScopes, composerStatusSet = normalizeResolvedComposerReleased(row.Value(), layout, rec, host, releasedRows)
+	}
+	catalog, err := decodeReleasedCatalog(releasedRows)
 	if err != nil {
 		return assistantwire.UIPlacementState{}, err
 	}
@@ -38,11 +46,163 @@ func ReadResolved(current Record, recommendation assistantwire.UIPlacementRecomm
 		return assistantwire.UIPlacementState{}, failureError("resolve", failure)
 	}
 	resolved := resolvedViewToWire(view)
+	if len(mergedComposerScopes) != 0 {
+		row.Value().arrangeResolvedComposer(resolved, mergedComposerScopes, composerStatusSet)
+	}
 	if current.EntryPresentation && !current.ComposerSlots {
 		resolved = legacyResolvedComposerSlots(resolved)
 	}
 	state.Resolved = resolved
 	return state, nil
+}
+
+// normalizeResolvedComposerReleased aligns the released composer regions with joinComposer per concrete host scope.
+// When a scope has no active status-bar entry for host, core/composer.actions and core/composer.status-bar stay
+// separate so zero-edit and dormant-only layouts match ReleasedForHost byte-for-byte. When at least one status-bar
+// entry is active for host in that scope, released status-bar entries prepend released actions entries under
+// core/composer.actions (keeping actions count_rule/limit/variant/indent) and the separate status-bar bucket is omitted.
+func normalizeResolvedComposerReleased(
+	row storedLayout,
+	layout uiplacements.Layout,
+	rec uiplacements.Recommendation,
+	host assistantwire.UIPlacementHost,
+	rows []assistantwire.UIPlacementResolvedBucket,
+) ([]assistantwire.UIPlacementResolvedBucket, map[assistantwire.UIPlacementScope]bool, map[assistantwire.UIPlacementID]bool) {
+	statusSet := row.statusIDs()
+	candidateScopes := make([]assistantwire.UIPlacementScope, 0, 2)
+	seenScope := make(map[assistantwire.UIPlacementScope]bool, 2)
+	for _, bucket := range rows {
+		if bucket.Mount != "" || (bucket.RegionID != composerActions && bucket.RegionID != composerStatus) {
+			continue
+		}
+		if bucket.RegionID == composerStatus {
+			for _, entry := range bucket.Entries {
+				statusSet[entry.ID] = true
+			}
+		}
+		if !seenScope[bucket.Scope] {
+			seenScope[bucket.Scope] = true
+			candidateScopes = append(candidateScopes, bucket.Scope)
+		}
+	}
+	if len(candidateScopes) == 0 {
+		return rows, nil, nil
+	}
+	mergedScopes := make(map[assistantwire.UIPlacementScope]bool, len(candidateScopes))
+	for _, scope := range candidateScopes {
+		projected, failure := outcome.Unpack(uiplacements.Project(layout, rec, uiplacements.ParseScope(scope.String())))
+		if failure != nil {
+			continue
+		}
+		for _, bucket := range sheetToWire(projected) {
+			if bucket.RegionID != composerActions {
+				continue
+			}
+			for _, entry := range bucket.Entries {
+				if statusSet[entry.ID] && entry.Binding != nil && slices.Contains(entry.Binding.Hosts, string(host)) {
+					mergedScopes[scope] = true
+					break
+				}
+			}
+		}
+	}
+	if len(mergedScopes) == 0 {
+		return rows, nil, nil
+	}
+	statusByScope := make(map[assistantwire.UIPlacementScope]assistantwire.UIPlacementResolvedBucket, len(mergedScopes))
+	for _, bucket := range rows {
+		if bucket.RegionID == composerStatus && bucket.Mount == "" && mergedScopes[bucket.Scope] {
+			statusByScope[bucket.Scope] = bucket
+		}
+	}
+	normalized := make([]assistantwire.UIPlacementResolvedBucket, 0, len(rows))
+	for _, bucket := range rows {
+		if bucket.Mount == "" && mergedScopes[bucket.Scope] {
+			switch bucket.RegionID {
+			case composerStatus:
+				continue
+			case composerActions:
+				if bar, ok := statusByScope[bucket.Scope]; ok {
+					delete(statusByScope, bucket.Scope)
+					bucket.Entries = concatUniqueResolvedEntries(bar.Entries, bucket.Entries)
+				}
+			}
+		}
+		normalized = append(normalized, bucket)
+	}
+	for _, bucket := range rows {
+		if bucket.RegionID == composerStatus && bucket.Mount == "" {
+			if bar, alone := statusByScope[bucket.Scope]; alone {
+				delete(statusByScope, bucket.Scope)
+				bar.RegionID = composerActions
+				normalized = append(normalized, bar)
+			}
+		}
+	}
+	return normalized, mergedScopes, statusSet
+}
+
+func concatUniqueResolvedEntries(first, second []assistantwire.UIPlacementResolvedEntry) []assistantwire.UIPlacementResolvedEntry {
+	out := make([]assistantwire.UIPlacementResolvedEntry, 0, len(first)+len(second))
+	seen := make(map[assistantwire.UIPlacementID]bool, len(first)+len(second))
+	for _, entry := range first {
+		if seen[entry.ID] {
+			continue
+		}
+		seen[entry.ID] = true
+		out = append(out, entry)
+	}
+	for _, entry := range second {
+		if seen[entry.ID] {
+			continue
+		}
+		seen[entry.ID] = true
+		out = append(out, entry)
+	}
+	return out
+}
+
+// arrangeResolvedComposer mirrors effectiveComposer/arrangeComposer on active entries in merged composer.actions
+// buckets: when no ancestor or current layer records explicit StatusPositions, active status entries precede active
+// action entries within their occupied slots while unadopted released entries stay in place.
+func (row storedLayout) arrangeResolvedComposer(
+	buckets []assistantwire.UIPlacementResolvedBucket,
+	mergedScopes map[assistantwire.UIPlacementScope]bool,
+	status map[assistantwire.UIPlacementID]bool,
+) {
+	for i := range buckets {
+		bucket := &buckets[i]
+		if bucket.RegionID != composerActions || bucket.Mount != "" || !mergedScopes[bucket.Scope] {
+			continue
+		}
+		if row.hasComposerStatusPositions(bucket.Scope) {
+			continue
+		}
+		activeIdx := make([]int, 0, len(bucket.Entries))
+		activeEntries := make([]assistantwire.UIPlacementResolvedEntry, 0, len(bucket.Entries))
+		for idx, entry := range bucket.Entries {
+			if entry.Source != assistantwire.UIPlacementResolvedSourceReleased {
+				activeIdx = append(activeIdx, idx)
+				activeEntries = append(activeEntries, entry)
+			}
+		}
+		compare := func(left, right assistantwire.UIPlacementResolvedEntry) int {
+			if status[left.ID] == status[right.ID] {
+				return 0
+			}
+			if status[left.ID] {
+				return -1
+			}
+			return 1
+		}
+		if slices.IsSortedFunc(activeEntries, compare) {
+			continue
+		}
+		slices.SortStableFunc(activeEntries, compare)
+		for k, idx := range activeIdx {
+			bucket.Entries[idx] = activeEntries[k]
+		}
+	}
 }
 
 func decodeReleasedCatalog(rows []assistantwire.UIPlacementResolvedBucket) (catalog uiplacements.ReleasedCatalog, err error) {
@@ -124,18 +284,18 @@ func legacyResolvedComposerSlots(buckets []assistantwire.UIPlacementResolvedBuck
 
 // Read prepares the canonical layout and its effective buckets from one committed setting.
 func Read(current Record, recommendation assistantwire.UIPlacementRecommendation) (assistantwire.UIPlacementState, error) {
-	state, _, _, err := readDecoded(current, recommendation)
+	state, _, _, _, err := readDecoded(current, recommendation)
 	return state, err
 }
 
-func readDecoded(current Record, recommendation assistantwire.UIPlacementRecommendation) (state assistantwire.UIPlacementState, layout uiplacements.Layout, rec uiplacements.Recommendation, err error) {
-	row, layout, err := decodeRow(current)
+func readDecoded(current Record, recommendation assistantwire.UIPlacementRecommendation) (state assistantwire.UIPlacementState, row settingshape.Preserving[storedLayout], layout uiplacements.Layout, rec uiplacements.Recommendation, err error) {
+	row, layout, err = decodeRow(current)
 	if err != nil {
-		return state, layout, rec, err
+		return state, row, layout, rec, err
 	}
 	rec, err = readRecommendation(recommendation)
 	if err != nil {
-		return state, layout, rec, err
+		return state, row, layout, rec, err
 	}
 	state = assistantwire.UIPlacementState{
 		Layout: row.Value().receipt(current.EntryPresentation, current.ComposerSlots), Recommendation: recommendation, Effective: []assistantwire.UIPlacementBucket{},
@@ -168,7 +328,7 @@ func readDecoded(current Record, recommendation assistantwire.UIPlacementRecomme
 		state.Recommendation.Baseline = legacyComposerSlots(state.Recommendation.Baseline)
 		state.Effective = legacyComposerSlots(state.Effective)
 	}
-	return state, layout, rec, nil
+	return state, row, layout, rec, nil
 }
 
 // timelineProjectionScopes adds every scope named by accepted or recommended timeline buckets without changing the

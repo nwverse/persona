@@ -7,6 +7,8 @@ import (
 	"slices"
 	"testing"
 
+	"pgregory.net/rapid"
+
 	"github.com/nwverse/persona/server/internal/assistant/uiplacements/uiplacementsadapt"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
@@ -774,4 +776,402 @@ func TestReadResolvedReleasedCatalogConventions(t *testing.T) {
 			t.Fatalf("mount %q overridden entry = %+v, want reply/hidden/override", mount, b.Entries[1])
 		}
 	}
+}
+
+func TestRapidReadResolvedComposerStatusParity(t *testing.T) {
+	owner := assistantwire.UIPlacementOwnerRef{
+		Kind:      assistantwire.UIPlacementOwnerKindHubPublic,
+		HubScope:  "hub-rapid",
+		ManagerID: "mgr-rapid",
+	}
+	actionsRegion := assistantwire.UIPlacementRegionID("core/composer.actions")
+	statusRegion := assistantwire.UIPlacementRegionID("core/composer.status-bar")
+
+	statusIDs := []assistantwire.UIPlacementID{
+		"core/composer.status-source",
+		"core/composer.status-workspace",
+		"core/composer.status-quota",
+	}
+	actionIDs := []assistantwire.UIPlacementID{
+		"core/composer.open-attachments",
+		"core/composer.model",
+		"module/voice/dictation",
+		"core/composer.context-meter",
+		"core/composer.attach-local",
+		"core/composer.permission-mode",
+	}
+	statusSet := map[assistantwire.UIPlacementID]bool{
+		"core/composer.status-source":    true,
+		"core/composer.status-workspace": true,
+		"core/composer.status-quota":     true,
+	}
+	visibilities := []assistantwire.UIPlacementVisibility{
+		assistantwire.UIPlacementVisibilityPinned,
+		assistantwire.UIPlacementVisibilityMore,
+		assistantwire.UIPlacementVisibilityHidden,
+	}
+	slots := []assistantwire.UIPlacementSlotID{"", "in-composer", "in-composer-left", "in-composer-right", "bottom-bar"}
+	variants := []assistantwire.UIPlacementEntryVariantID{"", "label", "icon", "bar", "ring"}
+
+	releasedForScope := func(scope assistantwire.UIPlacementScope) []assistantwire.UIPlacementResolvedBucket {
+		return []assistantwire.UIPlacementResolvedBucket{
+			{
+				Scope:     scope,
+				RegionID:  actionsRegion,
+				CountRule: assistantwire.UIPlacementCountRuleOverflow,
+				Entries: []assistantwire.UIPlacementResolvedEntry{
+					{ID: "core/composer.open-attachments", Visibility: assistantwire.UIPlacementVisibilityPinned, Slot: "in-composer-left", Source: assistantwire.UIPlacementResolvedSourceReleased},
+					{ID: "core/composer.model", Visibility: assistantwire.UIPlacementVisibilityPinned, Slot: "in-composer-right", Variant: "full", Source: assistantwire.UIPlacementResolvedSourceReleased},
+					{ID: "module/voice/dictation", Visibility: assistantwire.UIPlacementVisibilityPinned, Slot: "in-composer-right", Source: assistantwire.UIPlacementResolvedSourceReleased},
+					{ID: "core/composer.context-meter", Visibility: assistantwire.UIPlacementVisibilityPinned, Slot: "bottom-bar", Variant: "bar", Source: assistantwire.UIPlacementResolvedSourceReleased},
+					{ID: "core/composer.attach-local", Visibility: assistantwire.UIPlacementVisibilityMore, Slot: "in-composer-right", Source: assistantwire.UIPlacementResolvedSourceReleased},
+					{ID: "core/composer.permission-mode", Visibility: assistantwire.UIPlacementVisibilityPinned, Slot: "in-composer-left", Variant: "label", Source: assistantwire.UIPlacementResolvedSourceReleased},
+				},
+			},
+			{
+				Scope:     scope,
+				RegionID:  statusRegion,
+				CountRule: assistantwire.UIPlacementCountRuleOverflow,
+				Entries: []assistantwire.UIPlacementResolvedEntry{
+					{ID: "core/composer.status-source", Visibility: assistantwire.UIPlacementVisibilityPinned, Slot: "bottom-bar", Variant: "label", Source: assistantwire.UIPlacementResolvedSourceReleased},
+					{ID: "core/composer.status-workspace", Visibility: assistantwire.UIPlacementVisibilityPinned, Slot: "bottom-bar", Variant: "workspace-branch", Source: assistantwire.UIPlacementResolvedSourceReleased},
+					{ID: "core/composer.status-quota", Visibility: assistantwire.UIPlacementVisibilityPinned, Slot: "bottom-bar", Variant: "summary", Source: assistantwire.UIPlacementResolvedSourceReleased},
+				},
+			},
+		}
+	}
+	releasedSource := stubReleasedSource{
+		assistantwire.UIPlacementHostWeb: slices.Concat(releasedForScope("web:compact"), releasedForScope("web:regular")),
+	}
+
+	// Build a presentation recommendation via ComposerBaseline (matching production).
+	rawRecBaseline := []assistantwire.UIPlacementBucket{
+		{
+			Scope:    "global",
+			RegionID: actionsRegion,
+			Entries: func() []assistantwire.UIPlacementEntry {
+				out := make([]assistantwire.UIPlacementEntry, 0, len(actionIDs))
+				for _, id := range actionIDs {
+					out = append(out, assistantwire.UIPlacementEntry{
+						ID:         id,
+						Binding:    &assistantwire.UIPlacementBinding{Group: "composer", Hosts: []string{"web"}},
+						Visibility: assistantwire.UIPlacementVisibilityPinned,
+					})
+				}
+				return out
+			}(),
+		},
+		{
+			Scope:    "global",
+			RegionID: statusRegion,
+			Entries: func() []assistantwire.UIPlacementEntry {
+				out := make([]assistantwire.UIPlacementEntry, 0, len(statusIDs))
+				for _, id := range statusIDs {
+					out = append(out, assistantwire.UIPlacementEntry{
+						ID:         id,
+						Binding:    &assistantwire.UIPlacementBinding{Group: "composer", Hosts: []string{"web"}},
+						Visibility: assistantwire.UIPlacementVisibilityPinned,
+					})
+				}
+				return out
+			}(),
+		},
+	}
+	presentationRec := assistantwire.UIPlacementRecommendation{
+		Digest:   "rapid-composer",
+		Baseline: uiplacementsadapt.ComposerBaseline(rawRecBaseline),
+	}
+
+	type rawBucket struct {
+		Scope           assistantwire.UIPlacementScope    `json:"scope"`
+		RegionID        assistantwire.UIPlacementRegionID `json:"region_id"`
+		Entries         []assistantwire.UIPlacementEntry  `json:"entries,omitempty"`
+		Order           []assistantwire.UIPlacementID     `json:"order,omitempty"`
+		StatusPositions []int                             `json:"composer_status_positions,omitempty"`
+		Limit           *int                              `json:"limit,omitempty"`
+	}
+	type rawLayout struct {
+		Owner     assistantwire.UIPlacementOwnerRef `json:"owner"`
+		Revision  assistantwire.UIPlacementRevision `json:"revision"`
+		Baseline  []rawBucket                       `json:"baseline"`
+		Overrides []rawBucket                       `json:"overrides"`
+	}
+
+	pickSubset := func(rt *rapid.T, label string, pool []assistantwire.UIPlacementID) []assistantwire.UIPlacementID {
+		perm := rapid.Permutation(pool).Draw(rt, label+"_perm")
+		n := rapid.IntRange(0, len(perm)).Draw(rt, label+"_len")
+		return perm[:n]
+	}
+
+	scopes := []assistantwire.UIPlacementScope{"global", "compact", "regular", "web:compact", "web:regular"}
+	hostScopes := []assistantwire.UIPlacementScope{"web:compact", "web:regular"}
+
+	rapid.Check(t, func(rt *rapid.T) {
+		composerSlots := rapid.Bool().Draw(rt, "composer_slots")
+		var baseline, overrides []rawBucket
+		adoptedActions := map[assistantwire.UIPlacementScope]map[assistantwire.UIPlacementID]bool{}
+		adoptedStatus := map[assistantwire.UIPlacementScope]map[assistantwire.UIPlacementID]bool{}
+		for _, s := range hostScopes {
+			adoptedActions[s] = map[assistantwire.UIPlacementID]bool{}
+			adoptedStatus[s] = map[assistantwire.UIPlacementID]bool{}
+		}
+		recordAdopted := func(scope assistantwire.UIPlacementScope, target map[assistantwire.UIPlacementScope]map[assistantwire.UIPlacementID]bool, id assistantwire.UIPlacementID) {
+			for _, hs := range hostScopes {
+				if scope == "global" || scope == hs || (scope == "compact" && hs == "web:compact") || (scope == "regular" && hs == "web:regular") {
+					target[hs][id] = true
+				}
+			}
+		}
+
+		for _, scope := range scopes {
+			// Baseline entries for actions & status-bar.
+			if actPicked := pickSubset(rt, "base_act_"+string(scope), actionIDs); len(actPicked) > 0 {
+				entries := make([]assistantwire.UIPlacementEntry, 0, len(actPicked))
+				for _, id := range actPicked {
+					recordAdopted(scope, adoptedActions, id)
+					entries = append(entries, assistantwire.UIPlacementEntry{
+						ID:         id,
+						Binding:    &assistantwire.UIPlacementBinding{Group: "composer", Hosts: []string{"web"}},
+						Visibility: rapid.SampledFrom(visibilities).Draw(rt, "base_act_vis_"+string(scope)+"_"+string(id)),
+						Slot:       rapid.SampledFrom(slots).Draw(rt, "base_act_slot_"+string(scope)+"_"+string(id)),
+						Variant:    rapid.SampledFrom(variants).Draw(rt, "base_act_var_"+string(scope)+"_"+string(id)),
+					})
+				}
+				b := rawBucket{Scope: scope, RegionID: actionsRegion, Entries: entries}
+				if rapid.Bool().Draw(rt, "base_act_order_flag_"+string(scope)) {
+					b.Order = rapid.Permutation(actPicked).Draw(rt, "base_act_order_"+string(scope))
+				}
+				baseline = append(baseline, b)
+			}
+			if stPicked := pickSubset(rt, "base_st_"+string(scope), statusIDs); len(stPicked) > 0 {
+				entries := make([]assistantwire.UIPlacementEntry, 0, len(stPicked))
+				for _, id := range stPicked {
+					recordAdopted(scope, adoptedStatus, id)
+					entries = append(entries, assistantwire.UIPlacementEntry{
+						ID:         id,
+						Binding:    &assistantwire.UIPlacementBinding{Group: "composer", Hosts: []string{"web"}},
+						Visibility: rapid.SampledFrom(visibilities).Draw(rt, "base_st_vis_"+string(scope)+"_"+string(id)),
+						Slot:       rapid.SampledFrom(slots).Draw(rt, "base_st_slot_"+string(scope)+"_"+string(id)),
+						Variant:    rapid.SampledFrom(variants).Draw(rt, "base_st_var_"+string(scope)+"_"+string(id)),
+					})
+				}
+				b := rawBucket{Scope: scope, RegionID: statusRegion, Entries: entries}
+				if rapid.Bool().Draw(rt, "base_st_order_flag_"+string(scope)) {
+					b.Order = rapid.Permutation(stPicked).Draw(rt, "base_st_order_"+string(scope))
+				}
+				baseline = append(baseline, b)
+			}
+		}
+
+		// Collect IDs active in every hostScope covered by scope (so override orders never include unbound IDs).
+		activePoolFor := func(scope assistantwire.UIPlacementScope, target map[assistantwire.UIPlacementScope]map[assistantwire.UIPlacementID]bool, canonical []assistantwire.UIPlacementID) []assistantwire.UIPlacementID {
+			var pool []assistantwire.UIPlacementID
+			for _, id := range canonical {
+				okAll := true
+				for _, hs := range hostScopes {
+					if scope == "global" || scope == hs || (scope == "compact" && hs == "web:compact") || (scope == "regular" && hs == "web:regular") {
+						if !target[hs][id] {
+							okAll = false
+							break
+						}
+					}
+				}
+				if okAll {
+					pool = append(pool, id)
+				}
+			}
+			return pool
+		}
+
+		for _, scope := range scopes {
+			actPool := activePoolFor(scope, adoptedActions, actionIDs)
+			stPool := activePoolFor(scope, adoptedStatus, statusIDs)
+
+			var actOvr rawBucket
+			actOvr.Scope = scope
+			actOvr.RegionID = actionsRegion
+			hasActOvr := false
+			if len(actPool) > 0 && rapid.Bool().Draw(rt, "ovr_act_flag_"+string(scope)) {
+				hasActOvr = true
+				for _, id := range pickSubset(rt, "ovr_act_"+string(scope), actPool) {
+					actOvr.Entries = append(actOvr.Entries, assistantwire.UIPlacementEntry{
+						ID:         id,
+						Visibility: rapid.SampledFrom(visibilities).Draw(rt, "ovr_act_vis_"+string(scope)+"_"+string(id)),
+						Slot:       rapid.SampledFrom(slots).Draw(rt, "ovr_act_slot_"+string(scope)+"_"+string(id)),
+						Variant:    rapid.SampledFrom(variants).Draw(rt, "ovr_act_var_"+string(scope)+"_"+string(id)),
+					})
+				}
+				if rapid.Bool().Draw(rt, "ovr_act_order_flag_"+string(scope)) {
+					actOvr.Order = pickSubset(rt, "ovr_act_order_"+string(scope), actPool)
+				}
+			}
+
+			var stOvr rawBucket
+			stOvr.Scope = scope
+			stOvr.RegionID = statusRegion
+			hasStOvr := false
+			if len(stPool) > 0 && rapid.Bool().Draw(rt, "ovr_st_flag_"+string(scope)) {
+				hasStOvr = true
+				for _, id := range pickSubset(rt, "ovr_st_"+string(scope), stPool) {
+					stOvr.Entries = append(stOvr.Entries, assistantwire.UIPlacementEntry{
+						ID:         id,
+						Visibility: rapid.SampledFrom(visibilities).Draw(rt, "ovr_st_vis_"+string(scope)+"_"+string(id)),
+						Slot:       rapid.SampledFrom(slots).Draw(rt, "ovr_st_slot_"+string(scope)+"_"+string(id)),
+						Variant:    rapid.SampledFrom(variants).Draw(rt, "ovr_st_var_"+string(scope)+"_"+string(id)),
+					})
+				}
+				if rapid.Bool().Draw(rt, "ovr_st_order_flag_"+string(scope)) {
+					stOvr.Order = pickSubset(rt, "ovr_st_order_"+string(scope), stPool)
+				}
+			}
+
+			// Optionally interleave via composer_status_positions when both sides have active pools.
+			if len(actPool) > 0 && len(stPool) > 0 && rapid.Bool().Draw(rt, "ovr_pos_flag_"+string(scope)) {
+				hasActOvr = true
+				hasStOvr = true
+				if len(actOvr.Order) == 0 {
+					actOvr.Order = rapid.Permutation(actPool).Draw(rt, "ovr_pos_act_order_"+string(scope))
+				}
+				if len(stOvr.Order) == 0 {
+					stOvr.Order = rapid.Permutation(stPool).Draw(rt, "ovr_pos_st_order_"+string(scope))
+				}
+				total := len(actOvr.Order) + len(stOvr.Order)
+				indices := make([]int, total)
+				for i := range indices {
+					indices[i] = i
+				}
+				picked := rapid.Permutation(indices).Draw(rt, "ovr_pos_idx_"+string(scope))[:len(stOvr.Order)]
+				slices.Sort(picked)
+				actOvr.StatusPositions = picked
+			}
+
+			if hasActOvr && (len(actOvr.Entries) > 0 || len(actOvr.Order) > 0 || len(actOvr.StatusPositions) > 0) {
+				overrides = append(overrides, actOvr)
+			}
+			if hasStOvr && (len(stOvr.Entries) > 0 || len(stOvr.Order) > 0) {
+				overrides = append(overrides, stOvr)
+			}
+		}
+
+		raw, err := json.Marshal(rawLayout{
+			Owner:     owner,
+			Revision:  "r-rapid",
+			Baseline:  baseline,
+			Overrides: overrides,
+		})
+		if err != nil {
+			rt.Fatal(err)
+		}
+		record := uiplacementsadapt.Record{Stored: raw, EntryPresentation: true, ComposerSlots: composerSlots}
+		state, err := uiplacementsadapt.ReadResolved(record, presentationRec, assistantwire.UIPlacementHostWeb, releasedSource)
+		if err != nil {
+			rt.Fatalf("ReadResolved error: %v", err)
+		}
+
+		for _, scope := range hostScopes {
+			// Check uniqueness across all buckets of this scope (same mount "").
+			seenIDs := map[assistantwire.UIPlacementID]assistantwire.UIPlacementRegionID{}
+			var gotActions, gotStatus *assistantwire.UIPlacementResolvedBucket
+			for i := range state.Resolved {
+				b := &state.Resolved[i]
+				if b.Scope != scope || b.Mount != "" {
+					continue
+				}
+				for _, entry := range b.Entries {
+					if prev, dup := seenIDs[entry.ID]; dup {
+						rt.Fatalf("scope %s: duplicate entry %q in %s and %s", scope, entry.ID, prev, b.RegionID)
+					}
+					seenIDs[entry.ID] = b.RegionID
+				}
+				switch b.RegionID {
+				case actionsRegion:
+					gotActions = b
+				case statusRegion:
+					gotStatus = b
+				}
+			}
+
+			projected, err := uiplacementsadapt.Project(record, presentationRec, scope)
+			if err != nil {
+				rt.Fatalf("Project(%s) error: %v", scope, err)
+			}
+			var effActive []assistantwire.UIPlacementEntry
+			var effActiveIDs []assistantwire.UIPlacementID
+			hasActiveStatus := false
+			for _, b := range projected {
+				if b.RegionID != actionsRegion {
+					continue
+				}
+				for _, e := range b.Entries {
+					if e.Binding == nil || !slices.Contains(e.Binding.Hosts, "web") {
+						continue
+					}
+					effActive = append(effActive, e)
+					effActiveIDs = append(effActiveIDs, e.ID)
+					if statusSet[e.ID] {
+						hasActiveStatus = true
+					}
+				}
+			}
+
+			if !hasActiveStatus {
+				if gotActions == nil || gotStatus == nil {
+					rt.Fatalf("scope %s (no active status): actions=%v status=%v, want both separate", scope, gotActions != nil, gotStatus != nil)
+				}
+				for _, e := range gotActions.Entries {
+					if statusSet[e.ID] {
+						rt.Fatalf("scope %s (no active status): status entry %q leaked into composer.actions", scope, e.ID)
+					}
+				}
+				continue
+			}
+
+			if gotStatus != nil {
+				rt.Fatalf("scope %s (active status): core/composer.status-bar must be omitted when merged into actions", scope)
+			}
+			if gotActions == nil {
+				rt.Fatalf("scope %s (active status): missing merged core/composer.actions bucket", scope)
+			}
+			var resolvedActiveIDs []assistantwire.UIPlacementID
+			resolvedByID := make(map[assistantwire.UIPlacementID]assistantwire.UIPlacementResolvedEntry, len(gotActions.Entries))
+			var unadoptedIDs []assistantwire.UIPlacementID
+			for _, e := range gotActions.Entries {
+				resolvedByID[e.ID] = e
+				if e.Source != assistantwire.UIPlacementResolvedSourceReleased {
+					resolvedActiveIDs = append(resolvedActiveIDs, e.ID)
+				} else {
+					unadoptedIDs = append(unadoptedIDs, e.ID)
+				}
+			}
+			if !slices.Equal(resolvedActiveIDs, effActiveIDs) {
+				rt.Fatalf("scope %s: active order in resolved=%v, want effective=%v\nfull resolved=%+v", scope, resolvedActiveIDs, effActiveIDs, gotActions.Entries)
+			}
+			for _, eff := range effActive {
+				got := resolvedByID[eff.ID]
+				if got.Visibility != eff.Visibility {
+					rt.Fatalf("scope %s entry %s: visibility=%q, want %q", scope, eff.ID, got.Visibility, eff.Visibility)
+				}
+				if eff.Slot != "" && got.Slot != eff.Slot {
+					rt.Fatalf("scope %s entry %s: slot=%q, want %q", scope, eff.ID, got.Slot, eff.Slot)
+				}
+				if eff.Variant != "" && got.Variant != eff.Variant {
+					rt.Fatalf("scope %s entry %s: variant=%q, want %q", scope, eff.ID, got.Variant, eff.Variant)
+				}
+			}
+			// Verify unadopted released entries retain their relative order [status..., actions...].
+			var wantUnadopted []assistantwire.UIPlacementID
+			activeSet := map[assistantwire.UIPlacementID]bool{}
+			for _, id := range effActiveIDs {
+				activeSet[id] = true
+			}
+			for _, id := range slices.Concat(statusIDs, actionIDs) {
+				if !activeSet[id] {
+					wantUnadopted = append(wantUnadopted, id)
+				}
+			}
+			if !slices.Equal(unadoptedIDs, wantUnadopted) {
+				rt.Fatalf("scope %s: unadopted order=%v, want %v", scope, unadoptedIDs, wantUnadopted)
+			}
+		}
+	})
 }
