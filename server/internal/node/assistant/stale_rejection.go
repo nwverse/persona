@@ -13,7 +13,7 @@ const (
 	StaleRecovering
 	staleTasks
 	staleNotWorking
-	staleNotDue
+	staleSilent
 	staleRecordUnknown
 	staleRecordActive
 	staleRecordRecent
@@ -27,7 +27,6 @@ var rejectionNames = [...]string{
 	StaleRecovering:        "recovering",
 	staleTasks:             "background_tasks",
 	staleNotWorking:        "not_turn_work",
-	staleNotDue:            "not_due",
 	staleRecordUnknown:     "record_unknown",
 	staleRecordActive:      "record_active",
 	staleRecordRecent:      "record_recent",
@@ -37,16 +36,20 @@ var rejectionNames = [...]string{
 	StaleStateChanged:      "state_changed",
 }
 
-func StaleProbeRejection(working bool, tasks int, quiet time.Duration, now, last time.Time, timing StaleTurnTiming) uint8 {
+func StaleProbeRejection(anyWorking, staleWorking, recovering bool, tasks int, quiet time.Duration, now, last time.Time, timing StaleTurnTiming) uint8 {
 	switch {
-	case StaleCheckDue(working, quiet, now, last, timing):
+	case !anyWorking || quiet < timing.Quiet():
+		return staleSilent
+	case recovering:
+		return StaleRecovering
+	case StaleCheckDue(staleWorking, quiet, now, last, timing):
 		return StaleAllowed
 	case tasks != 0:
 		return staleTasks
-	case !working:
+	case !staleWorking:
 		return staleNotWorking
 	default:
-		return staleNotDue
+		return staleSilent
 	}
 }
 
@@ -54,10 +57,12 @@ func StaleProbeRejection(working bool, tasks int, quiet time.Duration, now, last
 func ClaudeEvidenceRejection(status string, since, now time.Time, ok bool, timing StaleTurnTiming, id string, pathFor func(string) string) uint8 {
 	if !ClaudeRuntimeRecordIdle(status, since, now, ok, timing) {
 		switch {
-		case !ok || since.IsZero():
+		case !ok:
 			return staleRecordUnknown
 		case status != "idle" && status != "shell":
 			return staleRecordActive
+		case since.IsZero():
+			return staleRecordUnknown
 		default:
 			return staleRecordRecent
 		}
@@ -81,6 +86,8 @@ type rejectionKey struct {
 	reason  uint8
 }
 
+const maxRejectionKeys = 4096
+
 type rejectionLog struct {
 	mu    sync.Mutex
 	until map[rejectionKey]time.Time
@@ -95,7 +102,7 @@ func LogStaleRejection(id string, reason uint8, quiet time.Duration, logf func(s
 }
 
 func (l *rejectionLog) log(id string, reason uint8, quiet time.Duration, logf func(string, ...any)) {
-	if reason == StaleAllowed || int(reason) >= len(rejectionNames) {
+	if logf == nil || int(reason) >= len(rejectionNames) || rejectionNames[reason] == "" {
 		return
 	}
 	key := rejectionKey{sha256.Sum256([]byte(id)), reason}
@@ -112,17 +119,30 @@ func (l *rejectionLog) allow(key rejectionKey) bool {
 	if now.Before(l.until[key]) {
 		return false
 	}
-	if l.until == nil {
-		l.until = make(map[rejectionKey]time.Time)
-	}
 	if !now.Before(l.sweep) {
+		l.sweep = now.Add(window)
+		atCapacity := len(l.until) == maxRejectionKeys
 		for k, expiry := range l.until {
 			if !now.Before(expiry) {
 				delete(l.until, k)
+			} else if atCapacity && expiry.Before(l.sweep) {
+				l.sweep = expiry
 			}
 		}
-		l.sweep = now.Add(window)
+		if len(l.until) == 0 {
+			l.until = nil
+		}
+	}
+	// Preserve live windows at capacity. Drop new diagnostics until a slot expires.
+	if len(l.until) >= maxRejectionKeys {
+		return false
+	}
+	if l.until == nil {
+		l.until = make(map[rejectionKey]time.Time)
 	}
 	l.until[key] = now.Add(window)
+	if len(l.until) == maxRejectionKeys {
+		l.sweep = time.Time{} // Sweep on the next miss, even within the window.
+	}
 	return true
 }

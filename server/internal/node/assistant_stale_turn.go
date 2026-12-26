@@ -58,36 +58,36 @@ func (n *Node) reconcileStaleTurnWith(p *assistantProc, timing nodeassistant.Sta
 	n.mu.Lock()
 	_, recovering := n.recoveryReg().Get(p.id)
 	n.mu.Unlock()
-	if recovering {
-		nodeassistant.LogStaleRejection(p.id, nodeassistant.StaleRecovering, p.quiet(), n.logf)
-		return false
-	}
 	now := time.Now()
 	p.mu.Lock()
-	reason := nodeassistant.StaleProbeRejection(p.staleWorkingLocked(), len(p.tasks), p.quiet(), now, p.staleLooked, timing)
+	anyWorking, staleWorking := p.workingLocked(), p.staleWorkingLocked()
+	quiet := p.quiet()
+	reason := nodeassistant.StaleProbeRejection(
+		anyWorking, staleWorking, recovering, len(p.tasks), quiet, now, p.staleLooked, timing,
+	)
 	if reason == nodeassistant.StaleAllowed {
 		p.staleLooked = now
 	}
 	out := p.lastOut.Load()
 	p.mu.Unlock()
 	if reason != nodeassistant.StaleAllowed {
-		nodeassistant.LogStaleRejection(p.id, reason, p.quiet(), n.logf)
+		nodeassistant.LogStaleRejection(p.id, reason, quiet, n.logf)
 		return false
 	}
 	status, since, ok := claudeTurn(n, p)
 	if reason := nodeassistant.ClaudeEvidenceRejection(status, since, now, ok, timing, p.id, n.transcriptPath); reason != nodeassistant.StaleAllowed {
-		nodeassistant.LogStaleRejection(p.id, reason, p.quiet(), n.logf)
+		nodeassistant.LogStaleRejection(p.id, reason, quiet, n.logf)
 		return false
 	}
 	p.mu.Lock()
 	if !p.alive() || p.lastOut.Load() != out || p.reading.Load() > 0 || !p.staleWorkingLocked() {
 		p.mu.Unlock() // it printed meanwhile, or something of its own began
-		nodeassistant.LogStaleRejection(p.id, nodeassistant.StaleStateChanged, p.quiet(), n.logf)
+		nodeassistant.LogStaleRejection(p.id, nodeassistant.StaleStateChanged, quiet, n.logf)
 		return false
 	}
 	busy, held := p.busy, len(p.written)
 	p.busy, p.written = false, nil
-	quiet := p.quiet()
+	quiet = p.quiet()
 	p.mu.Unlock()
 	n.logf("assistant %s: working (busy %v, %d messages held) with nothing printed for %s, but Claude Code says %s since %s and the transcript's turn ended: the turn is over",
 		short(p.id), busy, held, quiet.Round(time.Second), status, since.UTC().Format(time.RFC3339))
