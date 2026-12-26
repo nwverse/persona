@@ -205,7 +205,7 @@ func TestCodexRemoteAnswerOutlivesItsConnection(t *testing.T) {
 		return codexRemoteAskMessage("item/commandExecution/requestApproval", map[string]any{"threadId": remoteRaw, "itemId": item, "command": "go test ./..."})
 	}
 	kept := func(item string) bool {
-		_, ok := n.codexKept.Answer(codexask.RemoteRequest{Request: codexask.Request{ThreadID: remoteRaw}}, "17", asks(item).Params)
+		_, ok := n.codexKept.Answer(codexask.RemoteRequest{Request: codexask.Request{ThreadID: remoteRaw}}, codexRequestKey(asks(item).ID), asks(item).Params)
 		return ok
 	}
 	c.request(asks("one"), false)
