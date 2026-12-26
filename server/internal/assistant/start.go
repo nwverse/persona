@@ -1986,7 +1986,7 @@ func (s *Service) sendParamsOwn(ctx context.Context, p SendParams) (map[string]a
 		return nil, false, err
 	}
 	if err := s.roomRefusesSend(ctx, p.MachineID, p.SessionID, p.Lang); err != nil {
-		return nil, false, err // an ended room: 409 meeting_ended (meeting_room.go)
+		return nil, false, err // a room whose recording is not ready: 400 with its words (meetingbook)
 	}
 	if s.isGuest(ctx, p.MachineID, p.SessionID) {
 		// A guest conversation keeps what it started on: no launcher, model or mode picked for a message (the node
