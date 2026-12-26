@@ -1,4 +1,4 @@
-package node
+package doctor
 
 import (
 	"bytes"
@@ -6,9 +6,10 @@ import (
 	"errors"
 )
 
-// KERN_PROCARGS2 contains argc, the executable path and padding, followed by
-// exactly argc NUL-terminated arguments. Never parse the environment after them.
-func updateDarwinArgv(data []byte) ([]string, error) {
+// ParseDarwinArgv parses a KERN_PROCARGS2 buffer: argc, the executable path and
+// padding, followed by exactly argc NUL-terminated arguments. It never reads
+// the environment entries after them.
+func ParseDarwinArgv(data []byte) ([]string, error) {
 	invalid := errors.New("incomplete process arguments")
 	if len(data) < 4 {
 		return nil, invalid
@@ -35,10 +36,12 @@ func updateDarwinArgv(data []byte) ([]string, error) {
 	return args, nil
 }
 
-// darwinExecPath is the executable path of KERN_PROCARGS2: the file the kernel ran, kept ahead of the arguments.
-// A process that renames itself rewrites only its arguments (Node.js's process.title: Paseo's supervisor is "Paseo
-// Supervisor", which is also what `ps -o comm=` shows), so this still says what it runs.
-func darwinExecPath(data []byte) (string, error) {
+// ParseDarwinExecPath returns the executable path of KERN_PROCARGS2: the file
+// the kernel ran, kept ahead of the arguments. A process that renames itself
+// rewrites only its arguments (Node.js's process.title: Paseo's supervisor is
+// "Paseo Supervisor", which is also what `ps -o comm=` shows), so this still
+// says what it runs.
+func ParseDarwinExecPath(data []byte) (string, error) {
 	if len(data) < 4 {
 		return "", errors.New("incomplete process arguments")
 	}

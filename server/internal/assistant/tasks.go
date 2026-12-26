@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
-	"github.com/nwverse/persona/server/internal/assistant/conversationtopics/topicprogress"
 	"github.com/nwverse/persona/server/internal/assistant/dbpools"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/assistant/duphints"
@@ -963,7 +962,11 @@ func (s *Service) appendFeedItem(ctx context.Context, id string, once bool, conv
 		}
 		it.Body = raw
 	}
-	if st := s.store(); st == nil {
+	st := s.store()
+	if it, err = feedwindow.ResolveWrite(ctx, kind, it, st); err != nil {
+		return FeedItem{}, false, err
+	}
+	if st == nil {
 		s.tasks.mu.Lock()
 		if kind == feedMessage && s.duplicateDismissedDraft(it) {
 			s.tasks.mu.Unlock()
@@ -975,26 +978,8 @@ func (s *Service) appendFeedItem(ctx context.Context, id string, once bool, conv
 		}
 		s.tasks.feed[conversation] = append(s.tasks.feed[conversation], it)
 		s.tasks.mu.Unlock()
-	} else {
-		if once {
-			if have, err := st.FeedItem(ctx, id); err != nil {
-				return FeedItem{}, false, err
-			} else if have != nil {
-				return FeedItem{}, false, nil
-			}
-		}
-		row := db.FeedRow{ID: it.ID, Conversation: conversation, At: it.At, Kind: kind, Ref: ref, Body: it.Body}
-		if ds, ok := st.(draftFeedStore); kind == feedMessage && ok {
-			inserted, err := ds.AppendDraftFeed(ctx, row)
-			if err != nil || !inserted {
-				return FeedItem{}, true, err
-			}
-		} else if err := topicprogress.AppendFeed(ctx, st, row, body); err != nil {
-			if have, lookErr := st.FeedItem(ctx, id); once && lookErr == nil && have != nil {
-				return FeedItem{}, false, nil // written meanwhile by another look at the same turn
-			}
-			return FeedItem{}, false, err
-		}
+	} else if fresh, proceed, err := feedwindow.AppendStored(ctx, st, it, body, once); err != nil || !proceed {
+		return FeedItem{}, fresh, err
 	}
 	s.fleet.told.Wrote(toldHost{s}, kind, ref, conversation)
 	s.broadcastFeedItem(ctx, conversation, s.presentFeedItem(ctx, it, nil))
@@ -1054,6 +1039,14 @@ func (s *Service) feedItems(ctx context.Context, conversation string, since time
 		return nil, err
 	}
 	return s.resolveInterruptions(ctx, conversation, s.shownFeed(ctx, conversation, items)), nil
+}
+
+// rawFeedAll is rawFeed without the 500-row store cap, for historical branch attribution.
+func (s *Service) rawFeedAll(ctx context.Context, conversation string, since time.Time) ([]FeedItem, error) {
+	if st := s.store(); st != nil {
+		return feedwindow.AllFeedItems(ctx, st, conversation, since)
+	}
+	return s.rawFeed(ctx, conversation, since)
 }
 
 // rawFeed is feedItems as stored, with nothing worked out on reading.
@@ -1613,6 +1606,9 @@ func (s *Service) taskRoutes() {
 		if err == nil && read.Bounded() {
 			items, err = s.openFeed(ctx, id, since, window.at, items)
 		}
+		if err == nil && !window.before {
+			items = feedwindow.FilterAfterClearFence(items, window.clearEpoch, window.beforeSeq)
+		}
 		if err != nil {
 			status := http.StatusServiceUnavailable
 			if errors.Is(err, feedwindow.ErrCursor) {
@@ -1716,6 +1712,9 @@ func (s *Service) taskRoutes() {
 		}
 		if window.at != nil {
 			out["clear_floor_at"] = window.at
+		}
+		if window.seq != nil {
+			out["clear_floor_seq"] = *window.seq
 		}
 		if paginated {
 			out["next_cursor"] = nextCursor
