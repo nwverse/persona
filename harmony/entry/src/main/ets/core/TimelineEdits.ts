@@ -2,6 +2,8 @@
 //
 // Timeline editing is offered only when the public placement owner advertises
 // `ui_placements_timeline_v2` and provides `recommendation.timeline`.
+// HarmonyOS exposes per-class inside/outside position editing only; initial disclosure, grouping,
+// and style are not yet read by HarmonyOS rendering and are intentionally omitted.
 // Before the first edit (`layout.timeline?.adopted !== true`), the UI explains that changes apply
 // to all assistants, previews any pre-existing inactive choices, and submits `take_over_timeline`
 // as the first operation of the batch followed by the user's edit. Once adopted, subsequent edits
@@ -13,17 +15,12 @@ import type {
   UIPlacementPatch,
   UIPlacementScope,
   UIPlacementSetTimelinePosition,
-  UIPlacementSetTimelineScene,
   UIPlacementTakeOverTimeline,
   UIPlacementTimelineBucket,
   UIPlacementTimelineCatalogEntry,
   UIPlacementTimelineClassID,
-  UIPlacementTimelineDisclosure,
   UIPlacementTimelineEntry,
-  UIPlacementTimelineGrouping,
-  UIPlacementTimelineLeaf,
   UIPlacementTimelinePosition,
-  UIPlacementTimelineStyle,
 } from '../models/UIPlacementsWire';
 import { harmonyPlacementScope, placementEditorWritable } from './UIPlacementProjection';
 import type { UIPlacementFormFactor } from './UIPlacementProjection';
@@ -53,18 +50,6 @@ export interface HarmonyTimelineEditor {
   readonly recommendationDigest: string;
   readonly rows: readonly HarmonyTimelineClassRow[];
   readonly inactiveChoices: readonly HarmonyTimelineInactiveChoice[];
-  readonly disclosure: UIPlacementTimelineDisclosure;
-  readonly disclosures: readonly UIPlacementTimelineDisclosure[];
-  readonly grouping: UIPlacementTimelineGrouping;
-  readonly groupings: readonly UIPlacementTimelineGrouping[];
-  readonly style: UIPlacementTimelineStyle;
-  readonly styles: readonly UIPlacementTimelineStyle[];
-}
-
-export interface HarmonyTimelineSceneUpdate {
-  readonly initial_disclosure?: UIPlacementTimelineDisclosure;
-  readonly grouping?: UIPlacementTimelineGrouping;
-  readonly style?: UIPlacementTimelineStyle;
 }
 
 export type HarmonyTimelinePositionChoice = UIPlacementTimelinePosition | 'restore';
@@ -176,13 +161,6 @@ export function harmonyTimelineEditor(
     canRestore: canEdit && adopted && hasExactClassOverride(read, scope, entry.class_id),
   }));
 
-  const disclosures = Array.isArray(read.recommendation.timeline.disclosures)
-    ? read.recommendation.timeline.disclosures : [];
-  const groupings = Array.isArray(read.recommendation.timeline.groupings)
-    ? read.recommendation.timeline.groupings : [];
-  const styles = Array.isArray(read.recommendation.timeline.styles)
-    ? read.recommendation.timeline.styles : [];
-
   return {
     adopted,
     needsTakeover: !adopted,
@@ -192,12 +170,6 @@ export function harmonyTimelineEditor(
     recommendationDigest: read.recommendation.digest,
     rows,
     inactiveChoices: timelineInactiveChoices(read),
-    disclosure: effective?.initial_disclosure ?? disclosures[0] ?? 'collapsed',
-    disclosures,
-    grouping: effective?.grouping ?? groupings[0] ?? 'adjacent',
-    groupings,
-    style: effective?.style ?? styles[0] ?? 'compact',
-    styles,
   };
 }
 
@@ -247,67 +219,20 @@ export function timelinePositionEditPatch(
   return { owner: read.layout.owner, revision: read.layout.revision, operations };
 }
 
-/**
- * Build a PATCH updating timeline scene leaves (`initial_disclosure`, `grouping`, `style`).
- * Before adoption, prepends `take_over_timeline` as the first operation of the atomic batch.
- */
-export function timelineSceneEditPatch(
-  read: UIPlacementRead | undefined,
-  formFactor: UIPlacementFormFactor,
-  scene: HarmonyTimelineSceneUpdate,
-  keepInactiveChoices?: boolean,
-): UIPlacementPatch | undefined {
-  if (!read || read.timelineV2 !== true || !read.recommendation.digest || !read.recommendation.timeline) {
-    return undefined;
-  }
-  const timelineRec = read.recommendation.timeline;
-  const setOp: UIPlacementSetTimelineScene = {
-    op: 'set_timeline_scene',
-    scope: harmonyPlacementScope(formFactor),
-  };
-  let hasLeaf = false;
-  if (scene.initial_disclosure !== undefined) {
-    if (!timelineRec.disclosures.includes(scene.initial_disclosure)) return undefined;
-    setOp.initial_disclosure = scene.initial_disclosure;
-    hasLeaf = true;
-  }
-  if (scene.grouping !== undefined) {
-    if (!timelineRec.groupings.includes(scene.grouping)) return undefined;
-    setOp.grouping = scene.grouping;
-    hasLeaf = true;
-  }
-  if (scene.style !== undefined) {
-    if (!timelineRec.styles.includes(scene.style)) return undefined;
-    setOp.style = scene.style;
-    hasLeaf = true;
-  }
-  if (!hasLeaf) return undefined;
-
-  const operations: UIPlacementOp[] = [];
-  if (read.layout.timeline?.adopted !== true) {
-    operations.push(buildTakeOverOp(read, keepInactiveChoices));
-  }
-  operations.push(setOp);
-  return { owner: read.layout.owner, revision: read.layout.revision, operations };
-}
-
-/** Clear one timeline override leaf once the timeline is adopted. */
+/** Clear one timeline position override once the timeline is adopted. */
 export function timelineClearOverridePatch(
   read: UIPlacementRead | undefined,
   formFactor: UIPlacementFormFactor,
-  leaf: UIPlacementTimelineLeaf,
-  classId?: UIPlacementTimelineClassID,
+  classId: UIPlacementTimelineClassID,
 ): UIPlacementPatch | undefined {
-  if (!read || read.timelineV2 !== true || read.layout.timeline?.adopted !== true) return undefined;
-  if (leaf === 'position' && !classId) return undefined;
-  if (leaf !== 'position' && classId !== undefined) return undefined;
+  if (!read || read.timelineV2 !== true || read.layout.timeline?.adopted !== true || !classId) return undefined;
   const scope = harmonyPlacementScope(formFactor);
-  if (leaf === 'position' && classId && !hasExactClassOverride(read, scope, classId)) return undefined;
+  if (!hasExactClassOverride(read, scope, classId)) return undefined;
   const clearOp: UIPlacementClearTimelineOverride = {
     op: 'clear_timeline_override',
     scope,
-    leaf,
+    leaf: 'position',
+    class_id: classId,
   };
-  if (classId !== undefined) clearOp.class_id = classId;
   return { owner: read.layout.owner, revision: read.layout.revision, operations: [clearOp] };
 }

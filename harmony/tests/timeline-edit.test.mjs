@@ -33,7 +33,6 @@ const {
   timelineClearOverridePatch,
   timelineInactiveChoices,
   timelinePositionEditPatch,
-  timelineSceneEditPatch,
 } = await import(pathToFileURL(path.join(coreDir, 'TimelineEdits.ts')).href);
 
 const {
@@ -161,25 +160,7 @@ test('timeline-compat.json fixture: pre-adoption inactive choices and take_over_
   assert.equal('keep_inactive_choices' in patchOmitted.operations[0], false);
 });
 
-test('first scene edit prepends take_over_timeline; subsequent adopted edits omit take_over_timeline and allow restore', () => {
-  const preAdoption = makeRead({ adopted: false });
-  const sceneTakeover = timelineSceneEditPatch(
-    preAdoption,
-    'regular',
-    { initial_disclosure: 'expanded', grouping: 'same_class', style: 'card' },
-    true,
-  );
-  assert.ok(sceneTakeover);
-  assert.equal(sceneTakeover.operations.length, 2);
-  assert.equal(sceneTakeover.operations[0].op, 'take_over_timeline');
-  assert.deepEqual(sceneTakeover.operations[1], {
-    op: 'set_timeline_scene',
-    scope: 'harmony:regular',
-    initial_disclosure: 'expanded',
-    grouping: 'same_class',
-    style: 'card',
-  });
-
+test('subsequent adopted edits omit take_over_timeline and allow restoring overridden positions', () => {
   const adoptedRead = makeRead({
     revision: 'r2',
     adopted: true,
@@ -189,9 +170,6 @@ test('first scene edit prepends take_over_timeline; subsequent adopted edits omi
     effectiveTimeline: [
       {
         scope: 'harmony:compact',
-        initial_disclosure: 'expanded',
-        grouping: 'same_class',
-        style: 'card',
         entries: [
           { class_id: 'supervision', position: 'outside' },
           { class_id: 'patrol_followup', position: 'inside' },
@@ -206,9 +184,6 @@ test('first scene edit prepends take_over_timeline; subsequent adopted edits omi
   assert.ok(editor);
   assert.equal(editor.adopted, true);
   assert.equal(editor.needsTakeover, false);
-  assert.equal(editor.disclosure, 'expanded');
-  assert.equal(editor.grouping, 'same_class');
-  assert.equal(editor.style, 'card');
   const supRow = editor.rows.find((r) => r.classId === 'supervision');
   assert.equal(supRow.position, 'outside');
   assert.equal(supRow.canRestore, true);
@@ -218,36 +193,29 @@ test('first scene edit prepends take_over_timeline; subsequent adopted edits omi
   assert.deepEqual(adoptedPos.operations, [
     { op: 'set_timeline_position', scope: 'harmony:compact', class_id: 'patrol_followup', position: 'outside' },
   ]);
-  const adoptedScene = timelineSceneEditPatch(adoptedRead, 'compact', { style: 'compact' });
-  assert.deepEqual(adoptedScene.operations, [
-    { op: 'set_timeline_scene', scope: 'harmony:compact', style: 'compact' },
-  ]);
-  const clearOp = timelineClearOverridePatch(adoptedRead, 'compact', 'position', 'supervision');
+  const clearOp = timelineClearOverridePatch(adoptedRead, 'compact', 'supervision');
   assert.deepEqual(clearOp.operations, [
     { op: 'clear_timeline_override', scope: 'harmony:compact', leaf: 'position', class_id: 'supervision' },
   ]);
   // Non-overridden class cannot be cleared.
-  assert.equal(timelineClearOverridePatch(adoptedRead, 'compact', 'position', 'patrol_followup'), undefined);
+  assert.equal(timelineClearOverridePatch(adoptedRead, 'compact', 'patrol_followup'), undefined);
 });
 
-test('fail closed on protected/unknown/non-Harmony classes, invalid scene leaves, and legacy Hubs without timeline_v2', () => {
+test('fail closed on protected/unknown/non-Harmony classes and legacy Hubs without timeline_v2', () => {
   const read = makeRead({ adopted: true });
   assert.equal(timelinePositionEditPatch(read, 'compact', 'protected', 'inside'), undefined);
   assert.equal(timelinePositionEditPatch(read, 'compact', 'unknown', 'inside'), undefined);
   assert.equal(timelinePositionEditPatch(read, 'compact', 'draft_suggestion', 'inside'), undefined);
   assert.equal(timelinePositionEditPatch(read, 'compact', 'supervision', 'hidden'), undefined);
-  assert.equal(timelineSceneEditPatch(read, 'compact', {}), undefined);
-  assert.equal(timelineSceneEditPatch(read, 'compact', { style: 'invalid' }), undefined);
-  assert.equal(timelineClearOverridePatch(makeRead({ adopted: false }), 'compact', 'position', 'supervision'), undefined);
+  assert.equal(timelineClearOverridePatch(makeRead({ adopted: false }), 'compact', 'supervision'), undefined);
 
   // Older Hub without ui_placements_timeline_v2 returns undefined so UI keeps legacy background switch.
   const legacyRead = makeRead({ timelineV2: false });
   assert.equal(harmonyTimelineEditor(legacyRead, 'compact', 'ready'), undefined);
   assert.equal(timelinePositionEditPatch(legacyRead, 'compact', 'supervision', 'outside'), undefined);
-  assert.equal(timelineSceneEditPatch(legacyRead, 'compact', { style: 'card' }), undefined);
 });
 
-test('UIPlacementReads negotiates timeline_v2, submits take_over_timeline batch, rereads, and blocks timeline ops on v1 Hubs', async () => {
+test('UIPlacementReads negotiates timeline_v2 with (view, resolvedHost, timeline), submits take_over_timeline batch, rereads, and blocks timeline ops on v1 Hubs', async () => {
   const helloV2 = {
     hub_id: 'example-hub',
     features: ['ui_placements_v1', UI_PLACEMENTS_TIMELINE_V1_FEATURE, UI_PLACEMENTS_TIMELINE_V2_FEATURE],
@@ -270,8 +238,8 @@ test('UIPlacementReads negotiates timeline_v2, submits take_over_timeline batch,
   await reads.connect(
     helloV2,
     'example-hub',
-    async (view, timeline) => {
-      getCalls.push({ view, timeline });
+    async (view, resolvedHost, timeline) => {
+      getCalls.push({ view, resolvedHost, timeline });
       return current;
     },
     async (patch, view, timeline) => {
@@ -292,9 +260,6 @@ test('UIPlacementReads negotiates timeline_v2, submits take_over_timeline batch,
         effective_timeline: [
           {
             scope: 'harmony:compact',
-            initial_disclosure: 'collapsed',
-            grouping: 'adjacent',
-            style: 'compact',
             entries: [{ class_id: 'supervision', position: 'outside' }],
           },
         ],
@@ -346,7 +311,7 @@ test('UIPlacementReads negotiates timeline_v2, submits take_over_timeline batch,
   assert.equal(decoded?.effectiveTimeline?.[0]?.entries?.[0]?.position, 'outside');
 });
 
-test('all HarmonyOS locales ship every timeline class label and the all-assistants takeover notice', () => {
+test('all HarmonyOS locales ship every timeline class label and the all-assistants takeover notice without unsupported scene keys', () => {
   const allClasses = [
     'supervision', 'conversation_relay', 'patrol_followup', 'scheduled_task', 'settled_dispatch',
     'settled_approval', 'inbox_auto_forward', 'extension_info', 'task_done_notice', 'auto_rollover',
@@ -356,6 +321,13 @@ test('all HarmonyOS locales ship every timeline class label and the all-assistan
   const requiredUiKeys = [
     'timeline_editor_position_inside',
     'timeline_editor_position_outside',
+    'timeline_takeover_title',
+    'timeline_takeover_all_assistants_notice',
+    'timeline_takeover_inactive_heading',
+    'timeline_takeover_keep_inactive',
+    'timeline_takeover_confirm',
+  ];
+  const removedSceneKeys = [
     'timeline_editor_disclosure',
     'timeline_editor_disclosure_collapsed',
     'timeline_editor_disclosure_expanded',
@@ -366,11 +338,6 @@ test('all HarmonyOS locales ship every timeline class label and the all-assistan
     'timeline_editor_style',
     'timeline_editor_style_compact',
     'timeline_editor_style_card',
-    'timeline_takeover_title',
-    'timeline_takeover_all_assistants_notice',
-    'timeline_takeover_inactive_heading',
-    'timeline_takeover_keep_inactive',
-    'timeline_takeover_confirm',
   ];
 
   for (const locale of ['base', 'en_US', 'zh_CN', 'ja_JP']) {
@@ -389,6 +356,9 @@ test('all HarmonyOS locales ship every timeline class label and the all-assistan
     for (const key of requiredUiKeys) {
       assert.ok(byName.get(key), `${locale} missing timeline UI key ${key}`);
     }
+    for (const key of removedSceneKeys) {
+      assert.equal(byName.has(key), false, `${locale} must not carry unsupported scene key ${key}`);
+    }
     if (locale === 'zh_CN') {
       assert.match(byName.get('timeline_takeover_all_assistants_notice'), /将应用到所有助手/);
     }
@@ -398,12 +368,16 @@ test('all HarmonyOS locales ship every timeline class label and the all-assistan
   }
 });
 
-test('ConversationLayoutSettings wires native timeline editing, takeover sheet, all-assistants notice, and keep_inactive_choices', () => {
+test('ConversationLayoutSettings wires per-class position editing and takeover sheet without unsupported scene controls', () => {
+  const editsSource = fs.readFileSync(path.join(coreDir, 'TimelineEdits.ts'), 'utf8');
+  assert.equal(editsSource.includes('timelineSceneEditPatch'), false);
+
   const source = fs.readFileSync(path.join(componentsDir, 'ConversationLayoutSettings.ets'), 'utf8');
   assert.match(source, /harmonyTimelineEditor/);
   assert.match(source, /timelinePositionEditPatch/);
-  assert.match(source, /timelineSceneEditPatch/);
   assert.match(source, /timelineClearOverridePatch/);
+  assert.equal(source.includes('timelineSceneEditPatch'), false);
+  assert.equal(source.includes('timelineSceneCard'), false);
   assert.match(source, /timeline_takeover_all_assistants_notice/);
   assert.match(source, /timelineTakeoverSheet/);
   assert.match(source, /timelineKeepInactive/);
@@ -413,4 +387,13 @@ test('ConversationLayoutSettings wires native timeline editing, takeover sheet, 
 
   const clientSource = fs.readFileSync(path.join(modelsDir, 'ClientModel.ets'), 'utf8');
   assert.match(clientSource, /async editTimelinePlacement\(/);
+
+  // Confirm no timelineOrResolvedHost overload remains.
+  for (const file of [
+    path.join(coreDir, 'UIPlacementReads.ts'),
+    path.join(modelsDir, 'HubRepository.ets'),
+    path.join(modelsDir, 'ClientConnectionController.ets'),
+  ]) {
+    assert.equal(fs.readFileSync(file, 'utf8').includes('timelineOrResolvedHost'), false, file);
+  }
 });

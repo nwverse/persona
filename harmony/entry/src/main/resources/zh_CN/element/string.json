@@ -14849,46 +14849,6 @@
       "value": "单独显示"
     },
     {
-      "name": "timeline_editor_disclosure",
-      "value": "默认展开方式"
-    },
-    {
-      "name": "timeline_editor_disclosure_collapsed",
-      "value": "默认收起"
-    },
-    {
-      "name": "timeline_editor_disclosure_expanded",
-      "value": "默认展开"
-    },
-    {
-      "name": "timeline_editor_grouping",
-      "value": "合并方式"
-    },
-    {
-      "name": "timeline_editor_grouping_adjacent",
-      "value": "相邻合并"
-    },
-    {
-      "name": "timeline_editor_grouping_same_class",
-      "value": "同类合并"
-    },
-    {
-      "name": "timeline_editor_grouping_single",
-      "value": "逐条展示"
-    },
-    {
-      "name": "timeline_editor_style",
-      "value": "展示样式"
-    },
-    {
-      "name": "timeline_editor_style_compact",
-      "value": "紧凑"
-    },
-    {
-      "name": "timeline_editor_style_card",
-      "value": "卡片"
-    },
-    {
       "name": "timeline_takeover_title",
       "value": "启用统一时间线折叠"
     },

@@ -70,7 +70,7 @@ function mergeDirectoryRichRow(base: Record<string, Object>, incoming: Record<st
   return out;
 }
 
-function publicPlacementPath(view: string, timeline: boolean = false, resolvedHost: string = ''): string {
+function publicPlacementPath(view: string, resolvedHost: string = '', timeline: boolean = false): string {
   const params: string[] = [];
   if (view) {
     params.push('view=' + segment(view));
@@ -154,14 +154,11 @@ export class HubRepository {
       this.inFlightGets.delete(drop[i]);
     }
   }
-  publicUIPlacements(view: string, timelineOrResolvedHost: boolean | string = false,
-    resolvedHost: string = ''): Promise<Record<string, Object>> {
-    const timeline = timelineOrResolvedHost === true;
-    const host = typeof timelineOrResolvedHost === 'string' ? timelineOrResolvedHost : resolvedHost;
-    return this.call(publicPlacementPath(view, timeline, host));
+  publicUIPlacements(view: string, resolvedHost: string = '', timeline: boolean = false): Promise<Record<string, Object>> {
+    return this.call(publicPlacementPath(view, resolvedHost, timeline));
   }
   async patchPublicUIPlacements(patch: UIPlacementPatch, view: string, timeline: boolean = false): Promise<Record<string, Object>> {
-    return this.patchUIPlacements(publicPlacementPath(view, timeline), patch);
+    return this.patchUIPlacements(publicPlacementPath(view, '', timeline), patch);
   }
   privateUIPlacements(manager: string): Promise<Record<string, Object>> {
     return this.call('/api/v1/managers/' + segment(manager) + '/navigation/placements');

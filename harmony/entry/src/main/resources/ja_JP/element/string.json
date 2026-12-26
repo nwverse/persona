@@ -14849,46 +14849,6 @@
       "value": "個別に表示"
     },
     {
-      "name": "timeline_editor_disclosure",
-      "value": "初期状態"
-    },
-    {
-      "name": "timeline_editor_disclosure_collapsed",
-      "value": "折りたたみ"
-    },
-    {
-      "name": "timeline_editor_disclosure_expanded",
-      "value": "展開"
-    },
-    {
-      "name": "timeline_editor_grouping",
-      "value": "グループ化"
-    },
-    {
-      "name": "timeline_editor_grouping_adjacent",
-      "value": "連続項目をまとめる"
-    },
-    {
-      "name": "timeline_editor_grouping_same_class",
-      "value": "同じ種類をまとめる"
-    },
-    {
-      "name": "timeline_editor_grouping_single",
-      "value": "1件ずつ表示"
-    },
-    {
-      "name": "timeline_editor_style",
-      "value": "スタイル"
-    },
-    {
-      "name": "timeline_editor_style_compact",
-      "value": "コンパクト"
-    },
-    {
-      "name": "timeline_editor_style_card",
-      "value": "カード"
-    },
-    {
       "name": "timeline_takeover_title",
       "value": "共通タイムライン折りたたみを有効化"
     },
