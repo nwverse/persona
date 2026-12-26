@@ -96,3 +96,46 @@ func TestReplyToARefusedCardReachesNoEarlierQuestion(t *testing.T) {
 		}
 	}
 }
+
+// Words that are no reply to a card the core refuses from a channel are an ordinary message while it waits, also with an
+// earlier question that would take any words: the owner saw the card last, so they are not for what was asked before it.
+func TestOrdinaryWordsPastARefusedCardReachNoEarlierQuestion(t *testing.T) {
+	question := proto.Interaction{ID: "question", Kind: proto.IxQuestion, Questions: []proto.Question{{Question: "Which database?",
+		Options: []proto.QuestionOption{{Label: "SQLite"}, {Label: "PostgreSQL"}}}}}
+	plan := proto.Interaction{ID: "plan", Kind: proto.IxPlan, Plan: "Ship it"}
+	inApp := proto.Interaction{ID: "app", Kind: proto.IxPermission, ToolName: proto.SecretHandoffTool, Summary: "Hand over a secret"}
+	inTerminal := proto.Interaction{ID: "terminal", Kind: proto.IxScreen, TerminalOnly: true, Dialog: &screen.Dialog{Question: "Pick a colour",
+		Options: []screen.Option{{Key: "k1", Label: "red"}, {Key: "k2", Label: "blue"}}}}
+	for name, c := range map[string]struct {
+		asked []proto.Interaction
+		text  string
+		taken bool
+	}{
+		"question, app card":               {[]proto.Interaction{question, inApp}, "how is the build?", false},
+		"question, terminal card":          {[]proto.Interaction{question, inTerminal}, "how is the build?", false},
+		"question, number of no option":    {[]proto.Interaction{question, inTerminal}, "9", false},
+		"plan, app card":                   {[]proto.Interaction{plan, inApp}, "how is the build?", false},
+		"no refused card":                  {[]proto.Interaction{question}, "how is the build?", true},
+		"a question after the refused one": {[]proto.Interaction{inApp, question}, "how is the build?", true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			chat := &askChat{now: time.Unix(1000, 0), pending: map[string]time.Time{}}
+			for _, ix := range c.asked {
+				chat.now = chat.now.Add(time.Minute)
+				ix.CreatedAt = chat.now
+				chat.pending[ix.ID] = ix.CreatedAt
+				channelpace.AskInChannel(t.Context(), chat, "examplechat", ix)
+			}
+			if len(chat.asks) != len(c.asked) {
+				t.Fatalf("%d of %d cards wait", len(chat.asks), len(c.asked))
+			}
+			taken, err := channelpace.AnswerAsk(t.Context(), chat, channelpace.NewBinding("examplechat", "", 0, 0, 0), channel.Message{Text: c.text}, c.text, "act", func(string) {}, nil)
+			if err != nil || taken != c.taken || (len(chat.answered) > 0) != c.taken {
+				t.Fatalf("%q: taken %v, answered %v, err %v; want taken %v", c.text, taken, chat.answered, err, c.taken)
+			}
+			if len(chat.asks) != len(c.asked) && !c.taken {
+				t.Fatalf("an ordinary message dropped a waiting card: %d left", len(chat.asks))
+			}
+		})
+	}
+}
