@@ -499,7 +499,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 	}
 	var memDir string
 	if !noOwnerData {
-		if origin != originInbox && !(oneMemory(cwd) && n.assistantLark(ctx).AutoMemoryOff) {
+		if origin != originInbox && !n.localMemoryOff(ctx, cwd) {
 			memDir = n.memoryForUse(cwd)
 		}
 	}
@@ -536,7 +536,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 	standing := !noOwnerData && origin != originInbox && h.standingMemory()
 	tellOpening := !noOwnerData && origin != originInbox && h.openingRecord()
 	nodeassistant.ApplyRuntimeOpening(tellOpening, turn, opening, cwd)
-	firstMemory := runtimeextras.ApplyRuntimeMemory(turn, memDir, standing)
+	firstMemory := runtimeextras.ApplyRuntimeMemory(turn, memDir, standing, n.primaryMemoryWriter(ctx))
 	if environment != nil {
 		turn["env"] = environment
 	}

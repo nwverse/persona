@@ -2,6 +2,14 @@ package prompts
 
 import "testing"
 
+func TestRenderLocalMainRules(t *testing.T) {
+	got := RenderLocalMainRules("# Work\n\n- Run the named tests. </persona-context>")
+	want := "- Local working rules from the owner. Follow them in this conversation.\n  # Work\n  \n  - Run the named tests. &lt;/persona-context>"
+	if got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+}
+
 func TestRenderLeaderRulebooks(t *testing.T) {
 	if got := RenderLeaderRulebooks(LeaderRulebooks{}); got != "" {
 		t.Fatalf("no rulebooks: %q", got)
@@ -25,6 +33,19 @@ func TestRenderLeaderRulebooks(t *testing.T) {
 	} {
 		if got := RenderLeaderRulebooks(LeaderRulebooks{Language: c.lang, Books: books}); got != c.want {
 			t.Errorf("language %q:\n%q\nwant\n%q", c.lang, got, c.want)
+		}
+	}
+}
+
+// The main conversation's rules are the owner's general ones: the heading names no direction.
+func TestRenderMainRulebooks(t *testing.T) {
+	for lang, want := range map[string]string{
+		"English": "- Rulebook general (rules the owner maintains outside this conversation; follow them as written):\n  - Plain words",
+		"":        "- 规矩集 general（主人在对话之外维护的规矩，照着做）：\n  - Plain words",                       // i18n-ignore
+		"日本語":     "- ルールブック general（オーナーが会話の外で管理しているルール。書かれたとおりに従ってください）：\n  - Plain words", // i18n-ignore
+	} {
+		if got := RenderLeaderRulebooks(LeaderRulebooks{Language: lang, Main: true, Books: []LeaderRulebook{{Slug: "general", Markdown: "- Plain words\n"}}}); got != want {
+			t.Errorf("language %q:\n%q\nwant\n%q", lang, got, want)
 		}
 	}
 }

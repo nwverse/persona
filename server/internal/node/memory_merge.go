@@ -2,6 +2,7 @@ package node
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -179,7 +180,7 @@ func (n *Node) mergedMemoryDir(cwd string) string {
 // and any directory but the assistant's own.
 func (n *Node) conversationMemoryDir(id, cwd string) string {
 	isGuest, _, _, _, _ := n.guestSessionInfo(id, cwd)
-	if !oneMemory(cwd) || isGuest || n.assistantOrigin(id) == originInbox || n.isVisitorSession(id) {
+	if !oneMemory(cwd) || isGuest || n.assistantOrigin(id) == originInbox || n.isVisitorSession(id) || n.localMemoryOff(context.Background(), cwd) {
 		return ""
 	}
 	return n.memoryForUse(cwd)
