@@ -187,6 +187,11 @@ def check_manifest(extension_id, m, tools, host_owners=None):
         if not name.startswith(want) or name == want:
             bad.append("%s: %r must start with the extension prefix %s and have at least one more character"
                        % (where, name, want))
+            if not name:
+                # An empty id has no family to classify; record the prefix problem and keep checking the other
+                # items so one malformed entry does not abort the whole-repo manifest pass (the schema check also
+                # names the empty id).
+                continue
         clash = families.get(family(name))
         if clash and name not in owned:
             bad.append("%s: %r starts like the hub's own tools (%s): the hub refuses the %s family at install"
@@ -261,10 +266,17 @@ def update(persona):
         with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=directory,
                                          prefix=".hub-tools.", suffix=".tmp", delete=False) as tmp:
             tmp_path = tmp.name
-            os.fchmod(tmp.fileno(), mode)
+            if hasattr(os, "fchmod"):
+                os.fchmod(tmp.fileno(), mode)
             tmp.write(dumps(revision, tools))
             tmp.flush()
             os.fsync(tmp.fileno())
+        if not hasattr(os, "fchmod") and hasattr(os, "chmod"):
+            # Windows has no fchmod; apply the mode by path after the file is closed and before the replace.
+            try:
+                os.chmod(tmp_path, mode)
+            except OSError:
+                pass
         os.replace(tmp_path, PATH)
         tmp_path = None
     except BaseException:

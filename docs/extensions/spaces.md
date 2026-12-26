@@ -40,7 +40,7 @@ or ask Assistant. Your dates and time fields stay available. Upgrading never run
 
 On a trip with the itinerary enabled, ask Assistant to split the recorded prices.
 Use short names for two to twelve people. Confirm their order and how many decimal
-places the trip's unit uses (zero to three). This roster and precision stay fixed.
+places the trip's unit uses (zero to three). Member numbers and precision stay fixed.
 The first setup adds three fields to the space for the group, payment history and
 each plan's allocation. It leaves the budget and recorded prices intact. No field
 is installed on upgrade.
@@ -82,6 +82,35 @@ preserves the records. Treat exports of the space as private.
 `trip_split_preview` with one change at a time. Review up to twenty plan assignments
 in a batch. `trip_split_apply` takes the same change and the returned preview token.
 If a result is uncertain or stale, read the report again before another change.
+
+### Add a traveler or check one person's statement
+
+Ask Assistant to add a person who joins partway through the trip. The preview
+shows the group before and after the change and counts previous shared plans,
+cancellations and receipts. A new traveler is appended to the group. Their
+starting balance is zero. Earlier whole-group splits retain the participants
+who were there at the time, even on a booking that is canceled and later
+restored. A new whole-group split includes the new traveler.
+
+To correct a spelling, identify the same person by their number and give the
+correct name. Receipts keep their original numbers. Changing a name cannot
+transfer a balance to another member. Removing, reordering and replacing
+members are unsupported. The limit remains twelve people.
+
+Ask “What have I paid, what is my share and which repayments count?” for an
+individual statement. It shows the selected traveler's paid amounts, shares,
+refunds and related receipts. A receipt with a correction stays in the list
+with zero effect. The other party appears by number. If active prices still
+need review, known subtotals remain available and the final net is withheld.
+The statement stays in the conversation. It is never sent to another traveler.
+
+For a name correction or addition use `change.travelers` in `trip_split_preview`.
+Supply either `rename` with `member` and `name` or `append` with the new names.
+Follow the same confirmation step with `trip_split_apply`. The group, reviewed
+allocations and journal update together using the existing storage format.
+The `trip_statement` read accepts `trip_id` and `member`. Paging uses that
+traveler's own `revision` with `next_offset`. Restart from the first page when
+the ledger changes.
 
 ### Set local times
 
