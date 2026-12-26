@@ -21,8 +21,8 @@ describe("session action text with a late catalog", () => {
     expect(actions.effortTitle("high")).toBe("High");
     expect(actions.effortTitle("auto")).toBe("Default");
     expect(actions.listedModeOption("default")).toMatchObject({
-      title: "Launcher default",
-      detail: "Its own approval settings decide what it asks, and may already allow everything",
+      title: "Computer’s setting",
+      detail: "The approval settings on this computer decide what it asks, and may already allow everything",
     });
     expect(actions.bypassWarning()).toBe("Full access: edits files and runs commands without asking");
     expect(routines.modeLabel("plan")).toBe("Plan mode");

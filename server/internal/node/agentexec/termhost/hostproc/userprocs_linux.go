@@ -1,6 +1,6 @@
 //go:build linux
 
-package node
+package hostproc
 
 import (
 	"bytes"
@@ -12,22 +12,16 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// readProcArgv walks a procfs root and returns pid -> argv for the processes owned by uid. Other users' processes
-// are skipped before their cmdline is read (one fstatat each); this matches `ps -U <uid>` on macOS, and their environ
-// could not be read anyway. Processes with an empty cmdline (zombies, kernel threads) are left out.
-//
-// The walk runs every 30 s over every process on the machine, so it allocates only what it returns: the names, not a
-// DirEntry and a FileInfo each; the uid from a Stat_t of its own; every cmdline read into one buffer, not a new one
-// per process grown for the long command lines of browsers and language servers.
-func readProcArgv(root string, uid uint32) map[int][]string {
-	out, _ := readProcArgvChecked(root, uid)
+// ReadProcArgv walks a procfs root and returns pid -> argv for the processes owned by uid.
+func ReadProcArgv(root string, uid uint32) map[int][]string {
+	out, _ := ReadProcArgvChecked(root, uid)
 	return out
 }
 
-// readProcArgvChecked is readProcArgv and whether every entry of this user's processes was readable. A process that
-// exits while the walk reads it is complete knowledge (it cannot be a live process); any other stat or cmdline
-// failure is not, as an unread process could be a claude.
-func readProcArgvChecked(root string, uid uint32) (map[int][]string, bool) {
+// ReadProcArgvChecked is ReadProcArgv and whether every entry of this user's processes was readable.
+// A process that exits while the walk reads it is complete knowledge (it cannot be a live process);
+// any other stat or cmdline failure is not, as an unread process could be a claude.
+func ReadProcArgvChecked(root string, uid uint32) (map[int][]string, bool) {
 	out := map[int][]string{}
 	complete := true
 	d, err := os.Open(root)
@@ -89,10 +83,9 @@ func readInto(buf *bytes.Buffer, dirfd int, path string) error {
 	return err
 }
 
-// readProcEnviron is pid's environment as /proc/<pid>/environ holds it (NAME=value strings, each ending in a NUL);
-// an error satisfying os.IsNotExist when the process has exited. The Claude and Codex scans read it only for their
-// own processes; it is never logged.
-func readProcEnviron(pid int) (string, error) {
+// ReadProcEnviron is pid's environment as /proc/<pid>/environ holds it (NAME=value strings, each
+// ending in a NUL); an error satisfying os.IsNotExist when the process has exited.
+func ReadProcEnviron(pid int) (string, error) {
 	b, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/environ")
 	return string(b), err
 }

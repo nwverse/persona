@@ -1,5 +1,9 @@
 # Lessons: testing and validation
 
+- When a fixture writer moves packages, check the regeneration command as well as the file link (#42222).
+  A Go test filter can match no tests in the old package and still exit successfully. Check the test name
+  against the fixture's recorded source and the package that declares it.
+
 - In a `rapid` state machine (`t.Repeat`), make every action total: one that cannot be done does nothing (#41280). With
   `t.Skip` in the actions a seed failed every time, but the shrunk case passed when it was replayed, and its output ended
   before the failure. Give the model's types a `GoString`, or a case prints addresses. A property that states what the

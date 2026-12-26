@@ -17,6 +17,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
 )
 
 // Against a real herdr and real Claude Code, in a herdr session of its own (never default or the node's own), on Linux
@@ -246,7 +247,7 @@ func (r liveClaude) mcp(path string) bool { return mcpConfigsHold(claudeMCPConfi
 // liveClaudeRunning is the one live claude whose command line names session id (zero when none or several do).
 func liveClaudeRunning(id string) liveClaude {
 	var out liveClaude
-	for pid, argv := range readProcArgv("/proc", uint32(os.Getuid())) {
+	for pid, argv := range hostproc.ReadProcArgv("/proc", uint32(os.Getuid())) {
 		if !isClaudeCmd(argv) || !slices.Contains(argv, id) {
 			continue
 		}
