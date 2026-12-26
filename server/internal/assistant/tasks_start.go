@@ -14,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/agentprompt"
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/admissionline"
 	dc "github.com/nwverse/persona/server/internal/assistant/dispatch/dispatchcontrol"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchguard"
@@ -1460,6 +1461,9 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 	defer runOnDone()
 	ctx, cancel := context.WithTimeout(context.Background(), t.planStartTimeout())
 	defer cancel()
+	// Release the held slot on every exit, including the early returns below.
+	admissionOnce := admissionline.NewReleaseOnce(&t.admissionRelease)
+	defer admissionOnce.Release()
 	if t.RequestGate != "" {
 		queued := t.Queue
 		if !s.claimRequestStart(ctx, &t) {
@@ -1505,10 +1509,7 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 		return
 	}
 	release := sync.OnceFunc(func() {
-		if t.admissionRelease != nil {
-			t.admissionRelease()
-			t.admissionRelease = nil
-		}
+		admissionOnce.Release()
 		s.releaseTaskWorkspace(t.TodoID)
 		runOnDone()
 	})
