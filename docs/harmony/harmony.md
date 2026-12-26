@@ -366,9 +366,11 @@ External sends keep the account, recipient and content in their native confirmat
 
 Inbox item writes share synchronous admission across replies, attachments, handoff and Process/Reopen. Preparation before account lookup or journal admission is known unsent; the repository's final admission callback rechecks the captured owner immediately before transport. A disconnect makes known-unsent work retryable and dispatched work uncertain. Attachment reply targets are frozen before asynchronous lookup. Pending/unknown receipts, malformed attachment acknowledgements and replies naming another item retain no-resend protection; Reply, Process/Reopen and handoff receipts require a matching nonempty entry ID before the journal records success; handoffs require the item envelope. A confirmed handoff without a session can read back its navigation target without redispatching the write. Confirmed success does not become a retryable failure when later local cleanup fails. Reply capability controls visibility separately from submission occupancy, so the draft and its status remain readable.
 
-Shared native Select controls retain a 48vp minimum target and leave their height to ArkUI content sizing; a fixed 48vp height would clip 3.2× text. See the [native Select sizing rules](https://developer.huawei.com/consumer/cn/doc/harmonyos-references/ts-basic-components-select).
-
-The Agent quick filter uses the existing native Select when the actual pane cannot fit every shown full localized segment label, counts included. Native text measurement and the explicit segment padding determine fit; a font scale of 1.5× or above also uses Select. Search and filter keep their compact row at ordinary text sizes. This content-filter fallback is independent of the two-icon Persona/Agents peer control. At accessibility sizes a narrow native selector may ellipsize its displayed value; its complete localized value and menu options remain available.
+Use the [shared native Select sizing rules](../design/DESIGN_SYSTEM.md#harmonyos-native-structure)
+for menus such as the machine picker. The [Agent directory](../../harmony/entry/src/main/ets/components/AgentListPage.ets)
+renders `shownQuickFilters` as a horizontal list of buttons when the filters are visible. The list keeps
+All and the selected filter available. Other than All, each button shows its count when known.
+Tapping a partially visible button scrolls it into view.
 
 ## Native data updates
 

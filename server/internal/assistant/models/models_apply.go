@@ -438,6 +438,13 @@ func (c *Component) FinishModel(ctx context.Context, id string, params map[strin
 					return i18n.Err("assistant-model_profiles.err_tier_model_not_listed", i18n.Args{"launcher": provider.Name, "model": model})
 				}
 			}
+			if params["session_id"] == nil && paramString(params, "resume_session_id") == "" {
+				if picked, err := c.resolveManagedCodexDefaultModel(ctx, provider); err != nil {
+					return err
+				} else if picked != "" {
+					b.Model = picked
+				}
+			}
 		}
 		// A direct API provider speaking Messages starts Claude on its gateway (node, contract #2455 §2);
 		// other direct API protocols cannot.
@@ -448,6 +455,13 @@ func (c *Component) FinishModel(ctx context.Context, id string, params map[strin
 	params["launcher"] = name
 	if b.Model != "" {
 		params["model"] = b.Model
+		if turn, hasTurn := params["exec"].(proto.ExecTurn); hasTurn && turn.WireModel == "" {
+			turn.WireModel = b.Model
+			if turn.Spec.Model == "" {
+				turn.Spec.Model = b.Model
+			}
+			params["exec"] = turn
+		}
 	}
 	if proto.IsOrchestratorModelID(b.Model) {
 		b.Effort = ""

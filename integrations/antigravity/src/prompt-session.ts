@@ -192,8 +192,8 @@ import type { TurnStep } from "./turn-lifecycle.js";
 
 export const EMPTY_RESPONSE = "No response returned. Please try again.";
 
-/** mark: one more context block for the record, beside the message (BORROWED_MODEL_CONTEXT). */
-interface PromptSource { text?: string; context?: string; mark?: string }
+/** Context blocks carried alongside the message. */
+interface PromptSource { text?: string; context?: string }
 interface ImageInput { mime: string; data: string }
 interface PromptImage { type: "image"; mimeType: string; data: string }
 type PromptBlock = PromptImage | { type: "text"; text: string } |
@@ -219,10 +219,9 @@ const DURABLE_REQUEST_CONTEXT_KINDS = [
   "workspace",
 ] as const;
 
-export function buildPromptBlocks({ context, text, mark }: PromptSource, images: readonly ImageInput[]): PromptBlock[] {
+export function buildPromptBlocks({ context, text }: PromptSource, images: readonly ImageInput[]): PromptBlock[] {
   const blocks: PromptBlock[] = [];
   const resource = (uri: string, text: string) => blocks.push({ type: "resource", resource: { uri, mimeType: "text/plain", text } });
-  if (mark) resource("persona-context:///typed.txt", mark);
   if (typeof context === "string" && context.trim()) {
     // Keep only durable request/provenance records in USER_REQUEST; keep ephemeral typed context
     // alongside the live snapshot in the virtual whole-file buffer.

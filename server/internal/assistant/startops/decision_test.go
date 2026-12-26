@@ -217,3 +217,11 @@ func TestProfileCorrectionKeepsTheLastDelivery(t *testing.T) {
 		t.Fatalf("calls=%d, outcome=%s", calls, out.body)
 	}
 }
+
+func TestDropCategoriesLeavesTheMessage(t *testing.T) {
+	params := map[string]any{"text": "hi", "categories": []string{"forged"}, "categories_unknown": false}
+	DropCategories(params)
+	if len(params) != 1 || params["text"] != "hi" {
+		t.Fatalf("params = %v, want the text alone", params)
+	}
+}

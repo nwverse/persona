@@ -541,8 +541,7 @@ struct QuestionDock: View {
             dock.source = { openAgent(ix) }
         }
         return VStack(alignment: .leading, spacing: Theme.Space.s) {
-            InteractionPanel(interaction: c.interaction, from: c.from)
-                .disabled(!c.enabled)
+            InteractionPanel(interaction: c.interaction, from: c.from, locked: !c.enabled)
                 .environment(\.cardLocalOnly, c.localOnly)
                 .chatMark("chat.card." + c.id)
             if let blocked = c.blocked { CardBlockedLine(block: blocked, key: c.interaction.sessionKey) }

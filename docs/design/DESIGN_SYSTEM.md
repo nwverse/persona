@@ -299,7 +299,7 @@ In `.prose-j`, tracking and line height step together from h1 through h4 (−0.0
 
 Web replies and public shares balance headings, use pretty wrapping for body text and limit prose to 65ch. Wide blocks keep the available column width, even inside lists and quotes. Headings leave more space above than below. Inline code uses 0.88em in replies and 0.875em in shares. Fenced code inherits the block size.
 
-Web Appearance offers interface and code font choices (#10243, #14456), independent of text size. The defaults use Hub-hosted Inter and JetBrains Mono for Latin characters and the existing fallback stacks for other glyphs. The reading serif preset applies to rendered prose, and the Georgia preset still applies to the interface. Reuse settings rows, native selectors, the switch, and the chat prose and code styles. The live preview shows how the choices work together and flags possible fallback. Custom reveals an installed-family field and, on browsers that support it, a button to browse local fonts. Share choices across the owner's browsers by default, with an explicit browser override for machine-specific choices. Details in `docs/web/web.md`, “Theme color and text size”.
+Web Appearance offers interface and code font choices (#10243, #14456), independent of text size. Latin text uses metric-adjusted local fonts until the Hub-hosted Inter (normal and italic) and JetBrains Mono faces load after first paint. Other scripts keep their native fallbacks. The reading serif preset applies to rendered prose, and the Georgia preset still applies to the interface. Reuse settings rows, native selectors, the switch, and the chat prose and code styles. The live preview shows how the choices work together and flags possible fallback. Custom reveals an installed-family field and, on browsers that support it, a button to browse local fonts. Share choices across the owner's browsers by default, with an explicit browser override for machine-specific choices. Details in `docs/web/web.md`, “Theme color and text size”.
 
 ### 2.3 Spacing
 
@@ -794,6 +794,10 @@ The bar uses one row, 13 px medium text, 8 px horizontal and 6 px vertical paddi
   in a pale bubble or the box, and on a 12% black shade in a colored bubble: a veil of white words would lighten what
   they sit on. Floors (`StyleSpecTests.whatSitsInTheUsersBubble`): the block's words 4.5:1 on its fill over the
   bubble's top and deepened bottom, linked paths 3:1.
+- On Android, the message footer action `core/message.react` starts hidden. When enabled, a long press or the
+  message menu shows seven quick reactions and an expansion control for the full shared catalog. A pinned smiley
+  opens the same picker. One reaction appears as a badge, two as a capsule with separate author labels. Only the
+  owner can remove their own reaction. The catalog and vector artwork live in `spec/message-reactions/`.
 - Forwards (#3807) use the quote card with the forward arrow before the heading ("Forwarded from Claude · chat"), a line
   for the computer and time, and four lines of the original; a tap opens the original chat at that message. Over the
   composer the same row adds a line saying where it comes from and goes. Forward takes Share's place in the message bar
@@ -870,6 +874,17 @@ The bar uses one row, 13 px medium text, 8 px horizontal and 6 px vertical paddi
   two or more of them fold under one "N files" row that opens them in place, a header that names what it holds
   (3.10.1: web `DisclosureHeader`, the shared chevron turning down once open); one alone shows its card.
   No name under a thumbnail: it is on hover, on a long press and in the viewer.
+- HTML pages in replies (web `VisualizationCard`, #10321; Android `ReplyPageCard`, #41216; iOS `ReplyPageCard`, #41217): a
+  chart, a diagram or a table an agent shows as a page of its own, for people who read Agent chats. One card on every
+  client: a quiet line with the chart mark (iOS `Theme.Icon.replyPage`) and the page's title, else its file's name, and
+  under it the page. The page is part of the answer: the card stands after the reply's words, or before the last ones when
+  it was shown on the way, and never folds into the work (super rule 2). It runs in the assistant HTML cards' sandbox, on
+  their surface and with their colors (iOS `editorialCard`), and can ask the app for nothing. It is as tall as it draws
+  itself, up to 640 pt, and keeps that height when it is scrolled back to; it is at most 736 pt wide
+  (`Theme.Size.replyPage`), a wide one 1024 (`replyPageWide`). On the phones a tap on the title line shows it full screen.
+  While it is read the card is its title with a small spinner in the line; when it can't be read the title stays and the
+  card says so under it with Retry, and what the reader can do where there is something to do (Orca is not running on that
+  computer, the computer can't be reached). The card never leaves a gap in the reply.
 - Pictures in replies (#9474; web #9475, Android #9476; iOS `ReplyPictureRun`, rules in PersonaKit `ReplyImages` and
   `ReplyImageLayout`, tokens `Theme.Size.replyPicture` / `replyPictures` / `replyPictureFailed`): a web picture on a
   line of its own, however it sits in its paragraph, is a block picture; block pictures with only line breaks or blank
@@ -4299,7 +4314,8 @@ is enabled, failed writes keep the last confirmed value, and changing one option
 
 Shared native Select controls retain a 48vp minimum target and leave their height to ArkUI content sizing; a fixed 48vp height would clip 3.2× text. See the [native Select sizing rules](https://developer.huawei.com/consumer/cn/doc/harmonyos-references/ts-basic-components-select).
 
-The Agent quick filter uses the existing native Select when the actual pane cannot fit all five full localized segment labels. Native text measurement and the explicit segment padding determine fit; a font scale of 1.5× or above also uses Select. Search and filter keep their compact row at ordinary text sizes. This content-filter fallback is independent of the two-icon Persona/Agents peer control. At accessibility sizes a narrow native selector may ellipsize its displayed value; its complete localized value and menu options remain available.
+The [Agent directory filters](../harmony/harmony.md#compact-native-actions) use a horizontal list of
+buttons. They filter content independently of the Assistant and Agents navigation controls.
 
 Native `WithTheme` supplies light and dark system tokens; an own-message subtree supplies readable bubble tokens.
 Avatar choices use intrinsic native list groups and Radio controls, with no fixed-height nested list or descriptive

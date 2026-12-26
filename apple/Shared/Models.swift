@@ -1549,6 +1549,9 @@ nonisolated struct SessionCapabilities: Codable, Hashable, Sendable {
     /// In-place message editing (`edit_in_place`, #18238): server supports `target_item_id`, `edit_group_id`,
     /// `reuse_images_from_item_id`, and historical branch endpoints.
     var editInPlace: Bool?
+    /// The conversation rewinds to any item, stops a running turn when asked, and answers a preview (`rewind_any_point`,
+    /// `RewindPoint`). Nil from an older node or hub, and for other engines.
+    var rewindAnyPoint: Bool?
     /// The permission modes an agent that is not Claude Code's takes (#8261, `permission_modes`: Paseo's Grok, OpenCode
     /// or Codex): `default`, its own approval, and `bypassPermissions` where it has an Allow Everything
     /// (`Session.listedModes`). Nil from an older node, on any other row, or a value this app cannot read.
@@ -1577,6 +1580,7 @@ nonisolated struct SessionCapabilities: Codable, Hashable, Sendable {
         case answerQuestions = "answer_questions"
         case rewindCode = "rewind_code"
         case editInPlace = "edit_in_place"
+        case rewindAnyPoint = "rewind_any_point"
         case permissionModes = "permission_modes"
         case queueSendNow = "queue_send_now"
         case queueEdit = "queue_edit"
@@ -1604,6 +1608,7 @@ nonisolated struct SessionCapabilities: Codable, Hashable, Sendable {
         rewind = try? c.decodeIfPresent(Bool.self, forKey: .rewind)
         rewindCode = try? c.decodeIfPresent(Bool.self, forKey: .rewindCode)
         editInPlace = try? c.decodeIfPresent(Bool.self, forKey: .editInPlace)
+        rewindAnyPoint = try? c.decodeIfPresent(Bool.self, forKey: .rewindAnyPoint)
         permissionModes = try? c.decodeIfPresent([String].self, forKey: .permissionModes)
         queueSendNow = try? c.decodeIfPresent(Bool.self, forKey: .queueSendNow)
         queueEdit = try? c.decodeIfPresent(Bool.self, forKey: .queueEdit)
@@ -3866,11 +3871,104 @@ nonisolated enum ItemKind: String, Codable, Sendable {
     case text, thinking, toolUse = "tool_use", toolResult = "tool_result", notice, image, recap, fold
     /// Codex's duration row. Counted in the turn's usage, never drawn (#5426).
     case turnDuration = "turn_duration"
+    /// An HTML page the reply shows (`ReplyPage`, #41217).
+    case visualization
     case unknown
+
+    /// Kinds of assistant item that count as an answer (text and HTML pages, #41874).
+    /// Shared by turn building, folding, read marks, summaries, child results and actions so new answer kinds land once.
+    static let answerKinds: Set<ItemKind> = [.text, .visualization]
 
     init(from decoder: Decoder) throws {
         let raw = try decoder.singleValueContainer().decode(String.self)
         self = ItemKind(rawValue: raw) ?? .unknown
+    }
+}
+
+/// An HTML page a reply shows (docs/protocol/protocol.md "Pages in a reply (`visualizations`)", #41217): its file on the
+/// session's computer, or the bare file name of an Orca chat's. The item never carries the page: its card reads it
+/// (`APIClient.replyPage(ref:)`). A field of an unexpected type is left unread rather than dropping the item it came with.
+nonisolated struct ReplyPage: Codable, Hashable, Sendable {
+    var path: String
+    var title: String?
+    /// "wide", or nil for a page of the usual width.
+    var mode: String?
+    /// Where the page is read, as a lazy picture's (`ImagePayload.ref`; filled in by ChatStore).
+    var ref: String?
+
+    private enum CodingKeys: String, CodingKey { case path, title, mode, ref }
+
+    init(path: String, title: String? = nil, mode: String? = nil, ref: String? = nil) {
+        self.path = path
+        self.title = title
+        self.mode = mode
+        self.ref = ref
+    }
+
+    init(from decoder: Decoder) {
+        let c = try? decoder.container(keyedBy: CodingKeys.self)
+        path = (try? c?.decode(String.self, forKey: .path)) ?? ""
+        title = try? c?.decode(String.self, forKey: .title)
+        mode = try? c?.decode(String.self, forKey: .mode)
+        ref = try? c?.decode(String.self, forKey: .ref)
+    }
+
+    var wide: Bool { mode == "wide" }
+
+    /// What the page is called: its title on one line, else its file's name; "" when it has neither.
+    var name: String {
+        let words = (title ?? "").split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        return words.isEmpty ? path.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last.map(String.init) ?? "" : words
+    }
+
+    /// What the page is called on screen: its title or file name, else the localized "Page".
+    var displayName: String {
+        let label = name
+        return label.isEmpty ? String(localized: "Page [Reply Page]") : label
+    }
+
+    /// Plain-text placeholder (`[Page: <name>]`) for copy, share, forward, quote and watch.
+    var plainLabel: String { Self.label(name) }
+
+    /// Plain-text placeholder for a page with `name` (empty falls back to the localized "Page").
+    static func label(_ name: String) -> String {
+        let shown = name.isEmpty ? String(localized: "Page [Reply Page]") : name
+        return String(localized: "[Page: \(shown)]", comment: "Plain-text placeholder for an HTML page a reply shows; its title")
+    }
+
+    /// Every HTML page shown by `reply` (same role and sequence number), each on its own line (`[Page: <name>]`),
+    /// matching Android `ReplyPageCard.kt` (`pageNames`).
+    static func pageNames(for reply: Item, in items: [Item], format: (String) -> String = { Self.label($0) }) -> String {
+        items.compactMap { item -> String? in
+            guard item.kind == .visualization, item.role == reply.role, item.seq == reply.seq else { return nil }
+            return format(item.pageDisplayName)
+        }.joined(separator: "\n")
+    }
+
+    /// `words` of `reply` followed by its companion HTML pages after a blank line (Android `withPageNames`, #41602).
+    /// Leaves replies without companion pages untouched, trims only trailing whitespace when appending pages (keeping
+    /// leading indentation), and never duplicates a page-only item's own label.
+    static func withPageNames(_ words: String, reply: Item?, in items: [Item],
+                              format: (String) -> String = { Self.label($0) }) -> String {
+        guard let reply else { return words }
+        if reply.kind == .visualization {
+            let trimmed = trimTrailingWhitespace(words)
+            return trimmed.isEmpty ? format(reply.pageDisplayName) : trimmed
+        }
+        let pages = pageNames(for: reply, in: items, format: format)
+        guard !pages.isEmpty else { return words }
+        let body = trimTrailingWhitespace(words)
+        return body.isEmpty ? pages : body + "\n\n" + pages
+    }
+
+    private static func trimTrailingWhitespace(_ text: String) -> String {
+        var end = text.endIndex
+        while end > text.startIndex {
+            let prev = text.index(before: end)
+            guard text[prev].isWhitespace else { break }
+            end = prev
+        }
+        return String(text[..<end])
     }
 }
 
@@ -4382,6 +4480,8 @@ nonisolated struct Item: Codable, Identifiable, Hashable, Sendable {
     var textLang: String? = nil
     /// kind == .toolResult: out-of-band declarative UI views (maps, routes, search pins) drawn in the chat, never shown to models.
     var toolViews: [ExtensionView]? = nil
+    /// kind == .visualization: the HTML page the reply shows.
+    var visualization: ReplyPage? = nil
     /// Display-only BotMux metadata; text remains the original transcript.
     var botmux: BotmuxMessage? = nil
     /// True when this item precedes the last compaction boundary (`before_compact`, #18238).
@@ -4395,6 +4495,7 @@ nonisolated struct Item: Codable, Identifiable, Hashable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case id, seq, ts, role, kind, text, image, queued, from, wake, fold, task, compact, injected, source, outcome, usage, model, botmux
+        case visualization
         case withdrawn
         case modelRefusal = "model_refusal", modelSwitch = "model_switch", turnModel = "turn_model", narration, codexHeartbeatQuiet = "codex_heartbeat_quiet"
         case sourceFingerprint = "source_fingerprint", textLang = "text_lang"
@@ -4415,6 +4516,43 @@ nonisolated struct Item: Codable, Identifiable, Hashable, Sendable {
     var cutText: String {
         guard fullSize != nil, let text, let r = text.range(of: "\n…（已截断", options: .backwards) else { return text ?? "" } // i18n-ignore: matches the hub's text
         return String(text[..<r.lowerBound])
+    }
+
+    /// Whether this item is an assistant answer (`ItemKind.answerKinds`: text or HTML page, #41874).
+    var isAnswer: Bool { role == "assistant" && ItemKind.answerKinds.contains(kind) }
+
+    /// Whether this item carries answer content: non-blank assistant text, or an assistant HTML page.
+    var hasAnswerContent: Bool {
+        guard isAnswer else { return false }
+        switch kind {
+        case .text: return !(text ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        case .visualization: return true
+        default: return false
+        }
+    }
+
+    /// Display title of a visualization item (its title or file name, else the localized "Page").
+    var pageDisplayName: String {
+        visualization?.displayName ?? String(localized: "Page [Reply Page]")
+    }
+
+    /// Plain-text placeholder of a visualization item (`[Page: <name>]` in the interface language).
+    var pageLabel: String {
+        ReplyPage.label(visualization?.name ?? "")
+    }
+
+    /// Short plain summary of an answer item: trimmed words for text, display title for an HTML page.
+    var answerSummaryText: String {
+        switch kind {
+        case .visualization: return pageDisplayName
+        default: return (text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+    }
+
+    /// Non-blank text written by the same reply (`role` and `seq`) when this item is an HTML page.
+    func companionAnswerText(in items: [Item]) -> Item? {
+        guard kind == .visualization else { return nil }
+        return items.last { $0.kind == .text && $0.role == role && $0.seq == seq && $0.hasAnswerContent }
     }
 }
 
@@ -4572,6 +4710,28 @@ nonisolated func interactionRemovalMatches(_ candidate: Interaction, resolved: I
     return candidate.createdAtWire == occurrence
 }
 
+/// The external app that takes a card's answer when Persona cannot (`Interaction.answer_in`, #41220).
+/// An unrecognized value from a newer hub decodes to `.unknown(raw)` without dropping the card.
+nonisolated enum AnswerApp: Hashable, Sendable {
+    case orca
+    case unknown(String)
+
+    var rawValue: String {
+        switch self {
+        case .orca: "orca"
+        case .unknown(let raw): raw
+        }
+    }
+
+    init?(wire: String?) {
+        guard let raw = wire?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+        switch raw {
+        case "orca": self = .orca
+        default: self = .unknown(raw)
+        }
+    }
+}
+
 nonisolated struct Interaction: Codable, Identifiable, Hashable, Sendable {
     var id: String
     var machineID: String
@@ -4601,6 +4761,8 @@ nonisolated struct Interaction: Codable, Identifiable, Hashable, Sendable {
     /// Whether the hub can accept an answer before it reaches the Agent (#18270).
     var canQueueAnswer: Bool?
     var terminalOnly: Bool?
+    /// External app that alone takes this card's answer when Persona cannot (`answer_in`, #41220).
+    var answerIn: AnswerApp? = nil
     var questionSourceUnavailable: Bool?
     var answerDelivery: String?
     var plan: String?
@@ -4824,7 +4986,7 @@ nonisolated struct Interaction: Codable, Identifiable, Hashable, Sendable {
         case mirrorOf = "mirror_of"
         case suggestion, canCancel = "can_cancel"
         case canQueueAnswer = "can_queue_answer", answerDelivery = "answer_delivery"
-        case terminalOnly = "terminal_only", questionSourceUnavailable = "question_source_unavailable"
+        case terminalOnly = "terminal_only", answerIn = "answer_in", questionSourceUnavailable = "question_source_unavailable"
         case planThen = "plan_then"
         case machineID = "machine_id", sessionID = "session_id", sessionTitle = "session_title", taskTitle = "task_title",
              createdAt = "created_at", expiresAt = "expires_at", toolName = "tool_name", toolUseID = "tool_use_id",
@@ -4867,6 +5029,11 @@ nonisolated extension Interaction {
         canCancel = try c.decodeIfPresent(Bool.self, forKey: .canCancel)
         canQueueAnswer = try c.decodeIfPresent(Bool.self, forKey: .canQueueAnswer)
         terminalOnly = try c.decodeIfPresent(Bool.self, forKey: .terminalOnly)
+        if let rawAnswerIn = try? c.decodeIfPresent(String.self, forKey: .answerIn) {
+            answerIn = AnswerApp(wire: rawAnswerIn)
+        } else {
+            answerIn = nil
+        }
         questionSourceUnavailable = try c.decodeIfPresent(Bool.self, forKey: .questionSourceUnavailable)
         answerDelivery = try c.decodeIfPresent(String.self, forKey: .answerDelivery)
         plan = try c.decodeIfPresent(String.self, forKey: .plan)
@@ -4953,6 +5120,7 @@ nonisolated extension Interaction {
         try c.encodeIfPresent(canCancel, forKey: .canCancel)
         try c.encodeIfPresent(canQueueAnswer, forKey: .canQueueAnswer)
         try c.encodeIfPresent(terminalOnly, forKey: .terminalOnly)
+        try c.encodeIfPresent(answerIn?.rawValue, forKey: .answerIn)
         try c.encodeIfPresent(questionSourceUnavailable, forKey: .questionSourceUnavailable)
         try c.encodeIfPresent(answerDelivery, forKey: .answerDelivery)
         try c.encodeIfPresent(plan, forKey: .plan)

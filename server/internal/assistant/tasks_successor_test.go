@@ -11,7 +11,9 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/agentdelivery/deliverytest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -507,36 +509,54 @@ func TestStoppedTaskExitWaitsForTheStartingAgent(t *testing.T) {
 }
 
 func TestTaskSuccessorRuntimeFromOwnerCard(t *testing.T) {
-	s, f, todo, _, _ := conclusionServiceOn(t, todoTestDB(t), false)
-	waitsForReview(t, s, f, todo.ID, "Choose a worker")
-	reviewTask(t, s, todo.ID, rolloutDecision())
-	seedModelRoles(t, s, map[string]assistantwire.ModelTier{"builder": {DisplayName: "Builder", CandidatePolicy: assistantwire.CandidatePolicyOrdered, Candidates: []assistantwire.TierCandidate{{Launcher: "codex"}, {Launcher: "claude", Model: "current"}}}})
-	enablePipelineOffline(t, s)
-	c := stoppedBoxAgent(todo.Agents[0].SessionID)
-	c.Agent, c.Launcher = "codex", "codex"
-	f.answerNode(DeviceLaunchersList, func(_ string, _ json.RawMessage) (any, error) {
-		return map[string]any{"launchers": []proto.Launcher{{Name: "claude", Agent: "claude", Source: "zshrc"}, {Name: "codex", Agent: "codex", Source: "zshrc"}}}, nil
-	})
-	f.setSessions("box", c)
-	s.recordCustodyResolvedLaunch(t.Context(), "box", c.SessionID, assistantwire.ResolvedLaunchWire{Machine: "box", Todo: todo.ID, Preset: "builder", Runtime: "codex", LegacyLauncher: "codex", Model: "old"}, launchCustodyMeta{TodoID: todo.ID, ParentSession: todo.Origin})
-	f.answerNode(DeviceSessionStart, func(_ string, raw json.RawMessage) (any, error) {
-		var params map[string]any
-		_ = json.Unmarshal(raw, &params)
-		if params["resume_session_id"] != nil {
-			return nil, errors.New("launcher is unavailable")
+	deliverytest.CheckChosenEngine(t, func(t *testing.T, tc deliverytest.ChosenEngine) deliverytest.ChosenEngineEnd {
+		s, f, todo, _, _ := conclusionServiceOn(t, todoTestDB(t), false)
+		waitsForReview(t, s, f, todo.ID, "Choose a worker")
+		reviewTask(t, s, todo.ID, rolloutDecision())
+		seedModelRoles(t, s, map[string]assistantwire.ModelTier{"builder": {DisplayName: "Builder", CandidatePolicy: assistantwire.CandidatePolicyOrdered, Candidates: []assistantwire.TierCandidate{{Launcher: "codex"}, {Launcher: "claude", Model: "current"}}}})
+		enablePipelineOffline(t, s)
+		c := stoppedBoxAgent(todo.Agents[0].SessionID)
+		c.Agent, c.Launcher = "codex", "codex"
+		if tc.Old != nil {
+			tc.Old(&c)
 		}
-		return map[string]any{"session": proto.Session{SessionID: "next", Agent: "claude"}}, nil
+		f.answerNode(DeviceLaunchersList, func(_ string, _ json.RawMessage) (any, error) {
+			return map[string]any{"launchers": []proto.Launcher{{Name: "claude", Agent: "claude", Source: "zshrc"}, {Name: "codex", Agent: "codex", Source: "zshrc"}}}, nil
+		})
+		f.setSessions("box", c)
+		s.recordCustodyResolvedLaunch(t.Context(), "box", c.SessionID, assistantwire.ResolvedLaunchWire{Machine: "box", Todo: todo.ID, Preset: "builder", Runtime: "codex", LegacyLauncher: "codex", Model: "old"}, launchCustodyMeta{TodoID: todo.ID, ParentSession: todo.Origin})
+		wakes := map[any]bool{}
+		f.answerNode(devicewire.MethodResumeSessionOnce, func(_ string, raw json.RawMessage) (any, error) {
+			var params map[string]any
+			_ = json.Unmarshal(raw, &params)
+			wakes[params["resume_key"]] = true
+			return nil, tc.Resume
+		})
+		f.answerNode(DeviceSessionStart, func(string, json.RawMessage) (any, error) {
+			return map[string]any{"session": proto.Session{SessionID: "next", Agent: "claude"}}, tc.Start
+		})
+		before, a := len(startCalls(f)), askOf(s, todo.ID)
+		rec := answerTodoAsk(s, todo.ID, decisionReceiptKey(a.AskedAt), `{"text":"Continue with my selection.","successor_runtime":"`+tc.Runtime+`"}`)
+		if rec.Code >= 300 {
+			t.Fatalf("answer returned %d: %s", rec.Code, rec.Body.String())
+		}
+		mustDo(t, s.deliverRecordedDecision(t.Context(), todo.ID, a.AskedAt)) // the next sweep
+		return deliverytest.ChosenEngineEnd{Wakes: len(wakes), Starts: startCalls(f)[before:], Receipt: askOf(s, todo.ID).Answer}
 	})
-	before := len(startCalls(f))
-	ask := decisionReceiptKey(askOf(s, todo.ID).AskedAt)
-	rec := answerTodoAsk(s, todo.ID, ask, `{"text":"Continue with my selection.","successor_runtime":"claude"}`)
-	if rec.Code != 200 {
-		t.Fatalf("answer returned %d: %s", rec.Code, rec.Body.String())
+}
+
+// A pipeline stage starts its Agent by the same way as a successor. An owner's answer under way there stays as it is.
+func TestRoleStageStartLeavesAnOwnerAnswerAlone(t *testing.T) {
+	s, f, todo, _, _ := conclusionServiceOn(t, todoTestDB(t), false)
+	before, saves := len(startCalls(f)), 0
+	answer := decisionAnswerReceipt{Delivery: decisionAnswerPending, ProbeMachine: "box", ProbeSession: "old", ProbeID: "msg"}
+	was := answer
+	ctx := answer.WithProbe(t.Context(), func(_, _ *decisionAnswerReceipt) error { saves++; return nil })
+	resolved := assistantwire.ResolvedLaunchWire{Machine: "box", Todo: todo.ID, Runtime: "claude", LegacyLauncher: "claude", Workdir: "/code"}
+	if _, err := s.startRoleWorker(ctx, todo, resolved, nil, nil, "Check the fix.", "Review", ""); err != nil {
+		t.Fatal(err)
 	}
-	starts := startCalls(f)[before:]
-	if len(starts) == 0 || starts[len(starts)-1]["launcher"] != "claude" || starts[len(starts)-1]["model"] != "current" {
-		prev, _ := s.resolvedLaunchFor(t.Context(), "box", c.SessionID)
-		got, _ := s.resolvedLaunchFor(t.Context(), "box", "next")
-		t.Fatalf("prior=%+v next=%+v starts=%v", prev, got, starts)
+	if n := len(startCalls(f)) - before; n != 1 || saves != 0 || answer != was {
+		t.Fatalf("%d starts, %d saves of the answer: %+v", n, saves, answer)
 	}
 }

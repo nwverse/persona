@@ -276,7 +276,9 @@ func TestDecisionAskedWhileAPleaseVerifyIsWritten(t *testing.T) {
 		sent := len(sentToAgent(f))
 		verify := acceptAsk{AskedAt: time.Now().UTC(), Changed: "登录页", How: "横屏打开登录页", MachineID: "box", SessionID: "s1"}
 		if owner {
-			if s.postAsk(ctx, todoNow(s, todo.ID), verify) {
+			old := todoNow(s, todo.ID) // read before the decision, when the to-do still had its old owner-priority park
+			old.Supervision = &Supervision{Reviews: []TaskReview{{Verdict: reviewParked, WaitingOn: parkOwnerPriority}}}
+			if s.postAsk(ctx, old, verify) || s.postAsk(ctx, todoNow(s, todo.ID), verify) {
 				t.Fatal("a card went out for the round that gave way")
 			}
 		} else {

@@ -246,7 +246,7 @@ func newResumeHarness() *resumeHarness {
 	}
 	led := &rapidFenceLedger{fakeTurnStore: fs}
 	host := &rapidFenceHost{fakeTurnHost: fh, led: led}
-	h := &resumeHarness{conv: conv, fs: fs, fh: fh, led: led, host: host, comp: New(host)}
+	h := &resumeHarness{conv: conv, fs: fs, fh: fh, led: led, host: host, comp: New(host, WithFinishRestart(fh.FinishRestart))}
 	h.comp.RecordOwner(context.Background(), "m1", "s1", rapidOwnerID, "check logs", nil)
 	h.fs.rows[rapidOwnerID].CreatedAt = time.Now().Add(-time.Minute)
 	return h

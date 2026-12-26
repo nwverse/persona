@@ -19,6 +19,7 @@ Starts scripts/mock/mock_hub.py on a free port with a HOME of its own (MOCK_EXTE
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -45,6 +46,7 @@ class MockHubManagersTests(unittest.TestCase):
     def setUpClass(cls):
         cls.port = free_port()
         cls.home = tempfile.mkdtemp(prefix="mock-managers-")
+        cls.addClassCleanup(shutil.rmtree, cls.home, ignore_errors=True)
         env = {k: v for k, v in os.environ.items() if not k.lower().endswith("_proxy")}
         env.update(HOME=cls.home, PORT=str(cls.port), MOCK_EXTENSIONS="1", MOCK_MANAGER_NAS="1", MOCK_ADD_COMPUTER="1",
                    MOCK_ADD_COMPUTER_JOIN="0", MOCK_CHANNELS="1")

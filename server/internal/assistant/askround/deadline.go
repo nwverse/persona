@@ -267,3 +267,22 @@ func MarkRecommended(l i18n.Lang, loc *time.Location, qs []proto.Question, d Dea
 		}
 	}
 }
+
+// QuestionTimeoutLead is how long before its card's own expiry a question is answered at the latest: more than one
+// check apart (expireLoop, every 30 seconds), so the card does not expire first.
+const QuestionTimeoutLead = time.Minute
+
+// QuestionDeadline is when question ix, given timeout, is answered: timeout after it was asked, or QuestionTimeoutLead
+// before its card expires when that is sooner. false for a card with no real time it was asked.
+func QuestionDeadline(ix proto.Interaction, timeout time.Duration) (time.Time, bool) {
+	if ix.CreatedAt.Unix() <= 0 {
+		return time.Time{}, false // a zero or epoch time is not when it was asked: never overdue by it
+	}
+	at := ix.CreatedAt.Add(timeout)
+	if !ix.ExpiresAt.IsZero() {
+		if last := ix.ExpiresAt.Add(-QuestionTimeoutLead); last.Before(at) {
+			at = last
+		}
+	}
+	return at, true
+}

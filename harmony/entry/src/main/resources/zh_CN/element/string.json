@@ -570,7 +570,7 @@
     },
     {
       "name": "schedules",
-      "value": "计划任务"
+      "value": "定时任务"
     },
     {
       "name": "extensions",

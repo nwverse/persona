@@ -42,10 +42,20 @@ nonisolated extension ChatRow {
 
     var isUserInput: Bool { userInput != nil }
 
+    /// The item of an assistant answer row (words or HTML page, matching `ItemKind.answerKinds`, #41874).
+    var answerItem: Item? {
+        switch self {
+        case .assistant(let i), .page(let i): i
+        default: nil
+        }
+    }
+
+    var isAnswer: Bool { answerItem != nil }
+
     /// The transcript items the row was built from.
     var items: [Item] {
         switch self {
-        case .user(let i), .assistant(let i), .thinking(let i), .notice(let i), .image(let i), .recap(let i), .backgroundFold(let i): [i]
+        case .user(let i), .assistant(let i), .thinking(let i), .notice(let i), .image(let i), .page(let i), .recap(let i), .backgroundFold(let i): [i]
         case .tools(let steps): steps.flatMap { step in
             switch step {
             case .call(let call): [call.use] + [call.result].compactMap { $0 }
@@ -63,6 +73,8 @@ nonisolated enum ChatRow: Identifiable, Hashable, Sendable {
     case tools([ToolStep])
     case notice(Item)
     case image(Item)
+    /// An HTML page the reply shows (`Item.visualization`, #41217): part of the answer, never of the work.
+    case page(Item)
     case recap(Item)
     /// A server-side cross-turn background fold placeholder (`Item.fold.scope == "background"`): one compact row
     /// between exchanges, expanded on demand.
@@ -78,7 +90,7 @@ nonisolated enum ChatRow: Identifiable, Hashable, Sendable {
 
     var id: String {
         switch self {
-        case .user(let i), .assistant(let i), .thinking(let i), .notice(let i), .image(let i), .recap(let i), .backgroundFold(let i): i.id
+        case .user(let i), .assistant(let i), .thinking(let i), .notice(let i), .image(let i), .page(let i), .recap(let i), .backgroundFold(let i): i.id
         case .tools(let steps): "tools-" + (steps.first?.id ?? "")
         }
     }
@@ -87,14 +99,14 @@ nonisolated enum ChatRow: Identifiable, Hashable, Sendable {
 nonisolated extension ChatRow {
     var firstTS: Date? {
         switch self {
-        case .user(let i), .assistant(let i), .thinking(let i), .notice(let i), .image(let i), .recap(let i): i.ts
+        case .user(let i), .assistant(let i), .thinking(let i), .notice(let i), .image(let i), .page(let i), .recap(let i): i.ts
         case .backgroundFold(let i): i.ts
         case .tools(let steps): steps.lazy.compactMap(\.firstTS).first
         }
     }
     var lastTS: Date? {
         switch self {
-        case .user(let i), .assistant(let i), .thinking(let i), .notice(let i), .image(let i), .recap(let i): i.ts
+        case .user(let i), .assistant(let i), .thinking(let i), .notice(let i), .image(let i), .page(let i), .recap(let i): i.ts
         case .backgroundFold(let i): i.fold?.until ?? i.ts
         case .tools(let steps): steps.reversed().lazy.compactMap(\.lastTS).first
         }
@@ -372,9 +384,11 @@ nonisolated enum ChatBlock: Identifiable, Hashable, Sendable {
             ownerStart = nil
             guard var t = current else { return }
             // The answer is the last thing the assistant said; everything before it is process.
+            // Prefer the last text reply when a reply has companion pages, falling back to a page-only answer (#41874).
             // (Steps after the final words, rare trailing tool calls, stay in the process.)
             t.steps = t.process
-            if let i = t.process.lastIndex(where: { if case .assistant = $0 { true } else { false } }) {
+            if let i = t.process.lastIndex(where: { if case .assistant = $0 { true } else { false } })
+                ?? t.process.lastIndex(where: \.isAnswer) {
                 t.answer = t.process.remove(at: i)
             }
             blocks.append(.turn(t))
@@ -2068,14 +2082,16 @@ final class ChatStore {
         }
     }
 
-    /// Lazy images learn where to fetch their bytes from, and so do those a fold says its work looked at. Every way
-    /// items come in (a page, a push, the disk cache, the background sync) passes here, so the view feedback goes too.
+    /// Lazy images learn where to fetch their bytes from, and so do those a fold says its work looked at and the HTML pages
+    /// a reply shows. Every way items come in (a page, a push, the disk cache, the background sync) passes here, so the
+    /// view feedback goes too.
     nonisolated static func withImageRefs(_ items: [Item], _ key: SessionKey) -> [Item] {
         let items = withoutViewFeedback(items)
-        guard items.contains(where: { $0.image?.lazy == true || $0.fold?.images?.isEmpty == false }) else { return items }
+        guard items.contains(where: { $0.image?.lazy == true || $0.visualization != nil || $0.fold?.images?.isEmpty == false }) else { return items }
         return items.map { it in
             var it = it
             if it.image?.lazy == true { it.image?.ref = ImageRef.make(key, item: it.id) }
+            it.visualization?.ref = ImageRef.make(key, item: it.id)
             if let images = it.fold?.images {
                 it.fold?.images = images.map { im in
                     var im = im
@@ -2421,6 +2437,7 @@ final class ChatStore {
                 case .notice: rows.append(.notice(it))
                 case .recap: rows.append(.recap(it))
                 case .image: rows.append(.image(it))
+                case .visualization: rows.append(.page(it))
                 default: break
                 }
             }
@@ -2723,7 +2740,8 @@ nonisolated enum ChatCache {
     /// Bump it whenever the item structure or the text the hub gives an item changes.
     // v27 omits private extension cards from the transcript. Discard pre-filter disk copies.
     // v28: folds carry optional scope/rounds/categories for server background placeholders (Phase 4A).
-    static let folder = "chats-v28"
+    // v29: the HTML pages a reply shows are items of their own kind (#41217); older copies kept them as unknown ones.
+    static let folder = "chats-v29"
 
     /// Once per launch, before the first copy is read or written (a static let runs once, on whichever thread asks first).
     private static let dropOlder: Void = {

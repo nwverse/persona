@@ -138,6 +138,7 @@ export struct CoreTasksView {
   @Param initialTaskId: string = '';
   @Param initialTaskManager: string = '';
   @Param directDetailOnly: boolean = false;
+  @Param externalAddAvailable: boolean = false;
   @Event onTitle: (title: string) => void = (_title: string) => {};
   @Event onFallbackPersonal?: () => void;
   @Event onLink: (address: string) => void = (_address: string) => {};
@@ -1384,8 +1385,8 @@ export struct CoreTasksView {
               .fontSize(Tokens.typeSize('caption', this.isCompact))
               .minFontScale(Tokens.typeMinScale('caption'))
               .maxFontScale(Tokens.typeMaxScale('caption'))
-              .fontWeight(this.filter === tab ? FontWeight.Bold : FontWeight.Medium)
-              .fontColor(this.filter === tab ? Colors.onAction : Colors.ink)
+              .fontWeight(this.filter === tab ? 600 : FontWeight.Medium)
+              .fontColor(this.filter === tab ? Colors.selectedFilterInk : Colors.ink)
               .maxLines(1)
             Text(String(this.filterCount(tab)))
               .fontSize(Tokens.typeSize('label', this.isCompact))
@@ -1393,13 +1394,14 @@ export struct CoreTasksView {
               .maxFontScale(Tokens.typeMaxScale('label'))
               .fontFeature(Tokens.tabularNumerals)
               .fontWeight(FontWeight.Bold)
-              .fontColor(this.filter === tab ? Colors.onAction : Colors.secondary)
+              .fontColor(this.filter === tab ? Colors.selectedFilterInk : Colors.secondary)
               .maxLines(1)
           }
         }
-        .constraintSize({ minHeight: Tokens.controlBar })
+        .constraintSize({ minHeight: 34 })
+        .responseRegion(ButtonStyles.barTouchRegion(34))
         .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
-        .backgroundColor(this.filter === tab ? Colors.action : Colors.surface)
+        .backgroundColor(this.filter === tab ? Colors.selectedFilterFill : Colors.control)
         .accessibilitySelected(this.filter === tab)
         .onClick(() => {
           if (this.filter === tab) return;
@@ -1585,7 +1587,7 @@ export struct CoreTasksView {
         }
         .width('100%')
         .alignItems(HorizontalAlign.Start)
-        .padding(Tokens.spaceL)
+        .padding({ left: Tokens.spaceL, right: Tokens.spaceL, top: Tokens.spaceM, bottom: Tokens.spaceM })
       }
       .width('100%')
       .constraintSize({ minHeight: Tokens.controlBar })
@@ -1593,17 +1595,8 @@ export struct CoreTasksView {
       .backgroundColor(
         this.selectedTaskId === row.item.id && this.selectedTaskManager === row.item.manager
           ? Colors.selection
-          : Colors.surface
+          : Color.Transparent
       )
-      .borderRadius(PhoneStyle.cardRadius)
-      .border({
-        width: PhoneStyle.surfaceEdgeWidth(0.5),
-        color: this.selectedTaskId === row.item.id && this.selectedTaskManager === row.item.manager
-          ? Colors.link
-          : PhoneStyle.cardBorder(this.env.dark),
-        radius: PhoneStyle.cardRadius
-      })
-      .shadow(PhoneStyle.cardElevation(this.env.dark))
       .layoutWeight(1)
       .onClick(() => {
         if (this.boardPlacement.visibility.get('core/tasks.open-detail') === 'pinned') void this.openTask(row.item);
@@ -1634,6 +1627,8 @@ export struct CoreTasksView {
           Search({ value: this.query, placeholder: tr('core_tasks_search_placeholder') })
           .layoutWeight(1)
           .constraintSize({ minHeight: Tokens.controlBar })
+          .backgroundColor(Colors.control)
+          .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: Tokens.radiusCapsule })
           .textFont({ size: Tokens.cappedFontVp('bodyUi', this.env.fontScale, this.isCompact) })
           .placeholderFont({ size: Tokens.cappedFontVp('bodyUi', this.env.fontScale, this.isCompact) })
           .minFontScale(Tokens.typeMinScale('bodyUi'))
@@ -1656,28 +1651,30 @@ export struct CoreTasksView {
           })
         }
 
-        Button({ type: ButtonType.Circle }) {
-          SymbolGlyph(Symbols.refresh).fontSize(Tokens.symbolFont).fontColor([Colors.link])
-        }
-        .attributeModifier(ButtonStyles.chrome)
-        .accessibilityText(tr('refresh'))
-        .onClick(() => {
-          Haptics.tap();
-          void this.loadList(true);
-        })
-        .id('core_tasks.refresh')
-
-        if (this.canWriteTasks()) {
+        if (!this.externalAddAvailable) {
           Button({ type: ButtonType.Circle }) {
-            SymbolGlyph(Symbols.plus).fontSize(Tokens.symbolFont).fontColor([Colors.link])
+            SymbolGlyph(Symbols.refresh).fontSize(Tokens.symbolFont).fontColor([Colors.link])
           }
           .attributeModifier(ButtonStyles.chrome)
-          .accessibilityText(tr('create'))
+          .accessibilityText(tr('refresh'))
           .onClick(() => {
-            Haptics.impactMedium();
-            this.composerOpen = true;
+            Haptics.tap();
+            void this.loadList(true);
           })
-          .id('core_tasks.add')
+          .id('core_tasks.refresh')
+
+          if (this.canWriteTasks()) {
+            Button({ type: ButtonType.Circle }) {
+              SymbolGlyph(Symbols.plus).fontSize(Tokens.symbolFont).fontColor([Colors.link])
+            }
+            .attributeModifier(ButtonStyles.chrome)
+            .accessibilityText(tr('create'))
+            .onClick(() => {
+              Haptics.impactMedium();
+              this.composerOpen = true;
+            })
+            .id('core_tasks.add')
+          }
         }
       }
       .width('100%')
@@ -1764,20 +1761,32 @@ export struct CoreTasksView {
               .width('100%')
             }
           } else {
-            Repeat<TasksKernelItemSummary>(this.displayedTasks)
-              .each((row: RepeatItem<TasksKernelItemSummary>) => {
-                ListItem() {
-                  this.taskRow(row)
-                }
-              })
-              .key((task: TasksKernelItemSummary): string => task.manager + '|' + task.id + '|' + task.phase + '|' + task.updated_at + '|' +
-                (task.wait ? task.wait.kind + '|' + task.wait.reason + '|' +
-                  (task.wait.blocked_by ? task.wait.blocked_by.map((p: TasksKernelWaitPrerequisite) => p.id + ':' + p.title).join(',') : '') : '') + '|' +
-                (task.idle ? task.idle.reason + '|' + (task.idle.since || '') : ''))
-              .virtualScroll({
-                totalCount: this.displayedTasks.length,
-                reusable: true
-              })
+            ListItemGroup() {
+              Repeat<TasksKernelItemSummary>(this.displayedTasks)
+                .each((row: RepeatItem<TasksKernelItemSummary>) => {
+                  ListItem() {
+                    this.taskRow(row)
+                  }
+                })
+                .key((task: TasksKernelItemSummary): string => task.manager + '|' + task.id + '|' + task.phase + '|' + task.updated_at + '|' +
+                  (task.wait ? task.wait.kind + '|' + task.wait.reason + '|' +
+                    (task.wait.blocked_by ? task.wait.blocked_by.map((p: TasksKernelWaitPrerequisite) => p.id + ':' + p.title).join(',') : '') : '') + '|' +
+                  (task.idle ? task.idle.reason + '|' + (task.idle.since || '') : ''))
+                .virtualScroll({
+                  totalCount: this.displayedTasks.length,
+                  reusable: true
+                })
+            }
+            .divider({ strokeWidth: 0.5, color: Colors.divider, startMargin: Tokens.spaceL, endMargin: 0 })
+            .backgroundColor(Colors.surface)
+            .borderRadius(PhoneStyle.cardRadius)
+            .border({
+              width: PhoneStyle.surfaceEdgeWidth(0.5),
+              color: PhoneStyle.cardBorder(this.env.dark),
+              radius: PhoneStyle.cardRadius
+            })
+            .shadow(PhoneStyle.cardElevation(this.env.dark))
+            .clip(true)
 
             if (this.isLoadedOnlySearch()) {
               ListItem() {
@@ -1816,7 +1825,8 @@ export struct CoreTasksView {
             }
           }
         }
-        .contentEndOffset(Tokens.spaceXl)
+        .contentEndOffset(Tokens.spaceXl + 16)
+        .scrollBar(BarState.Off)
         .cachedCount(this.model.listCachedCount('core_tasks', this.env.activePaneCount))
         .width('100%')
         .height('100%')

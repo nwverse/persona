@@ -228,6 +228,10 @@ func serverNotRunning(err error) bool {
 	return errors.As(err, &he) && he.Code == "server_not_running"
 }
 
+// SaysNoServer reports whether err is herdr saying that no server runs, or herdr not being installed. It is not proof:
+// herdr says so too of a server that lost its socket file (HeldSockets).
+func SaysNoServer(err error) bool { return serverNotRunning(err) || errors.Is(err, exec.ErrNotFound) }
+
 // cliBackoff is how long the CLI is not run again after it found no server: the gap doubles from cliBackoffFirst to
 // cliBackoffMax with each such answer, and err is that answer, returned meanwhile.
 type cliBackoff struct {
