@@ -309,8 +309,13 @@ fun WorkGroup(
                 JIcon(chevron, null, size = Tokens.Size.markS, tint = palette.detailInk, decorative = true)
             }
             if (onTerminal != null) {
-                JIconButton(persona.core.designsystem.icons.PersonaIcons.terminal, terminalLabel, onTerminal,
-                    raised = false, tint = palette.detailInk)
+                Box(Modifier.size(Tokens.MinTouch.android)
+                    .clip(CircleShape)
+                    .clickable(role = Role.Button, onClick = onTerminal)
+                    .semantics { contentDescription = terminalLabel }, contentAlignment = Alignment.Center) {
+                    JIcon(persona.core.designsystem.icons.PersonaIcons.terminal, null,
+                        size = Tokens.Size.iconXS, tint = palette.detailInk, decorative = true)
+                }
             }
         }
     }

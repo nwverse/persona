@@ -46,7 +46,7 @@ import persona.core.contracts.Session
 import persona.core.contracts.SessionKey
 import persona.core.contracts.SettingsApprovalDiff
 import persona.core.designsystem.HostingEngine
-import persona.core.designsystem.JHostingEngineBadge
+import persona.core.designsystem.JHostingEngineMark
 import persona.core.designsystem.JButton
 import persona.core.designsystem.JButtonKind
 import persona.core.designsystem.JButtonSize
@@ -161,7 +161,7 @@ fun CardToReadNote(
             verticalAlignment = Alignment.Top,
         ) {
             if (engine is HostingEngine.Known) {
-                JHostingEngineBadge(engine, Tokens.Size.iconXS, Modifier.padding(top = iconTop))
+                JHostingEngineMark(engine.known, Tokens.Size.iconXS, Modifier.padding(top = iconTop))
             } else JIcon(
                 PersonaIcons.screen,
                 null,

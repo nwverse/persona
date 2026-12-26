@@ -391,7 +391,7 @@ private fun LazyListScope.newAgentItems(
                     val row = NewAgentWorkspaces.row(picked)
                     val engine = HostingEngine.fromId(picked.source)
                     JRow {
-                        if (engine != null) JHostingEngineBadge(engine, Tokens.Size.iconS)
+                        if (engine is HostingEngine.Known) JHostingEngineMark(engine.known, Tokens.Size.iconS)
                         else JIcon(icon, null, tint = PersonaTheme.palette.ink2, decorative = true)
                         WorkspaceDetails(row, Modifier.weight(1f).padding(start = Tokens.Space.m), showFullPath = true)
                     }
@@ -772,7 +772,7 @@ private fun NewAgentFooter(
         // Where this start goes when the computer starts new Agents as Orca chats (#17650): said over Start
         state.opensAsOrcaChat?.takeIf { state.pending == null && !state.browsing }?.let {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s)) {
-                JHostingEngineBadge(HostingEngine.Known(KnownHostingEngine.Orca), Tokens.Size.iconXS)
+                JHostingEngineMark(KnownHostingEngine.Orca, Tokens.Size.iconXS)
                 Text(stringResource(if (it.dropped) R.string.agents_new_opens_orca_chat_own else R.string.agents_new_opens_orca_chat, it.title),
                     Modifier.weight(1f).testTag("newAgent.orcaChat"), color = PersonaTheme.palette.detailInk, style = PersonaTheme.type.callout)
             }
@@ -782,10 +782,8 @@ private fun NewAgentFooter(
             Text(it.resolve(), Modifier.testTag("newAgent.hostDropped"), color = PersonaTheme.palette.ink2, style = PersonaTheme.type.callout)
         }
         if (!state.browsing && blocker?.code == NewAgentStartBlockerCode.HostLaunchersUnavailable) {
-            JInlineStatus(blocker.message.resolve(), modifier = Modifier.testTag("newAgent.startBlocker"), tone = InlineTone.Failed,
-                maxLines = Int.MAX_VALUE, action = {
-                    JTextButton(stringResource(R.string.agents_model_retry), model::reload, enabled = !state.locked)
-                })
+            WorkspaceReadNotice(blocker.message.resolve(), onRetry = model::reload, enabled = !state.locked,
+                modifier = Modifier.testTag("newAgent.startBlocker"), tone = InlineTone.Failed)
         } else if (!state.browsing && blocker != null) {
             NewAgentStartBlockerBanner(
                 blocker = blocker,

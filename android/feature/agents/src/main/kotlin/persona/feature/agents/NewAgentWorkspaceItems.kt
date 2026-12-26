@@ -48,11 +48,9 @@ internal fun LazyListScope.newAgentWorkspaceItems(
             WorkspaceRead.Idle -> Unit
             WorkspaceRead.Loading -> JLinearProgress(null)
             WorkspaceRead.Failed -> if (state.workspace == null) {
-                JInlineStatus(
-                    text = stringResource(if (sections.isEmpty()) R.string.agents_workspace_failed else R.string.agents_workspace_partial),
-                    tone = InlineTone.Caution,
-                    maxLines = Int.MAX_VALUE,
-                    action = { JTextButton(stringResource(R.string.agents_model_retry), onRetry, enabled = editable) },
+                WorkspaceReadNotice(
+                    stringResource(if (sections.isEmpty()) R.string.agents_workspace_failed else R.string.agents_workspace_partial),
+                    onRetry = onRetry, enabled = editable,
                 )
             }
         }
@@ -61,6 +59,16 @@ internal fun LazyListScope.newAgentWorkspaceItems(
     if (large) item("workspace-picker") {
         WorkspacePickerRow(sections, state.workspace, enabled, onOpen)
     } else workspaceRows(sections, state.workspace, enabled, onPick)
+}
+
+/** Retry just the read that failed without navigating or resetting the draft. */
+@Composable
+internal fun WorkspaceReadNotice(
+    text: String, onRetry: () -> Unit, enabled: Boolean, modifier: Modifier = Modifier, tone: InlineTone = InlineTone.Caution,
+) {
+    JInlineStatus(text, modifier, tone = tone, maxLines = Int.MAX_VALUE, action = {
+        JTextButton(stringResource(R.string.agents_model_retry), onClick = onRetry, enabled = enabled)
+    })
 }
 
 @Composable
@@ -79,7 +87,7 @@ private fun WorkspacePickerRow(
             subtitle = engines.joinToString(stringResource(persona.core.designsystem.R.string.designsystem_separator)) { it.displayName },
             leading = {
                 val single = engines.singleOrNull()
-                if (single != null) JHostingEngineBadge(single, Tokens.Size.iconS)
+                if (single is HostingEngine.Known) JHostingEngineMark(single.known, Tokens.Size.iconS)
                 else JIcon(PersonaIcons.gitBranch, null, tint = PersonaTheme.palette.ink2, decorative = true)
             },
             enabled = enabled,
