@@ -19,6 +19,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -35,6 +36,7 @@ import persona.core.contracts.api.ModelRoleSave
 import persona.core.contracts.api.ModelRoleSaveInput
 import persona.core.contracts.api.ModelRolesView
 import persona.core.contracts.api.ModelPurposeSave
+import persona.core.contracts.api.UnifiedPermissionTiers
 import persona.core.designsystem.AgentPermissionCopy
 import persona.core.designsystem.GroupPosition
 import persona.core.designsystem.JAction
@@ -42,8 +44,10 @@ import persona.core.designsystem.JActionSheet
 import persona.core.designsystem.JButton
 import persona.core.designsystem.JButtonKind
 import persona.core.designsystem.JButtonSize
+import persona.core.designsystem.JDialog
 import persona.core.designsystem.JGroupItem
 import persona.core.designsystem.JNotice
+import persona.core.designsystem.JRadio
 import persona.core.designsystem.JRow
 import persona.core.designsystem.JSectionHeader
 import persona.core.designsystem.JTag
@@ -58,11 +62,39 @@ internal data class AgentPermissionsUiState(
     val loading: Boolean = false,
     val saving: Boolean = false,
     val agentDefaultPurpose: ModelPurpose? = null,
+    val catalogPermissionTier: String? = null,
     val config: AssistantConfig? = null,
     val rolesView: ModelRolesView? = null,
     val notice: ResText? = null,
     val noticeError: Boolean = false,
 ) {
+    private val modelConfigHasTier: Boolean
+        get() = !catalogPermissionTier.isNullOrBlank()
+
+    private val rawPermissionTier: String?
+        get() = catalogPermissionTier?.takeIf(String::isNotBlank)
+            ?: config?.permissionTier?.takeIf(String::isNotBlank)
+
+    /** True when the answering manager supports Persona's unified global permission tier (`permission_tier`). */
+    val unifiedTierSupported: Boolean
+        get() = rawPermissionTier != null
+
+    /** Normalized canonical global permission tier (`default` | `acceptEdits` | `auto` | `bypassPermissions`). */
+    val unifiedTier: String
+        get() = UnifiedPermissionTiers.normalize(rawPermissionTier)
+
+    /** True once the global permission tier has been explicitly saved on the server. */
+    val unifiedTierExplicit: Boolean
+        get() = modelConfigHasTier || config?.permissionTierExplicit == true
+
+    /** Canonical selectable tiers supported by this manager (4 tiers on current/intermediate managers; 3 on older 3-tier managers). */
+    val unifiedTiers: List<String>
+        get() = UnifiedPermissionTiers.selectable(
+            advertised = config?.permissionTiers,
+            currentTier = unifiedTier,
+            hasExplicitField = config?.permissionTierExplicit != null,
+        )
+
     val agentDefaultMode: String
         get() = agentDefaultPurpose?.effectivePermission?.mode?.takeIf(String::isNotBlank)
             ?: agentDefaultPurpose?.override?.permissionMode?.takeIf(String::isNotBlank)
@@ -92,15 +124,15 @@ internal data class AgentPermissionsUiState(
         get() = config != null && config.permissionDefaults != null && personaPermissionMode == null
 
     val hasAnySection: Boolean
-        get() = supportsAgentDefault || supervisionScope != null || workerRoles.isNotEmpty() || config?.permissionDefaults != null
+        get() = unifiedTierSupported || supportsAgentDefault || supervisionScope != null || workerRoles.isNotEmpty() || config?.permissionDefaults != null
 }
 
 /**
- * Loads and updates unified Agent permission settings:
- * 1. Agent default permission (`agent.new` via [ModelConfiguration])
- * 2. Confirmation request routing (`agent_card_supervision` / legacy `agent_cards_to_owner`)
- * 3. Dispatch role permissions (inheritance / exception / stricter-than-default reset)
- * 4. Persona's own default permission (folded when set; auto-expanded when unset)
+ * Loads and updates Agent permission settings:
+ * - On unified managers (`permission_tier` present): one authoritative global permission tier selector
+ *   plus orthogonal confirmation-request routing (`agent_card_supervision` / legacy `agent_cards_to_owner`).
+ * - On legacy managers (`permission_tier` absent): falls back to Agent default permission (`agent.new`),
+ *   confirmation request routing, dispatch role exceptions, and Persona's own default permission.
  */
 internal class AgentPermissionsModel(
     private val models: ModelConfiguration?,
@@ -115,6 +147,7 @@ internal class AgentPermissionsModel(
         if (!available) return
         mutable.update { it.copy(loading = true) }
         var purpose: ModelPurpose? = mutable.value.agentDefaultPurpose
+        var catalogTier: String? = mutable.value.catalogPermissionTier
         var config: AssistantConfig? = mutable.value.config
         var roles: ModelRolesView? = mutable.value.rolesView
         try {
@@ -122,10 +155,12 @@ internal class AgentPermissionsModel(
                 try {
                     val catalog = models.catalog()
                     purpose = catalog.purposes.firstOrNull { it.id == "agent.new" }
+                    catalogTier = catalog.permissionTier?.takeIf(String::isNotBlank)
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (_: Throwable) {
                     purpose = null
+                    catalogTier = null
                 }
             }
             if (assistant != null) {
@@ -136,17 +171,68 @@ internal class AgentPermissionsModel(
                 } catch (_: Throwable) {
                     config = null
                 }
-                try {
-                    roles = assistant.modelRoles()
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (_: Throwable) {
+                if (config?.supportsPermissionTier != true && catalogTier == null) {
+                    try {
+                        roles = assistant.modelRoles()
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Throwable) {
+                        roles = null
+                    }
+                } else {
                     roles = null
                 }
             }
-            mutable.update { it.copy(agentDefaultPurpose = purpose, config = config, rolesView = roles) }
+            mutable.update {
+                it.copy(
+                    agentDefaultPurpose = purpose,
+                    catalogPermissionTier = catalogTier,
+                    config = config,
+                    rolesView = roles,
+                )
+            }
         } finally {
             mutable.update { it.copy(loading = false) }
+        }
+    }
+
+    suspend fun saveUnifiedTier(tier: String, confirmFullAccess: Boolean) {
+        val api = assistant ?: return
+        val currentState = mutable.value
+        val normalized = UnifiedPermissionTiers.normalize(tier)
+        if (currentState.saving || normalized !in currentState.unifiedTiers) return
+        if (currentState.unifiedTierExplicit && normalized == currentState.unifiedTier) return
+        if (normalized == UnifiedPermissionTiers.FULL_ACCESS && !confirmFullAccess) return
+        val expectedManager = currentState.config?.manager?.takeIf(String::isNotBlank)
+        mutable.update { it.copy(saving = true, notice = null, noticeError = false) }
+        try {
+            val update = UnifiedPermissionTiers.updateFor(normalized, confirmFullAccess)
+            val updated = api.updateConfig(update)
+            val ownerMatches = expectedManager == null || updated.manager == expectedManager
+            if (!ownerMatches || updated.permissionTier != normalized) {
+                mutable.update {
+                    it.copy(
+                        notice = ResText.of(R.string.settings_agent_perm_unified_unconfirmed),
+                        noticeError = true,
+                    )
+                }
+                return
+            }
+            mutable.update {
+                it.copy(
+                    config = updated.copy(permissionTierExplicit = updated.permissionTierExplicit ?: true),
+                    catalogPermissionTier = updated.permissionTier,
+                    notice = ResText.of(R.string.settings_agent_perm_unified_saved),
+                    noticeError = false,
+                )
+            }
+            load()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Throwable) {
+            mutable.update { it.copy(notice = ResText.of(R.string.settings_agent_perm_save_failed), noticeError = true) }
+        } finally {
+            mutable.update { it.copy(saving = false) }
         }
     }
 
@@ -238,6 +324,29 @@ internal class AgentPermissionsModel(
     }
 }
 
+internal fun unifiedPermissionTierLabel(tier: String, res: Resources): String = when (UnifiedPermissionTiers.normalize(tier)) {
+    UnifiedPermissionTiers.ACCEPT_EDITS -> res.getString(R.string.settings_agent_perm_unified_tier_accept_edits)
+    UnifiedPermissionTiers.AUTO -> res.getString(R.string.settings_agent_perm_unified_tier_auto)
+    UnifiedPermissionTiers.FULL_ACCESS -> res.getString(R.string.settings_agent_perm_unified_tier_full)
+    else -> res.getString(R.string.settings_agent_perm_unified_tier_default)
+}
+
+@Composable
+internal fun unifiedPermissionTierLabel(tier: String): String = when (UnifiedPermissionTiers.normalize(tier)) {
+    UnifiedPermissionTiers.ACCEPT_EDITS -> stringResource(R.string.settings_agent_perm_unified_tier_accept_edits)
+    UnifiedPermissionTiers.AUTO -> stringResource(R.string.settings_agent_perm_unified_tier_auto)
+    UnifiedPermissionTiers.FULL_ACCESS -> stringResource(R.string.settings_agent_perm_unified_tier_full)
+    else -> stringResource(R.string.settings_agent_perm_unified_tier_default)
+}
+
+@Composable
+internal fun unifiedPermissionTierDetail(tier: String): String = when (UnifiedPermissionTiers.normalize(tier)) {
+    UnifiedPermissionTiers.ACCEPT_EDITS -> stringResource(R.string.settings_agent_perm_unified_accept_edits_detail)
+    UnifiedPermissionTiers.AUTO -> stringResource(R.string.settings_agent_perm_unified_auto_detail)
+    UnifiedPermissionTiers.FULL_ACCESS -> stringResource(R.string.settings_agent_perm_unified_full_detail)
+    else -> stringResource(R.string.settings_agent_perm_unified_ask_detail)
+}
+
 internal fun supervisionScopeLabel(scope: String, res: Resources): String = when (scope) {
     "supervised" -> res.getString(R.string.settings_agent_perm_supervision_supervised)
     "all" -> res.getString(R.string.settings_agent_perm_supervision_all)
@@ -257,6 +366,7 @@ internal fun LazyListScope.agentPermissionsSections(
     onPickRole: (String) -> Unit,
     onResetRole: (String) -> Unit,
     onPickPersonaDefault: () -> Unit,
+    onSelectUnifiedTier: (String) -> Unit = {},
 ) {
     if (!state.hasAnySection) return
     val enabled = !state.saving
@@ -269,6 +379,73 @@ internal fun LazyListScope.agentPermissionsSections(
                 modifier = Modifier.testTag("agent-perm-notice"),
             )
         }
+    }
+
+    if (state.unifiedTierSupported) {
+        val tiers = state.unifiedTiers
+        val currentTier = state.unifiedTier
+        val explicit = state.unifiedTierExplicit
+        item("unified-perm-header") {
+            JSectionHeader(stringResource(R.string.settings_agent_perm_unified_title))
+        }
+        item("unified-perm-scope") {
+            SettingsCaption(
+                stringResource(R.string.settings_agent_perm_unified_scope),
+                modifier = Modifier.testTag("unified-permission-tier"),
+            )
+        }
+        if (!explicit) {
+            item("unified-perm-unpersisted") {
+                Spacer(Modifier.height(Tokens.Space.s))
+                val label = unifiedPermissionTierLabel(currentTier)
+                JNotice(
+                    text = stringResource(R.string.settings_agent_perm_unified_unpersisted_hint),
+                    status = Status.Unknown,
+                    actionLabel = stringResource(R.string.settings_agent_perm_unified_unpersisted_action, label),
+                    onAction = if (enabled) ({ onSelectUnifiedTier(currentTier) }) else null,
+                    modifier = Modifier.testTag("unified-permission-tier-unpersisted"),
+                )
+            }
+        }
+        tiers.forEachIndexed { index, option ->
+            val selected = option == currentTier
+            val canTap = enabled && (!explicit || !selected)
+            item("unified-perm-tier-$option") {
+                JGroupItem(
+                    GroupPosition.of(index, tiers.size),
+                    modifier = Modifier.padding(top = if (index == 0) Tokens.Space.s else Tokens.Space.flush),
+                ) {
+                    JRow(
+                        title = unifiedPermissionTierLabel(option),
+                        subtitle = unifiedPermissionTierDetail(option),
+                        subtitleLines = Int.MAX_VALUE,
+                        titleLines = 2,
+                        leading = { JRadio(selected = selected, onClick = null, enabled = enabled) },
+                        chevron = false,
+                        selected = selected,
+                        enabled = enabled,
+                        role = Role.RadioButton,
+                        modifier = Modifier.testTag("unified-permission-tier-$option"),
+                        onClick = if (canTap) ({ onSelectUnifiedTier(option) }) else null,
+                    )
+                }
+            }
+        }
+        if (currentTier == UnifiedPermissionTiers.FULL_ACCESS) {
+            item("unified-perm-full-warning") {
+                Spacer(Modifier.height(Tokens.Space.s))
+                JNotice(
+                    text = stringResource(R.string.settings_agent_perm_unified_full_warning),
+                    status = Status.NeedsYou,
+                    modifier = Modifier.testTag("unified-permission-tier-full-warning"),
+                )
+            }
+        }
+
+        state.supervisionScope?.let { scope ->
+            supervisionScopeSection(scope, enabled, onPickSupervision)
+        }
+        return
     }
 
     if (state.supportsAgentDefault) {
@@ -294,25 +471,7 @@ internal fun LazyListScope.agentPermissionsSections(
     }
 
     state.supervisionScope?.let { scope ->
-        item("agent-perm-supervision-header") {
-            JSectionHeader(stringResource(R.string.settings_agent_perm_supervision_header))
-        }
-        item("agent-perm-supervision-row") {
-            val resources = LocalResources.current
-            JGroupItem(GroupPosition.Single) {
-                JRow(
-                    title = stringResource(R.string.settings_agent_perm_supervision_row),
-                    subtitle = supervisionScopeLabel(scope, resources),
-                    leadingIcon = PersonaIcons.askFirst,
-                    enabled = enabled,
-                    modifier = Modifier.testTag("agent-perm-supervision"),
-                    onClick = onPickSupervision,
-                )
-            }
-        }
-        item("agent-perm-supervision-caption") {
-            SettingsCaption(stringResource(R.string.settings_agent_perm_supervision_caption))
-        }
+        supervisionScopeSection(scope, enabled, onPickSupervision)
     }
 
     val roles = state.workerRoles
@@ -402,6 +561,70 @@ internal fun LazyListScope.agentPermissionsSections(
                     modifier = Modifier.testTag("agent-perm-persona-warning"),
                 )
             }
+        }
+    }
+}
+
+private fun LazyListScope.supervisionScopeSection(
+    scope: String,
+    enabled: Boolean,
+    onPickSupervision: () -> Unit,
+) {
+    item("agent-perm-supervision-header") {
+        JSectionHeader(stringResource(R.string.settings_agent_perm_supervision_header))
+    }
+    item("agent-perm-supervision-row") {
+        val resources = LocalResources.current
+        JGroupItem(GroupPosition.Single) {
+            JRow(
+                title = stringResource(R.string.settings_agent_perm_supervision_row),
+                subtitle = supervisionScopeLabel(scope, resources),
+                leadingIcon = PersonaIcons.askFirst,
+                enabled = enabled,
+                modifier = Modifier.testTag("agent-perm-supervision"),
+                onClick = onPickSupervision,
+            )
+        }
+    }
+    item("agent-perm-supervision-caption") {
+        SettingsCaption(stringResource(R.string.settings_agent_perm_supervision_caption))
+    }
+}
+
+/** Second-step owner confirmation required before escalating the unified permission tier to Full access. */
+@Composable
+internal fun UnifiedFullAccessConfirmDialog(
+    busy: Boolean,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    JDialog(
+        onDismiss = onDismiss,
+        title = stringResource(R.string.settings_agent_perm_unified_full_confirm_title),
+        text = stringResource(R.string.settings_agent_perm_unified_full_confirm_intro),
+        confirm = stringResource(R.string.settings_agent_perm_unified_full_confirm_action) to onConfirm,
+        confirmEnabled = !busy,
+        confirmLoading = busy,
+    ) {
+        Column(
+            modifier = Modifier.testTag("unified-full-access-confirm"),
+            verticalArrangement = Arrangement.spacedBy(Tokens.Space.xs),
+        ) {
+            Text(
+                stringResource(R.string.settings_agent_perm_unified_full_confirm_boundary_secrets),
+                style = PersonaTheme.type.caption,
+                color = PersonaTheme.palette.ink2,
+            )
+            Text(
+                stringResource(R.string.settings_agent_perm_unified_full_confirm_boundary_readonly),
+                style = PersonaTheme.type.caption,
+                color = PersonaTheme.palette.ink2,
+            )
+            Text(
+                stringResource(R.string.settings_agent_perm_unified_full_confirm_boundary_downgrade),
+                style = PersonaTheme.type.caption,
+                color = PersonaTheme.palette.ink2,
+            )
         }
     }
 }
