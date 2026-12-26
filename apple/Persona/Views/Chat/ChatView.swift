@@ -4934,7 +4934,9 @@ struct ChatView: View {
         // under it; the list's own frame never changes as it folds, so folding never moves the messages.
         // Where the list runs on behind the footer (`underFooter`) its newest end has that much more room: every message
         // rests where it would on a list ending at the footer, and the offset past the inset (`newestGap`) is the same.
-        .contentMargins(.top, Self.endRoom + under, for: .scrollContent)
+        // ReplyUsageFooter lets Translate's tap target extend past the row by one small inset.
+        // Reserve that reach at the newest end so it stays clear of the first footer control.
+        .contentMargins(.top, Self.endRoom + under + Theme.Space.sm, for: .scrollContent)
         .contentMargins(.bottom, headerRoom + 10, for: .scrollContent)
         .scrollIndicators(.hidden)
         // iOS 26's soft edge blur works out its region on the unflipped view and fogged the whole list.
@@ -8925,7 +8927,10 @@ struct Composer: View, Equatable {
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
             if !inCall {
-                if !files.items.isEmpty { FileAttachmentsBar(files: files) }
+                if !files.items.isEmpty {
+                    // Keep the upload strip's raised cancel control clear of the newest message.
+                    FileAttachmentsBar(files: files).padding(.top, Theme.Space.s)
+                }
                 if !videos.items.isEmpty { VideoAttachmentsBar(videos: videos) }
                 if !images.isEmpty {
                     ComposerImages.editable(held) // a tap marks it up before sending

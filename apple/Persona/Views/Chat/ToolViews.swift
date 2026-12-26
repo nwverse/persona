@@ -1444,6 +1444,14 @@ struct TodoList: View {
         }
     }
 
+    static func stepInk(for status: String) -> Color {
+        switch status {
+        case "in_progress": .primary
+        case "completed": Color.primary.opacity(0.78)
+        default: Theme.Reply.secondaryInk
+        }
+    }
+
     /// Keep completed steps readable when reviewing the plan.
     private var checklist: some View {
         VStack(alignment: .leading, spacing: Theme.Space.xs) {
@@ -1457,7 +1465,7 @@ struct TodoList: View {
                         .foregroundStyle(done ? Theme.positive : active ? Theme.busy : .secondary)
                     Text(active ? t["activeForm"]?.string ?? content : content)
                         .font(active ? Theme.Font.secondaryMedium : Theme.Font.secondary)
-                        .foregroundStyle(Color.primary.opacity(active ? 1 : done ? 0.78 : 0.48))
+                        .foregroundStyle(Self.stepInk(for: status))
                 }
             }
         }

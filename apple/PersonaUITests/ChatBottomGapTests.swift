@@ -91,6 +91,7 @@ final class ChatBottomGapTests: XCTestCase {
             defer { last = gap }
             return abs(gap - last) < 0.5
         }
+        print("Footer clearance", name, gap)
         shot(app, name)
         XCTAssertTrue(settled, "\(name): the page did not settle")
         return gap
@@ -103,16 +104,23 @@ final class ChatBottomGapTests: XCTestCase {
         var scrolls: [XCUIElementSnapshot] = []
         walk(root) { if $0.elementType == .scrollView { scrolls.append($0) } }
         // The chat list is the tallest scroll view (the others are rows that scroll sideways).
-        let list = try XCTUnwrap(scrolls.max { $0.frame.height < $1.frame.height }).frame
+        let transcript = try XCTUnwrap(scrolls.max { $0.frame.height < $1.frame.height })
+        let list = transcript.frame
         let drawn: Set<XCUIElement.ElementType> = [.staticText, .button, .image, .link, .textView, .textField]
         var newest = -CGFloat.infinity, footer = CGFloat.infinity
-        walk(root) { s in
+        // The glass composer overlaps the scroll view. Classify rows by ancestry instead of treating
+        // the bottom of the scroll view as the boundary between transcript and controls.
+        walk(transcript) { s in
             let f = s.frame
-            // The queued messages' card is drawn by its frame, not by its texts.
-            guard drawn.contains(s.elementType) || s.identifier == "queue-strip", f.height > 0, f.height < list.height,
+            guard drawn.contains(s.elementType), f.height > 0, f.height < list.height,
                   f.minX < list.maxX, f.maxX > list.minX else { return }
             if f.maxY > list.minY, f.maxY <= list.maxY + 0.5 { newest = max(newest, f.maxY) }
-            if f.minY >= list.maxY - 0.5 { footer = min(footer, f.minY) }
+        }
+        walk(root) { s in
+            // Measure the field and attachment card themselves, not the buttons whose tap areas extend beyond them.
+            if ["computer-activity", "queue-strip", "chat.plan-pill", "file-attachments", "shell-composer-field"].contains(s.identifier) {
+                footer = min(footer, s.frame.minY)
+            }
         }
         guard newest > list.minY, footer < .infinity else { throw XCTSkip("nothing drawn around the chat list's end") }
         return (newest, footer)
@@ -167,8 +175,7 @@ final class ChatBottomGapTests: XCTestCase {
     }
 }
 
-/// The transcript scrolls behind floating glass controls without a fade. With a nonfloating composer,
-/// `FooterFog` fades the transcript at the footer. Check the newest message's clearance and the jump
+/// The transcript fades above the Assistant dock and floats behind a standalone glass composer. Check the newest message's clearance and the jump
 /// arrow and capsule taps in Persona and Agents chats, in light and dark. Capture each at rest, a message
 /// reaching the footer, scrolled up with the arrow, an open tray and the keyboard up; in the Liquid Glass and the BeautifulUI
 /// styles, whose footers differ. Every state gets its screenshot (in PERSONA_SHOTS, with PERSONA_SHOTS_SUFFIX after each
@@ -200,7 +207,7 @@ final class ChatBottomFadeTests: XCTestCase {
             let app = launch(["-tab", "assistant", "-dev.openChat", "", "-openAssistant", persona], style, appearance)
             let running = app.buttons["action-bar.running"]
             XCTAssertTrue(running.waitForExistence(timeout: 20), "no action bar:\n\(app.debugDescription)")
-            let bar = app.otherElements["action-bar"].firstMatch
+            let bar = app.descendants(matching: .any)["action-bar"].firstMatch
             settle()
             shot(app, "\(look)-persona-rest")
             let top = bar.frame.minY
@@ -209,7 +216,7 @@ final class ChatBottomFadeTests: XCTestCase {
             try reachAndJump(app, footerTop: top, name: "\(look)-persona")
             // The chat runs on behind the capsules: they still take their taps.
             running.tap()
-            XCTAssertTrue(app.otherElements["action-tray.running"].firstMatch.waitForExistence(timeout: 5), "the tray did not open")
+            XCTAssertTrue(app.descendants(matching: .any)["action-tray.running"].firstMatch.waitForExistence(timeout: 5), "the tray did not open")
             settle()
             shot(app, "\(look)-persona-tray")
             running.tap()
@@ -268,7 +275,13 @@ final class ChatBottomFadeTests: XCTestCase {
         drag(list, by: 80)
         shot(app, "\(name)-reach")
         let jump = app.buttons["回到最新"]
-        for _ in 0..<4 where !jump.waitForExistence(timeout: 1.5) { drag(list, by: 160) }
+        // On a long answer the first part of the drag can unfold the header.
+        // Cover enough of the viewport to move the list past its follow tolerance too.
+        for _ in 0..<4 where !jump.waitForExistence(timeout: 1.5) {
+            let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.25))
+            let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.8))
+            start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.4)
+        }
         XCTAssertTrue(jump.waitForExistence(timeout: 5), "no jump-to-latest arrow:\n\(app.debugDescription)")
         settle()
         shot(app, "\(name)-arrow")
