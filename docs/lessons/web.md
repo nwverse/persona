@@ -248,6 +248,13 @@ A main-chat handoff can reach the queue with a hub-added Inbox write-back contex
 Match the wrapper's item and the full submitted payload, one preview per queue occurrence. Preserve the item ID
 when saving the preview, so a page reload while the handoff is queued still shows a single entry.
 
+## Check both render paths when a component starts reading a store (#41972)
+
+Give `useSyncExternalStore` a stable `getServerSnapshot` as its third argument so static renders can read a safe
+default, such as an empty, read-only reaction view that never touches credentials or live caches.
+Run `renderToStaticMarkup` even with the control hidden, then mount with `createRoot` to check that live subscriptions
+follow permission and account changes (`web/src/lib/message-reactions-snapshot.test.ts`).
+
 ## Importing the store must not read storage (2026-12-01, #19641)
 
 `lib/store.ts` built its initial state with `isTemporaryViewSession()`, which read the persisted credentials first.
