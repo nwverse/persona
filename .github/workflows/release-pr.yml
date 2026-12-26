@@ -440,6 +440,9 @@ jobs:
           # The push relay the App registers with (app.push_relay): without it the build ships an empty
           # PersonaPushRelay and hubs without their own APNs key cannot push to it (#25892).
           PERSONA_PUSH_RELAY: ${{ secrets.PERSONA_PUSH_RELAY }}
+          # YES ships the Home tools (app.homekit); unset or NO leaves them out. Turn HomeKit on for the App ID first
+          # (docs/operations/release.md "HomeKit").
+          PERSONA_HOMEKIT: ${{ vars.PERSONA_HOMEKIT }}
         run: |
           set -euo pipefail
           python3 scripts/operations/ci_release_config.py apple --directory "$RUNNER_TEMP/persona-apple"
@@ -491,6 +494,10 @@ jobs:
             printf '%s' "${!name}" | base64 --decode > "$RUNNER_TEMP/profile-$i.mobileprovision"
             cp "$RUNNER_TEMP/profile-$i.mobileprovision" "$HOME/Library/MobileDevice/Provisioning Profiles/"
           done
+      # asc_signing.py --check (release.sh) sees the account's profiles, not these stored copies.
+      - name: Check that the stored app profile allows HomeKit
+        if: ${{ contains(vars.PERSONA_HOMEKIT, 'YES') }}
+        run: python3 scripts/release/check_homekit_profile.py "$HOME/Library/MobileDevice/Provisioning Profiles"/profile-[1-6].mobileprovision
       - name: Prepare the explicitly public privacy waiver without logging private values
         env:
           PERSONA_PRIVACY_PUBLIC_WORDS: ${{ secrets.PERSONA_PRIVACY_PUBLIC_WORDS }}

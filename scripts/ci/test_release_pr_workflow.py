@@ -185,6 +185,26 @@ class ReleaseWorkflowTests(unittest.TestCase):
                 self.assertEqual(prepare["env"]["PERSONA_PUSH_RELAY"], "${{ secrets.PERSONA_PUSH_RELAY }}")
                 self.assertNotIn("PERSONA_RELEASE_WITHOUT_PUSH_RELAY", str(job))
 
+    def test_both_apple_release_jobs_pass_the_homekit_switch_to_the_release_config(self):
+        for name, job in (("release-pr", self.pr["jobs"]["apple"]),
+                          ("ios-release", self.ios_release["jobs"]["ios-testflight-release"])):
+            with self.subTest(workflow=name):
+                prepare = next(step for step in job["steps"]
+                               if "ci_release_config.py apple" in step.get("run", ""))
+                self.assertEqual(prepare["env"]["PERSONA_HOMEKIT"], "${{ vars.PERSONA_HOMEKIT }}")
+
+    def test_release_pr_checks_the_stored_homekit_profile_before_the_archive(self):
+        steps = self.pr["jobs"]["apple"]["steps"]
+        runs = [step.get("run", "") for step in steps]
+
+        def position(text):
+            return next(i for i, run in enumerate(runs) if text in run)
+        check = position("check_homekit_profile.py")
+        self.assertLess(position("PERSONA_APPLE_PROFILE_${i}_BASE64"), check)
+        self.assertLess(check, position("scripts/release/release.sh"))
+        self.assertEqual(steps[check]["if"], "${{ contains(vars.PERSONA_HOMEKIT, 'YES') }}")
+        self.assertNotIn("env", steps[check])  # it needs no secret
+
     def test_apple_archive_stages_exact_source_and_resolved_input(self):
         text = PR.read_text()
         for required in ('scripts/ci/apple_release_source.py', '--source "$GITHUB_WORKSPACE"',

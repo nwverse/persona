@@ -247,6 +247,98 @@ class SiriCallsSigningTests(unittest.TestCase):
                                         check_only=False, group=None)
 
 
+class HomeKitSigningTests(unittest.TestCase):
+    """app.homekit: the preflight reads whether the App ID has HomeKit and stops before any account change without it."""
+    bid = 'com.example.persona'
+
+    def run_main(self, homekit, capabilities, argv, registered=True):
+        app = {'bundle_id': self.bid} if homekit is None else {'bundle_id': self.bid, 'homekit': homekit}
+        signing, _, asc = SigningProfileTests.signing(self, {'app': app})
+        calls = []
+
+        def get_all(path, params=None):
+            calls.append(('GET', path))
+            self.assertEqual((path, params), ('/v1/bundleIds', {'filter[identifier]': self.bid}))
+            # The API's filter also returns longer identifiers; one of them having HomeKit must not count.
+            found = [{'id': 'other', 'attributes': {'identifier': self.bid + '.other'}}]
+            return found + ([{'id': 'app', 'attributes': {'identifier': self.bid}}] if registered else [])
+
+        def request(method, path, body=None):
+            calls.append((method, path))
+            self.assertEqual((method, path), ('GET', '/v1/bundleIds/app/bundleIdCapabilities'))
+            return {'data': [{'attributes': {'capabilityType': c}} for c in capabilities]}
+
+        error = None
+        with patch.object(signing, 'get_all', side_effect=get_all), \
+                patch.object(signing, 'request', side_effect=request), \
+                patch.object(signing, 'certificate', return_value='certificate') as certificate, \
+                patch.object(signing, 'bundle_id', side_effect=lambda identifier, *_: identifier) as bundle, \
+                patch.object(signing, 'ensure_capability') as capability, \
+                patch.object(signing, 'profile') as profile, \
+                patch.object(sys, 'argv', ['asc_signing.py'] + argv), contextlib.redirect_stdout(io.StringIO()):
+            try:
+                signing.main()
+            except SystemExit as stop:
+                error = str(stop.code)
+        asc.create.assert_not_called()
+        # Never handed to ensure_capability, which would turn it on.
+        self.assertNotIn('HOMEKIT', [call.args[1] for call in capability.call_args_list])
+        return error, calls, (certificate, bundle, capability, profile)
+
+    def test_off_asks_the_account_nothing_new(self):
+        for value in (None, False, 'true'):
+            with self.subTest(value=value):
+                error, calls, (_, bundle, _, profile) = self.run_main(value, [], ['--check'])
+                self.assertIsNone(error)
+                self.assertEqual(calls, [])
+                self.assertEqual((bundle.call_count, profile.call_count), (6, 6))
+
+    def test_on_without_the_capability_stops_before_any_step(self):
+        # Without --check the script changes the account (ios-release.yml runs it that way), so it must stop there too.
+        for argv in (['--check'], [], ['--dev'], ['--only', self.bid]):
+            for registered in (True, False):
+                with self.subTest(argv=argv, registered=registered):
+                    error, calls, steps = self.run_main(True, ['HEALTHKIT', 'APP_GROUPS'], argv, registered)
+                    for text in (self.bid, 'HomeKit is not enabled', 'Account Holder or an Admin',
+                                 '尚未开通 HomeKit', '账号持有人或管理员', '描述文件会失效'):
+                        self.assertIn(text, error)
+                    self.assertEqual({method for method, _ in calls}, {'GET'})
+                    for step in steps:
+                        step.assert_not_called()
+
+    def test_on_with_the_capability_goes_on_as_before(self):
+        error, calls, (_, bundle, _, profile) = self.run_main(True, ['HEALTHKIT', 'HOMEKIT'], ['--check'])
+        self.assertIsNone(error)
+        self.assertEqual(calls, [('GET', '/v1/bundleIds'), ('GET', '/v1/bundleIds/app/bundleIdCapabilities')])
+        self.assertEqual((bundle.call_count, profile.call_count), (6, 6))
+
+    def test_the_prune_waits_for_the_check(self):
+        # ios-release.yml's first call: without HomeKit it must stop before it lists or revokes a certificate.
+        error, calls, steps = self.run_main(True, ['HEALTHKIT'], ['--prune-ci-dev-certificates'])
+        self.assertIn('HomeKit is not enabled', error)
+        self.assertEqual(calls, [('GET', '/v1/bundleIds'), ('GET', '/v1/bundleIds/app/bundleIdCapabilities')])
+
+    def test_the_prune_with_homekit_off_or_enabled(self):
+        for homekit, order in ((None, ['prune']), (False, ['prune']), (True, ['check', 'prune'])):
+            with self.subTest(homekit=homekit):
+                signing, _, _ = SigningProfileTests.signing(self, {'app': {'bundle_id': self.bid, 'homekit': homekit}})
+                done = []
+                with patch.object(signing, 'require_homekit', side_effect=lambda: done.append('check')), \
+                        patch.object(signing, 'prune_ci_development_certificates',
+                                     side_effect=lambda **_: done.append('prune')) as prune, \
+                        patch.object(signing, 'certificate', side_effect=AssertionError('the prune runs alone')), \
+                        patch.object(sys, 'argv', ['asc_signing.py', '--prune-ci-dev-certificates']):
+                    signing.main()
+                self.assertEqual(done, order)
+                prune.assert_called_once_with(keep=signing.KEEP_CI_DEVELOPMENT_CERTIFICATES, check_only=False)
+
+    def test_another_target_alone_does_not_need_it(self):
+        error, calls, (_, bundle, _, _) = self.run_main(True, [], ['--check', '--only', self.bid + '.share'])
+        self.assertIsNone(error)
+        self.assertEqual(calls, [])
+        bundle.assert_called_once()
+
+
 class PruneCiDevelopmentCertificatesTests(unittest.TestCase):
     """#29873: only the exact Xcode/API-minted DEVELOPMENT certificates are ever revoked."""
 
