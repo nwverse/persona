@@ -16,6 +16,7 @@ import (
 )
 
 type taskReadProjection struct {
+	historical   bool
 	summary      assistantwire.TaskSummary
 	view         assistantwire.TodoSummary
 	wait         *assistantwire.TodoWait
@@ -49,6 +50,7 @@ func (s *Service) readTaskListProjection(ctx context.Context, cfg Settings) ([]l
 		return nil, todoProjection{}, p.err
 	}
 	applyTodoProjection(rows, p)
+	p.historicalEvidence = historicalRows(rows)
 	tasks := rows[:0]
 	for i, row := range rows {
 		if p.tasks[i].listed {
@@ -108,7 +110,7 @@ func (s *Service) readTaskList(w http.ResponseWriter, r *http.Request) {
 			related = todolist.RelatedConversationIDs(rows, conversation, taskConversationFields)
 		}
 		s.todos.mu.RLock()
-		hasCold := s.todos.history.HasCold()
+		hasCold := s.todos.window.Enabled() || s.todos.history.HasCold()
 		s.todos.mu.RUnlock()
 		shown, cardCtx := taskview.ShownTo(ext, rows, func(row listedTodo) string { return row.ID }), context.WithoutCancel(ctx)
 		return routes.BuildSnapshot(rows, revision, page.NeedsColdDetails() || !hasCold, fullRole(r), wantCards,
@@ -169,7 +171,7 @@ func (s *Service) taskListRevision(ctx context.Context, cfg Settings, p todoProj
 	}
 	views := taskview.CollectFingerprints(len(p.tasks), func(i int) (bool, [32]byte, assistantwire.TaskSummary) {
 		return p.tasks[i].listed || p.tasks[i].own, p.tasks[i].fingerprint, p.tasks[i].summary // as todoViewsSeen: the lists with and without owner rows have one revision
-	})
+	}, p.historical)
 	tag := taskview.Revision(s.trevision.id(), writes, todoRevisionPrefsOf(cfg), false, s.todoDirectionLabels(ctx, cfg), views)
 	return tag, writes == s.trevision.writes.Load() && tag == s.currentTaskRevision(ctx, cfg, moves) && writes == s.trevision.writes.Load()
 }

@@ -8,10 +8,12 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/feedwindow"
 	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	"github.com/nwverse/persona/server/internal/assistant/sceneuse"
 	taskview "github.com/nwverse/persona/server/internal/assistant/task/projection"
+	"github.com/nwverse/persona/server/internal/assistant/task/records"
 	"github.com/nwverse/persona/server/internal/assistant/task/routes"
 	"github.com/nwverse/persona/server/internal/assistant/todo/timeline/timelinewire"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -282,43 +284,13 @@ func (s *Service) todoVerdictsWithCopies(ctx context.Context, ids []string, gone
 // todoEvidenceNow is the evidence of the to-dos to decide: ids, and to each its steps and the to-dos on its brief (kin), until
 // none is new. nil is one not kept.
 func (s *Service) todoEvidenceNow(ids []string, gone, copied map[string]Todo) (ev map[string]*todoEvidence, kin func(id string, each func(string))) {
-	briefs := s.briefLinksNow()
-	ev = map[string]*todoEvidence{}
+	briefs := s.briefLinksWith(gone)
 	var steps map[string][]string // by the to-do they are steps of
-	kin = func(id string, each func(string)) {
-		if ev[id] == nil {
-			return
-		}
-		for _, c := range steps[id] {
-			each(c)
-		}
-		for mate := range briefs.On[briefs.Of[id]] {
-			each(mate)
-		}
-	}
 	s.todos.mu.RLock()
 	defer s.todos.mu.RUnlock()
 	steps = fleetinventory.Steps(s.todos.todos, gone, func(t *Todo) string { return t.PartOf }, func(t Todo) string { return t.PartOf })
-	for queue := slices.Clone(ids); len(queue) > 0; queue = queue[1:] {
-		id := queue[0]
-		if _, ok := ev[id]; ok {
-			continue
-		}
-		if t, ok := s.todos.todos[id]; ok {
-			ev[id] = evidenceOf(t)
-		} else if t, ok := gone[id]; ok {
-			ev[id] = evidenceOf(&t)
-		} else {
-			ev[id] = nil
-			continue
-		}
-		if cp, ok := copied[id]; ok {
-			mergeEvidence(ev[id], &cp)
-		}
-		ev[id].conversations = append(ev[id].conversations, briefs.Convs[briefs.Of[id]]...)
-		kin(id, func(k string) { queue = append(queue, k) })
-	}
-	return ev, kin
+	return records.Evidence(ids, s.todos.todos, gone, copied, steps, briefs.Of, briefs.On, briefs.Convs, evidenceOf, mergeEvidence,
+		func(e *todoEvidence, refs []string) { e.conversations = append(e.conversations, refs...) })
 }
 
 // toldHost is what the book of the to-dos extensions may be told of by name on sessions and cards asks (fleetinventory.ToldBook).
@@ -432,7 +404,10 @@ func (s *Service) extensionRows(ctx context.Context, list []listedTodo, p todoPr
 	for i := range list {
 		ids[i] = list[i].ID
 	}
-	verdicts, storeErr := s.todoVerdictsRead(ctx, ids, nil, read)
+	if p.historicalEvidence == nil {
+		p.historicalEvidence = historicalRows(list)
+	}
+	verdicts, storeErr := s.todoVerdictsRead(ctx, ids, p.historicalEvidence, read)
 	out := make([]listedTodo, 0, len(list))
 	for _, t := range list {
 		switch v, decided := verdicts[t.ID]; {
@@ -537,11 +512,16 @@ func (s *Service) todoScoped(fn http.HandlerFunc) http.HandlerFunc {
 
 func (s *Service) todoScopedWith(fn http.HandlerFunc, allowed func(http.ResponseWriter, *http.Request, string, bool) bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		ctx, id := r.Context(), r.PathValue("id")
+		defer s.todos.window.Pin()()
+		if !s.todosReadable(ctx, w) {
+			return
+		}
+		if err := s.todos.window.Ensure(ctx, id); err != nil {
+			apierr.Write(w, http.StatusServiceUnavailable, errTodosUnavailable)
+			return
+		}
 		if r.Header.Get(RoleHeader) == roleExtension {
-			ctx, id := r.Context(), r.PathValue("id")
-			if !s.todosReadable(ctx, w) {
-				return
-			}
 			s.todos.mu.RLock()
 			_, kept := s.todos.todos[id]
 			s.todos.mu.RUnlock()
