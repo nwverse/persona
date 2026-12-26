@@ -476,6 +476,132 @@ func TestResolvedRealCatalogEndToEndAllHosts(t *testing.T) {
 		}
 	})
 
+	t.Run("all_five_hosts_production_fresh_hub_zero_edits_match_released", func(t *testing.T) {
+		store := &platformtest.MemStore{}
+		mux := http.NewServeMux()
+		Routes(
+			muxBinder(mux),
+			"carrier",
+			func() Store { return store },
+			func(context.Context, assistantwire.UIPlacementInvalidation) {},
+			UpgradeBaseline,
+			WithBackgroundActivityBridge(NewBackgroundActivityBridge(
+				func(context.Context) (bool, error) { return true, nil },
+				func(context.Context, bool) error { return nil },
+			)),
+			WithReleasedCatalog(realSource),
+		)
+
+		for _, host := range assistantwire.UIPlacementHosts {
+			want := uiplacementscatalog.ReleasedForHost(host)
+			path := assistantwire.UIPlacementsPath + "?view=" + assistantwire.CapabilityUIPlacementsEntryPresentationV1 + "&composer_slots=1&resolved=" + string(host)
+			got := response[assistantwire.UIPlacementState](t, uiPlacementRequest(mux, http.MethodGet, path, "home-hub", "full", nil), http.StatusOK)
+			if len(got.Resolved) != len(want) {
+				t.Fatalf("host %s fresh hub bucket count = %d, want %d", host, len(got.Resolved), len(want))
+			}
+			for i, wb := range want {
+				gb := got.Resolved[i]
+				if gb.Scope != wb.Scope || gb.RegionID != wb.RegionID || gb.Mount != wb.Mount ||
+					gb.CountRule != wb.CountRule || gb.Variant != wb.Variant ||
+					!reflect.DeepEqual(gb.Limit, wb.Limit) || !reflect.DeepEqual(gb.Indent, wb.Indent) {
+					t.Errorf("host %s bucket[%d] (%s %s mount=%q) header mismatch:\ngot:  count_rule=%s limit=%v variant=%s indent=%+v\nwant: count_rule=%s limit=%v variant=%s indent=%+v",
+						host, i, wb.Scope, wb.RegionID, wb.Mount,
+						gb.CountRule, gb.Limit, gb.Variant, gb.Indent,
+						wb.CountRule, wb.Limit, wb.Variant, wb.Indent)
+					continue
+				}
+				if len(gb.Entries) != len(wb.Entries) {
+					t.Errorf("host %s %s %s mount=%q entries len = %d, want %d", host, wb.Scope, wb.RegionID, wb.Mount, len(gb.Entries), len(wb.Entries))
+					continue
+				}
+				for j, we := range wb.Entries {
+					ge := gb.Entries[j]
+					if ge.ID != we.ID || ge.Visibility != we.Visibility || ge.Slot != we.Slot || ge.Variant != we.Variant {
+						t.Errorf("host %s %s %s mount=%q entry[%d] mismatch:\ngot:  id=%s vis=%s slot=%s variant=%s source=%s\nwant: id=%s vis=%s slot=%s variant=%s source=%s",
+							host, wb.Scope, wb.RegionID, wb.Mount, j,
+							ge.ID, ge.Visibility, ge.Slot, ge.Variant, ge.Source,
+							we.ID, we.Visibility, we.Slot, we.Variant, we.Source)
+					}
+					wantSource := we.Source
+					if host == assistantwire.UIPlacementHostWeb && wb.RegionID == ConversationHeader && ge.ID == ConversationTasks {
+						wantSource = assistantwire.UIPlacementResolvedSourceAdopted
+					}
+					if ge.Source != wantSource {
+						t.Errorf("host %s %s %s mount=%q entry %s source=%s, want %s", host, wb.Scope, wb.RegionID, wb.Mount, ge.ID, ge.Source, wantSource)
+					}
+				}
+			}
+		}
+
+		// Spot-check #42310 audited released values directly through HTTP ?resolved=<host>.
+		webPath := assistantwire.UIPlacementsPath + "?view=" + assistantwire.CapabilityUIPlacementsEntryPresentationV1 + "&composer_slots=1&resolved=web"
+		webState := response[assistantwire.UIPlacementState](t, uiPlacementRequest(mux, http.MethodGet, webPath, "home-hub", "full", nil), http.StatusOK)
+		for _, scope := range []assistantwire.UIPlacementScope{"web:compact", "web:regular"} {
+			for id, wantVis := range map[assistantwire.UIPlacementID]assistantwire.UIPlacementVisibility{
+				"core/files.publish-review":  pinned,
+				"core/files.preview-reload":  hidden,
+				"core/files.preview-history": hidden,
+			} {
+				got, ok := findResolvedEntry(webState.Resolved, scope, "core/files.preview-toolbar", id)
+				if !ok || got.Visibility != wantVis || got.Source != assistantwire.UIPlacementResolvedSourceReleased {
+					t.Errorf("%s core/files.preview-toolbar %s = (%+v, %v), want %s/released", scope, id, got, ok, wantVis)
+				}
+			}
+			var foundLaunch bool
+			for _, b := range webState.Resolved {
+				if b.Scope == scope && b.RegionID == "core/agents.launch-bar" && b.Mount == "" {
+					foundLaunch = true
+					if b.CountRule != assistantwire.UIPlacementCountRuleOverflow {
+						t.Errorf("%s core/agents.launch-bar count_rule = %s, want overflow", scope, b.CountRule)
+					}
+				}
+			}
+			if !foundLaunch {
+				t.Errorf("%s missing core/agents.launch-bar bucket", scope)
+			}
+		}
+
+		iosPath := assistantwire.UIPlacementsPath + "?view=" + assistantwire.CapabilityUIPlacementsEntryPresentationV1 + "&composer_slots=1&resolved=ios"
+		iosState := response[assistantwire.UIPlacementState](t, uiPlacementRequest(mux, http.MethodGet, iosPath, "home-hub", "full", nil), http.StatusOK)
+		for _, scope := range []assistantwire.UIPlacementScope{"ios:compact", "ios:regular"} {
+			got, ok := findResolvedEntry(iosState.Resolved, scope, "core/agents.directory-actions", "core/agents.directory-search")
+			if !ok || got.Visibility != pinned || got.Source != assistantwire.UIPlacementResolvedSourceReleased {
+				t.Errorf("%s core/agents.directory-actions directory-search = (%+v, %v), want pinned/released", scope, got, ok)
+			}
+		}
+
+		bucketIDs := func(buckets []assistantwire.UIPlacementResolvedBucket, scope assistantwire.UIPlacementScope, region assistantwire.UIPlacementRegionID) []assistantwire.UIPlacementID {
+			for _, b := range buckets {
+				if b.Scope == scope && b.RegionID == region && b.Mount == "" {
+					ids := make([]assistantwire.UIPlacementID, len(b.Entries))
+					for i, e := range b.Entries {
+						ids[i] = e.ID
+					}
+					return ids
+				}
+			}
+			return nil
+		}
+
+		androidPath := assistantwire.UIPlacementsPath + "?view=" + assistantwire.CapabilityUIPlacementsEntryPresentationV1 + "&composer_slots=1&resolved=android"
+		androidState := response[assistantwire.UIPlacementState](t, uiPlacementRequest(mux, http.MethodGet, androidPath, "home-hub", "full", nil), http.StatusOK)
+		wantAndroidPreview := []assistantwire.UIPlacementID{"core/files.view-mode", "core/files.preview-share", "core/files.preview-reload"}
+		for _, scope := range []assistantwire.UIPlacementScope{"android:compact", "android:regular"} {
+			if got := bucketIDs(androidState.Resolved, scope, "core/files.preview-toolbar"); !slices.Equal(got, wantAndroidPreview) {
+				t.Errorf("%s core/files.preview-toolbar order = %v, want %v", scope, got, wantAndroidPreview)
+			}
+		}
+
+		harmonyPath := assistantwire.UIPlacementsPath + "?view=" + assistantwire.CapabilityUIPlacementsEntryPresentationV1 + "&composer_slots=1&resolved=harmony"
+		harmonyState := response[assistantwire.UIPlacementState](t, uiPlacementRequest(mux, http.MethodGet, harmonyPath, "home-hub", "full", nil), http.StatusOK)
+		wantHarmonyInbox := []assistantwire.UIPlacementID{"core/inbox.detail-status", "core/inbox.hand-off", "core/inbox.create-todo", "core/inbox.reply-quote"}
+		for _, scope := range []assistantwire.UIPlacementScope{"harmony:compact", "harmony:regular"} {
+			if got := bucketIDs(harmonyState.Resolved, scope, "core/inbox.detail-toolbar"); !slices.Equal(got, wantHarmonyInbox) {
+				t.Errorf("%s core/inbox.detail-toolbar order = %v, want %v", scope, got, wantHarmonyInbox)
+			}
+		}
+	})
+
 	t.Run("style_and_limit_only_old_layout_keeps_all_released_controls", func(t *testing.T) {
 		store := &platformtest.MemStore{}
 		owner := assistantwire.UIPlacementOwnerRef{
