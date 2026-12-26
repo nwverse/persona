@@ -69,28 +69,42 @@ func TestRefusedMessageWaitsByItsCode(t *testing.T) {
 	}
 }
 
-// What passes by itself is waited out for a day from the first refusal. Then the message ends, and its sender hears so.
+// What passes by itself is waited out for a day from the first refusal. Then the message ends, and its sender hears so. One
+// that an earlier version left there long ago has its day from the first refusal after the update, not from when it was queued.
 func TestRefusedMessageEndsAfterADay(t *testing.T) {
-	r := newRelayRig(t, "claude", "claude", nil, "")
-	r.hub.refuses("active", "cursor_acp_unavailable")
-	r.relay(t, "words for chat")
-	refused := func() int { return r.hub.refused("active") }
-	r.again(t, time.Minute, refused)
-	for range 11 {
-		r.again(t, 2*time.Hour, refused)
-	}
-	r.settle(t, "it is still held", func() bool { toSender, told := r.hub.sentTo("main-chat"); return len(toSender) == 1 && told == 1 })
-	r.again(t, 2*time.Hour, refused)
-	r.settle(t, "the sender hears that it ended", func() bool {
-		toSender, _ := r.hub.sentTo("main-chat")
-		return len(toSender) == 2 && strings.Contains(toSender[1].Text, "undelivered_24h")
-	})
-	r.hub.refuses("active", "")
-	for range 3 {
-		r.later(t, 2*time.Hour)
-	}
-	if sent, _ := r.hub.sentTo("active"); len(sent) != 0 || refused() != 13 {
-		t.Fatalf("after it ended: sent %+v, %d tries", sent, refused())
+	for name, before := range map[string]time.Duration{"sent now": 0, "queued ten days before the update": 240 * time.Hour} {
+		t.Run(name, func(t *testing.T) {
+			r := newRelayRig(t, "claude", "claude", nil, "")
+			r.hub.refuses("active", "cursor_acp_unavailable")
+			if before == 0 {
+				r.relay(t, "words for chat")
+			} else {
+				at := time.Now().Add(-before)
+				must(t, r.st.PutSetting(t.Context(), "assistant.relay", map[string]any{
+					"queue": map[string]any{"chat": []any{map[string]any{"from": "main-chat", "from_title": "Main chat", "tool": "conversation_send",
+						"text": "words for chat", "at": at, "queued_at": at}}},
+					"setup_notified": map[string][]string{"chat": {"launcher_missing"}}, // of a problem that is over
+				}))
+			}
+			refused := func() int { return r.hub.refused("active") }
+			r.again(t, time.Minute, refused)
+			for range 11 {
+				r.again(t, 2*time.Hour, refused)
+			}
+			r.settle(t, "it is still held", func() bool { toSender, told := r.hub.sentTo("main-chat"); return len(toSender) == 1 && told == 1 })
+			r.again(t, 2*time.Hour, refused)
+			r.settle(t, "the sender hears that it ended", func() bool {
+				toSender, _ := r.hub.sentTo("main-chat")
+				return len(toSender) == 2 && strings.Contains(toSender[1].Text, "undelivered_24h")
+			})
+			r.hub.refuses("active", "")
+			for range 3 {
+				r.later(t, 2*time.Hour)
+			}
+			if sent, _ := r.hub.sentTo("active"); len(sent) != 0 || refused() != 13 {
+				t.Fatalf("after it ended: sent %+v, %d tries", sent, refused())
+			}
+		})
 	}
 }
 

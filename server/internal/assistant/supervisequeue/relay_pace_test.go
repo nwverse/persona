@@ -501,6 +501,48 @@ func TestNoticeOfAnEarlierVersionCounts(t *testing.T) {
 	}
 }
 
+// A version from before the marks "on:", "told:" and "since:" finds the plain code beside them, by the same functions as then:
+// it does not tell the owner again, tells them of another problem, and drops all of a conversation's marks when a message goes
+// in there. Coming back to this version, nobody is told again either.
+func TestEarlierVersionReadsTheMarks(t *testing.T) {
+	now := time.Date(2026, 12, 26, 0, 0, 0, 0, time.UTC)
+	message := func(id string) []queuedMessage {
+		return []queuedMessage{{id: id, from: "lead", tool: "conversation_send", queued: now}}
+	}
+	h := &hub{queues: map[string][]queuedMessage{"a": message("1"), "b": message("2"), "c": message("3")}}
+	for _, conv := range []string{"a", "b"} { // the notice for a covers b
+		h.fail(conv, "box", "", "launcher_missing", now)
+	}
+	h.fail("c", "box", "", "cursor_acp_unavailable", now)
+	h.fail("c", "box", "", "cursor_acp_unavailable", now.Add(time.Hour))
+	want := map[string][]string{
+		"a": {"told:lead:launcher_missing", "on:launcher_missing box gw", "launcher_missing", "since:launcher_missing:1798243200:1798243200"},
+		"b": {"told:lead:launcher_missing", "on:launcher_missing box gw", "launcher_missing", "since:launcher_missing:1798243200:1798243200"},
+		"c": {"told:lead:passing", "on:cursor_acp_unavailable box gw", "cursor_acp_unavailable", "since:passing:1798243200:1798246800"},
+	}
+	raw, err := json.Marshal(h.notified)
+	var read map[string][]string
+	if err != nil || json.Unmarshal(raw, &read) != nil || !maps.EqualFunc(read, want, slices.Equal) {
+		t.Fatalf("saved %s, want %v", raw, want)
+	}
+	for conv, code := range map[string]string{"a": "launcher_missing", "b": "launcher_missing", "c": "cursor_acp_unavailable"} {
+		if _, again := supervisequeue.MarkSetupNotice(read, conv, code); again {
+			t.Errorf("%s: the owner is told again of %s", conv, code)
+		}
+		if _, newly := supervisequeue.MarkSetupNotice(read, conv, "node_outdated"); !newly {
+			t.Errorf("%s: the owner is not told of another problem", conv)
+		}
+		left, changed := new(supervisequeue.SetupTracker).Delivered(read, conv, false)
+		if _, kept := left[conv]; kept || !changed || len(left) != 2 {
+			t.Errorf("%s took a message: left %v", conv, left)
+		}
+		back := &hub{queues: h.queues, notified: read}
+		if _, owner, senders, _ := back.fail(conv, "box", "", code, now.Add(2*time.Hour)); owner != 0 || len(senders) != 0 {
+			t.Errorf("%s, back on this version: the owner is told %d times, and %v", conv, owner, senders)
+		}
+	}
+}
+
 // Only a problem that somebody has to put right, or a computer that is away, lets a conversation be switched while messages
 // wait for it, and never one of which an earlier try may have arrived.
 func TestOnlyChangeHelps(t *testing.T) {
