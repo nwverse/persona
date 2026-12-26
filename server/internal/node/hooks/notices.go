@@ -69,7 +69,8 @@ type notice struct {
 	sp    *Spool
 	entry spoolEntry
 	call  func(context.Context) (nodeclient.NotifyReply, error)
-	away  chan struct{} // closed when the manager first cannot take it now
+	allow func(kind string, req nodeclient.Request) bool // false: the user stopped what it is about (Replay.allowEntry)
+	away  chan struct{}                                  // closed when the manager first cannot take it now
 	done  chan nodeclient.NotifyReply
 
 	mu                  sync.Mutex
@@ -77,8 +78,9 @@ type notice struct {
 }
 
 // Notify sends req for a command that waits as long as ctx. A command that goes away while it waits gives its
-// notification up, unless the manager has it already; once told "kept", the notification is the node's.
-func (o *Observer) Notify(ctx context.Context, peer link, sp *Spool, req nodeclient.Request, call NotifyCall) nodeclient.NotifyReply {
+// notification up, unless the manager has it already; once told "kept", the notification is the node's. allow says, as for
+// a replay, whether it may still be sent later than it was asked for.
+func (o *Observer) Notify(ctx context.Context, peer link, sp *Spool, req nodeclient.Request, call NotifyCall, allow func(kind string, req nodeclient.Request) bool) nodeclient.NotifyReply {
 	if problem := NoticeProblem(req.Input); problem != "" {
 		return nodeclient.NotifyReply{Error: problem}
 	}
@@ -86,7 +88,7 @@ func (o *Observer) Notify(ctx context.Context, peer link, sp *Spool, req nodecli
 	if hc := hookCallOf(ctx); hc != nil {
 		e.Request = hc.sent // as it came: the replay resolves its pane again
 	}
-	n := &notice{sp: sp, entry: e, away: make(chan struct{}), done: make(chan nodeclient.NotifyReply, 1),
+	n := &notice{sp: sp, entry: e, allow: allow, away: make(chan struct{}), done: make(chan nodeclient.NotifyReply, 1),
 		call: func(ctx context.Context) (nodeclient.NotifyReply, error) { return call(ctx, req, e.ID) }}
 	own, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	o.noticeStarted()
@@ -160,6 +162,9 @@ func (n *notice) giveUp(cancel context.CancelFunc, why error) nodeclient.NotifyR
 // So is, of one the command was told is kept, a failure on this side, and a refusal, SpoolTriesMost times in all.
 func (n *notice) handOver(ctx context.Context, peer link) nodeclient.NotifyReply {
 	for tries, i := 0, 0; ; i++ {
+		if i > 0 && !n.allow("notify", n.entry.Request) {
+			return n.stopped()
+		}
 		rep, err := n.call(context.WithValue(ctx, liveKey{}, i))
 		if rep, settled := n.settle(peer, rep, err, &tries); settled {
 			return rep
@@ -172,6 +177,21 @@ func (n *notice) handOver(ctx context.Context, peer link) nodeclient.NotifyReply
 		}
 		t.Stop()
 	}
+}
+
+// stopped ends a notification that waited for its next try when the user stopped what it is about: nobody gets it.
+func (n *notice) stopped() nodeclient.NotifyReply {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.kept {
+		n.sp.log("spool: notification %s blocked by stop-loss, dropped unsent", n.entry.ID)
+		if err := n.sp.remove(n.entry.ID); err != nil {
+			n.sp.log("spool: %v", err)
+		}
+	}
+	n.settled = true
+	n.sp.letGo(n.entry.ID, n.kept)
+	return nodeclient.NotifyReply{Error: "what it is about was stopped before it could be sent"}
 }
 
 // settle decides what a try's answer means; false: it is tried again. When the connection ends, the notification is in

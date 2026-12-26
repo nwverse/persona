@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -43,6 +45,8 @@ type noticeEnd struct {
 	ids     map[string]bool // the ids the manager was given
 	kept    []spoolEntry
 }
+
+func always(string, nodeclient.Request) bool { return true }
 
 type runLink struct {
 	start time.Time
@@ -141,7 +145,7 @@ func (run noticeRun) play(t *testing.T) (end noticeEnd) {
 		var o Observer
 		input := json.RawMessage(`{"title":"Build done"}`)
 		sent := nodeclient.Request{Kind: "notify", Input: input, Pane: "as it came"}
-		end.told = o.Notify(WithCall(command, sent), l, sp, nodeclient.Request{Kind: "notify", Input: input, Pane: "resolved"}, call)
+		end.told = o.Notify(WithCall(command, sent), l, sp, nodeclient.Request{Kind: "notify", Input: input, Pane: "resolved"}, call, always)
 		end.toldAt = time.Since(start)
 		end.onDisk = len(sp.Load()) == 1
 		<-time.After(time.Hour) // whatever else was to happen has
@@ -277,7 +281,7 @@ func TestNoticeThatCannotBeKept(t *testing.T) {
 			<-ctx.Done()
 			close(stopped)
 			return nodeclient.NotifyReply{}, ctx.Err()
-		})
+		}, always)
 	if rep.Queued || rep.Error == "" {
 		t.Fatalf("told %+v", rep)
 	}
@@ -348,7 +352,7 @@ func TestReplayLeavesANotificationToItsOwnCall(t *testing.T) {
 		func(context.Context, nodeclient.Request, string) (nodeclient.NotifyReply, error) {
 			<-answer
 			return nodeclient.NotifyReply{Sent: true}, nil
-		})
+		}, always)
 	kept := sp.Load()
 	if !rep.Queued || len(kept) != 1 {
 		t.Fatalf("%+v, %d kept", rep, len(kept))
@@ -360,5 +364,39 @@ func TestReplayLeavesANotificationToItsOwnCall(t *testing.T) {
 	o.Wait(time.Minute)
 	if got := r.ReplayNotify(t.Context(), sp, kept[0]); got != notifyDropped || sent != 0 || len(sp.Load()) != 0 {
 		t.Fatalf("delivered: %d, sent %d, %d kept", got, sent, len(sp.Load()))
+	}
+}
+
+// A notification that waits for its next try is not sent any more once the user stopped what it is about, as a replay
+// does not send it either.
+func TestAStoppedNotificationIsNotTriedAgain(t *testing.T) {
+	for _, stop := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			sp := OpenSpool(filepath.Join(t.TempDir(), SpoolFile))
+			link := &runLink{start: time.Now(), run: noticeRun{lost: never, resumed: never, ended: never}, done: make(chan struct{})}
+			var o Observer
+			var stopped atomic.Bool
+			tries := 0
+			rep := o.Notify(t.Context(), link, sp, nodeclient.Request{Input: json.RawMessage(`{"title":"t","todo_id":"one"}`)},
+				func(context.Context, nodeclient.Request, string) (nodeclient.NotifyReply, error) {
+					if tries++; tries == 1 {
+						return nodeclient.NotifyReply{}, &rpc.Error{Code: nodeproto.ErrHubAway}
+					}
+					return nodeclient.NotifyReply{Sent: true}, nil
+				}, func(kind string, req nodeclient.Request) bool {
+					if kind != "notify" || !strings.Contains(string(req.Input), "one") {
+						t.Errorf("asked about %s %s", kind, req.Input)
+					}
+					return !stopped.Load()
+				})
+			if !rep.Queued || len(sp.Load()) != 1 {
+				t.Fatalf("%+v, %d kept", rep, len(sp.Load()))
+			}
+			stopped.Store(stop)
+			o.Wait(time.Hour)
+			if want := map[bool]int{false: 2, true: 1}[stop]; tries != want || len(sp.Load()) != 0 {
+				t.Errorf("stopped %t: %d tries, %d still kept", stop, tries, len(sp.Load()))
+			}
+		})
 	}
 }
