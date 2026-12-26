@@ -1638,11 +1638,13 @@ a.path-link { text-decoration-color: transparent; }
   &:not([data-dictating]):has(> :nth-child(12)) { --tools: 10; }
   &:not([data-dictating]):has(> :nth-child(13)) {
     --tools: 11;
-    /* the narrowest cards: the model button keeps its engine's mark whole, and its arrow only when that fits too */
+    /* the narrowest cards: the model button keeps its engine's mark whole, before a waiting change's clock, and what
+       follows only while it fits too */
     @container composer (width < 356px) {
       [data-ui-placement="core/composer.model"] { padding-inline: 2px; }
       [data-ui-placement="core/composer.model"] > :last-child { flex-wrap: wrap; justify-content: center; }
-      [data-ui-placement="core/composer.model"] > :last-child > * { height: 100%; }
+      [data-ui-placement="core/composer.model"] > :last-child > * { height: 100%; align-items: center; }
+      [data-ui-placement="core/composer.model"] [data-pill-engine] { order: -1; }
     }
   }
   &:not([data-dictating]):has(> :nth-child(14)) { --tools: 12; }
