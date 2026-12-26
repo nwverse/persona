@@ -1283,9 +1283,7 @@ func TestCodexStartRefusedItsFirstMessageLeavesNothing(t *testing.T) {
 			return before(method, p)
 		}
 	}
-	stuck := func(_ *testing.T, f *fakeHerdr, _ *remoteFixture, _ string) {
-		f.reply("tab.close", herdrFail{Code: "unavailable", Message: "terminal unavailable"})
-	}
+	stuck := func(_ *testing.T, f *fakeHerdr, _ *remoteFixture, _ string) { f.reply("tab.close", herdrFail{Code: "unavailable", Message: "terminal unavailable"}) }
 	for _, tc := range []struct {
 		name   string
 		before func(t *testing.T, f *fakeHerdr, rf *remoteFixture, rollout string) // the terminal is up, the message not sent
