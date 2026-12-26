@@ -343,12 +343,12 @@ export function useWorkbenchController(props: InterfaceLayoutPageProps = {}) {
     (region: WorkbenchRegionDef, limit: number | "unlimited") => {
       const resolved = regionsById.get(region.id);
       if (!snapshot || !resolved) return;
-      void runPlacementPatch(buildLimitOps(snapshot, resolved, limit, effectiveScope), {
+      void runPlacementPatch(buildLimitOps(resolved, limit), {
         undoLabel: t("settings-ui-layout.undo_saved_area", { area: t(region.titleKey) }),
         singleEdit: true,
       });
     },
-    [effectiveScope, regionsById, runPlacementPatch, snapshot],
+    [regionsById, runPlacementPatch, snapshot],
   );
 
   const cancelIndentDebounce = useCallback(() => {
@@ -388,7 +388,7 @@ export function useWorkbenchController(props: InterfaceLayoutPageProps = {}) {
           : { ...patch };
       cancelIndentDebounce();
       const op = buildSetIndentOp(regionId, merged);
-      const preview: PendingPublicPreview = { scope: effectiveScope, operations: [op] };
+      const preview: PendingPublicPreview = { scope: effectiveScope, operations: [op], draft: true };
       setPendingPreviews((list) => [...list, preview]);
       const timer = setTimeout(() => {
         cancelIndentDebounce();

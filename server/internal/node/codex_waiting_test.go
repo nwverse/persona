@@ -85,8 +85,17 @@ func TestCodexFirstMessageFromTheApp(t *testing.T) {
 	n, f, cwd, _ := codexWaitHerdr(t)
 	home := filepath.Dir(cwd)
 	s := startWaiting(t, n)
+	held := sessionState{DispatchReadonly: true, EnforceReadonlyRuntime: "r1", BoundaryConstraints: &proto.BoundaryConstraints{NoGitPushMerge: true}, RemoteAgent: true}
+	n.state.put(startThread, held) // the thread's record is there first: becoming the row's keeps what it restricts
 	var mu sync.Mutex
 	var pasted string
+	var saved sessionState
+	n.state.persist = func(id string, v sessionState) {
+		if mu.Lock(); id == startThread {
+			saved = v
+		}
+		mu.Unlock()
+	}
 	f.after(func(c herdrCall) {
 		if str(c.Params["pane_id"]) != "w1:p2" {
 			return
@@ -122,6 +131,13 @@ func TestCodexFirstMessageFromTheApp(t *testing.T) {
 	if !ok || st.Launcher != "codex" || st.Cwd != cwd || st.Pane != "w1:p2" {
 		t.Errorf("thread's record %+v", st)
 	}
+	mu.Lock()
+	for _, v := range []sessionState{st, saved} {
+		if !v.DispatchReadonly || v.EnforceReadonlyRuntime != "r1" || !v.BoundaryConstraints.Equal(held.BoundaryConstraints) || !v.RemoteAgent {
+			t.Errorf("the thread's record lost a restriction of %+v: stored %+v, sent %+v", held, st, saved)
+		}
+	}
+	mu.Unlock()
 	for _, x := range listSessions(t, n) {
 		if x.PaneID == "w1:p2" && (x.SessionID != startThread || x.AwaitingFirstMessage) {
 			t.Errorf("listed %+v", x)
@@ -412,8 +428,13 @@ func TestCodexWaitingRowGoesWithCodex(t *testing.T) {
 	f.reply("session.snapshot", snapshot(nil, nil, []any{agentOf("codex", "", proto.StatusIdle, "w1:p2", "w1:t2", "w1", cwd, "")}, nil))
 	n.codices.checked = nil
 	n.codices.scan = func() []codexProcess { return nil }
-	n.openCodexWait(context.Background(), "w1:p2", cwd, "codex", "", modelExecution{}, time.Now(), "")
+	token, err := n.issueReadonlyReports()
+	mustNoErr(t, err)
+	n.openCodexWait(context.Background(), "w1:p2", cwd, "codex", "", modelExecution{}, time.Now(), token)
 	w := n.codexWaitOf("w1:p2")
+	if g, ok := n.readonlyRegistry().Grant(token); !ok || g.Pane() != w.pane || g.Session() != w.id || g.Ready() == nil {
+		t.Fatalf("the row did not take its start's grant: %+v", g)
+	}
 	f.reply("session.snapshot", snapshot(nil, nil, nil, nil))
 	f.reply("pane.get", map[string]any{"pane": map[string]any{"pane_id": "w1:p2", "agent": nil}})
 	_ = n.refreshHosts(context.Background())
@@ -423,11 +444,8 @@ func TestCodexWaitingRowGoesWithCodex(t *testing.T) {
 	if n.codexWaitByID(w.id) != nil {
 		t.Fatal("the row stayed")
 	}
-	n.mu.Lock()
-	bound := n.panes["w1:p2"]
-	n.mu.Unlock()
-	if bound != "" {
-		t.Errorf("pane still bound to %q", bound)
+	if bound := boundTo(n, "w1:p2"); bound != "" || n.readonlyRegistry().Has(token) {
+		t.Errorf("pane still bound to %q, or its grant stayed", bound)
 	}
 }
 

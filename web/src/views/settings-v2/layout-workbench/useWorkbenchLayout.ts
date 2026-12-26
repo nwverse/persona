@@ -29,6 +29,19 @@ export interface PendingPublicPreview {
   savedOver?: PublicPlacements;
   /** Set while a single edit is being saved: the protected undo that was already available before it, if any. */
   singleEdit?: { undoBefore: UIPlacementRevision | undefined };
+  /** Still being adjusted: shown, but not sent yet, so no other edit is made on top of it. */
+  draft?: true;
+}
+
+/** `snapshot` with the edits it does not have yet, as seen from `scope`. */
+export function withPendingEdits(snapshot: PublicPlacements, previews: readonly PendingPublicPreview[], scope: UIPlacementScope) {
+  return previews.reduce(
+    (shown, { scope: editScope, operations, savedOver }) =>
+      operations.length > 0 && (!savedOver || savedOver === snapshot) && scopeLayers(scope).includes(editScope)
+        ? applyOptimisticPlacementEdits(shown, editScope, operations, scope)
+        : shown,
+    snapshot,
+  );
 }
 
 export function useWorkbenchLayout(
@@ -38,15 +51,14 @@ export function useWorkbenchLayout(
   const snapshot = usePublicUIPlacements();
   const capabilities = usePublicUIPlacementsCapabilities();
   const timelineTakenOver = capabilities.timelineV2 && Boolean(snapshot?.layout.timeline?.adopted);
-  const displaySnapshot = useMemo(
-    () => snapshot && pendingPreviews.reduce(
-      (shown, { scope, operations, savedOver }) =>
-        operations.length > 0 && (!savedOver || savedOver === snapshot) && scopeLayers(effectiveScope).includes(scope)
-          ? applyOptimisticPlacementEdits(shown, scope, operations, effectiveScope)
-          : shown,
-      snapshot,
-    ),
+  /** What the next edit is made on: every edit that was sent, without the one still being adjusted. */
+  const editBase = useMemo(
+    () => snapshot && withPendingEdits(snapshot, pendingPreviews.filter(({ draft }) => !draft), effectiveScope),
     [effectiveScope, pendingPreviews, snapshot],
+  );
+  const displaySnapshot = useMemo(
+    () => editBase && withPendingEdits(editBase, pendingPreviews.filter(({ draft }) => draft), effectiveScope),
+    [editBase, effectiveScope, pendingPreviews],
   );
   const readOnlyReason = usePublicUIPlacementsReadOnly();
   const privateSnapshot = usePrivateUIPlacements();
@@ -132,7 +144,7 @@ export function useWorkbenchLayout(
     (feedFilter === "hidden" && privateHiddenCount > 0);
 
   return {
-    snapshot, displaySnapshot, privateSnapshot, capabilities, timelineTakenOver, sidebarPrefs, overviewPrefs, shownManagerId, assistantName,
+    snapshot, editBase, displaySnapshot, privateSnapshot, capabilities, timelineTakenOver, sidebarPrefs, overviewPrefs, shownManagerId, assistantName,
     formFactor, effectiveScope, explicitPatchScope, readOnlyReason, privateReadOnlyReason,
     publicWritable, privateWritable, sidebarNavModified, overviewModified,
     resolvedRegions, visibleRegions, regionsById, activeResolved, activeRegion, privateResolved, previewPinnedSavedPrompts,
