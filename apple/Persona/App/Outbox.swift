@@ -415,7 +415,7 @@ extension AppModel {
         outboxWriter.run { [weak self] in self?.writeOutbox() }
     }
 
-    /// For a message that waits, or just came back: written at once, not with the burst's one save 0.3 s later
+    /// For a message just sent, one that waits, or one that came back: written at once, not with the burst's one save 0.3 s later
     /// (`outboxWriter`). The app killed in between came back without it, gone from the chat with nothing to send again. The
     /// main actor only lists what waits; the encoding and the file are the cache queue's (`CacheWrites`).
     func saveSent() {

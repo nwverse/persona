@@ -6749,10 +6749,9 @@ final class AppModel {
         _ = applySwitchPlan(to: &msg, key: key, isOwnerComposer: isOwnerComposer)
         #endif
         store.pending.append(msg)
-        // One that leaves at once is written before its request does (`pendingDelivery`), which waits for that write alone. One
-        // that goes with an Agent switch reads the session first.
-        let leaves = msg.state != .waiting && msg.switchIntent == nil && socket(key.group)?.takesWrites == true
-        if leaves { saveOutbox() } else { saveSent() }
+        // On its way to the disk before this turn of the main thread ends. A request, if one goes now, starts in a later one,
+        // after the screen was drawn anew, and writes the message once more as dispatched (`pendingDelivery`).
+        saveSent()
         Haptics.tap()
         if msg.state == .waiting { flushOutbox() } else { deliver(key, msg) }
         return true
