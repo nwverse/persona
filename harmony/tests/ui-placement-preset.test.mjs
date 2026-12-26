@@ -416,19 +416,24 @@ const receipt = (revision, protectedUndo) => {
   return body;
 };
 
-test('applyPreset sends one preset_id-tagged batch and adopts the receipt marker', async () => {
+test('applyPreset sends one preset_id-tagged batch and rereads the authoritative marker', async () => {
   let current, status;
+  let serverState = getResponse();
+  let gets = 0;
   const requests = [];
   const reads = new UIPlacementReads(value => { current = value; }, value => { status = value; });
-  const get = async () => getResponse();
+  const get = async () => { gets++; return serverState; };
   const write = async request => {
     requests.push(request);
-    return receipt('rev-2', { revision: 'rev-2', preset_id: 'compact_focus', scopes: ['harmony:compact', 'global'] });
+    const marker = { revision: 'rev-2', preset_id: 'compact_focus', scopes: ['harmony:compact', 'global'] };
+    serverState = getResponse({ revision: 'rev-2', protectedUndo: marker });
+    return receipt('rev-2', marker);
   };
   await reads.connect(hello(), OWNER.hub_scope, get, write);
   const outcome = await reads.applyPreset('compact');
   assert.equal(outcome, 'applied');
   assert.equal(requests.length, 1);
+  assert.equal(gets, 2, 'write success actively rereads authoritative state');
   const sent = requests[0];
   assert.equal(sent.preset_id, 'compact_focus');
   assert.equal(sent.revision, 'rev-1');
@@ -479,8 +484,13 @@ test('undoProtected sends the singleton op without preset_id and clears a consum
   const requests = [];
   const reads = new UIPlacementReads(value => { current = value; });
   const marker = { revision: 'rev-2', preset_id: 'compact_focus' };
-  const get = async () => getResponse({ revision: 'rev-2', protectedUndo: marker });
-  const write = async request => { requests.push(request); return receipt('rev-3'); };
+  let serverState = getResponse({ revision: 'rev-2', protectedUndo: marker });
+  const get = async () => serverState;
+  const write = async request => {
+    requests.push(request);
+    serverState = getResponse({ revision: 'rev-3' });
+    return receipt('rev-3');
+  };
   await reads.connect(hello(), OWNER.hub_scope, get, write);
   const outcome = await reads.undoProtected();
   assert.equal(outcome, 'undone');
@@ -488,7 +498,7 @@ test('undoProtected sends the singleton op without preset_id and clears a consum
   assert.deepEqual(requests[0].operations, [{ op: 'undo_grouped_adoption', revision: 'rev-2' }]);
   assert.equal(requests[0].preset_id, undefined);
   assert.equal(current.layout.revision, 'rev-3');
-  assert.equal(current.protectedUndo, undefined, 'a receipt without a marker clears the old one');
+  assert.equal(current.protectedUndo, undefined, 'authoritative reread without a marker clears the old one');
 });
 
 test('undoProtected is a no-op without a valid marker and rejects conflicts with a reread', async () => {
@@ -528,18 +538,26 @@ test('scenario A round trip: shadow-clearing batch is tagged and the protected u
   let current;
   const requests = [];
   const reads = new UIPlacementReads(value => { current = value; });
-  const shadowed = () => bgRead({
-    baseline: [{ scope: 'global', region_id: PROCESS, entries: [entry(BG, 'hidden')] }],
-    overrides: [{ scope: 'compact', region_id: PROCESS, entries: [entry(BG, 'pinned')] }],
-  });
+  const shadowed = (revision = 'rev-bg', protectedUndo) => {
+    const read = bgRead({
+      revision,
+      baseline: [{ scope: 'global', region_id: PROCESS, entries: [entry(BG, 'hidden')] }],
+      overrides: [{ scope: 'compact', region_id: PROCESS, entries: [entry(BG, 'pinned')] }],
+    });
+    return protectedUndo ? { ...read, protected_undo: protectedUndo } : read;
+  };
+  let serverState = shadowed();
   const write = async request => {
     requests.push(request);
     if (requests.length === 1) {
-      return receipt('rev-2', { revision: 'rev-2', preset_id: 'compact_focus', scopes: ['global', 'compact'] });
+      const marker = { revision: 'rev-2', preset_id: 'compact_focus', scopes: ['global', 'compact'] };
+      serverState = shadowed('rev-2', marker);
+      return receipt('rev-2', marker);
     }
+    serverState = shadowed('rev-3');
     return receipt('rev-3');
   };
-  await reads.connect(hello(), OWNER.hub_scope, async () => shadowed(), write);
+  await reads.connect(hello(), OWNER.hub_scope, async () => serverState, write);
 
   assert.equal(await reads.applyPreset('compact'), 'applied');
   assert.equal(requests.length, 1);
