@@ -8,23 +8,29 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
+// createdSession is what the refusal of a start says of the session it made.
+type createdSession struct {
+	Delivered    string         `json:"delivered"`
+	Created      bool           `json:"created"`
+	SessionID    string         `json:"session_id"`
+	Session      *proto.Session `json:"session"`
+	FirstMessage string         `json:"first_message_delivered"`
+	CauseCode    string         `json:"cause_code,omitempty"`
+}
+
 // DesktopCreatedError is the refusal of a desktop start whose session s exists. Once native creation has happened, a
 // failed import or send must never make a caller retry session.start.
 // Include the session in the error because the RPC transport discards a result returned alongside an error.
 func DesktopCreatedError(s *proto.Session, err error, firstMessageAttempted bool) error {
-	delivery := DeliveredNone
+	data := createdSession{Delivered: DeliveredUnknown, Created: true, SessionID: s.SessionID, Session: s, FirstMessage: DeliveredNone}
 	if firstMessageAttempted {
-		delivery = DeliveredUnknown
-	}
-	data := map[string]any{
-		"delivered": DeliveredUnknown, "created": true, "session_id": s.SessionID, "session": s,
-		"first_message_delivered": delivery,
+		data.FirstMessage = DeliveredUnknown
 	}
 	var cause *rpc.Error
 	if errors.As(err, &cause) {
-		data["cause_code"] = cause.Code
+		data.CauseCode = cause.Code
 		if delivery := DeliveredOf(cause); firstMessageAttempted && delivery != "" {
-			data["first_message_delivered"] = delivery
+			data.FirstMessage = delivery
 		}
 	}
 	b, _ := json.Marshal(data)
