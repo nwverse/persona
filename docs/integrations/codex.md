@@ -174,6 +174,14 @@ not screen reading or typing into the terminal. Panes it cannot join retain the 
   - Approvals (commands, file changes, permissions, MCP tools) and Plan-mode `request_user_input` are app-server requests, converted to the same cards as the assistant's
     (with `agent: "codex"`, Codex's reason, and "Always Approve" = this session: `acceptForSession` / permission `scope: session`). Answers return through the protocol.
     If a reason accompanies a denial, return `decline`, then inject the reason as a message into this turn (`turn/steer`, like the assistant's `tellModel`).
+    Once the turn is over, the owner's words are sent as a message. What a rule says, such as a read-only session's, is not: it would be one more turn for each refusal.
+  - An answer always gets to Codex, or the card comes back. Codex lists the choices of its own dialog (`availableDecisions`: accept, the
+    execpolicy amendment, cancel). It takes `decline` although that is not listed: the command does not run and the turn goes on, where
+    `cancel` would interrupt it. So every refusal goes out as `decline`.
+    The answer to a command or file change is kept for up to an hour, until `serverRequest/resolved`: Codex sends an open request again
+    with the same id and params on `thread/resume`, also to a new connection, and is told then. An answer that is not the owner's, or that
+    Codex does not offer, brings the card back once, which says so. Codex waits without an end, so a card does for 24 hours.
+    Whatever leaves a request without an answer is one line in the node's log (`left unanswered`), without the command.
   - Async questions (`request_user_input_async`) are messages, not requests. Recognize them from rollout as before ("Questions and approvals"); send the answer envelope as an app-server message (`turn/start` / `turn/steer`).
   - Phone messages use `turn/start` when idle or `turn/steer` with the current turn while working (for a turn already running before connection, read it once with `thread/read`).
     No terminal typing: computer input drafts stay untouched, neither swallowed nor mixed into the message.

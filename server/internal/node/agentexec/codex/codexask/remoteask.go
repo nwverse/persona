@@ -407,9 +407,13 @@ func RemoteUnanswered(reqErr, ctxErr error, res proto.Resolution, fromSupervisor
 	return "the answer does not fit the question", true
 }
 
-// TellTurn says text within the turn that r belongs to. A rule of the session refuses on its own, as often as Codex asks:
-// said as a message, each refusal would be one more turn, with nobody watching. A turn that has ended needs no reason.
+// TellTurn says text within the turn that r belongs to; it fails once that has ended. What a rule of the session has to say
+// is never a message instead: a rule refuses as often as Codex asks, and each refusal would be one more turn, with nobody
+// watching.
 func TellTurn(ctx context.Context, call func(ctx context.Context, method string, params, result any) error, r RemoteRequest, text string) error {
+	if r.TurnID == "" {
+		return errors.New("the request names no turn")
+	}
 	return call(ctx, "turn/steer", map[string]any{"threadId": r.ThreadID, "expectedTurnId": r.TurnID,
 		"input": []any{map[string]any{"type": "text", "text": text, "text_elements": []any{}}}}, nil)
 }

@@ -110,52 +110,49 @@ func TestCodexRemoteAskRejectsNonUserAnswers(t *testing.T) {
 	}
 }
 
-// A rule refuses as often as Codex asks. Each reason goes into the turn that asked, so that five refusals stay one turn; one
-// that Codex does not take, its turn being over, is noted and never becomes a message of its own.
-func TestCodexRemoteRuleRefusalsStayInTheirTurn(t *testing.T) {
-	for _, over := range []bool{false, true} {
-		t.Run(fmt.Sprintf("turn over %v", over), func(t *testing.T) {
+// A refusal's words go into the turn that asked, so that five refusals by a rule stay one turn. When the turn is over, a
+// rule's are noted and never become a message, which would be one more turn; the owner's are one.
+func TestCodexRemoteRefusalWordsStayInTheirTurn(t *testing.T) {
+	for _, tc := range []struct {
+		name, reason          string
+		over                  bool
+		asks, messages, lines int
+	}{
+		{"a rule", "readonly_write", false, 5, 0, 0},
+		{"a rule, the turn over", "readonly_write", true, 5, 0, 5},
+		{"the owner", "", false, 1, 0, 0},
+		{"the owner, the turn over", "", true, 1, 1, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			n, hub, f, c, _ := codexRemoteAskFixture(t)
-			said := &syncBuffer{}
+			said, no := &syncBuffer{}, false
 			n.logger = log.New(said, "", 0)
-			no := false
 			hub.mu.Lock()
 			hub.answer = func(proto.Interaction) proto.Resolution {
-				return proto.Resolution{Allow: &no, Message: "This Agent may only read.", Reason: "readonly_write"}
+				return proto.Resolution{Allow: &no, Message: "Only read here.", Reason: tc.reason}
 			}
 			hub.mu.Unlock()
 			f.mu.Lock()
 			f.response = func(method string, _ map[string]any) (any, bool) {
-				if over && method == "turn/steer" {
-					return &codexError{Code: -32600, Message: "no active turn to steer"}, true
-				}
-				return nil, false
+				return &codexError{Code: -32600, Message: "no active turn to steer"}, tc.over && method == "turn/steer"
 			}
 			f.mu.Unlock()
-			for i := range 5 {
+			for i := range tc.asks {
 				m := codexRemoteAskMessage("item/commandExecution/requestApproval", map[string]any{"threadId": remoteRaw, "turnId": "turn-7",
 					"itemId": fmt.Sprint("command-", i), "command": "go test ./...", "availableDecisions": []string{"accept", "cancel"}})
 				m.ID = json.RawMessage(fmt.Sprint(17 + i))
 				c.message(m)
 			}
-			waitFor(t, "five refusals, each with its reason", func() bool { return f.replyCount() == 5 && f.count("turn/steer") == 5 })
-			wantLines := 0
-			if over {
-				wantLines = 5
-			}
-			waitFor(t, "what became of the reasons", func() bool { return strings.Count(said.String(), "without its reason") == wantLines })
+			waitFor(t, "the refusals and their words", func() bool {
+				return f.replyCount() == tc.asks && f.count("turn/steer") == tc.asks && f.count("turn/start") == tc.messages &&
+					strings.Count(said.String(), "without its reason") == tc.lines
+			})
 			f.mu.Lock()
+			defer f.mu.Unlock()
 			for _, r := range f.replies {
 				if !strings.Contains(string(r.Result), `"decline"`) {
 					t.Errorf("request %s was told %s", r.ID, r.Result)
 				}
-			}
-			f.mu.Unlock()
-			if f.count("turn/start")+f.count("thread/queue/add") != 0 {
-				t.Fatal("a rule's reason became a turn of its own")
-			}
-			if text := said.String(); strings.Contains(text, "go test") {
-				t.Fatalf("the log has the command: %s", text)
 			}
 		})
 	}

@@ -146,9 +146,9 @@ func (c *codexRemote) request(m codexMessage, second bool) {
 			sctx, stop := context.WithTimeout(c.ctx, 20*time.Second)
 			defer stop()
 			said := prompts.RenderRefused(strings.TrimSpace(res.Message))
-			if res.Reason == "" {
-				c.sendDecision(sctx, t.publicID, said)
-			} else if err := codexask.TellTurn(sctx, c.wire.call, r, said); err != nil {
+			if err := codexask.TellTurn(sctx, c.wire.call, r, said); err != nil && res.Reason == "" {
+				c.sendDecision(sctx, t.publicID, said) // the owner's words: a message then
+			} else if err != nil {
 				c.n.logf("codex %s: the refusal went without its reason: %v", t.publicID, err)
 			}
 		}
