@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// Compact recommendation pill beside a watch question choice ("Pick" / "推荐" / "おすすめ"), shared by interactive
+/// Compact recommendation pill beside a watch question choice (localized via `watch.recommended`), shared by interactive
 /// watch buttons and read-only watch choice rows so `terminal_only` cards preserve the recommendation mark (#42000).
 /// Lives in `Shared/Design` like `WatchRowLabelStyle` so `PersonaTests` can render and verify it directly.
 struct WatchRecommendedTag: View {
