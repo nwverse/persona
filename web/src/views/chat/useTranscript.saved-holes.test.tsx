@@ -28,7 +28,7 @@ import { getState } from "../../lib/store";
 import { resetStalePullsForTests, useTranscript, type Transcript } from "./useTranscript";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
-let signIns = 0, root: Root, shown: Transcript, scope: string, following = true, assistant = false;
+let signIns = 0, root: Root, shown: Transcript, scope: string, following = true, assistant = false, folded = false;
 const item = (id: string, seq: number, role: Item["role"] = "assistant", more: Partial<Item> = {}): Item => ({ id, seq, role, kind: "text", text: id, ts: "2026-11-15T10:00:00Z", ...more });
 /** Turn n: its question on line 10n, its answer on the next. */
 const turns = (...ns: number[]) => ns.flatMap((n) => [item(`q${n}`, n * 10, "user"), item(`a${n}`, n * 10 + 1)]);
@@ -38,7 +38,7 @@ const ids = () => row(shown.items);
 const savedIds = (page: FeedCache | null) => page ? row(page.items) : "nothing";
 
 function Probe({ sid, updatedAt, pane }: { sid: string; updatedAt?: string; pane?: boolean }) {
-  shown = useTranscript("m", sid, { cache: sid === "main" && !pane ? { scope, manager: "", main: true } : undefined, updatedAt, assistant, isFollowing: () => following });
+  shown = useTranscript("m", sid, { cache: sid === "main" && !pane ? { scope, manager: "", main: true } : undefined, updatedAt, assistant, foldBackground: folded, isFollowing: () => following });
   return null;
 }
 const open = (sid = "main", updatedAt?: string, pane = false) => act(async () => root.render(<Probe sid={sid} updatedAt={updatedAt} pane={pane} />));
@@ -82,7 +82,7 @@ beforeEach(async () => {
   Object.assign(getState(), { assistant: null });
   localStorage.clear();
   localStorage.setItem("persona.token", `test-credential-${++signIns}`);
-  clearMemoryPages(); scope = feedCacheScope()!; following = true; assistant = false;
+  clearMemoryPages(); scope = feedCacheScope()!; following = true; assistant = false; folded = false;
   await vi.dynamicImportSettled();
   await (await import("../../lib/feed-cache-sync")).clearFeedCacheSync();
   calls.length = 0;
@@ -531,6 +531,50 @@ it("what is not drawn yet as a new history comes stays, on screen and in what is
   expect(ids()).toBe(`${names(13, 14, 15)} more`);
   await act(async () => listener!.items!({ history: "h", items: turns(16), from_seq: 152, to_seq: 161 } as never));
   await savesOnly(`${names(13, 14, 15)} more ${names(16)}`);
+});
+
+it("what a new history replaced does not come back when the page is read another way and cannot be", async () => {
+  await open();
+  await until(() => calls.length === 1);
+  await answer(newest(11, 12, 13, 14));
+  await act(async () => listener!.items!({ history: "h2", items: [], from_seq: 1, to_seq: 1 } as never));
+  await until(() => calls.length === 1);
+  const after = [item("n13", 135, "user"), item("n14", 145)];
+  await answer({ history: "h2", items: after, to_seq: 145, has_more: true });
+  folded = true; // another fold mode reads the page again
+  await open();
+  await until(() => calls.length === 1);
+  await fail();
+  expect(ids()).toBe(row(after));
+});
+
+it("a long chat stays as short as it is drawn when a new history cannot be read", async () => {
+  await open();
+  await until(() => calls.length === 1);
+  await answer(newest(...Array.from({ length: 90 }, (_, i) => i + 10)));
+  await push(100);
+  const drawn = ids();
+  expect(drawn).not.toContain("q10 ");
+  await act(async () => listener!.items!({ history: "h2", items: [], from_seq: 1, to_seq: 1 } as never));
+  await until(() => calls.length === 1);
+  await fail();
+  expect(ids()).toBe(drawn);
+});
+
+it("older rows that were let go again leave no hole when a new history goes on", async () => {
+  await import("../../lib/transcript-reconcile");
+  await open();
+  await until(() => calls.length === 1);
+  await answer(newest(...Array.from({ length: 70 }, (_, i) => i + 50)));
+  following = false;
+  await older();
+  await answer({ history: "h", items: turns(48, 49), to_seq: 491, has_more: true });
+  following = true;
+  await push(120); // back at the end: the first rows go
+  const first = shown.items[0].seq;
+  expect(first).toBeGreaterThan(500);
+  await act(async () => listener!.items!({ ...newest(118, 119, 120, 121), history: "h2" } as never));
+  expect(shown.items[0].seq).toBe(first);
 });
 
 it("a caller that waits goes on with a page from the socket while the read hangs", async () => {

@@ -934,10 +934,15 @@ export function useTranscript(mid: string, sid: string, opts: {
     };
     let ready = false; // the newest read has settled
     let authoritative = false; // a newest page was actually received for this history
+    // What came in last can still wait to be drawn as a rewrite begins: `unread` has it.
+    let unread: Item[] = [];
     const setAuthoritative = (next: boolean) => {
       authoritative = next;
       if (!dead) setAnchored(newestRead.anchored = next);
-      if (next) newestRead.came?.();
+      if (next) {
+        unread = [];
+        newestRead.came?.();
+      }
     };
     const needsTailRecovery = () => !dead && (itemsRef.current.length === 0 || !authoritative);
     const isPageHidden = () =>
@@ -1060,11 +1065,9 @@ export function useTranscript(mid: string, sid: string, opts: {
       if (!(holed || shownHoled && !reading) || fallback || !page.length) return "";
       return !(itemsRef.current[0]?.seq < page[0].seq) ? "covers" : reading ? "keep" : "replace";
     };
-    // What came in last can still wait to be drawn as a rewrite begins: `unread` has it.
-    let unread: Item[] = [];
     const saveShown = () => {
       latest = mergeItems(itemsRef.current, unread);
-      apply(unread);
+      apply(unread.filter((row) => row.seq >= itemsRef.current[0].seq)); // the ones above are there to be paged to
       unread = [];
       holed = shownHoled;
     };
