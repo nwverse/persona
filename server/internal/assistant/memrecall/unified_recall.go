@@ -286,6 +286,11 @@ func (o UnifiedRecallOutcome) Called() bool                        { return o.ca
 func (o UnifiedRecallOutcome) FallbackLegacy() bool                { return o.fallbackLegacy }
 func (o UnifiedRecallOutcome) Degraded() bool                      { return o.degraded }
 
+// SuppressLegacy reports whether unified memory.recall ran and returned
+// normally (including returning 0 items), so callers must not backfill
+// per-turn context from legacy entity, scene/batch, or body-match channels.
+func (o UnifiedRecallOutcome) SuppressLegacy() bool { return o.called && !o.fallbackLegacy }
+
 // ExecuteUnifiedRecall invokes read-only memory.recall for turn_open or
 // phase_shift turns with strict timeout fail-open, truthful ownership flags,
 // full task_type passthrough, standing-memory deduplication and dynamic byte
@@ -354,7 +359,7 @@ func ExecuteUnifiedRecall(
 		if isUnsupported != nil && isUnsupported(err) {
 			return UnifiedRecallOutcome{trigger: trigger, taskType: taskType, called: true, fallbackLegacy: true}
 		}
-		return UnifiedRecallOutcome{trigger: trigger, taskType: taskType, called: true, degraded: true}
+		return UnifiedRecallOutcome{trigger: trigger, taskType: taskType, called: true, fallbackLegacy: true, degraded: true}
 	}
 
 	lines, acceptedIDs := selectUnifiedRecallLines(res.Items, isPrivate, maxBytes, dedup, norm)
