@@ -27,6 +27,30 @@ func TestPackedTypeScript(t *testing.T) {
 			t.Errorf("%s: %q packed as %q, want %q", tc.name, tc.src, got, tc.want)
 		}
 	}
+	// A `/` that only a parser can read: the rest of the line could be taken for a comment.
+	for src, safe := range map[string]bool{
+		"log(done! / total, 'a/b', 'http://x') // y":    false,
+		"log(a[0]! / total, 'a/b', 'http://x') // y":    false,
+		"pct(usage.in / total, 'a/b', 'http://x') // y": false,
+		"pct(usage?.of / total) // y":                   false,
+		"if (raw) /[//]+$/.exec(raw) // y":              false,
+		"{ a() } /b/.test(c) // y":                      false,
+		"a = b as C<D> / e // y":                        false,
+		"a = b / c / (d) // y":                          true,
+		"a = !/b/.test(c) || !/d/ // y":                 true,
+		"return !/b/.test(c) // y":                      true,
+		"return /b/.test(c) // y":                       true,
+		"/b/.test(c) // y":                              true,
+		"a = b[0] / c // y":                             true,
+	} {
+		want := strings.TrimSuffix(src, " // y")
+		if !safe {
+			want = src
+		}
+		if got := string(packedTS("a.ts", []byte(src))); got != want {
+			t.Errorf("%q packed as %q, want %q", src, got, want)
+		}
+	}
 	for _, rel := range []string{"claude-code-plugin/hooks/hooks.json", "claude-code-plugin/hooks/a.md", "a/b.d"} {
 		if src := []byte("a // b\n"); !bytes.Equal(packedTS(rel, src), src) {
 			t.Errorf("%s is no TypeScript and was changed", rel)
@@ -35,7 +59,7 @@ func TestPackedTypeScript(t *testing.T) {
 }
 
 // Every TypeScript file of the assets is packed without its comments: one that falls back would be packed as it is without
-// anyone noticing. Token for token, line for line, the packed file is the source.
+// anyone noticing. When this fails for a `/` that can be read in two ways, put the value before it in a variable. Token for token, line for line, the packed file is the source.
 func TestAssetsStripCleanly(t *testing.T) {
 	root := filepath.Join("..", "..", "..", "integrations")
 	if _, err := os.Stat(filepath.Join(root, "claude-code-plugin", "hooks", "hooks.json")); err != nil {

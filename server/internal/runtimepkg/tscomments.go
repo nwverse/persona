@@ -20,7 +20,8 @@ func packedTS(rel string, data []byte) []byte {
 }
 
 // stripTSComments returns src without the comments that stripJSComments removes. ok is false, and src comes back as it is, when src
-// does not lex, or when the result has another token or one on another line.
+// does not lex, when a `/` in it could be read in two ways, or when the result has another token or one on another line. No syntax
+// tree tells of a wrong reading here, and what follows a `/` taken wrongly can look like a comment.
 func stripTSComments(src []byte) (out []byte, ok bool) {
 	stripped, _, ok := withoutComments(src, false)
 	if !ok {
@@ -35,18 +36,52 @@ func stripTSComments(src []byte) (out []byte, ok bool) {
 }
 
 type tokenLine struct {
+	kind js.TokenType
 	text string
 	line int
 }
 
-// tokenLines is every token of src and every comment that stays, each with the line it starts on.
+// tokenLines is every token of src and every comment that stays, each with the line it starts on. ok is false when src does not
+// lex, or when only a parser could say whether a `/` in it divides or starts a regular expression.
 func tokenLines(src []byte) (found []tokenLine, ok bool) {
-	line := 1
-	ok = scanJS(src, func(tt js.TokenType, text []byte) {
-		if tt != js.WhitespaceToken && tt != js.LineTerminatorToken && (!isComment(tt) || keptComment(text)) {
-			found = append(found, tokenLine{string(text), line})
-		}
+	line, sure := 1, true
+	var code []tokenLine // without the comments
+	lexed := scanJS(src, func(tt js.TokenType, text []byte) {
+		at := tokenLine{tt, string(text), line}
 		line += bytes.Count(text, []byte("\n"))
+		switch {
+		case tt == js.WhitespaceToken, tt == js.LineTerminatorToken, isComment(tt) && !keptComment(text):
+			return
+		case tt == js.DivToken, tt == js.DivEqToken, tt == js.RegExpToken:
+			sure = sure && !unsureSlash(code)
+		}
+		found = append(found, at)
+		if !isComment(tt) {
+			code = append(code, at)
+		}
 	})
-	return found, ok
+	return found, lexed && sure
+}
+
+// unsureSlash: a `/` after these tokens may be read either way. A `)` ends `if (a)` or a call, a `}` a block or an object, a `>` a
+// comparison or a type; a `!` stands before a value or after one, and a word like `in` can be the name of a property.
+func unsureSlash(code []tokenLine) bool {
+	before := func(n int) tokenLine { // the n-th last token
+		if n > len(code) {
+			return tokenLine{kind: js.ErrorToken}
+		}
+		return code[len(code)-n]
+	}
+	property := func(n int) bool { return before(n+1).kind == js.DotToken || before(n+1).kind == js.OptChainToken }
+	keyword := func(n int) bool { return regexKeywords[before(n).text] && !property(n) }
+	switch last := before(1); last.kind {
+	case js.CloseParenToken, js.CloseBraceToken, js.GtToken, js.GtGtToken, js.GtGtGtToken:
+		return true
+	case js.NotToken:
+		value := before(2)
+		closes := value.kind == js.CloseParenToken || value.kind == js.CloseBraceToken || value.kind == js.CloseBracketToken
+		return closes || value.kind != js.ErrorToken && !js.IsPunctuator(value.kind) && !js.IsOperator(value.kind) && !keyword(2)
+	default:
+		return regexKeywords[last.text] && property(1)
+	}
 }

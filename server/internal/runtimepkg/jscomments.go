@@ -156,7 +156,8 @@ func splitHashbang(src []byte) (head, body []byte) {
 }
 
 // withoutComments drops the comments of src, telling the lexer where a `/` starts a regular expression the way a
-// parser would (regexAfter). A guess that is wrong comes out in sameSyntax, which the caller runs on the result.
+// parser would (regexAfter). A guess that is wrong comes out in sameSyntax, which the caller runs on the result; for
+// TypeScript, stripTSComments takes no guess.
 func withoutComments(src []byte, trimIndent bool) (out []byte, changed, ok bool) {
 	l := js.NewLexer(parse.NewInputBytes(src))
 	var b bytes.Buffer
@@ -214,7 +215,7 @@ func withoutComments(src []byte, trimIndent bool) (out []byte, changed, ok bool)
 		case js.WhitespaceToken:
 			data := b.Bytes()
 			// These delimiters already separate tokens. Keep line terminators for ASI and the
-			// original stack trace locations. sameSyntax still validates every packed file.
+			// original stack trace locations. sameSyntax still validates every packed script.
 			if trimIndent && (len(data) == 0 || bytes.IndexByte([]byte("\r\n,;:([{"), data[len(data)-1]) >= 0) {
 				trimmed := bytes.TrimLeft(text, " \t")
 				changed = changed || len(trimmed) != len(text)
