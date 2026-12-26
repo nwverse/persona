@@ -1438,6 +1438,7 @@ export async function loadBeforeClearFeed(conversation: string, signal: AbortSig
 /** Chats whose next read is to give the newest cards whole. It stays until such a read worked, also when the chat is left. */
 const rewritten = new Set<string>();
 export function oweWholeRead(conversation: string): void { rewritten.add(conversation); }
+export const owesWholeRead = (conversation: string): boolean => rewritten.has(conversation);
 /** The cards the hub did not send again then, each with its generation: a later push does not bring one back, unless it is a
  *  newer card under the same id. */
 const takenBack = new Map<string, Map<string, number>>();
@@ -1575,16 +1576,22 @@ function keepTray(conversation: string, tray: ConversationTray) {
 }
 
 async function readFeedTail(conversation: string, manager: string, tailSize: number, epoch: number): Promise<boolean> {
+  const owed = rewritten.delete(conversation); // one asked for from now on is a read of its own
+  const done = { whole: false };
+  try {
+    return await readNewestCards(conversation, manager, tailSize, epoch, done);
+  } finally {
+    if (owed && !done.whole && canApplyFeed(conversation, conversationDeletionScope(), epoch)) rewritten.add(conversation);
+  }
+}
+
+async function readNewestCards(conversation: string, manager: string, tailSize: number, epoch: number, done: { whole: boolean }): Promise<boolean> {
   const scope = conversationDeletionScope();
   const readingAt = feedRevision;
   const endpoint = feedEndpoint(conversation);
   const headers = stampedHeaders(manager);
   const held = st.feeds[conversation] ?? [];
-  const owed = rewritten.delete(conversation); // one asked for from now on is a read of its own
-  const first = await api<FeedPage>(`${endpoint}?tail=${tailSize}&plans=ref`, { headers }).catch((error: unknown) => {
-    if (owed) rewritten.add(conversation);
-    throw error;
-  });
+  const first = await api<FeedPage>(`${endpoint}?tail=${tailSize}&plans=ref`, { headers });
   if (!canApplyFeed(conversation, scope, epoch)) return true;
   if (!first.watermark) return false; // the manager may have rolled back since the roster was read
   if (first.clear_floor_at || first.clear_floor_seq !== undefined) {
@@ -1620,6 +1627,7 @@ async function readFeedTail(conversation: string, manager: string, tailSize: num
   const oldest = first.items?.[0]?.at;
   feedReads.set(conversation, { manager, watermark: first.watermark, older: first.older_cursor, oldest: oldest ? Date.parse(oldest) : undefined });
   applyFeedPage(conversation, { ...first, items, plans, task_cards: taskCards, pending_plan_ids: hasPendingIDs ? [...pendingIDs] : undefined }, readingAt, manager);
+  done.whole = true;
   letGo(conversation, held, items, first.older_cursor && oldest ? Date.parse(oldest) : -Infinity);
   return true;
 }
