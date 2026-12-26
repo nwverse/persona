@@ -41,6 +41,12 @@ type SentList struct {
 	// last so identical lists are encoded and dropped without allocating.
 	scratch []byte
 
+	// Two children can exit before the next inventory refresh. Keep the
+	// projected rows only for the same immutable snapshot and connection.
+	exitBase *proto.Session
+	exitRows []proto.Session
+	exitPeer *rpc.Peer
+
 	// Patch base against last: slices of last by session id, ids in order, and patch count since
 	// the last full send. rows is nil when patching is disabled or a list had an empty/duplicate id.
 	rows    map[string][]byte
@@ -199,6 +205,7 @@ func (s *SentList) PendingCounter() *atomic.Int32 { return &s.pending }
 // wrote installs b as last (swapping the old last into scratch) and swaps the patch index maps
 // when indexed is true. Notify has already copied b onto the wire.
 func (s *SentList) wrote(peer *rpc.Peer, epoch uint64, b []byte, indexed bool) {
+	s.exitBase, s.exitRows, s.exitPeer = nil, nil, nil
 	s.peer, s.at, s.revs = peer, epoch, false
 	s.last, s.scratch = b, s.last[:0]
 	if cap(s.scratch) > 1<<20 { // avoid retaining two oversized buffers
@@ -214,6 +221,7 @@ func (s *SentList) wrote(peer *rpc.Peer, epoch uint64, b []byte, indexed bool) {
 }
 
 func (s *SentList) unknown() {
+	s.exitBase, s.exitRows, s.exitPeer = nil, nil, nil
 	s.last, s.rows = nil, nil
 	s.clearIncompletePendingLocked()
 	s.resetIncompleteBackoffLocked()
@@ -305,6 +313,7 @@ func (s *SentList) flushIncomplete(seq uint64) {
 		return
 	}
 	s.patches = 0
+	s.exitBase, s.exitRows, s.exitPeer = nil, nil, nil
 	s.peer, s.at, s.revs = peer, epoch, false
 	s.last, s.rows = b, nil
 	s.advanceIncompleteBackoffLocked(s.nowLocked())
@@ -430,12 +439,24 @@ func AppendSessionsRowsWithCompleteness(b []byte, offs []int, list []proto.Sessi
 	return append(b, "]}"...), offs, nil
 }
 
-// SendExit publishes one previously visible working row without waiting for a
-// full inventory. Serialize it with patches and invalidate the base so the next
-// inventory always replaces this provisional failure, even after a failed write.
-func (s *SentList) SendExit(peer *rpc.Peer, list []proto.Session, id, failure, kind string) {
+// SendExit projects a failure onto the last complete visible inventory. Managers
+// replace the whole machine on sessions.changed, including their turn history.
+// Invalidate the patch base even on write failure so the next refresh goes whole.
+func (s *SentList) SendExit(peer *rpc.Peer, snapshot func() []proto.Session, id, failure, kind string) {
 	if peer == nil || failure == "" {
 		return
+	}
+	// Read after taking the wire lock so a newer publication cannot be
+	// overwritten by a list captured while waiting for its write.
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	list := snapshot()
+	if len(list) == 0 {
+		return
+	}
+	base := &list[0]
+	if s.exitBase == base && s.exitPeer == peer && len(s.exitRows) == len(list) {
+		list = s.exitRows
 	}
 	for i := range list {
 		if list[i].SessionID != id {
@@ -445,17 +466,19 @@ func (s *SentList) SendExit(peer *rpc.Peer, list []proto.Session, id, failure, k
 		if !row.Assistant || row.Status != proto.StatusWorking || row.IsDeleted() {
 			return
 		}
+		s.unknown()
 		row.Status, row.State, row.Starting = proto.StatusUnknown, proto.StateUnknown, false
 		row.TurnError, row.TurnErrorKind = failure, kind
 		row.Queued = nil
-		b, _, err := AppendSessionsRowsWithCompleteness(nil, nil, []proto.Session{row}, true)
+		rows := slices.Clone(list)
+		rows[i] = row
+		b, err := AppendSessionsParams(nil, rows)
 		if err != nil {
 			return
 		}
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		s.unknown()
-		_ = peer.Notify("sessions.changed", rpc.Marshaled(b))
+		if peer.Notify("sessions.changed", rpc.Marshaled(b)) == nil {
+			s.exitBase, s.exitRows, s.exitPeer = base, rows, peer
+		}
 		return
 	}
 }

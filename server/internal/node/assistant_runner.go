@@ -830,9 +830,7 @@ func (r *runnerProcess) W123RecordExit(code int, message string) {
 
 func (r *runnerProcess) W123CacheBase() string { return r.endpoints().CacheBase }
 func (r *runnerProcess) W123RecordProtocolError() {
-	r.mu.Lock()
-	r.err = r.trace.ControlError(r.conv, r.childPID, errors.New("runner protocol failed"))
-	r.mu.Unlock()
+	r.W123RecordReadError(errors.New("runner protocol failed"))
 }
 
 func (r *runnerProcess) W123ChildFinished() bool   { return r.childFinished() }

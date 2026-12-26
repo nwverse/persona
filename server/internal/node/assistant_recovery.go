@@ -275,7 +275,7 @@ func (n *Node) cancelAssistantRecovery(id string) {
 	n.mu.Unlock()
 	if held && p != nil {
 		p.mu.Lock()
-		p.busy = false
+		p.finishTurnLocked()
 		p.mu.Unlock()
 	}
 }
@@ -586,7 +586,7 @@ func (n *Node) finishAssistantRecovery(p *assistantProc, r *assistantTurnRecover
 	}
 	if current {
 		p.mu.Lock()
-		p.busy = false
+		p.finishTurnLocked()
 		p.lastActive = time.Now()
 		if p.turnRecovery == r {
 			p.turnRecovery = nil

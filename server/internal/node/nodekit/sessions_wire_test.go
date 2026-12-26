@@ -182,15 +182,36 @@ func TestSessionsChangedExitPreservesInventory(t *testing.T) {
 	row := proto.Session{SessionID: "active", Assistant: true, Status: proto.StatusWorking}
 	list := []proto.Session{row, {SessionID: "other", Status: proto.StatusIdle}}
 	s.Send(peer, list, false, true, false, nil, 0)
-	s.SendExit(peer, list, "other", "failed", "")
-	s.SendExit(peer, list, "missing", "failed", "")
-	s.SendExit(peer, list, "active", "failed", "")
+	snapshot := func() []proto.Session { return list }
+	s.SendExit(peer, func() []proto.Session { return nil }, "active", "failed", "")
+	s.SendExit(peer, snapshot, "other", "failed", "")
+	s.SendExit(peer, snapshot, "missing", "failed", "")
+	s.SendExit(peer, snapshot, "active", "failed", "")
 	s.Send(peer, list, false, true, false, nil, 0)
 	got := w.changed()
-	if len(got) != 3 || !bytes.Equal(got[0], got[2]) || !bytes.Contains(got[1], []byte(`"incomplete":true`)) || bytes.Contains(got[1], []byte("other")) || !bytes.Contains(got[1], []byte(`"turn_error":"failed"`)) {
+	if len(got) != 3 || !bytes.Equal(got[0], got[2]) || bytes.Contains(got[1], []byte(`"incomplete"`)) || !bytes.Contains(got[1], []byte("other")) || !bytes.Contains(got[1], []byte(`"turn_error":"failed"`)) {
 		t.Fatalf("unexpected publications: %s", got)
 	}
 	if list[0].TurnError != "" || list[0].Status != proto.StatusWorking {
 		t.Fatal("mutated the published snapshot")
+	}
+}
+
+func TestSessionsChangedOverlappingExits(t *testing.T) {
+	var sent SentList
+	w := &sentWireRec{}
+	peer := rpc.New("fixture", w)
+	list := []proto.Session{
+		{SessionID: "first", Assistant: true, Status: proto.StatusWorking},
+		{SessionID: "second", Assistant: true, Status: proto.StatusWorking},
+	}
+	snapshot := func() []proto.Session { return list }
+	sent.SendExit(peer, snapshot, "first", "first failure", "")
+	sent.SendExit(peer, snapshot, "second", "second failure", "")
+	sent.Send(peer, list, false, true, false, nil, 0)
+	sent.SendExit(peer, snapshot, "second", "new failure", "")
+	got := w.changed()
+	if len(got) != 4 || bytes.Count(got[1], []byte(`"turn_error"`)) != 2 || bytes.Contains(got[3], []byte("first failure")) {
+		t.Fatalf("exit projection lost a sibling or outlived the refresh: %s", got)
 	}
 }

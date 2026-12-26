@@ -109,10 +109,16 @@ func (n *Node) rememberAssistantExitError(id, text, kind string, retiring *assis
 		}
 		delete(n.exitErrors, oldestID)
 	}
-	rows := n.sessionProbeList
 	n.mu.Unlock()
-	if retiring == nil && n.peer != nil && n.canPublishSessionList() {
-		n.sent.SendExit(n.peer, rows, id, text, kind)
+	if retiring == nil && n.peer != nil && !n.botmuxPending() && n.canPublishSessionList() {
+		n.sent.SendExit(n.peer, func() []proto.Session {
+			n.mu.Lock()
+			defer n.mu.Unlock()
+			if n.sessionProbeAt.IsZero() || n.exitErrors[id].text != text || n.processes.Session(id) != nil || n.recoveryReg().Lookup(id) != nil {
+				return nil
+			}
+			return n.sessionProbeList
+		}, id, text, kind)
 	}
 }
 

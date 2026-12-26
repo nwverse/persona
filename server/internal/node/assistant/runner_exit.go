@@ -24,6 +24,9 @@ func (t *RunnerTrace) Begin(id string) {
 	t.id.Store(&trace)
 }
 
+// Clear drops the completed turn before an idle stop can inherit its trace.
+func (t *RunnerTrace) Clear() { t.id.Store(nil) }
+
 func (t *RunnerTrace) fields(conv string, pid int) string {
 	if strings.ContainsAny(conv, "/\\\n\r\t ") || len(conv) > 96 {
 		conv = proto.SendTraceID(conv)
@@ -97,6 +100,14 @@ func (t *RunnerTrace) Exit(conv string, pid, code int, message string) error {
 		return errors.New("runner child ended")
 	}
 	return nil
+}
+
+// ExitSnapshot reads the identity assigned by thread startup and its turn
+// state under the same process lock used by the startup writer.
+func ExitSnapshot(p Proc) (string, bool) {
+	p.W122Lock()
+	defer p.W122Unlock()
+	return p.W122ID(), p.W122Busy()
 }
 
 // BeginStop records the winning stop request once, before any signal is sent.

@@ -1161,6 +1161,7 @@ go server/internal/testkit core
 go server/internal/testkit/decisioncard core
 go server/internal/testkit/decisionrelay core
 go server/internal/testkit/fakeexe core
+go server/internal/testkit/runnerexit core
 go server/internal/textfmt core
 go server/internal/textlang core
 go server/internal/timelinewire core

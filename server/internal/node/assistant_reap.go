@@ -249,13 +249,12 @@ func (p *assistantProc) stopOwned(restart bool) {
 	if p.runner != nil {
 		trace, pid = &p.runner.trace, p.runner.childPID
 	}
-	if !nodeassistant.BeginStop(&p.stopped, p.id, p.cmd, restart, trace, pid) {
+	id, _ := nodeassistant.ExitSnapshot(p)
+	if !nodeassistant.BeginStop(&p.stopped, id, p.cmd, restart, trace, pid) {
 		return
 	}
 	if n := p.owner.Load(); restart && n != nil && p.attributable() {
-		p.mu.Lock()
-		id, busy := p.id, p.busy
-		p.mu.Unlock()
+		id, busy := nodeassistant.ExitSnapshot(p)
 		if st, ok := n.state.get(id); busy && ok && id != "" && st.StopCause == proto.StopUnknown {
 			at := max(time.Now().UnixNano(), st.StopCauseAt+1)
 			if err := nodeassistant.QueueRestart(n.dir, id, st.StartedAt, st.StopCauseAt, at); err != nil {
