@@ -9,7 +9,6 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/devicewire"
-	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/proto"
 	repository "github.com/nwverse/persona/server/internal/repositorywire"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -30,26 +29,25 @@ func (launchRefusalHost) LaunchStopped(context.Context, string, string, bool) bo
 }
 func (launchRefusalHost) StartFailed(err error) bool {
 	var re *rpc.Error
-	if !errors.As(err, &re) || sessionexec.DeliveredOf(re) != sessionexec.DeliveredNone {
+	if !errors.As(err, &re) || len(re.Data) == 0 {
 		return false
 	}
-	if len(re.Data) > 0 {
-		var d struct {
-			Pane      string `json:"pane"`
-			KeptUntil string `json:"kept_until"`
-		}
-		if json.Unmarshal(re.Data, &d) == nil && (d.Pane != "" || d.KeptUntil != "") {
-			return false
-		}
+	var d struct {
+		Delivered string `json:"delivered"`
+		Pane      string `json:"pane"`
+		KeptUntil string `json:"kept_until"`
 	}
-	return true
+	if json.Unmarshal(re.Data, &d) != nil || d.Delivered != "none" {
+		return false
+	}
+	return d.Pane == "" && d.KeptUntil == ""
 }
 func (h launchRefusalHost) StartSession(ctx context.Context, params json.RawMessage) (*proto.Session, any, error) {
 	return h.startSession(ctx, params)
 }
 
 func deliveredNoneRefusal(code, message string) error {
-	b, _ := json.Marshal(map[string]any{"delivered": sessionexec.DeliveredNone})
+	b, _ := json.Marshal(map[string]any{"delivered": "none"})
 	return &rpc.Error{Code: code, Message: message, Data: b}
 }
 
