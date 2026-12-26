@@ -3929,7 +3929,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     const rowsChanged = sameView && (prevHistory.items !== tr.items || prevHistory.assistantLines !== assistantLines);
     settledHistory.current = { el, session: sessionKey, scope: historyScope, history: historyNow, replaceEpoch: nextReplaceEpoch, reconcileEpoch: nextReconcileEpoch, front, items: tr.items, assistantLines, height,
       // changing to another conversation, `tr` is still the last one's in the first commit
-      hub: prevHistory && prevHistory.session !== sessionKey ? false : tr.anchored !== false || Boolean(prevHistory?.hub) };
+      hub: (!prevHistory || prevHistory.session === sessionKey) && (tr.anchored !== false || !!prevHistory?.hub) };
     const saved = matchEarlierRead(el, scopeNow.current);
     const liveCommitted = Boolean(saved && projectedLivePage !== undefined && saved.pages.delete(projectedLivePage));
     const otherCommitted = Boolean(saved && projectedOtherPage !== undefined && saved.pages.delete(projectedOtherPage));
