@@ -107,13 +107,13 @@ func TestAutoDegradedEndToEnd(t *testing.T) {
 		h := &runtimeConn{hello: runtimeHello{Runtime: agyRuntimeID, Agent: agyAgent}}
 
 		nativeBypass := &proto.Session{SessionID: "agy-rt-native", Agent: agyAgent, PermissionMode: proto.ModeBypass}
-		n.recordAgyRuntimeStart(h, nativeBypass, runtimeStartParams{Cwd: "/tmp/proj", Launcher: agyAgent, PermissionMode: proto.ModeBypass})
+		n.recordAgyRuntimeStart(h, nativeBypass, runtimeStartParams{Cwd: "/tmp/proj", Launcher: agyAgent, PermissionMode: proto.ModeBypass}, readonlyStartEvidence{})
 		if nativeBypass.AutoDegraded || n.autoDegradedOf(nativeBypass.SessionID) {
 			t.Fatalf("native bypass runtime start unexpectedly flagged auto_degraded")
 		}
 
 		degraded := &proto.Session{SessionID: "agy-rt-degraded", Agent: agyAgent, PermissionMode: proto.ModeBypass}
-		n.recordAgyRuntimeStart(h, degraded, runtimeStartParams{Cwd: "/tmp/proj", Launcher: agyAgent, PermissionMode: "auto"})
+		n.recordAgyRuntimeStart(h, degraded, runtimeStartParams{Cwd: "/tmp/proj", Launcher: agyAgent, PermissionMode: "auto"}, readonlyStartEvidence{})
 		if !degraded.AutoDegraded || !n.autoDegradedOf(degraded.SessionID) {
 			t.Fatalf("degraded auto runtime start was not flagged auto_degraded")
 		}

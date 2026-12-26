@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 )
 
 // queuedLines: a turn whose reply is followed by a reminder queued during it (a /rename's, a meta user line), with
@@ -45,7 +47,6 @@ func TestForkLeavesInputQueuedAfterTheReplyOut(t *testing.T) {
 		}
 	}
 }
-
 func TestQueuedAfterReply(t *testing.T) {
 	queued, replied := int64(-1), false
 	steps := []struct {
@@ -75,7 +76,7 @@ func TestQueuedAfterReply(t *testing.T) {
 		if s.sidechain != "" {
 			e["isSidechain"] = json.RawMessage(s.sidechain)
 		}
-		queued, replied = queuedAfterReply(e, s.at, queued, replied)
+		queued, replied = runtimeextras.QueuedAfterReply(e, s.at, queued, replied)
 		if queued != s.queued || replied != s.replied {
 			t.Fatalf("step %d: queued %d replied %v, want %d %v", i, queued, replied, s.queued, s.replied)
 		}
