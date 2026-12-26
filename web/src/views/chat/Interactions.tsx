@@ -52,7 +52,8 @@ import { answeredShown, answeredTally, keptAnswers, latestAnswer, nextRun, runPo
 import { CardDetails, CardText, WholeText } from "./CardDetails";
 import { agentName, sessionAgent } from "../../lib/agent-kind";
 import { conversationRoute } from "../../lib/conversation-page";
-import { cardState, requestRoute } from "../../lib/card-focus";
+import { cardState } from "../../lib/card-focus";
+import { requestRoute } from "../../lib/request-route";
 import { useDirectionName } from "../../lib/direction-names";
 import { displayInteractionTitle, resolveInteractionFallbackTitle } from "../../lib/interaction-title";
 import { sameManager } from "../../lib/manager-choice";

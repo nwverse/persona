@@ -1958,7 +1958,7 @@ func (s *Service) knownSpace(ctx context.Context, self string) (string, error) {
 	return space, nil
 }
 func (s *Service) crossSpaceDenied(ctx context.Context, callerSpace, targetSpace string) bool {
-	return targetSpace != "" && targetSpace != callerSpace && s.trackPolicy(ctx, targetSpace).DenyMainRead
+	return targetSpace != "" && targetSpace != callerSpace && s.trackPolicy(ctx, targetSpace).DeniesMainRead()
 }
 func (s *Service) confirmOutboundOrErr(ctx context.Context, machine, self, targetMachine, targetSession, tool, text, summary string, args json.RawMessage, nothing string) error {
 	ok, outcome, err := s.confirmOutboundTo(ctx, machine, self, targetMachine, targetSession, false, tool, text, summary, args)
@@ -1997,7 +1997,7 @@ func (h borrowHost) MainCaller(ctx context.Context, self string) (string, bool) 
 	return machine, machine != "" && err == nil && !guest
 }
 func (h borrowHost) Isolated(ctx context.Context, space string) bool {
-	return h.s.trackPolicy(ctx, space).DenyMainRead
+	return h.s.trackPolicy(ctx, space).DeniesMainRead()
 }
 func (h borrowHost) Conversations(ctx context.Context, space string) []proto.Session {
 	list, _ := h.s.conversations(ctx, false, space)

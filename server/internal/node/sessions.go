@@ -711,11 +711,13 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 			n.resolveAgyContextWindowIn(s, pass)
 			if !st.RemoteAgent && (s.SourceInstanceID == agyRuntimeID || localAgy) {
 				agy.NewBackgroundTasks(s.Background, s.BackgroundEnded()).Apply(s)
-				rtID := s.SourceInstanceID
-				if rtID == "" && h != nil {
-					rtID = h.id()
+				conversation, ok := "", false
+				if localAgy {
+					conversation, _, ok = n.agyRuntimeConversation(h, s.SessionID)
+				} else {
+					conversation, ok = agy.CompactionConversationID(s.SessionID, validID)
 				}
-				if conversation, ok := agy.CompactionConversationIDForRuntime(s.SessionID, rtID, validID); ok {
+				if ok {
 					n.agyRuntimeTaskLogs(s, conversation, pass)
 					if u, readable := n.agyTranscriptMetaForList(conversation, pass); readable {
 						if u.Turn().Activity() != "" && !n.live.agyOff.Load() {

@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api, enc, errorText, isAbort } from "../../lib/api";
 import { fileOpenRoutePath, onDownloadLinkClick } from "../../lib/url-sign";
-import { bytes, clock, safeWebURL, tightCJK } from "../../lib/format";
+import { bytes, clock, safeWebURL } from "../../lib/format";
+import { tightCJK } from "../../lib/format-duration";
 import { itemKey, withToken, type InboxItem } from "../../lib/inbox";
 import { defaultManager, itemHeaders, useItemManager, withManager } from "../../lib/manager-choice";
 import { openLink } from "../../lib/links";

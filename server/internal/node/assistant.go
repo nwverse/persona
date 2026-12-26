@@ -164,6 +164,7 @@ type assistantProc struct {
 	// conversation-map entry, but must not rewrite this older turn's retry budget before its result arrives.
 	turnRecovery  *assistantTurnRecovery
 	catalogDigest string // startup snapshot, protected by mu
+	toolLists     nodeassistant.ListedTools
 	mcpRevision   string // the prepared MCP configuration read at process startup
 	// noAskSkills and noAsk: the assistant's skills its no-ask rules came from (--allowedTools, assistantTools) and what
 	// those rules were (assistantskills.NoAskKey) when it started: they too are read only at start, so once a granted
@@ -1646,24 +1647,27 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		n.awaitRoundTurn(ctx, p)
 	}
 	currentExecution := execution
-	// Active turns keep their startup snapshot. Check again on the first idle send.
+	// A process keeps the tool list it started with. It is replaced only when it listed no tools (#35070), before the
+	// conversation's first message (registering the owner after an empty start can change the visible tools), and on the
+	// first idle send after a compaction, when the opening record takes the current list.
 	mcpSchemaStale := false
+	refreshed := execution.opening.Refreshes(st.Opening)
 	if p != nil && resume {
 		p.mu.Lock()
 		idle := !p.workingLocked() && !p.releaseCompaction
 		p.mu.Unlock()
 		if idle {
-			missingMCPRebuild := n.missingPersonaMCP.RebuildPending(p.id)
-			mcpSchemaStale = n.staleCatalog(ctx, p, true) || missingMCPRebuild
-			timing.Mark("catalog_checked", true) // the hub's tool catalog, asked on every idle send (mcp.tools)
-			// Registering the owner after an empty start can change the visible tools.
-			// Until Codex writes a rollout, this process is the only copy of the thread.
-			// Defer just the catalog restart and keep the launch digest for the next idle send.
+			mcpSchemaStale = n.missingPersonaMCP.RebuildPending(p.id)
+			if refreshed || st.AwaitingFirstMessage {
+				mcpSchemaStale = n.staleCatalog(ctx, p, st.Opening) || mcpSchemaStale
+				timing.Mark("catalog_checked", true) // the hub's tool catalog (mcp.tools)
+			}
+			// Until Codex writes a rollout, this process is the only copy of the thread: the rebuild waits.
 			if mcpSchemaStale && st.AwaitingFirstMessage && p.agent == "codex" && p.cx != nil && p.alive() {
 				_, mcpSchemaStale = n.codexAssistantResumeSource(id, nil)
-			} else if mcpSchemaStale && n.keepUnpersistedTraexCatalog(p, id) {
-				mcpSchemaStale = false
 			}
+		} else if refreshed {
+			execution.opening = nil // the whole record waits for an idle process
 		}
 	}
 	// Pin only a process this send can actually retain. A restart for tools, permissions, categories or recovery must
@@ -1886,6 +1890,9 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	// Display the explicit effort or the one folded into the model ID without sending it twice.
 	noteEffort := cmp.Or(effort, modelswitch.FoldedSpecEffort(execution.Execution))
 	fresh := p == nil
+	if !fresh && refreshed { // kept: its list is the current one
+		execution.opening = execution.opening.WithToolList(st.Opening.ToolList(), st.Opening.ListDigest(""))
+	}
 	if fresh {
 		if err := preDeliveryErr(); err != nil {
 			return "", err
@@ -2941,13 +2948,17 @@ func (p *assistantProc) noAskStale() bool {
 }
 
 func (n *Node) persistAssistantSendMetadata(id, launcher, cwd string, execution modelExecution, fromRecovery, resume, hasInput bool) {
+	opening := execution.opening
+	if hasInput {
+		opening = n.withListedTools(id, opening)
+	}
 	n.state.updateOrCreate(id, sessionState{}, func(st *sessionState) bool {
 		cwd := cmp.Or(cwd, st.Cwd)
 		launcherChanged := st.Launcher != launcher
 		modelChanged := !fromRecovery && (st.Model != execution.Model || st.ModelFingerprint != execution.Fingerprint ||
 			st.ModelEffort != execution.Effort || st.ModelFromRecovery && !execution.PersistedModel)
 		awaitingInput := !resume && !hasInput && !st.AwaitingFirstMessage
-		mergedOpening := nodeassistant.PersistOpening(st.Opening, execution.opening, st.Guest != nil || execution.Visitor || st.Visitor)
+		mergedOpening := nodeassistant.PersistOpening(st.Opening, opening, st.Guest != nil || execution.Visitor || st.Visitor)
 		if !launcherChanged && !modelChanged && !awaitingInput && st.Cwd == cwd && st.Opening.Equal(mergedOpening) &&
 			st.Origin == execution.Origin && st.OriginKnown == execution.OriginKnown && (st.Visitor || !execution.Visitor) && st.ModelSource == execution.Source &&
 			st.IsMain == execution.IsMain && st.IsLeader == execution.IsLeader && st.MainCompactWindow == execution.MainCompactWindow &&
@@ -3149,12 +3160,13 @@ func (n *Node) publishSessionsSoon() <-chan struct{} {
 
 func (n *Node) scheduleSessionsSoon(notify bool) <-chan struct{} {
 	done := make(chan struct{})
-	if n.peer == nil {
+	b := &n.listPush
+	b.mu.Lock()
+	if b.stopped || n.peer == nil {
+		b.mu.Unlock()
 		close(done)
 		return done
 	}
-	b := &n.listPush
-	b.mu.Lock()
 	if b.building {
 		b.again = true
 		b.nextNotify = b.nextNotify || notify
@@ -3164,8 +3176,7 @@ func (n *Node) scheduleSessionsSoon(notify bool) <-chan struct{} {
 	}
 	b.building = true
 	b.current = append(b.current, done)
-	b.mu.Unlock()
-	go func() {
+	b.wg.Go(func() {
 		for {
 			if notify {
 				n.notifySessions()
@@ -3188,20 +3199,19 @@ func (n *Node) scheduleSessionsSoon(notify bool) <-chan struct{} {
 			b.again, b.current, b.next = false, b.next, nil
 			b.mu.Unlock()
 		}
-	}()
+	})
+	b.mu.Unlock()
 	return done
 }
 
-// listPush is notifySessionsSoon's state: a build running, an ask that came during it, who waits for which build,
-// and how many builds went out.
+// listPush coalesces requests into the running build and at most one queued build.
 type listPush struct {
-	mu         sync.Mutex
-	building   bool
-	again      bool
-	nextNotify bool            // an assistant ask requires the next build to send all changed fields
-	current    []chan struct{} // closed when the build running now has gone out
-	next       []chan struct{} // closed when the build after it has
-	pushed     int
+	mu                       sync.Mutex
+	wg                       sync.WaitGroup
+	stopped, building, again bool
+	nextNotify               bool            // an assistant ask requires the next build to send all changed fields
+	current, next            []chan struct{} // closed when the corresponding build has gone out
+	pushed                   int
 }
 
 // listPushWait is how long a send waits for the list that shows its conversation working, so its answer goes after
