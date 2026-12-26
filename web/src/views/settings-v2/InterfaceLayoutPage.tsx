@@ -35,6 +35,18 @@ const PresetApplyDialog = lazyPage(() =>
   import("./layout-workbench/PresetApplyDialog").then((m) => m.PresetApplyDialog),
 );
 
+const ServerRegionAdoptionDialog = lazyPage(() =>
+  import("./layout-workbench/ServerPlanDialogs").then((m) => m.ServerRegionAdoptionDialog),
+);
+
+const ServerOverallAdoptionDialog = lazyPage(() =>
+  import("./layout-workbench/ServerPlanDialogs").then((m) => m.ServerOverallAdoptionDialog),
+);
+
+const ServerPresetApplyDialog = lazyPage(() =>
+  import("./layout-workbench/ServerPlanDialogs").then((m) => m.ServerPresetApplyDialog),
+);
+
 const LayoutTransferDialog = lazyPage(() =>
   import("./layout-workbench/LayoutTransferDialog").then((m) => m.LayoutTransferDialog),
 );
@@ -381,59 +393,100 @@ export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
         onUndo={() => void undo.execute()}
         onDismiss={undo.dismiss}
       />
-      {(adoption.activeServerPlan || adoption.activePlan) && adoption.activeResolved && (
-        <Suspense fallback={null}>
-          <RegionAdoptionDialog
-            plan={adoption.useServerPlan ? undefined : (adoption.activePlan ?? undefined)}
-            serverPlan={adoption.useServerPlan ? adoption.activeServerPlan : undefined}
-            resolved={adoption.activeResolved}
-            canWrite={canWritePlacements}
-            busy={status.busy}
-            conflictNotice={adoption.conflictNotice}
-            onConfirm={(plan, selectedKeys) => void adoption.confirmAdoption(plan, selectedKeys)}
-            onConfirmServerPlan={(plan, selectedKeys) => void adoption.confirmServerPlan(plan, selectedKeys)}
-            onCancel={adoption.closePreview}
-            onDismiss={overallAdoption.dismiss}
-          />
-        </Suspense>
-      )}
-      {overallAdoption.open && (
-        <Suspense fallback={null}>
-          <OverallAdoptionDialog
-            plan={overallAdoption.useServerPlan ? undefined : overallAdoption.plan}
-            serverPlan={overallAdoption.useServerPlan ? overallAdoption.serverPlan : undefined}
-            loading={overallAdoption.useServerPlan ? overallAdoption.loading : false}
-            loadError={overallAdoption.useServerPlan ? overallAdoption.loadError : null}
-            regionsById={regionsById}
-            canWrite={canWritePlacements}
-            busy={status.busy}
-            conflictNotice={overallAdoption.conflictNotice}
-            onConfirm={(plan, selectedKeys) => void overallAdoption.confirm(plan, selectedKeys)}
-            onConfirmServerPlan={(plan, selectedKeys) => void overallAdoption.confirmServerPlan(plan, selectedKeys)}
-            onRetryLoad={overallAdoption.retryLoad}
-            onCancel={overallAdoption.closePreview}
-          />
-        </Suspense>
-      )}
-      {preset.open && (
-        <Suspense fallback={null}>
-          <PresetApplyDialog
-            plan={preset.useServerPlan ? undefined : preset.plan}
-            serverPlan={preset.useServerPlan ? preset.serverPlan : undefined}
-            loading={preset.useServerPlan ? preset.loading : false}
-            loadError={preset.useServerPlan ? preset.loadError : null}
-            scope={layout.effectiveScope}
-            presetId={preset.plan.presetId}
-            canWrite={canWritePlacements}
-            busy={status.busy}
-            conflictNotice={preset.conflictNotice}
-            onConfirm={(plan) => void preset.confirm(plan)}
-            onConfirmServerPlan={(plan, selectedKeys) => void preset.confirmServerPlan(plan, selectedKeys)}
-            onRetryLoad={preset.retryLoad}
-            onCancel={preset.closePreview}
-          />
-        </Suspense>
-      )}
+      {adoption.useServerPlan
+        ? adoption.activeServerPlan && adoption.activeResolved && typeof document !== "undefined" &&
+          createPortal(
+            <Suspense fallback={null}>
+              <ServerRegionAdoptionDialog
+                serverPlan={adoption.activeServerPlan}
+                resolved={adoption.activeResolved}
+                canWrite={canWritePlacements}
+                busy={status.busy}
+                conflictNotice={adoption.conflictNotice}
+                onConfirmServerPlan={(plan, selectedKeys) => void adoption.confirmServerPlan(plan, selectedKeys)}
+                onCancel={adoption.closePreview}
+                onDismiss={overallAdoption.dismiss}
+              />
+            </Suspense>,
+            document.body,
+          )
+        : adoption.activePlan && adoption.activeResolved && (
+            <Suspense fallback={null}>
+              <RegionAdoptionDialog
+                plan={adoption.activePlan}
+                resolved={adoption.activeResolved}
+                canWrite={canWritePlacements}
+                busy={status.busy}
+                onConfirm={(plan, selectedKeys) => void adoption.confirmAdoption(plan, selectedKeys)}
+                onCancel={adoption.closePreview}
+                onDismiss={overallAdoption.dismiss}
+              />
+            </Suspense>
+          )}
+      {overallAdoption.open && (overallAdoption.useServerPlan
+        ? typeof document !== "undefined" &&
+          createPortal(
+            <Suspense fallback={null}>
+              <ServerOverallAdoptionDialog
+                serverPlan={overallAdoption.serverPlan}
+                loading={overallAdoption.loading}
+                loadError={overallAdoption.loadError}
+                regionsById={regionsById}
+                canWrite={canWritePlacements}
+                busy={status.busy}
+                conflictNotice={overallAdoption.conflictNotice}
+                onConfirmServerPlan={(plan, selectedKeys) => void overallAdoption.confirmServerPlan(plan, selectedKeys)}
+                onRetryLoad={overallAdoption.retryLoad}
+                onCancel={overallAdoption.closePreview}
+              />
+            </Suspense>,
+            document.body,
+          )
+        : (
+            <Suspense fallback={null}>
+              <OverallAdoptionDialog
+                plan={overallAdoption.plan}
+                regionsById={regionsById}
+                canWrite={canWritePlacements}
+                busy={status.busy}
+                conflictNotice={overallAdoption.conflictNotice}
+                onConfirm={(plan, selectedKeys) => void overallAdoption.confirm(plan, selectedKeys)}
+                onCancel={overallAdoption.closePreview}
+              />
+            </Suspense>
+          ))}
+      {preset.open && (preset.useServerPlan
+        ? typeof document !== "undefined" &&
+          createPortal(
+            <Suspense fallback={null}>
+              <ServerPresetApplyDialog
+                serverPlan={preset.serverPlan}
+                loading={preset.loading}
+                loadError={preset.loadError}
+                scope={layout.effectiveScope}
+                presetId={preset.plan.presetId}
+                canWrite={canWritePlacements}
+                busy={status.busy}
+                conflictNotice={preset.conflictNotice}
+                onConfirmServerPlan={(plan, selectedKeys) => void preset.confirmServerPlan(plan, selectedKeys)}
+                onRetryLoad={preset.retryLoad}
+                onCancel={preset.closePreview}
+              />
+            </Suspense>,
+            document.body,
+          )
+        : (
+            <Suspense fallback={null}>
+              <PresetApplyDialog
+                plan={preset.plan}
+                canWrite={canWritePlacements}
+                busy={status.busy}
+                conflictNotice={preset.conflictNotice}
+                onConfirm={(plan) => void preset.confirm(plan)}
+                onCancel={preset.closePreview}
+              />
+            </Suspense>
+          ))}
       {timelineTakeover.pending && layout.snapshot && typeof document !== "undefined" &&
         createPortal(
           <Suspense fallback={null}>

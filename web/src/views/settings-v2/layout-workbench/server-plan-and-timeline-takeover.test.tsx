@@ -192,6 +192,7 @@ beforeAll(async () => {
     import("./OverallAdoptionDialog"),
     import("./RegionAdoptionDialog"),
     import("./PresetApplyDialog"),
+    import("./ServerPlanDialogs"),
     import("./BackgroundScene"),
     import("./BackgroundTakeoverDialog"),
   ]);
