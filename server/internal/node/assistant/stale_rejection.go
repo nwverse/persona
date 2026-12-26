@@ -6,12 +6,10 @@ import (
 	"time"
 )
 
-// StaleRejection identifies the first failed guard. Runtime and transcript
+// The reason identifies the first failed guard. Runtime and transcript
 // values never become log fields.
-type StaleRejection uint8
-
 const (
-	StaleAllowed StaleRejection = iota
+	StaleAllowed uint8 = iota
 	StaleRecovering
 	staleTasks
 	staleNotWorking
@@ -39,7 +37,7 @@ var rejectionNames = [...]string{
 	StaleStateChanged:      "state_changed",
 }
 
-func StaleProbeRejection(working bool, tasks int, quiet time.Duration, now, last time.Time, timing StaleTurnTiming) StaleRejection {
+func StaleProbeRejection(working bool, tasks int, quiet time.Duration, now, last time.Time, timing StaleTurnTiming) uint8 {
 	switch {
 	case StaleCheckDue(working, quiet, now, last, timing):
 		return StaleAllowed
@@ -53,7 +51,7 @@ func StaleProbeRejection(working bool, tasks int, quiet time.Duration, now, last
 }
 
 // Resolve the path only after the original idle check passes.
-func ClaudeEvidenceRejection(status string, since, now time.Time, ok bool, timing StaleTurnTiming, id string, pathFor func(string) string) StaleRejection {
+func ClaudeEvidenceRejection(status string, since, now time.Time, ok bool, timing StaleTurnTiming, id string, pathFor func(string) string) uint8 {
 	if !ClaudeRuntimeRecordIdle(status, since, now, ok, timing) {
 		switch {
 		case !ok || since.IsZero():
@@ -80,7 +78,7 @@ func ClaudeEvidenceRejection(status string, since, now time.Time, ok bool, timin
 
 type rejectionKey struct {
 	session [sha256.Size]byte
-	reason  StaleRejection
+	reason  uint8
 }
 
 type rejectionLog struct {
@@ -92,11 +90,11 @@ type rejectionLog struct {
 // Keep the window across process replacements and node reconnects.
 var staleRejections rejectionLog
 
-func LogStaleRejection(id string, reason StaleRejection, quiet time.Duration, logf func(string, ...any)) {
+func LogStaleRejection(id string, reason uint8, quiet time.Duration, logf func(string, ...any)) {
 	staleRejections.log(id, reason, quiet, logf)
 }
 
-func (l *rejectionLog) log(id string, reason StaleRejection, quiet time.Duration, logf func(string, ...any)) {
+func (l *rejectionLog) log(id string, reason uint8, quiet time.Duration, logf func(string, ...any)) {
 	if reason == StaleAllowed || int(reason) >= len(rejectionNames) {
 		return
 	}

@@ -19,7 +19,7 @@ func TestStaleProbeRejection(t *testing.T) {
 		tasks   int
 		quiet   time.Duration
 		last    time.Time
-		want    StaleRejection
+		want    uint8
 	}{
 		{false, 1, time.Hour, time.Time{}, staleTasks},
 		{false, 0, time.Hour, time.Time{}, staleNotWorking},
@@ -42,7 +42,7 @@ func TestClaudeEvidenceRejection(t *testing.T) {
 		since  time.Time
 		ok     bool
 		body   string
-		want   StaleRejection
+		want   uint8
 	}{
 		{"idle", idle, false, "", staleRecordUnknown},
 		{"idle", time.Time{}, true, "", staleRecordUnknown},
