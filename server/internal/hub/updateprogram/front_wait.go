@@ -127,8 +127,8 @@ func (w *FrontWait) refused(err error) {
 	w.logf("update: the hub's front process still runs the previous program, waiting since %s: %s", since.Format(time.RFC3339), why)
 }
 
-// over ends the wait: with err nil the front process was replaced, or needs no try of this hub any more (it is held, or
-// serves another slot). The updater logs an err.
+// over ends the wait: with err nil the front process was replaced, or this hub stops trying (it is held, serves another
+// slot, or does not say what it runs). The updater logs an err.
 func (w *FrontWait) over(err error) {
 	if w == nil {
 		return
