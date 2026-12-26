@@ -61,6 +61,9 @@ export function noteStartPageSynced(e?: unknown) {
   if (synced !== was) changed();
 }
 
+const LEGACY_HEALTH_START_KEY = "health";
+const HEALTH_EXTENSION_START_KEY = "p:health/home";
+
 /** The route a page's key opens; null for the main chat and for a key this version does not know. */
 export function startRoute(key: string): Route | null {
   if (key.startsWith("p:")) {
@@ -70,7 +73,10 @@ export function startRoute(key: string): Route | null {
   if (key !== "settings" && (NAV_PAGES as readonly string[]).includes(key)) return { name: key } as Route;
   // a feature module's page while the module is there (core/module-host.ts)
   const page = enabledNavItems().find((m) => m.key === key);
-  return page ? parse(page.path) : null;
+  if (page) return parse(page.path);
+  // Migrate retired built-in "health" start page choice to the standalone extensions/health nav_page (#41609).
+  if (key === LEGACY_HEALTH_START_KEY) return startRoute(HEALTH_EXTENSION_START_KEY);
+  return null;
 }
 
 // The start page this load opened on and its address, until it is known whether the page is there (useStartPageCheck).
@@ -92,7 +98,7 @@ export function startPageGone(key: string, listed: boolean, known: { extensions:
   if (listed) return false;
   if (key === "starred") return known.starred || undefined;
   if (key === "published") return (known.published ?? true) || undefined;
-  return (key.startsWith("p:") ? known.extensions : key !== "workspace-board" || known.board) ? true : undefined;
+  return (key.startsWith("p:") || key === LEGACY_HEALTH_START_KEY ? known.extensions : key !== "workspace-board" || known.board) ? true : undefined;
 }
 
 const subscribe = (l: () => void) => {
