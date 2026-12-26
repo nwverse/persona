@@ -104,36 +104,28 @@ func NewModels(base platform.Base, routes platform.Routes, sessions platform.Ses
 }
 
 func requireModelsPorts(base platform.Base, routes platform.Routes, sessions platform.SessionLookup, request platform.Request, p ModelsPorts) {
-	checks := []struct {
-		name string
-		ok   bool
-	}{
-		{"Base", base != nil},
-		{"Routes", routes != nil},
-		{"SessionLookup", sessions != nil},
-		{"Request", request != nil},
-		{"Settings", p.Settings != nil},
-		{"ConversationMachine", p.ConversationMachine != nil},
-		{"LogicalExecutionMachine", p.LogicalExecutionMachine != nil},
-		{"LogicalRefusal", p.LogicalRefusal != nil},
-		{"ExternalScope", p.ExternalScope != nil},
-		{"ExternalStartScope", p.ExternalStartScope != nil},
-		{"ModelPurposeAllowed", p.ModelPurposeAllowed != nil},
-		{"IsVisitorConversation", p.IsVisitorConversation != nil},
-		{"ModelPickChanged", p.ModelPickChanged != nil},
-		{"SwitchAllConversation", p.SwitchAllConversation != nil},
-		{"FollowAcrossAgents", p.FollowAcrossAgents != nil},
-		{"IsDirectionLead", p.IsDirectionLead != nil},
-		{"DirectionLeads", p.DirectionLeads != nil},
-		{"DirectionPinPick", p.DirectionPinPick != nil},
-		{"WorkflowBudgetController", p.WorkflowBudgetController != nil},
-		{"OnWorkflowBudgetResumed", p.OnWorkflowBudgetResumed != nil},
-	}
-	for _, check := range checks {
-		if !check.ok {
-			panic("assembly.NewModels: missing required port " + check.name)
-		}
-	}
+	requirePorts("NewModels",
+		portCheck{"Base", base != nil},
+		portCheck{"Routes", routes != nil},
+		portCheck{"SessionLookup", sessions != nil},
+		portCheck{"Request", request != nil},
+		portCheck{"Settings", p.Settings != nil},
+		portCheck{"ConversationMachine", p.ConversationMachine != nil},
+		portCheck{"LogicalExecutionMachine", p.LogicalExecutionMachine != nil},
+		portCheck{"LogicalRefusal", p.LogicalRefusal != nil},
+		portCheck{"ExternalScope", p.ExternalScope != nil},
+		portCheck{"ExternalStartScope", p.ExternalStartScope != nil},
+		portCheck{"ModelPurposeAllowed", p.ModelPurposeAllowed != nil},
+		portCheck{"IsVisitorConversation", p.IsVisitorConversation != nil},
+		portCheck{"ModelPickChanged", p.ModelPickChanged != nil},
+		portCheck{"SwitchAllConversation", p.SwitchAllConversation != nil},
+		portCheck{"FollowAcrossAgents", p.FollowAcrossAgents != nil},
+		portCheck{"IsDirectionLead", p.IsDirectionLead != nil},
+		portCheck{"DirectionLeads", p.DirectionLeads != nil},
+		portCheck{"DirectionPinPick", p.DirectionPinPick != nil},
+		portCheck{"WorkflowBudgetController", p.WorkflowBudgetController != nil},
+		portCheck{"OnWorkflowBudgetResumed", p.OnWorkflowBudgetResumed != nil},
+	)
 }
 
 type modelsHost struct {

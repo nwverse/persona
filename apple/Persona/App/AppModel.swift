@@ -1259,6 +1259,7 @@ final class AppModel {
                     let boundary: StaticString = name == UIApplication.didEnterBackgroundNotification ? "Background flush" : "Termination flush"
                     let flush = ChatBaseline.begin(boundary)
                     #endif
+                    self.outboxWriter.flush() // a message deleted just now would come back at the next launch
                     self.flushSnapshot()
                     self.flushDraftCaches()
                     self.flushChatCaches()
@@ -5001,6 +5002,7 @@ final class AppModel {
                         }
                         if sourceObservedAt >= (interactionSourceObservedAt[ix.uid] ?? .distantPast) {
                             updated.terminalOnly = ix.terminalOnly
+                            updated.answerIn = ix.answerIn
                             updated.questionSourceUnavailable = ix.questionSourceUnavailable
                             interactionSourceObservedAt[ix.uid] = sourceObservedAt
                         }
@@ -7453,6 +7455,27 @@ final class AppModel {
             Haptics.error()
             return false
         }
+    }
+
+    /// Rewinds to any point (`RewindPointSheet`): what the confirmation showed, so what goes is what it said. The answer's
+    /// `prompt` is there only when the message was the owner's own. Throws the hub's refusal; nothing changed then.
+    func rewind(_ key: SessionKey, to point: APIClient.RewindPointBody) async throws -> Rewind.Result {
+        guard latest(key)?.unlisted != true else {
+            throw APIError(status: 403, message: String(localized: "This session is view-only"))
+        }
+        guard let api = api(key.group) else {
+            throw APIError(status: 503, message: String(localized: "Can't reach the hub"))
+        }
+        guard rewinding.insert(key).inserted else {
+            throw APIError(status: 409, message: String(localized: "Rewinding…"))
+        }
+        defer { rewinding.remove(key) }
+        let data = try await api.rewind(key, to: point)
+        let result = (try? JSON.decoder.decode(Rewind.Result.self, from: data)) ?? Rewind.Result()
+        toast = Toast(String(localized: "Chat rewound"), style: .success)
+        Haptics.success()
+        Task { await refreshBranchOverlay(key) }
+        return result
     }
 
     /// Outcome of Phase 1 of an in-place message edit (`POST /rewind` with `reason: "edit"`, #18238).

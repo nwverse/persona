@@ -20,7 +20,9 @@ import (
 )
 
 // ownerWords is the queue of the owner's words (ownerwords) with this service as its host; it holds no state.
-func (s *Service) ownerWords() ownerwords.Words { return ownerwords.New(s) }
+func (s *Service) ownerWords() ownerwords.Words {
+	return ownerwords.New(s, ownerwords.WithNodeCaller(s))
+}
 
 // ownerWordsProgress is the owner's-words progress card's port (ownerwords/progress), whose form a view action may be.
 func (s *Service) ownerWordsProgress() modapi.OwnerWordsProgressPort {

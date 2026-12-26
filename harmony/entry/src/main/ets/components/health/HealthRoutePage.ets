@@ -203,7 +203,7 @@ export struct HealthRoutePage {
 
   @Builder modeTabBar() {
     Row({ space: Tokens.spaceS }) {
-      ForEach(EXTENSION_HOME_TABS, (tab: HealthRouteTab) => {
+      ForEach(Array.from(EXTENSION_HOME_TABS), (tab: HealthRouteTab) => {
         Button({ type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.NORMAL }) {
           Text(tr(this.tabLabelKey(tab)))
             .fontSize(Tokens.typeSize('caption', this.isCompact()))

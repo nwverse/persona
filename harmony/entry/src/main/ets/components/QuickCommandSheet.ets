@@ -230,7 +230,7 @@ export struct QuickCommandSheet {
     if (entry.iconKey === 'agents') return Symbols.agents;
     if (entry.iconKey === 'inbox') return $r('sys.symbol.inbox');
     if (entry.iconKey === 'todos') return $r('sys.symbol.list_checkmark');
-    if (entry.iconKey === 'knowledge') return $r('sys.symbol.books_vertical_fill');
+    if (entry.iconKey === 'knowledge') return $r('sys.symbol.book');
     if (entry.iconKey === 'health') return $r('sys.symbol.heart');
     if (entry.iconKey === 'machines') return $r('sys.symbol.matebook_and_phone_fill');
     if (entry.iconKey === 'settings') return Symbols.gear;

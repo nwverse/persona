@@ -1469,6 +1469,9 @@ func (e *Engine) repairLarkSyncSenders(src Source, sc SourceChat, cut time.Time,
 	if finalChat.ID != "" {
 		e.index(KindChat, finalChat.ID, finalChat.Name, finalChat.Tagging, finalChat.OneLine, finalChat.LastAt)
 	}
+	if nameFilled && finalChat.Kind == "group" && finalChat.Name != "" {
+		e.refreshGroupMemberSummaries(finalChat.People)
+	}
 	if refsRemoved {
 		s.syncIndexIfExists()
 	}

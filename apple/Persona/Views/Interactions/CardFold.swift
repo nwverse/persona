@@ -261,6 +261,7 @@ struct CardPlan: View {
             Markdown(MarkdownMemo.content(start))
                 .markdownTheme(.persona)
                 .markdownTextStyle { ForegroundColor(Theme.primaryText) }
+                .textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
         .givesCardRoom()

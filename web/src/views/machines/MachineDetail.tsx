@@ -6,6 +6,7 @@
 // while the page scrolls, and does not wait for Cua Driver, which the screen does not use. The screen is the screen-share
 // module's page of its own (core/module-host.ts `standalonePages`): while that module is off there is no button.
 import { MoveToManager } from "../ManagerParts";
+import { bindingOf, useCloudStore } from "../../lib/cloud-hosts";
 import { offlineManagerOf, useRoster } from "../../lib/managers";
 import { hostedManagersForMachine } from "../../lib/managers-admin";
 import { lazy, Suspense, useEffect, useId, useMemo, useRef, useState, type ComponentProps } from "react";
@@ -167,6 +168,8 @@ export function MachineDetail({ mid, subview = "work", mode, onToggleSidebar }: 
   const sessions = useMemo(() => full.sessions.filter((s) => s.machine_id === mid), [full.sessions, mid]);
   const m = machines.find((x) => x.id === mid);
   const online = m?.online ?? false;
+  const cloudBound = !!bindingOf(useCloudStore(), mid);
+  const [cloudShown, setCloudShown] = useState(0); // counts the presses that lead to its cloud panel
   const deployment = m ? machineDeployment(m) : null;
   const expectedDisconnect = deployment?.expectedDisconnect ?? false;
 
@@ -248,7 +251,13 @@ export function MachineDetail({ mid, subview = "work", mode, onToggleSidebar }: 
   }, [mid, online, management]);
 
   // Asks the hub to reconnect, then watches the machine list (up to 15 s) for it to come online.
+  // A rented computer may be powered off, where that does nothing: its cloud panel has what brings it back.
   const reconnect = async () => {
+    if (cloudBound) {
+      if (!management) navigate({ name: "machine", mid, subview: "management" });
+      setCloudShown((n) => n + 1);
+      return;
+    }
     setReconnecting(true);
     try {
       await api(`/machines/${enc(mid)}/reconnect`, { method: "POST" });
@@ -593,7 +602,7 @@ export function MachineDetail({ mid, subview = "work", mode, onToggleSidebar }: 
         </section>
 
         <Suspense fallback={null}>
-          <CloudSection mid={mid} machineName={m.name} heading={(title, right) => <Heading title={title} right={right} />} />
+          <CloudSection mid={mid} machineName={m.name} reveal={cloudShown} heading={(title, right) => <Heading title={title} right={right} />} />
         </Suspense>
 
         {m.computer && <ComputerSection mid={mid} computer={m.computer} online={online} manager={m.manager} />}

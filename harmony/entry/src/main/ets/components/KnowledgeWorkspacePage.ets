@@ -251,12 +251,20 @@ struct KnowledgeLibraryRow {
           .textOverflow({overflow:TextOverflow.Ellipsis})
         Flex({wrap:FlexWrap.Wrap,alignItems:ItemAlign.Center,alignContent:FlexAlign.Center,space:{main:LengthMetrics.vp(6),cross:LengthMetrics.vp(4)}}) {
           if (this.entry.priority) this.badge(this.entry.priority,this.priority(),true)
-          if (this.entry.duration) this.badge(tr(this.entry.duration==='long' ? 'knowledge_project_long' : 'knowledge_project_short'),this.entry.duration==='long' ? 'blue' : 'neutral')
-          if (this.entry.relevance>0) this.badge(tr('kb_relevance_value').replace('{n}',String(this.entry.relevance)),knowledgeRelevanceTone(this.entry.relevance))
+          if (this.entry.duration || this.entry.relevance > 0) {
+            Text([
+              this.entry.duration ? tr(this.entry.duration==='long' ? 'knowledge_project_long' : 'knowledge_project_short') : '',
+              this.entry.relevance > 0 ? tr('kb_relevance_value').replace('{n}', String(this.entry.relevance)) : ''
+            ].filter((part: string) => !!part).join(' · '))
+              .fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label'))
+              .fontFeature(Tokens.tabularNumerals)
+              .lineHeight(this.rowLineHeight(14.33,21.67)).fontColor(Colors.secondary).maxLines(1)
+          }
           ForEach(this.fittedTags,(tag:string)=>{
             Text('#'+tag).fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
               .minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label'))
-              .lineHeight(this.rowLineHeight(14.33,21.67)).fontColor(Colors.secondary).maxLines(1)
+              .lineHeight(this.rowLineHeight(14.33,21.67)).fontColor(Colors.tertiary).maxLines(1)
           },(tag:string)=>tag)
         }.width('100%').padding({top:1}).onAreaChange((_previous:Area,area:Area)=>{ const width=Number(area.width);if (this.badgesWidth!==width) this.badgesWidth=width; })
       }.layoutWeight(1).alignItems(HorizontalAlign.Start)
@@ -3035,7 +3043,7 @@ export struct KnowledgeWorkspacePage {
     Stack({alignContent:Alignment.Center}) {
       SymbolGlyph(this.kindIcon(kind)).fontSize(String(this.kindSymbolPointSize() * metrics.size)+'vp')
         .width(this.kindSymbolPointSize() * metrics.size).height(this.kindSymbolPointSize() * metrics.size)
-        .fontColor([kind===this.workspace.kind ? Colors.onAction : Colors.ink])
+        .fontColor([kind===this.workspace.kind ? Colors.selectedFilterInk : Colors.ink])
     }.width(this.kindSymbolPointSize() * metrics.advance).height(Tokens.interfaceFontVp(18, nativeEnvironment.fontScale)).clip(true)
   }
   @Builder kindChip(kind:string) {
@@ -3044,13 +3052,12 @@ export struct KnowledgeWorkspacePage {
         if (this.kindsLayout===0 || this.kindsLayout===3) this.kindGlyph(kind, KIND_SYMBOLS.get(kind)!)
         Text(this.kindLabel(kind)).fontSize(Tokens.typeSize('secondary', this.listCompact()))
           .minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
-          .lineHeight(String(18 * Math.min(nativeEnvironment.fontScale, Tokens.interfaceScaleFor(15)))+'vp')
-          .width(this.kindLabelWidths.get(kind)).maxLines(1)
+          .maxLines(1).flexShrink(0)
           .fontWeight(kind===this.workspace.kind ? 600 : FontWeight.Medium)
-          .fontColor(kind===this.workspace.kind ? Colors.onAction : Colors.ink)
+          .fontColor(kind===this.workspace.kind ? Colors.selectedFilterInk : Colors.ink)
       }
-    }.constraintSize({minHeight:34}).padding({left:this.kindsLayout===2 ? 8 : 12,right:this.kindsLayout===2 ? 8 : 12,top:8,bottom:8})
-      .backgroundColor(kind===this.workspace.kind ? Colors.action : Colors.control)
+    }.constraintSize({minHeight:34}).flexShrink(0).padding({left:12,right:12,top:6,bottom:6})
+      .backgroundColor(kind===this.workspace.kind ? Colors.selectedFilterFill : Colors.control)
       .animation(Motion.state(this.environment.reduceMotion))
       .accessibilitySelected(kind===this.workspace.kind).onClick(() => {
         Haptics.selection();
@@ -3229,7 +3236,7 @@ export struct KnowledgeWorkspacePage {
           }
         }
 
-      }.cachedCount(5).width('100%').height('100%') }.onRefreshing(() => {
+      }.cachedCount(5).scrollBar(BarState.Off).width('100%').height('100%') }.onRefreshing(() => {
         this.workspace.refresh().finally(() => { this.refreshing=false; });
       }).layoutWeight(1).width('100%').id('knowledge.entries')
       Column() {}

@@ -56,7 +56,11 @@ extension AppModel {
 
 struct ReplyPageCard: View, Equatable {
     let item: Item
-    nonisolated static func == (a: Self, b: Self) -> Bool { a.item.id == b.item.id && a.item.visualization == b.item.visualization }
+    /// False when this page belongs to a visible text reply that carries the reply's shortcuts (#41874).
+    var showsShortcuts = true
+    nonisolated static func == (a: Self, b: Self) -> Bool {
+        a.item.id == b.item.id && a.item.visualization == b.item.visualization && a.showsShortcuts == b.showsShortcuts
+    }
 
     /// Why there is no page to draw. `remedy`: what the reader can do about it, in the hub's words; nil when there is nothing
     /// to say but that it failed.
@@ -98,10 +102,7 @@ struct ReplyPageCard: View, Equatable {
     private var ref: String { item.visualization?.ref ?? "" }
     private var page: String? { html ?? ReplyPages.shared.page(ref) }
     private var shownHeight: CGFloat? { height ?? ReplyPages.shared.height(ref) }
-    private var name: String {
-        let name = item.visualization?.name ?? ""
-        return name.isEmpty ? String(localized: "Page [Reply Page]") : name
-    }
+    private var name: String { item.pageDisplayName }
     /// The page is there to run: one place of the few pages may take is asked for (`HTMLExecutionBudget`).
     private var wanted: Bool {
         page != nil && failure == nil && near && !gone && !expanded && tabActive && phase != .background
@@ -113,6 +114,15 @@ struct ReplyPageCard: View, Equatable {
         #if DEBUG || PERF_SIGNPOST
         let _ = PerfTrace.body("ReplyPageCard")
         #endif
+        card
+            .contentShape(.rect)
+            .messageLongPress(id: item.id) { liftPreview }
+            .messageActionBar(id: item.id, text: item.pageLabel, isUser: false, date: item.ts,
+                              starItem: item, showsStar: false, showsShortcuts: showsShortcuts)
+            .fullScreenCover(isPresented: $expanded) { fullScreen }
+    }
+
+    private var card: some View {
         VStack(alignment: .leading, spacing: Theme.Space.flush) {
             title
             if !exporting { underTitle }
@@ -143,7 +153,24 @@ struct ReplyPageCard: View, Equatable {
             settled = true
             take(reported ?? shownHeight ?? CGFloat(AssistantHTMLCard.maxHeight))
         }
-        .fullScreenCover(isPresented: $expanded) { fullScreen }
+    }
+
+    /// Static card preview for long-press lift: avoids starting a second WebView or taking another execution slot.
+    private var liftPreview: some View {
+        HStack(spacing: Theme.Space.s) {
+            ThemedIcon(Theme.Icon.replyPage).accessibilityHidden(true)
+            Text(name)
+                .lineLimit(1)
+                .selectableInLift(name, as: .plain(.secondary))
+            Spacer(minLength: Theme.Space.s)
+        }
+        .font(Theme.Font.captionStrong)
+        .foregroundStyle(.secondary)
+        .frame(minHeight: Theme.Size.tapTarget)
+        .padding(.horizontal, Theme.Space.m)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .editorialCard(padding: Theme.Space.flush)
+        .frame(maxWidth: item.visualization?.wide == true ? Theme.Size.replyPageWide : Theme.Size.replyPage, alignment: .leading)
     }
 
     /// Its name; a spinner until the page is first drawn, and while it waits for its place; and a tap away the whole screen

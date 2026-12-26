@@ -872,16 +872,17 @@ func CheckStaleAcceptWithFallback(
 }
 
 // ResumedReviewStillCurrent reports whether a resumed-round review snapshot still holds at the write boundary.
+// A concurrent ledger interruption or unconfirmed start invalidates the snapshot regardless of strict mode.
 func ResumedReviewStillCurrent(
 	found, hasSup bool, curResumed *time.Time, at time.Time,
-	sameActive, sameArchive, startInFlight, settling, workCurrent, strict, done, cancelled, heard, timer, unconf, autoRunning bool,
+	sameActive, sameArchive, startInFlight, settling, workCurrent, interrupted, strict, done, cancelled, heard, timer, unconf, autoRunning bool,
 	followedUpAt *time.Time, lastRev time.Time, extraSends []time.Time,
 ) bool {
 	if !found || !hasSup || curResumed == nil || !curResumed.Equal(at) ||
-		!sameActive || !sameArchive || startInFlight || settling || !workCurrent {
+		!sameActive || !sameArchive || startInFlight || settling || !workCurrent || interrupted || unconf {
 		return false
 	}
-	return !strict || !done && !cancelled && !heard && !timer && !unconf && !autoRunning &&
+	return !strict || !done && !cancelled && !heard && !timer && !autoRunning &&
 		!LastSendAfterReview(followedUpAt, lastRev, extraSends...).After(at)
 }
 
@@ -1210,6 +1211,31 @@ func ApplyRecoveredTurnAction(action int, markLooked, markRecovered, clearResume
 func HandleMatchedRecoveredTurn(turnDone, turnInterrupted, deferred, hasJudgeFailures, hasJudged bool, judgedAt time.Time, judgedSkip string, runCurrent bool, turnAt time.Time, progKind string, progAt time.Time, skipEmpty bool, markLooked, markRecovered, clearResumed, autoFinish, discardJudgment, resume func()) {
 	act := DecideRecoveredTurn(turnDone, turnInterrupted, deferred, hasJudgeFailures, hasJudged, judgedAt, judgedSkip, runCurrent, turnAt, progKind, progAt, skipEmpty)
 	ApplyRecoveredTurnAction(act, markLooked, markRecovered, clearResumed, autoFinish, discardJudgment, resume)
+}
+
+// ResumeOrSupersede retires an unjudged ledger turn when a newer review or wait already superseded it;
+// otherwise it resumes judgment for that turn.
+func ResumeOrSupersede(predates bool, markSeen func() bool, markLooked, resume func()) {
+	if predates {
+		if markSeen() {
+			markLooked()
+		}
+		return
+	}
+	resume()
+}
+
+// SameReviewTimes reports whether two supervision review histories have the same timestamps in order.
+func SameReviewTimes[T any](a, b []T, at func(T) time.Time) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if !at(a[i]).Equal(at(b[i])) {
+			return false
+		}
+	}
+	return true
 }
 
 // RecoveredSettleOutcome describes the result of settleTurn during resumed-round recovery, matching

@@ -8,11 +8,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona-extensions/extensions/recording/internal/recording/docwriter"
 	"github.com/nwverse/persona-extensions/extensions/recording/internal/recording/meetingroom"
 	"github.com/nwverse/persona-extensions/extensions/recording/internal/recording/sessionport"
 	"github.com/nwverse/persona-extensions/extensions/recording/internal/recording/summarywriter"
+	"github.com/nwverse/persona/sdk/go/wire"
 )
 
 // sessionAgentPort adapts the host's private session UDS to meetingroom's

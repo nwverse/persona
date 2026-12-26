@@ -9,6 +9,86 @@
    page's blocking CSS. */
 @source not "../public";
 
+/* Match Latin advances before the deferred fonts load. Divide the target
+   ascent and descent by size-adjust. DejaVu Sans is wider than Arial. */
+@font-face {
+  font-family: "Inter Fallback";
+  font-style: normal;
+  font-weight: 100 500;
+  src: local("Arial"), local("Liberation Sans"), local("Helvetica Neue");
+  size-adjust: 107%;
+  ascent-override: 90.54%;
+  descent-override: 22.54%;
+  line-gap-override: 0%;
+  unicode-range: U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD;
+}
+@font-face {
+  font-family: "Inter Fallback";
+  font-style: normal;
+  font-weight: 600 900;
+  src: local("Arial Bold"), local("Liberation Sans Bold"), local("Helvetica Neue Bold");
+  size-adjust: 101%;
+  ascent-override: 95.92%;
+  descent-override: 23.88%;
+  line-gap-override: 0%;
+  unicode-range: U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD;
+}
+@font-face {
+  font-family: "Inter Fallback";
+  font-style: italic;
+  font-weight: 100 900;
+  src: local("Arial Italic"), local("Liberation Sans Italic"), local("Helvetica Neue Italic");
+  size-adjust: 107%;
+  ascent-override: 90.54%;
+  descent-override: 22.54%;
+  line-gap-override: 0%;
+  unicode-range: U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD;
+}
+@font-face {
+  font-family: "Inter Fallback DejaVu";
+  font-style: normal;
+  font-weight: 100 500;
+  src: local("DejaVu Sans");
+  size-adjust: 94%;
+  ascent-override: 103.06%;
+  descent-override: 25.66%;
+  line-gap-override: 0%;
+  unicode-range: U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD;
+}
+@font-face {
+  font-family: "Inter Fallback DejaVu";
+  font-style: normal;
+  font-weight: 600 900;
+  src: local("DejaVu Sans Bold");
+  size-adjust: 89%;
+  ascent-override: 108.85%;
+  descent-override: 27.10%;
+  line-gap-override: 0%;
+  unicode-range: U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD;
+}
+@font-face {
+  font-family: "Inter Fallback DejaVu";
+  font-style: italic;
+  font-weight: 100 900;
+  src: local("DejaVu Sans Oblique");
+  size-adjust: 94%;
+  ascent-override: 103.06%;
+  descent-override: 25.66%;
+  line-gap-override: 0%;
+  unicode-range: U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD;
+}
+@font-face {
+  font-family: "JetBrains Mono Fallback";
+  font-style: normal;
+  font-weight: 100 800;
+  src: local("Menlo"), local("DejaVu Sans Mono"), local("Liberation Mono"), local("Courier New");
+  size-adjust: 99.7%;
+  ascent-override: 102.31%;
+  descent-override: 30.09%;
+  line-gap-override: 0%;
+  unicode-range: U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD;
+}
+
 @custom-variant dark (&:where(.dark, .dark *));
 
 /* Desktop shell: flush sidebar on the shell canvas, inset framed cards for main and side panel (#14696). */
@@ -400,8 +480,8 @@
   --sidebar-fold-open-ease: ease-out;
   --sidebar-fold-close-ease: ease-in;
 
-  --font-sans: Inter, -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", ui-sans-serif, system-ui, sans-serif;
-  --font-mono: "JetBrains Mono", "SF Mono", "DejaVu Sans Mono", "Liberation Mono", ui-monospace, Menlo, Consolas, monospace;
+  --font-sans: Inter, "Inter Fallback", "Inter Fallback DejaVu", -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", "JetBrains Mono Fallback", "SF Mono", "DejaVu Sans Mono", "Liberation Mono", ui-monospace, Menlo, Consolas, monospace;
 }
 
 .fold-open { transition-duration: var(--sidebar-fold-open); transition-timing-function: var(--sidebar-fold-open-ease); }
@@ -409,6 +489,7 @@
 
 /* @theme inline expands utility families to literals; resolve the runtime preference for these utilities too. */
 .font-sans { font-family: var(--font-sans); }
+.font-system { font-family: system-ui, sans-serif; }
 .font-mono { font-family: var(--font-mono); }
 
 body, .font-sans {
@@ -1344,7 +1425,7 @@ a.path-link { text-decoration-color: transparent; }
    draw Chinese in a serif (NSimSun on Windows; Linux falls back to Noto CJK on its own). The monospaced faces come first:
    a CJK face has proportional Latin letters. Its ink is a step quieter than --ink, a long way from --ink-2 (iOS
    Theme.Reply.codeInk; theme-contrast.test.ts keeps it readable). At .88em the mono face matches the optical size of body text. */
-.prose-j code { font-family: var(--font-inline-code, ui-monospace, "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", "PingFang SC", "Microsoft YaHei", monospace); font-size: .88em; color: color-mix(in srgb, var(--ink) 55%, var(--ink-2)); }
+.prose-j code { font-family: var(--font-inline-code, "JetBrains Mono", "JetBrains Mono Fallback", ui-monospace, "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", "PingFang SC", "Microsoft YaHei", monospace); font-size: .88em; color: color-mix(in srgb, var(--ink) 55%, var(--ink-2)); }
 .prose-j:where(.prose-compact, .card-ui *, [data-export-sheet] *, [data-work-detail] *) code { font-size: .94em; }
 .prose-j pre { margin: .7em 0; background: var(--inset); border-radius: 10px; box-shadow: var(--shadow-hairline); padding: 10px 12px; overflow-x: auto; font-size: 12.5px; line-height: 1.6; }
 .prose-j pre code { font-family: var(--font-mono); font-size: inherit; }

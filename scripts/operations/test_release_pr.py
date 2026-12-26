@@ -198,6 +198,25 @@ class ReleasePRTests(unittest.TestCase):
                     self.assertFalse(release.feature_subject(subject))
                     self.assertEqual(release.stable_version("v0.9.1", [subject]), "0.9.2")
 
+    def test_schedule_version_accepts_a_non_ancestor_release_pin(self):
+        # The scheduler supplies the peeled stable tag or beta-manifest commit.
+        # Version selection compares source identity and subjects only; Git
+        # reachability belongs to candidate selection and must not be assumed here.
+        with patch.object(release, "tags", return_value={}):
+            self.assertEqual(
+                release.schedule_version(
+                    "nwverse/persona", "release", "v0.9.1", COMMIT, OTHER,
+                    ["feat: a main-only feature"],
+                ),
+                "0.10.0",
+            )
+            self.assertEqual(
+                release.schedule_version(
+                    "nwverse/persona", "beta", "v0.9.1", COMMIT, OTHER, [],
+                ),
+                "0.9.1-beta.1",
+            )
+
 
     def test_scheduled_bridge_tracks_client_floors_and_each_database_minimum(self):
         policy = dict(release.BOOTSTRAP_POLICY, recommended_bridge="v0.9.1")
@@ -676,14 +695,14 @@ class ReleasePRTests(unittest.TestCase):
                 plan = release.publication_plan(path, "example/project", descriptor,
                                                 202612151200, 7, OTHER, "c" * 40)
             self.assertEqual(plan["supersedes"], ["0.9.1=" + OTHER])
-            self.assertEqual(json.loads(path.read_text())["supersedes"], ["0.9.1=" + OTHER])
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["supersedes"], ["0.9.1=" + OTHER])
             # A leading v is accepted and preserved verbatim.
             descriptor["supersedes"] = ["v0.9.1=" + OTHER]
             with patch.object(release, "stable_baseline", return_value=("v0.9.1", OTHER, b"previous")), \
                     patch.object(release, "snapshot", return_value=b"candidate"):
                 release.publication_plan(path, "example/project", descriptor,
                                          202612151200, 7, OTHER, "c" * 40)
-            self.assertEqual(json.loads(path.read_text())["supersedes"], ["v0.9.1=" + OTHER])
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["supersedes"], ["v0.9.1=" + OTHER])
 
     def test_publication_plan_rejects_invalid_supersedes(self):
         for value, channel, version in [
