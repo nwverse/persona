@@ -1917,7 +1917,7 @@ Forgetting one local memory file leaves unrelated providers available.
 
 `kb_search` validates the primary provider's semantic matches against the caller's space, the requested source kind,
 and source sensitivity. A retained match is dropped once its local
-document or entity is deleted. It packs deduplicated matches in the provider's relevance order within a 3 KiB JSON budget.
+document or entity is deleted. It packs deduplicated matches in the provider's relevance order within a 6 KiB JSON budget.
 
 Each entry (`MemoryEntry`):
 
