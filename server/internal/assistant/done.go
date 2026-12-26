@@ -719,7 +719,7 @@ func (s *Service) applyTaskDone(ctx context.Context, t Todo, work time.Time, wor
 	if c.Verdict == verdictNeedsUser && !s.noteOwnerWait(ctx, t, work, c.Reason, c.run) {
 		// Do not mark the turn judged before its owner wait exists: recovery must apply this same work again after
 		// the supervision store returns. A successful write makes the second note below idempotent, push included.
-		return
+		return true
 	}
 	if c.DeliveryVerification != nil {
 		keepTaskCheckLocked(ctx, s, t, checkWork, c)

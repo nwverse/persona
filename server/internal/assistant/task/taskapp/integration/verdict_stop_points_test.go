@@ -245,6 +245,18 @@ func (c *cutTask) state(s *assistant.Service) string {
 	return readStaleTodo(c.t, s, cutTaskID).Supervision.State
 }
 
+// recovered is whether the ledger says that nothing is left to do for the round that a start opened.
+func (c *cutTask) recovered() bool {
+	c.t.Helper()
+	var doc struct {
+		Recovered map[string]time.Time `json:"resumed_recovered"`
+	}
+	if _, err := c.database.Setting(c.t.Context(), "assistant.task_turns", &doc); err != nil {
+		c.t.Fatal(err)
+	}
+	return !doc.Recovered[cutTaskID].IsZero()
+}
+
 // owed is whether the ledger says that something still follows the verdict.
 func (c *cutTask) owed() bool {
 	c.t.Helper()
@@ -631,30 +643,54 @@ func TestPutBackWaitsForTheLedger(t *testing.T) {
 	c.toldAndJudgedOnce()
 }
 
-// TestNextManagerPutsTheVerdictBack: a manager heard a stale start, which took the wait for review off the task, and ended
-// before the agent was seen at rest. The next one puts the verdict back.
+// TestNextManagerPutsTheVerdictBack: a manager heard a stale start, which took the wait for review and the check off the
+// task, and ended before the agent was at rest for long enough. The next one puts the verdict back; also when the sweep
+// of the first one saw the agent at rest meanwhile, and left the verdict to the turn's end.
 func TestNextManagerPutsTheVerdictBack(t *testing.T) {
 	fastSupervision(t)
-	for _, verdict := range []struct{ name, kind, state string }{{"done", "review", "pending_review"}, {"not_done", "idle", ""}} {
-		t.Run(verdict.name, func(t *testing.T) {
-			c := newVerdictTask(t, verdict.name, verdict.kind)
+	for _, tc := range []struct {
+		name, verdict, kind, state string
+		swept                      bool
+	}{{"done", "done", "review", "pending_review", false}, {"not done", "not_done", "idle", "", false}, {"swept", "done", "review", "pending_review", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newVerdictTask(t, tc.verdict, tc.kind)
+			// stands: the task is as its verdict left it, or as a start did.
+			stands := func(s *assistant.Service, want bool) func() bool {
+				return func() bool {
+					td := readStaleTodo(t, s, cutTaskID)
+					return want == (!c.owed() && td.Check != nil && td.Supervision.ResumedAt == nil && td.Supervision.State == tc.state)
+				}
+			}
 			s, stop := c.next(nil)
-			resumed := func(s *assistant.Service) bool { return readStaleTodo(t, s, cutTaskID).Supervision.ResumedAt != nil }
 			c.works(s)
 			c.finishes(s, "done", "All tests pass.")
 			c.told()
-			if !pollUntil(5*time.Second, func() bool { return !c.owed() && c.state(s) == verdict.state }) {
+			if !pollUntil(5*time.Second, stands(s, true)) {
 				t.Fatal("what follows the verdict is not done")
 			}
+			stop()
+
+			soon := c.hub.hello.DoneDelayMS // no manager runs now
+			c.hub.hello.DoneDelayMS = time.Hour.Milliseconds()
+			s, _ = restartOnHoldingHub(t, &holdingHub{rrHub: c.hub}, c.database)
+			rr5NodeSessions(s, "box", c.rest)
 			c.works(s)
-			if verdict.name == "done" && !pollUntil(5*time.Second, func() bool { return resumed(s) }) {
+			if !pollUntil(5*time.Second, stands(s, false)) {
 				t.Fatal("the start was not heard")
 			}
-			stop()
-			c.agent(nil, proto.StatusIdle, time.Now().UTC().Add(time.Second), c.rest.Rev+1)
+			c.agent(s, proto.StatusIdle, time.Now().UTC().Add(time.Second), c.rest.Rev+1)
+			if tc.swept {
+				stop = c.run(s) // which looks at every task first
+				if pollUntil(3*time.Second, c.recovered) || stands(s, true)() {
+					t.Fatal("the sweep took the round for done with")
+				}
+				stop()
+			}
+			s.Close()
+			c.hub.hello.DoneDelayMS = soon
 			s, _ = c.next(nil)
-			if !pollUntil(20*time.Second, func() bool { return !c.owed() && !resumed(s) && c.state(s) == verdict.state }) {
-				t.Fatalf("the task is %q, resumed %v, still owed %v", c.state(s), resumed(s), c.owed())
+			if !pollUntil(20*time.Second, stands(s, true)) {
+				t.Fatalf("the task is %q, still owed %v", c.state(s), c.owed())
 			}
 			c.toldAndJudgedOnce()
 		})
