@@ -239,7 +239,6 @@ type superviseSignal struct {
 	stalledShell string              // current stall identity, recomputed at final screening only
 	Rewound      time.Time           `json:"rewound,omitzero"` // when it was told in a message a rewind took out: it is told once more, without the words (rewoundEntry)
 	Untold       bool                `json:"untold,omitzero"`  // it, or one it took the place of (over), is Rewound: no fingerprint says it was told
-	Apart        string              `json:"apart,omitempty"`  // the Agent of a rewound one, which has a slot apart from those of the task's other Agents (id)
 	hold         supervisequeue.Hold // a put-back's wait before it is taken again; the same Key raised again keeps it
 	askOnly      bool                // signalAgain asks whether raising it would add it to the outbox; it is not added
 	queuedCopy   bool                // read from the queue: marked as told when that took it, which its own check looks past
@@ -318,10 +317,6 @@ func (g superviseSignal) prConflictURL() string {
 // id names what a newer signal replaces while it waits: the task's signal of that kind (a report: of that kind of
 // report, so a progress report does not push out a question).
 func (g superviseSignal) id() string {
-	if at := g.Apart; at != "" {
-		g.Apart = ""
-		return g.id() + "@" + at
-	}
 	if g.Kind == truth.Escalated {
 		return g.Kind + "@" + g.Key
 	}
@@ -402,12 +397,11 @@ func (g superviseSignal) id() string {
 	return g.Todo + "|" + g.Kind
 }
 
-// own is the slot g would have if each Agent of its task had one.
-func (g superviseSignal) own() string { g.Apart = g.Session; return g.id() }
+// own names g among those its task's Agents may have of one kind, which share a slot.
+func (g superviseSignal) own() string { return strings.TrimSuffix(g.id()+"@"+g.Session, "@") }
 
 // sameAgent says g and cur are of one task and kind, and not of two Agents.
 func (g superviseSignal) sameAgent(cur superviseSignal) bool {
-	g.Apart, cur.Apart = "", ""
 	return g.id() == cur.id() && (g.Session == cur.Session || g.Session == "" || cur.Session == "")
 }
 
@@ -1412,8 +1406,6 @@ func (s *Service) queueSignalReplacing(old *superviseSignal, g superviseSignal) 
 		b.mu.Unlock()
 		return true
 	}
-	rewound, _ := s.waitingSignal(context.Background(), func(q superviseSignal) bool { return q.Apart != "" && q.sameAgent(g) })
-	g.Apart = cmp.Or(g.Apart, rewound.Apart) // it takes the place of its Agent's rewound one
 	var absorbedIDs []string
 	if cur, ok := b.pending[g.id()]; ok {
 		g = s.mergeAgentSendReplyPoliciesLocked(cur, g)

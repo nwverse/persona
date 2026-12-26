@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -768,19 +769,24 @@ func TestRewoundSignalsOfTwoAgents(t *testing.T) {
 }
 
 // While the computer of the Agent a signal names does not answer, nobody knows what it did, and what the other Agent does says nothing about
-// it: the signal waits, and is judged once that computer answers.
+// it: the signal is not raised, and is judged once that computer answers. When it never does, the rewind is given up like any other. When it
+// goes off after the signal was raised, the signal is told once.
 func TestARewoundSignalOfAnAgentWhoseComputerIsOff(t *testing.T) {
 	for name, c := range map[string]struct {
 		kind, report string
 		first        string // the Agent that was linked first
 		moved        bool   // the Agent worked while nobody could see it
+		away         string // when its computer goes off, if it does not come back
 		want         int
 	}{
-		"it was cut off":                      {"interrupted", "", "agent-b", false, 1},
-		"it was cut off, linked first":        {"interrupted", "", "agent-a", false, 1},
-		"it was cut off, and worked since":    {"interrupted", "", "agent-b", true, 0},
-		"it asked, and another one is told":   {"report", "question", "agent-b", false, 1},
-		"it asked, and moved after an answer": {"report", "question", "agent-b", true, 0},
+		"it was cut off":                      {"interrupted", "", "agent-b", false, "", 1},
+		"it was cut off, linked first":        {"interrupted", "", "agent-a", false, "", 1},
+		"it was cut off, and worked since":    {"interrupted", "", "agent-b", true, "", 0},
+		"it asked, and another one is told":   {"report", "question", "agent-b", false, "", 1},
+		"it asked, and moved after an answer": {"report", "question", "agent-b", true, "", 0},
+		"it was cut off, and never answers":   {"interrupted", "", "agent-b", false, "before", 0},
+		"it was cut off, and goes off later":  {"interrupted", "", "agent-b", false, "raised", 1},
+		"it asked, and goes off later":        {"report", "question", "agent-b", false, "raised", 1},
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -800,6 +806,21 @@ func TestARewoundSignalOfAnAgentWhoseComputerIsOff(t *testing.T) {
 				if w.about("todo_task", 0) != 1 {
 					t.Fatalf("told at first: %q", w.sentSince(0))
 				}
+				waiting := func() string {
+					var relay struct {
+						Pending map[string]json.RawMessage `json:"supervise_pending"`
+					}
+					_ = json.Unmarshal(w.st.rawSetting(relaySettingKey), &relay)
+					return strings.Join(slices.Collect(maps.Keys(relay.Pending)), " ")
+				}
+				if c.away == "raised" {
+					w.rewind(rewoundChat)
+					w.gather()
+					w.liveFor(1, func(*assistant.Service) {})
+					if waiting() == "" {
+						t.Fatal("not raised")
+					}
+				}
 				w.off = "laptop"
 				now := time.Now().UTC()
 				b := &w.hub.sessions[3]
@@ -807,27 +828,43 @@ func TestARewoundSignalOfAnAgentWhoseComputerIsOff(t *testing.T) {
 				if c.kind == "report" {
 					w.supervise("todo_task", func(r *db.TodoSupervisionRow) { r.FollowedUpAt = &now })
 				}
-				w.rewind(rewoundChat)
-				w.live()
-				if n := w.about("todo_task", 1); n != 0 {
-					t.Fatalf("told %d times while its computer is off: %q", n, w.sentSince(1))
+				if c.away == "raised" {
+					w.liveFor(9, func(*assistant.Service) {})
+				} else {
+					w.rewind(rewoundChat)
+					w.live()
+					if n, raised := w.about("todo_task", 1), waiting(); n != 0 || raised != "" || w.unsettled() == "" {
+						t.Fatalf("while its computer is off: told %d times, raised %q, still to settle %q", n, raised, w.unsettled())
+					}
 				}
-				w.off = "none"
+				if c.away == "before" {
+					time.Sleep(31 * 24 * time.Hour) // sleep-ok: advances only the synctest virtual clock
+					w.live()
+					if left := w.unsettled(); left != "" {
+						t.Errorf("not given up: %s", left)
+					}
+				} else if c.away == "" {
+					w.off = "none"
+				}
 				if a := &w.hub.sessions[2]; c.moved {
 					a.UpdatedAt, a.TurnError = now.Add(time.Second), ""
 				}
 				w.live()
 				w.live()
-				if n := w.about("todo_task", 1); n != c.want {
-					t.Fatalf("told %d times once its computer is back, want %d: %q", n, c.want, w.sentSince(1))
+				if raised := waiting(); raised != "" {
+					t.Errorf("still raised: %s", raised)
+				}
+				if n := strings.Count(strings.Join(w.sentSince(1), "\n"), "signal="+c.kind); n != c.want {
+					t.Fatalf("told %d times at the end, want %d: %q", n, c.want, w.sentSince(1))
 				}
 			})
 		})
 	}
 }
 
-// One Agent's signal waits to be told once more, raised or in the queue, when another Agent of the task has one of the same kind. Both are
-// told: the rewound one in short, the other one as it always is. A newer one of the same Agent still takes the place of the rewound one.
+// One Agent's signal waits to be told once more, raised or in the queue, when another Agent of the task has one of the same kind. That one is
+// told as it always is, with its words. It takes the place of the rewound one, as it takes that of any other. A newer one of the same Agent
+// does too, and is told in short when it says the same. No slot has a name that an older manager would not give it.
 func TestARewoundSignalBesideOneOfAnotherAgent(t *testing.T) {
 	const next = "what the other one says"
 	for name, c := range map[string]struct {
@@ -837,8 +874,8 @@ func TestARewoundSignalBesideOneOfAnotherAgent(t *testing.T) {
 		short  int // told in short
 		full   int // told with next
 	}{
-		"another one's, while it is raised":        {false, "agent-b", next, 1, 1},
-		"another one's, while it is queued":        {true, "agent-b", next, 1, 1},
+		"another one's, while it is raised":        {false, "agent-b", next, 0, 1},
+		"another one's, while it is queued":        {true, "agent-b", next, 0, 1},
 		"its own that says the same, while raised": {false, "agent-a", refusedText, 1, 0},
 		"its own that is news, while it is raised": {false, "agent-a", next, 0, 1},
 		"its own that says the same, while queued": {true, "agent-a", refusedText, 1, 0},
@@ -861,6 +898,9 @@ func TestARewoundSignalBesideOneOfAnotherAgent(t *testing.T) {
 				w.gather()
 				w.busy(c.queued)
 				w.liveFor(map[bool]int{false: 1, true: 9}[c.queued], func(*assistant.Service) {})
+				if !c.queued {
+					w.pending("todo_task|stalled")
+				}
 				hangs(c.from, c.words, 4*time.Hour)
 				w.liveFor(9, func(*assistant.Service) {})
 				w.busy(false)
@@ -873,6 +913,39 @@ func TestARewoundSignalBesideOneOfAnotherAgent(t *testing.T) {
 			})
 		})
 	}
+}
+
+// A manager from before all this may take over while a rewound signal waits. It knows nothing of the additional fields, tells the signal
+// once, and leaves nothing behind that the next one tells again.
+func TestAnOlderManagerTellsAWaitingRewoundSignalOnce(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w := newRewoundWorld(t, map[string]string{"todo_task": ""})
+		w.agent("todo_task", "agent-a", "overloaded")
+		g := signalOf("todo_task", "interrupted", "")
+		g["Machine"], g["Session"] = "server", "agent-a"
+		w.raise(g)
+		w.live()
+		w.rewind(rewoundChat)
+		w.gather()
+		w.liveFor(1, func(*assistant.Service) {}) // raised, and not told yet
+		relay, pending := map[string]json.RawMessage{}, map[string]map[string]any{}
+		if err := json.Unmarshal(w.st.rawSetting(relaySettingKey), &relay); err != nil || json.Unmarshal(relay["supervise_pending"], &pending) != nil || len(pending) != 1 {
+			t.Fatalf("raised: %v, %s", err, relay["supervise_pending"])
+		}
+		for _, g := range pending {
+			maps.DeleteFunc(g, func(field string, _ any) bool { return strings.ToLower(field) == field }) // the fields from before have Go's names
+			g["Detail"] = "what that manager says"
+		}
+		relay["supervise_pending"], _ = json.Marshal(pending)
+		w.st.seedSetting(relaySettingKey, relay)
+		for range 3 {
+			w.live()
+			time.Sleep(40 * time.Minute) // sleep-ok: advances only the synctest virtual clock
+		}
+		if n := strings.Count(strings.Join(w.sentSince(1), "\n"), "signal=interrupted"); n != 1 {
+			t.Fatalf("told %d times, want once: %q", n, w.sentSince(1))
+		}
+	})
 }
 
 // busy has the supervising conversation in a turn, so that what it is told waits in its queue.

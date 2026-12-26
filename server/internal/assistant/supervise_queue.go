@@ -41,21 +41,6 @@ func (b *relayBook) queuedSupervision() iter.Seq2[queuedMsg, []superviseSignal] 
 	}
 }
 
-// waitingSignal is a signal that waits, raised or queued, and is as is says; the zero one when none is. known: the outbox could be read.
-func (s *Service) waitingSignal(ctx context.Context, is func(superviseSignal) bool) (g superviseSignal, known bool) {
-	s.relays.mu.Lock()
-	defer s.relays.mu.Unlock()
-	known = s.relayLocked(ctx)
-	all := slices.Collect(maps.Values(s.relays.st.SupervisePending))
-	for _, signals := range s.relays.queuedSupervision() {
-		all = append(all, signals...)
-	}
-	if i := slices.IndexFunc(all, is); i >= 0 {
-		g = all[i]
-	}
-	return g, known
-}
-
 // Outside directions never appear in a session listing to drain a digest queued by an older manager.
 func (s *Service) recoverOutsideDirectionDigests(ctx context.Context) {
 	here := s.settings(ctx)
@@ -774,7 +759,7 @@ func (s *Service) noteToldSignals(ctx context.Context, to string, msg relayMsg, 
 	told := map[string]json.RawMessage{}
 	for _, g := range signals {
 		g.Detail, g.Ask, g.DriftCheck, g.ExternalSource, g.BreakerNote, g.TaskResultID = "", "", "", "", "", ""
-		g.Evidence, g.Cards, g.Decision, g.Breaker, g.Deliveries, g.Rewound, g.Untold, g.Apart = nil, nil, nil, nil, nil, time.Time{}, false, ""
+		g.Evidence, g.Cards, g.Decision, g.Breaker, g.Deliveries, g.Rewound, g.Untold = nil, nil, nil, nil, nil, time.Time{}, false
 		if in := g.Inbox; in != nil {
 			g.Inbox = &prompts.SuperviseInbox{Item: in.Item, URL: in.URL, ToAgent: in.ToAgent, AfterAcceptance: in.AfterAcceptance, PRs: in.PRs}
 		}
@@ -784,20 +769,37 @@ func (s *Service) noteToldSignals(ctx context.Context, to string, msg relayMsg, 
 }
 
 // raiseRewound raises signal raw again: a rewind took out the message that told it. While one of its task and kind waits anywhere, it
-// says false and is asked again: by then that one was told, or was held back as told before. digestMu is held.
+// says false and is asked again: by then that one was told, or was held back as told before. So it does while the computer of the Agent
+// it names does not answer, as nobody knows then whether it still stands. digestMu is held.
 func (s *Service) raiseRewound(ctx context.Context, _ string, raw json.RawMessage, told time.Time) bool {
 	var g superviseSignal
 	err := json.Unmarshal(raw, &g)
 	g.Rewound, g.Untold = told, true
-	if g.Kind != sigReview && !strings.Contains(g.id(), g.Session) { // a review is the task's, whichever Agent it came of
-		g.Apart = g.Session
-	}
 	if _, valid := s.agentSendReplyStillValid(g, false); err != nil || !valid || !s.supervisionAllowed(ctx, g) {
 		return true
 	}
+	if t, _ := s.todoNow(g.Todo); s.agentAway(ctx, t, g) {
+		return false
+	}
 	s.restoreSupervisePending(ctx)
-	waits, known := s.waitingSignal(ctx, func(q superviseSignal) bool { return q.id() == g.id() || q.sameAgent(g) })
-	return known && waits.Kind == "" && s.signalReplacing(nil, g)
+	r := &s.relays
+	r.mu.Lock()
+	loaded := s.relayLocked(ctx)
+	_, waits := r.st.SupervisePending[g.id()]
+	for _, signals := range r.queuedSupervision() {
+		waits = waits || slices.ContainsFunc(signals, func(q superviseSignal) bool { return q.id() == g.id() })
+	}
+	r.mu.Unlock()
+	return loaded && !waits && s.signalReplacing(nil, g)
+}
+
+// agentAway says the Agent g names is still one of t's, and its computer does not answer.
+func (s *Service) agentAway(ctx context.Context, t Todo, g superviseSignal) bool {
+	if !slices.ContainsFunc(t.Agents, func(a TodoAgent) bool { return a.active() && a.SessionID == g.Session }) {
+		return false
+	}
+	list, _, complete, err := s.sessionsMutedWithCompleteness(ctx, g.Machine)
+	return !complete && !errors.Is(err, ErrNoDevice) && !slices.ContainsFunc(list, func(c proto.Session) bool { return c.SessionID == g.Session })
 }
 
 // rewoundEntry is a signal whose message was rewound away, while it stands: the task's title, the signal and the link.
@@ -818,11 +820,8 @@ func (s *Service) rewoundEntry(ctx context.Context, g superviseSignal, web strin
 	v := cmp.Or(t.Supervision, &Supervision{})
 	reviewed := slices.ContainsFunc(v.Reviews, func(r TaskReview) bool { return r.By == "" && r.At.After(g.Rewound) })
 	wrote := v.FollowedUpAt != nil && v.FollowedUpAt.After(g.Rewound)
-	if by.AsksAgent(reviewed, wrote) && len(t.Agents) > 1 && slices.ContainsFunc(t.Agents, func(a TodoAgent) bool { return a.active() && a.SessionID == g.Session }) &&
-		!slices.ContainsFunc(agents, func(c proto.Session) bool { return c.SessionID == g.Session }) {
-		if _, _, complete, err := s.sessionsMutedWithCompleteness(ctx, g.Machine); !complete && !errors.Is(err, ErrNoDevice) {
-			return prompts.SuperviseEntry{}, false, true // its computer does not answer: no other Agent stands in for it
-		}
+	if s.agentAway(ctx, t, g) { // it went off since this was raised: no other Agent stands in for it
+		agents, wrote = nil, wrote && len(t.Agents) == 1
 	}
 	if by.Settled(reviewed, wrote, agents, s.canonical(g.Machine), g.Session, g.Rewound) {
 		return prompts.SuperviseEntry{}, false, false

@@ -39,7 +39,6 @@ type superviseFingerprint struct {
 }
 
 func digestFingerprint(e prompts.SuperviseEntry, g superviseSignal) (string, string) {
-	g.Apart = "" // the slot it waits in says nothing about what is told
 	if j := g.BgJob; j != nil {
 		key, _ := json.Marshal([]string{"bgjob", string(j.JobID), g.Kind, g.To})
 		payload, _ := json.Marshal([]any{g.Key, j.IncidentSeq, j.Reminder})

@@ -56,11 +56,6 @@ func TurnsOnly(agents []proto.Session, compacting func(c *proto.Compaction, stat
 	return agents
 }
 
-// AsksAgent says that whether the signal was dealt with depends on what the Agent it names did since: nothing else about its task tells.
-func (by Settlement) AsksAgent(reviewed, wrote bool) bool {
-	return by.followUp && !reviewed && (by.work || wrote)
-}
-
 // Settled says a signal told at told was dealt with since. reviewed: its supervisor reviewed the task since; wrote: or wrote to one of its
 // Agents. agents: the task's, as they are now. While the one the signal names (session on machine) is among them, what another one does
 // says nothing about it, and what was written may have gone to another one unless it moved since. A signal that names none was raised when
