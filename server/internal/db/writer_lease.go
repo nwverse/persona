@@ -401,6 +401,11 @@ func (d *DB) extendManagerWriterLease(ctx context.Context, l *ManagerWriterLease
 		// Probation transitions monotonically true -> false; an in-flight Renew must never flip it back to true.
 		next.Probation = cur.Probation && probation
 		if d.writerLease.CompareAndSwap(cur, &next) {
+			if !next.Probation {
+				if ch := d.writerRenewed.Swap(nil); ch != nil {
+					close(*ch)
+				}
+			}
 			break
 		}
 	}

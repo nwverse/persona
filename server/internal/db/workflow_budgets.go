@@ -395,12 +395,51 @@ func (d *DB) LoadSpendCapWindow(ctx context.Context, window string, periodStart 
 	return u, updatedAt.UTC(), true, nil
 }
 
+// SpendCapWriter subscribes before reading the binding so a renewal racing a failed write
+// cannot be missed. A notification is only a hint. The write still checks the epoch in Postgres.
+func (d *DB) SpendCapWriter() (int64, time.Time, <-chan struct{}) {
+	ch := d.writerRenewed.Load()
+	for ch == nil {
+		next := make(chan struct{})
+		if d.writerRenewed.CompareAndSwap(nil, &next) {
+			ch = &next
+		} else {
+			ch = d.writerRenewed.Load()
+		}
+	}
+	l := d.writerLease.Load()
+	if l == nil {
+		return 0, time.Time{}, *ch
+	}
+	if l.Probation {
+		return l.Epoch, time.Time{}, *ch
+	}
+	return l.Epoch, l.ExpiresAt, *ch
+}
+
 func (d *DB) UpsertSpendCapWindow(ctx context.Context, u assistantwire.SpendingCapWindowUsage) error {
+	return d.upsertSpendCapWindow(ctx, u, d.writerLease.Load())
+}
+
+// UpsertSpendCapWindowAtEpoch pins both windows to the original writer even if the
+// store changes its binding while waiting for a connection.
+func (d *DB) UpsertSpendCapWindowAtEpoch(ctx context.Context, u assistantwire.SpendingCapWindowUsage, epoch int64) error {
+	l := d.writerLease.Load()
+	if l == nil || l.Epoch != epoch {
+		return ErrWriterLeaseLost
+	}
+	return d.upsertSpendCapWindow(ctx, u, l)
+}
+
+func (d *DB) upsertSpendCapWindow(ctx context.Context, u assistantwire.SpendingCapWindowUsage, lease *ManagerWriterLease) error {
 	var notifiedAt time.Time
 	if u.OwnerNotifiedAt != nil {
 		notifiedAt = u.OwnerNotifiedAt.UTC()
 	}
-	return d.budgetTx(ctx, func(tx pgx.Tx) error {
+	return d.Transaction(ctx, func(tx pgx.Tx) error {
+		if err := d.checkWriterLeaseTx(ctx, tx, lease); err != nil {
+			return err
+		}
 		_, err := tx.Exec(ctx, `INSERT INTO spendcap_windows (window_kind,period_start,resets_at,calls,model_calls,agent_runs,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,total_tokens,cost_microusd,breached,breach_metric,owner_notified,owner_notified_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,clock_timestamp()) ON CONFLICT (window_kind,period_start) DO UPDATE SET resets_at=EXCLUDED.resets_at,calls=EXCLUDED.calls,model_calls=EXCLUDED.model_calls,agent_runs=EXCLUDED.agent_runs,input_tokens=EXCLUDED.input_tokens,output_tokens=EXCLUDED.output_tokens,cache_read_tokens=EXCLUDED.cache_read_tokens,cache_write_tokens=EXCLUDED.cache_write_tokens,total_tokens=EXCLUDED.total_tokens,cost_microusd=EXCLUDED.cost_microusd,breached=EXCLUDED.breached,breach_metric=EXCLUDED.breach_metric,owner_notified=EXCLUDED.owner_notified,owner_notified_at=EXCLUDED.owner_notified_at,updated_at=clock_timestamp()`,
 			u.Window, u.PeriodStart.UTC(), u.ResetsAt.UTC(), max(u.Calls, 0), max(u.ModelCalls, 0), max(u.AgentRuns, 0), max(u.InputTokens, 0), max(u.OutputTokens, 0), max(u.CacheReadTokens, 0), max(u.CacheWriteTokens, 0), max(u.TotalTokens, 0), usdMicro(u.EstimatedCostUSD), u.Breached, u.BreachMetric, u.OwnerNotified, nullUTC(notifiedAt))
 		return err
