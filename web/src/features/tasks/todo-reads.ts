@@ -288,6 +288,8 @@ export function todoWithDetail(row: Todo | undefined, detail: Snapshot<Todo | nu
   return {
     ...row,
     manager: row.manager ?? full.manager,
+    // The list row (TaskSummary) carries no agents; the detail does. Keep them while the detail reloads or is older.
+    agents: row.agents ?? full.agents,
     notes: full.notes,
     brief: full.brief ?? row.brief,
     lineage: full.lineage ?? row.lineage,

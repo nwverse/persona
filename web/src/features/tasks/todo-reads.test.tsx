@@ -22,6 +22,7 @@ import { resetManagerChoice } from "../../lib/manager-choice";
 import { getState, refreshTodos, reset, todosPushed } from "../../lib/store";
 import { HandoverDialog } from "./HandoverDialog";
 import { todoWithDetail, useTodoDetail, useTodoSearchNotes } from "./todo-reads";
+import { taskSummaryToTodo } from "../../lib/todo-domain-wire";
 import { checklist, reportText } from "../../lib/supervision-more";
 import { todoReadsChanged } from "../../lib/todo-read-changes";
 
@@ -519,3 +520,19 @@ describe("a card's detail (#39368)", () => {
   });
 });
 
+
+// The real wire: a GET /tasks row is a TaskSummary (no agents); GET /tasks/{id} always carries agents. The task
+// panel's chat target comes from todo.agents, so it must survive a detail reload, a newer list row and a failed
+// detail refresh.
+it("keeps the detail's agents while the detail reloads, the list row is newer, or the refresh fails", () => {
+  const agent = { machine_id: "release-computer", session_id: "agent-1", title: "Release agent", linked_at: at };
+  const listRow = taskSummaryToTodo({
+    id: "task-1", manager: "release-manager", title: "Check the release", phase: "working", created_at: at, updated_at: at,
+  } as Parameters<typeof taskSummaryToTodo>[0]);
+  const detailTodo: Todo = { ...full, agents: [agent] };
+  expect(listRow.agents).toBeUndefined();
+  expect(todoWithDetail(listRow, { loading: false, error: null, data: detailTodo }).agents).toEqual([agent]);
+  expect(todoWithDetail(listRow, { loading: true, error: null, data: detailTodo }).agents).toEqual([agent]);
+  expect(todoWithDetail({ ...listRow, updated_at: "2026-12-01T08:00:03Z" }, { loading: true, error: null, data: detailTodo }).agents).toEqual([agent]);
+  expect(todoWithDetail({ ...listRow, updated_at: "2026-12-01T08:00:03Z" }, { loading: false, error: new Error("x"), data: detailTodo }).agents).toEqual([agent]);
+});
