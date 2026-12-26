@@ -2,4 +2,4 @@
 // for fastsend without adding test lines or fixtures to the hub root package.
 //
 //persona:layer testkit
-package integration_test
+package integration
