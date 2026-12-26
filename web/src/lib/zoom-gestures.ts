@@ -33,29 +33,36 @@ export function listenZoomGestures(el: HTMLElement, { pan, zoom }: ZoomGestures)
       dy = (sideways ? 0 : e.deltaY) * unit;
     if (pan(-dx, -dy) !== false) e.preventDefault();
   };
-  // Two fingers on an iPad's screen send these too, beside the pointer events that already zoom there. One finger does
-  // not, and its end may never come here: a swipe to the next picture takes away what it touched.
-  let touching = false,
+  // Two fingers on an iPhone's or iPad's screen send these too, beside the pointer events that already zoom there: the
+  // start while the first finger is down, before the second one's touchstart. One finger's end may never come here (a swipe
+  // to the next picture takes away what it touched), so one alone does not keep a trackpad from zooming.
+  let fingers = 0,
     scale = 1;
   const touch = (e: TouchEvent) => {
-    touching = e.touches.length > 1;
+    fingers = e.touches.length;
   };
-  const pinch = (e: Event) => {
-    if (touching) return;
-    e.preventDefault();
+  const start = (e: Event) => {
+    scale = 1;
+    if (!fingers) e.preventDefault();
+  };
+  const change = (e: Event) => {
     const now = (e as PinchEvent).scale;
-    if (e.type === "gesturechange" && now > 0) zoom(now / scale, e as PinchEvent);
-    scale = e.type === "gesturechange" && now > 0 ? now : 1;
+    if (fingers > 1) return;
+    e.preventDefault();
+    if (!(now > 0)) return;
+    zoom(now / scale, e as PinchEvent);
+    scale = now;
   };
   el.addEventListener("wheel", wheel, { passive: false });
   for (const type of TOUCH) el.addEventListener(type, touch, { passive: true });
-  for (const type of PINCH) el.addEventListener(type, pinch);
+  el.addEventListener("gesturestart", start);
+  el.addEventListener("gesturechange", change);
   return () => {
     el.removeEventListener("wheel", wheel);
     for (const type of TOUCH) el.removeEventListener(type, touch);
-    for (const type of PINCH) el.removeEventListener(type, pinch);
+    el.removeEventListener("gesturestart", start);
+    el.removeEventListener("gesturechange", change);
   };
 }
 
 const TOUCH = ["touchstart", "touchend", "touchcancel"] as const;
-const PINCH = ["gesturestart", "gesturechange"] as const;

@@ -76,9 +76,11 @@ describe("a pinch", () => {
   });
 
   it("leaves two fingers on a touch screen to the viewer's pointer events", () => {
-    touch("touchstart", 2);
+    // iOS starts the gesture as the second finger lands, before that finger's touchstart
+    touch("touchstart", 1);
     expect(pinch("gesturestart", 1).defaultPrevented).toBe(false);
-    pinch("gesturechange", 2);
+    touch("touchstart", 2);
+    expect(pinch("gesturechange", 2).defaultPrevented).toBe(false);
     expect(zoom).not.toHaveBeenCalled();
     touch("touchend", 0);
     // a trackpad again, also after one finger whose end was never heard

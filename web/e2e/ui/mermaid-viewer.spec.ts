@@ -103,8 +103,10 @@ for (const [steps, height] of [[24, 900], [60, 420]] as const) {
     await reopen();
     await page.mouse.move(at.x, at.y);
     await page.mouse.down();
+    const resting = (await drawing.boundingBox())!.y;
     await page.mouse.move(at.x, at.y - 40, { steps: 4 });
     await page.mouse.up();
+    expect((await drawing.boundingBox())!.y, "it follows the mouse").toBeCloseTo(resting - 40, 0);
     expect(await zoom(), "a drag keeps the size").toBeCloseTo(opened, 3);
     await inWindow("a drag up");
     await page.mouse.down();
