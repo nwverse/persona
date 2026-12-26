@@ -81,3 +81,35 @@ func TestTodoWindowConcurrentReopen(t *testing.T) {
 		t.Fatal("missed lookup", err)
 	}
 }
+
+func (s *inventoryStub) ColdTodoCount(_ context.Context, excluded []string) (int, error) {
+	if excluded == nil {
+		return 0, errors.New("nil exclusion set")
+	}
+	return 2 - len(excluded), nil
+}
+
+func TestTodoWindowCountDuringPageIn(t *testing.T) {
+	st := &inventoryStub{}
+	var w Window[int]
+	var mu sync.RWMutex
+	var gen atomic.Uint64
+	hot := map[string]*int{}
+	w.Bind(st, &mu, &gen, hot, func(context.Context, []string, bool) (map[string]*int, error) {
+		return map[string]*int{"past": new(int)}, nil
+	}, func(rows map[string]*int) bool { hot["past"] = rows["past"]; gen.Add(1); return true })
+	for round := range 2 {
+		mu.RLock()
+		live, missing := len(hot), w.ColdCountLocked()
+		mu.RUnlock()
+		if round == 0 {
+			if err := w.Ensure(t.Context(), "past"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		n, err := missing(t.Context())
+		if err != nil || live+n != 2 {
+			t.Fatalf("live %d missing %d error %v", live, n, err)
+		}
+	}
+}

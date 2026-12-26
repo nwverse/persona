@@ -240,10 +240,6 @@ func (s *Service) countTodosLight(ctx context.Context) error {
 		return err
 	}
 	defer s.todos.window.Pin()()
-	absent, err := s.todos.window.Count(ctx)
-	if err != nil {
-		return err
-	}
 	cfg, _ := s.settingsLastGood(ctx)
 	now, loc := s.todoViewNow(), zoneOf(cfg.Timezone)
 	lister, _ := s.store().(traytell.CanonicalLifecycleLister)
@@ -263,6 +259,7 @@ func (s *Service) countTodosLight(ctx context.Context) error {
 		return err
 	}
 	s.todos.mu.RLock()
+	countMissing := s.todos.window.ColdCountLocked()
 	liveIDs, coldDone := traytell.SelectLiveIDs(len(s.todos.todos), now, func(yield func(string, bool, *time.Time, string, bool, string, []string)) {
 		for _, t := range s.todos.todos {
 			if t != nil {
@@ -277,6 +274,10 @@ func (s *Service) countTodosLight(ctx context.Context) error {
 		}
 	}
 	s.todos.mu.RUnlock()
+	absent, err := countMissing(ctx)
+	if err != nil {
+		return err
+	}
 	list, err = s.hydrateTodoReadRows(ctx, list, false, true, false, liveIDs, loc)
 	if err != nil {
 		return err

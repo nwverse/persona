@@ -100,9 +100,7 @@ func (w *Window[T]) Ensure(ctx context.Context, id string) error {
 	return errInventoryChanged
 }
 
-func (s *windowState[T]) resident() []string {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+func (s *windowState[T]) residentLocked() []string {
 	ids := make([]string, 0, len(s.hot))
 	for id := range s.hot {
 		ids = append(ids, id)
@@ -110,11 +108,16 @@ func (s *windowState[T]) resident() []string {
 	return ids
 }
 
-func (w *Window[T]) Count(ctx context.Context) (int, error) {
-	if s := w.state.Load(); s != nil {
-		return s.store.ColdTodoCount(ctx, s.resident())
+// ColdCountLocked captures the exclusion set alongside the live tally.
+// Run the returned query after releasing the lock. A concurrent page-in
+// changes residency but does not advance the durable write counter.
+func (w *Window[T]) ColdCountLocked() func(context.Context) (int, error) {
+	s := w.state.Load()
+	if s == nil {
+		return func(context.Context) (int, error) { return 0, nil }
 	}
-	return 0, nil
+	ids := s.residentLocked()
+	return func(ctx context.Context) (int, error) { return s.store.ColdTodoCount(ctx, ids) }
 }
 
 // Missing returns request-local rows. The caller merges resident rows last.
@@ -143,7 +146,9 @@ func (w *Window[T]) Missing(ctx context.Context, selected map[string]bool) (map[
 		}
 		return out, nil
 	}
-	resident := s.resident()
+	s.mu.RLock()
+	resident := s.residentLocked()
+	s.mu.RUnlock()
 	after := ""
 	for {
 		ids, err := s.store.TodoHistoryPage(ctx, after, resident, windowBatch)
