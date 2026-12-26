@@ -2019,8 +2019,8 @@ to decode each (`pagePlan`, `pageHeight`, as iOS `ExportPages`). **Single image*
 reduces resolution only when needed to fit those same limits (`singleImageScale`, #42118).
 
 **Download PNG** shows **Preparing…** while the browser draws the picture. The dialog requests the download as soon
-as the PNG is ready. If no file appears, press Download again to reuse the PNG or open the image from the dialog and
-save it directly. Each page has its own link. Editing the picture or closing the dialog retires those local links and
+as the PNG is ready. If no file appears, press Download again to reuse the PNG or right-click or press and hold
+a thumbnail to save that page at full resolution. Editing the picture or closing the dialog releases those images and
 cancels pending downloads. If a rendering step stalls for 30 seconds, the dialog keeps the preview and allows a retry.
 
 The dialog is a chunk of its own, loaded on the first press of Export

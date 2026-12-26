@@ -684,23 +684,23 @@ describe("Share-Image Studio UI (#26357)", () => {
     expect(button.disabled).toBe(true);
     await flushStudio(() => !button.disabled);
 
-    const link = document.querySelector<HTMLAnchorElement>('.share-panel-foot [role="status"] a')!;
-    expect(link.textContent).toBe("Open image to save");
-    expect(link.target).toBe("_blank");
-    expect(link.href).toMatch(/^blob:/);
-    expect(requests).toEqual([["Persona-share.png", link.href]]);
+    const thumbnail = document.querySelector<HTMLImageElement>('.share-panel-foot [role="status"] img')!;
+    expect(thumbnail.alt).toBe("Persona-share.png");
+    expect(thumbnail.closest("[role=status]")?.textContent).toContain("PNG ready");
+    expect(thumbnail.src).toMatch(/^blob:/);
+    expect(requests).toEqual([["Persona-share.png", thumbnail.src]]);
     expect(toBlobMock.mock.calls[0][1].pixelRatio).toBe(0.8);
-    expect(URL.revokeObjectURL).not.toHaveBeenCalledWith(link.href);
+    expect(URL.revokeObjectURL).not.toHaveBeenCalledWith(thumbnail.src);
     act(() => button.click());
     expect(requests[1]).toEqual(requests[0]);
     expect(toBlobMock).toHaveBeenCalledTimes(1);
 
     act(() => document.querySelector<HTMLButtonElement>('[data-mode="mask-solid"]')!.click());
-    expect(link.isConnected).toBe(false);
-    expect(URL.revokeObjectURL).toHaveBeenCalledWith(link.href);
+    expect(thumbnail.isConnected).toBe(false);
+    expect(URL.revokeObjectURL).toHaveBeenCalledWith(thumbnail.src);
   });
 
-  it("offers each auto-split PNG separately and revokes every link on close", async () => {
+  it("offers each auto-split PNG separately and revokes every thumbnail on close", async () => {
     vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockImplementation(function (this: HTMLElement) {
       return this.hasAttribute("data-export-block") ? 3_000 : 96;
     });
@@ -713,11 +713,11 @@ describe("Share-Image Studio UI (#26357)", () => {
     const button = document.querySelector<HTMLButtonElement>('[data-testid="export-download"]')!;
     act(() => button.click());
     await flushStudio(() => !button.disabled);
-    const links = Array.from(document.querySelectorAll<HTMLAnchorElement>(".share-panel-foot a"));
+    const thumbnails = Array.from(document.querySelectorAll<HTMLImageElement>(".share-panel-foot img"));
     expect(requests).toEqual(["Persona-1.png", "Persona-2.png"]);
-    expect(links.map((link) => link.textContent)).toEqual(["Open page 1", "Open page 2"]);
+    expect(thumbnails.map((thumbnail) => thumbnail.alt)).toEqual(requests);
     act(() => root.render(<ExportImage open={false} source={defaultSource} onClose={() => {}} />));
-    for (const link of links) expect(URL.revokeObjectURL).toHaveBeenCalledWith(link.href);
+    for (const thumbnail of thumbnails) expect(URL.revokeObjectURL).toHaveBeenCalledWith(thumbnail.src);
   });
 
   it("drops a pending download when the preview is edited, even if the old PNG arrives later", async () => {
@@ -734,7 +734,7 @@ describe("Share-Image Studio UI (#26357)", () => {
     expect(document.querySelector("[data-export-capturing]")).toBeNull();
     await act(async () => finish(new Blob(["old"], { type: "image/png" })));
     expect(click).not.toHaveBeenCalled();
-    expect(document.querySelector(".share-panel-foot a, .share-panel-foot [role=alert]")).toBeNull();
+    expect(document.querySelector(".share-panel-foot img, .share-panel-foot [role=alert]")).toBeNull();
   });
 
   it("explains a stalled render, clears its capture host and lets the reader retry", async () => {
@@ -762,9 +762,9 @@ describe("Share-Image Studio UI (#26357)", () => {
     await flushStudio(() => !button.disabled);
     expect(click).toHaveBeenCalledTimes(1);
     expect(document.querySelector(".share-panel-foot [role=alert]")).toBeNull();
-    const link = document.querySelector<HTMLAnchorElement>(".share-panel-foot a")!;
+    const thumbnail = document.querySelector<HTMLImageElement>(".share-panel-foot img")!;
     act(() => root.render(null));
-    expect(URL.revokeObjectURL).toHaveBeenCalledWith(link.href);
+    expect(URL.revokeObjectURL).toHaveBeenCalledWith(thumbnail.src);
   });
 
   it("captures PNG blobs via html-to-image on Copy image and Download PNG and strips interactive controls via keep()", async () => {

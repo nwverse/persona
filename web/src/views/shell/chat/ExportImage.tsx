@@ -2160,19 +2160,19 @@ export function ExportImage({ open = true, source, onClose }: ExportImageProps) 
                   </p>
                 )}
                 {Array.isArray(download) && (
-                  <div role="status" className="flex max-h-24 flex-wrap items-center justify-center gap-x-2 overflow-y-auto text-submeta text-ink-2">
+                  <div role="status" className={cx("flex gap-2 text-submeta text-ink-2", download.length === 1 ? "items-center" : "flex-col")}>
+                    <div className="flex shrink-0 gap-2 overflow-x-auto">
+                      {download.map((url, i) => (
+                        <img
+                          key={url}
+                          className="h-14 w-12 shrink-0 rounded-control border border-line object-cover object-top"
+                          src={url}
+                          alt={pngName(i, download.length)}
+                          loading="lazy"
+                        />
+                      ))}
+                    </div>
                     <span>{t("chat-exportimage.png_ready")}</span>
-                    {download.map((url, i) => (
-                      <a
-                        key={url}
-                        className="inline-flex min-h-11 min-w-11 items-center justify-center font-medium text-accent-ink underline"
-                        href={url}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                      >
-                        {download.length === 1 ? t("chat-exportimage.open_png") : t("chat-exportimage.open_page", { page: i + 1 })}
-                      </a>
-                    ))}
                   </div>
                 )}
                 <div className="share-foot-primary-row">
@@ -2362,18 +2362,22 @@ export function keep(node: HTMLElement): boolean {
   return !(node instanceof HTMLButtonElement && node.closest("pre, [data-code-bar], [data-mermaid]"));
 }
 
-// A scripted download can be declined without an exception. Keep each PNG available
-// to open directly even when the browser refuses the automatic request.
+function pngName(index: number, count: number): string {
+  return count > 1 ? `Persona-${index + 1}.png` : "Persona-share.png";
+}
+
+// A scripted download can be declined without an exception. The thumbnails use the
+// actual PNGs so people can still save them with the browser's own image menu.
 function requestPngDownloads(urls: readonly string[]) {
   urls.forEach((url, i) => {
     const a = document.createElement("a");
     a.href = url;
-    a.download = urls.length > 1 ? `Persona-${i + 1}.png` : "Persona-share.png";
+    a.download = pngName(i, urls.length);
     document.body.appendChild(a);
     try {
       a.click();
     } catch {
-      // The link in the dialog still works without an automatic download.
+      // The image remains available in the dialog.
     } finally {
       a.remove();
     }

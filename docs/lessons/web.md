@@ -3,10 +3,10 @@
 ## A browser download can be declined silently (#42118)
 
 - In Share as Image the same click on a download link returned normally both when the browser wrote a PNG and when it
-  declined the file. Report that the image is ready. Keep the link until the preview changes so a second click can
+  declined the file. Report that the image is ready. Keep the PNG until the preview changes so a second click can
   use the finished image immediately, even when rendering outlasted the first gesture.
-- Test with downloads denied as well as allowed. Open the result and check its dimensions, then change a mask and
-  check that the old link is gone. A mock that checks only that the renderer ran misses both failures.
+- Test with downloads denied as well as allowed. Decode the thumbnail and check its dimensions, then change a mask and
+  check that the old URL is gone. A mock that checks only that the renderer ran misses both failures.
 
 ## A task's plan says how it started, not what it does now (#40216)
 
