@@ -344,12 +344,13 @@ func TestFinishModelManagedCodexDefaultFallback(t *testing.T) {
 			StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "openai-official", Agent: "codex", BaseURL: "https://api.openai.com/v1"}},
 			StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "codex-pinned", Agent: "codex", BaseURL: "https://relay.example.com/v1", Model: "vendor/pinned"}},
 			StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "codex-arg-model", Agent: "codex", BaseURL: "https://relay.example.com/v1", Args: []string{"-m", "vendor/arg-model"}}},
+			StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "codex-arg-c-eq-model", Agent: "codex", BaseURL: "https://relay.example.com/v1", Args: []string{"-c=model=vendor/arg-model"}}},
 			StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "codex-arg-provider", Agent: "codex", BaseURL: "https://relay.example.com/v1", Args: []string{"-c", "model_provider=mine"}}},
 			StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "codex-local", Agent: "codex", Local: true, BaseURL: "https://relay.example.com/v1"}},
 			StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "claude-relay", Agent: "claude", BaseURL: "https://relay.example.com/v1"}},
 		)
 
-		for _, name := range []string{"openai-official", "codex-pinned", "codex-arg-model", "codex-arg-provider", "codex-local", "claude-relay"} {
+		for _, name := range []string{"openai-official", "codex-pinned", "codex-arg-model", "codex-arg-c-eq-model", "codex-arg-provider", "codex-local", "claude-relay"} {
 			params := map[string]any{"machine_id": "server"}
 			if err := c.FinishModel(ctx, "assistant", params, assistantwire.ModelBinding{
 				Provider: "launcher." + name,
@@ -357,6 +358,78 @@ func TestFinishModelManagedCodexDefaultFallback(t *testing.T) {
 				t.Fatalf("FinishModel(%s): %v", name, err)
 			}
 			if got, _ := params["model"].(string); got != "" {
+				t.Fatalf("FinishModel(%s) params[model] = %q, want empty", name, got)
+			}
+		}
+	})
+
+	t.Run("OPENAI_BASE_URL in sealed env matches node parity", func(t *testing.T) {
+		c := newComponent(t)
+		ctx := context.Background()
+		customEnv, err := c.SealKey("OPENAI_BASE_URL=https://relay.example.com/v1")
+		if err != nil {
+			t.Fatalf("SealKey custom: %v", err)
+		}
+		officialEnv, err := c.SealKey("OPENAI_BASE_URL=https://api.openai.com/v1")
+		if err != nil {
+			t.Fatalf("SealKey official: %v", err)
+		}
+		clearedEnv, err := c.SealKey("OPENAI_BASE_URL=")
+		if err != nil {
+			t.Fatalf("SealKey cleared: %v", err)
+		}
+		putLaunchers(t, c,
+			StoredLauncher{
+				ManagedLauncher: proto.ManagedLauncher{
+					Name:   "env-custom-with-models",
+					Agent:  "codex",
+					Models: []proto.ProviderModel{{ID: "vendor/env-chat-model"}},
+				},
+				EnvSealed: customEnv,
+			},
+			StoredLauncher{
+				ManagedLauncher: proto.ManagedLauncher{
+					Name:  "env-custom-empty",
+					Agent: "codex",
+				},
+				EnvSealed: customEnv,
+			},
+			StoredLauncher{
+				ManagedLauncher: proto.ManagedLauncher{
+					Name:    "env-official-override",
+					Agent:   "codex",
+					BaseURL: "https://relay.example.com/v1",
+				},
+				EnvSealed: officialEnv,
+			},
+			StoredLauncher{
+				ManagedLauncher: proto.ManagedLauncher{
+					Name:    "env-cleared-override",
+					Agent:   "codex",
+					BaseURL: "https://relay.example.com/v1",
+				},
+				EnvSealed: clearedEnv,
+			},
+		)
+
+		params := map[string]any{"machine_id": "server"}
+		if err := c.FinishModel(ctx, "assistant", params, assistantwire.ModelBinding{Provider: "launcher.env-custom-with-models"}); err != nil {
+			t.Fatalf("FinishModel(env-custom-with-models): %v", err)
+		}
+		if got, _ := params["model"].(string); got != "vendor/env-chat-model" {
+			t.Fatalf("params[model] = %q, want vendor/env-chat-model", got)
+		}
+
+		if err := c.FinishModel(i18n.With(ctx, i18n.En), "assistant", map[string]any{"machine_id": "server"}, assistantwire.ModelBinding{Provider: "launcher.env-custom-empty"}); err == nil {
+			t.Fatal("FinishModel(env-custom-empty): expected error, got nil")
+		}
+
+		for _, name := range []string{"env-official-override", "env-cleared-override"} {
+			p := map[string]any{"machine_id": "server"}
+			if err := c.FinishModel(ctx, "assistant", p, assistantwire.ModelBinding{Provider: "launcher." + name}); err != nil {
+				t.Fatalf("FinishModel(%s): %v", name, err)
+			}
+			if got, _ := p["model"].(string); got != "" {
 				t.Fatalf("FinishModel(%s) params[model] = %q, want empty", name, got)
 			}
 		}

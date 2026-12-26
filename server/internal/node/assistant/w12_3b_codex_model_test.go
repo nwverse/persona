@@ -225,6 +225,58 @@ func TestResolveCodexStartModel(t *testing.T) {
 			}
 		})
 
+		t.Run("later page RPC failure or sub-timeout preserves page-1 candidate", func(t *testing.T) {
+			for _, tc := range []struct {
+				name        string
+				page2       func(callCtx context.Context) error
+				timeout     time.Duration
+			}{
+				{
+					name:    "page 2 RPC error",
+					timeout: time.Second,
+					page2:   func(context.Context) error { return rpc.ErrClosed },
+				},
+				{
+					name:    "page 2 sub-timeout",
+					timeout: 30 * time.Millisecond,
+					page2: func(callCtx context.Context) error {
+						<-callCtx.Done()
+						return callCtx.Err()
+					},
+				},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					calls := 0
+					got, err := pickLiveCodexCatalogModel(context.Background(), func(callCtx context.Context, _ string, _ any, result any) error {
+						calls++
+						if calls == 1 {
+							return json.Unmarshal([]byte(`{"data":[{"model":"vendor/page-one-chat"}],"nextCursor":"p2"}`), result)
+						}
+						return tc.page2(callCtx)
+					}, tc.timeout)
+					if err != nil || got != "vendor/page-one-chat" {
+						t.Fatalf("got = %q, err = %v; want vendor/page-one-chat, nil", got, err)
+					}
+				})
+			}
+		})
+
+		t.Run("parent cancellation on page 2 propagates error instead of keeping page-1 candidate", func(t *testing.T) {
+			parentCtx, cancel := context.WithCancel(context.Background())
+			calls := 0
+			got, err := pickLiveCodexCatalogModel(parentCtx, func(_ context.Context, _ string, _ any, result any) error {
+				calls++
+				if calls == 1 {
+					return json.Unmarshal([]byte(`{"data":[{"model":"vendor/page-one-chat"}],"nextCursor":"p2"}`), result)
+				}
+				cancel()
+				return errors.New("broken pipe")
+			}, time.Second)
+			if got != "" || err == nil || !errors.Is(parentCtx.Err(), context.Canceled) {
+				t.Fatalf("got = %q, err = %v (parentErr=%v); want empty and error", got, err, parentCtx.Err())
+			}
+		})
+
 		t.Run("parent context cancellation propagates instead of returning catalog fallback or refusal", func(t *testing.T) {
 			canceledCtx, cancel := context.WithCancel(context.Background())
 			cancel()
@@ -381,6 +433,7 @@ func TestResolveCodexStartModel(t *testing.T) {
 			{name: "official openai gateway", provider: proto.ManagedLauncher{Name: "openai-gw", Agent: "codex", BaseURL: "https://api.openai.com/v1"}},
 			{name: "configured launcher model", provider: proto.ManagedLauncher{Name: "pinned-gw", Agent: "codex", BaseURL: "https://relay.example.com/v1", Model: "vendor/pinned"}},
 			{name: "args choose model", provider: proto.ManagedLauncher{Name: "arg-m", Agent: "codex", BaseURL: "https://relay.example.com/v1", Args: []string{"-m", "vendor/arg"}}},
+			{name: "args choose attached -c=model=", provider: proto.ManagedLauncher{Name: "arg-c-eq-model", Agent: "codex", BaseURL: "https://relay.example.com/v1", Args: []string{"-c=model=vendor/arg"}}},
 			{name: "args choose provider", provider: proto.ManagedLauncher{Name: "arg-p", Agent: "codex", BaseURL: "https://relay.example.com/v1", Args: []string{"-c", "model_provider=custom"}}},
 			{name: "args choose local provider", provider: proto.ManagedLauncher{Name: "arg-local", Agent: "codex", BaseURL: "https://relay.example.com/v1", Args: []string{"--local-provider", "ollama"}}},
 			{name: "local launcher", provider: proto.ManagedLauncher{Name: "local-codex", Agent: "codex", Local: true, BaseURL: "https://relay.example.com/v1"}},
@@ -398,6 +451,24 @@ func TestResolveCodexStartModel(t *testing.T) {
 					t.Fatalf("got = %q, err = %v; want empty, nil", got, err)
 				}
 			})
+		}
+	})
+
+	t.Run("NeedsManagedCodexCatalogModel honors first-wins OPENAI_BASE_URL and -c=model= parity", func(t *testing.T) {
+		base := proto.ManagedLauncher{Name: "relay-env", Agent: "codex"}
+		if !NeedsManagedCodexCatalogModel(base, []string{"OPENAI_BASE_URL=https://relay.example.com/v1", "OPENAI_BASE_URL=https://api.openai.com/v1"}) {
+			t.Fatal("expected first-wins custom OPENAI_BASE_URL to require catalog model")
+		}
+		if NeedsManagedCodexCatalogModel(base, []string{"OPENAI_BASE_URL=https://api.openai.com/v1", "OPENAI_BASE_URL=https://relay.example.com/v1"}) {
+			t.Fatal("expected first-wins official OPENAI_BASE_URL to skip catalog model")
+		}
+		withBase := proto.ManagedLauncher{Name: "relay-cleared", Agent: "codex", BaseURL: "https://relay.example.com/v1"}
+		if NeedsManagedCodexCatalogModel(withBase, []string{"OPENAI_BASE_URL="}) {
+			t.Fatal("expected explicit empty OPENAI_BASE_URL= to clear custom BaseURL")
+		}
+		withAttachedModel := proto.ManagedLauncher{Name: "relay-attached", Agent: "codex", BaseURL: "https://relay.example.com/v1", Args: []string{"-c=model=vendor/pinned"}}
+		if NeedsManagedCodexCatalogModel(withAttachedModel, nil) {
+			t.Fatal("expected -c=model=... to skip catalog default model")
 		}
 	})
 }

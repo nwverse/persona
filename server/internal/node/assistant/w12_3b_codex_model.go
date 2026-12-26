@@ -54,15 +54,16 @@ func isOfficialOpenAIGateway(raw string) bool {
 	}
 }
 
-func envLookup(env []string, key string) string {
+// envLookup returns the first matching entry for key in env, matching POSIX
+// getenv and node envValue semantics.
+func envLookup(env []string, key string) (string, bool) {
 	prefix := key + "="
-	val := ""
 	for _, kv := range env {
 		if after, ok := strings.CutPrefix(kv, prefix); ok {
-			val = after
+			return after, true
 		}
 	}
-	return val
+	return "", false
 }
 
 func codexHasLocalProviderFlag(args []string) bool {
@@ -90,10 +91,11 @@ func NeedsManagedCodexCatalogModel(l proto.ManagedLauncher, env []string) bool {
 	if strings.TrimSpace(l.Model) != "" || modelpool.ChoosesProvider(l.Args) || codexstart.HasModelOrProfile(l.Args, codexModelValueFlags) || codexHasLocalProviderFlag(l.Args) {
 		return false
 	}
-	base := strings.TrimSpace(envLookup(env, "OPENAI_BASE_URL"))
-	if base == "" {
-		base = strings.TrimSpace(l.LaunchBaseURL())
+	base, ok := envLookup(env, "OPENAI_BASE_URL")
+	if !ok {
+		base = l.LaunchBaseURL()
 	}
+	base = strings.TrimSpace(base)
 	return base != "" && !isOfficialOpenAIGateway(base)
 }
 
@@ -122,6 +124,9 @@ func pickLiveCodexCatalogModel(ctx context.Context, call codex.ModelCall, timeou
 	cursor := ""
 	for page := 0; page < 20; page++ {
 		if err := listCtx.Err(); err != nil {
+			if ctx.Err() == nil && first != "" {
+				return first, nil
+			}
 			return "", err
 		}
 		params := map[string]any{}
@@ -138,6 +143,9 @@ func pickLiveCodexCatalogModel(ctx context.Context, call codex.ModelCall, timeou
 			NextCursor *string `json:"nextCursor"`
 		}
 		if err := call(listCtx, "model/list", params, &res); err != nil {
+			if ctx.Err() == nil && first != "" {
+				return first, nil
+			}
 			return "", err
 		}
 		for _, m := range res.Data {

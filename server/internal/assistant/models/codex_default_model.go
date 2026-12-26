@@ -70,18 +70,37 @@ func codexArgsPickModelOrProvider(args []string) bool {
 	return false
 }
 
+// effectiveCodexBaseURL returns the effective OpenAI-compatible gateway URL for
+// l, honoring an explicit OPENAI_BASE_URL override in l's environment over
+// l.LaunchBaseURL() (matching node managedEnv/withLauncherEnv).
+func (c *Component) effectiveCodexBaseURL(l StoredLauncher) string {
+	base := strings.TrimSpace(l.LaunchBaseURL())
+	env := l.Env
+	if env == "" && l.EnvSealed != "" {
+		if opened, err := c.OpenKey(l.EnvSealed); err == nil {
+			env = opened
+		}
+	}
+	if env != "" {
+		if v, ok := EnvValue(env, "OPENAI_BASE_URL"); ok {
+			base = strings.TrimSpace(v)
+		}
+	}
+	return base
+}
+
 // needsManagedCodexDefaultModel reports whether l is a managed custom-gateway
 // Codex launcher whose configuration leaves the default model unset, so letting
 // Codex CLI fall back to its compiled-in OpenAI default would send an unknown
 // model ID to the custom gateway.
-func needsManagedCodexDefaultModel(l StoredLauncher) bool {
+func (c *Component) needsManagedCodexDefaultModel(l StoredLauncher) bool {
 	if l.Local || l.Kind == "api" || l.Kind == proto.KindFallback || l.AgentType() != "codex" {
 		return false
 	}
 	if strings.TrimSpace(l.Model) != "" || codexArgsPickModelOrProvider(l.Args) {
 		return false
 	}
-	base := strings.TrimSpace(l.LaunchBaseURL())
+	base := c.effectiveCodexBaseURL(l)
 	return base != "" && !isOfficialOpenAIBaseURL(base)
 }
 
@@ -137,11 +156,14 @@ func (c *Component) isEmptyPassthroughChannel(ctx context.Context, l StoredLaunc
 // when a caller omits model on a managed custom-gateway Codex launcher. If the
 // catalog is known to be empty or holds no usable chat model, it fails fast
 // rather than allowing Codex to fall back to an unrecognized built-in model.
-// An empty passthrough channel with no stored models is deferred to the node,
-// where a gateway's live Codex model_catalog_url (or node-side fail-fast guard)
-// resolves it.
+// Standalone launchers without saved/synced models intentionally fail fast here
+// rather than deferring to a speculative node-side model_catalog_url probe;
+// only an empty passthrough channel (which delegates model enumeration to the
+// gateway) defers to the node's live model_catalog_url probe (with the node's
+// own fail-fast codex_default_model_unavailable guard if the live catalog is
+// also empty).
 func (c *Component) resolveManagedCodexDefaultModel(ctx context.Context, provider StoredLauncher) (string, error) {
-	if !needsManagedCodexDefaultModel(provider) {
+	if !c.needsManagedCodexDefaultModel(provider) {
 		return "", nil
 	}
 	if provider.GatewayCatalog != nil {
