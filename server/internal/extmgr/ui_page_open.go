@@ -41,6 +41,7 @@ func uiRequestFromParams(p extension.UIParams) uiRequest {
 	if p.Item != nil {
 		in.Context.Item = p.Item.ID
 	}
+	in.Context.Conversation = p.Conversation
 	if p.Machine != nil {
 		in.Context.Machine = p.Machine.ID
 	}

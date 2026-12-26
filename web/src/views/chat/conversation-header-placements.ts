@@ -48,6 +48,7 @@ export const CONVERSATION_BACKGROUND_ACTIVITY = "core/conversation.background-ac
 export const CONVERSATION_DIRECTION_HANDOFF = "core/conversation.direction-handoff" satisfies WebUIPlacementEntryID;
 export const CONVERSATION_REWIND_LIST = "core/conversation.rewind-list" satisfies WebUIPlacementEntryID;
 export const CONVERSATION_CHAT_WIDTH = "core/conversation.chat-width" satisfies WebUIPlacementEntryID;
+export const CONVERSATION_EXTENSION_PANELS = "core/conversation.extension-panels" satisfies WebUIPlacementEntryID;
 export const chatWidthControl = onDemand(() => import("./ChatWidthToggle"));
 
 export const conversationHeaderPlacementBinding = {
@@ -83,6 +84,7 @@ export const conversationHeaderPlacementBinding = {
     [CONVERSATION_DIRECTION_HANDOFF]: [() => t("assistant-assistantchat.direction_handoff_ellipsis"), "arrowLeftRight"],
     [CONVERSATION_REWIND_LIST]: [() => t("chat-rewind-list.menu"), "undo"],
     [CONVERSATION_CHAT_WIDTH]: [() => chatWidthControl.now()?.chatWidthLabel() ?? t("common.loading"), "columns"],
+    [CONVERSATION_EXTENSION_PANELS]: [() => t("chat-chatview.extension_panels"), "extension"],
   },
 } as const;
 
@@ -123,6 +125,7 @@ function bundledHeaderVisibility(id: PlacementID, formFactor: UIPlacementFormFac
     case CONVERSATION_REWIND_LIST:
     case CONVERSATION_DIRECTION_HANDOFF:
     case CONVERSATION_CHAT_WIDTH:
+    case CONVERSATION_EXTENSION_PANELS:
     case CONVERSATION_GROUP:
     case CONVERSATION_AUTO_RENAME:
       return "hidden";

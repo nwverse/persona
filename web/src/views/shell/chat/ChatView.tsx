@@ -133,6 +133,7 @@ const ChatEmptyState = lazyPage(() => import("../../chat/ChatEmptyState").then((
 import { messageStream, preloadInteractiveCards } from "./MessageStream";
 import { FoldRow } from "../../chat/FoldRow";
 import { ChatHeaderActions, ChatHeaderContribution, type HeaderContribution } from "./ChatHeaderActions";
+import { useConversationPanel } from "../../chat/conversation-panel";
 import {
   CONVERSATION_ARCHIVE,
   CONVERSATION_ASK_ON_SIDE,
@@ -149,6 +150,7 @@ import {
   CONVERSATION_FILES,
   CONVERSATION_FIND,
   CONVERSATION_GIT,
+  CONVERSATION_EXTENSION_PANELS,
   CONVERSATION_GROUP,
   CONVERSATION_KNOWLEDGE,
   CONVERSATION_LOCATE_IN_SIDEBAR,
@@ -6957,6 +6959,12 @@ export const Header = memo(function Header({
   const headBesidePage = !narrow && sidebarShown(layout) && !sidebarRail(layout) && identity !== null;
   const compactHeaderWidth = logicalWidth > 0 && logicalWidth < 640;
   const projected = projectedPlacements?.[compactHeaderWidth ? "compact" : "regular"];
+  const conversationPanel = useConversationPanel(
+    !chrome && swarmSid && !session?.unlisted && session?.space !== "health"
+      ? assistant ? { kind: "assistant", sid: swarmSid } : { kind: "agent", sid: swarmSid, mid: swarmMid }
+      : null,
+    swarmManager,
+  );
   const fixed = projected?.fixed ?? bundledFixedHeader;
   const paneEyebrow = fixed.controls.has("panel-lead") && chrome?.eyebrow;
   const pageActions = !chrome && actions?.type === ChatHeaderContribution && fixed.controls.has(actions.props.source) && actions;
@@ -7547,6 +7555,16 @@ export const Header = memo(function Header({
     (entry) => entry.id === CONVERSATION_CHAT_WIDTH && entry.visibility !== "hidden",
   )));
   const chatWidth = useSyncExternalStore(subscribeLook, () => widthControl?.chatWidth(), () => undefined);
+  if (conversationPanel) {
+    offeredHeaderActions.push({
+      id: CONVERSATION_EXTENSION_PANELS,
+      label: conversationPanel.title,
+      icon: conversationPanel.glyph,
+      pressed: conversationPanel.shown,
+      checked: conversationPanel.shown,
+      onSelect: conversationPanel.toggle,
+    });
+  }
   if (widthControl && chatWidth) {
     offeredHeaderActions.push({ id: CONVERSATION_CHAT_WIDTH, ...widthControl.chatWidthAction(chatWidth) });
   }

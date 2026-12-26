@@ -218,7 +218,8 @@
               "core/conversation.move-direction",
               "core/conversation.background-activity",
               "core/conversation.direction-handoff",
-              "core/conversation.rewind-list"
+              "core/conversation.rewind-list",
+              "core/conversation.extension-panels"
             ]
           },
           "recommended": {
@@ -253,7 +254,8 @@
               "core/conversation.move-direction",
               "core/conversation.background-activity",
               "core/conversation.direction-handoff",
-              "core/conversation.rewind-list"
+              "core/conversation.rewind-list",
+              "core/conversation.extension-panels"
             ]
           }
         },
@@ -290,6 +292,7 @@
               "core/conversation.background-activity",
               "core/conversation.direction-handoff",
               "core/conversation.rewind-list",
+              "core/conversation.extension-panels",
               "core/conversation.chat-width"
             ]
           },
@@ -326,6 +329,7 @@
               "core/conversation.background-activity",
               "core/conversation.direction-handoff",
               "core/conversation.rewind-list",
+              "core/conversation.extension-panels",
               "core/conversation.chat-width"
             ]
           }
@@ -1303,6 +1307,27 @@
         },
         {
           "id": "core/conversation.rewind-list",
+          "scopes": {
+            "web:compact": {
+              "released": {
+                "visibility": "hidden"
+              },
+              "recommended": {
+                "visibility": "hidden"
+              }
+            },
+            "web:regular": {
+              "released": {
+                "visibility": "hidden"
+              },
+              "recommended": {
+                "visibility": "hidden"
+              }
+            }
+          }
+        },
+        {
+          "id": "core/conversation.extension-panels",
           "scopes": {
             "web:compact": {
               "released": {
@@ -10563,7 +10588,16 @@
               "core/usage.task-outcomes.filter-open",
               "core/usage.task-outcomes.nature-filter",
               "core/usage.task-outcomes.type-filter",
-              "core/usage.task-outcomes.open-detail"
+              "core/usage.task-outcomes.open-detail",
+              "core/usage.task-outcomes.project",
+              "core/usage.task-outcomes.model",
+              "core/usage.task-outcomes.sort",
+              "core/usage.task-outcomes.focus",
+              "core/usage.task-outcomes.search",
+              "core/usage.task-outcomes.rework",
+              "core/usage.task-outcomes.order",
+              "core/usage.task-outcomes.reset",
+              "core/usage.task-outcomes.original"
             ]
           },
           "recommended": {
@@ -10575,7 +10609,16 @@
               "core/usage.task-outcomes.filter-open",
               "core/usage.task-outcomes.nature-filter",
               "core/usage.task-outcomes.type-filter",
-              "core/usage.task-outcomes.open-detail"
+              "core/usage.task-outcomes.open-detail",
+              "core/usage.task-outcomes.project",
+              "core/usage.task-outcomes.model",
+              "core/usage.task-outcomes.sort",
+              "core/usage.task-outcomes.focus",
+              "core/usage.task-outcomes.search",
+              "core/usage.task-outcomes.rework",
+              "core/usage.task-outcomes.order",
+              "core/usage.task-outcomes.reset",
+              "core/usage.task-outcomes.original"
             ]
           }
         },
@@ -10589,7 +10632,16 @@
               "core/usage.task-outcomes.filter-open",
               "core/usage.task-outcomes.nature-filter",
               "core/usage.task-outcomes.type-filter",
-              "core/usage.task-outcomes.open-detail"
+              "core/usage.task-outcomes.open-detail",
+              "core/usage.task-outcomes.project",
+              "core/usage.task-outcomes.model",
+              "core/usage.task-outcomes.sort",
+              "core/usage.task-outcomes.focus",
+              "core/usage.task-outcomes.search",
+              "core/usage.task-outcomes.rework",
+              "core/usage.task-outcomes.order",
+              "core/usage.task-outcomes.reset",
+              "core/usage.task-outcomes.original"
             ]
           },
           "recommended": {
@@ -10601,7 +10653,16 @@
               "core/usage.task-outcomes.filter-open",
               "core/usage.task-outcomes.nature-filter",
               "core/usage.task-outcomes.type-filter",
-              "core/usage.task-outcomes.open-detail"
+              "core/usage.task-outcomes.open-detail",
+              "core/usage.task-outcomes.project",
+              "core/usage.task-outcomes.model",
+              "core/usage.task-outcomes.sort",
+              "core/usage.task-outcomes.focus",
+              "core/usage.task-outcomes.search",
+              "core/usage.task-outcomes.rework",
+              "core/usage.task-outcomes.order",
+              "core/usage.task-outcomes.reset",
+              "core/usage.task-outcomes.original"
             ]
           }
         }
@@ -10735,6 +10796,195 @@
         },
         {
           "id": "core/usage.task-outcomes.open-detail",
+          "scopes": {
+            "web:compact": {
+              "released": {
+                "visibility": "hidden"
+              },
+              "recommended": {
+                "visibility": "hidden"
+              }
+            },
+            "web:regular": {
+              "released": {
+                "visibility": "hidden"
+              },
+              "recommended": {
+                "visibility": "hidden"
+              }
+            }
+          }
+        },
+        {
+          "id": "core/usage.task-outcomes.project",
+          "scopes": {
+            "web:compact": {
+              "released": {
+                "visibility": "hidden"
+              },
+              "recommended": {
+                "visibility": "hidden"
+              }
+            },
+            "web:regular": {
+              "released": {
+                "visibility": "hidden"
+              },
+              "recommended": {
+                "visibility": "hidden"
+              }
+            }
+          }
+        },
+        {
+          "id": "core/usage.task-outcomes.model",
+          "scopes": {
+            "web:compact": {
+              "released": {
+                "visibility": "hidden"
+              },
+              "recommended": {
+                "visibility": "hidden"
+              }
+            },
+            "web:regular": {
+              "released": {
+                "visibility": "hidden"
+              },
+              "recommended": {
+                "visibility": "hidden"
+              }
+            }
+          }
+        },
+        {
+          "id": "core/usage.task-outcomes.sort",
+          "scopes": {
+            "web:compact": {
+              "released": {
+                "visibility": "hidden"
+              },
+              "recommended": {
+                "visibility": "hidden"
+              }
+            },
+            "web:regular": {
+              "released": {
+                "visibility": "hidden"
+              },
+              "recommended": {
+                "visibility": "hidden"
+              }
+            }
+          }
+        },
+        {
+          "id": "core/usage.task-outcomes.focus",
+          "scopes": {
+            "web:compact": {
+              "released": {
+                "visibility": "hidden"
+              },
+              "recommended": {
+                "visibility": "hidden"
+              }
+            },
+            "web:regular": {
+              "released": {
+                "visibility": "hidden"
+              },
+              "recommended": {
+                "visibility": "hidden"
+              }
+            }
+          }
+        },
+        {
+          "id": "core/usage.task-outcomes.search",
+          "scopes": {
+            "web:compact": {
+              "released": {
+                "visibility": "hidden"
+              },
+              "recommended": {
+                "visibility": "hidden"
+              }
+            },
+            "web:regular": {
+              "released": {
+                "visibility": "hidden"
+              },
+              "recommended": {
+                "visibility": "hidden"
+              }
+            }
+          }
+        },
+        {
+          "id": "core/usage.task-outcomes.rework",
+          "scopes": {
+            "web:compact": {
+              "released": {
+                "visibility": "hidden"
+              },
+              "recommended": {
+                "visibility": "hidden"
+              }
+            },
+            "web:regular": {
+              "released": {
+                "visibility": "hidden"
+              },
+              "recommended": {
+                "visibility": "hidden"
+              }
+            }
+          }
+        },
+        {
+          "id": "core/usage.task-outcomes.order",
+          "scopes": {
+            "web:compact": {
+              "released": {
+                "visibility": "hidden"
+              },
+              "recommended": {
+                "visibility": "hidden"
+              }
+            },
+            "web:regular": {
+              "released": {
+                "visibility": "hidden"
+              },
+              "recommended": {
+                "visibility": "hidden"
+              }
+            }
+          }
+        },
+        {
+          "id": "core/usage.task-outcomes.reset",
+          "scopes": {
+            "web:compact": {
+              "released": {
+                "visibility": "hidden"
+              },
+              "recommended": {
+                "visibility": "hidden"
+              }
+            },
+            "web:regular": {
+              "released": {
+                "visibility": "hidden"
+              },
+              "recommended": {
+                "visibility": "hidden"
+              }
+            }
+          }
+        },
+        {
+          "id": "core/usage.task-outcomes.original",
           "scopes": {
             "web:compact": {
               "released": {

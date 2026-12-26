@@ -73,6 +73,14 @@ describe("TaskDetailBody advice and reason summaries", () => {
     expect(host.querySelector("[data-dispatch-advice-note]")).toBeNull();
   });
 
+  it("prioritizes the supplied quality rework reason over a general event summary", async () => {
+    await renderDetail({
+      todo_id: "t_1", task: { todo_id: "t_1", title: "Review" },
+      events: [{ kind: "quality_rework", detail: { reason: "Missing test coverage", summary: "Needs changes" } }],
+    });
+    expect(host.querySelector("[data-event=quality_rework] [data-event-summary]")?.textContent).toBe("Missing test coverage");
+  });
+
   it("renders the event reason summary with round and model transition", async () => {
     await renderDetail({
       todo_id: "t_1",
