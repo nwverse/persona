@@ -816,11 +816,9 @@ func (c *Component) ResetLogicalPick(ctx context.Context, purpose string, follow
 	if !followsDefault && !c.segmentLauncherRemoved(ctx, t) {
 		return fallback
 	}
-	name, err := c.settingDefault(ctx, purpose, execMachine)
-	if removed || err != nil || name != curLauncher || name == "" || proto.IsExternalLauncher(name) {
-		if name, _ = c.defaultFor(ctx, t, removed); name == "" {
-			return fallback
-		}
+	name, _ := c.defaultFor(ctx, t, removed)
+	if name == "" {
+		return fallback
 	}
 	out := ModelPick{MachineID: machine, Launcher: name}
 	if proj, err := c.ProjectPick(ctx, "", execMachine, proto.ModelPick{Launcher: name}); err == nil && (proj.Runtime != "" || proj.Channel != "") {

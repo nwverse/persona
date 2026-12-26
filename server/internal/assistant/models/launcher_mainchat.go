@@ -473,7 +473,7 @@ func (c *Component) finishConversationModel(ctx context.Context, machine, sid, p
 			kind = AssistantKind(proto.SessionEngineAgent(from)) // a deleted launcher left nothing else to tell it by
 		}
 	}
-	to, left := c.mainChatInsteadFrom(ctx, d, name, kind, launchers, fallbacks, from.Launcher)
+	to, left := c.mainChatInsteadFrom(ctx, d, name, kind, launchers, fallbacks, from.Launcher, !picked)
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
@@ -549,14 +549,15 @@ func WithLauncherNote(ctx context.Context) (context.Context, *string) {
 // candidate must currently run Assistant on the machine, have the same agent kind, and have no failed health check.
 // In particular, plain claude is not implicitly preferred or eligible. "" when no approved substitute fits.
 func (c *Component) MainChatInstead(ctx context.Context, d assistantwire.Device, name, kind string, launchers []assistantwire.ConfiguredLauncher, names []string) string {
-	to, _ := c.mainChatInsteadFrom(ctx, d, name, kind, launchers, names, "")
+	to, _ := c.mainChatInsteadFrom(ctx, d, name, kind, launchers, names, "", true)
 	return to
 }
 
 // mainChatInsteadFrom is MainChatInstead for a conversation whose session runs on from ("" for a new one): a substitute
-// that would move it out of from's managed private profile (LeavesPrivateProfile) is passed over for the next, as the
-// node would refuse every message on it (assistant_launcher_profile_switch). left is the first one passed over so.
-func (c *Component) mainChatInsteadFrom(ctx context.Context, d assistantwire.Device, name, kind string, launchers []assistantwire.ConfiguredLauncher, names []string, from string) (to, left string) {
+// that would move it out of from's managed private profile (autoLeavesProfile, follows as there) is passed over for the
+// next, as the node would refuse every message on it (assistant_launcher_profile_switch). left is the first one passed
+// over so.
+func (c *Component) mainChatInsteadFrom(ctx context.Context, d assistantwire.Device, name, kind string, launchers []assistantwire.ConfiguredLauncher, names []string, from string, follows bool) (to, left string) {
 	if kind == "" {
 		return "", "" // a disappeared launcher's kind is unknown: no substitute can be proven to be the same agent
 	}
@@ -575,7 +576,7 @@ func (c *Component) mainChatInsteadFrom(ctx context.Context, d assistantwire.Dev
 		if _, bad := c.LauncherUnusable(ctx, d.ID, n); bad {
 			continue
 		}
-		if c.autoLeavesProfile(ctx, ModelPick{Launcher: from}, ModelPick{Launcher: n}, name != from) {
+		if c.autoLeavesProfile(ctx, ModelPick{Launcher: from}, ModelPick{Launcher: n}, follows) {
 			left = cmp.Or(left, n)
 			continue
 		}

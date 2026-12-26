@@ -3,6 +3,7 @@ package models
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -141,18 +142,14 @@ func (c *Component) fitOrRemoved(ctx context.Context, machine, name string) (r M
 	return r, removed
 }
 
-// autoLeavesProfile is LeavesPrivateProfile for a move the owner did not ask for, also out of the private profile of a
-// deleted launcher. A conversation that follows the default (follows) goes where the default is: only a sign-in in that
-// profile holds it back, as the computer would refuse the message. Any other counts the launcher as still there.
+// autoLeavesProfile is LeavesPrivateProfile for a move the owner did not ask for. A conversation that follows the default
+// (follows) goes where the default is, whatever the computer allows. Any other counts a deleted launcher as still there.
 func (c *Component) autoLeavesProfile(ctx context.Context, from, to ModelPick, follows bool) bool {
-	if c.LeavesPrivateProfile(ctx, from, to) {
-		return true
+	if leaves := c.LeavesPrivateProfile(ctx, from, to); leaves || follows {
+		return leaves
 	}
-	r, removed := c.launcherRemoved(ctx, from.Launcher)
-	if !removed || r.Profile == "" || follows {
-		return removed && r.Profile == "login"
-	}
-	return r.Profile != "key" || c.execDeclStored(ctx).launcherProfile(to.Launcher) != "key"
+	r, _ := c.launcherRemoved(ctx, from.Launcher)
+	return r.Profile != "" && (r.Profile != "key" || c.execDeclStored(ctx).launcherProfile(to.Launcher) != "key")
 }
 
 // defaultFor is the launcher t's conversation goes to when it goes to its purpose's default: the one that is set, or, for
@@ -161,7 +158,8 @@ func (c *Component) autoLeavesProfile(ctx context.Context, from, to ModelPick, f
 // conversation; left names the default when only the private profile is against it.
 func (c *Component) defaultFor(ctx context.Context, t segmentTurn, removed bool) (name, left string) {
 	name, err := c.settingDefault(ctx, t.purpose, t.exec)
-	if err == nil && c.resetTakes(ctx, t, name) {
+	stays := !removed && name == t.cur.Launcher && name != "" && !proto.IsExternalLauncher(name)
+	if err == nil && (stays || c.resetTakes(ctx, t, name)) {
 		return name, ""
 	}
 	if _, leaves := c.segmentRuns(ctx, t, name); err == nil && leaves {
@@ -193,15 +191,20 @@ func (c *Component) removedInstead(ctx context.Context, t segmentTurn, args i18n
 	return next, "", err
 }
 
-// sideTurn is a message with params to conversation from on machine, which never switched, as a segmentTurn.
+// sideTurn is a message with params to conversation from on machine, which never switched, as a segmentTurn. The model and
+// effort in params that are the session's own were not asked for.
 func (c *Component) sideTurn(ctx context.Context, machine, purpose string, from proto.Session, params map[string]any) segmentTurn {
-	t := segmentTurn{machine: machine, sid: from.SessionID, exec: machine, purpose: purpose, cur: ModelPick{Launcher: from.Launcher}, message: params,
+	t := segmentTurn{machine: machine, sid: from.SessionID, exec: machine, purpose: purpose, cur: ModelPick{Launcher: from.Launcher}, message: maps.Clone(params),
 		checkEngine: func(name string) (string, error) { return AssistantKind(c.LauncherAgent(ctx, machine, name)), nil }}
 	if from.SourceKind != proto.SourceRuntime {
 		t.engine = AssistantKind(proto.SessionEngineAgent(from))
 	}
-	if model, _ := params["model"].(string); model != sessionPick(from).Model {
+	own := sessionPick(from)
+	if model, _ := params["model"].(string); model != own.Model {
 		t.askedModel = model
+	}
+	if effort, _ := params["effort"].(string); effort == own.Effort {
+		delete(t.message, "effort")
 	}
 	return t
 }

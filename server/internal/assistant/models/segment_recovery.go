@@ -115,7 +115,7 @@ func (c *Component) resetTakes(ctx context.Context, t segmentTurn, name string) 
 		return ok
 	}
 	e, err := t.checkEngine(name)
-	return err == nil && e == t.engine && !c.autoLeavesProfile(ctx, t.cur, ModelPick{Launcher: name}, true) // else a transcript name can't resume
+	return err == nil && e == t.engine && !c.LeavesPrivateProfile(ctx, t.cur, ModelPick{Launcher: name}) // else a transcript name can't resume
 }
 
 // settingDefault is the launcher purpose is set to on machine: a composite's (kind "fallback") as the member it runs now,
@@ -230,12 +230,6 @@ func (c *Component) recoverSegmentLauncher(ctx context.Context, t segmentTurn) (
 		return nil, nil // it is back, or the list can't be read
 	}
 	missing = missing && r.Fit == MainChatGone && r.Transient // else it is back, but can't run it: a substitute takes over
-	launchers := r.Launchers
-	if (!missing || removed) && launchers == nil {
-		cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		launchers, _ = c.AssistantLaunchers(cctx, machine)
-		cancel()
-	}
 	d, _ := c.host.Device(ctx, machine)
 	args := i18n.Args{"launcher": name, "machine": textfmt.FirstNonEmpty(d.Name, machine)}
 	var held string // the default, when only the private profile keeps the conversation from it
@@ -245,6 +239,12 @@ func (c *Component) recoverSegmentLauncher(ctx context.Context, t segmentTurn) (
 			return next, err
 		}
 		held = left
+	}
+	launchers := r.Launchers
+	if (!missing || removed) && launchers == nil && len(substitutes) > 0 {
+		cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		launchers, _ = c.AssistantLaunchers(cctx, machine)
+		cancel()
 	}
 	to, left := c.segmentSubstitute(ctx, t, launchers, substitutes)
 	if err := ctx.Err(); err != nil {
@@ -256,7 +256,7 @@ func (c *Component) recoverSegmentLauncher(ctx context.Context, t segmentTurn) (
 	if !missing {
 		return nil, nil
 	}
-	if t.follows {
+	if t.follows && !removed {
 		if next, err := c.followedInstead(ctx, t, args); next != nil || err != nil {
 			return next, err
 		}
