@@ -241,7 +241,7 @@ func TestFoldSessionsTabWithoutLead(t *testing.T) {
 		f := FoldSessions(list, map[string]bool{"reviewer": true})
 		f.Apply(list)
 		for i := range list {
-			if list[i].Hierarchy != nil {
+			if s := &list[i]; s.FoldedUnder() != "" || s.FoldedAs() != "" || s.Children() != (proto.SessionChildren{}) {
 				t.Fatalf("%s: %s folds %+v", name, list[i].SessionID, list[i].Hierarchy)
 			}
 		}
@@ -327,23 +327,27 @@ func TestFoldSessionsWithoutWalk(t *testing.T) {
 		}},
 		{name: "a lead and a worker in other tabs", may: true, list: []proto.Session{
 			foldRow("a", proto.StateWorking, inTab("w1", "t1", 0)),
-			foldRow("b", proto.StateIdle, inTab("w1", "t2", 1)),
+			foldRow("b", proto.StateIdle, inTab("w1", "t2", 1, introduced)),
+		}},
+		{name: "a split opened by hand", list: []proto.Session{
+			foldRow("a", proto.StateIdle, inTab("w1", "t1", 0)),
+			foldRow("b", proto.StateWorking, inTab("w1", "t1", 1)),
 		}},
 		{name: "a squad", may: true, folds: true, list: []proto.Session{
 			foldRow("lead", proto.StateIdle, inTab("w1", "t1", 0)),
-			foldRow("worker", proto.StateWorking, inTab("w1", "t1", 1)),
+			foldRow("worker", proto.StateWorking, inTab("w1", "t1", 1, introduced)),
 		}},
 		{name: "a squad without a pane index", list: []proto.Session{
-			foldRow("a", proto.StateIdle, inTab("w1", "t1", -1)),
-			foldRow("b", proto.StateWorking, inTab("w1", "t1", -1)),
+			foldRow("a", proto.StateIdle, inTab("w1", "t1", -1, introduced)),
+			foldRow("b", proto.StateWorking, inTab("w1", "t1", -1, introduced)),
 		}},
 		{name: "a squad whose lead is offline", list: []proto.Session{
 			foldRow("lead", proto.StateOffline, inTab("w1", "t1", 0)),
-			foldRow("worker", proto.StateWorking, inTab("w1", "t1", 1)),
+			foldRow("worker", proto.StateWorking, inTab("w1", "t1", 1, introduced)),
 		}},
 		{name: "a squad whose lead is hidden", hidden: map[string]bool{"lead": true}, list: []proto.Session{
 			foldRow("lead", proto.StateIdle, inTab("w1", "t1", 0)),
-			foldRow("worker", proto.StateWorking, inTab("w1", "t1", 1)),
+			foldRow("worker", proto.StateWorking, inTab("w1", "t1", 1, introduced)),
 		}},
 		{name: "a child", may: true, folds: true, list: []proto.Session{
 			foldRow("parent", proto.StateIdle, nil),
