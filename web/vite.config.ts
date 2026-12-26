@@ -8,6 +8,7 @@ import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 import { brotliCopies, earlyCatalogBytes, EARLY_CATALOG_BUDGET, firstScreenBytes, firstScreenOverBudget, firstScreenRoom, fontStartupScript, gzipBytes, IDLE_TIER_BUDGET, idleImports, localeDirs, preloadAfterBase, preloadScript, standalonePages, startupGaps, startupSurplus, stylesheetScript, type PreloadFiles } from "./src/startup-preload";
 import { codeSplitting } from "./src/chunk-groups";
+import { preloadLists } from "./src/preload-lists";
 import { firstScreenCss, FRAMES } from "./src/first-screen-css";
 import { textScale } from "./src/lib/text-scale";
 import { hasSelectors } from "./src/lib/has-selectors";
@@ -340,6 +341,9 @@ const katexFonts: Plugin = {
   },
 };
 
+// The lists of files beside each lazy import, without those the asking chunk has loaded already.
+const lazyPreloads = preloadLists();
+
 // A module id as the bundler writes it: fileURLToPath gives backslashes on Windows, module ids forward slashes (#25293).
 const src = (path: string) => normalizePath(fileURLToPath(new URL(`./src/${path}`, import.meta.url)));
 /** The files of the "modules-standalone" chunk (codeSplitting below); none in the core-only lane, which builds no module. */
@@ -353,7 +357,7 @@ const IDLE_PAGES = new Set<string>();
 export default defineConfig({
   // Under Vitest the catalogs reach the tests' module runner as files it reads (web/i18n-catalogs.ts, the file form).
   plugins: [coreOnly(), testWorkerLimit(), katexFonts, environment.VITEST ? i18nTestCatalogs : i18nCatalogs, pageTokensPlugin, react(), tailwindcss(), adminFallback, showcaseImages, startupPreload(IDLE_PAGES), holdLazyImports, classicWorker, buildStamp, thirdPartyLicenses, browserExtensionAsset(),
-    compatBootstrap(fileURLToPath(new URL("./public/compatibility-bootstrap.js", import.meta.url))), sourceOffsets()],
+    compatBootstrap(fileURLToPath(new URL("./public/compatibility-bootstrap.js", import.meta.url))), lazyPreloads.plugin, sourceOffsets()],
   // Text size (src/lib/text-scale.ts): font sizes become calc(size * var(--text-scale, 1)), after Tailwind wrote them.
   // Group-has selectors in a shape Chrome can narrow (src/lib/has-selectors.ts).
   css: { postcss: { plugins: [textScale(), hasSelectors()] } },
@@ -393,6 +397,7 @@ export default defineConfig({
     target: "es2022",
     sourcemap: false,
     chunkSizeWarningLimit: 900,
+    modulePreload: lazyPreloads.modulePreload,
     rolldownOptions: {
       // The service worker (src/sw.ts) is its own entry at a fixed /sw.js: its scope is the folder it's served from.
       input: { main: "index.html", admin: "admin/index.html", sw: "src/sw.ts", fonts: "src/ui/font-startup.ts", "mermaid-frame": "src/lib/mermaid-render-frame.ts" },

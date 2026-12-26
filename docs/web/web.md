@@ -495,6 +495,11 @@ on `main` (2026-12-07, `375a9d2456` to `afffa99c34`), a returning visitor downlo
 screen after five of them and 220 KB after the other two. With `app-first` it is about 440 KB after each change: the
 same for most changes, about 200 KB more for the smallest.
 
+**The lists of files beside each lazy import** (`web/src/preload-lists.ts`). Vite writes the files a page needs beside its
+import, so that they load at once. App's chunk holds nearly four hundred such lists. A chunk's own static imports are
+loaded before its code runs, so its lists leave them out. The page's own file always stays in its list: the import can
+wait for the strings while the list already loads the file. The page's stylesheet keeps its place as described below.
+
 **What moved with Rolldown.** Rolldown has no `renderDynamicImport` hook, so `web/hold-lazy-imports.ts` now wraps each
 lazy import in `renderChunk`, reading what it loads from the chunk graph; it stops the build when a chunk that is not a
 single module's holds an early entry, whose strings it could not tell. The inline scripts of `index.html` are minified
