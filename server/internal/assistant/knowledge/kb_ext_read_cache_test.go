@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -83,9 +84,13 @@ func TestKBExtReadCacheHitWriteInvalidationAndCloneIsolation(t *testing.T) {
 	if g1.(assistantwire.KBGetResult).Detail == nil {
 		t.Fatal("first kb.get returned nil detail")
 	}
+	g1.(assistantwire.KBGetResult).Detail.Meta[0] = '!'
 	g2, ok, err := s.Request(ctx, assistantwire.MethodKBGet, getParams)
 	if !ok || err != nil || g2.(assistantwire.KBGetResult).Detail == nil {
 		t.Fatalf("second kb.get: ok=%v err=%v", ok, err)
+	}
+	if !json.Valid(g2.(assistantwire.KBGetResult).Detail.Meta) {
+		t.Fatal("caller changed cached metadata")
 	}
 	if s.extReads.hits.Load() != 2 {
 		t.Fatalf("expected kb.get cache hit, hits=%d", s.extReads.hits.Load())
@@ -553,6 +558,35 @@ func BenchmarkKBExtReadProjectListCachedVsUncached(b *testing.B) {
 			if _, _, err := s.Request(extCtx, assistantwire.MethodKBList, params); err != nil {
 				b.Fatal(err)
 			}
+		}
+	})
+}
+
+func TestKBGetRetainsOnlyChargedJSONAndExpiresWhileIdle(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var r kbExtReadCache
+		key := kbExtReadKey{method: "kb.get", params: "document"}
+		data := make(kbGetCached, 0, 4096)
+		data = append(data, `{"detail":{"kind":"docs","meta":{"title":"Notes"}}}`...)
+		shared := cloneKBGetCached(&data)
+		if shared != &data || costKBGetCached(shared) != kbExtReadEntryFixedBytes+4096 {
+			t.Fatal("cache must share one immutable payload and charge its full capacity")
+		}
+		want := costKBGetCached(shared) + int64(len(key.method)+len(key.params))
+		r.maxBytes = want - 1
+		r.put(key, 1, time.Now().Add(kbExtReadCacheTTL), costKBGetCached(shared), shared)
+		if len(r.entries) != 0 {
+			t.Fatal("oversized buffer admitted")
+		}
+		r.maxBytes = want
+		r.put(key, 1, time.Now().Add(kbExtReadCacheTTL), costKBGetCached(shared), shared)
+		if r.bytes != want || r.entries[key].value != shared {
+			t.Fatal("retained value or charge differs from the shared payload")
+		}
+		<-time.After(kbExtReadCacheTTL)
+		synctest.Wait()
+		if r.bytes != 0 || r.entries != nil || r.expiry != nil {
+			t.Fatal("expired data or timer retained without readers")
 		}
 	})
 }

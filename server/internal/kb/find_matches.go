@@ -126,7 +126,7 @@ func (e *Engine) Matches(kind, id, query string, limit int) []Match {
 						}
 					}
 				}
-				if t, _, ok := e.find.text(p, gen); !ok || !hasAll(t.lower, ws) {
+				if t, _, ok := e.find.text(p, gen); !ok || !hasAll(t.forWords(ws), ws) {
 					continue
 				}
 				look(p, true)

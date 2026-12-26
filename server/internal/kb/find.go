@@ -316,7 +316,7 @@ func (e *Engine) FindContextOutcome(ctx context.Context, query string, limit int
 	matchFolded := func(t string) bool { return hasAll(t, ws) }
 	// read is what one file gives: its first lines that match and how many do.
 	read := func(c *findText, rel string) (found []Found, count int) {
-		if !hasAll(c.lower, ws) {
+		if !hasAll(c.forWords(ws), ws) {
 			return nil, 0
 		}
 		m := match
@@ -605,7 +605,7 @@ func (e *Engine) filesContext(ctx context.Context) *dirWalk {
 // child's relative path and kind, and the lists are gathered into scratch slices, copied only when something changed.
 func (e *Engine) walkLocked() *dirWalk {
 	c := &e.find
-	c.walkGen++
+	c.beginWalkLocked()
 	changed := false
 	files, days := c.scratch[0][:0], c.scratch[1][:0]
 	var walk func(dir, rel string)
@@ -627,6 +627,8 @@ func (e *Engine) walkLocked() *dirWalk {
 		}
 	}
 	walk(e.Store.Dir, "")
+	clear(files[len(files):cap(files)])
+	clear(days[len(days):cap(days)])
 	c.scratch = [2][]*dirEnt{files, days}
 	if c.pruneDirsLocked(c.walkGen) {
 		changed = true

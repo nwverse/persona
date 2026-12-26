@@ -31,6 +31,7 @@ const (
 // (cloneValue), so a caller that changes what it got changes neither the cache nor the next reader's copy. At most
 // metaCacheMax entries and maxBytes estimated bytes; the one read longest ago goes first.
 type metaCache struct {
+	charge   cacheCharge
 	mu       sync.Mutex
 	entries  map[string]*metaEntry
 	order    *list.List // paths, most recently read first
@@ -139,6 +140,7 @@ func (m *metaCache) evictLocked(maxBytes int64) {
 	if m.order == nil {
 		return
 	}
+	maxBytes = m.charge.resize(min(maxBytes, m.bytes))
 	for m.order.Len() > 0 && (len(m.entries) > metaCacheMax || m.bytes > maxBytes) {
 		oldest := m.order.Back()
 		key := oldest.Value.(string)
@@ -148,6 +150,7 @@ func (m *metaCache) evictLocked(maxBytes int64) {
 			delete(m.entries, key)
 		}
 	}
+	m.charge.resize(m.bytes)
 }
 
 // chatFacts carries only the scalar fields of a Chat needed by project freshness and source-catalog projections,
@@ -326,13 +329,14 @@ func (m *metaCache) put(p string, st metaStamp, out any) {
 		v = cloneValue(reflect.ValueOf(out).Elem())
 	}
 	size := metaEntryBytes(p, typed)
-	maxBytes := m.byteLimit()
 	m.mu.Lock()
+	maxBytes := m.byteLimit()
 	defer m.mu.Unlock()
 	if size > maxBytes {
 		if old, ok := m.entries[p]; ok {
 			m.order.Remove(old.elem)
 			m.bytes -= old.size
+			m.charge.resize(m.bytes)
 			delete(m.entries, p)
 		}
 		return
@@ -360,6 +364,7 @@ func (m *metaCache) drop(p string) {
 	if e, ok := m.entries[p]; ok {
 		m.order.Remove(e.elem)
 		m.bytes -= e.size
+		m.charge.resize(m.bytes)
 		delete(m.entries, p)
 	}
 }

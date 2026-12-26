@@ -284,8 +284,7 @@ func (c *recordingSearchCache) readLocked(id string) *recordingProjection {
 		}
 		path := s.path(KindRecording, id, name)
 		text := string(searchableReplayText(path, raw))
-		t := &findText{stat: fileStat{path: path, size: int64(len(raw)), content: sha256.Sum256(raw)}, raw: text, lower: fold(text)}
-		t.same = t.lower == text
+		t := newFindText(fileStat{path: path, size: int64(len(raw)), content: sha256.Sum256(raw)}, text)
 		p.texts[name] = t
 		p.bytes += t.cost()
 	}

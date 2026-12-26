@@ -1,0 +1,205 @@
+package kb
+
+import (
+	"fmt"
+	"runtime"
+	"strings"
+	"sync"
+	"testing"
+	"testing/synctest"
+	"time"
+)
+
+func TestReceiptCacheChargesMapGrowthAndPayload(t *testing.T) {
+	base := &messageReceipts{IDs: map[string]time.Time{}, Lines: map[string]messageReceiptLine{}}
+	fill := func(i int) {
+		key := fmt.Sprintf("message-%056d", i)
+		base.IDs[key] = time.Time{}
+		base.Lines[key] = messageReceiptLine{Hash: strings.Repeat("a", 64)}
+	}
+	for i := range 14 {
+		fill(i)
+	}
+	empty := messageReceiptEntries{}
+	before := receiptEntryBytes("one", base, empty)
+	fill(14)
+	size := receiptEntryBytes("one", base, empty)
+	if size-before < 2*16*40+3*64 || size < 15*(3*64+2*40) {
+		t.Fatalf("missing group growth, string headers or payload: %d to %d", before, size)
+	}
+	overlay := messageReceiptEntries{IDs: map[string]time.Time{"extra": {}}, Lines: map[string]messageReceiptLine{"extra": {Hash: strings.Repeat("b", 512)}}}
+	full := receiptEntryBytes("one", base, overlay)
+	if full-size < 2*8*40+512 {
+		t.Fatal("overlay storage was not charged")
+	}
+	var c receiptCache
+	c.maxBytes.Store(full)
+	var stamp archiveFileStamp
+	c.put("one", stamp, stamp, base, empty)
+	c.put("one", stamp, stamp, base, overlay)
+	if c.bytes != full {
+		t.Fatalf("replay charged %d, want %d", c.bytes, full)
+	}
+	c.put("two", stamp, stamp, base, overlay)
+	if len(c.entries) != 1 || c.entries["two"] == nil || c.bytes != full {
+		t.Fatal("receipt eviction failed")
+	}
+	c.maxBytes.Store(full - 1)
+	c.put("two", stamp, stamp, base, overlay)
+	if len(c.entries) != 0 || c.bytes != 0 {
+		t.Fatal("oversized receipt remained cached")
+	}
+}
+
+func TestFindTextSingleCopyAndFoldParity(t *testing.T) {
+	for _, raw := range []string{
+		"Title: SAMPLE Notes", "already lower", "CAF\u00c9\nCafe\u0301", "\u212aelvin \u0130tem",
+		"\u03a3\u03af\u03b3\u03bc\u03b1", "\u6771\u4eac Build", "a\xffB", strings.Repeat("UPPER ", 4096),
+	} {
+		tx := newFindText(fileStat{path: "notes.md"}, raw)
+		if tx.raw != raw || tx.cost() != len(raw)+len("notes.md")+256 {
+			t.Fatalf("unexpected text or retained charge: %d for %d bytes", tx.cost(), len(raw))
+		}
+		for _, q := range []string{"sample title", "lower", "cafe\u0301", "kelvin", "item", "\u03c3\u03af", "\u6771\u4eac build", "upper absent", "a\ufffdb", "notes", "!?"} {
+			ws := words(q)
+			got, want := tx.forWords(ws), fold(raw)
+			if hasAll(got, ws) != hasAll(want, ws) || hasAny(got, ws) != hasAny(want, ws) {
+				t.Fatalf("fold mismatch for query %q", q)
+			}
+		}
+	}
+}
+
+func TestFindCacheIdleReclaimsColdTextsKnownAndWalk(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := &cacheBudget{limit: 1 << 20}
+		c := &findCache{}
+		c.textCharge.budget, c.knownCharge.budget, c.dirCharge.budget = b, b, b
+		for _, name := range []string{"cold", "hot"} {
+			c.admit(newFindText(fileStat{path: name}, "Example"))
+		}
+		c.entries(nil, func() map[string]Entry { return map[string]Entry{"notes": {}} })
+		c.beginWalkLocked()
+		l := &dirListing{stat: fileStat{path: "docs"}, ents: []dirEnt{{rel: "notes.md"}}}
+		l.bytes = dirListingBytes("docs", l)
+		c.keepDir("docs", l)
+		c.walk = &dirWalk{files: []*dirEnt{&l.ents[0]}}
+		c.scratch[0] = c.walk.files
+		c.walked = true
+		c.accountWalkLocked()
+		advance := func(d time.Duration) { <-time.After(d); synctest.Wait() }
+		advance(15 * time.Minute)
+		c.mu.Lock()
+		c.touchLocked(c.texts["hot"], 2)
+		c.mu.Unlock()
+		c.walkMu.Lock()
+		c.beginWalkLocked()
+		if c.keepDir("docs", l) {
+			t.Fatal("active listing missed")
+		}
+		c.walkMu.Unlock()
+		advance(16 * time.Minute)
+		if c.texts["hot"] == nil || c.texts["cold"] != nil || c.known != nil || c.walk == nil || len(c.dirs) != 1 {
+			t.Fatal("idle expiry did not distinguish active and cold entries")
+		}
+		if b.used.Load() != int64(c.bytes)+c.dirBytes+c.walkBytes {
+			t.Fatal("incorrect partial refund")
+		}
+		advance(15 * time.Minute)
+		if c.texts != nil || c.oldest != nil || c.newest != nil || c.walked || c.dirs != nil || c.walk != nil || c.scratch[0] != nil || c.textTimer != nil || c.dirTimer != nil || b.used.Load() != 0 {
+			t.Fatal("idle state or budget remained pinned")
+		}
+	})
+}
+
+func TestCacheBudgetConcurrentWatermark(t *testing.T) {
+	b := &cacheBudget{limit: 16384}
+	var wg sync.WaitGroup
+	for i := range 32 {
+		wg.Go(func() {
+			c := cacheCharge{budget: b}
+			for j := range 500 {
+				want := int64((j + 1) * (i + 1) % 8192)
+				got := c.resize(want)
+				if used := b.used.Load(); used < 0 || used > b.limit || got < 0 || got > want {
+					t.Errorf("requested %d, got %d, total %d", want, got, used)
+				}
+			}
+			c.resize(0)
+		})
+	}
+	wg.Wait()
+	if n := b.used.Load(); n != 0 {
+		t.Fatalf("leaked %d bytes", n)
+	}
+}
+
+func TestCacheBudgetAcrossAllLayers(t *testing.T) {
+	b := &cacheBudget{limit: 8192}
+	var s Store
+	var c findCache
+	s.meta.charge.budget = b
+	s.entryBudget.charge.budget = b
+	sh := s.itemMeta.shard("item")
+	sh.charge.budget = b
+	c.textCharge.budget, c.knownCharge.budget, c.dirCharge.budget = b, b, b
+	s.meta.put("chat", metaStamp{}, &Chat{ID: "example"})
+	s.itemMeta.put("item", metaStamp{}, &Item{Title: "Example"})
+	addSyntheticEntryRows(&s.projectList, "example", 2, 512)
+	s.SetEntryIndexCacheBytes(2048)
+	c.entries(nil, func() map[string]Entry { return map[string]Entry{"one": {}} })
+	l := &dirListing{stat: fileStat{path: "docs"}, bytes: 512}
+	c.keepDir("docs", l)
+	for i := range 32 {
+		c.admit(newFindText(fileStat{path: fmt.Sprint(i)}, strings.Repeat("a", 1024)))
+	}
+	total := s.meta.bytes + sh.bytes + s.projectList.bytes + knownCacheBytes(c.metas, c.known) + c.dirBytes + int64(c.bytes)
+	if total != b.used.Load() || total > b.limit || c.bytes == 0 || len(c.texts) >= 6 {
+		t.Fatalf("combined caches retained %d, charged %d, text count %d", total, b.used.Load(), len(c.texts))
+	}
+	s.meta.drop("chat")
+	s.itemMeta.drop("item")
+	s.SetEntryIndexCacheBytes(1)
+	if b.used.Load() != knownCacheBytes(c.metas, c.known)+c.dirBytes+int64(c.bytes) {
+		t.Fatal("store did not refund its charges")
+	}
+	runtime.KeepAlive(&s)
+	runtime.KeepAlive(&c)
+}
+
+func TestFindWalkCannotPinUnchargedListing(t *testing.T) {
+	var e Engine
+	c := &e.find
+	c.dirCharge.budget = &cacheBudget{limit: 4096}
+	l := &dirListing{stat: fileStat{path: "docs"}, ents: make([]dirEnt, 1, 16)}
+	l.bytes = dirListingBytes("docs", l)
+	if l.bytes < 16*findDirEntryFixedBytes {
+		t.Fatal("listing capacity omitted")
+	}
+	c.keepDir("docs", l)
+	c.walk = &dirWalk{files: []*dirEnt{&l.ents[0]}}
+	c.scratch[0] = c.walk.files
+	c.accountWalkLocked()
+	if c.walk == nil {
+		t.Fatal("fitting walk dropped")
+	}
+	e.SetFindDirsCacheBytes(l.bytes - 1)
+	if c.dirs["docs"] != nil || c.walk != nil || c.scratch[0] != nil || c.dirCharge.budget.used.Load() != 0 {
+		t.Fatal("removed listing remains reachable through cached walk")
+	}
+}
+
+func TestFindAndMetadataLimitsRemainIndependent(t *testing.T) {
+	for _, key := range []string{metaCacheEnvBytes, itemMetaCacheEnvBytes, entryIndexEnvBytes, findKnownCacheEnvBytes, findTextCacheEnvBytes, findDirsCacheEnvBytes} {
+		t.Setenv(key, "32768")
+	}
+	var s Store
+	s.configureCacheLimits()
+	var c findCache
+	_, shardBytes := s.itemMeta.limits()
+	for _, limit := range []int64{s.meta.byteLimit(), shardBytes * itemMetaCacheShards, s.projectList.byteLimit(), c.knownLimit(), c.textLimit(), c.dirsLimit()} {
+		if limit != 32768 {
+			t.Fatalf("local override changed to %d", limit)
+		}
+	}
+}

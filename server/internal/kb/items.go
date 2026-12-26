@@ -953,7 +953,7 @@ func (s *searcher) scan(p string) {
 	readStart := time.Now()
 	t, _, ok := s.e.searchTextObserved(p, s.gen, s.recording, s.stats)
 	s.stats.readDone(readStart, ok)
-	if !ok || !hasAll(t.lower, s.ws) {
+	if !ok || !hasAll(t.forWords(s.ws), s.ws) {
 		return
 	}
 	rel, err := filepath.Rel(s.e.Store.Dir, p)

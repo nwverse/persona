@@ -406,8 +406,7 @@ func (s *tieredScan) scanText(rel string, t *findText, ok bool) {
 func (s *tieredScan) scanTextForRank(rel string, t *findText, ok, rank bool) {
 	if ok && s.scrubText != nil {
 		if scrubbed := s.scrubText(rel, t.raw); scrubbed != t.raw {
-			lower := fold(scrubbed)
-			t = &findText{stat: t.stat, raw: scrubbed, lower: lower, same: lower == scrubbed}
+			t = newFindText(t.stat, scrubbed)
 		}
 	}
 	if s.alias != nil && s.mode == fallbackNone {
@@ -418,10 +417,10 @@ func (s *tieredScan) scanTextForRank(rel string, t *findText, ok, rank bool) {
 		return
 	}
 	if s.mode == fallbackRelaxedOR {
-		if !hasAny(t.lower, s.ws) {
+		if !hasAny(t.forWords(s.ws), s.ws) {
 			return
 		}
-	} else if !hasAll(t.lower, s.ws) {
+	} else if !hasAll(t.forWords(s.ws), s.ws) {
 		return
 	}
 	var decoded hitJSON
@@ -517,7 +516,14 @@ func (s *tieredScan) scanFile(p, rel string) {
 // scanTextAlias is the strict same-line path with synonym OR groups. It is separate from scanText so the default
 // path keeps its original loop and field scoring exactly.
 func (s *tieredScan) scanTextAlias(rel string, t *findText, ok bool) {
-	if !ok || !s.alias.hasAll(t.lower) {
+	if !ok {
+		return
+	}
+	lower := t.raw
+	if !t.same {
+		lower = fold(t.raw)
+	}
+	if !s.alias.hasAll(lower) {
 		return
 	}
 	var decoded hitJSON
