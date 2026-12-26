@@ -73,6 +73,7 @@ import {
   domainDetailGeneration,
   domainDetailGenerationCurrent,
   domainDetailOwnerCache,
+  domainWaitingKey,
   invalidateDomainDetailCache,
   resetDomainDetailCache,
 } from "./domain-detail-cache";
@@ -2583,10 +2584,12 @@ async function enrichDomainWaitingRows(
   const now = Date.now();
   const pending: NonNullable<DomainTasksPage["tasks"]> = [];
   for (const summary of candidates) {
+    const waiting = domainWaitingKey(summary);
     const kept = cache.get(summary.id);
-    // A clock boundary can change the decision group without a task edit.
-    if (kept && kept.updatedAt === summary.updated_at && kept.todo.freshness === summary.freshness &&
-        kept.todo.freshness_reason === summary.freshness_reason && now - kept.at < DOMAIN_DETAIL_REMEMBER_MS) {
+    // A clock boundary can change the decision group without a task edit; a waiting-state change can too (#42750).
+    if (kept && kept.updatedAt === summary.updated_at && (kept.waiting ?? "") === waiting &&
+        kept.todo.freshness === summary.freshness && kept.todo.freshness_reason === summary.freshness_reason &&
+        now - kept.at < DOMAIN_DETAIL_REMEMBER_MS) {
       details.set(summary.id, kept.todo);
     } else {
       cache.delete(summary.id);
@@ -2621,7 +2624,7 @@ async function enrichDomainWaitingRows(
           // Only cache when no write/change invalidated this id during the read. The returned map may still paint
           // this read; the next read refetches the post-write detail.
           if (domainDetailGenerationCurrent(id, generation)) {
-            cache.set(id, { updatedAt: summary.updated_at, at: Date.now(), todo });
+            cache.set(id, { updatedAt: summary.updated_at, waiting: domainWaitingKey(summary), at: Date.now(), todo });
           }
         }
       } catch {

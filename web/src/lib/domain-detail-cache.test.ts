@@ -3,6 +3,7 @@ import {
   domainDetailGeneration,
   domainDetailGenerationCurrent,
   domainDetailOwnerCache,
+  domainWaitingKey,
   invalidateDomainDetailCache,
   resetDomainDetailCache,
 } from "./domain-detail-cache";
@@ -52,5 +53,14 @@ describe("domain detail cache invalidation (#38691 P2)", () => {
     const generation = domainDetailGeneration("t1");
     invalidateDomainDetailCache();
     expect(domainDetailGenerationCurrent("t1", generation)).toBe(false);
+  });
+
+  it("keys a cached waiting detail by its waiting state, not only updated_at (#42750)", () => {
+    const working = { phase: "working", ask_pending: false };
+    expect(domainWaitingKey(working)).not.toBe(domainWaitingKey({ ...working, phase: "needs_you" }));
+    expect(domainWaitingKey(working)).not.toBe(domainWaitingKey({ ...working, ask_pending: true }));
+    expect(domainWaitingKey({ phase: "needs_you", ask_pending: true, needs: { kind: "decision", since: "t1" } }))
+      .not.toBe(domainWaitingKey({ phase: "needs_you", ask_pending: true, needs: { kind: "decision", since: "t2" } }));
+    expect(domainWaitingKey(working)).toBe(domainWaitingKey({ ...working }));
   });
 });

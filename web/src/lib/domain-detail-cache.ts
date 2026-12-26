@@ -7,6 +7,8 @@ import type { Todo } from "./todos";
  */
 export interface DomainDetailCacheEntry {
   updatedAt: string;
+  /** Waiting-state key of the summary row: a changed phase or ask round also refetches when updated_at stays put. */
+  waiting?: string;
   at: number;
   todo: Todo;
 }
@@ -16,6 +18,14 @@ const domainDetailCache = new Map<string, Map<string, DomainDetailCacheEntry>>()
 // (possibly pre-write) answer. A full invalidation bumps the global epoch; a single-id invalidation bumps only that id.
 let globalGeneration = 0;
 const domainDetailGenerations = new Map<string, number>();
+
+/**
+ * The waiting fields a narrow summary carries: a task that moved to needs_you or opened a new ask refetches its detail
+ * even when updated_at stayed the same (#42750).
+ */
+export function domainWaitingKey(summary: { phase?: string; ask_pending?: boolean; needs?: { kind?: string; since?: string } }): string {
+  return [summary.phase ?? "", summary.ask_pending ? "1" : "0", summary.needs?.kind ?? "", summary.needs?.since ?? ""].join("|");
+}
 
 export function domainDetailOwnerCache(owner: string): Map<string, DomainDetailCacheEntry> {
   let cache = domainDetailCache.get(owner);
