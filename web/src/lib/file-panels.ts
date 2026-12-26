@@ -1,7 +1,8 @@
 // The file and Git panels' helpers and the file viewer's (badges, diff splitting, what a file is drawn as, text and JSON
 // preparation): lazily loaded with those panels, apart from lib/files.ts, which the first screen reads (#35560).
 
-import { below, DELIMITED_EXTS, extOf, OFFICE_CONVERTED, OFFICE_RENDERED, WORKBOOK_EXTS, type FileContent, type GitFile, type GitStatus, type ViewKind } from "./files";
+import { extOf, type FileContent, type GitFile, type GitStatus, type ViewKind } from "./files";
+import { below, DELIMITED_EXTS, OFFICE_CONVERTED, OFFICE_RENDERED, WORKBOOK_EXTS } from "./file-links";
 
 // ── Git ───────────────────────────────────────────────────
 

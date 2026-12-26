@@ -485,3 +485,60 @@ func TestPublicCatalogCachedAndReleasedBucketsIsolated(t *testing.T) {
 		}
 	}
 }
+
+func TestOrderGroupsCatalogDeclarations(t *testing.T) {
+	source := uiplacementscatalog.DefaultReleasedSource()
+	groups := source.OrderGroups()
+	want := map[assistantwire.UIPlacementRegionID][][]assistantwire.UIPlacementID{
+		"core/navigation.sidebar-conversations": {
+			{
+				"core/navigation.conversation-display",
+				"core/navigation.conversation-create",
+			},
+			{
+				"core/navigation.conversation-pinned-section",
+				"core/navigation.conversation-tag-groups",
+				"core/navigation.conversation-waiting-section",
+				"core/navigation.conversation-recent-section",
+			},
+		},
+		"core/navigation.sidebar-hover-card": {
+			{
+				"core/navigation.hover-activity",
+				"core/navigation.hover-machine",
+				"core/navigation.hover-workspace",
+				"core/navigation.hover-branch",
+				"core/navigation.hover-source",
+				"core/navigation.hover-todo",
+			},
+		},
+		uiplacementscatalog.MessageProcessBlocks: {
+			{
+				"core/message.thinking-block",
+				"core/message.work-steps",
+				"core/message.answer-body",
+				"core/message.turn-sources",
+				"core/message.turn-changes",
+			},
+		},
+	}
+	if !reflect.DeepEqual(groups, want) {
+		t.Fatalf("OrderGroups() = %+v, want %+v", groups, want)
+	}
+	if !reflect.DeepEqual(uiplacementscatalog.OrderGroups(), want) {
+		t.Fatal("package OrderGroups() diverged from ReleasedSource.OrderGroups()")
+	}
+
+	// Ungrouped regions return nil OrderGroups().
+	cat := uiplacementscatalog.PublicCatalog()
+	if reg, ok := cat.Region(uiplacementscatalog.ConversationHeader); !ok || reg.OrderGroups() != nil {
+		t.Fatalf("ConversationHeader OrderGroups() = %+v (ok=%v), want nil", reg.OrderGroups(), ok)
+	}
+
+	// Mutating returned map or slices must not leak into subsequent calls.
+	groups["core/navigation.sidebar-conversations"][0][0] = "core/mutated.entry"
+	delete(groups, uiplacementscatalog.MessageProcessBlocks)
+	if after := source.OrderGroups(); !reflect.DeepEqual(after, want) {
+		t.Fatalf("mutating OrderGroups() leaked into subsequent call: %+v", after)
+	}
+}

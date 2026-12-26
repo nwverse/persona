@@ -12,6 +12,8 @@ import (
 	"syscall"
 	"time"
 	"unicode/utf8"
+
+	"github.com/nwverse/persona/sdk/go/ext"
 )
 
 // Reading a feed over HTTP: conditional requests (ETag / If-Modified-Since), a size limit, redirects held to the
@@ -48,74 +50,62 @@ func newClient(getenv func(string) (string, bool)) *http.Client {
 		TLSHandshakeTimeout:   10 * time.Second,
 		ResponseHeaderTimeout: 20 * time.Second,
 	}
+	check := ext.NewRedirectCheck(ext.RedirectPolicy{
+		MaxRedirects:         redirectMost,
+		AllowCrossOrigin:     true,
+		AllowCrossOriginHead: true,
+		ErrorOnTooMany:       errRedirectTooMany,
+		CheckTarget:          checkRedirectHost,
+	})
 	return &http.Client{Transport: tr, Timeout: fetchTimeout,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= redirectMost {
-				return errors.New("跳转太多次")
+			err := check(req, via)
+			if err == nil {
+				return nil
 			}
-			if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
-				return errors.New("跳转到了不是 http(s) 的地址")
+			// The shared policy returns its reason-bearing error for generic
+			// invariant failures; translate that to this extension's wording.
+			var rejected *ext.RedirectRejectError
+			if errors.As(err, &rejected) {
+				return redirectRejectError(rejected.Reason)
 			}
-			// https may not be downgraded, and a feed may not send the reader on to this machine
-			if via[0].URL.Scheme == "https" && req.URL.Scheme == "http" {
-				return errors.New("从 https 跳转到了 http")
-			}
-			// Credentials and proxy credentials never follow a cross-origin redirect: the
-			// target differs in scheme, host or effective port from the initial request or
-			// from the previous hop (the request that answered this redirect).
-			previous := via[len(via)-1]
-			if !sameOrigin(req.URL, via[0].URL) || (previous != nil && !sameOrigin(req.URL, previous.URL)) {
-				for _, header := range sensitiveRedirectHeaders {
-					req.Header.Del(header)
-				}
-			}
-			// Compare canonical hosts so a host that differs only by a trailing root dot
-			// (for example localhost. or the sandbox egress host) cannot slip past the
-			// loopback/sandbox checks.
-			h := canonicalHost(req.URL.Hostname())
-			if h != canonicalHost(via[0].URL.Hostname()) {
-				if isLoopbackHost(h) || isSandboxHost(h) {
-					return errors.New("跳转到了本机地址")
-				}
-				if ip := net.ParseIP(h); ip != nil && blockedIP(ip) {
-					return errors.New("跳转到了不能读的地址")
-				}
-			}
-			return nil
+			// Configured errors (too many hops) and the host guard's own Chinese
+			// errors are already worded for this extension.
+			return err
 		}}
 }
 
-// sensitiveRedirectHeaders are credentials that must not be copied to a different
-// origin on redirect. The standard library already drops the first four in some
-// cases, but it keeps them for subdomains and omits Proxy-Authorization, so the
-// redirect policy removes them explicitly once an origin change is detected.
-var sensitiveRedirectHeaders = []string{
-	"Authorization",
-	"Cookie",
-	"Proxy-Authorization",
+// errRedirectTooMany is the message for the shared hop limit.
+var errRedirectTooMany = errors.New("跳转太多次")
+
+// redirectRejectError keeps the existing Chinese wording for the generic
+// redirect invariants. Every message contains “跳转” so explain() groups it
+// with the other redirect failures.
+func redirectRejectError(reason ext.RedirectReason) error {
+	switch reason {
+	case ext.RedirectUnsupportedScheme:
+		return errors.New("跳转到了不是 http(s) 的地址")
+	case ext.RedirectDowngrade:
+		return errors.New("从 https 跳转到了 http")
+	default:
+		return errors.New("跳转到了不安全的地址")
+	}
 }
 
-// effectivePort returns the port a URL connects to when Port() is empty: the scheme's
-// default port (80 for http, 443 for https).
-func effectivePort(u *url.URL) string {
-	if p := u.Port(); p != "" {
-		return p
+// checkRedirectHost keeps the extension-specific loopback, sandbox and
+// link-local/metadata guard for a redirect whose host changes from the first
+// address. The shared policy already handled scheme, port and credential rules.
+func checkRedirectHost(req *http.Request, via []*http.Request) error {
+	h := ext.CanonicalHost(req.URL.Hostname())
+	if h != ext.CanonicalHost(via[0].URL.Hostname()) {
+		if isLoopbackHost(h) || isSandboxHost(h) {
+			return errors.New("跳转到了本机地址")
+		}
+		if ip := net.ParseIP(h); ip != nil && blockedIP(ip) {
+			return errors.New("跳转到了不能读的地址")
+		}
 	}
-	if strings.EqualFold(u.Scheme, "https") {
-		return "443"
-	}
-	return "80"
-}
-
-// sameOrigin reports whether two URLs share scheme, canonical host and effective
-// port, so a default port and its explicit form are the same origin.
-func sameOrigin(a, b *url.URL) bool {
-	if a == nil || b == nil {
-		return false
-	}
-	return strings.EqualFold(a.Scheme, b.Scheme) &&
-		canonicalHost(a.Hostname()) == canonicalHost(b.Hostname()) &&
-		effectivePort(a) == effectivePort(b)
+	return nil
 }
 
 // fetchResult is one read of a feed.

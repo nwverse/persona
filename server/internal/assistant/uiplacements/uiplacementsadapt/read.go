@@ -11,10 +11,11 @@ import (
 	"github.com/nwverse/persona/server/internal/settingshape"
 )
 
-// ReleasedSource supplies the frozen released behavior for a host across all of its form factors.
-// Catalog task C implements this seam; before it lands, callers leave it nil or inject test catalogs.
+// ReleasedSource supplies the frozen released behavior for a host across all of its form factors, along with
+// optional per-region co-orderable entry groups shared by server-resolved reads and diff planning.
 type ReleasedSource interface {
 	ReleasedForHost(host assistantwire.UIPlacementHost) []assistantwire.UIPlacementResolvedBucket
+	OrderGroups() map[assistantwire.UIPlacementRegionID][][]assistantwire.UIPlacementID
 }
 
 // ReadResolved extends Read with the server-resolved effective layout for every form factor of host.
@@ -37,7 +38,7 @@ func ReadResolved(current Record, recommendation assistantwire.UIPlacementRecomm
 	if current.EntryPresentation {
 		releasedRows, mergedComposerScopes, composerStatusSet = normalizeResolvedComposerReleased(row.Value(), layout, rec, host, releasedRows)
 	}
-	catalog, err := decodeReleasedCatalog(releasedRows)
+	catalog, err := decodeReleasedCatalog(releasedRows, released.OrderGroups())
 	if err != nil {
 		return assistantwire.UIPlacementState{}, err
 	}
@@ -205,7 +206,10 @@ func (row storedLayout) arrangeResolvedComposer(
 	}
 }
 
-func decodeReleasedCatalog(rows []assistantwire.UIPlacementResolvedBucket) (catalog uiplacements.ReleasedCatalog, err error) {
+func decodeReleasedCatalog(
+	rows []assistantwire.UIPlacementResolvedBucket,
+	orderGroups map[assistantwire.UIPlacementRegionID][][]assistantwire.UIPlacementID,
+) (catalog uiplacements.ReleasedCatalog, err error) {
 	d := decoder{}
 	regions := make([]uiplacements.ReleasedRegion, 0, len(rows))
 	for _, row := range rows {
@@ -254,10 +258,35 @@ func decodeReleasedCatalog(rows []assistantwire.UIPlacementResolvedBucket) (cata
 				return catalog, d.err
 			}
 		}
-		regions = append(regions, read(&d, uiplacements.RestoreReleasedRegion(target, style, entries)))
+		region := read(&d, uiplacements.RestoreReleasedRegion(target, style, entries))
 		if d.err != nil {
 			return catalog, d.err
 		}
+		if rawGroups := orderGroups[row.RegionID]; len(rawGroups) > 0 {
+			groups := make([]uiplacements.OrderGroup, 0, len(rawGroups))
+			for _, rawGroup := range rawGroups {
+				keys := make([]uiplacements.Key, 0, len(rawGroup))
+				for _, rawID := range rawGroup {
+					keys = append(keys, read(&d, uiplacements.ParseKey(rawID.String())))
+					if d.err != nil {
+						return catalog, d.err
+					}
+				}
+				groups = append(groups, read(&d, uiplacements.NewOrderGroup(keys)))
+				if d.err != nil {
+					return catalog, d.err
+				}
+			}
+			groupSet := read(&d, uiplacements.RestoreOrderGroups(groups))
+			if d.err != nil {
+				return catalog, d.err
+			}
+			region = read(&d, region.WithOrderGroups(groupSet))
+			if d.err != nil {
+				return catalog, d.err
+			}
+		}
+		regions = append(regions, region)
 	}
 	catalog = read(&d, uiplacements.RestoreReleasedCatalog(regions))
 	if d.err != nil {

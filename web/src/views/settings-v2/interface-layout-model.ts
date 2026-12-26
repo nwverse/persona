@@ -1450,6 +1450,8 @@ export function applyOptimisticPlacementEdits(
           const beforeIdx = effBucket.entries.findIndex((e) => e.id === op.before_id);
           if (beforeIdx >= 0) effBucket.entries.splice(beforeIdx, 0, moved!);
           else effBucket.entries.push(moved!);
+          // A following edit's undo goes back to this order, not to the one before it.
+          ensureBucket(overrides, scope, region_id).order = effBucket.entries.map((e) => e.id);
         }
       }
     } else if (op.op === "clear_override") {
@@ -1522,6 +1524,8 @@ export function applyOptimisticPlacementEdits(
     }
   }
 
+  // Intentionally omit `resolved`: optimistic previews do not receive fresh server-resolved buckets,
+  // so consumers fall back to local merge over updated `layout`/`effective` until post-write GET refreshes `resolved`.
   return {
     layout: { ...snapshot.layout, baseline, overrides, ...(timeline ? { timeline } : {}) },
     recommendation: snapshot.recommendation,

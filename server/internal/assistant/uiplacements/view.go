@@ -194,11 +194,62 @@ func NewReleasedTarget(location Location, mount opt.Option[Label], rule CountRul
 	return out.Ok(ReleasedTarget{location: location, mount: mount, countRule: rule})
 }
 
+// OrderGroup is one co-orderable subset of entry keys within a region. The zero OrderGroup is empty.
+type OrderGroup struct {
+	orderGroup []Key
+}
+
+// NewOrderGroup validates that one co-orderable group is non-empty and contains no duplicate keys.
+func NewOrderGroup(keys []Key) (out outcome.Of[OrderGroup, Fail]) {
+	if len(keys) == 0 {
+		return out.Err(bad("orderGroup"))
+	}
+	seen := make(map[Key]bool, len(keys))
+	for _, key := range keys {
+		key.known()
+		if seen[key] {
+			return out.Err(bad("orderGroup"))
+		}
+		seen[key] = true
+	}
+	return out.Ok(OrderGroup{orderGroup: slices.Clone(keys)})
+}
+
+// OrderGroups is the disjoint set of co-orderable groups declared for one region. The zero OrderGroups is unset
+// (meaning all entries in the region belong to one region-wide group).
+type OrderGroups struct {
+	orderGroups []OrderGroup
+}
+
+// RestoreOrderGroups validates that a region's co-orderable groups are non-empty and pairwise disjoint.
+func RestoreOrderGroups(groups []OrderGroup) (out outcome.Of[OrderGroups, Fail]) {
+	if len(groups) == 0 {
+		return out.Err(bad("orderGroups"))
+	}
+	seen := make(map[Key]bool)
+	cloned := make([]OrderGroup, 0, len(groups))
+	for _, group := range groups {
+		if len(group.orderGroup) == 0 {
+			return out.Err(bad("orderGroups"))
+		}
+		for _, key := range group.orderGroup {
+			key.known()
+			if seen[key] {
+				return out.Err(bad("orderGroups"))
+			}
+			seen[key] = true
+		}
+		cloned = append(cloned, OrderGroup{orderGroup: slices.Clone(group.orderGroup)})
+	}
+	return out.Ok(OrderGroups{orderGroups: cloned})
+}
+
 // ReleasedRegion declares one scoped region's frozen released defaults and entry order. The zero ReleasedRegion is unset.
 type ReleasedRegion struct {
 	releasedTarget ReleasedTarget
 	style          Style
 	entries        []ReleasedEntry
+	orderGroups    OrderGroups
 }
 
 // RestoreReleasedRegion validates entry uniqueness for one released region declaration.
@@ -215,6 +266,16 @@ func RestoreReleasedRegion(target ReleasedTarget, style Style, entries []Release
 		seen[entry.key] = true
 	}
 	return out.Ok(ReleasedRegion{releasedTarget: target, style: style, entries: slices.Clone(entries)})
+}
+
+// WithOrderGroups attaches disjoint co-orderable groups to a released region. When set, each group permutes
+// strictly within its own occupied slots while entries absent from all groups retain their fixed released slots.
+func (r ReleasedRegion) WithOrderGroups(groups OrderGroups) (out outcome.Of[ReleasedRegion, Fail]) {
+	if r.releasedTarget.countRule == (CountRule{}) || len(groups.orderGroups) == 0 {
+		return out.Err(bad("orderGroups"))
+	}
+	r.orderGroups = groups
+	return out.Ok(r)
 }
 
 // ReleasedCatalog holds the frozen released declarations injected from the domain catalog.
@@ -412,12 +473,33 @@ func resolveRegion(layout Layout, recommendation Recommendation, region Released
 	}
 	collectFirstSeen(baseLayers)
 	collectFirstSeen(overrideLayers)
-	permuteResolved(entries, firstSeen)
-	for _, layer := range baseLayers {
-		permuteResolved(entries, filterActiveOrder(layer.order, activeSet))
-	}
-	for _, layer := range overrideLayers {
-		permuteResolved(entries, filterActiveOrder(layer.order, activeSet))
+	if len(region.orderGroups.orderGroups) == 0 {
+		permuteResolved(entries, firstSeen)
+		for _, layer := range baseLayers {
+			permuteResolved(entries, filterActiveOrder(layer.order, activeSet))
+		}
+		for _, layer := range overrideLayers {
+			permuteResolved(entries, filterActiveOrder(layer.order, activeSet))
+		}
+	} else {
+		for _, group := range region.orderGroups.orderGroups {
+			inGroup := make(map[Key]bool, len(group.orderGroup))
+			for _, id := range group.orderGroup {
+				if activeSet[id] {
+					inGroup[id] = true
+				}
+			}
+			if len(inGroup) < 2 {
+				continue
+			}
+			permuteResolved(entries, filterActiveOrder(firstSeen, inGroup))
+			for _, layer := range baseLayers {
+				permuteResolved(entries, filterActiveOrder(layer.order, inGroup))
+			}
+			for _, layer := range overrideLayers {
+				permuteResolved(entries, filterActiveOrder(layer.order, inGroup))
+			}
+		}
 	}
 
 	return ResolvedBucket{
