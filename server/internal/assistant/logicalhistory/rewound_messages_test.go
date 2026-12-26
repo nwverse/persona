@@ -36,6 +36,8 @@ type rewoundChat struct {
 	did []string
 	// waits is the signal that cannot be raised yet.
 	waits string
+	// looked comes once a look has read what is there, and before it writes down what is settled.
+	looked func()
 }
 
 type rewoundStore struct {
@@ -129,8 +131,17 @@ func newRewoundChat(t *testing.T) *rewoundChat {
 	return h
 }
 
+// Lock and Unlock keep supervision from telling anything.
+func (h *rewoundChat) Lock() {
+	if f := h.looked; f != nil {
+		h.looked = nil
+		f()
+	}
+}
+func (h *rewoundChat) Unlock() {}
+
 func (h *rewoundChat) manager() *Component {
-	return New(h, nil, WithRewound(&sync.Mutex{}, func(_ context.Context, _ string, signal json.RawMessage, _ time.Time) bool {
+	return New(h, nil, WithRewound(h, func(_ context.Context, _ string, signal json.RawMessage, _ time.Time) bool {
 		h.did = append(h.did, "raise "+strings.Trim(string(signal), `"`))
 		return string(signal) != `"`+h.waits+`"`
 	}, func(_ context.Context, sender, _, id string, _ time.Time) bool {
@@ -321,5 +332,22 @@ func TestAnOldRewindTakesNoNewOneWithIt(t *testing.T) {
 	h.settles(31 * 24 * time.Hour)
 	if left := h.unsettled(); len(left) != 0 {
 		t.Fatalf("an old one: %v", left)
+	}
+}
+
+// A rewind that did nothing is given up after a while. One that is asked for right then, and does take the messages out, loses none.
+func TestARewindWhileAnOldOneIsGivenUp(t *testing.T) {
+	h := newRewoundChat(t)
+	h.rewind("sup", errors.New("the connection was lost"))
+	h.items = newRewoundChat(t).items // it never got there
+	h.looked = func() { h.rewind("sup", nil) }
+	h.settles(rewindSettles + time.Minute)
+	if len(h.unsettled()) != 1 {
+		t.Fatal("what the second one took out is forgotten")
+	}
+	h.settles(time.Minute, "raise one", "tell peer of relay-rel")
+	h.settles(time.Minute)
+	if left := h.unsettled(); len(left) != 0 {
+		t.Fatalf("not settled: %v", left)
 	}
 }

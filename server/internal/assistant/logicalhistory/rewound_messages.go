@@ -29,7 +29,7 @@ import (
 // supervisor by then, one beside it still waits, or the manager ends in between.
 const (
 	rewindsKey = "assistant.rewinds"     // the conversations whose rewind is not settled, by id
-	toldKey    = "assistant.rewind_told" // the signals supervision messages told, by the slot a newer one of the same task and kind takes
+	toldKey    = "assistant.rewind_told" // the signals supervision messages told, by the slot a newer one of the same task, kind and Agent takes
 	// rewindSoon is how long the computer may take to say what it left out and what it holds.
 	rewindSoon = 10 * time.Second
 	// rewindSettles is how long a rewind that was asked for can still take a message out: longer than a turn takes to stop.
@@ -207,8 +207,9 @@ func (c *Component) SettleRewinds(ctx context.Context) {
 		if time.Since(r.Asked) <= rewindForget && !slices.Contains(slices.Collect(maps.Values(settled)), true) {
 			continue
 		}
-		if err := c.takeOff(ctx, sid, func(now unsettledRewind, m relayedMessage) bool { // another rewind may have been asked for since
-			return settled[m.ID] || time.Since(now.Asked) > rewindForget
+		if err := c.takeOff(ctx, sid, func(now unsettledRewind, m relayedMessage) bool {
+			// Another rewind may have been asked for since: what was still there may have gone with that one.
+			return settled[m.ID] && (gone[m.ID] || now.Asked.Equal(r.Asked)) || time.Since(now.Asked) > rewindForget
 		}); err != nil {
 			c.host.Logf("rewind of %s settled: %v", textfmt.Short(sid), err)
 		}

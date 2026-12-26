@@ -39,9 +39,15 @@ func SettledBy(kind string) Settlement {
 	return ByFollowUp()
 }
 
-// Settled says a signal told at told was dealt with since. followedUp: its supervisor reviewed the task or wrote to its Agent since.
-// agents: the ones it is about, as they are now.
-func (by Settlement) Settled(followedUp bool, agents []proto.Session, told time.Time) bool {
-	return by.followUp && followedUp ||
+// Settled says a signal told at told was dealt with since. reviewed: its supervisor reviewed the task since; wrote: or wrote to one of its
+// Agents. agents: the task's, as they are now. While the one the signal names (session on machine) is among them, what another one does
+// says nothing about it, and what was written may have gone to another one unless it moved since. A signal that names none was raised when
+// all of them had stopped.
+func (by Settlement) Settled(reviewed, wrote bool, agents []proto.Session, machine, session string, told time.Time) bool {
+	if i := slices.IndexFunc(agents, func(c proto.Session) bool { return c.SessionID == session && c.MachineID == machine }); i >= 0 && len(agents) > 1 {
+		agents = agents[i : i+1]
+		wrote = wrote && taskprojection.LastSessionProgress(agents[0]).After(told)
+	}
+	return by.followUp && (reviewed || wrote) ||
 		by.work && slices.ContainsFunc(agents, func(c proto.Session) bool { return taskprojection.WorkedSince(c, told) })
 }

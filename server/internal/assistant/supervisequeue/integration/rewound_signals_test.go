@@ -139,6 +139,8 @@ func (w *rewoundWorld) raise(signals ...map[string]any) {
 			id += ":" + g["Report"].(string)
 		} else if g["Kind"] == "leader_down" {
 			id = leaderdown.ID("server", g["Session"].(string))
+		} else if g["Kind"] == "direction_idle" {
+			id = "direction_idle@" + g["Key"].(string)
 		}
 		pending[id] = g
 	}
@@ -433,7 +435,9 @@ func (w *rewoundWorld) about(todo string, n int) (count int) {
 }
 
 // The watch looks at a task while its signal waits to be told once more, and raises what it sees. That brings no words back and loses
-// nothing: the same signal, or a newer one that says the same, is told in short, and one that is news is told as it always is.
+// nothing: the same signal, or a newer one that says the same, is told in short, and one that is news is told as it always is. Once what
+// was told is not remembered any more, nobody knows whether a newer one is news, and it is told in short. So is one that is told in short
+// and seen again by a manager that starts much later.
 func TestTheWatchDoesNotReplaceARewoundSignal(t *testing.T) {
 	observed := func(words string) map[string]any {
 		return map[string]any{"verdict": "pending_review", "at": time.Now().UTC(),
@@ -448,6 +452,7 @@ func TestTheWatchDoesNotReplaceARewoundSignal(t *testing.T) {
 		"the same review":                    {"pending_review", false, true, 0},
 		"the same undecidable, much later":   {"needs_user", false, true, 40 * time.Minute},
 		"another review that says the same":  {"pending_review", true, true, 0},
+		"another review, much later":         {"pending_review", true, true, 40 * time.Minute},
 		"another time-out":                   {"timed_out", true, false, 0},
 		"a parked task's summary of the day": {"parked", false, true, 0},
 	} {
@@ -482,6 +487,11 @@ func TestTheWatchDoesNotReplaceARewoundSignal(t *testing.T) {
 				}
 				if short := strings.Contains(again, "in a message that was rewound away"); short != c.short || short && strings.Contains(again, refusedText) {
 					t.Fatalf("told in short: %v, want %v\n%s", short, c.short, again)
+				}
+				time.Sleep(40 * time.Minute) // sleep-ok: advances only the synctest virtual clock
+				w.liveFor(9, func(*assistant.Service) {})
+				if later := strings.Join(w.sentSince(1), "\n"); c.short && strings.Contains(later, refusedText) {
+					t.Fatalf("the words are back after a while: %s", later)
 				}
 			})
 		})
@@ -552,51 +562,315 @@ func TestAManagerThatEndsAfterItRaisedASignal(t *testing.T) {
 	})
 }
 
-// What was dealt with since is not told again, whatever shows that: its supervisor followed up, or the conversation it is about is at work
-// again. An error that cut its next turn off does not show it.
+// What was dealt with since is not told again, whatever shows that: its supervisor followed up, or its Agent is at work again.
 func TestARewoundSignalThatWasDealtWith(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		w := newRewoundWorld(t, map[string]string{"todo_answered": "", "todo_open": "", "todo_works": "", "todo_stopped": ""})
 		for _, id := range []string{"todo_works", "todo_stopped"} {
-			w.links = append(w.links, db.TodoAgentRow{TodoID: id, MachineID: "server", SessionID: "agent of " + id, LinkedAt: time.Now().UTC(), Agent: "claude"})
-			w.hub.sessions = append(w.hub.sessions, proto.Session{SessionID: "agent of " + id, MachineID: "server", Status: proto.StatusIdle, State: proto.StateIdle, UpdatedAt: time.Now().UTC()})
+			w.agent(id, "agent of "+id, "overloaded")
 		}
-		leads := []string{"lead-idle", "lead-works", "lead-failed"}
-		for _, id := range leads {
-			w.hub.sessions = append(w.hub.sessions, proto.Session{SessionID: id, MachineID: "server", Assistant: true, Status: proto.StatusIdle, Title: "Name of " + id})
-		}
-		signals := []map[string]any{signalOf("todo_answered", "owner_cannot_answer", ""), signalOf("todo_open", "owner_cannot_answer", ""),
-			signalOf("todo_works", "interrupted", ""), signalOf("todo_stopped", "interrupted", "")}
-		for _, id := range leads {
-			g := signalOf("", "leader_down", "")
-			g["To"], g["RaisedBy"], g["Machine"], g["Session"] = rewoundChat, id, "server", id
-			signals = append(signals, g)
-		}
-		w.raise(signals...)
+		w.raise(signalOf("todo_answered", "owner_cannot_answer", ""), signalOf("todo_open", "owner_cannot_answer", ""),
+			signalOf("todo_works", "interrupted", ""), signalOf("todo_stopped", "interrupted", ""))
 		w.live()
-		if first := w.sentSince(0); len(first) != 1 || strings.Count(first[0], "signal=leader_down") != 3 {
-			t.Fatalf("told at first: %q", first)
-		}
 		now := time.Now().UTC()
 		w.supervise("todo_answered", func(r *db.TodoSupervisionRow) { r.FollowedUpAt = &now })
 		for i := range w.hub.sessions {
-			switch c := &w.hub.sessions[i]; c.SessionID {
-			case "agent of todo_works":
-				c.Status, c.State, c.UpdatedAt = proto.StatusWorking, proto.StateWorking, now
-			case "lead-works":
-				c.Work = &proto.WorkState{TurnAt: now}
-			case "lead-failed":
-				c.Work, c.TurnError = &proto.WorkState{TurnAt: now}, "overloaded"
+			if c := &w.hub.sessions[i]; c.SessionID == "agent of todo_works" {
+				c.Status, c.State, c.UpdatedAt, c.TurnError = proto.StatusWorking, proto.StateWorking, now, ""
 			}
 		}
 		w.rewind(rewoundChat)
 		w.live()
-		again := strings.Join(w.sentSince(1), "\n")
-		if strings.Contains(again, "todo_answered") || !strings.Contains(again, "todo_open") || strings.Contains(again, "todo_works") || !strings.Contains(again, "todo_stopped") ||
-			strings.Count(again, "signal=leader_down") != 2 { // all but the one that works
-			t.Errorf("told again: %s", again)
+		for id, want := range map[string]int{"todo_answered": 0, "todo_open": 1, "todo_works": 0, "todo_stopped": 1} {
+			if w.about(id, 0) != 1+want {
+				t.Errorf("%s is not told again %d times: %q", id, want, w.sentSince(0))
+			}
 		}
 	})
+}
+
+// A direction that had another turn since, ended or was archived is not told of again. An error that cut that turn off changes nothing.
+// Its leader is an Assistant conversation, whose turns leave no Work record.
+func TestARewoundSignalOfADirection(t *testing.T) {
+	for name, c := range map[string]struct {
+		since func(w *rewoundWorld, lead *proto.Session, now time.Time)
+		want  int
+	}{
+		"nothing since": {func(*rewoundWorld, *proto.Session, time.Time) {}, 1},
+		"another turn":  {func(_ *rewoundWorld, lead *proto.Session, now time.Time) { lead.UpdatedAt = now }, 0},
+		"a turn cut off": {func(_ *rewoundWorld, lead *proto.Session, now time.Time) {
+			lead.UpdatedAt, lead.TurnError = now, "overloaded"
+		}, 1},
+		"it is archived": {func(w *rewoundWorld, _ *proto.Session, now time.Time) {
+			w.st.seedSetting("assistant.archived", map[string]any{"lead": map[string]any{"machine_id": "server", "at": now, "by": "user"}})
+		}, 0},
+		"it ended": {func(w *rewoundWorld, _ *proto.Session, now time.Time) {
+			w.st.seedSetting("assistant.directions", map[string]any{"lead": map[string]any{"by": "user", "at": now, "ended_at": now}})
+		}, 0},
+		"it still stands": {func(w *rewoundWorld, _ *proto.Session, now time.Time) {
+			w.st.seedSetting("assistant.directions", map[string]any{"lead": map[string]any{"by": "user", "at": now}})
+		}, 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				w := newRewoundWorld(t, nil)
+				start := time.Now().UTC()
+				w.hub.sessions = append(w.hub.sessions, proto.Session{SessionID: "lead", MachineID: "server", Assistant: true, Status: proto.StatusIdle, State: proto.StateIdle, UpdatedAt: start, Title: "Lead"})
+				down, idle := signalOf("", "leader_down", ""), signalOf("", "direction_idle", "")
+				down["To"], down["raised_by"], down["Machine"], down["Session"] = rewoundChat, "lead", "server", "lead"
+				idle["To"], idle["raised_by"], idle["Key"] = rewoundChat, "lead", "lead@"+start.Format(time.RFC3339)
+				w.raise(down, idle)
+				w.live()
+				c.since(w, &w.hub.sessions[2], time.Now().UTC())
+				w.rewind(rewoundChat)
+				w.live()
+				for _, kind := range []string{"leader_down", "direction_idle"} {
+					if n := strings.Count(strings.Join(w.sentSince(0), "\n"), "signal="+kind); n != 1+c.want {
+						t.Errorf("%s is told %d times, want %d: %q", kind, n, 1+c.want, w.sentSince(0))
+					}
+				}
+			})
+		})
+	}
+}
+
+// agent gives a task an Agent, which stopped; failed is the error that cut it off.
+func (w *rewoundWorld) agent(todo, id, failed string) {
+	at := time.Now().UTC()
+	w.links = append(w.links, db.TodoAgentRow{TodoID: todo, MachineID: "server", SessionID: id, LinkedAt: at, Agent: "claude"})
+	w.hub.sessions = append(w.hub.sessions, proto.Session{SessionID: id, MachineID: "server", Status: proto.StatusIdle, State: proto.StateIdle, TurnError: failed, UpdatedAt: at})
+}
+
+// A signal names the one of a task's Agents it is about. What another one does, or is told, settles nothing about it.
+func TestARewoundSignalOfOneOfTwoAgents(t *testing.T) {
+	for name, c := range map[string]struct {
+		works string
+		wrote bool // the supervisor wrote to the one that works
+		want  int
+	}{
+		"the other one works":               {"agent-b", false, 1},
+		"the other one works as it is told": {"agent-b", true, 1},
+		"it works again":                    {"agent-a", false, 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				w := newRewoundWorld(t, map[string]string{"todo_task": ""})
+				w.agent("todo_task", "agent-a", "overloaded")
+				w.agent("todo_task", "agent-b", "")
+				g := signalOf("todo_task", "interrupted", "")
+				g["Machine"], g["Session"], g["Key"] = "server", "agent-a", "placeholder@turn-1"
+				w.raise(g)
+				w.live()
+				if w.about("todo_task", 0) != 1 {
+					t.Fatalf("told at first: %q", w.sentSince(0))
+				}
+				now := time.Now().UTC()
+				for i := range w.hub.sessions {
+					if s := &w.hub.sessions[i]; s.SessionID == c.works {
+						s.Status, s.State, s.UpdatedAt, s.TurnError = proto.StatusWorking, proto.StateWorking, now, ""
+					}
+				}
+				if c.wrote {
+					w.supervise("todo_task", func(r *db.TodoSupervisionRow) { r.FollowedUpAt = &now })
+				}
+				w.rewind(rewoundChat)
+				w.live()
+				if n := w.about("todo_task", 1); n != c.want {
+					t.Fatalf("told %d times, want %d: %q", n, c.want, w.sentSince(1))
+				}
+			})
+		})
+	}
+}
+
+// The task has a leader Agent by now that cannot be reached, and the signal goes to the conversation above that one. It is still a rewound
+// one there: told in short while it stands, and not at all once it was dealt with.
+func TestARewoundSignalOfALeaderNobodyReaches(t *testing.T) {
+	for _, answered := range []bool{false, true} {
+		t.Run(map[bool]string{false: "it stands", true: "answered since"}[answered], func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				w := newRewoundWorld(t, map[string]string{"todo_task": "", "todo_lead": ""})
+				gone := time.Now().UTC()
+				w.links = append(w.links, db.TodoAgentRow{TodoID: "todo_lead", MachineID: "server", SessionID: "leader", LinkedAt: gone, ReleasedAt: &gone, Agent: "claude", Source: "leader"})
+				w.supervise("todo_task", func(r *db.TodoSupervisionRow) { r.SupervisorSource = "" }) // as a leader's worker has it
+				w.raise(signalOf("todo_task", "report", "question"))
+				w.live()
+				w.supervise("todo_task", func(r *db.TodoSupervisionRow) {
+					r.Supervisor = "server/leader"
+					if now := time.Now().UTC(); answered {
+						r.FollowedUpAt = &now
+					}
+				})
+				w.rewind(rewoundChat)
+				w.live()
+				w.live()
+				again := strings.Join(w.sentSince(1), "\n")
+				if n, want := w.about("todo_task", 1), map[bool]int{false: 1, true: 0}[answered]; n != want || want == 1 && !strings.Contains(again, "in a message that was rewound away") {
+					t.Fatalf("told %d times, want %d: %s", n, want, again)
+				}
+			})
+		})
+	}
+}
+
+// Two of a task's Agents were cut off one after the other, and both messages are rewound. That one of them works again settles its own.
+func TestRewoundSignalsOfTwoAgents(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w := newRewoundWorld(t, map[string]string{"todo_task": ""})
+		for _, id := range []string{"agent-a", "agent-b"} {
+			w.agent("todo_task", id, "overloaded")
+			g := signalOf("todo_task", "interrupted", "")
+			g["Machine"], g["Session"], g["Key"], g["Detail"] = "server", id, "placeholder@turn of "+id, refusedText+" by "+id
+			w.raise(g)
+			w.live()
+		}
+		if w.about("todo_task", 0) != 2 {
+			t.Fatalf("told at first: %q", w.sentSince(0))
+		}
+		b := &w.hub.sessions[3]
+		b.Status, b.State, b.UpdatedAt, b.TurnError = proto.StatusWorking, proto.StateWorking, time.Now().UTC(), ""
+		w.rewind(rewoundChat)
+		w.live()
+		w.live()
+		if n := w.about("todo_task", 2); n != 1 {
+			t.Fatalf("told %d times, want once for the one that still stands: %q", n, w.sentSince(2))
+		}
+	})
+}
+
+// busy has the supervising conversation in a turn, so that what it is told waits in its queue.
+func (w *rewoundWorld) busy(in bool) {
+	w.hub.sessions[0].Status, w.hub.sessions[0].State = proto.StatusIdle, proto.StateIdle
+	if in {
+		w.hub.sessions[0].Status, w.hub.sessions[0].State = proto.StatusWorking, proto.StateWorking
+	}
+}
+
+// A review that says what the rewound one said, and takes its place or joins it on its way through the queue, does not bring the words
+// back, and the task is told of once.
+func TestANewerSignalOnItsWayThroughTheQueueBringsNoWordsBack(t *testing.T) {
+	for _, name := range []string{"queued", "joins another message", "the rewound one is queued", "the rewound one comes back"} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				w := newRewoundWorld(t, map[string]string{"todo_task": "pending_review", "todo_other": ""})
+				w.reviews("todo_task", map[string]any{"verdict": "pending_review", "at": time.Now().UTC(),
+					"watch_observation": map[string]any{"hit": true, "result": map[string]any{"exit_code": 1, "summary": refusedText}}})
+				w.live()
+				if first := w.sentSince(0); len(first) != 1 || !strings.Contains(first[0], refusedText) {
+					t.Fatalf("told at first: %q", first)
+				}
+				if name == "the rewound one is queued" {
+					time.Sleep(40 * time.Minute) // sleep-ok: advances only the synctest virtual clock
+				}
+				w.rewind(rewoundChat)
+				w.gather()
+				w.liveFor(1, func(*assistant.Service) {}) // raised, and not told yet
+				w.busy(true)
+				switch name {
+				case "joins another message":
+					other := signalOf("todo_other", "report", "question")
+					other["Detail"], other["Ask"], other["Evidence"] = "another question", "", nil
+					w.queue(false, other)
+				case "the rewound one is queued":
+					w.liveFor(9, func(*assistant.Service) {})
+				case "the rewound one comes back":
+					w.queue(true, w.pending("todo_task|review"))
+				}
+				newer := time.Now().UTC()
+				w.supervise("todo_task", func(r *db.TodoSupervisionRow) { r.UpdatedAt = newer })
+				if name == "the rewound one comes back" {
+					g := signalOf("todo_task", "review", "")
+					g["Key"] = newer.Format(time.RFC3339Nano)
+					w.raise(g)
+					w.busy(false)
+				}
+				w.liveFor(9, func(*assistant.Service) {})
+				if kept := string(w.st.rawSetting(relaySettingKey)); strings.Contains(kept, refusedText) {
+					t.Errorf("the words wait in the queue: %s", kept)
+				}
+				w.busy(false)
+				w.liveFor(9, func(*assistant.Service) {})
+				w.liveFor(9, func(*assistant.Service) {})
+				n := 0
+				for _, text := range w.sentSince(1) {
+					n += strings.Count(text, "signal=review")
+					if i := strings.Index(text, "Title of todo_task"); i >= 0 && (strings.Contains(text[i:], refusedText) || !strings.Contains(text, "in a message that was rewound away")) {
+						t.Errorf("the words are back: %s", text)
+					}
+				}
+				if n != 1 {
+					t.Errorf("told %d times: %q", n, w.sentSince(1))
+				}
+			})
+		})
+	}
+}
+
+// So does a question that says the same, asked when what was told is not remembered any more and the rewound one is on its way in the queue.
+func TestAQuestionAskedAgainBehindTheRewoundOneBringsNoWordsBack(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w := newRewoundWorld(t, map[string]string{"todo_task": ""})
+		w.raise(signalOf("todo_task", "report", "question"))
+		w.live()
+		time.Sleep(40 * time.Minute) // sleep-ok: advances only the synctest virtual clock
+		w.rewind(rewoundChat)
+		w.busy(true)
+		w.live()
+		if queued := string(w.st.rawSetting(relaySettingKey)); !strings.Contains(queued, "in a message that was rewound away") {
+			t.Fatalf("not queued: %s", queued)
+		}
+		w.raise(signalOf("todo_task", "report", "question"))
+		w.live()
+		w.busy(false)
+		w.live()
+		if n := w.about("todo_task", 1); n != 1 || strings.Contains(strings.Join(w.sentSince(1), "\n"), refusedText) {
+			t.Fatalf("told %d times: %q", n, w.sentSince(1))
+		}
+	})
+}
+
+// A manager that ends between writing down that it tells a newer signal in short and telling it leaves that to the next one.
+func TestANewerSignalWhoseManagerEndedIsTold(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w := newRewoundWorld(t, map[string]string{"todo_task": ""})
+		first := signalOf("todo_task", "report", "question")
+		w.raise(first)
+		w.live()
+		newer := signalOf("todo_task", "report", "question")
+		newer["untold"], newer["PendingPredecessors"] = true, []any{first["Key"]}
+		w.raise(newer)
+		dedup := map[string]any{}
+		if err := json.Unmarshal(w.st.rawSetting("assistant.supervision_dedup"), &dedup); err != nil || len(dedup) == 0 {
+			t.Fatalf("what was told: %v, %v", dedup, err)
+		}
+		dedup["rewound|todo_task|report:question"] = map[string]any{"hash": newer["Key"], "at": time.Now().UTC(), "todo": "todo_task"}
+		w.st.seedSetting("assistant.supervision_dedup", dedup)
+		w.live()
+		if n := w.about("todo_task", 1); n != 1 || strings.Contains(strings.Join(w.sentSince(1), "\n"), refusedText) {
+			t.Fatalf("told %d times: %q", n, w.sentSince(1))
+		}
+	})
+}
+
+// pending is the signal of slot id that is raised and not told yet.
+func (w *rewoundWorld) pending(id string) (g map[string]any) {
+	w.t.Helper()
+	var relay struct {
+		Pending map[string]map[string]any `json:"supervise_pending"`
+	}
+	if err := json.Unmarshal(w.st.rawSetting(relaySettingKey), &relay); err != nil || relay.Pending[id] == nil {
+		w.t.Fatalf("%s is not raised: %v", id, err)
+	}
+	return relay.Pending[id]
+}
+
+// queue puts a supervision message at the head of the supervising conversation's queue; withdrawn is one that is taken out again.
+func (w *rewoundWorld) queue(withdrawn bool, g map[string]any) {
+	relay := map[string]json.RawMessage{}
+	_ = json.Unmarshal(w.st.rawSetting(relaySettingKey), &relay)
+	relay["queue"], _ = json.Marshal(map[string]any{rewoundChat: []map[string]any{{"Tool": "supervise", "At": time.Now().UTC(), "Text": "a digest", "Withdrawn": withdrawn,
+		"Signals": mustMarshalSignals(w.t, []map[string]any{g})}}})
+	w.st.seedSetting(relaySettingKey, relay)
 }
 
 // While the database does not answer, the sender's notice waits. A sender that is deleted gets none.

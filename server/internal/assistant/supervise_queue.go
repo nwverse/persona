@@ -634,7 +634,7 @@ func (s *Service) recheckQueuedDigestAtDetailed(ctx context.Context, to string, 
 		}
 	}
 	// A crash after the rewrite must leave every deferred signal in the durable outbox.
-	state.SupervisePending, deferred = supervisequeue.WithDeferred(state.SupervisePending, deferred, superviseSignal.id)
+	state.SupervisePending, deferred = supervisequeue.WithDeferred(state.SupervisePending, deferred, superviseSignal.id, superviseSignal.over)
 	// Save moves and the corresponding source removal together, before anything can send the new payload.
 	if _, err := s.commitRelayLocked(ctx, state); err != nil {
 		b.mu.Unlock()
@@ -761,7 +761,7 @@ func (s *Service) noteToldSignals(ctx context.Context, to string, msg relayMsg, 
 		if in := g.Inbox; in != nil {
 			g.Inbox = &prompts.SuperviseInbox{Item: in.Item, URL: in.URL, ToAgent: in.ToAgent, AfterAcceptance: in.AfterAcceptance, PRs: in.PRs}
 		}
-		told[g.id()], _ = json.Marshal(g)
+		told[g.id()+"@"+g.Session], _ = json.Marshal(g) // one Agent's does not take the place of another's
 	}
 	s.logicalHistory().NoteTold(ctx, to, relayMsgID(to, msg), cmp.Or(msg.TriedAt, msg.At), told)
 }
@@ -793,6 +793,9 @@ func (s *Service) rewoundEntry(ctx context.Context, g superviseSignal, web strin
 	agents := s.taskAgents(ctx, t)
 	agents = currentTaskAgents(agents, supersededAgents(t, agents))
 	if g.Todo == "" { // it is about a direction's own conversation
+		if closed, known := (&directionIdleHost{Base: s, s: s}).Closed(ctx, g.RaisedBy); closed || !known {
+			return prompts.SuperviseEntry{}, false, !known
+		}
 		lead, _ := s.session(ctx, cmp.Or(g.Machine, s.directionMachineNow(ctx, g.RaisedBy)), cmp.Or(g.Session, g.RaisedBy))
 		agents = []proto.Session{lead}
 	}
@@ -802,7 +805,9 @@ func (s *Service) rewoundEntry(ctx context.Context, g superviseSignal, web strin
 	} else if g.inboxForwardFailed() || g.Kind == sigInbox && g.Inbox != nil && g.Inbox.ToAgent == "unhandled" {
 		by = supervisequeue.ByState()
 	}
-	if v := t.Supervision; by.Settled(v != nil && v.FollowedUpAt != nil && v.FollowedUpAt.After(g.Rewound), agents, g.Rewound) {
+	v := cmp.Or(t.Supervision, &Supervision{})
+	reviewed := slices.ContainsFunc(v.Reviews, func(r TaskReview) bool { return r.By == "" && r.At.After(g.Rewound) })
+	if by.Settled(reviewed, v.FollowedUpAt != nil && v.FollowedUpAt.After(g.Rewound), agents, s.canonical(g.Machine), g.Session, g.Rewound) {
 		return prompts.SuperviseEntry{}, false, false
 	}
 	g.Rewound, g.queuedCopy = time.Time{}, true

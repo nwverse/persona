@@ -238,7 +238,7 @@ type superviseSignal struct {
 	batchUntil   time.Time
 	stalledShell string              // current stall identity, recomputed at final screening only
 	Rewound      time.Time           `json:"rewound,omitzero"` // when it was told in a message a rewind took out: it is told once more, without the words (rewoundEntry)
-	Untold       bool                `json:"untold,omitzero"`  // it, or the one it takes the place of in the outbox, is Rewound: no fingerprint says it was told
+	Untold       bool                `json:"untold,omitzero"`  // it, or one it took the place of (over), is Rewound: no fingerprint says it was told
 	hold         supervisequeue.Hold // a put-back's wait before it is taken again; the same Key raised again keeps it
 	askOnly      bool                // signalAgain asks whether raising it would add it to the outbox; it is not added
 	queuedCopy   bool                // read from the queue: marked as told when that took it, which its own check looks past
@@ -416,6 +416,15 @@ func (g superviseSignal) id() string {
 		return g.Kind + "@" + g.Key
 	}
 	return g.Todo + "|" + g.Kind
+}
+
+// over is g in the place of cur, which was not told: that cur was rewound goes on with g, also when g is the watch's sight of cur itself.
+func (g superviseSignal) over(cur superviseSignal) superviseSignal {
+	g.Untold = g.Untold || cur.Untold
+	if cur.Key == g.Key {
+		g.Rewound = cmp.Or(g.Rewound, cur.Rewound)
+	}
+	return g
 }
 func (g superviseSignal) decisionHandback() bool {
 	return supervisequeue.IsDecisionHandoff(g.Kind, g.Key, g.Handoff)
@@ -1491,10 +1500,9 @@ func (s *Service) queueSignalReplacing(old *superviseSignal, g superviseSignal) 
 		// sendDigest may already have taken the older stretch out of b.pending. Its durable outbox entry remains until
 		// real delivery or queue admission, so it is the reliable evidence that this different Key replaces an unACKed one.
 		if cur, ok := pending[g.id()]; ok {
-			g.PendingPredecessors, g.Untold = slices.Clone(cur.PendingPredecessors), cur.Untold
-			if cur.Key == g.Key {
-				g.Rewound = cur.Rewound // the watch's sight of a rewound one does not bring its words back
-			} else if !slices.Contains(g.PendingPredecessors, cur.Key) {
+			g = g.over(cur)
+			g.PendingPredecessors = slices.Clone(cur.PendingPredecessors)
+			if cur.Key != g.Key && !slices.Contains(g.PendingPredecessors, cur.Key) {
 				g.PendingPredecessors = append(g.PendingPredecessors, cur.Key)
 			}
 		}

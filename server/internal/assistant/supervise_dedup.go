@@ -227,11 +227,12 @@ func (s *Service) reserveSupervisionDelivery(ctx context.Context, entries []prom
 		return nil, signals, nil, errors.New("load supervision outbox")
 	}
 	pending := maps.Clone(r.st.SupervisePending)
-	queued := make(map[[3]string]bool)
+	queued, waiting := make(map[[3]string]bool), map[string]bool{} // waiting: a rewound one is on its way in the queue
 	for msg, batch := range r.queuedSupervision() {
 		for _, g := range batch {
 			if g.Key != "" && !msg.Withdrawn {
 				queued[queuedSignalKey(g)] = true
+				waiting[g.id()] = waiting[g.id()] || !g.Rewound.IsZero()
 			}
 		}
 	}
@@ -251,16 +252,18 @@ func (s *Service) reserveSupervisionDelivery(ctx context.Context, entries []prom
 		} else if owned {
 			continue
 		}
+		current, undelivered := pending[signals[i].id()]
 		short := "rewound|" + signals[i].id()
 		if !signals[i].Rewound.IsZero() { // the message that left the fingerprint is gone: this one leaves its key, as it has no words
-			next[short] = superviseFingerprint{Hash: signals[i].Key, At: now.UTC()}
+			next[short] = superviseFingerprint{Hash: signals[i].Key, At: now.UTC(), Todo: signals[i].Todo}
 			out, kept, outKeys = append(out, entry), append(kept, signals[i]), append(outKeys, "")
 			continue
-		} else if signals[i].Key != "" && next[short].Hash == signals[i].Key {
+		}
+		again := signals[i].Key != "" && next[short].Hash == signals[i].Key && !current.Untold // after that window, still without the words
+		if again && window > 0 && now.Sub(next[short].At) < window {
 			continue
 		}
 		key, hash := digestFingerprint(entry, signals[i])
-		current, undelivered := pending[signals[i].id()]
 		seen, ok := next[key]
 		if !ok && signals[i].Kind == sigReport && strings.HasPrefix(signals[i].Key, "missing-delivery-pr:") {
 			legacy := signals[i]
@@ -277,9 +280,7 @@ func (s *Service) reserveSupervisionDelivery(ctx context.Context, entries []prom
 			altKey, _ := digestFingerprint(entry, alt)
 			seen, ok = next[altKey]
 		}
-		if ok && seen.Hash == hash && current.Untold {
-			entry = entry.AfterRewind() // the words are those of the message that is gone
-		} else if ok && seen.Hash == hash && (seen.Permanent || seen.Stale || seen.Todo != "" && (!seen.Routine || !policy.Enabled) || (!policy.Enabled || window > 0) && now.Sub(seen.At) < window) {
+		if ok && seen.Hash == hash && !current.Untold && (seen.Permanent || seen.Stale || seen.Todo != "" && (!seen.Routine || !policy.Enabled) || (!policy.Enabled || window > 0) && now.Sub(seen.At) < window) {
 			if seen.Permanent && seen.Key == "" {
 				continue // a delivered PR head is told once for good; a reserved Key still owes a delivery
 			}
@@ -294,6 +295,10 @@ func (s *Service) reserveSupervisionDelivery(ctx context.Context, entries []prom
 					signals[i].Todo, signals[i].Kind, signals[i].Key, seen.At.UTC().Format(time.RFC3339Nano), seen.Key)
 				continue
 			}
+		}
+		if again || (!ok || seen.Hash == hash) && (current.Untold || waiting[signals[i].id()]) { // the words are, or may be, those of the message that is gone
+			entry, signals[i].Detail, signals[i].Rewound = entry.AfterRewind(), "", now.UTC() // also where it is written anew: in the queue, or put back
+			next[short] = superviseFingerprint{Hash: signals[i].Key, At: now.UTC(), Todo: signals[i].Todo}
 		}
 		id := [2]string{key, hash}
 		if _, ok := b.resuming[id]; ok && delivery != digestDelivery {
@@ -672,12 +677,14 @@ func (s *Service) restoreDigest(signals []superviseSignal, at, prev time.Time) {
 			continue
 		}
 		cur, newer := b.pending[g.id()]
-		if !newer {
+		if cur = cur.over(g); !newer {
 			b.pending[g.id()] = g
 		} else if g.Kind == sigInbox && cur.Key != g.Key {
 			b.pending[g.id()] = joinInbox(g, cur) // the newer item, with the messages of both
 		} else if g.Kind == sigOutageRecovery {
 			b.pending[g.id()] = joinOutageRecovery(g, cur)
+		} else {
+			b.pending[g.id()] = cur
 		}
 		if p := b.pending[g.id()]; newer && p.Key == g.Key {
 			if p.deadlineWake() && g.NotBefore.After(p.NotBefore) {

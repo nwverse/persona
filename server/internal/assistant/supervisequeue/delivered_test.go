@@ -19,7 +19,7 @@ func TestDeferredCheckpoint(t *testing.T) {
 				delete(pending, g.id())
 			}
 			before := maps.Clone(pending)
-			next, staged := WithDeferred(pending, []testSignal{g, g}, testSignal.id)
+			next, staged := WithDeferred(pending, []testSignal{g, g}, testSignal.id, func(newer, _ testSignal) testSignal { return newer })
 			if !maps.Equal(before, pending) {
 				t.Fatal("staging mutated the durable snapshot")
 			}

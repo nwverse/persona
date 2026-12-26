@@ -616,6 +616,17 @@ func (s *Component) PublicRewindPreview(ctx context.Context, method, machine, se
 	return out
 }
 
+// PlainRewindPreview is out, what the computer answered call with, as PublicRewindPreview has it, for a conversation that was never
+// switched or cleared: it has no logical one. A rewind of an Agent's session is not written down (Rewind), so its preview stays as it is.
+func (c *Component) PlainRewindPreview(ctx context.Context, machine string, call devicewire.NodeCall, out any) any {
+	var p rewindCallParams
+	raw, ok := out.(json.RawMessage)
+	if !ok || call.Method != assistantwire.DeviceSessionRewindPreview || json.Unmarshal(call.Params, &p) != nil || !c.isRewindAssistantConversation(ctx, machine, string(p.SessionID)) {
+		return out
+	}
+	return c.PublicRewindPreview(ctx, call.Method, machine, string(p.SessionID), logwire.Segment{}, raw)
+}
+
 func (c *Component) dispatchSessionRewind(ctx context.Context, machine string, call devicewire.NodeCall, logicalConv *db.LogicalConversation) (json.RawMessage, error) {
 	if logicalConv != nil {
 		out, handled, err := c.host.LogicalRewind(ctx, machine, call)
