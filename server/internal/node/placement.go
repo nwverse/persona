@@ -261,6 +261,7 @@ func (n *Node) refreshHostInventoryWithFailures(ctx context.Context, strict bool
 			continue // the host left the registry meanwhile: its answer is not written back (#20028)
 		}
 		if o.absent {
+			answered = true
 			continue // the check only looks: the rows, and what they say of a session cut off, stay as they are
 		}
 		if o.err != nil && errors.Is(o.err, host.ErrNotRunning) {
