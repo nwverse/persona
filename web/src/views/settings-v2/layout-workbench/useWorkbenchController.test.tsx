@@ -202,6 +202,18 @@ describe("layout workbench controller", () => {
     expect(layoutHistoryStore.hasActiveSession(regular)).toBe(false);
   });
 
+  it("leaves the shown layout alone while a bulk adoption is being saved", async () => {
+    let finish!: (result: client.PublicPlacementPatchResult) => void;
+    vi.spyOn(client, "patchPublicUIPlacements").mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    const shown = controller.layout.displaySnapshot;
+    const plan = controller.adoption.plansByRegion.get(region)!;
+    act(() => { void controller.adoption.confirmAdoption(plan, new Set(plan.changes.map((change) => change.key))); });
+    expect(controller.status.busy).toBe(true);
+    // The very same snapshot: a preview would drop what the server resolved for it.
+    expect(controller.layout.displaySnapshot).toBe(shown);
+    await act(async () => finish({ status: "saved", revision: uIPlacementRevision("second") }));
+  });
+
   it("keeps history open without replaying a rollback rejected by the client", async () => {
     act(() => { layoutHistoryStore.captureBeforeAction(regular, { publicOverrides: [] }, "before_restore"); });
     const target = controller.history.historyEntries[0];

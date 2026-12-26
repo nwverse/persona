@@ -38,7 +38,7 @@ export function useWorkbenchLayout(
   const displaySnapshot = useMemo(
     () => snapshot && pendingPreviews.reduce(
       (shown, { scope, operations, savedOver }) =>
-        (!savedOver || savedOver === snapshot) && scopeLayers(effectiveScope).includes(scope)
+        operations.length > 0 && (!savedOver || savedOver === snapshot) && scopeLayers(effectiveScope).includes(scope)
           ? applyOptimisticPlacementEdits(shown, scope, operations, effectiveScope)
           : shown,
       snapshot,
