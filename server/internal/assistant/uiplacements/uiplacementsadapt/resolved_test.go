@@ -19,6 +19,23 @@ func (s stubReleasedSource) ReleasedForHost(host assistantwire.UIPlacementHost) 
 	return s[host]
 }
 
+func (s stubReleasedSource) OrderGroups() map[assistantwire.UIPlacementRegionID][][]assistantwire.UIPlacementID {
+	return nil
+}
+
+type groupedReleasedSource struct {
+	buckets map[assistantwire.UIPlacementHost][]assistantwire.UIPlacementResolvedBucket
+	groups  map[assistantwire.UIPlacementRegionID][][]assistantwire.UIPlacementID
+}
+
+func (s groupedReleasedSource) ReleasedForHost(host assistantwire.UIPlacementHost) []assistantwire.UIPlacementResolvedBucket {
+	return s.buckets[host]
+}
+
+func (s groupedReleasedSource) OrderGroups() map[assistantwire.UIPlacementRegionID][][]assistantwire.UIPlacementID {
+	return s.groups
+}
+
 func storedRecord(t *testing.T, layout assistantwire.UIPlacementLayout) uiplacementsadapt.Record {
 	t.Helper()
 	if layout.Baseline == nil {
@@ -1174,4 +1191,93 @@ func TestRapidReadResolvedComposerStatusParity(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestReadResolvedOrderGroupsValidationAndIsolation(t *testing.T) {
+	owner := assistantwire.UIPlacementOwnerRef{
+		Kind:      assistantwire.UIPlacementOwnerKindHubPublic,
+		HubScope:  "example-hub",
+		ManagerID: "layout-manager",
+	}
+	region := assistantwire.UIPlacementRegionID("core/demo.grouped")
+	a := assistantwire.UIPlacementID("core/demo.a")
+	b := assistantwire.UIPlacementID("core/demo.b")
+	fixed := assistantwire.UIPlacementID("core/demo.fixed")
+	c := assistantwire.UIPlacementID("core/demo.c")
+
+	rec := assistantwire.UIPlacementRecommendation{
+		Digest: "d-grp",
+		Baseline: []assistantwire.UIPlacementBucket{{
+			Scope:    "global",
+			RegionID: region,
+			Entries: []assistantwire.UIPlacementEntry{
+				{ID: a, Binding: &assistantwire.UIPlacementBinding{Hosts: []string{"web"}}, Visibility: assistantwire.UIPlacementVisibilityPinned},
+				{ID: b, Binding: &assistantwire.UIPlacementBinding{Hosts: []string{"web"}}, Visibility: assistantwire.UIPlacementVisibilityPinned},
+				{ID: fixed, Binding: &assistantwire.UIPlacementBinding{Hosts: []string{"web"}}, Visibility: assistantwire.UIPlacementVisibilityPinned},
+				{ID: c, Binding: &assistantwire.UIPlacementBinding{Hosts: []string{"web"}}, Visibility: assistantwire.UIPlacementVisibilityPinned},
+			},
+		}},
+	}
+	row := storedRecord(t, assistantwire.UIPlacementLayout{
+		Owner:    owner,
+		Revision: "r-grp",
+		Baseline: []assistantwire.UIPlacementBucket{
+			{
+				Scope: "global", RegionID: region,
+				Entries: []assistantwire.UIPlacementEntry{
+					{ID: c, Binding: &assistantwire.UIPlacementBinding{Hosts: []string{"web"}}, Visibility: assistantwire.UIPlacementVisibilityPinned},
+				},
+			},
+			{
+				Scope: "web:regular", RegionID: region,
+				Entries: []assistantwire.UIPlacementEntry{
+					{ID: a, Binding: &assistantwire.UIPlacementBinding{Hosts: []string{"web"}}, Visibility: assistantwire.UIPlacementVisibilityPinned},
+				},
+			},
+		},
+	})
+	releasedBuckets := map[assistantwire.UIPlacementHost][]assistantwire.UIPlacementResolvedBucket{
+		assistantwire.UIPlacementHostWeb: {{
+			Scope:     "web:regular",
+			RegionID:  region,
+			CountRule: assistantwire.UIPlacementCountRuleNone,
+			Entries: []assistantwire.UIPlacementResolvedEntry{
+				{ID: a, Visibility: assistantwire.UIPlacementVisibilityPinned, Source: assistantwire.UIPlacementResolvedSourceReleased},
+				{ID: b, Visibility: assistantwire.UIPlacementVisibilityPinned, Source: assistantwire.UIPlacementResolvedSourceReleased},
+				{ID: fixed, Visibility: assistantwire.UIPlacementVisibilityPinned, Source: assistantwire.UIPlacementResolvedSourceReleased},
+				{ID: c, Visibility: assistantwire.UIPlacementVisibilityPinned, Source: assistantwire.UIPlacementResolvedSourceReleased},
+			},
+		}},
+	}
+
+	// Overlapping order groups fail closed without silent fallback.
+	badSource := groupedReleasedSource{
+		buckets: releasedBuckets,
+		groups: map[assistantwire.UIPlacementRegionID][][]assistantwire.UIPlacementID{
+			region: {{a, b}, {b, c}},
+		},
+	}
+	if _, err := uiplacementsadapt.ReadResolved(row, rec, assistantwire.UIPlacementHostWeb, badSource); err == nil {
+		t.Fatal("expected ReadResolved to fail closed on overlapping order groups")
+	}
+
+	// Valid disjoint groups keep a at slot 0 before unadopted b at slot 1, and c at slot 3.
+	goodSource := groupedReleasedSource{
+		buckets: releasedBuckets,
+		groups: map[assistantwire.UIPlacementRegionID][][]assistantwire.UIPlacementID{
+			region: {{a, b}, {c}},
+		},
+	}
+	state, err := uiplacementsadapt.ReadResolved(row, rec, assistantwire.UIPlacementHostWeb, goodSource)
+	if err != nil {
+		t.Fatalf("ReadResolved valid order groups: %v", err)
+	}
+	gotIDs := make([]assistantwire.UIPlacementID, 0, len(state.Resolved[0].Entries))
+	for _, e := range state.Resolved[0].Entries {
+		gotIDs = append(gotIDs, e.ID)
+	}
+	wantIDs := []assistantwire.UIPlacementID{a, b, fixed, c}
+	if !slices.Equal(gotIDs, wantIDs) {
+		t.Fatalf("resolved order = %v, want %v", gotIDs, wantIDs)
+	}
 }

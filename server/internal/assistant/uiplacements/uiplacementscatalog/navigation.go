@@ -59,6 +59,18 @@ func navigationRegionDecls() []regionDecl {
 				"web:compact": "default",
 				"web:regular": "default",
 			},
+			orderGroups: [][]assistantwire.UIPlacementID{
+				{
+					"core/navigation.conversation-display",
+					"core/navigation.conversation-create",
+				},
+				{
+					"core/navigation.conversation-pinned-section",
+					"core/navigation.conversation-tag-groups",
+					"core/navigation.conversation-waiting-section",
+					"core/navigation.conversation-recent-section",
+				},
+			},
 			entries: []entryDecl{
 				webEntry("core/navigation.conversation-display", pinned),
 				webEntry("core/navigation.conversation-create", pinned),
@@ -83,6 +95,16 @@ func navigationRegionDecls() []regionDecl {
 		},
 		{
 			id: "core/navigation.sidebar-hover-card", domain: "navigation", countRule: CountRuleNone,
+			orderGroups: [][]assistantwire.UIPlacementID{
+				{
+					"core/navigation.hover-activity",
+					"core/navigation.hover-machine",
+					"core/navigation.hover-workspace",
+					"core/navigation.hover-branch",
+					"core/navigation.hover-source",
+					"core/navigation.hover-todo",
+				},
+			},
 			entries: []entryDecl{
 				webEntry("core/navigation.hover-preview", pinned),
 				webEntry("core/navigation.hover-chips", pinned),
