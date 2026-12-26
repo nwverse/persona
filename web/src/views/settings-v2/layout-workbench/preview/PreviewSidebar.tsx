@@ -1094,8 +1094,8 @@ export function PreviewSidebar({
                                   <OriginMarkVisual origin="inbox" size={14} />
                                 </button>
                               )}
-                              {chat.active && !leftOut("core/navigation.sidebar-conversation-menu") ? (
-                                <button
+                              {chat.active ? (
+                                !leftOut("core/navigation.sidebar-conversation-menu") && <button
                                   type="button"
                                   className="uil-preview-row-more"
                                   data-testid="uil-preview-conv-menu-trigger"
