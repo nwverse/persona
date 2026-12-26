@@ -25,6 +25,8 @@
   "plan_permission_readonly": "这项任务受只读保护。",
   "plan_permission_changed": "启动权限已变化，请重新确认。",
   "plan_permission_checking": "正在检查启动权限…",
+  "plan_permission_waiting": "正在等 {names} 回答…",
+  "plan_permission_unanswered": "{names} 这会儿答得慢，没查完。",
   "plan_permission_check_failed": "暂时无法检查启动权限。",
   "plan_permission_check_retry": "重新检查",
   "plan_permission_dispatched": "已派发",

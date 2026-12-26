@@ -47,7 +47,7 @@ import { UltracodeChip } from "../chat/Ultracode";
 import { formatList, t } from "../../i18n";
 import { lazyPage } from "../../lib/lazy-page";
 import { TaskWorkspaceEditor, TaskWorkspaceLine } from "./TaskWorkspace";
-import { PlanPermissionNotice, PlanTaskPermissionNote, usePlanPermissionPreview, type OwnerConfirmation } from "./PlanPermissionPreview";
+import { planCheckingText, PlanPermissionNotice, PlanTaskPermissionNote, usePlanPermissionPreview, type OwnerConfirmation } from "./PlanPermissionPreview";
 import type { RolePipelinePlanSpec } from "../../lib/role-pipeline";
 import { parseRolePipelineStageKind, type RolePipelineStageKind } from "../../lib/task-core-wire";
 
@@ -333,7 +333,7 @@ export function PlanCardView({ plan, remember, scheduleGrant, editing, ultraChoi
   const selectedEdits = startEdits();
   const selectedOptions = startOptions;
   const permissionSelection = pending && verifyPermissions && startCount > 0 ? JSON.stringify([selectedEdits, selectedOptions]) : null;
-  const { preview: checked, error: previewError, retry: recheckPermissions } = usePlanPermissionPreview(plan, permissionSelection);
+  const { preview: checked, error: previewError, slow: slowCheck, retry: recheckPermissions } = usePlanPermissionPreview(plan, permissionSelection);
   const confirmedRows = verifyPermissions && checked && ownerConfirmed.planId === plan.id
     ? [...activeIndicesSet].filter((i) => { const p = checked.permissions[i]; return Boolean(p?.owner_confirmable && p.revision && ownerConfirmed.rows[i] === p.revision); })
     : [];
@@ -721,7 +721,7 @@ export function PlanCardView({ plan, remember, scheduleGrant, editing, ultraChoi
                 {preview?.blocked_count ? t("assistant-tasks.plan_permission_adjust") : t("assistant-tasks.plan_edit")}
               </Button>
               {(!preview || preview.ready_count > 0) && <Button tone="accent" testId="plan-primary" busy={busy} disabled={verifyPermissions && !preview?.ready_count} onClick={() => startWith(selectedEdits, selectedOptions)} className="whitespace-nowrap">
-                {permissionSelection && !preview && !previewError ? t("assistant-tasks.plan_permission_checking")
+                {permissionSelection && !preview && !previewError ? planCheckingText(slowCheck, [...activeIndicesSet].map((i) => machines.find((m) => m.id === editedPlan.tasks[i]?.machine)?.name ?? ""))
                   : preview?.blocked_count && preview.ready_count > 0 ? t("assistant-tasks.plan_permission_start_ready", { count: preview.ready_count })
                   : hasAnySkipped
                   ? t("assistant-tasks.plan_start_remaining", { count: startCount })

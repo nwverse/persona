@@ -8,7 +8,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/models/headroom"
+	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -172,10 +174,17 @@ func accountHeadroomFor(a proto.UsageAccount, model string, now time.Time, polic
 	return headroom.AccountHeadroomFor(a, model, now, policy, CandidatePolicyOrdered)
 }
 
+// usageAnswerWait is how long a computer may take to say its usage (devices.usageHubAsk).
+const usageAnswerWait = 8 * time.Second
+
 // UsageAccounts is the merged usage accounts; nil without a fleet.
 func (c *Component) UsageAccounts(ctx context.Context) []proto.UsageAccount {
 	if c.host.DeviceLayer() == nil {
 		return nil
+	}
+	if left, checking := platform.ExtraLeft(ctx); checking && left < usageAnswerWait {
+		// A check of a Start card goes on without what a slow computer has not said yet.
+		ctx = devices.WithBriefUsage(ctx, func() { platform.Owe(ctx) })
 	}
 	return c.host.DeviceLayer().UsageAccounts(ctx)
 }

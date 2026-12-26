@@ -27,6 +27,8 @@
   "plan_permission_readonly": "This task is restricted to reading.",
   "plan_permission_changed": "Launch permissions changed. Review them before you start.",
   "plan_permission_checking": "Checking permissions…",
+  "plan_permission_waiting": "Waiting for {names}…",
+  "plan_permission_unanswered": "The check isn’t complete: {names} didn’t answer in time.",
   "plan_permission_check_failed": "Couldn’t check launch permissions.",
   "plan_permission_check_retry": "Check again",
   "plan_permission_dispatched": "Submitted",

@@ -236,7 +236,7 @@ func (s *Service) taskDirectoryStatus(ctx context.Context, machine, dir string) 
 	if pl := placementOf(ctx); pl != nil && pl.ID != "" {
 		cacheKey = pl.ID + "\x00" + flightKey
 	}
-	status, err := s.tasks.dirMeta.dirStatus.getOrFetch(
+	status, err := s.tasks.dirMeta.dirStatus.GetOrFetch(
 		ctx, s.taskMetaNow, flightKey, cacheKey, 5*time.Second,
 		func(status string) bool { return status == "" }, nil,
 		func(callCtx context.Context) (string, error) {

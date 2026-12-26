@@ -2130,3 +2130,19 @@ A real sign-in attempt through ego lite ran into four walls in a row:
 - A reader that stops at a page limit has to say so. The part that was read looks the same as the whole, and here it
   said that nobody else was in the turn.
 - To reproduce it, hold the first send open in the test hub and check the other run meanwhile. Answering at once hides it.
+
+## Limits that follow one another add up, and nobody sees the sum (2026-12-26, #42182)
+
+- Each question of a Start card's check had a sensible limit: 10 seconds for the models, 8 for the usage, 3 for each
+  launcher, 15 for the list. They were asked one after the other, so a computer that did not answer held the card for 45
+  seconds and Start for 95 more. When a person waits for several answers, give the whole one limit and let each question
+  wait for what is left of it (`platform.WithQuestions`).
+- End only the waiting, not the context. The same context reads the database, and a check whose context ran out answers
+  with an error instead of what it knows.
+- Keep the short limit out of a read that others may join (`platform.Unhurried`): a start that joined a list on its way
+  would fail with the card's time.
+- Before leaving out an answer, look at what it changes when it does come, not only at what is missing without it. With no
+  model list a card looked the same as with one, until a computer answered that it does not have the model: another
+  launcher starts then. The card shows what is known and corrects itself (`unsettled`, `settle`).
+- A page that goes away ends its request at the hub only. The manager works on unless the hub sends `rpc.cancel`, and that is
+  right only for a request that changes nothing (`bus.RelayContext`).

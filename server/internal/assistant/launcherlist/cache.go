@@ -15,6 +15,8 @@ import (
 	"time"
 
 	"golang.org/x/sync/singleflight"
+
+	"github.com/nwverse/persona/server/internal/assistant/platform"
 )
 
 var (
@@ -65,6 +67,7 @@ type Cache struct {
 	refreshing map[Key]int
 	gen        map[string]uint64
 	allGen     uint64
+	drops      uint64 // how often Invalidate was called
 	flights    map[Key]*flight
 	nextFlight uint64
 	group      singleflight.Group
@@ -194,11 +197,19 @@ func (c *Cache) storeLocked(key Key, raw json.RawMessage, connAt time.Time, seq 
 	delete(c.flights, key)
 }
 
+// Generation changes whenever a computer's answers are dropped (Invalidate).
+func (c *Cache) Generation() uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.drops
+}
+
 // Invalidate drops machine's answers and remembered failures (""; every machine's), and any fetch in flight
 // stops counting.
 func (c *Cache) Invalidate(machine string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.drops++
 	if machine == "" {
 		c.allGen++
 		clear(c.entries)
@@ -272,6 +283,8 @@ func fetchTimeout(ctx context.Context, syncTimeout time.Duration) time.Duration 
 // Read shares node reads by machine and host into out. Ordinary reads can serve a stale answer
 // while a refresh runs or a recent failure delays retrying. Explicit refreshes and bypass reads ask the node directly.
 func (c *Cache) Read(ctx context.Context, h Host, machine string, opts ReadOpts, out any) error {
+	ctx, stop := platform.InTime(ctx)
+	defer stop()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -361,7 +374,7 @@ func (c *Cache) Read(ctx context.Context, h Host, machine string, opts ReadOpts,
 	sfKey := fmt.Sprintf("%s\x00%s\x00%d", key.machine, key.host, f.id)
 	onEnter := c.onFlightEnter
 
-	detachedBase := context.WithoutCancel(ctx)
+	detachedBase := platform.Unhurried(context.WithoutCancel(ctx)) // others may join the fetch
 	timeoutCtx := ctx
 	if stale {
 		timeoutCtx = detachedBase

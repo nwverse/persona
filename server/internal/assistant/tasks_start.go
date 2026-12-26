@@ -175,11 +175,13 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 		}
 	}
 	supervisors := make([]string, len(p.Tasks))
+	checking := ctx // for what is asked before the plan is saved: with the owner's review, all of it within one check's time
 	if opts.permissions != nil {
 		if !ownerStarts(ctx) || automatic != nil {
 			return nil, planInvalid{i18n.Err("assistant-tasks.review_permissions")}
 		}
-		if err := s.confirmPlanPermissions(ctx, p, edits, &opts); err != nil {
+		checking = s.tasks.checks.Start(ctx, s.cardChoices(ctx, p, edits, opts))
+		if err := s.confirmPlanPermissions(checking, p, edits, &opts); err != nil {
 			return nil, err
 		}
 	} else {
@@ -200,6 +202,7 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 		if opts.excluded[i] || p.Tasks[i].Skipped {
 			continue
 		}
+		ctx := checking
 		task := &p.Tasks[i]
 		task.CloseTabOnAccept = ownerStarts(ctx) && i < len(edits) && edits[i].CloseTabOnAccept
 		task.TerminalTarget, task.TerminalCleanup = taskTerminalTarget{}, ""

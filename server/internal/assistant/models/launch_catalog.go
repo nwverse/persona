@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/assistant/launch"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
+	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	kitoutcome "github.com/nwverse/persona/server/internal/domainkit/outcome"
@@ -537,16 +538,27 @@ func (c *Component) hydrateExecDeclTarget(
 		for _, l := range list {
 			names = execAdd(names, l.Name)
 		}
+		unread := func(name string) (channel string, ok bool) {
+			a, ok := d.Alias(name)
+			ok = ok && name != "" && !proto.IsExternalLauncher(name) && len(d.machineChannels[machine][a.Spec.Channel].Models) == 0 && len(d.Channels[a.Spec.Channel].Models) == 0
+			return a.Spec.Channel, ok && !(pinned && a.Spec.Runtime != selected.Spec.Runtime && a.Spec.Channel != selected.Spec.Channel)
+		}
+		first := map[string]string{} // the launcher that a channel's models are read from
+		for _, name := range names {
+			if channel, ok := unread(strings.TrimSpace(name)); ok && first[channel] == "" {
+				first[channel] = strings.TrimSpace(name)
+			}
+		}
+		askAhead(ctx, slices.Collect(maps.Values(first)), func(name string) {
+			ctx, cancel := platform.Extra(withModelHost(ctx, effHost), 3*time.Second)
+			defer cancel()
+			_, _ = c.LauncherModelRows(ctx, machine, name, false)
+		})
 		for _, name := range names {
 			name = strings.TrimSpace(name)
-			a, ok := d.Alias(name)
-			if name == "" || proto.IsExternalLauncher(name) || !ok || len(d.machineChannels[machine][a.Spec.Channel].Models) > 0 || len(d.Channels[a.Spec.Channel].Models) > 0 {
-				continue
+			if channel, ok := unread(name); ok {
+				c.loadChannelModels(ctx, d, machine, name, channel, effHost)
 			}
-			if pinned && a.Spec.Runtime != selected.Spec.Runtime && a.Spec.Channel != selected.Spec.Channel {
-				continue
-			}
-			c.loadChannelModels(ctx, d, machine, name, a.Spec.Channel, effHost)
 		}
 	}
 	if exists && !mr.Known {
@@ -564,12 +576,9 @@ func (c *Component) loadChannelModels(ctx context.Context, d *ExecDecl, machine,
 	if d.failedModelProbes[scope] {
 		return false
 	}
-	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	ctx, cancel := platform.Extra(ctx, 3*time.Second)
 	defer cancel()
-	if host != "" {
-		ctx = context.WithValue(ctx, LauncherModelHostKey{}, host)
-	}
-	rows, err := c.LauncherModelRows(ctx, machine, launcher, false)
+	rows, err := c.LauncherModelRows(withModelHost(ctx, host), machine, launcher, false)
 	if err != nil || len(rows.Models) == 0 {
 		if d.failedModelProbes == nil {
 			d.failedModelProbes = make(map[execModelScope]bool)

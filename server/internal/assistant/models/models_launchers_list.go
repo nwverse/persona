@@ -13,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/launcherlist"
+	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -781,7 +782,7 @@ func (s *Component) LauncherModelSet(ctx context.Context, machine, launcher stri
 		return set
 	}
 	c.CacheMu.Unlock()
-	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	cctx, cancel := platform.Extra(ctx, 10*time.Second)
 	defer cancel()
 	res, err := s.AskLauncherModels(cctx, machine, launcher, false)
 	if err != nil {

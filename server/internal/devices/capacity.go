@@ -150,8 +150,25 @@ func WithCachedUsage(ctx context.Context) context.Context {
 	return context.WithValue(ctx, cachedUsageKey{}, &cachedUsageRead{})
 }
 
+type briefUsageKey struct{}
+
+// WithBriefUsage makes UsageAccounts wait no longer for slow computers than the usage page does (usageWindowsHub.read):
+// they finish behind, for the next reader. behind is called when some have still to answer.
+func WithBriefUsage(ctx context.Context, behind func()) context.Context {
+	return context.WithValue(ctx, briefUsageKey{}, behind)
+}
+
 func (d *Devices) usageAccounts(ctx context.Context, now time.Time) []proto.UsageAccount {
 	read, _ := ctx.Value(cachedUsageKey{}).(*cachedUsageRead)
+	if behind, brief := ctx.Value(briefUsageKey{}).(func()); read == nil && brief {
+		accounts := d.usageWin.read(ctx, d.usageSources(), now)
+		d.usageWin.mu.Lock()
+		defer d.usageWin.mu.Unlock()
+		if d.usageWin.loading != nil {
+			behind()
+		}
+		return accounts
+	}
 	if read == nil {
 		return d.usageWin.poll(ctx, d.usageSources(), now)
 	}

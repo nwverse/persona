@@ -11,12 +11,16 @@ it (no button, the generic sentence).
 MOCK_PLAN_UNVERIFIED=causes: the open plan is three tasks, each unverified for another unverified_cause, none of them
 confirmable: agent_unknown (a launcher whose agent can't be named), computer_offline (the Mac Studio is not
 connected), target_unresolved (no folder settled yet); the card says why each can't start and what to do.
+MOCK_PLAN_UNVERIFIED=slow: one task on a computer that is slow to answer (#42182). The first check takes eight seconds
+(after three the card says which computer it waits for) and names the computer in `unanswered`. "Check again" answers at
+once with a row that may start and `unsettled`; the request with `settle` takes four seconds and names another launcher.
 """
 import os
+import time
 
-HELP = ("MOCK_PLAN_UNVERIFIED=1|plain|causes  (with MOCK_TASKS=1) the open plan's tasks preview as unverified; 1: one "
+HELP = ("MOCK_PLAN_UNVERIFIED=1|plain|causes|slow  (with MOCK_TASKS=1) the open plan's tasks preview as unverified; 1: one "
         "Full access task through a Claude Code wrapper, owner_confirmable; plain: the same without owner_confirmable "
-        "or unverified_cause; causes: three tasks, one per unverified_cause, none confirmable")
+        "or unverified_cause; causes: three tasks, one per unverified_cause, none confirmable; slow: a computer that is slow to answer")
 
 MODE = os.environ.get("MOCK_PLAN_UNVERIFIED", "")
 PLAN = "plan_mock_3"
@@ -39,7 +43,7 @@ CAUSE_TASKS = [
 
 def register(d):
     d.help(HELP)
-    if MODE not in ("1", "plain", "causes") or PLAN not in d.hub.TASK_PLANS:
+    if MODE not in ("1", "plain", "causes", "slow") or PLAN not in d.hub.TASK_PLANS:
         return
     hub = d.hub
     task = hub.TASK_PLANS[PLAN]["tasks"][0]
@@ -62,6 +66,7 @@ def register(d):
     # The shared log records successful starts only. Count legacy attempts even if they return 409.
     permission_starts = []
     legacy_attempts = 0
+    slow_until = 0.0
 
     def observe_legacy_start(h, req):
         nonlocal legacy_attempts
@@ -73,8 +78,8 @@ def register(d):
 
     # One task starts immediately on confirmation. Add a ready task to exercise Undo and explicit Start instead.
     def reset(multi=False):
-        nonlocal legacy_attempts
-        legacy_attempts = 0
+        nonlocal legacy_attempts, slow_until
+        legacy_attempts, slow_until = 0, 0.0
         tasks = list(cause_tasks) if MODE == "causes" else [task]
         if multi:
             tasks.append(hub._ptask("Check the release notes", False, "Review the release checklist."))
@@ -100,8 +105,24 @@ def register(d):
                          "revision": "mock-ready-1", "machine": "macbook", "workspace": task["cwd"]})
         return {"permissions": rows, "ready_count": len(rows) - 1, "blocked_count": 1}
 
+    def slow_review(launcher, **extra):
+        ready = {"requested": "bypassPermissions", "effective": "bypassPermissions", "source": "explicit", "revision": "mock-" + launcher,
+                 "allowed_modes": ["bypassPermissions"], "machine": "macbook", "workspace": task["cwd"], "launcher": launcher,
+                 "host": "herdr", "agent": launcher, "model": ""}
+        return {"permissions": [ready], "ready_count": 1, "blocked_count": 0, **extra}
+
     def preview(h, req):
-        h.send_json(review())
+        nonlocal slow_until
+        if MODE != "slow":
+            return h.send_json(review())
+        if req.json().get("settle") is True:
+            time.sleep(4)
+            return h.send_json(slow_review("codex"))
+        slow_until = slow_until or time.monotonic() + 8  # a page that asks twice shares the check, as at the hub
+        if (left := slow_until - time.monotonic()) > 0:
+            time.sleep(left)
+            return h.send_json(slow_review("claude", unanswered=["MacBook"]))
+        h.send_json(slow_review("claude", unsettled=True))
 
     def start(h, req):
         body = req.json()
@@ -110,8 +131,8 @@ def register(d):
         confirmed = MODE == "1" and 0 in (body.get("confirm_unverified") or []) and sent[:1] and sent[0].get("revision") == REVISION
         if plan["state"] != "open":
             return h.send_json({"error": "this plan was already started or dismissed"}, 409)
-        current = review()
-        if not confirmed or [r.get("revision") for r in sent] != [r["revision"] for r in current["permissions"]]:
+        current = slow_review("codex") if MODE == "slow" else review()
+        if not (confirmed or MODE == "slow") or [r.get("revision") for r in sent] != [r["revision"] for r in current["permissions"]]:
             return h.send_json({"code": "permission_preview_changed", "error": "permissions changed", **current}, 409)
         hub.PLAN_START_LOG.append(body)
         permission_starts.append(body)

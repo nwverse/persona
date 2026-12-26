@@ -608,7 +608,7 @@ func (h *Hub) relayHTTP(w http.ResponseWriter, r *http.Request, id string, send,
 	if r.Method == http.MethodPost && r.URL.Path == "/api/v1/assistant/conversations" {
 		r = h.withVerifiedVoiceOrigin(r)
 	}
-	ctx := r.Context()
+	ctx := bus.RelayContext(r.Context(), r.Pattern)
 	p := principalOf(ctx)
 	set := func(key, value string) {
 		if value != "" {

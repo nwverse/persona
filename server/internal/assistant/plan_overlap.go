@@ -226,14 +226,11 @@ func (s *Service) cachedTaskRepo(machine, dir string) string {
 		return ""
 	}
 	key := taskDirCacheKey(machine, dir)
-	now := s.taskMetaNow()
-	s.tasks.dirMeta.worktree.mu.Lock()
-	entry, ok := s.tasks.dirMeta.worktree.entries[key]
-	s.tasks.dirMeta.worktree.mu.Unlock()
-	if !ok || (!entry.exp.IsZero() && now.After(entry.exp)) {
+	status, ok := s.tasks.dirMeta.worktree.Kept(s.taskMetaNow(), key)
+	if !ok {
 		return ""
 	}
-	return strings.TrimSpace(repoOfStatus(entry.val))
+	return strings.TrimSpace(repoOfStatus(status))
 }
 
 func (s *Service) samePlanScopeMachine(ctx context.Context, a, b string) bool {

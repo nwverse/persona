@@ -1303,7 +1303,7 @@ func (s *Service) refuseUnstartableCard(ctx context.Context, p *TaskPlan, outcom
 	return permconfirm.RefuseUnstartablePlan(rev.Review(), err, outcome, func(i int) (string, bool) { return p.Tasks[i].Capability, p.Tasks[i].Machine == "" })
 }
 func (s *Service) previewPlanPermissions(w http.ResponseWriter, r *http.Request) {
-	permconfirm.HandlePreview[PlanTask](w, r, fullRole, ownerStart, func(ctx context.Context, id string, edits []PlanTask, skip, allow []int) (assistantwire.PlanPermissionReview, error) {
+	permconfirm.HandlePreview[PlanTask](w, r, fullRole, ownerStart, func(ctx context.Context, id string, edits []PlanTask, skip, allow []int, settle bool) (assistantwire.PlanPermissionReview, error) {
 		p, err := s.loadPlan(ctx, id)
 		if err != nil {
 			return assistantwire.PlanPermissionReview{}, err
@@ -1311,9 +1311,18 @@ func (s *Service) previewPlanPermissions(w http.ResponseWriter, r *http.Request)
 		if err := permconfirm.PreviewPlanContext(p.State == planOpen, hasDeferredPermissions(p), p.directWorkerPlan(), errPlanNotOpen); err != nil {
 			return assistantwire.PlanPermissionReview{}, err
 		}
-		rev, err := s.reviewPlanPermissions(ctx, p, edits, planStartOptions{skipIndices: skip, allowOverlapIndices: allow})
-		return rev.Review(), err
+		opts := planStartOptions{skipIndices: skip, allowOverlapIndices: allow}
+		return s.tasks.checks.Preview(ctx, s.cardChoices(ctx, p, edits, opts), settle, s.deviceName, func(ctx context.Context) (assistantwire.PlanPermissionReview, error) {
+			rev, err := s.reviewPlanPermissions(ctx, p, edits, opts)
+			return rev.Review(), err
+		})
 	}, s.writePlanStartErr)
+}
+
+// cardChoices names what a check of p's Start card is about: its tasks, what was changed on it, and the settings it is checked by.
+func (s *Service) cardChoices(ctx context.Context, p *TaskPlan, edits []PlanTask, opts planStartOptions) string {
+	cfg := s.settings(ctx)
+	return permconfirm.Revision([]any{p.ID, p.Tasks, edits, opts.skipIndices, opts.allowOverlapIndices, cfg.DefaultPermissionMode, cfg.TaskWorkspacePreference, s.models().CardRevision(ctx)})
 }
 func (s *Service) handlePlanStart(w http.ResponseWriter, r *http.Request, reviewed bool) {
 	permconfirm.HandleStart[PlanTask](w, r, reviewed, fullRole, ownerStart, s.requestLang, func(ctx context.Context, id string, edits []PlanTask, remember bool, skip, allow []int, perms []assistantwire.TaskPermissionPreview, readyOnly bool) (any, error) {

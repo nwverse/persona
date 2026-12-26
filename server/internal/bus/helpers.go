@@ -222,6 +222,15 @@ func DecodeBusReplyGzip(res *assistantwire.HTTPResponse, h http.Header) (decoded
 	return len(body), nil
 }
 
+// RelayContext is ctx for relaying a request to pattern. The check of a Start card only reads and asks slow computers
+// for it, so it ends when its page goes away; any other request is finished, whoever still waits.
+func RelayContext(ctx context.Context, pattern string) context.Context {
+	if pattern == assistantwire.RoutePlanPermissionPreview {
+		return rpc.EndsWithCaller(ctx)
+	}
+	return ctx
+}
+
 // EncodedHTTPBody appends a contiguous or chunked body directly onto the outbound RPC JSON line.
 func EncodedHTTPBody(req assistantwire.HTTPRequest, size int, chunks iter.Seq[[]byte]) any {
 	body := req.Body

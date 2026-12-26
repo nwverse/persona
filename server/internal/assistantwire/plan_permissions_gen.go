@@ -78,6 +78,12 @@ type PlanPermissionReview struct {
 	ReadyCount int `json:"ready_count"`
 	// Count of tasks blocked pending owner action.
 	BlockedCount int `json:"blocked_count"`
+	// The names of the computers that did not answer in the time of the check. What only they could say is judged as if
+	// they had said nothing. Absent when every computer answered.
+	Unanswered []string `json:"unanswered,omitempty"`
+	// A computer has still to say something that this review can do without but that may change it: a launcher's models,
+	// or the usage. The same request with settle set to true waits for it. Absent when nothing is to come.
+	Unsettled bool `json:"unsettled,omitempty"`
 }
 
 // planPermissionsDefs makes a value of each definition, for tests that read examples by definition name.

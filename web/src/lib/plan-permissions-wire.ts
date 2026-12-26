@@ -85,4 +85,14 @@ export interface PlanPermissionReview {
   ready_count: number;
   /** Count of tasks blocked pending owner action. */
   blocked_count: number;
+  /**
+   * The names of the computers that did not answer in the time of the check. What only they could say is judged as if
+   * they had said nothing. Absent when every computer answered.
+   */
+  unanswered?: string[];
+  /**
+   * A computer has still to say something that this review can do without but that may change it: a launcher's
+   * models, or the usage. The same request with settle set to true waits for it. Absent when nothing is to come.
+   */
+  unsettled?: boolean;
 }
