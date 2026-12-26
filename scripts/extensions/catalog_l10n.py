@@ -261,18 +261,19 @@ def _validated_extensions(market_body):
 
 
 def market_tagged_ids(market_body):
-    """Ids whose current release slot declares marketplace tags.
+    """Ids whose top-level marketplace entry declares tags.
 
-    Tags are read through the same current-release routing as :func:`catalog_diff_ids` and
-    :func:`apply`: for an entry with compatibility releases the selected slot is
-    ``releases[0]``, so tags declared or removed there are honored instead of reading only the
-    baseline top-level copy.
+    Marketplace ``tags`` belong to the top-level extension entry (the Hub's ``MarketEntry.Tags``) and
+    are deliberately distinct from ``l10n``, which :func:`catalog_diff_ids` and :func:`apply` route to
+    the current release slot for compatibility entries. Release objects may only carry ``manifest``,
+    ``packages`` and optional ``l10n`` (see ``catalog.validate_releases``), so reading tags from
+    ``releases[0]`` would miss valid compatibility entries whose tags live on the top level.
     """
     tagged = set()
     for entry in _validated_extensions(market_body):
-        current = catalog.current_release(entry)
-        if current.get("tags"):
-            tagged.add(entry["manifest"].get("id"))
+        extension_id = entry.get("manifest", {}).get("id")
+        if catalog.valid_extension_id(extension_id) and entry.get("tags"):
+            tagged.add(extension_id)
     return tagged
 
 

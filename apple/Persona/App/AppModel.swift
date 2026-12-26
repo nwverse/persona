@@ -74,6 +74,8 @@ final class AppModel {
     var registry: HubRegistry
     #if os(iOS)
     @ObservationIgnored lazy var workoutReports = WorkoutReports.shared
+    /// The personal to-dos page's copy on this phone, on this model's own disk in a test.
+    @ObservationIgnored lazy var keptTodos = stateFolder.map { PersonalTodosKept(folder: $0) } ?? .shared
     #endif
     /// The keychain could not be read at launch (before the first unlock after boot): `registry` is empty because it is
     /// unknown, not because nothing is paired. Nothing is written until it reads (`retryRegistry`).
@@ -1297,6 +1299,9 @@ final class AppModel {
         DemoHub.shared.onNotSent = { [weak self] in self?.toast = Toast(DemoText.notSent) }
         countBadges()
         startHeldRetryRestoration()
+        #if os(iOS)
+        keptTodos.warm()
+        #endif
     }
 
     /// Feishu conversations changed (the old API's `lark` event, or the messaging source's): the chats and lists
@@ -2123,6 +2128,7 @@ final class AppModel {
         HealthSampleWatcher.shared.start()
         Task { await HealthPendingRefreshStore.shared.clearAll() }
         workoutReports.forgetAll()
+        keptTodos.forget()
         refreshStarred(reset: true)
         refreshAssistantNotifications(reset: true)
         #endif
@@ -6812,7 +6818,9 @@ final class AppModel {
         _ = applySwitchPlan(to: &msg, key: key, isOwnerComposer: isOwnerComposer)
         #endif
         store.pending.append(msg)
-        saveOutbox()
+        // On its way to the disk before this turn of the main thread ends. A request, if one goes now, starts in a later one,
+        // after the screen was drawn anew, and writes the message once more as dispatched (`pendingDelivery`).
+        saveSent()
         Haptics.tap()
         if msg.state == .waiting { flushOutbox() } else { deliver(key, msg) }
         return true
@@ -6946,7 +6954,7 @@ final class AppModel {
         guard !store.pending.contains(where: { $0.id == msg.id }),
               !store.items.contains(where: { PendingMessage.tied($0, to: msg.id) == true }) else { return }
         store.pending.insert(msg, at: min(i, store.pending.count))
-        saveOutbox()
+        saveSent()
         if msg.state == .waiting { flushOutbox() }
     }
 
@@ -8248,6 +8256,7 @@ final class AppModel {
         HealthSummaryObserver.shared.sync()
         HealthSampleWatcher.shared.start()
         workoutReports.forgetGroups(gone, model: self)
+        keptTodos.forget(groups: gone)
         #endif
         if let k = openChat, gone.contains(k.group) { openChat = nil }
         if let k = assistantCurrent, gone.contains(k.group) { assistantCurrent = nil }
@@ -8933,6 +8942,7 @@ final class AppModel {
         // shows here when the user comes back.
         if assistantConfig != nil { Task { await refreshAssistant() } }
         for link in links { Task { await refreshManagerRoster(link.group) } }
+        for link in links { if let api = self.api(link.group) { Task { await TranslationSwitch.shared.read(api) } } }
         Task {
             let writes = muteWrites, saves = notifyPrefsWrites
             if let p = try? await api.notifyPrefs(device: PushRegistrar.deviceID) {

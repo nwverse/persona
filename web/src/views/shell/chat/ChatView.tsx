@@ -237,7 +237,7 @@ import {
 import type { QueueCandidate, QueueSnapshot } from "../../chat/queue-entries";
 import type { KeptWork } from "../../chat/UndeliveredBubbles";
 import { messagesInQueue } from "../../chat/queue-dedupe";
-import { acceptQueuedIds, ownQueuedSlice, partitionPendingForRender, promoteDequeuedToHandoff, removeWithdrawnQueuedIds, setQueuedRemoving } from "../../chat/queue-handoff";
+import { acceptQueuedIds, ownQueuedSlice, partitionPendingForRender, promoteDequeuedToHandoff, removeWithdrawnQueuedIds, setQueuedRemoving, withWaitingInputs } from "../../chat/queue-handoff";
 import type { LoadOutcome } from "../../chat/ChatSearch";
 import { forgetReveals, undoReveals, useRevealTarget } from "../../chat/search-reveal";
 import type { VirtualRowSizeChange } from "../../chat/virtual/VirtualTranscriptRows";
@@ -279,7 +279,7 @@ import { BASE } from "../../../lib/base";
 import { usageLimitLabel } from "../../../lib/usage-limit";
 import { usePlainMainChat } from "../../../lib/looks";
 import { plainChatLines, plainFeed } from "../../../lib/plain-chat";
-import { applyFeedBranchRewind, clearFeedBranchRewind, clearFeedSettledFallback, displayLines, feedCardRetiredByBranchRewind, feedClearFence, feedClearFloorAt, feedClearFloorAtNs, feedItemDrawn, getFeedState, hasRestartNotice, loadedFrom, loadBeforeClearFeed, loadFeed, loadToday, onFeedClearFloor, preloadRoutedAnswer, retainFeedConversation, routeTodoId, sendRouted, setFeedClearBoundary, setRoute, startOfDay, useEarlierFeed, useFeed, useFeedClearFloorSeq, type DisplayLine, type FeedBranchRewind, type FeedItem } from "../../../lib/feed";
+import { applyFeedBranchRewind, clearFeedBranchRewind, clearFeedSettledFallback, displayLines, extendFeedBranchRewindTranscript, feedCardBranchRewindVerdict, feedClearFence, feedClearFloorAt, feedClearFloorAtNs, feedItemDrawn, getFeedState, hasRestartNotice, loadedFrom, loadBeforeClearFeed, loadFeed, loadToday, onFeedClearFloor, preloadRoutedAnswer, retainFeedConversation, routeTodoId, sendRouted, setFeedClearBoundary, setRoute, startOfDay, useEarlierFeed, useFeed, useFeedClearFloorSeq, type DisplayLine, type FeedBranchRewind, type FeedItem } from "../../../lib/feed";
 import { u7ClearFloorInclusive, u7WebItemCausalSeq } from "../../../lib/chat-timeline-u7";
 import { useBackgroundActivityFolded, useMessageDisplayMode } from "./message-display-mode";
 import { useSessionFullLog } from "./use-session-full-log";
@@ -1088,7 +1088,10 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const queuedRemoving = useCallback((id: string, active: boolean) => {
     setPending((ps) => setQueuedRemoving(ps, id, active));
   }, []);
+  // Taken back here, until the row stops naming them.
+  const [takenBack, setTakenBack] = useState<readonly string[]>([]);
   const queuedRemoved = useCallback((ids: string[]) => {
+    setTakenBack((taken) => [...taken.slice(-20), ...ids]);
     noteRecoveryWithdrawal(recoveryScope, ids);
     const key = outboxKey(mid, sid);
     for (const id of ids) {
@@ -1101,9 +1104,14 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const { queued, queued_relayed } = session ?? {};
   const ownQueued = useMemo(() => ownQueuedSlice({ queued, queued_relayed }), [queued, queued_relayed]);
   const withdrawnQueuedIds = session?.withdrawn_queued_ids;
-  const { optimisticQueue, shownPending, inQueueIds: inQueue, expiringPending } = useMemo(
+  const { optimisticQueue: sendingQueue, shownPending, inQueueIds: inQueue, expiringPending } = useMemo(
     () => partitionPendingForRender(pending, ownQueued, state, withdrawnQueuedIds),
     [pending, ownQueued, state, withdrawnQueuedIds],
+  );
+  const waitingInputs = session?.capabilities?.queue_withdraw;
+  const optimisticQueue = useMemo(
+    () => withWaitingInputs(sendingQueue, waitingInputs, new Set([...pending, ...outbox].map((p) => p.id).concat(takenBack))),
+    [sendingQueue, waitingInputs, pending, outbox, takenBack],
   );
   const feedbackExclude = inQueue.size ? inQueue : undefined;
   const sendFeedback = useMessageFeedback(mid, sid, undefined, feedbackExclude);
@@ -3541,38 +3549,98 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   resetFeedRewindRef.current = resetFeedRewindState;
   const feedRewindTrack = useRef<{
     scope: string; epoch: number; history: string; order: string[]; anchors: Map<string, number>; turnIds: Map<string, string>;
+    itemsRef?: readonly Item[]; visibleTranscriptMinSeq?: number;
     suppressNext: boolean; transcriptFloor?: number; feedFloor?: number; feedFloorAt?: bigint | null; beforeClear?: boolean;
   } | undefined>(undefined);
   useEffect(() => {
     if (!assistant) return;
     // Only authoritative live transcript changes drive feed rewind mutations. Read-only historical branch previews and
     // optimistic cuts switch displayItems to reCtl.items; they must never retire cards from the shared feed store.
-    const anchors = new Map<string, number>();
-    const order: string[] = [];
-    const turnIds = new Map<string, string>();
-    let visibleTranscriptMinSeq: number | undefined;
-    for (const item of authoritativeItems) {
-      anchors.set(item.id, u7WebItemCausalSeq(item));
-      order.push(item.id);
-      const turnId = typeof item.turn_id === "string" && item.turn_id.length > 0 ? item.turn_id : null;
-      if (turnId !== null) turnIds.set(item.id, turnId);
-      const transcriptSeq = item.seq ?? u7WebItemCausalSeq(item);
-      if (typeof transcriptSeq === "number" && Number.isFinite(transcriptSeq) && transcriptSeq > 0) {
-        visibleTranscriptMinSeq = visibleTranscriptMinSeq === undefined
-          ? transcriptSeq : Math.min(visibleTranscriptMinSeq, transcriptSeq);
-      }
-    }
+    const earlierHistoryPending = Boolean(tr.hasMore || earlier.liveHasMore);
     const previous = feedRewindTrack.current;
     const sameScope = previous?.scope === feedRewindScope;
-    const orderUnchanged = Boolean(sameScope && previous
-      && previous.order.length === order.length
-      && order.every((id, index) => previous.order[index] === id));
-    const suppressTransition = Boolean(sameScope && previous?.suppressNext);
     const transcriptBoundaryMoved = Boolean(sameScope && previous && live.clearFloorSeq !== previous.transcriptFloor);
     const feedBoundaryMoved = Boolean(sameScope && previous && feedFloorSeq !== previous.feedFloor);
     const feedFloorAtMoved = Boolean(sameScope && previous && (feedFloorAtNs ?? null) !== (previous.feedFloorAt ?? null));
     const boundaryChanged = transcriptBoundaryMoved || feedBoundaryMoved || feedFloorAtMoved;
     const beforeClearChanged = Boolean(sameScope && previous && Boolean(live.beforeClear) !== Boolean(previous.beforeClear));
+    const stableBoundaries = Boolean(sameScope && previous
+      && (live.replaceEpoch ?? 0) === previous.epoch
+      && (live.history ?? "") === previous.history
+      && live.clearFloorSeq === previous.transcriptFloor
+      && feedFloorSeq === previous.feedFloor
+      && (feedFloorAtNs ?? null) === (previous.feedFloorAt ?? null)
+      && Boolean(live.beforeClear) === Boolean(previous.beforeClear));
+    let anchors = new Map<string, number>();
+    let order: string[] = [];
+    let turnIds = new Map<string, string>();
+    let visibleTranscriptMinSeq: number | undefined;
+    let incrementalTail = false;
+    if (sameScope && previous && previous.itemsRef === authoritativeItems) {
+      // Identity-checked unchanged snapshot: reuse every derived map and boundary value in O(1).
+      anchors = previous.anchors;
+      order = previous.order;
+      turnIds = previous.turnIds;
+      visibleTranscriptMinSeq = previous.visibleTranscriptMinSeq;
+      incrementalTail = true;
+    } else if (sameScope && previous && stableBoundaries && previous.itemsRef
+      && previous.itemsRef.length > 0
+      && authoritativeItems.length > previous.itemsRef.length
+      && authoritativeItems[0] === previous.itemsRef[0]
+      && authoritativeItems[previous.itemsRef.length - 1] === previous.itemsRef[previous.itemsRef.length - 1]) {
+      // Boundary-checked tail append (live streaming): validate the delta and mutate the derived maps in O(delta).
+      const oldLength = previous.itemsRef.length;
+      const seen = new Set<string>();
+      let validDelta = true;
+      for (let index = oldLength; index < authoritativeItems.length; index++) {
+        const id = authoritativeItems[index]!.id;
+        if (typeof id !== "string" || id.length === 0 || previous.anchors.has(id) || seen.has(id)) {
+          validDelta = false;
+          break;
+        }
+        seen.add(id);
+      }
+      if (validDelta) {
+        anchors = previous.anchors;
+        order = previous.order;
+        turnIds = previous.turnIds;
+        visibleTranscriptMinSeq = previous.visibleTranscriptMinSeq;
+        for (let index = oldLength; index < authoritativeItems.length; index++) {
+          const item = authoritativeItems[index]!;
+          anchors.set(item.id, u7WebItemCausalSeq(item));
+          order.push(item.id);
+          const turnId = typeof item.turn_id === "string" && item.turn_id.length > 0 ? item.turn_id : null;
+          if (turnId !== null) turnIds.set(item.id, turnId);
+          const transcriptSeq = item.seq ?? u7WebItemCausalSeq(item);
+          if (typeof transcriptSeq === "number" && Number.isFinite(transcriptSeq) && transcriptSeq > 0) {
+            visibleTranscriptMinSeq = visibleTranscriptMinSeq === undefined
+              ? transcriptSeq : Math.min(visibleTranscriptMinSeq, transcriptSeq);
+          }
+        }
+        incrementalTail = true;
+      }
+    }
+    if (!incrementalTail) {
+      anchors = new Map<string, number>();
+      order = [];
+      turnIds = new Map<string, string>();
+      visibleTranscriptMinSeq = undefined;
+      for (const item of authoritativeItems) {
+        anchors.set(item.id, u7WebItemCausalSeq(item));
+        order.push(item.id);
+        const turnId = typeof item.turn_id === "string" && item.turn_id.length > 0 ? item.turn_id : null;
+        if (turnId !== null) turnIds.set(item.id, turnId);
+        const transcriptSeq = item.seq ?? u7WebItemCausalSeq(item);
+        if (typeof transcriptSeq === "number" && Number.isFinite(transcriptSeq) && transcriptSeq > 0) {
+          visibleTranscriptMinSeq = visibleTranscriptMinSeq === undefined
+            ? transcriptSeq : Math.min(visibleTranscriptMinSeq, transcriptSeq);
+        }
+      }
+    }
+    const orderUnchanged = incrementalTail ? true : Boolean(sameScope && previous
+      && previous.order.length === order.length
+      && order.every((id, index) => previous.order[index] === id));
+    const suppressTransition = Boolean(sameScope && previous?.suppressNext);
     const nextTrack = {
       scope: feedRewindScope,
       epoch: live.replaceEpoch ?? 0,
@@ -3580,6 +3648,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       order,
       anchors,
       turnIds,
+      itemsRef: authoritativeItems,
+      visibleTranscriptMinSeq,
       suppressNext: false,
       transcriptFloor: live.clearFloorSeq,
       feedFloor: feedFloorSeq,
@@ -3587,6 +3657,19 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       beforeClear: Boolean(live.beforeClear),
     };
     feedRewindTrack.current = nextTrack;
+    // One idempotent reconciliation path for deferred branch-rewind cards. It is a no-op while the pre-clear history
+    // view is active, when no rewind context exists, or when the stored context already matches this snapshot, so it
+    // can run on every transcript scope and trim transition without copying or causing a render loop.
+    const reconcileDeferredRewind = () => {
+      if (live.beforeClear) return;
+      const extended = extendFeedBranchRewindTranscript(sid, authoritativeItems, earlierHistoryPending);
+      if (!extended) return;
+      setFeedRewindState((current) => (
+        current?.scope === feedRewindScope && current.rewind !== extended
+          ? { scope: feedRewindScope, rewind: extended }
+          : current
+      ));
+    };
     // A clear page (two-stage empty page or batched replacement) resets any prior branch-rewind filter instead of
     // creating an empty visibleItemIds rewind that would drop post-clear anchored cards.
     if (anchors.size === 0) {
@@ -3596,6 +3679,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     }
     if (!previous || !sameScope) {
       resetFeedRewindState();
+      reconcileDeferredRewind();
       return;
     }
     if (boundaryChanged) {
@@ -3613,18 +3697,31 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     }
     if (beforeClearChanged) {
       // Switching the before-clear history view is not a clear boundary: reset only the display rewind state and keep
-      // the store rewind filter for late stale pages.
+      // the store rewind filter for late stale pages. Leaving before-clear reconciles deferred cards against the
+      // already-loaded live transcript snapshot.
       resetFeedRewindState();
+      reconcileDeferredRewind();
       return;
     }
     if (previous.order.length === 0) {
       resetFeedRewindState();
+      reconcileDeferredRewind();
+      return;
+    }
+    if (incrementalTail) {
+      // Unchanged or boundary-checked tail append: the derived order/maps already match the snapshot and no id was
+      // removed, so skip rebuilding the index and reconcile deferred cards in place.
+      if (suppressTransition) nextTrack.suppressNext = true;
+      reconcileDeferredRewind();
       return;
     }
     const previousIndex = new Map(previous.order.map((id, index) => [id, index]));
     const removed = new Set(previous.order.filter((id) => !anchors.has(id)));
     if (!removed.size) {
       if (suppressTransition) nextTrack.suppressNext = true;
+      // Older pages loaded while scrolling up (or forward pages of a live turn) extend the stored rewind's visible
+      // anchors, so cards anchored to them resolve without the unknown-anchor fallback.
+      reconcileDeferredRewind();
       return;
     }
     let lastRetained = -1;
@@ -3637,6 +3734,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       // branch rewrite and must run the removed-item retirement checks.
       if (lastRetained < 0) {
         resetFeedRewindState();
+        reconcileDeferredRewind();
         return;
       }
       nextTrack.suppressNext = false;
@@ -3644,7 +3742,12 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     const epochChanged = (live.replaceEpoch ?? 0) !== previous.epoch;
     const historyChanged = previous.history !== "" && live.history !== "" && previous.history !== live.history;
     const removedTail = [...removed].every((id) => (previousIndex.get(id) ?? -1) > lastRetained);
-    if (!epochChanged && !historyChanged && !removedTail) return;
+    if (!epochChanged && !historyChanged && !removedTail) {
+      // A non-rewind leading-slice / prefix trim still reconciles deferred cards against the new snapshot without
+      // recording a branch rewrite or reloading the feed.
+      reconcileDeferredRewind();
+      return;
+    }
     let toTurn = 0;
     for (const [id, seq] of previous.anchors) if (anchors.has(id)) toTurn = Math.max(toTurn, seq);
     const removedTurnIds = new Set<string>(removed);
@@ -3652,21 +3755,27 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       const turnId = previous.turnIds.get(id);
       if (turnId) removedTurnIds.add(turnId);
     }
+    const survivingTurnIds = new Set<string>();
+    for (const id of anchors.keys()) survivingTurnIds.add(id);
+    for (const turnId of turnIds.values()) survivingTurnIds.add(turnId);
     const baseRewind: FeedBranchRewind = {
       toTurn,
       anchorCausalSeqs: previous.anchors,
       removedItemIds: removed,
       removedTurnIds,
       visibleItemIds: new Set(anchors.keys()),
+      survivingTurnIds,
+      earlierHistoryPending,
       ...(visibleTranscriptMinSeq !== undefined ? { visibleTranscriptMinSeq } : {}),
     };
-    const retiredCardIds = new Set(liveFeedNow.current.filter((card) => feedCardRetiredByBranchRewind(card, baseRewind)).map((card) => card.id));
+    const retiredCardIds = new Set(liveFeedNow.current.filter((card) => feedCardBranchRewindVerdict(card, baseRewind) === "retire").map((card) => card.id));
     const rewind: FeedBranchRewind = { ...baseRewind, retiredCardIds };
     const appliedRewind = applyFeedBranchRewind(sid, rewind);
     setFeedRewindState({ scope: feedRewindScope, rewind: appliedRewind });
+    reconcileDeferredRewind();
     void loadFeed(sid, { main: isMain });
-  }, [assistant, authoritativeItems, feedFloorAtNs, feedFloorSeq, feedRewindScope, isMain, live.beforeClear, live.clearFloorSeq,
-    live.history, live.replaceEpoch, resetFeedRewindState, sid]);
+  }, [assistant, authoritativeItems, earlier.liveHasMore, feedFloorAtNs, feedFloorSeq, feedRewindScope, isMain, live.beforeClear, live.clearFloorSeq,
+    live.history, live.replaceEpoch, resetFeedRewindState, sid, tr.hasMore]);
   const activeFeedRewind = feedRewindState?.scope === feedRewindScope ? feedRewindState.rewind : undefined;
   const compactingTail = compactingOnly && !detached && !viewingHistory;
   // Historical windows use their own transcript evidence for model footers.
@@ -7048,7 +7157,7 @@ export const Header = memo(function Header({
       checked: s.session_id === session?.session_id,
       onSelect: () => navigate({ name: "session", mid: s.machine_id, sid: s.session_id }),
     }));
-  const { items: assistantItems, dialogs: assistantDialogs, newSegment } = useAssistantMenu(assistant && !session?.unlisted ? session : undefined);
+  const { items: assistantItems, dialogs: assistantDialogs, newSegment } = useAssistantMenu(assistant && !session?.unlisted ? session : undefined, undefined, direction);
   useImperativeHandle(freshAction, () => newSegment, [newSegment]);
   const assistantKnowledgeItem = assistantItems.find((item) => item.key === "kb");
   const assistantArchiveItem = assistantItems.find((item) => item.key === "archive");

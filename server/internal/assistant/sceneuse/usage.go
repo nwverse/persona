@@ -140,7 +140,7 @@ func BaseUsage(info InfoUse, sc Scene, grant Grant) UsageRule {
 		}
 		return UsageAllow
 	case SceneExtension:
-		if sensitive && (grant == nil || !grant.Covers(info)) {
+		if sensitive && !grant.covers(info) {
 			return UsageDeny
 		}
 		return UsageAllow
@@ -248,12 +248,12 @@ func EvaluateKBWrite(t Tables, info InfoUse, credentialKinds []string, tagErr er
 		return nil, errors.New("this isn't written to the knowledge base: plaintext credentials are not stored (categories: " +
 			strings.Join(kinds, ", ") + "; policy: credentials are never written to the knowledge base). Nothing was saved")
 	}
-	if rule := t.Usage(info, SceneKBWrite, nil); rule == UsageDeny {
+	if rule := t.Usage(info, SceneKBWrite, Grant{}); rule == UsageDeny {
 		// A rule that denies even known text takes precedence over a temporary tagging failure.
 		if tagErr != nil && !info.Known {
 			known := info
 			known.Known = true
-			if t.Usage(known, SceneKBWrite, nil) != UsageDeny {
+			if t.Usage(known, SceneKBWrite, Grant{}) != UsageDeny {
 				reason := "the category tagging model failed"
 				if errors.Is(tagErr, context.DeadlineExceeded) {
 					reason = "category tagging timed out"

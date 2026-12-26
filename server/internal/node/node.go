@@ -64,6 +64,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/node/startreceipt"
 	"github.com/nwverse/persona/server/internal/node/steerrest"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
@@ -112,7 +113,7 @@ type Node struct {
 	managerRouteLeases    atomic.Bool
 	managerListPatch      atomic.Bool // the manager takes sessions.patch (sessions_sent.go)
 	managerGoalWait       atomic.Bool // the manager answers structured goal wait queries and pushes goal syncs
-	netTunnels            netTunnelState
+	tunnels               *netdiag.Tunnels
 	stopLoss              stoploss.NodeState
 
 	// The assistant's one memory (memory_merge.go), both under memoryMu: per project key, the other profiles' notes
@@ -313,7 +314,7 @@ type Node struct {
 	lastPanes map[string]string
 	launches  map[string]claudeLaunch // herdr pane -> how Persona started its Claude, for herdr's restore (herdrresume.go)
 	resumes   resumeLocks             // one resume report at a time per herdr pane (herdrresume.go reportResume)
-	panes     map[string]string       // pane id -> session id (learned from hooks)
+	panes     panes.PaneBook          // which session runs in which pane; written only through its operations
 	idAlias   map[string]paneAlias    // fallback row id -> the session the pane turned out to run (pifamily.go)
 	layouts   map[string]layout       // host kind -> space / slot names from its last snapshot
 	processes assistant.Processes[*assistantProc]
@@ -738,7 +739,6 @@ func New(version string, args ...any) (*Node, error) {
 		paths:   map[string]string{},
 		watches: map[string]*watch{},
 		agents:  map[string]host.Agent{},
-		panes:   map[string]string{},
 
 		metas:    map[string]quickMeta{},
 		bgScans:  map[string]*bgScan{},
@@ -925,8 +925,8 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer, local *local
 	n.peer.BufferNotify = n.resident.HandoverHold().BufferNotifyFunc(&n.mgrEpoch)
 	n.streams = streams.New(n.peer.Notify)
 	defer n.external.Close()
-	n.netTunnels.reset()
-	defer n.netTunnels.reset()
+	n.tunnels = n.newTunnels()
+	defer n.tunnels.Close()
 	defer n.preview.Close()
 	defer n.endScreenLinks()
 	defer n.streams.CloseAll()
@@ -1165,6 +1165,7 @@ func (n *Node) fetchState(ctx context.Context) bool {
 	}, func(v sessionState) bool { return v.Guest != nil && len(v.Guest) == 0 },
 		func(id string, v sessionState, ver, epoch uint64) { _ = n.notifyStateVer(id, v, ver, epoch) })
 	n.state.persistMu.Unlock()
+	n.replayAssistantRestarts()
 	n.state.rememberOlderStarts(res.OlderStarts)
 	if applied, _ := n.stopLoss.ApplyStateLoad(res.StopLoss); applied {
 		n.stopLoss.ScheduleInterrupt(ctx, func() { _ = n.interruptStopLossMatches() })
@@ -1176,11 +1177,7 @@ func (n *Node) fetchState(ctx context.Context) bool {
 	go n.recoverAssistantTasksAfterConfig(ctx, func(id, text string) error { return n.recoverAssistantSend(ctx, id, text) })
 	panes := n.state.panes()
 	n.mu.Lock()
-	for pane, id := range panes {
-		if _, ok := n.panes[pane]; !ok {
-			n.panes[pane] = id
-		}
-	}
+	n.panes.RestoreMissing(panes)
 	n.mu.Unlock()
 	n.cursor.roots.SetAuthorityReady(true)
 	n.cursor.roots.Restore(n.cursorBridgeHost())
@@ -1254,6 +1251,11 @@ func (n *Node) recoveryExecution(ctx context.Context, id string) (string, modelE
 	}
 	if n.isVisitorSession(id) {
 		execution.Visitor = true
+	}
+	if !answered || (execution.Categories == nil && !execution.CategoriesUnknown) {
+		// Recovery without a fresh manager categories attestation (unavailable/older hub or empty scope answer)
+		// must fail closed rather than falling back to the directory's default general categories.
+		n.failClosedUnattestedSessionCategories(id)
 	}
 	execution.OriginDecisionRequired = true
 	return launcher, execution, nil
@@ -4557,14 +4559,17 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		return n.sessionSwarm(ctx, p.SessionID, params)
 	case "session.queue.edit":
 		var a struct {
-			Keep []int `json:"keep"`
+			Keep     []int    `json:"keep"`
+			Expected []string `json:"expected_queue"`
 		}
 		_ = json.Unmarshal(params, &a)
 		if n.isAssistantSession(p.SessionID) { // a Persona conversation's queue is claude's, over stream-json (#4342)
-			return n.assistantEditQueue(ctx, p.SessionID, a.Keep)
+			return n.assistantEditQueue(ctx, p.SessionID, a.Keep, a.Expected)
 		}
-		queue, err := n.editQueue(ctx, p.SessionID, a.Keep)
+		queue, err := n.editQueue(ctx, p.SessionID, a.Keep, a.Expected)
 		return map[string]any{"queue": queue}, err
+	case proto.MethodSessionQueueWithdraw:
+		return n.assistantWithdraw(ctx, p.SessionID, tuisubmit.Withdrawal(params))
 	case "session.queue.send_now": // #6088
 		send := n.sendQueuedNow
 		if n.isAssistantSession(p.SessionID) {
