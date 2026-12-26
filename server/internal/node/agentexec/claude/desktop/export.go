@@ -16,7 +16,7 @@ func OverrideDirsForTest(fn func(home string) []string) func() {
 func OpensOnThisPlatform() bool { return claudeDesktopOpens }
 
 // ReadIndex builds the catalog index for the desktop app's data under home.
-func ReadIndex(home string) ClaudeDesktopIndex { return ReadIndexDirs(claudeDesktopDirs(home)) }
+func ReadIndex(home string) ClaudeDesktopIndex { return readIndexDirs(claudeDesktopDirs(home)) }
 
 // MaxOffline bounds the top-level desktop sessions the offline list shows.
 const MaxOffline = maxDesktopOffline
@@ -35,8 +35,8 @@ func HasRetainedAssociation(marker string) bool {
 
 const shownTogether = 5 * time.Second
 
-// Shown reports whether id is among the sessions the app shows now.
-func (x ClaudeDesktopIndex) Shown(id string) bool {
+// shown reports whether id is among the sessions the app shows now.
+func (x ClaudeDesktopIndex) shown(id string) bool {
 	e, ok := x.Seen[id]
 	return ok && e.Focused > 0 && e.Focused >= x.LastShown-shownTogether.Milliseconds()
 }

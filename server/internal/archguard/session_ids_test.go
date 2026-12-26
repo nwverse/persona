@@ -290,7 +290,6 @@ var nodeIDMints = map[string]string{
 	"assistantProc.writeInput":     "a written message's id",
 	"channelStartBook.call":        "a channel start's lease",
 	"codexConn.queueInput":         "a queued message's client id",
-	"mcpOpID":                      "an MCP call's operation id",
 	"scriptInteractionID":          "an interaction's id",
 	"standby.keep":                 "a spooled hook entry's id",
 	"var processIdentity":          "this node process's instance",

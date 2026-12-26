@@ -987,7 +987,7 @@
     <string name="spacepro_worktree_tag_folder">文件夹</string>
     <string name="spacepro_worktree_tag_linked">关联工作树</string>
     <string name="spacepro_worktree_tag_unavailable">不可用</string>
-    <string name="spacepro_worktree_launch_agent">启动智能体</string>
+    <string name="spacepro_worktree_launch_agent">启动 Agent</string>
     <string name="spacepro_worktree_new_cta">新建工作树</string>
     <string name="spacepro_worktree_rename_cta">重命名</string>
     <string name="spacepro_worktree_check_status">检查状态</string>
@@ -1086,7 +1086,7 @@
     <string name="spacepro_knowledge_remove_chip_cd">移除 %1$s</string>
     <string name="spacepro_knowledge_matches_title">搜索命中</string>
     <string name="spacepro_knowledge_chat_inbox_title">关联收件箱条目</string>
-    <string name="spacepro_knowledge_project_agents_title">项目在线智能体</string>
+    <string name="spacepro_knowledge_project_agents_title">项目在线 Agent</string>
     <string name="spacepro_knowledge_open_session_cta">打开会话</string>
     <string name="spacepro_knowledge_tree_title">项目树与里程碑</string>
     <string name="spacepro_knowledge_tree_parent">上级项目</string>
@@ -2728,4 +2728,25 @@
     <string name="spacepro_speech_error_empty">该回复没有可播报的文本内容。</string>
     <string name="spacepro_speech_error_dictation">请先结束语音听写再开始播报。</string>
     <string name="spacepro_speech_error_failed">语音播报失败：%1$s</string>
+    <string name="spacepro_translation_title">消息内联翻译</string>
+    <string name="spacepro_translation_summary">%1$s · %2$s</string>
+    <string name="spacepro_translation_expand">展开</string>
+    <string name="spacepro_translation_collapse">收起</string>
+    <string name="spacepro_translation_dismiss">关闭</string>
+    <string name="spacepro_translation_unsupported">当前 Hub 不支持消息内联翻译。</string>
+    <string name="spacepro_translation_mode_label">显示模式</string>
+    <string name="spacepro_translation_mode_bilingual">双语对照</string>
+    <string name="spacepro_translation_mode_only">仅译文</string>
+    <string name="spacepro_translation_target_label">目标语言</string>
+    <string name="spacepro_translation_selected_badge">%1$s（当前）</string>
+    <string name="spacepro_translation_status_idle">就绪</string>
+    <string name="spacepro_translation_status_streaming">翻译中…</string>
+    <string name="spacepro_translation_status_ready">已翻译</string>
+    <string name="spacepro_translation_status_failed">翻译失败</string>
+    <string name="spacepro_translation_cancel">取消</string>
+    <string name="spacepro_translation_clear">隐藏译文</string>
+    <string name="spacepro_translation_error_unavailable">请先连接 Hub 再翻译消息。</string>
+    <string name="spacepro_translation_error_empty_source">该消息没有可翻译的文本。</string>
+    <string name="spacepro_translation_error_empty_result">未返回有效译文。</string>
+    <string name="spacepro_translation_error_failed">翻译失败：%1$s</string>
 </resources>

@@ -242,14 +242,14 @@ struct RewindPointSheet: View {
         .presentationDragIndicator(.visible)
         .presentationBackground(Theme.pageBackground)
         .interactiveDismissDisabled(model?.running == true)
-        .onAppear { if model == nil { model = RewindPointModel(start: start, hub: hub) } }
+        .onAppear { if model == nil { model = RewindPointModel(start: start, hub: Self.hub(app, key)) } }
     }
 
     @ViewBuilder private func page(_ model: RewindPointModel) -> some View {
         if model.point == nil {
             RewindTurnList(model: model, branch: branch)
         } else {
-            RewindConfirmation(model: model, name: name) { dismiss() }
+            RewindConfirmation(model: model, name: name, done: done)
         }
     }
 
@@ -257,21 +257,28 @@ struct RewindPointSheet: View {
         app.assistantShownName(in: key)
     }
 
+    /// The rewind is done. The chat may have moved on while it ran, and be asking about another one: that stays.
+    private func done() {
+        if menu.rewindPoint == RewindStart(key: key, id: start) { dismiss() }
+    }
+
     private func branch(_ id: String) {
+        let fork = menu.branching(from: key)
         dismiss()
         Task { // a chat opened while the sheet still leaves is dropped
             try? await Task.sleep(for: .milliseconds(400))
-            menu.fork?(id)
+            fork?(id)
         }
     }
 
-    private var hub: RewindPointModel.Hub {
+    /// Everything goes to `key`, whatever the chat shows by the time it is answered.
+    static func hub(_ app: AppModel, _ key: SessionKey) -> RewindPointModel.Hub {
         let offline = APIError(status: 503, message: String(localized: "Can't reach the hub"))
         func api() throws -> APIClient {
             guard let api = app.api(key.group) else { throw offline }
             return api
         }
-        let chat: () -> RewindPointModel.Chat = { [app, key] in
+        let chat: () -> RewindPointModel.Chat = {
             let store = app.chat(key)
             return RewindPointModel.Chat(session: app.session(key), history: store.history, items: store.items)
         }
@@ -280,8 +287,8 @@ struct RewindPointSheet: View {
             page: { try await api().rewindItems(key, beforeSeq: $0) },
             item: { try await api().fullItem(key, id: $0) },
             preview: { try await api().previewRewind(key, at: $0) },
-            rewind: { [app, key] in try await app.rewind(key, to: $0) },
-            compose: { [menu] in menu.edit?($0) })
+            rewind: { try await app.rewind(key, to: $0) },
+            compose: { app.putIntoComposer(key, $0) })
     }
 }
 

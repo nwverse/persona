@@ -741,7 +741,7 @@ func (s *Service) endAskWithTextDelivery(ctx context.Context, id string, asked t
 	s.askChanged(ctx)
 	s.todoPushOver(id)
 	s.updateAskCards(ctx, id, saved)
-	s.cleanupTemporaryDecisionLink(ctx, id, saved)
+	s.releaseTemporaryLink(ctx, id, saved.Answer, s.decisionWriter(ctx, id, saved.AskedAt))
 	return nil
 }
 

@@ -2728,4 +2728,25 @@
     <string name="spacepro_speech_error_empty">読み上げ可能なテキストがありません。</string>
     <string name="spacepro_speech_error_dictation">音声入力を終了してから読み上げを開始してください。</string>
     <string name="spacepro_speech_error_failed">読み上げに失敗しました: %1$s</string>
+    <string name="spacepro_translation_title">インライン翻訳</string>
+    <string name="spacepro_translation_summary">%1$s · %2$s</string>
+    <string name="spacepro_translation_expand">表示</string>
+    <string name="spacepro_translation_collapse">閉じる</string>
+    <string name="spacepro_translation_dismiss">閉じる</string>
+    <string name="spacepro_translation_unsupported">この Hub はインライン翻訳に対応していません。</string>
+    <string name="spacepro_translation_mode_label">表示モード</string>
+    <string name="spacepro_translation_mode_bilingual">対訳表示</string>
+    <string name="spacepro_translation_mode_only">訳文のみ</string>
+    <string name="spacepro_translation_target_label">翻訳先言語</string>
+    <string name="spacepro_translation_selected_badge">%1$s（現在）</string>
+    <string name="spacepro_translation_status_idle">待機中</string>
+    <string name="spacepro_translation_status_streaming">翻訳中…</string>
+    <string name="spacepro_translation_status_ready">翻訳完了</string>
+    <string name="spacepro_translation_status_failed">翻訳失敗</string>
+    <string name="spacepro_translation_cancel">キャンセル</string>
+    <string name="spacepro_translation_clear">訳文を隠す</string>
+    <string name="spacepro_translation_error_unavailable">メッセージを翻訳する前に Hub に接続してください。</string>
+    <string name="spacepro_translation_error_empty_source">翻訳できるテキストがありません。</string>
+    <string name="spacepro_translation_error_empty_result">翻訳結果が空でした。</string>
+    <string name="spacepro_translation_error_failed">翻訳に失敗しました: %1$s</string>
 </resources>

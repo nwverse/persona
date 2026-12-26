@@ -45,8 +45,9 @@ func TestC1ParkedJobShownIn(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := ParkedJobShownIn(tc.sessionID, tc.jobName, tc.title, valid); got != tc.want {
-				t.Fatalf("ParkedJobShownIn = %q, want %q", got, tc.want)
+			job := ParkedJob{sessionID: tc.sessionID, name: tc.jobName}
+			if got := job.ShownIn(tc.title, valid); got != tc.want {
+				t.Fatalf("ParkedJob.ShownIn = %q, want %q", got, tc.want)
 			}
 		})
 	}

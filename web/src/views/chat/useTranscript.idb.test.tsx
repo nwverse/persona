@@ -23,12 +23,13 @@ vi.mock("../../lib/store", async (original) => ({
   send: () => {},
 }));
 
-import { clearMemoryPages } from "../../lib/feed-cache";
+import { clearMemoryPages, feedCacheScope } from "../../lib/feed-cache";
 import { getState } from "../../lib/store";
 import { resetManagerChoice } from "../../lib/manager-choice";
 import { resetStalePullsForTests, useTranscript, type Transcript } from "./useTranscript";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+let signIns = 0;
 let root: Root;
 let shown: Transcript;
 let renders: { loading: boolean; ids: string[] }[];
@@ -89,10 +90,12 @@ beforeEach(async () => {
   resetManagerChoice();
   Object.assign(getState(), { assistant: null });
   localStorage.clear();
-  localStorage.setItem("persona.token", "test-credential");
+  // Another sign-in each time: what the test before still saves as it unmounts belongs to its own, not to this one.
+  localStorage.setItem("persona.token", `test-credential-${++signIns}`);
   clearMemoryPages();
-  const idb = await import("../../lib/feed-cache-idb");
-  await idb.clearFeedCacheIDB();
+  feedCacheScope(); // notices the new sign-in and starts to wipe the old one's pages: over before the test begins
+  await vi.dynamicImportSettled();
+  await (await import("../../lib/feed-cache-sync")).clearFeedCacheSync();
   calls.length = 0;
   renders = [];
   mount();

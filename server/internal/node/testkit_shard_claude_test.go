@@ -8,6 +8,7 @@ import (
 	"github.com/nwverse/persona/server/internal/acceptloop"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/peer"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/testkit/fakeexe"
 	"io"
@@ -500,9 +501,8 @@ func fakeClaudeHomeFiles(t *testing.T, script string) {
 		path = bin // PowerShell starts claude.exe from here; Windows has no /usr/bin
 	}
 	t.Setenv("PATH", path)
-	// The launcher assertions are about what the launcher declares, not what the developer's own shell exports (a
-	// gateway of its own included: tool search follows it, #10365, and resumeModelOf follows claudeModelVars).
-	for _, k := range append([]string{"CLAUDE_CODE_AUTO_COMPACT_WINDOW", "CLAUDE_CODE_MAX_CONTEXT_TOKENS", "ENABLE_TOOL_SEARCH", "ANTHROPIC_BASE_URL"}, claudeModelVars...) {
+	// Clear shell-inherited gateway/model vars so assertions measure only the launcher's declaration (#10365).
+	for _, k := range append([]string{"CLAUDE_CODE_AUTO_COMPACT_WINDOW", "CLAUDE_CODE_MAX_CONTEXT_TOKENS", "ENABLE_TOOL_SEARCH", "ANTHROPIC_BASE_URL"}, nodeassistant.ClaudeModelVars()...) {
 		t.Setenv(k, "")
 		os.Unsetenv(k)
 	}

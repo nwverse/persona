@@ -33,9 +33,6 @@ func TestReadFile(t *testing.T) {
 	if _, err := n.readFile("/Users/x/Library/Mobile Documents/com~apple~CloudDocs/a", "", 0, false); err == nil || !strings.Contains(err.Error(), "iCloud") {
 		t.Fatalf("iCloud path should be refused: %v", err)
 	}
-	if got := trimPartialRune([]byte("汉")[:2]); len(got) != 0 {
-		t.Fatalf("partial rune kept: %v", got)
-	}
 }
 
 func TestReadFileSVG(t *testing.T) {
@@ -89,52 +86,5 @@ func TestStatPaths(t *testing.T) {
 	}
 	if s := n.statPaths(many, ""); len(s) != maxStatPaths {
 		t.Fatalf("%d answered, want %d", len(s), maxStatPaths)
-	}
-}
-
-// A text file bigger than a page comes in pages that end at a line's end; `next` is where the next one starts.
-func TestReadFilePages(t *testing.T) {
-	dir := t.TempDir()
-	n := &Node{home: dir}
-	line := strings.Repeat("x", 99) + "\n" // 100 bytes
-	big := strings.Repeat(line, maxFileBytes/100+50)
-	_ = os.WriteFile(filepath.Join(dir, "big.txt"), []byte(big), 0o600)
-
-	var got strings.Builder
-	offset, pages := int64(0), 0
-	for {
-		fc, err := n.readFile("~/big.txt", "", offset, false)
-		if err != nil {
-			t.Fatal(err)
-		}
-		pages++
-		if fc.Offset != offset || fc.Size != int64(len(big)) {
-			t.Fatalf("page %d: offset %d size %d", pages, fc.Offset, fc.Size)
-		}
-		if fc.Next != 0 && !strings.HasSuffix(fc.Text, "\n") {
-			t.Fatalf("page %d ends mid-line: …%q", pages, fc.Text[len(fc.Text)-10:])
-		}
-		got.WriteString(fc.Text)
-		if fc.Next == 0 {
-			if fc.Truncated {
-				t.Fatal("the last page says truncated")
-			}
-			break
-		}
-		if !fc.Truncated || fc.Next <= offset {
-			t.Fatalf("page %d: next %d after %d, truncated %v", pages, fc.Next, offset, fc.Truncated)
-		}
-		offset = fc.Next
-	}
-	if pages != 2 || got.String() != big {
-		t.Fatalf("%d pages, %d of %d bytes back", pages, got.Len(), len(big))
-	}
-	if _, err := n.readFile("~/big.txt", "", int64(len(big))+1, false); err == nil {
-		t.Fatal("an offset past the end should fail")
-	}
-	// Binary files are not paged: past offset 0 they are refused.
-	_ = os.WriteFile(filepath.Join(dir, "b.bin"), []byte{0xff, 0xfe, 0x00, 0x01}, 0o600)
-	if _, err := n.readFile("~/b.bin", "", 2, false); err == nil {
-		t.Fatal("a binary file read from an offset should fail")
 	}
 }

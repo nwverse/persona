@@ -174,7 +174,10 @@ class ManifestTest(unittest.TestCase):
         self.assertNotIn("default", item)
         self.assertEqual(item["required"], ["sender_id", "scope"])
         props = item["properties"]
-        self.assertEqual(set(props), {"sender_id", "scope", "chat_id", "prefixes", "allow_mention", "require_mention"})
+        self.assertEqual(
+            set(props),
+            {"sender_id", "scope", "chat_id", "prefixes", "allow_mention", "require_mention", "allow_bot"},
+        )
         for sub_name, sub_field in props.items():
             with self.subTest(subfield=sub_name):
                 self.assertIn(sub_field["type"], ("string", "boolean", "integer", "number"))
@@ -188,6 +191,16 @@ class ManifestTest(unittest.TestCase):
         self.assertEqual(props["prefixes"]["maxLength"], 500)
         self.assertEqual(props["allow_mention"]["type"], "boolean")
         self.assertEqual(props["require_mention"]["type"], "boolean")
+        self.assertEqual(props["allow_bot"]["type"], "boolean")
+        for language in ("en", "zh-Hans", "ja"):
+            with self.subTest(language=language):
+                path = Path(__file__).resolve().parents[1] / "l10n" / (language + ".json")
+                labels = json.loads(path.read_text(encoding="utf-8"))["configuration"]["agent_trusted_rules"]
+                self.assertTrue(labels["title"])
+                self.assertTrue(labels["description"])
+                self.assertEqual(set(labels["properties"]), set(props))
+                self.assertTrue(labels["properties"]["allow_bot"]["title"])
+                self.assertTrue(labels["properties"]["allow_bot"]["description"])
         import sys
         scripts_dir = Path(__file__).resolve().parents[3] / "scripts" / "extensions"
         if str(scripts_dir) not in sys.path:

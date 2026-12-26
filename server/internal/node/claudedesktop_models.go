@@ -18,7 +18,7 @@ import (
 // closure calls the sunk engines through these thin wrappers.
 
 func (n *Node) claudeDesktopLauncherModels(ctx context.Context, refresh bool) (proto.LauncherModels, error) {
-	cfg, fp, hasProfile := desktop.ActiveAppConfig(claudeDesktopDirs(n.home))
+	cfg, fp, hasProfile := desktop.ActiveAppConfig(desktop.DefaultDirs(n.home))
 	key := n.home + "\x00" + claudeDesktopLauncher + "\x00" + fp
 	launcherModelsCache.Lock()
 	at, ok := launcherModelsCache.at[key]

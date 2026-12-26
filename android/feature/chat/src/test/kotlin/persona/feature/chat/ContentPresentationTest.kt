@@ -19,6 +19,24 @@ import java.time.Instant
 class ContentPresentationTest {
     private val res get() = ApplicationProvider.getApplicationContext<Context>().resources
 
+    @Test fun aLongRunningTurnDoesNotReadAnyStepsAgainOnClockTicks() {
+        val use = Item("a", kind = "tool_use", role = "assistant", toolName = "Read").asLineItem()
+        val step = WorkItem.Tool(ToolCall(use, null, emptyList()))
+        var reads = 0
+        val steps = object : AbstractList<WorkItem>() {
+            override val size = 1
+            override fun get(index: Int): WorkItem {
+                reads++
+                return step
+            }
+        }
+        val label = runningWorkLabel(res, steps, ToolNames())
+        val initial = reads
+        assertTrue(initial > 0)
+        assertNotEquals(label.text(res, 1L), label.text(res, 65L))
+        assertEquals(initial, reads)
+    }
+
     // A card's answer reads as the user's words "From card"; only the hub's exact trailing tag, only on the user's message.
     @Test fun aCardsAnswerHidesItsTagOnlyOnTheUsersMessage() {
         val text = "选 B：队列去重\n<persona-action view=\"i#0/0\" action=\"choose-b\">{\"values\":{}}</persona-action>"

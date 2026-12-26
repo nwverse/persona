@@ -6,6 +6,8 @@ import (
 	"strings"
 
 	archiveops "github.com/nwverse/persona/server/internal/node/machineops/local/archive"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/workspace"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -45,13 +47,13 @@ func (n *Node) archiveList(ctx context.Context, req proto.ArchiveListRequest) (*
 	if err != nil {
 		return nil, err
 	}
-	revision := fileRevision(st)
+	revision := workspace.FileRevision(st)
 
 	entries, unsafeCount, err := archiveops.ListEntries(ctx, f, st, base, format)
 	if err != nil {
 		return nil, err
 	}
-	if after, statErr := f.Stat(); statErr != nil || !sameFileRead(st, after) {
+	if after, statErr := f.Stat(); statErr != nil || !nodekit.SameFileRead(st, after) {
 		return nil, errFileChanged
 	}
 	if entries == nil {
@@ -91,7 +93,7 @@ func (n *Node) archiveEntry(ctx context.Context, req proto.ArchiveEntryRequest) 
 	// verifying the path and on-disk revision still match what opened the cursor.
 	if req.StreamID != "" && req.Revision != "" {
 		if resolved := n.resolvePath(req.Path, req.Cwd); resolved != "" {
-			if _, st, err := n.statSafe(resolved); err == nil && st.Mode().IsRegular() && fileRevision(st) == req.Revision {
+			if _, st, err := n.statSafe(resolved); err == nil && st.Mode().IsRegular() && workspace.FileRevision(st) == req.Revision {
 				if stream := n.archiveStreams.Take(req.StreamID, resolved, req.Revision, wantEntry, req.Offset); stream != nil {
 					return n.archiveStreams.ReadChunk(stream, wantLen)
 				}
@@ -105,7 +107,7 @@ func (n *Node) archiveEntry(ctx context.Context, req proto.ArchiveEntryRequest) 
 	if err != nil {
 		return nil, err
 	}
-	revision := fileRevision(st)
+	revision := workspace.FileRevision(st)
 	if req.Revision != "" && req.Revision != revision {
 		f.Close()
 		return nil, errFileChanged

@@ -119,6 +119,7 @@ class AgentsPreferences @Inject constructor(
             seen = remote.seen,
             seenRows = AgentSeenRows.fromPreference(p[seenRowsKey]),
             seenRowsNoticed = p[seenRowsNoticedKey] ?: false,
+            botsFolded = p[botsFoldedKey] ?: false,
         )
     }
     /** Hub pins and mutes as last read for each pairing scope. */
@@ -559,6 +560,7 @@ data class AgentsPreferencesSnapshot(
     val range: AgentRange = AgentRange.Running,
     val seenRows: AgentSeenRows = AgentSeenRows.Stay,
     val seenRowsNoticed: Boolean = false,
+    val botsFolded: Boolean = false,
 ) {
     internal fun hides(session: Session) = session.isBotmux && GroupKeys.namespaceOf(session.machineId) in hiddenBotmuxHubs
     fun prefersHerdrTabName(session: Session): Boolean = GroupKeys.namespaceOf(session.machineId) in herdrTabNameHubs

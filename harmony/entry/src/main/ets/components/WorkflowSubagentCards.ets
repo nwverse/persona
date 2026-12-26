@@ -1,4 +1,6 @@
 import type { ChildCard } from '../core/ChildCards';
+import { plainPreview, readableCardTitle } from '../core/AgentRowPreview';
+import type { ReadableCardTitle } from '../core/AgentRowPreview';
 import { LengthMetrics } from '@kit.ArkUI';
 import type { CollaborationCall } from '../core/CollaborationTranscript';
 import { collaborationRoleLabel } from '../core/CollaborationRoles';
@@ -182,8 +184,9 @@ export struct CollaborationRoleRow {
       }
     }
     .width('100%')
-    .backgroundColor(Colors.subtle)
-    .border({ width: Tokens.divider, color: Colors.divider, radius: Tokens.radiusControl })
+    .backgroundColor(Colors.surface)
+    .borderRadius(Tokens.radiusCard)
+    .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(nativeEnvironment.dark), radius: Tokens.radiusCard })
     .clip(true)
     .id('chat.collaboration.' + this.identity)
   }
@@ -571,11 +574,21 @@ export struct SubagentCard {
   @Event onOpenAgent: (sessionId: string) => void = (_sessionId: string): void => {};
   @Local private env: NativeEnvironment = nativeEnvironment;
 
+  @Computed get resolvedTitle(): ReadableCardTitle {
+    return readableCardTitle(
+      this.subagent.description || this.subagent.type || '',
+      this.subagent.last_text || '',
+      tr('subagent_card_title'),
+      this.subagent.session_id || this.subagent.id || ''
+    );
+  }
+
   private titleText(): string {
-    return this.subagent.description || this.subagent.type || tr('subagent_card_title');
+    return this.resolvedTitle.title;
   }
 
   private subtitleText(): string {
+    const resolved = this.resolvedTitle;
     const tool = this.subagent.last_tool
       ? (this.subagent.last_tool.summary || this.subagent.last_tool.name)
       : '';
@@ -588,7 +601,7 @@ export struct SubagentCard {
       parts.push(formatCompactTokens(this.subagent.tokens));
     }
     if (tool) parts.push(tool);
-    else if (this.subagent.last_text) parts.push(this.subagent.last_text);
+    else if (!resolved.usedPreview && this.subagent.last_text) parts.push(plainPreview(this.subagent.last_text));
     if (parts.length === 0 && this.subagent.running) return tr('subagent_starting');
     return parts.join(' · ');
   }
@@ -682,8 +695,14 @@ export struct ChildSessionCard {
     const status = this.card.status;
     return status === 'running' ? Colors.working : status === 'failed' ? Colors.danger : status === 'stopped' ? Colors.secondary : Colors.positive;
   }
+  @Computed get resolvedTitle(): ReadableCardTitle {
+    return readableCardTitle(this.card.title || '', this.card.lastText || '', tr('child_card_untitled'), this.card.session || '');
+  }
   private subtitleText(): string {
-    const parts = [this.card.agent, this.card.model, this.card.lastText].filter((part: string) => !!part);
+    const resolved = this.resolvedTitle;
+    const parts = resolved.usedPreview
+      ? [this.card.agent, this.card.model].filter((part: string) => !!part)
+      : [this.card.agent, this.card.model, plainPreview(this.card.lastText)].filter((part: string) => !!part);
     return parts.length === 0 && this.card.status === 'running' ? tr('subagent_starting') : parts.join(' · ');
   }
 
@@ -693,7 +712,7 @@ export struct ChildSessionCard {
         SymbolGlyph(this.statusGlyph()).fontSize('16vp').fontColor([this.statusColor()]).flexShrink(0)
           .accessibilityText(tr('child_card_status_' + this.card.status))
         Column({ space: 2 }) {
-          Text(this.card.title || tr('child_card_untitled'))
+          Text(this.resolvedTitle.title)
             .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
             .minFontScale(Tokens.typeMinScale('secondary'))
             .maxFontScale(Tokens.typeMaxScale('secondary'))
@@ -705,7 +724,7 @@ export struct ChildSessionCard {
               .minFontScale(Tokens.typeMinScale('caption'))
               .maxFontScale(Tokens.typeMaxScale('caption'))
               .fontColor(this.card.status === 'failed' ? Colors.danger : Colors.secondary)
-              .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis }).width('100%')
+              .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).width('100%')
           }
         }.alignItems(HorizontalAlign.Start).layoutWeight(1)
         Text(tr('subagent_card_title'))
@@ -717,7 +736,7 @@ export struct ChildSessionCard {
           .backgroundColor(Colors.control)
           .borderRadius(Tokens.radiusCapsule)
           .flexShrink(0)
-        SymbolGlyph(Symbols.expand).fontSize('12vp').fontColor([Colors.link]).flexShrink(0)
+        SymbolGlyph(Symbols.expand).fontSize('12vp').fontColor([Colors.tertiary]).flexShrink(0)
       }
       .width('100%')
       .alignItems(VerticalAlign.Center)
@@ -730,7 +749,7 @@ export struct ChildSessionCard {
     .borderRadius(Tokens.radiusCard)
     .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: Tokens.radiusCard })
     .shadow(PhoneStyle.cardElevation(this.env.dark))
-    .accessibilityText([tr('subagent_card_title'), this.card.title || tr('child_card_untitled'), tr('child_card_status_' + this.card.status)].join(' · '))
+    .accessibilityText([tr('subagent_card_title'), this.resolvedTitle.title, tr('child_card_status_' + this.card.status)].join(' · '))
     .onClick((): void => {
       Haptics.tap();
       this.onOpen(this.card.machine, this.card.session);

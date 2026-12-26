@@ -12,6 +12,7 @@ internal enum class NewAgentStartBlockerCode {
     Initializing,
     LoadingOptions,
     LoadingHostLaunchers,
+    HostLaunchersUnavailable,
     PresetNeedsModels,
     NoOnlineMachine,
     MachineMissing,
@@ -138,6 +139,13 @@ internal fun firstStartBlocker(state: NewAgentState, machines: List<Machine>): N
             tone = NewAgentStartBlockerTone.Info,
             target = NewAgentBlockerTarget.Machine,
             autoLocate = true,
+        )
+    }
+    if (!state.hostReady) {
+        return NewAgentStartBlocker(
+            code = NewAgentStartBlockerCode.HostLaunchersUnavailable,
+            message = state.hostReadError,
+            tone = NewAgentStartBlockerTone.Error,
         )
     }
     if (state.selection.cwd.isBlank()) {

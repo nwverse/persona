@@ -11,6 +11,9 @@ import org.junit.Test
 import persona.core.contracts.Machine
 import persona.core.contracts.Session
 import persona.core.contracts.api.*
+import kotlin.coroutines.Continuation
+import kotlin.coroutines.resume
+import kotlin.coroutines.suspendCoroutine
 
 /**
  * New Agent's launchers follow the engine a start opens in (#19313, the web's NewAgent.host-launchers.test.tsx): on a
@@ -136,6 +139,14 @@ class NewAgentHostTest {
             assertTrue(model.state.value.hostUnread)
             assertEquals(R.string.agents_new_error_host_launchers, model.state.value.error?.id)
             assertEquals(own, model.state.value.launchers)
+            model.prompt("Keep this draft")
+            // The old engine's list is still visible. Neither the footer nor submit may start from it.
+            assertFalse(startable(model.state.value, listOf(box)))
+            assertEquals(NewAgentStartBlockerCode.HostLaunchersUnavailable,
+                firstFooterStartBlocker(model.state.value, listOf(box), online = true)?.code)
+            model.submit()
+            advanceUntilIdle()
+            assertNull(service.request)
             service.failPaseo = false
             model.reload()
             advanceUntilIdle()
@@ -143,6 +154,209 @@ class NewAgentHostTest {
             assertEquals(paseo, model.state.value.launchers)
             assertNull(model.state.value.error)
             assertNotNull(model.state.value.workspace)
+            assertEquals("Keep this draft", model.state.value.prompt)
+            assertTrue(model.state.value.hostReady)
+        } finally {
+            model.viewModelScope.cancel()
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test fun aRecentFolderRestoresTheDefaultEngineBeforeResolvingTheLauncher() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        val service = Service()
+        val model = NewAgentViewModel(service, Store("krcc"), MutableStateFlow(listOf(box)))
+        try {
+            advanceUntilIdle()
+            model.pickWorkspace(ws("paseo"))
+            advanceUntilIdle()
+            model.inWorktree(true)
+            model.worktreeBranch("old-branch")
+            model.runTimes(3)
+            model.prompt("Keep me")
+            model.useRecent(RecentSetup("box", "/code/recent", "claude"))
+            val state = model.state.value
+            assertNull(state.workspace)
+            assertEquals(own, state.launchers)
+            assertEquals("claude", state.selection.launcher)
+            assertEquals("", state.launchersHost)
+            assertEquals("", state.worktreeBranch)
+            assertEquals(1, state.runTimes)
+            assertFalse(state.inWorktree)
+            assertTrue(state.hostReady)
+            assertEquals("Keep me", state.prompt)
+            model.submit()
+            advanceUntilIdle()
+            val request = requireNotNull(service.request)
+            assertNull(request.workspaceId)
+            assertNull(request.host)
+            assertEquals("/code/recent", request.cwd)
+            assertEquals("claude", request.launcher)
+        } finally {
+            model.viewModelScope.cancel()
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test fun aRecentFolderCancelsAnInFlightHostReadAndAFolderCanRecoverFromFailure() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        val service = Service()
+        val model = NewAgentViewModel(service, Store("krcc"), MutableStateFlow(listOf(box)))
+        try {
+            advanceUntilIdle()
+            val gate = CompletableDeferred<Unit>()
+            service.gate = gate
+            model.pickWorkspace(ws("paseo"))
+            runCurrent()
+            model.useRecent(RecentSetup("box", "/code/recent", "claude"))
+            assertTrue(model.state.value.hostReady)
+            gate.complete(Unit)
+            advanceUntilIdle()
+            assertEquals(own, model.state.value.launchers)
+            service.failPaseo = true
+            model.pickWorkspace(ws("paseo"))
+            advanceUntilIdle()
+            assertTrue(model.state.value.hostUnread)
+            model.chooseByFolder()
+            assertTrue(model.state.value.hostReady)
+            assertNull(model.state.value.error)
+            assertEquals("/code/recent", model.state.value.selection.cwd)
+            assertTrue(startable(model.state.value, listOf(box)))
+        } finally {
+            model.viewModelScope.cancel()
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test fun aRepeatedPickKeepsTheDraftButChangingEngineAtTheSamePathClearsWorktreeSettings() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        val model = NewAgentViewModel(Service(), Store("krcc"), MutableStateFlow(listOf(box)))
+        try {
+            advanceUntilIdle()
+            model.pickWorkspace(ws("orca"))
+            model.inWorktree(true)
+            model.worktreeBranch("draft")
+            model.runTimes(3)
+            model.pickWorkspace(ws("orca"))
+            assertTrue(model.state.value.inWorktree)
+            assertEquals("draft", model.state.value.worktreeBranch)
+            model.pickWorkspace(ws("paseo"))
+            assertFalse(model.state.value.inWorktree)
+            assertEquals("", model.state.value.worktreeBranch)
+            assertEquals(1, model.state.value.runTimes)
+        } finally {
+            model.viewModelScope.cancel()
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test fun aDifferentEnginesFallbackLauncherDoesNotInheritAllowEverything() = runTest {
+        verifyProviderSwitch("alternative")
+    }
+
+    @Test fun aDifferentEnginesSameNamedLauncherDoesNotInheritAllowEverything() = runTest {
+        verifyProviderSwitch("codex")
+    }
+
+    @Test fun aRestoredLauncherDoesNotInheritTheFallbackProvidersPermission() = runTest {
+        verifyProviderSwitch("alternative", restore = true)
+    }
+
+    private fun TestScope.verifyProviderSwitch(other: String, restore: Boolean = false) {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        val service = Service()
+        val provider = AgentLauncher("codex", agentType = "codex", promptOptional = true,
+            permissionModes = listOf("default", "bypassPermissions"))
+        val options = object : AgentCreationService by service {
+            override suspend fun launcherList(machineId: String) = AssistantLaunchers(listOf(provider))
+            override suspend fun launcherList(machineId: String, host: String?) =
+                AssistantLaunchers(listOf(provider.copy(name = other, source = host)))
+        }
+        val model = NewAgentViewModel(options, Store("codex"), MutableStateFlow(listOf(box)))
+        try {
+            advanceUntilIdle()
+            model.prompt("Keep the unsent request")
+            model.providerMode("bypassPermissions")
+            model.pickWorkspace(ws("orca"))
+            assertEquals("bypassPermissions", model.state.value.providerMode)
+            model.pickWorkspace(ws("paseo"))
+            advanceUntilIdle()
+            if (restore) {
+                assertEquals(other, model.state.value.selection.launcher)
+                model.providerMode("bypassPermissions")
+                model.chooseByFolder()
+                advanceUntilIdle()
+            }
+            model.submit()
+            advanceUntilIdle()
+            val request = requireNotNull(service.request)
+            assertEquals(if (restore) "codex" else other, request.launcher)
+            assertEquals(if (restore) null else "paseo", request.host)
+            assertEquals("Keep the unsent request", request.prompt)
+            assertNull(request.permissionMode)
+        } finally {
+            model.viewModelScope.cancel()
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test fun aLateModelReadCannotReplaceANewerListAfterReturningFromAnotherHost() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        val service = Service()
+        lateinit var finishOld: Continuation<Unit>
+        var reads = 0
+        val options = object : AgentCreationService by service {
+            override suspend fun launcherModels(machineId: String, launcher: String, refresh: Boolean, host: String?): LauncherModels {
+                val id = "choice-${++reads}"
+                // A transport may finish even after a host change cancels its caller.
+                if (reads == 1) suspendCoroutine<Unit> { finishOld = it }
+                return LauncherModels("claude", listOf(AgentModel(id, id)))
+            }
+        }
+        val model = NewAgentViewModel(options, Store("krcc"), MutableStateFlow(listOf(box)))
+        try {
+            advanceUntilIdle()
+            model.pickWorkspace(ws("paseo"))
+            advanceUntilIdle()
+            assertEquals("choice-2", model.state.value.modelList?.models?.single()?.id)
+            model.useRecent(RecentSetup("box", "/code/recent", "krcc", model = "choice-3"))
+            advanceUntilIdle()
+            assertEquals("choice-3", model.state.value.sentModel)
+            finishOld.resume(Unit)
+            advanceUntilIdle()
+            model.submit()
+            advanceUntilIdle()
+            assertEquals("choice-3", requireNotNull(service.request).model)
+        } finally {
+            model.viewModelScope.cancel()
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test fun aCancelledBrowserReadCannotReplaceTheFolderChosenAfterReopening() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        val service = Service()
+        lateinit var finishOld: Continuation<Unit>
+        val options = object : AgentCreationService by service {
+            override suspend fun directories(machineId: String, path: String): AgentDirectories {
+                if (path == "/code/old") suspendCoroutine<Unit> { finishOld = it }
+                return AgentDirectories(path.ifEmpty { "/code" })
+            }
+        }
+        val model = NewAgentViewModel(options, Store("krcc"), MutableStateFlow(listOf(box)))
+        try {
+            advanceUntilIdle()
+            model.browse("/code/old")
+            runCurrent()
+            model.closeBrowser()
+            model.browse("/code/current")
+            advanceUntilIdle()
+            finishOld.resume(Unit)
+            advanceUntilIdle()
+            model.closeBrowser(use = true)
+            model.submit()
+            advanceUntilIdle()
+            assertEquals("/code/current", requireNotNull(service.request).cwd)
         } finally {
             model.viewModelScope.cancel()
             Dispatchers.resetMain()

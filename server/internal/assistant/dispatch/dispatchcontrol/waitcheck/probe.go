@@ -65,7 +65,6 @@ func Probe(t *testing.T, database *db.DB, todo string, reg *seam.Registry, hist 
 	beforeWakes := len(sends())
 	loopCtx, cancelLoop := context.WithCancel(ctx)
 	defer cancelLoop()
-	reg.StartLoops(loopCtx)
 
 	register := func(source string) string {
 		t.Helper()
@@ -89,7 +88,11 @@ func Probe(t *testing.T, database *db.DB, todo string, reg *seam.Registry, hist 
 		}
 		return string(job.ID)
 	}
+	// The registration comes before the loops start: their history reconcile registers the same configured source
+	// (#34858) and, when it wins the race, the manual registration hits the unique index (job_already_registered).
+	// Started after it, the reconcile adopts this registration, as it adopts any existing one.
 	jobID := register("logs")
+	reg.StartLoops(loopCtx)
 	waitArgs := json.RawMessage(`{"reason":"probe completion","background_task":"` + jobID + `","until":"1h"}`)
 	if res := submit(waitArgs); !res.IsError {
 		t.Fatal("dispatch off must reject a new background wait")

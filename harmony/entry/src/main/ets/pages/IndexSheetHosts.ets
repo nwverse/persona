@@ -32,14 +32,14 @@ export function buildIndexDocScannerConfig(docScanType: string, maxPages: number
 
 export function indexSpaceSymbol(kind: string): Resource {
   if (kind === 'persona') return $r('sys.symbol.house');
-  if (kind === 'overview') return Symbols.apps;
+  if (kind === 'overview') return $r('sys.symbol.sun_max');
   if (kind === 'schedules') return $r('sys.symbol.alarm');
   if (kind === 'recordings') return Symbols.agents;
   if (kind === 'projects') return Symbols.folder;
   if (kind === 'agents') return Symbols.agents;
   if (kind === 'inbox') return $r('sys.symbol.inbox');
   if (kind === 'todo') return $r('sys.symbol.list_checkmark');
-  if (kind === 'knowledge') return $r('sys.symbol.books_vertical_fill');
+  if (kind === 'knowledge') return $r('sys.symbol.book');
   if (kind === 'health') return $r('sys.symbol.heart');
   if (kind === 'devices') return $r('sys.symbol.matebook_and_phone_fill');
   if (kind === 'notifications') return $r('sys.symbol.bell');
