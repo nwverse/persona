@@ -3,6 +3,7 @@
 // and positions them absolutely inside a single reserved-height container so the DOM stays bounded while scrolling a
 // long conversation down and back up on desktop and touch alike. Offscreen rows are genuinely unmounted: their
 // previous measured height (or estimate) reserves their slot through the virtualizer's total size.
+import { useRowSwap, type RowSwap } from "./row-swap";
 import { useVirtualizer, type Range as VirtualRange, type VirtualItem } from "@tanstack/react-virtual";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { segmentFoldState } from "./fold-state";
@@ -72,7 +73,12 @@ interface Props {
   onRowSizeChange?: (change: VirtualRowSizeChange) => void;
   /** Writes scrollTop through ChatView's scroll writer when revealing an unmounted line. */
   scrollToOffset?: (top: number) => void;
+  /** Shared with what draws the rows before the window, so the scroll outlives the swap. */
+  swap?: RowSwap;
   measurements: { sessionKey: string; widthBucket: number; scope?: string; heights?: ReadonlyMap<string, number> };
+  /** Called when the window, taking over from rows drawn whole, put the reading line back itself: the scroll is not the
+   *  reader's, and ChatView's anchors go on from here. */
+  onReadingPlaced?: () => void;
   /** Called after each commit of the window (layout effect, before paint): ChatView refreshes its reading anchor from
    *  the now-current rows rather than from a scroll event's intermediate DOM. */
   onRowsCommitted?: () => void;
@@ -102,7 +108,9 @@ export function VirtualTranscriptRows({
   getReading,
   onRowSizeChange,
   scrollToOffset,
+  swap,
   measurements,
+  onReadingPlaced,
   onRowsCommitted,
   overscan = 2,
   className,
@@ -115,6 +123,7 @@ export function VirtualTranscriptRows({
     const top = scroller.scrollTop;
     return { line: reading.line, offset: reading.contentTop - top, top, active: true };
   });
+  useRowSwap(scroller, swap);
   const rowsRef = useRef(rows);
   rowsRef.current = rows;
   const scrollerRef = useRef(scroller);
@@ -133,6 +142,8 @@ export function VirtualTranscriptRows({
   const [preview] = useState(() => new Map(measurements.heights));
   const onCommitRef = useRef(onRowsCommitted);
   onCommitRef.current = onRowsCommitted;
+  const onPlacedRef = useRef(onReadingPlaced);
+  onPlacedRef.current = onReadingPlaced;
 
   const containerRef = useRef<HTMLDivElement>(null);
   const elementsRef = useRef(new Map<number, HTMLElement>());
@@ -423,6 +434,7 @@ export function VirtualTranscriptRows({
         transfer.offset -= scroller.scrollTop - transfer.top;
         scrollToRef.current?.(slot - transfer.offset);
         transfer.top = scroller.scrollTop;
+        onPlacedRef.current?.();
       }
       onCommitRef.current?.();
     }
@@ -461,7 +473,9 @@ export function VirtualTranscriptRows({
       data-virtual-count={rows.length}
       data-virtual-mounted={items.length}
       className={className}
-      style={{ position: "relative", height: totalHeight }}
+      // No transition, here and on the rows: with reduced motion styles.css gives everything one of 1 ms, and a new height
+      // or place would count only from the next frame. A scroll written in this commit would be cut at the old end.
+      style={{ position: "relative", height: totalHeight, transition: "none" }}
     >
       {items.map((item: VirtualItem) => {
         const row = rows[item.index];
@@ -475,7 +489,9 @@ export function VirtualTranscriptRows({
             data-virtual-key={row.key}
             data-line={row.lineId}
             data-segment-identity={row.segment?.identity}
-            style={{ position: "absolute", top: 0, left: 0, right: 0, transform: `translateY(${item.start - scrollMargin}px)` }}
+            // placed by `top`, not a transform: a code block's sticky title bar works from where the row is laid out, and a
+            // translated row is laid out at the list's top, so the bar would count as scrolled past and cover the code (#35341)
+            style={{ position: "absolute", top: item.start - scrollMargin, left: 0, right: 0, transition: "none" }}
           >
             {row.node}
           </div>

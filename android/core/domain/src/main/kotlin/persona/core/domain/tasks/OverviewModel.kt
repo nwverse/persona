@@ -108,7 +108,11 @@ data class OverviewSnapshot(
     val decisions: List<OverviewDecisionItem> = emptyList(),
     val unread: List<OverviewUnreadItem> = emptyList(),
     val active: List<OverviewActiveItem> = emptyList(),
-)
+) {
+    /** A quiet hub may have no updates when the next completion ages out. */
+    val nextFinishExpiryMs: Long? = unread.asSequence().filterIsInstance<OverviewUnreadItem.TodoFinished>()
+        .minOfOrNull { it.sortTimeMs + JUST_DONE_MS }
+}
 
 private fun epochMs(iso: String?): Long = parseTime(iso)?.toEpochMilli() ?: 0L
 
@@ -142,7 +146,7 @@ fun overviewNeedsYouDecisions(
     return todos
         .asSequence()
         .filter { todo ->
-            if (todo.isDone || todo.isCancelled || todo.decisionDismissed()) return@filter false
+            if (todo.isClosedForHistory() || todo.isCancelled || todo.decisionDismissed()) return@filter false
             val ask = todo.openAsk
             if (ask?.forBriefing == true) return@filter false
             val ok = todo.reviewState == "needs_user" || ask?.outcome == "decide" || ask?.outcome == "cannot"
@@ -256,7 +260,8 @@ fun buildOverviewSnapshot(
 
     val unreadTodos = todos
         .asSequence()
-        .filter { !it.quiet && !it.isCancelled }
+        // Personal to-dos have no completion inbox or seen endpoint.
+        .filter { !it.quiet && !it.isCancelled && it.itemType != "personal" }
         .mapNotNull { todo ->
             val triage = todo.triage(lookup, nowMs, zone = zone, pendingCards = pendingCards)
             if (todo.showsJustFinished(triage, nowMs)) {
@@ -287,7 +292,7 @@ fun buildOverviewSnapshot(
 
     val activeTodos = todos
         .asSequence()
-        .filter { !it.isDone && !it.isCancelled && !it.quiet }
+        .filter { !it.isClosedForHistory(lookup) && !it.isCancelled && !it.quiet }
         .mapNotNull { todo ->
             val triage = todo.triage(lookup, nowMs, zone = zone, pendingCards = pendingCards)
             val status = todo.triageStatus(lookup, nowMs, pendingCards)

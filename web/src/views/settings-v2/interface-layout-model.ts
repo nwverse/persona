@@ -33,12 +33,24 @@ import {
   type UIPlacementRegionID,
   type UIPlacementScope,
   type UIPlacementSlotID,
+  type UIPlacementTimelineBucket,
+  type UIPlacementTimelineSection,
   type UIPlacementVisibility,
 } from "../../lib/ui-placements-wire";
 import { CONVERSATION_TASK_TRAY_BAR, CONVERSATION_TASK_TRAY_REGION } from "../assistant/conversation-task-tray-placements";
-import { COMPOSER_ACTIONS_REGION } from "../chat/composer-actions-placements";
-import { COMPOSER_STATUS_BAR_REGION } from "../chat/composer-status-bar-placements";
-import { normalizeComposerSlot, planComposerBuckets, type ComposerLayoutPlan } from "../chat/composer-layout/resolve";
+import { COMPOSER_ACTIONS_ENTRY_IDS, COMPOSER_ACTIONS_REGION } from "../chat/composer-actions-placements";
+import {
+  COMPOSER_STATUS_BAR_REGION,
+  COMPOSER_STATUS_QUOTA,
+  COMPOSER_STATUS_SOURCE,
+  COMPOSER_STATUS_WORKSPACE,
+} from "../chat/composer-status-bar-placements";
+import {
+  COMPOSER_VOICE_CALL,
+  normalizeComposerSlot,
+  planComposerBuckets,
+  type ComposerLayoutPlan,
+} from "../chat/composer-layout/resolve";
 import type { EntryAvailabilityPredicate } from "./layout-workbench/module-gating";
 import {
   COMPOSER_SAVED_PROMPTS_REGION,
@@ -117,6 +129,126 @@ export type ComposerDestination =
   | "bottom-bar"
   | "more"
   | "hidden";
+
+export type ComposerInspectorSlotId =
+  | "in-composer-left"
+  | "in-composer-right"
+  | "bottom-bar"
+  | "more"
+  | "hidden";
+
+export interface ComposerSlotGroup {
+  id: ComposerInspectorSlotId;
+  titleKey: string;
+  items: ResolvedWorkbenchItem[];
+}
+
+const COMPOSER_STATUS_IDS: readonly string[] = [
+  COMPOSER_STATUS_SOURCE,
+  COMPOSER_STATUS_WORKSPACE,
+  COMPOSER_STATUS_QUOTA,
+];
+const COMPOSER_ADOPTED_ORDER: readonly string[] = [...COMPOSER_STATUS_IDS, ...COMPOSER_ACTIONS_ENTRY_IDS];
+const COMPOSER_ORIGINAL_ORDER: readonly string[] = [
+  COMPOSER_STATUS_WORKSPACE,
+  ...COMPOSER_ACTIONS_ENTRY_IDS,
+  COMPOSER_STATUS_SOURCE,
+  COMPOSER_STATUS_QUOTA,
+];
+
+function orderComposerCatalog(
+  items: WorkbenchItemDef[],
+  sheet: readonly UIPlacementBucket[],
+): WorkbenchItemDef[] {
+  const byId = new Map<string, WorkbenchItemDef>();
+  for (const item of items) byId.set(item.id, item);
+
+  const accepted = new Map<string, UIPlacementEntry>();
+  for (const rid of [COMPOSER_STATUS_BAR_REGION, COMPOSER_ACTIONS_REGION, COMPOSER_TRAILING_ACTIONS_REGION]) {
+    const bucket = sheet.find((b) => b.region_id === rid);
+    for (const entry of bucket?.entries ?? []) {
+      if (entry.binding?.hosts.includes("web") && entry.visibility) accepted.set(entry.id, entry);
+    }
+  }
+  const adoptedStatus = COMPOSER_STATUS_IDS.some((id) => accepted.has(id));
+  const canonicalOrder = orderPlacementGroup(
+    adoptedStatus ? COMPOSER_ADOPTED_ORDER : COMPOSER_ORIGINAL_ORDER,
+    accepted,
+  );
+
+  const ordered: WorkbenchItemDef[] = [];
+  const seen = new Set<string>();
+  const pushIfPresent = (id: string) => {
+    if (seen.has(id)) return;
+    const item = byId.get(id);
+    if (!item) return;
+    seen.add(id);
+    ordered.push(item);
+  };
+
+  for (const id of canonicalOrder) {
+    pushIfPresent(id);
+    if (id === "core/composer.model") pushIfPresent(COMPOSER_VOICE_CALL);
+  }
+  pushIfPresent(COMPOSER_VOICE_CALL);
+  for (const item of items) pushIfPresent(item.id);
+  return ordered;
+}
+
+/**
+ * Partition resolved `core/composer.actions` items into explicit UI slot groups whose membership
+ * and intra-group order match `resolveComposerLayout` / `planComposerBuckets` 1:1.
+ */
+export function groupComposerWorkbenchItems(resolved: ResolvedWorkbenchRegion): ComposerSlotGroup[] {
+  const plan = resolved.composerLayout;
+  if (resolved.region.id !== COMPOSER_ACTIONS_REGION || !plan) return [];
+
+  const byId = new Map<string, ResolvedWorkbenchItem>();
+  for (const entry of resolved.items) byId.set(entry.item.id, entry);
+
+  const placed = new Set<string>();
+  const take = (id: string, target: ResolvedWorkbenchItem[]) => {
+    if (placed.has(id)) return;
+    const entry = byId.get(id);
+    if (!entry) return;
+    placed.add(id);
+    target.push(entry);
+  };
+
+  const left: ResolvedWorkbenchItem[] = [];
+  const right: ResolvedWorkbenchItem[] = [];
+  const bottom: ResolvedWorkbenchItem[] = [];
+  const more: ResolvedWorkbenchItem[] = [];
+  const hidden: ResolvedWorkbenchItem[] = [];
+
+  for (const row of plan.inComposerLeft) take(row.id, left);
+  for (const row of plan.inComposerRight) take(row.id, right);
+  take("protected/composer.send", right);
+  for (const row of plan.bottomBar) take(row.id, bottom);
+  for (const row of plan.overflow) take(row.id, more);
+  for (const row of plan.hidden) take(row.id, hidden);
+
+  // Preserve any catalog entry omitted by planComposerBuckets (e.g. unadopted hidden voice call or menu-tucked trigger).
+  for (const entry of resolved.items) {
+    if (placed.has(entry.item.id)) continue;
+    if (entry.visibility === "hidden") take(entry.item.id, hidden);
+    else if (entry.visibility === "more") take(entry.item.id, more);
+    else {
+      const slot = normalizeComposerSlot(entry.item.id, entry.slot);
+      if (slot === "in-composer-left") take(entry.item.id, left);
+      else if (slot === "bottom-bar") take(entry.item.id, bottom);
+      else take(entry.item.id, right);
+    }
+  }
+
+  return [
+    { id: "in-composer-left", titleKey: "settings-ui-layout.composer_slot_group_left", items: left },
+    { id: "in-composer-right", titleKey: "settings-ui-layout.composer_slot_group_right", items: right },
+    { id: "bottom-bar", titleKey: "settings-ui-layout.composer_slot_group_bottom", items: bottom },
+    { id: "more", titleKey: "settings-ui-layout.composer_slot_group_more", items: more },
+    { id: "hidden", titleKey: "settings-ui-layout.composer_slot_group_hidden", items: hidden },
+  ];
+}
 
 export interface ResolvedWorkbenchItem {
   item: WorkbenchItemDef;
@@ -507,9 +639,12 @@ export function resolveWorkbenchRegion(
   }
 
   const supportsReorder = supportsWorkbenchReorder(region.id);
-  const orderedCatalog = supportsReorder && primaryMeta.liveById.size > 1
-    ? orderWorkbenchCatalog(region.id, applicableItems, primaryMeta.liveById)
-    : applicableItems;
+  const orderedCatalog =
+    regionId === COMPOSER_ACTIONS_REGION && composerLayout
+      ? orderComposerCatalog(applicableItems, sheet)
+      : supportsReorder && primaryMeta.liveById.size > 1
+        ? orderWorkbenchCatalog(region.id, applicableItems, primaryMeta.liveById)
+        : applicableItems;
 
   const items: ResolvedWorkbenchItem[] = orderedCatalog.map((item) => {
     if (item.hostProtected) {
@@ -1114,6 +1249,67 @@ function inheritedIndentValue(
   return hasIndentFields(merged) ? merged : undefined;
 }
 
+function cloneTimelineBucket(bucket: UIPlacementTimelineBucket): UIPlacementTimelineBucket {
+  return {
+    ...bucket,
+    ...(bucket.entries ? { entries: bucket.entries.map((entry) => ({ ...entry })) } : {}),
+  };
+}
+
+function ensureTimelineBucket(list: UIPlacementTimelineBucket[], scope: UIPlacementScope): UIPlacementTimelineBucket {
+  let bucket = list.find((candidate) => candidate.scope === scope);
+  if (!bucket) {
+    bucket = { scope };
+    list.push(bucket);
+  }
+  return bucket;
+}
+
+function projectOptimisticTimelineBucket(
+  snapshot: PublicPlacements,
+  timeline: UIPlacementTimelineSection,
+  targetScope: UIPlacementScope,
+): UIPlacementTimelineBucket | undefined {
+  const rec = snapshot.recommendation.timeline;
+  if (!rec) return undefined;
+  const layers = scopeLayers(targetScope);
+  if (!layers.length) return undefined;
+  const positions = new Map<string, UIPlacementTimelineBucket["entries"] extends (infer E)[] | undefined ? E : never>();
+  for (const cat of rec.catalog) {
+    positions.set(cat.class_id, { class_id: cat.class_id, position: cat.default_position });
+  }
+  let initial_disclosure: UIPlacementTimelineBucket["initial_disclosure"];
+  let grouping: UIPlacementTimelineBucket["grouping"];
+  let style: UIPlacementTimelineBucket["style"];
+  for (const layer of layers) {
+    const recBucket = rec.baseline.find((b) => b.scope === layer);
+    if (recBucket?.initial_disclosure !== undefined) initial_disclosure = recBucket.initial_disclosure;
+    if (recBucket?.grouping !== undefined) grouping = recBucket.grouping;
+    if (recBucket?.style !== undefined) style = recBucket.style;
+  }
+  for (const sheet of [timeline.baseline, timeline.overrides]) {
+    for (const layer of layers) {
+      const bucket = sheet.find((b) => b.scope === layer);
+      if (!bucket) continue;
+      for (const entry of bucket.entries ?? []) {
+        if (entry.position !== undefined) {
+          positions.set(entry.class_id, { class_id: entry.class_id, position: entry.position });
+        }
+      }
+      if (bucket.initial_disclosure !== undefined) initial_disclosure = bucket.initial_disclosure;
+      if (bucket.grouping !== undefined) grouping = bucket.grouping;
+      if (bucket.style !== undefined) style = bucket.style;
+    }
+  }
+  return {
+    scope: targetScope,
+    entries: [...positions.values()],
+    ...(initial_disclosure !== undefined ? { initial_disclosure } : {}),
+    ...(grouping !== undefined ? { grouping } : {}),
+    ...(style !== undefined ? { style } : {}),
+  };
+}
+
 /**
  * Pure in-memory optimistic preview of an atomic PATCH batch against `snapshot` at `scope`.
  * Never mutates the authoritative snapshot and is replaced immediately by the canonical GET or reverted on failure.
@@ -1127,6 +1323,15 @@ export function applyOptimisticPlacementEdits(
   const baseline = snapshot.layout.baseline.map(cloneBucket);
   const overrides = snapshot.layout.overrides.map(cloneBucket);
   const effective = snapshot.effective?.map(cloneBucket);
+  const timeline: UIPlacementTimelineSection | undefined = snapshot.layout.timeline
+    ? {
+        ...(snapshot.layout.timeline.adopted !== undefined ? { adopted: snapshot.layout.timeline.adopted } : {}),
+        baseline: snapshot.layout.timeline.baseline.map(cloneTimelineBucket),
+        overrides: snapshot.layout.timeline.overrides.map(cloneTimelineBucket),
+      }
+    : undefined;
+  let effectiveTimeline = snapshot.effective_timeline?.map(cloneTimelineBucket);
+  let timelineTouched = false;
 
   const touchEffectiveEntries = (region_id: UIPlacementRegionID, id: UIPlacementID) => {
     if (!effective) return [];
@@ -1138,7 +1343,50 @@ export function applyOptimisticPlacementEdits(
   };
 
   for (const op of operations) {
-    if (op.op === "undo_grouped_adoption") continue;
+    if (op.op === "undo_grouped_adoption" || op.op === "adopt_timeline_baseline") continue;
+    if (op.op === "set_timeline_position") {
+      if (timeline) {
+        const opScope = op.scope ?? scope;
+        const bucket = ensureTimelineBucket(timeline.overrides, opScope);
+        bucket.entries ??= [];
+        const existing = bucket.entries.find((e) => e.class_id === op.class_id);
+        if (existing) existing.position = op.position;
+        else bucket.entries.push({ class_id: op.class_id, position: op.position });
+        timelineTouched = true;
+      }
+      continue;
+    }
+    if (op.op === "set_timeline_scene") {
+      if (timeline) {
+        const opScope = op.scope ?? scope;
+        const bucket = ensureTimelineBucket(timeline.overrides, opScope);
+        if (op.initial_disclosure !== undefined) bucket.initial_disclosure = op.initial_disclosure;
+        if (op.grouping !== undefined) bucket.grouping = op.grouping;
+        if (op.style !== undefined) bucket.style = op.style;
+        timelineTouched = true;
+      }
+      continue;
+    }
+    if (op.op === "clear_timeline_override") {
+      if (timeline) {
+        const opScope = op.scope ?? scope;
+        const bucket = timeline.overrides.find((b) => b.scope === opScope);
+        if (bucket) {
+          if (op.leaf === "position" && op.class_id && bucket.entries) {
+            const entry = bucket.entries.find((e) => e.class_id === op.class_id);
+            if (entry) delete entry.position;
+          } else if (op.leaf === "initial_disclosure") {
+            delete bucket.initial_disclosure;
+          } else if (op.leaf === "grouping") {
+            delete bucket.grouping;
+          } else if (op.leaf === "style") {
+            delete bucket.style;
+          }
+        }
+        timelineTouched = true;
+      }
+      continue;
+    }
     if (op.op === "adopt_recommendation") {
       for (const conf of op.confirmed) {
         if (conf.leaf !== "binding" || !conf.target.id) continue;
@@ -1258,10 +1506,23 @@ export function applyOptimisticPlacementEdits(
     }
   }
 
+  if (timelineTouched && timeline && effectiveTimeline) {
+    const scopesToUpdate = new Set<UIPlacementScope>([scope, previewScope]);
+    for (const targetScope of scopesToUpdate) {
+      const nextBucket = projectOptimisticTimelineBucket(snapshot, timeline, targetScope);
+      if (!nextBucket) continue;
+      const idx = effectiveTimeline.findIndex((b) => b.scope === targetScope);
+      if (idx >= 0) effectiveTimeline[idx] = nextBucket;
+      else effectiveTimeline = [...effectiveTimeline, nextBucket];
+    }
+  }
+
   return {
-    layout: { ...snapshot.layout, baseline, overrides },
+    layout: { ...snapshot.layout, baseline, overrides, ...(timeline ? { timeline } : {}) },
     recommendation: snapshot.recommendation,
     ...(effective ? { effective } : {}),
+    ...(effectiveTimeline ? { effective_timeline: effectiveTimeline } : {}),
+    ...(snapshot.protected_undo ? { protected_undo: snapshot.protected_undo } : {}),
   };
 }
 

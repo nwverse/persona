@@ -8,8 +8,8 @@ follow-up or scheduled run, a task notice, another conversation's message...). E
 message counts for that round. Paths are transcript files or directories searched for *.jsonl; by default the
 assistant directory's projects under ~/.claude*/projects and $CLAUDE_CONFIG_DIR/projects, plus Codex rollouts under
 $CODEX_HOME (default ~/.codex) whose recorded working directory is ~/.persona/assistant. Pass paths explicitly for a
-different assistant directory. Codex's input is reported net of cache reads, like Persona's usage meter; cache creation
-is unknown rather than zero. If an aggregate includes unknown values, it and its shares are unknown.
+different assistant directory. Codex input excludes cache reads and reported writes, like Persona's usage meter.
+Missing write counts stay unknown. If an aggregate includes unknown values, it and its shares are unknown.
 
 It also sizes each supervision event's text and the part of it that is the general handling manual (#5665).
 
@@ -34,7 +34,13 @@ TIME_FRACTION = re.compile(r"^(.{10}[T ][0-9]{2}:[0-9]{2}:[0-9]{2})[.,]([0-9]+)"
 # The leading <persona-context> blocks a message can start with (snapshot, message source, forwarded text).
 LEAD_CONTEXT = re.compile(r"(?s)^\s*<persona-context\b([^>]*)>(.*?)</persona-context>\s*")
 SOURCE_KIND = re.compile(r'\bkind="message-source"')
-SOURCE_KINDS = {"conversation", "patrol", "followup", "supervision", "meeting", "wake", "ask_later", "task_notice", "inbox", "system"}
+# Only expose known MessageSource kinds (server/internal/proto/item.go) and legacy round labels.
+# An unrecognized kind can contain arbitrary transcript text.
+SOURCE_KINDS = {
+    "conversation", "patrol", "followup", "supervision", "notice", "scheduled_task", "meeting",
+    "extension", "side_conversation", "weekly_review", "owner_words_progress",
+    "wake", "ask_later", "task_notice", "inbox", "system",
+}
 # A source kind the hub writes under another name than the report's round kind: an automatic continuation after a
 # transient error or a usage-limit reset (proto.SourceAutoContinue, #14112) is the same round as the older
 # transcripts' localized limit-continue marker below, so both count as a follow-up.
@@ -94,9 +100,13 @@ def first_record(path):
     return {}
 
 
+def codex_home():
+    return os.path.expanduser(os.environ.get("CODEX_HOME") or "~/.codex")
+
+
 def default_codex_files():
     """Select the assistant's rollouts by their recorded working directory, never all Codex sessions."""
-    home = os.path.expanduser(os.environ.get("CODEX_HOME", "~/.codex"))
+    home = codex_home()
     assistant = os.path.realpath(os.path.expanduser("~/.persona/assistant"))
     for directory in ("sessions", "archived_sessions"):
         for path in jsonl_files(os.path.join(home, directory), "rollout-*.jsonl"):
@@ -257,8 +267,8 @@ class Report:
         self.files += 1
         kind = "before_first_message"
         conv = os.path.splitext(os.path.basename(path))[0]
-        # message id -> usage counted so far and whether the response began in the window; Claude Code writes one
-        # line per content block. Lines before --since still keep this state and the round kind, but count nothing.
+        # Each Claude response keeps its cumulative usage and original report row. A missing row
+        # marks a response that began before --since, even if later blocks fall inside the window.
         seen = {}
         with open(path, encoding="utf-8-sig", errors="replace") as f:
             for line_number, line in enumerate(f):
@@ -279,11 +289,15 @@ class Report:
                 if e.get("type") != "assistant":
                     continue
                 msg = object_or_empty(e.get("message"))
+                # Match tokenuse.ClaudeTokens before recording the first usage for an ID.
+                # An error or zero placeholder can precede real usage across the --since cutoff.
+                if e.get("isApiErrorMessage") is True or msg.get("model") == "<synthetic>":
+                    continue
                 usage = object_or_empty(msg.get("usage"))
                 if not usage:
                     continue
                 counts = {key: 0 if usage.get(key) is None else token_count(usage[key]) for key in USAGE_FIELDS}
-                if any(value is None for value in counts.values()):
+                if any(value is None for value in counts.values()) or not any(counts.values()):
                     continue
                 # A line without a message id is a response of its own: gateways can leave the id empty, and one
                 # requestId can then cover several responses (transcript.RequestUsage counts them the same way).
@@ -291,28 +305,27 @@ class Report:
                 if not isinstance(key, str) or not key:
                     uuid = e.get("uuid")
                     key = ("line", uuid if isinstance(uuid, str) and uuid else line_number)
-                prev = seen.get(key)
-                target = self.sidechain if e.get("isSidechain") else self.kinds[kind]
-                if prev is None:
-                    seen[key] = dict(counts, counted=counted)
+                if key not in seen:
+                    target = self.sidechain if e.get("isSidechain") else self.kinds[kind]
+                    seen[key] = (counts, target if counted else None)
                     if not counted:
                         continue
                     target["model_calls"] += 1
                     for k, value in counts.items():
                         target[k] += value
-                        if not e.get("isSidechain"):
+                        if target is not self.sidechain:
                             self.conversations[conv][k] += value
                     continue
-                # A later line of the same response: count only what grew (output tokens stream in), and only for a
-                # response that began in the window.
+                # Another round may have started since the first block of this response.
+                prev, target = seen[key]
+                if target is None:
+                    continue
                 for k, value in counts.items():
                     grown = value - prev[k]
                     if grown > 0:
-                        prev[k] += grown
-                        if not prev["counted"]:
-                            continue
+                        prev[k] = value
                         target[k] += grown
-                        if not e.get("isSidechain"):
+                        if target is not self.sidechain:
                             self.conversations[conv][k] += grown
 
     def add_codex_file(self, path):
@@ -404,9 +417,12 @@ class Report:
                     target = self.kinds[kind]
                     target["model_calls"] += 1
                     self.conversations[conv]["model_calls"] += 1
-                    self.unknown[kind].add("cache_creation_input_tokens")
                     inp, cached, out = (token_count(last.get(key)) for key in ("input_tokens", "cached_input_tokens", "output_tokens"))
-                    values = {"input_tokens": max(0, inp - cached) if inp is not None and cached is not None else None,
+                    # Older rollouts only support subtracting reads. Keep their write count unknown in the report.
+                    written = token_count(last.get("cache_write_input_tokens", 0))
+                    fresh = None if None in (inp, cached, written) else max(0, inp - cached - written)
+                    values = {"input_tokens": fresh,
+                              "cache_creation_input_tokens": written if "cache_write_input_tokens" in last else None,
                               "cache_read_input_tokens": cached, "output_tokens": out}
                     for key, value in values.items():
                         if value is None:

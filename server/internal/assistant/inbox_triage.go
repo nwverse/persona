@@ -565,14 +565,15 @@ func (s *Service) draftReplyVersionMode(ctx context.Context, id, instruction str
 			return "", err
 		}
 		text = strings.TrimSpace(text)
-		hit := quotesAny(text, neverQuote)
+		hit := inboxcontext.QuotesAny(text, neverQuote)
 		if hit == "" {
+			defer func() { s.outboundComposers().RecordFrozenRenderAborted(authorization.compose) }()
 			if composeMode == outboundcompose.ModeEnforce {
 				if res, ran := s.enforceComposeInboxReply(cctx, composeSnapBase.WithDraft(text)); ran {
-					if res.PendingActionID() != "" {
+					if res.PendingActionID() != "" || res.EventID() != "" {
 						authorization.compose = &res
 					}
-					if res.Composed() && strings.TrimSpace(res.FinalText()) != "" && res.FinalText() != text && quotesAny(res.FinalText(), neverQuote) == "" {
+					if res.Composed() && strings.TrimSpace(res.FinalText()) != "" && res.FinalText() != text && inboxcontext.QuotesAny(res.FinalText(), neverQuote) == "" {
 						text, authorization.composeApplied = res.FinalText(), true
 					}
 				}
@@ -626,7 +627,11 @@ func (s *Service) draftReplyVersionMode(ctx context.Context, id, instruction str
 					authorization.textPolicy = snap
 				}
 			}
-			return s.finishOnDemandDraft(cctx, id, text, authorization, publishedVersion)
+			out, fErr := s.finishOnDemandDraft(cctx, id, text, authorization, publishedVersion)
+			if fErr == nil {
+				s.outboundComposers().RecordFrozenRendered(authorization.compose, out)
+			}
+			return out, fErr
 		}
 		if d.Rewrite {
 			s.logf("inbox: draft for %s withheld: the rewrite still repeats a sentence an extension marked never to quote", id)
@@ -821,7 +826,7 @@ func (s *Service) finishOnDemandDraft(ctx context.Context, id, text string, auth
 	b.mu.Lock()
 	undone := w.undone
 	tombstone := false
-	if failed[id] && !undone && b.items[id] == it && currentSuggestion(it) == g {
+	if failed[id] && !undone && b.isCurrent(it) && currentSuggestion(it) == g {
 		// A concurrent mutation can make the generic rollback unsafe even though this exact mirror was never saved.
 		// Keep its AI provenance as a fail-closed tombstone instead of letting a later old-client /reply treat the
 		// unpublished model text as an owner-authored direct reply.
@@ -829,7 +834,7 @@ func (s *Service) finishOnDemandDraft(ctx context.Context, id, text string, auth
 		b.touched(it.ID)
 		tombstone = true
 	}
-	current := b.items[id] == it && mirroredLegacyReply(it) == g && bytes.Equal(itemState(it), w.applied)
+	current := b.isCurrent(it) && mirroredLegacyReply(it) == g && bytes.Equal(itemState(it), w.applied)
 	b.mu.Unlock()
 	if tombstone {
 		// The first failed save can be followed by a successful metadata write that still carries the false marker. Persist
@@ -848,7 +853,7 @@ func (s *Service) finishOnDemandDraft(ctx context.Context, id, text string, auth
 		// Publication is a two-phase durable change. The first row is deliberately pending; only a separate successful
 		// commit makes the model text confirmable. A restart between them therefore retains a fail-closed marker.
 		b.mu.Lock()
-		stillCurrent := b.items[id] == it && currentSuggestion(it) == g && mirroredLegacyReply(it) == g
+		stillCurrent := b.isCurrent(it) && currentSuggestion(it) == g && mirroredLegacyReply(it) == g
 		var committedState []byte
 		if stillCurrent {
 			g.ReplyPublicationPending = false
@@ -869,7 +874,7 @@ func (s *Service) finishOnDemandDraft(ctx context.Context, id, text string, auth
 			return "", errInboxNotPersisted
 		}
 		b.mu.Lock()
-		committed := b.items[id] == it && currentSuggestion(it) == g && mirroredLegacyReply(it) == g &&
+		committed := b.isCurrent(it) && currentSuggestion(it) == g && mirroredLegacyReply(it) == g &&
 			!g.ReplyPublicationPending && bytes.Equal(itemState(it), committedState)
 		b.mu.Unlock()
 		if !committed {
@@ -1326,19 +1331,14 @@ func (s *Service) replyInboxDoFull(ctx context.Context, id, text, clientID strin
 	if suggestionSendOnly(ctx) {
 		// A confirmed suggestion commits under its version/attempt/source fence after this send returns. The
 		// direct reply path must not file, mark cards sent or move a replacement suggestion in the meantime.
-		b.mu.Lock()
-		out := it.listed()
-		b.mu.Unlock()
-		return out, nil
+		return b.snapshotListedOf(it), nil
 	}
 	now := time.Now()
 	if already {
 		if once.Unsaved() { // the reply's item was not written: a repeat writes it (#4627)
 			s.saveReplied(ctx, it, once)
 		}
-		b.mu.Lock()
-		out := it.listed()
-		b.mu.Unlock()
+		out := b.snapshotListedOf(it)
 		s.markCardsSent(ctx, id, now, text, true)
 		settleInboxSpawnedTodos(ctx, s, id, inboxcontext.TriggerReplied)
 		return out, nil

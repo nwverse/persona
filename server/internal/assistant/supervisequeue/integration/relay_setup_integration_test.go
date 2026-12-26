@@ -301,6 +301,7 @@ func (h *setupTestHub) DeviceCall(_ context.Context, call assistant.DeviceCall) 
 			OnceID              string               `json:"once_id"`
 			MessageSource       *proto.MessageSource `json:"message_source"`
 			InterjectBackground *bool                `json:"interject_background"`
+			Model               string               `json:"model"`
 		}
 		_ = json.Unmarshal(call.Params, &in)
 		srcKind := ""
@@ -331,6 +332,7 @@ func (h *setupTestHub) DeviceCall(_ context.Context, call assistant.DeviceCall) 
 			OnceID:    in.OnceID,
 			Text:      in.Text,
 			Source:    srcKind,
+			Model:     in.Model,
 		})
 		h.transcript[in.SessionID] = append(h.transcript[in.SessionID], proto.Item{
 			Role: "user",

@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 import { act, useRef } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { moduleOn, resetModulesForTest } from "../../core/module-host";
 import { initI18n, t } from "../../i18n";
 import { setToken } from "../../lib/api";
 import { anchorOf } from "../../lib/comment-marks";
@@ -19,7 +20,8 @@ import {
 import { closePanel, getPanel, getPanelHistory, openPanel, SidePanelHeaderContext } from "../../lib/panel";
 import { setStarredRows } from "../../lib/starred-rows";
 import { setStarredEnabled, setStarredSummary } from "../../lib/starred-summary";
-import { applyCompleteSessions } from "../../lib/store";
+import { applyCompleteSessions, getState } from "../../lib/store";
+import { optInModules } from "../../test/opt-in-modules";
 import { SidePanel } from "../shell/overlays/SidePanel";
 import {
   ChatActionsContext,
@@ -710,6 +712,21 @@ describe("PinnedMessagePanel", () => {
   });
 
   it("renders MessageActions bar with Copy/Fork/More (Quote/Forward/Share/Star/Publish), omits duplicate pin controls, and blocks left-pane pick checkboxes", async () => {
+    // Importing the list registers all modules. Keep that work local to this one case.
+    const { conn, features } = getState();
+    const coreOnly = process.env.PERSONA_WEB_MODULES === "none";
+    const { MODULES, registerModules } = await import("../../modules");
+    resetModulesForTest();
+    onTestFinished(() => {
+      resetModulesForTest();
+      Object.assign(getState(), { conn, features });
+    });
+    const reviews = MODULES.filter(m => m.id === "external-review");
+    if (coreOnly) expect(MODULES).toEqual([]);
+    else expect(reviews).toMatchObject([{ defaultOff: true, feature: "module.external-review" }]);
+    registerModules(reviews);
+    optInModules("external-review");
+    expect(moduleOn("external-review")).toBe(!coreOnly);
     setToken("test-pinned-star-token");
     setStarredEnabled(true);
     setStarredSummary(0, true);
@@ -796,7 +813,13 @@ describe("PinnedMessagePanel", () => {
       expect(labels).toContain(t("chat-messageactions.share_image"));
       expect(labels).toContain(t("chat-messageactions.use_as_context"));
       expect(labels).toContain(t("starred.star"));
-      expect(labels).toContain(t("review-sharing.action"));
+      if (coreOnly) {
+        expect(labels).not.toContain(t("review-sharing.action"));
+        expect([...replyBar.querySelectorAll("button")].map(el => el.getAttribute("aria-label")))
+          .not.toContain(t("review-sharing.action"));
+      } else {
+        expect(labels).toContain(t("review-sharing.action"));
+      }
       expect(labels).not.toContain(t("chat-messagepins.pin"));
       expect(labels).not.toContain(t("chat-messagepins.unpin"));
       expect(labels).not.toContain(t("chat-messagepins.open_side_panel"));

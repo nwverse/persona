@@ -17,7 +17,9 @@ import (
 
 // bookHost is maincompact's Host over the component: what the book asks while it tries a compaction.
 type bookHost struct {
-	c *Component
+	c        *Component
+	physical auditHost
+	source   maincompact.Ref
 }
 
 var _ maincompact.Host = bookHost{}
@@ -31,6 +33,10 @@ func (h bookHost) SessionIdle(ref maincompact.Ref, sess proto.Session, policy ma
 }
 
 func (h bookHost) ProbeItems(ctx context.Context, ref maincompact.Ref, limit int) ([]proto.Item, error) {
+	// Logical history spans retired segments. Measure only the runtime that would compact.
+	if h.physical != nil {
+		return probeItems(ctx, h.source, limit, h.physical.AuditRead)
+	}
 	return probeItems(ctx, ref, limit, h.c.host.Call)
 }
 
@@ -56,21 +62,22 @@ func (h bookHost) Logf(format string, args ...any) {
 }
 
 // NoteInput records that new input was accepted for (machine, sid) so a settled idle check
-// racing an in-flight user or relayed send does not interrupt it.
+// racing an in-flight user or relayed send does not interrupt it. It reads nothing, neither the settings nor the
+// store, so a send never waits on them here: it notes every conversation, and whether automatic compaction tracks one
+// is decided when compaction is considered (tryMainAutoCompact, BeforeRelay). The book keeps the notes of untracked
+// conversations from pushing out tracked ones (maincompact.Book.evictIdleLocked).
 func (c *Component) NoteInput(machine, sid string) {
 	if machine == "" || sid == "" {
-		return
-	}
-	if c.host.Settings(context.Background()).role(machine, sid) == "" {
 		return
 	}
 	c.book.NoteInput(maincompact.NewRef(machine, sid))
 }
 
-// NoteTurnEnded records that a tracked conversation's turn finished so settled and delayed-export
-// idle checks know when the turn ended.
-func (c *Component) NoteTurnEnded(ctx context.Context, machine, sid string) {
-	if c.host.Settings(ctx).role(machine, sid) == "" {
+// NoteTurnEnded records that a conversation's turn finished so settled and delayed-export idle checks know when the
+// turn ended. Like NoteInput it reads nothing and notes every conversation, so one that automatic compaction starts
+// tracking later is not held back by an input whose turn end went unnoted.
+func (c *Component) NoteTurnEnded(_ context.Context, machine, sid string) {
+	if machine == "" || sid == "" {
 		return
 	}
 	c.book.NoteTurnEnded(maincompact.NewRef(machine, sid))
@@ -152,7 +159,24 @@ func (c *Component) tryMainAutoCompact(ctx context.Context, machine, sid string,
 	if role != "main" {
 		policy = policy.WithTag(role)
 	}
-	return c.book.TryCompact(ctx, bookHost{c: c}, maincompact.NewRef(machine, sid), policy, ignoreQueuedRelays)
+	if v.window != nil {
+		if w, ok := v.window(machine, sid); ok {
+			policy = policy.WithMainCompactWindow(w)
+		}
+	}
+	ref := maincompact.NewRef(machine, sid)
+	host := bookHost{c: c}
+	if h, ok := c.host.(auditHost); ok {
+		source, epoch, ok := auditSource(ctx, h, ref)
+		if !ok {
+			return false, false
+		}
+		ctx = maincompact.WithSegmentEpoch(ctx, epoch)
+		if epoch > 0 {
+			host.source, host.physical = source, h
+		}
+	}
+	return c.book.TryCompact(ctx, host, ref, policy, ignoreQueuedRelays)
 }
 
 func (c *Component) mainAutoCompactSessionIdle(machine string, sess proto.Session, policy maincompact.Policy, ignoreQueuedRelays bool) bool {

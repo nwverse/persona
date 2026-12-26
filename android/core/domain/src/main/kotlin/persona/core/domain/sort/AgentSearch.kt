@@ -73,9 +73,9 @@ data class AgentQuery(
     }
 }
 
-/** The fields a search word is found in (iOS `matchesScope(.all)`): twelve, the branch among them as on the web and the hub. */
+/** The fields a search word is found in (iOS `matchesScope(.all)`): thirteen, including branch and bot name. */
 val Session.searchFields: List<String?>
-    get() = listOf(title, cwd, repoRoot, branch, lastText, asks, spaceName, slotName, agentLabel, model, launcher, startError, turnError)
+    get() = listOf(title, bot?.name, cwd, repoRoot, branch, lastText, asks, spaceName, slotName, agentLabel, model, launcher, startError, turnError)
 
 /** Which agent runs it, as `agent:` names it (iOS `harnessID`): codex, claude, or the agent's or launcher's own name. */
 val Session.harnessId: String

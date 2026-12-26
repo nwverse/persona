@@ -215,12 +215,10 @@ func (n *Node) planSessionClear(ctx context.Context, id, title, engine string, a
 				p.mode = proto.ModeBypass
 			}
 			if c, t, err := n.codexOwner(id); err == nil {
-				if liveModel := n.codexModelNow(id, c, t, ""); liveModel != "" {
-					p.execution.Model = liveModel
-				}
-				if liveEffort := cmp.Or(n.codexPendingEffort(id, c, t), t.effort); liveEffort != "" {
-					p.execution.Effort = liveEffort
-				}
+				// Clearing starts a new thread, so carry forward the next turn's settings.
+				pendingModel, pendingEffort := n.pendingCodexSettings(id, c, t, nil).Values()
+				p.execution.Model = cmp.Or(pendingModel, t.model, p.execution.Model)
+				p.execution.Effort = cmp.Or(pendingEffort, t.effort, p.execution.Effort)
 				if levels := c.efforts(p.execution.Model); len(levels) == 0 || (p.execution.Effort != "" && !slices.Contains(levels, p.execution.Effort)) {
 					p.execution.Effort = ""
 				}
@@ -480,7 +478,7 @@ func keepClearMetadata(ctx context.Context, st *sessionState) {
 	if p := clearingSession(ctx); p != nil {
 		old := p.previous
 		st.InheritedTitle = p.title
-		st.PersonaTab, st.DispatchReadonly = old.PersonaTab, st.DispatchReadonly || old.DispatchReadonly
+		st.PersonaTab, st.DispatchReadonly, st.BoundaryConstraints = old.PersonaTab, st.DispatchReadonly || old.DispatchReadonly, proto.MergeBoundaryConstraints(st.BoundaryConstraints, old.BoundaryConstraints)
 		st.TaskID, st.WorkspaceID, st.WorkspaceHost, st.WorkspaceLabel = old.TaskID, old.WorkspaceID, old.WorkspaceHost, old.WorkspaceLabel
 		st.SideOf, st.IsSubagent = old.SideOf, old.IsSubagent
 		st.ParentSessionID, st.ParentMachineID, st.SubagentOrigin = old.ParentSessionID, old.ParentMachineID, old.SubagentOrigin

@@ -20,6 +20,10 @@ type Ports struct {
 	Prompts PromptPort
 	// OwnerUtterances is the queue of the owner's own words and its triage (owner_utterances.go).
 	OwnerUtterances OwnerUtterancePort
+	// Records is the manager-scoped structured-record engine; nil makes declared record calls unavailable.
+	Records RecordBackend
+	// Schedules is the manager-scoped owned-task engine for the built-in schedules slot; nil in registration-only tests.
+	Schedules ScheduleBackend
 }
 
 // TaskPort reports whether the workspace has a live inventory.

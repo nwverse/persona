@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
+	"github.com/nwverse/persona/server/internal/extension/hostpressure"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/kbwire"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -303,6 +304,8 @@ func (c *Component) End() {
 
 // closeLocked closes the open knowledge base; c.kb.open is held.
 func (c *Component) closeLocked() {
+	c.kbDisk.stop()
+	c.kbCounts.stop()
 	k := &c.kb
 	k.cur.Store(nil)
 	if k.store != nil {
@@ -455,6 +458,8 @@ func (c *Component) loop(ctx context.Context) {
 	if c.kb.dir == "" {
 		return
 	}
+	// The foreground the process's host pressure sampler grades while the loop runs (extension/hostpressure).
+	defer hostpressure.ProvideForeground(c.hostPressureForeground)()
 	ctx = ai.Background(ctx)   // its model calls give their turn back when queued under a connection's cap (ai/limit.go)
 	go c.host.FinalPasses(ctx) // hub transcription's final passes (meeting_transcribe_final.go)
 	var r Rounds
@@ -471,6 +476,7 @@ func (c *Component) loop(ctx context.Context) {
 		case !c.host.Hello(ctx).Assistant.Standby:
 			if e, err := c.Get(ctx); err == nil {
 				c.TakeWaiting(e) // turns that came while it could not open, also when another call opened it
+				c.maybeRefreshKBStats(ctx, e, time.Now())
 				var policy kbPressurePolicy
 				policyKnown := false
 				lanes.startDueAdmitted(func() bool { return c.kbPrepare(ctx, e) }, func(_ *Lane, running int) bool {
@@ -513,6 +519,9 @@ type Rounds struct {
 	lark                time.Time // the Lark minutes and documents import (kb_lark.go)
 	tagMore             bool      // item tagging stopped at its cap with untagged items left
 	scan                kbScans   // compression, project rewrites and finished projects (kbScanEvery)
+	maintenanceAt       time.Time // when non-urgent archive maintenance last ran (kb_archive_maintenance.go)
+	maintenanceMode     string    // last logged PERSONA_KB_ARCHIVE_MAINTENANCE mode
+	maintenanceInvalid  string    // last logged invalid PERSONA_KB_ARCHIVE_MAINTENANCE value
 }
 
 // kbScans is when a lane's steps that look at every chat or project last ran, and whether they stopped at a cap with
@@ -563,7 +572,12 @@ func (c *Component) kbStartupPasses(ctx context.Context, e *kb.Engine) {
 	if c.kb.passed {
 		return
 	}
-	for step := c.kb.startupStep; step < 8; step++ {
+	session, ok := c.beginHeavyDisk(ctx, e, kbHeavyStartup, false) // the passes stay due while a host tool holds the disk
+	if !ok {
+		return
+	}
+	defer session.End()
+	for step := c.kb.startupStep; step < 9; step++ {
 		if ctx.Err() != nil {
 			return
 		}
@@ -611,6 +625,17 @@ func (c *Component) kbStartupPasses(ctx context.Context, e *kb.Engine) {
 			if n := e.ClearStaleCompressBackoff(); n > 0 {
 				c.host.Logf("kb: cleared stale compression backoff on %d chat(s) for re-run", n)
 			}
+		case 8:
+			if rep, err := e.ReconcileLegacyItemMetadata(ctx); err != nil {
+				if ctx.Err() != nil {
+					c.kb.startupStep = step
+					return
+				}
+				c.host.Logf("kb: legacy item metadata reconciliation: %v", err)
+			} else if rep.Writes > 0 {
+				c.host.Logf("kb: reconciled legacy item metadata on %d item(s) (complete body %d, authored %d)",
+					rep.Writes, rep.BodyStatesSet, rep.AuthoredAdded)
+			}
 		}
 	}
 	c.kb.passed = true
@@ -625,10 +650,22 @@ func (s *Component) kbArchiveLane(ctx context.Context, e *kb.Engine, r *Rounds) 
 		return // read a moment ago (kbPrepare); the next round tries again
 	}
 	s.guarded(ctx, func() { s.kbRezone(e.Store, loc) })
-	s.kbStartupPasses(ctx, e)
+	runMaintenance := s.kbArchiveMaintenanceAllowed(r, time.Now())
+	if runMaintenance {
+		s.kbStartupPasses(ctx, e)
+	}
 	s.guarded(ctx, func() { s.Connectors(ctx, e) }) // mail, GitHub, the plugins'…, each when it is due
+	if !runMaintenance {
+		s.guarded(ctx, func() {
+			s.host.MeetingRoomsSweep(ctx, e) // the rooms of transcripts cut, and of recordings gone (meeting_room.go)
+			s.host.HubSweep(e)               // the audio sockets and jobs of transcripts cut (meeting_transcribe.go)
+		})
+		s.guarded(ctx, func() { s.PostsUpkeep(e, false) })
+		return
+	}
 	// The steps that look at every chat or project: at most every kbScanEvery, sooner while one stopped at its cap.
-	if now := time.Now(); r.scan.due(now) {
+	if now, session, ok := s.dueHeavyDisk(ctx, e, kbHeavyScan, r.scan.due); ok {
+		defer session.End() // a panic past the guards still gives the share back; End below releases it on time
 		more := false
 		s.guarded(ctx, func() {
 			for i, c := range e.DueForCompression(time.Now()) {
@@ -660,15 +697,18 @@ func (s *Component) kbArchiveLane(ctx context.Context, e *kb.Engine, r *Rounds) 
 			}
 		})
 		r.scan.ran(now, more)
+		session.End()
 	}
 	// Recordings: those past recording_days go, or keep only their minutes until minutes_days (every run: a setting may
 	// just have shortened), complete ones get their summary (their minutes are the minutes lane's). The retention is
 	// the knowledge base's own and runs without the recording module too (kb.RetentionWithoutRecordingModule); the
 	// sweeps and the summaries are the module's and do nothing without it.
 	s.guarded(ctx, func() {
-		if n := e.PruneRecordings(time.Now()); n > 0 {
-			s.host.Logf("kb: pruned %d recording(s)", n)
-		}
+		s.heavyDiskStep(ctx, e, kbHeavyRecPrune, true, func(context.Context) {
+			if n := e.PruneRecordings(time.Now()); n > 0 {
+				s.host.Logf("kb: pruned %d recording(s)", n)
+			}
+		})
 		s.host.MeetingRoomsSweep(ctx, e) // the rooms of transcripts cut, and of recordings gone (meeting_room.go)
 		s.host.HubSweep(e)               // the audio sockets and jobs of transcripts cut (meeting_transcribe.go)
 		e.RecordingProvider().SummarizeRecordings(ctx, 3)
@@ -695,12 +735,14 @@ func (s *Component) kbArchiveLane(ctx context.Context, e *kb.Engine, r *Rounds) 
 	// The owner's Lark minutes and document titles, through lark-cli (kb.lark_minutes, off by default).
 	s.guarded(ctx, func() { s.LarkMinutes(ctx, e, r) })
 	daily := time.Since(r.prune) >= 24*time.Hour
-	if daily {
-		r.prune = time.Now()
-		s.guarded(ctx, func() {
-			if n := e.Prune(time.Now()); n > 0 {
-				s.host.Logf("kb: pruned %d day(s) and document(s)", n)
-			}
+	if daily { // a day's prune deferred for the heavy-disk lock or pressure stays due, the posts' daily upkeep with it
+		daily = s.heavyDiskStep(ctx, e, kbHeavyPrune, true, func(context.Context) {
+			r.prune = time.Now()
+			s.guarded(ctx, func() {
+				if n := e.Prune(time.Now()); n > 0 {
+					s.host.Logf("kb: pruned %d day(s) and document(s)", n)
+				}
+			})
 		})
 	}
 	s.guarded(ctx, func() { s.PostsUpkeep(e, daily) })

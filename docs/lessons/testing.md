@@ -1,5 +1,15 @@
 # Lessons: testing and validation
 
+- In a `rapid` state machine (`t.Repeat`), make every action total: one that cannot be done does nothing (#41280). With
+  `t.Skip` in the actions a seed failed every time, but the shrunk case passed when it was replayed, and its output ended
+  before the failure. Give the model's types a `GoString`, or a case prints addresses. A property that states what the
+  code cannot know (here which workspace really is which) found six faults that fixed cases had missed, one of them only
+  after 15,000 rounds: search once with `-rapid.checks=100000`, then keep what it finds as named cases.
+- `t.Repeat` draws the actions whose names sort first more often: there "close" came three times as often as "rename",
+  so a default run of 100 rounds saw about ten renames and could miss that the pins do not follow. With the renames
+  first it sees 35, and the sixth fault turned up. Count once how often a default run gets to what the property is about,
+  and give those actions the first names (#41280).
+
 - In AGY functional tests, allow for the fake ACP process to start before asserting the contents of a native
   error page (#34392). Keep short waits explicit in latency tests and check that a late result reaches watchers.
   A Swarm progress log can precede delivery of the first session snapshot. Wait for the working row before
@@ -158,8 +168,6 @@
 
 - Run standalone release-worker tests on the oldest supported Python, including receipt verification and verified-artifact retries (#1077). Python 3.9 has no `hashlib.file_digest`; bounded reads into `hashlib.sha256` keep hashing portable without loading an APK into memory. Cover empty files and binary inputs spanning multiple chunks.
 
-Pitfalls, odd behavior, and the tradeoffs made at the time (originally in `CLAUDE.md`; index in `docs/lessons/README.md`). Add new lessons to the relevant section, or start a section if none fits.
-
 - Fixed `time.Sleep` calls in `_test.go` files under `server/` and `sdk/go/` are ratcheted by `scripts/ci/sleep_ratchet.py` (baseline `scripts/ci/sleep_baseline.json`): a file's count may stay or fall, never rise, a new file starts at zero (a file git sees as moved keeps its entry under the new path), and `// sleep-ok: <reason>` on the call's line is the only escape. Prefer `testing/synctest`, a polling helper or a channel. Taking a sleep out does not need the baseline lowered in the same change: only a rise fails, and with a base a changed file may not rise above its count at the merge base either (`docs/operations/testing.md`, "Count ratchets"). When the strict direction failed a fall too, a forgotten lowering broke `main` again and again (#2761, #5635), and baseline edits were the commonest conflict between parallel PRs.
 
 - To keep a fake hub answer out (a press past `cardAnswerWait`), block it on a channel the test closes, not a fixed sleep (2026-11-11, #4274). The assistant's `fakeHub` runs app answers under its lock, so a held answer blocks every other fake call: close the channel before the test touches the hub again, and register the close with `t.Cleanup` so a failed assertion cannot leave it blocked (`heldAnswer` in `server/internal/assistant/feishu_answer_ended_test.go`). Then wait for the last effect of the late path (its note), not for a fixed time.
@@ -294,7 +302,6 @@ Pitfalls, odd behavior, and the tradeoffs made at the time (originally in `CLAUD
 
 - Network-isolation regression listeners can also be probed by Agent port discovery (2026-11-06, #2025). `server/internal/node/ports.go` finds listeners in Agent process trees and sends `GET /`, `User-Agent: persona-ports` to actual bind addresses; another loopback address does not guarantee isolation. Attribute the noise only after an independent listener without WebView receives the same requests. Isolate only this task's test processes, retaining reachable-network controls and zero-new-connection assertions. Do not filter by UA or stop/change real node; preserve original failures.
 - JVM loopback mocks have the same port-discovery exposure (#6181): an independent listener received a resident probe while unrelated MockWebServer tests timed out or counted an extra request. Run offline JVM-only suites in a private user/network namespace with its own loopback; keep test servers and clients together, without filtering requests or changing the resident node. Set `GRADLE_USER_HOME` and Java's `user.home` explicitly to the existing development directories: mapping the namespace UID to root otherwise makes the JVM choose an inaccessible root home even when the shell's `HOME` is unchanged. Database-backed native UI fixtures still need their real routed connectivity and are verified separately.
-- Security acceptance covers only the source actually tested (2026-11-06, #2025). The normal Mac matrix verified #2778's exact sandbox. A candidate adding only `loaded != nil` duplicate protection in the content-process-exit callback still cannot inherit that matrix as tested evidence for its branch. Record source hash and diff; untested platforms retain fallback. A normal matrix is not infinite-loop or real OS-termination acceptance.
 
 - Queued HTTP mocks need a private network when resident port discovery is active (2026-11-07, #5837). A probe can consume a MockWebServer response before the test's request, causing different tests to wait until their original read timeout. On Linux, run the same tests under `unshare -rn`, bring loopback up, and retain their assertions and deadlines; separate JVMs or lower worker counts do not isolate sockets. A mapped-root namespace also changes Java's default home, so set `-Duser.home` and `ANDROID_USER_HOME` to private temporary directories. Give it a private `GRADLE_USER_HOME` seeded with dependency caches but without lock files or daemon configuration: shared cache-lock coordination sockets are outside its network namespace. Inspect the current Gradle failure stage before reading test XML, which may be left over from a previous run. For offline Robolectric tests, provide cached public runtime jars through `robolectric.offline` and `robolectric.dependency.dir`; Gradle's `--offline` does not configure Robolectric's own resolver. Do not change production timeouts, filter away probe requests, or stop someone else's resident node.
 - Security acceptance covers only the source actually tested (2026-11-06, #2025). The normal Mac matrix verified #2778's exact sandbox. A candidate adding only `loaded != nil` duplicate protection in the content-process-exit callback still cannot inherit that matrix as tested evidence for its branch. Record source hash and diff; untested platforms retain fallback. A normal matrix is not infinite-loop or real OS-termination acceptance.
@@ -664,7 +671,7 @@ The `scripts/ci/` lanes are written for the hosted runners; on a Mac developer m
   `kbEnd` closes for good, and test fixtures register `t.Cleanup(s.kbEnd)`, not `kbClose` (which stays reopenable,
   for the disconnected case and restart tests). A timer that already holds the engine still writes: the meeting
   fixture runs the attending feed on real timers, so its cleanup waits for the looks already running and lets none
-  start after (`trackAttendFeed` in `server/internal/modules/recording/fixtures_test.go`).
+  start after (`trackAttendFeed` in `server/internal/assistant/recording_fixture_test.go`).
 - It shows only under load (one in four shuffled package runs on a busy Mac; six processes of `-run '^TestMeeting'
   -count=20 -cpu=1` reproduce it every time). To find such a writer, give the fixture a directory whose cleanup, when
   `os.RemoveAll` fails, lists what is left (with modification times against the cleanup's start) and dumps every

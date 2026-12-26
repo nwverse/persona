@@ -292,13 +292,15 @@ describe('ACP session recovery', () => {
   it('keeps valid capacity changes local to the reporting session', () => {
     const client = new AgyAcpClient()
     client.proc = {}
-    client.loadedSessions.set('first', { mcpKey: '[]' })
+    const loaded = { mcpKey: '[]' }
+    client.loadedSessions.set('first', loaded)
     const changed = []
     client.on('contextWindowChanged', (id) => changed.push(id))
     const report = (sessionId, size) => client._onMessage({
       method: 'session/update', params: { sessionId, update: { sessionUpdate: 'usage_update', used: 17, size } },
     }, client.proc)
     report('first', 524288)
+    assert.equal(client.loadedSessions.get('first'), loaded, 'usage_update must update existing loaded session in place')
     for (const size of [524288, -1, 1.5, '64000', 2 ** 31, null]) report('first', size)
     assert.deepEqual(client.loadedSessions.get('first'), { mcpKey: '[]', contextWindow: 524288 })
     report('second', 131072)
@@ -816,12 +818,13 @@ describe('ACP session recovery', () => {
 })
 
 it('cold-start gate is single flight and stop cancels it without spawning', TIMEOUT, async (t) => {
-  const { waitForColdStart } = await import('../lib/start-gate.js')
+  const { createColdStartGate } = await import('../lib/start-gate.js')
+  const gate = createColdStartGate()
   let entered = 0
   const { client, pids } = fakeClient(t, 'normal', {
     beforeStart: signal => {
       entered++
-      return waitForColdStart({ busy: () => true, signal, maxMs: 1000, pollMs: 20 })
+      return gate.wait({ busy: () => true, signal, maxMs: 1000, pollMs: 20 })
     },
   })
   const first = client.ensureStarted()

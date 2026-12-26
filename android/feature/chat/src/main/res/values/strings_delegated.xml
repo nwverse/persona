@@ -31,4 +31,9 @@
     <string name="chat_delegate_recommended">Assistant\'s pick</string>
     <string name="chat_delegate_supervisor_held">Supervisor handling</string>
     <string name="chat_delegate_supervisor_held_hint">The task\'s supervisor decides this card. It will be passed to you if it needs you.</string>
+    <string name="chat_card_answer_in_app">Only %1$s can accept this answer. Open %1$s on your computer or phone.</string>
+    <string name="chat_card_terminal_only">This session can\'t be answered from here. Answer it on the computer.</string>
+    <string name="chat_card_terminal_only_hooks">Review the hooks in the original Codex terminal.</string>
+    <string name="chat_card_questions_title">The agent has several questions</string>
+    <string name="chat_card_stop">Stop</string>
 </resources>

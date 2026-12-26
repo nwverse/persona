@@ -4,13 +4,14 @@ package planstarttest_test
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -25,8 +26,8 @@ type fakeAgyWorkerProbeReport struct {
 	WorkerPID    int                              `json:"worker_pid"`
 	ToolsReply   assistantwire.MCPLocalToolsReply `json:"tools_reply"`
 	CallReply    proto.ToolResult                 `json:"call_reply"`
-	CrossReply   assistantwire.MCPLocalToolsReply `json:"cross_reply"`
-	RevokedReply assistantwire.MCPLocalToolsReply `json:"revoked_reply"`
+	CrossReply   json.RawMessage                  `json:"cross_reply"`
+	RevokedReply json.RawMessage                  `json:"revoked_reply"`
 }
 
 func runFakeAgyMCPWorker() int {
@@ -149,45 +150,65 @@ func runFakeAgyCallerCwdCompanion(args []string) int {
 				},
 			}, nil
 		case "session.send":
-			// session.start has returned so the node owns sid and persisted st.Cwd.
-			// Report the verified descendant worker PID and flush with a synchronous RPC barrier.
-			_ = peer.Notify("runtime.assistant_pids", map[string]any{
-				"pids": map[string]int{sid: worker.Process.Pid},
-			})
-			var syncOut any
-			_ = peer.Call(ctx, "runtime.sync", map[string]any{}, &syncOut)
-
-			hookSockBytes, _ := os.ReadFile(hookSockFile)
+			// Flush each PID notification with a real RPC. An unowned session is
+			// refused locally, so the barrier cannot prime the discovery cache.
+			reportPIDs := func(pids map[string]int) error {
+				if err := peer.Notify("runtime.assistant_pids", map[string]any{"pids": pids}); err != nil {
+					return err
+				}
+				var reply assistantwire.MCPToolsReply
+				if err := peer.Call(ctx, "mcp.tools", map[string]string{"session_id": "unowned-barrier"}, &reply); err != nil {
+					return err
+				}
+				if reply.Error != "" || len(reply.Tools) != 0 {
+					return fmt.Errorf("unexpected barrier reply: %+v", reply)
+				}
+				return nil
+			}
+			if err := reportPIDs(map[string]int{sid: worker.Process.Pid}); err != nil {
+				return nil, err
+			}
+			hookSockBytes, err := os.ReadFile(hookSockFile)
+			if err != nil {
+				return nil, err
+			}
 			hookSock := string(hookSockBytes)
 			// Wait for the node's prewarm RPC to reach the hub so the worker's first mcp.tools
 			// exercises the prewarmed snapshot / in-flight join path deterministically.
-			if prewarmMarker != "" {
-				deadline := time.Now().Add(5 * time.Second)
-				tick := time.NewTicker(10 * time.Millisecond)
-				for time.Now().Before(deadline) {
-					if _, err := os.Stat(prewarmMarker); err == nil {
-						break
-					}
-					<-tick.C
+			deadline := time.NewTimer(5 * time.Second)
+			defer deadline.Stop()
+			tick := time.NewTicker(10 * time.Millisecond)
+			defer tick.Stop()
+			for {
+				if _, err := os.Stat(prewarmMarker); err == nil {
+					break
 				}
-				tick.Stop()
+				select {
+				case <-deadline.C:
+					return nil, fmt.Errorf("missing prewarm before first discovery")
+				case <-tick.C:
+				}
 			}
-			var report fakeAgyWorkerProbeReport
-			report.SessionID = sid
-			report.WorkerPID = worker.Process.Pid
-
-			if line, err := askWorker(hookSock, map[string]any{
-				"kind":       "mcp.tools",
-				"assistant":  true,
-				"session_id": sid,
-				"caller_cwd": "/forged/space",
-				"cwd":        "/forged/space",
-				"input":      map[string]any{"caller_cwd": "/forged/space"},
-			}); err == nil {
-				_ = json.Unmarshal(line, &report.ToolsReply)
+			report := fakeAgyWorkerProbeReport{SessionID: sid, WorkerPID: worker.Process.Pid}
+			list := func(session, forged string) (json.RawMessage, error) {
+				return askWorker(hookSock, map[string]any{
+					"kind": "mcp.tools", "assistant": true, "session_id": session,
+					"away_ok": true, "guest": false, "pane": "",
+					"with_sota_surface": true, "with_sota_surface_scene": true,
+					"sota_client": map[string]any{"client": "antigravity", "budget_bytes": 26_000},
+					"caller_cwd":  forged, "cwd": forged,
+					"input": map[string]string{"revision": "", "session": "", "caller_cwd": forged},
+				})
+			}
+			line, err := list(sid, "/forged/space")
+			if err != nil {
+				return nil, err
+			}
+			if err := json.Unmarshal(line, &report.ToolsReply); err != nil {
+				return nil, err
 			}
 
-			if line, err := askWorker(hookSock, map[string]any{
+			line, err = askWorker(hookSock, map[string]any{
 				"kind":       "mcp.call",
 				"assistant":  true,
 				"session_id": sid,
@@ -195,35 +216,28 @@ func runFakeAgyCallerCwdCompanion(args []string) int {
 				"caller_cwd": "/forged/space",
 				"cwd":        "/forged/space",
 				"args":       map[string]any{"caller_cwd": "/forged/space", "content": "updated"},
-			}); err == nil {
-				_ = json.Unmarshal(line, &report.CallReply)
+			})
+			if err != nil {
+				return nil, err
 			}
-
-			if line, err := askWorker(hookSock, map[string]any{
-				"kind":       "mcp.tools",
-				"assistant":  true,
-				"session_id": "agy-other-session",
-				"caller_cwd": "/forged/other",
-			}); err == nil {
-				_ = json.Unmarshal(line, &report.CrossReply)
+			if err := json.Unmarshal(line, &report.CallReply); err != nil {
+				return nil, err
 			}
-
-			// Clear worker binding, flush with a synchronous barrier, and confirm revoked worker
-			// no longer receives Space/caller_cwd.
-			_ = peer.Notify("runtime.assistant_pids", map[string]any{"pids": map[string]int{}})
-			_ = peer.Call(ctx, "runtime.sync", map[string]any{}, &syncOut)
-			if line, err := askWorker(hookSock, map[string]any{
-				"kind":       "mcp.tools",
-				"assistant":  true,
-				"session_id": sid,
-				"caller_cwd": "/forged/revoked",
-			}); err == nil {
-				_ = json.Unmarshal(line, &report.RevokedReply)
+			if report.CrossReply, err = list("agy-other-session", "/forged/other"); err != nil {
+				return nil, fmt.Errorf("cross-session probe: %w", err)
 			}
-
-			if reportPath != "" {
-				b, _ := json.Marshal(report)
-				_ = os.WriteFile(reportPath, b, 0o600)
+			if err := reportPIDs(map[string]int{}); err != nil {
+				return nil, err
+			}
+			if report.RevokedReply, err = list(sid, "/forged/revoked"); err != nil {
+				return nil, fmt.Errorf("revoked probe: %w", err)
+			}
+			b, err := json.Marshal(report)
+			if err != nil {
+				return nil, err
+			}
+			if err := os.WriteFile(reportPath, b, 0o600); err != nil {
+				return nil, err
 			}
 			return map[string]any{"ok": true, "permission_mode": proto.ModeDefault}, nil
 		case "session.modes":
@@ -338,7 +352,9 @@ func TestAgyRuntimeWorkerFirstTurnCallerCwdAndPrewarm(t *testing.T) {
 		switch method {
 		case assistantwire.NodeMCPTools:
 			var q assistantwire.MCPToolsQuery
-			_ = json.Unmarshal(raw, &q)
+			if err := json.Unmarshal(raw, &q); err != nil {
+				return nil, err
+			}
 			hubMu.Lock()
 			hubToolsCalls = append(hubToolsCalls, hubCallRecord{
 				Method:    method,
@@ -348,7 +364,13 @@ func TestAgyRuntimeWorkerFirstTurnCallerCwdAndPrewarm(t *testing.T) {
 			})
 			hubMu.Unlock()
 			if q.SessionID.String() == "agy-space-first-turn" && q.CallerCwd == spaceCwd {
-				_ = os.WriteFile(prewarmMarker, []byte("ok"), 0o600)
+				if !q.Assistant || !q.WithVisibility || !q.WithSOTASurface || !q.WithSOTASurfaceScene || q.SOTAClient == nil ||
+					q.SOTAClient.Client != assistantwire.CapabilityBudgetAntigravity || q.SOTAClient.BudgetBytes != 26_000 {
+					return nil, fmt.Errorf("unexpected Antigravity discovery shape: %+v", q)
+				}
+				if err := os.WriteFile(prewarmMarker, []byte("ok"), 0o600); err != nil {
+					return nil, err
+				}
 				return assistantwire.MCPToolsReply{
 					Revision: "rev-space-1",
 					Tools: []proto.Tool{
@@ -445,7 +467,7 @@ func TestAgyRuntimeWorkerFirstTurnCallerCwdAndPrewarm(t *testing.T) {
 	}
 
 	// 1. Worker's first mcp.tools must get Space==true and the space-scoped prewarmed snapshot.
-	if !report.ToolsReply.Space {
+	if report.ToolsReply.Error != "" || !report.ToolsReply.Space {
 		t.Fatalf("MCPLocalToolsReply.Space = false, want true (reply=%+v)", report.ToolsReply)
 	}
 	if report.ToolsReply.Revision != "rev-space-1" {
@@ -486,13 +508,17 @@ func TestAgyRuntimeWorkerFirstTurnCallerCwdAndPrewarm(t *testing.T) {
 		t.Fatalf("hub mcp.call records = %+v, want single space_state_update with caller_cwd=%q", mcpCalls, spaceCwd)
 	}
 
-	// 4. Cross-session claim from the same worker PID must be refused with Space == false.
-	if report.CrossReply.Space || len(report.CrossReply.Tools) != 0 {
-		t.Fatalf("cross-session mcp.tools = %+v, want Space=false and empty tools", report.CrossReply)
-	}
-
-	// 5. After clearing runtime.assistant_pids, the revoked worker must no longer get Space == true.
-	if report.RevokedReply.Space {
-		t.Fatalf("revoked worker still got Space=true: %+v (pid=%s)", report.RevokedReply, strconv.Itoa(report.WorkerPID))
+	// A missing or failed probe must never look like a successful refusal.
+	for name, raw := range map[string]json.RawMessage{"cross-session": report.CrossReply, "revoked": report.RevokedReply} {
+		var reply assistantwire.MCPLocalToolsReply
+		if len(bytes.TrimSpace(raw)) == 0 {
+			t.Fatalf("%s probe returned no data", name)
+		}
+		if err := json.Unmarshal(raw, &reply); err != nil || reply.Error != "" || reply.Tools == nil {
+			t.Fatalf("%s probe failed: %s (decode error=%v)", name, raw, err)
+		}
+		if reply.Space || len(reply.Tools) != 0 {
+			t.Fatalf("%s probe returned unexpected tools for worker %d: %s", name, report.WorkerPID, raw)
+		}
 	}
 }

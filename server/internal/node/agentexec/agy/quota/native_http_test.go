@@ -1,6 +1,8 @@
 package quota
 
 import (
+	"bufio"
+	"encoding/json"
 	"io"
 	"net"
 	"net/http"
@@ -8,8 +10,22 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 )
+
+func TestAgyUsageACPRequiresVersionOne(t *testing.T) {
+	for _, result := range []string{`{"protocolVersion":2}`, `{}`, `null`, `{"protocolVersion":"1"}`, `{"protocolVersion":1}`} {
+		lines := bufio.NewScanner(strings.NewReader(`{"jsonrpc":"2.0","id":1,"result":` + result + "}\n" +
+			`{"jsonrpc":"2.0","id":2,"result":{"sessions":[]}}`))
+		var requests strings.Builder
+		got := ProbeACP(json.NewEncoder(&requests), lines)
+		want := result == `{"protocolVersion":1}`
+		if got != want || strings.Contains(requests.String(), `"method":"session/list"`) != want {
+			t.Errorf("initialize %s accepted = %v, requests = %s", result, got, requests.String())
+		}
+	}
+}
 
 func TestNewCSRFTokenAndWithServerTokenEnv(t *testing.T) {
 	tok1, err := NewCSRFToken()
@@ -21,9 +37,9 @@ func TestNewCSRFTokenAndWithServerTokenEnv(t *testing.T) {
 		t.Fatalf("second NewCSRFToken = (%q, %v), want distinct 64-hex token", tok2, err)
 	}
 
-	backing := []string{"HOME=/h", ServerTokenEnv + "=", ServerTokenEnv + "=stale", "EXTRA=1"}
+	backing := []string{"HOME=/h", serverTokenEnv + "=", serverTokenEnv + "=stale", "EXTRA=1"}
 	got := WithServerTokenEnv(backing[:3], "fresh-token")
-	want := []string{"HOME=/h", ServerTokenEnv + "=fresh-token"}
+	want := []string{"HOME=/h", serverTokenEnv + "=fresh-token"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("WithServerTokenEnv = %v, want %v", got, want)
 	}
@@ -32,7 +48,7 @@ func TestNewCSRFTokenAndWithServerTokenEnv(t *testing.T) {
 	}
 }
 
-func TestReadNativeJSONCSRFAndLaunchDirChildPID(t *testing.T) {
+func TestReadNativeJSONCSRFQueryUserStatusAndWaitHTTPPort(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if r.Header.Get("Connect-Protocol-Version") != "1" {
@@ -43,7 +59,7 @@ func TestReadNativeJSONCSRFAndLaunchDirChildPID(t *testing.T) {
 			w.WriteHeader(http.StatusUnauthorized)
 			_, _ = io.WriteString(w, `{"code":"unauthenticated","message":"unauthenticated: missing CSRF token"}`)
 		case "valid-csrf":
-			_, _ = io.WriteString(w, `{"ok":true}`)
+			_, _ = io.WriteString(w, `{"userStatus":{"email":"user@example.com","userTier":{"name":"Pro"}}}`)
 		default:
 			w.WriteHeader(http.StatusUnauthorized)
 			_, _ = io.WriteString(w, `{"code":"unauthenticated","message":"unauthenticated: invalid CSRF token"}`)
@@ -60,24 +76,22 @@ func TestReadNativeJSONCSRFAndLaunchDirChildPID(t *testing.T) {
 		t.Fatal("expected mismatched CSRF token to fail against CSRF-enforcing server")
 	}
 	body, err := ReadNativeJSON(t.Context(), client, port, "valid-csrf", "GetUserStatus", `{"metadata":{}}`, 64<<10)
-	if err != nil || string(body) != `{"ok":true}` {
-		t.Fatalf("ReadNativeJSON(valid-csrf) = (%q, %v), want {\"ok\":true}", body, err)
+	if err != nil || !strings.Contains(string(body), `"user@example.com"`) {
+		t.Fatalf("ReadNativeJSON(valid-csrf) = (%q, %v)", body, err)
+	}
+	if _, ok := QueryUserStatusPort(t.Context(), client, port, "wrong-csrf"); ok {
+		t.Fatal("QueryUserStatusPort must fail on invalid CSRF")
+	}
+	us, ok := QueryUserStatusPort(t.Context(), client, port, "valid-csrf")
+	if !ok || us.Email != "user@example.com" || us.Name != "user@example.com" || us.Plan != "Pro" {
+		t.Fatalf("QueryUserStatusPort = (%+v, %v)", us, ok)
 	}
 
-	dir := t.TempDir()
-	if got := LaunchDirChildPID(dir); got != 0 {
-		t.Fatalf("missing owner file returned %d, want 0", got)
-	}
-	if err := os.WriteFile(filepath.Join(dir, ".persona-owner"), []byte(`{"pid":1000,"childPid":4242}`+"\n"), 0o600); err != nil {
+	logPath := filepath.Join(t.TempDir(), "native.log")
+	if err := os.WriteFile(logPath, []byte("booting\nrandom port at 43210 for HTTP\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if got := LaunchDirChildPID(dir); got != 4242 {
-		t.Fatalf("LaunchDirChildPID = %d, want 4242", got)
-	}
-	if err := os.WriteFile(filepath.Join(dir, ".persona-owner"), []byte(`{"pid":1000}`+"\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if got := LaunchDirChildPID(dir); got != 0 {
-		t.Fatalf("owner file without childPid returned %d, want 0", got)
+	if got := WaitHTTPPort(t.Context(), logPath); got != 43210 {
+		t.Fatalf("WaitHTTPPort = %d, want 43210", got)
 	}
 }

@@ -8,6 +8,9 @@ import (
 	"fmt"
 	"sync"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/sessionauth/sessionprofile"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
 // PageRoutinePendingStartLifetime bounds the bridge between a returned page-routine start and its durable run record.
@@ -25,6 +28,17 @@ type PageRoutineAttestation struct {
 // WithPageRoutineAttestation attaches a node's routine claim to one discovery request.
 func WithPageRoutineAttestation(ctx context.Context, known bool, routine string) context.Context {
 	return context.WithValue(ctx, pageRoutineAttestationKey{}, PageRoutineAttestation{known: known, routine: routine})
+}
+
+// WithMCPAttestation attaches both routine and router node attestations to one discovery request.
+func WithMCPAttestation(ctx context.Context, known bool, routine string, profile assistantwire.SessionProfile, startOpID, preassignedSession string) context.Context {
+	ctx = WithPageRoutineAttestation(ctx, known, routine)
+	return sessionprofile.WithNodeAttestation(ctx, profile, startOpID, preassignedSession)
+}
+
+// WithRouterAttestation attaches a node's authoritative router profile attestation to one MCP request.
+func WithRouterAttestation(ctx context.Context, profile assistantwire.SessionProfile, startOpID, preassignedSession string) context.Context {
+	return sessionprofile.WithNodeAttestation(ctx, profile, startOpID, preassignedSession)
 }
 
 // PageRoutineAttestationOf returns the request's routine claim, or the unknown zero value.
@@ -262,9 +276,11 @@ func (b *PageRoutineStartBook) Recover(recovered *PageRoutineStart) error {
 	return nil
 }
 
-// Resolve binds an as-yet unknown fresh session. New-node attestation names routine; the old-node fallback requires
-// exactly one in-flight manager start and one compatible pending start. Missing or ambiguous evidence never falls
-// through to ordinary page access.
+// Resolve binds an as-yet unknown fresh session to a pending page-routine start. Callers must resolve
+// authoritatively known non-page routines against the schedule before calling Resolve; any non-empty attested
+// routine that reaches Resolve without a single matching pending page start stays fail-closed (ambiguous=true).
+// The old-node fallback requires exactly one in-flight manager start and one compatible pending start. Missing or
+// ambiguous evidence never falls through to ordinary page access.
 func (b *PageRoutineStartBook) Resolve(machine, session, routine string, attested bool, startCount int, now time.Time) (out *PageRoutineStart, found, expired, ambiguous bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()

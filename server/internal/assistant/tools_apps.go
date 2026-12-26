@@ -37,7 +37,7 @@ func orDash(s string) string {
 // and fleet_events.go call it. The tools hold no state, so each call makes them on the Service, a Service a test builds
 // as a literal too.
 func (s *Service) toolKB(ctx context.Context, name string, args json.RawMessage) (string, error) {
-	return kbtools.NewWithSync(kbToolsHost{s}, s.ext).Tool(ctx, name, args)
+	return kbtools.NewWithSync(kbToolsHost{s}, s.ext, kbtools.WithCallerAuthority(kbToolsHost{s})).Tool(ctx, name, args)
 }
 
 // kbToolsHost is the kb tools' Host: the Service it forwards to, held in a field (platform_host.go says why). It
@@ -231,7 +231,7 @@ func (s *Service) toolInteractionAnswer(ctx context.Context, self string, args j
 			nativeChild := func() bool { dispatch := s.cardDispatch(ctx, ix); return dispatch != "" && dispatch != ix.SessionID }
 			row, listed := s.nodeSession(ix.MachineID, ix.SessionID)
 			assistant := s.ixInAssistant(ctx, ix) || s.startedAssistantOn(ctx, ix.MachineID, ix.SessionID)
-			unlisted := !listed && !ix.Private && !s.justMeNow(ix.MachineID, ix.SessionID) && !s.unattendedAssistantConversation(ctx, ix.MachineID, ix.SessionID) &&
+			unlisted := !listed && !ix.Private && !s.meetingHooks().JustMeNow(ix.MachineID, ix.SessionID) && !s.unattendedAssistantConversation(ctx, ix.MachineID, ix.SessionID) &&
 				cardpolicy.NamesCardSource(ix, a.Machine, a.SessionID, s.canonical, byName) && !s.hiddenByDirectory(ix.MachineID, proto.Session{SessionID: ix.SessionID, Cwd: ix.Cwd}) &&
 				!(ix.Cwd == "" && s.workspaceDirHidden(ctx, ix.MachineID) != nil && !s.directorySessionSupervised(ix.MachineID, ix.SessionID))
 			if unlisted && assistant {

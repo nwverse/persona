@@ -1,7 +1,6 @@
 # Native Lark image and file sending (#410)
 
-> **Since 2026-11-04 (#1520, plugin step 3c)**: the entire Lark-gateway integration (app `/api/v1/lark/…`, Inbox and knowledge sources, Moments, assistant `ol` gate and credentials, /agent, personal Agent) is no longer in the open-source repository. It is provided by the Lark plugin (`docs/extensions/extensions.md`, `docs/plans/plan-extensions.md`, “Step 3”).
-> The plugin preserves the behavior below; referenced hub source files (`hub/lark*.go`, the `internal/lark` client…) have been removed. Open-source retains official lark-cli, Lark bots, and Lark mail.
+For gateway ownership and historical source paths, see [Lark integration](feishu.md#gateway-ownership).
 
 The existing `LarkChatView` composer's “＋” selects photos or files, with preview and removal before sending. Previews reuse the image viewer with pull-down dismissal and system Quick Look; messages retain native Lark formatting.
 

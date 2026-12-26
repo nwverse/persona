@@ -28,6 +28,7 @@ var visitorStarts = map[string]string{
 	"runPlanTaskStart":         "startTaskAgent",           // a planned task's to-do, whoever presses Start
 	"executeOwnerTodoHandoff":  "startTaskAgent",           // the owner's handoff of a visitor's to-do
 	"startTaskSuccessor":       "startTaskSuccessor",       // the to-do its stopped Agents were on
+	"tryWorkTurn1Failover":     "startResolved",            // Turn-1 zero-progress 503/529 replacement bound to the same to-do (startTaskAgent/startResolved)
 	"startRoleWorker":          "startResolved",            // a role stage's or verification seat's to-do
 	"runAutoReview":            "runAutoReview",            // the reviewed to-do
 	"startSessionReview":       "startResolved",            // started from the reviewed session
@@ -58,7 +59,6 @@ var visitorOutOfReach = map[string]string{
 	"startBackground":           "the background supervisor's own conversation",
 	"startReviewConversation":   "the weekly review meeting's call conversation the owner booked",
 	"StartReplacement":          "the owner's direction handoff in the app: a direction's replacement conversation",
-	"followupSend":              "the owner's follow-up question on a meeting recording, asked in the app",
 	"startSession":              "the apps' POST /api/v1/sessions (the hub's): an app starting an Agent for the owner",
 	"busReplayHeldStart":        "the owner's own start from the app, held while its computer was away and played again",
 	// Only the main conversation or an app asks for a progress run (Progress.mainCaller); else the owner coming back.

@@ -108,6 +108,7 @@ object SpatialTokens {
     val MarkSize = 38.dp
     val ComposerInset = 8.dp
     val ReadingWidth = 780.dp
+    val TerminalToolbarMaxHeight = 220.dp
     val BodyFontSize = 17.sp
     val MetaFontSize = 14.sp
     val Heading5FontSize = 15.sp
@@ -121,6 +122,21 @@ object SpatialTokens {
     val OrbStage = 160.dp
     val SummaryBadgeMaxWidth = 180.dp
     val PhotoTileMaxWidth = 560.dp
+    val Hairline = 1.dp
+    val MicroGap = 2.dp
+    val ProgressTrackHeight = 3.dp
+    val TightGap = 4.dp
+    val CompactGap = 6.dp
+    val StatusDotSize = 10.dp
+    val InlineBannerPaddingVertical = 10.dp
+    val PanelPaddingVertical = 14.dp
+    val PanelPaddingHorizontal = 18.dp
+    val FieldPaddingHorizontal = 14.dp
+    val FieldPaddingVertical = 14.dp
+    val PreviewPortFieldWidth = 204.dp
+    val PreviewPathFieldWidth = 228.dp
+    val PreviewViewportCompactHeight = 280.dp
+    val PreviewViewportHeight = 400.dp
 }
 
 /** Calm spatial motion specs matching Apple visionOS & PICO OS 6 spring physics. */
@@ -978,6 +994,7 @@ fun localizedPairingError(rawCode: String): String {
         lower == "invalid_https_address" -> stringResource(R.string.spacepro_pair_error_https_required)
         lower == "invalid_hub_endpoint" -> stringResource(R.string.spacepro_pair_error_invalid_endpoint)
         lower == "secure_storage_unavailable" -> stringResource(R.string.spacepro_pair_error_storage_unavailable)
+        lower == "too_many_routes" -> stringResource(R.string.spacepro_pair_error_too_many_routes)
         lower == "password_login_in_progress" -> stringResource(R.string.spacepro_pair_error_password_in_progress)
         lower == "password_login_unavailable" -> stringResource(R.string.spacepro_pair_error_password_unavailable)
         lower == "password_login_disabled" -> stringResource(R.string.spacepro_pair_error_password_disabled)

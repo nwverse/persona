@@ -1,18 +1,22 @@
 package assistant
 
 import (
-	"cmp"
 	"context"
-	"slices"
+	"os"
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/infotag"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
 	"github.com/nwverse/persona/server/internal/assistant/memrecall"
 	"github.com/nwverse/persona/server/internal/assistant/ownerstyle"
+	"github.com/nwverse/persona/server/internal/assistant/privacy"
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/prompts"
+	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
@@ -69,34 +73,42 @@ func (s *Service) entityMemorySection(ctx context.Context, machine, session, que
 }
 
 func (s *Service) entityMemorySectionWith(ctx context.Context, machine, session, query string, dedup *memrecall.TurnDedup) string {
-	if strings.TrimSpace(query) == "" {
-		return ""
-	}
-	if !s.canReadPersonalMemory(ctx, machine, session) {
+	if strings.TrimSpace(query) == "" || !s.canReadPersonalMemory(ctx, machine, session) {
 		return ""
 	}
 	f := s.assembleForConversation(ctx, session, memoryapp.RoleRecall)
 	f.Scene = f.Scene.WithQuery(query)
-	limit := memoryMainEntityMax
+	limit, legacyOpen := memoryMainEntityMax, f.Scene.InSpace() || memrecall.EntityRecallOpen(s.memoryEntityNonMainOn(ctx), s.isMain(ctx, session))
 	if f.Scene.InSpace() {
 		limit = 2560
-	} else if !memrecall.EntityRecallOpen(s.memoryEntityNonMainOn(ctx), s.isMain(ctx, session)) {
+	}
+	if !legacyOpen && !memrecall.MemoryRecallEnabled(os.Getenv) {
 		return ""
 	}
 	b := s.cachedExtensionMemoryBatch(ctx)
 	if dedup == nil {
 		dedup = s.standingTurnDedup(ctx, machine, session, b)
 	}
-	if f.Scene.InSpace() {
-		b = s.sceneBatch(ctx, f.Scene, true, b)
+	recall := s.unifiedRecallForTurn(ctx, machine, session, query, f, dedup)
+	if !legacyOpen && len(recall.Lines()) == 0 {
+		return ""
 	}
-	visible := s.nonSensitiveExtensionEntries(ctx, session, b, f)
-	section, delivered := f.Scene.Dynamic(visible, f.MemoryLang, limit, dedup, normalizeMemoryLine, func(e memoryExtensionEntry) string {
+	var visible []memoryExtensionEntry
+	if legacyOpen && !recall.SuppressLegacy() {
+		if f.Scene.InSpace() {
+			b = s.sceneBatch(ctx, f.Scene, true, b)
+		}
+		visible = s.nonSensitiveExtensionEntries(ctx, session, b, f)
+	}
+	section, delivered := f.Scene.DynamicWithRecall(recall, visible, f.MemoryLang, limit, dedup, normalizeMemoryLine, func(e memoryExtensionEntry) string {
 		if !f.MemoryCheck {
 			return ""
 		}
 		return e.Provenance(f.MemoryPlace, f.MemoryMain, f.MemoryLang)
 	}, func() []string {
+		if !legacyOpen {
+			return nil
+		}
 		return s.mainKBEntityStyleLines(ctx, machine, session, strings.ToLower(query), f.MemoryLang)
 	})
 	s.journalMemory(ctx, session, "", "entity", delivered)
@@ -109,7 +121,7 @@ func (s *Service) mainKBEntityStyleLines(ctx context.Context, machine, session, 
 	if s == nil || ctx.Err() != nil {
 		return nil
 	}
-	if s.justMeNow(machine, session) || s.sessionSpacePolicyBlocked(ctx, machine, session) || s.outwardReader(ctx, machine, session) {
+	if s.meetingHooks().JustMeNow(machine, session) || s.sessionSpacePolicyBlocked(ctx, machine, session) || s.outwardReader(ctx, machine, session) {
 		return nil
 	}
 	lookupCtx, cancel := context.WithTimeout(ctx, memoryMainKBStyleTimeLimit)
@@ -134,15 +146,7 @@ func (s *Service) mainKBEntityStyleLines(ctx context.Context, machine, session, 
 		peopleDeadline = time.Now().Add(rem / 2)
 	}
 
-	type styleHit struct {
-		kind       string
-		id         string
-		name       string
-		style      string
-		longestHit int
-		relevance  int
-	}
-	var hits []styleHit
+	var hits []memoryapp.StyleHit
 
 	for _, p := range e.Store.PeopleWithCommunicationStyle(peopleDeadline) {
 		if lookupCtx.Err() != nil || time.Now().After(peopleDeadline) {
@@ -155,28 +159,7 @@ func (s *Service) mainKBEntityStyleLines(ctx context.Context, machine, session, 
 		if !ok {
 			continue
 		}
-		siblings, okSib := ownerstyle.PersonSiblingsStrict(e, p)
-		if !okSib {
-			continue
-		}
-		sensitive := false
-		for _, sp := range siblings {
-			if ownerstyle.EntitySensitive(e, sp.Tagging, sp.Projects) {
-				sensitive = true
-				break
-			}
-			for _, cid := range sp.Chats {
-				c, exists, chatErr := e.Store.ChatStrict(cid)
-				if chatErr != nil || (exists && c != nil && ownerstyle.EntitySensitive(e, c.Tagging, c.Projects)) {
-					sensitive = true
-					break
-				}
-			}
-			if sensitive {
-				break
-			}
-		}
-		if sensitive {
+		if ownerstyle.PersonSiblingsSensitive(e, p) {
 			continue
 		}
 		style, safe := ownerstyle.ProfileContentSafe(p.CommunicationStyle)
@@ -191,14 +174,7 @@ func (s *Service) mainKBEntityStyleLines(ctx context.Context, machine, session, 
 		if s.ownerstyle().PersonDMExcluded(lookupCtx, e, p, visCfg) {
 			continue
 		}
-		hits = append(hits, styleHit{
-			kind:       kb.KindPerson,
-			id:         p.ID,
-			name:       p.Name,
-			style:      style,
-			longestHit: hitLen,
-			relevance:  p.Relevance,
-		})
+		hits = append(hits, memoryapp.NewStyleHit(kb.KindPerson, p.ID, p.Name, style, hitLen, p.Relevance))
 	}
 
 	for _, c := range e.Store.ChatsWithCommunicationStyle(deadline) {
@@ -242,43 +218,221 @@ func (s *Service) mainKBEntityStyleLines(ctx context.Context, machine, session, 
 		if s.ownerstyle().VisibilityExcluded(lookupCtx, ct, chats, ownerstyle.TargetIDs(ct, chats), visCfg) {
 			continue
 		}
-		hits = append(hits, styleHit{
-			kind:       kb.KindChat,
-			id:         c.ID,
-			name:       c.Name,
-			style:      style,
-			longestHit: hitLen,
-			relevance:  c.Relevance,
-		})
+		hits = append(hits, memoryapp.NewStyleHit(kb.KindChat, c.ID, c.Name, style, hitLen, c.Relevance))
 	}
 
-	if len(hits) == 0 {
-		return nil
-	}
-	slices.SortStableFunc(hits, func(x, y styleHit) int {
-		if c := cmp.Compare(y.longestHit, x.longestHit); c != 0 {
-			return c
-		}
-		if c := cmp.Compare(y.relevance, x.relevance); c != 0 {
-			return c
-		}
-		if c := cmp.Compare(x.kind, y.kind); c != 0 {
-			return c
-		}
-		return cmp.Compare(x.id, y.id)
-	})
-	if len(hits) > memoryMainKBStyleMaxCount {
-		hits = hits[:memoryMainKBStyleMaxCount]
-	}
-	out := make([]string, 0, len(hits))
-	for _, h := range hits {
-		if line := prompts.FormatEntityCommunicationStyle(lang, h.name, h.style); line != "" {
-			out = append(out, line)
-		}
-	}
-	return out
+	return memoryapp.FormatStyleHits(hits, memoryMainKBStyleMaxCount, lang)
 }
 
 func appendSnapshotSection(snapshot, section string) string {
 	return textfmt.AppendSection(snapshot, section)
+}
+
+// checkDreamStyleOriginBlocked is the memory dreaming's origin isolation (the Host's OriginBlocked: the style pass, and
+// the filter of the sources the status and the proposals show, ask it), failing closed: the session must be on the
+// owner's own assistant computer and positively verified as personal, not a guest's, an extension's or a Lark agent's,
+// not in a space, not Health, not Just me, with no info tag pending, no excluded Inbox item as its origin, no to-do
+// tied to it in a space or isolated, and no sensitive conversation category. It reads the settings when it runs.
+func (s *Service) checkDreamStyleOriginBlocked(
+	ctx context.Context,
+	machine, session string,
+	visCfg *assistantwire.InboxVisibilityConfig,
+	devices []Device,
+) bool {
+	cfg := s.settings(ctx)
+	if !s.sameMachine(machine, cfg.MachineID) {
+		return true
+	}
+	if s.dreamStyleOriginSessionIsGuest(ctx, session) {
+		return true
+	}
+	originKind, originRef, untrusted := s.dreamStyleOriginSessionInfo(ctx, session)
+	if untrusted {
+		return true
+	}
+	if originKind == OriginInbox && originRef != "" && s.ownerStyleInboxItemIDExcluded(ctx, originRef, visCfg) {
+		return true
+	}
+	if s.infoTagWaiting.Has(session) {
+		return true
+	}
+
+	verifiedPersonal := false
+	if sp, _ := s.selfSpace(ctx, session); sp != "" {
+		return true
+	}
+	dirMach := s.directionMachine(ctx, cfg, session)
+	if cwd := s.callerCwd(ctx, dirMach, session); cwd != "" {
+		if runSpace(proto.Session{Cwd: cwd}) != "" {
+			return true
+		}
+		verifiedPersonal = true
+	}
+	noted, err := s.readNotedSpaces(ctx, []string{session})
+	if err != nil {
+		return true
+	}
+	if sp, ok := noted[session]; ok {
+		if sp != "" {
+			return true
+		}
+		verifiedPersonal = true
+	}
+
+	seenMachines := map[string]bool{}
+	checkMachine := func(mid string) bool {
+		mid = s.canonical(strings.TrimSpace(mid))
+		if mid == "" || seenMachines[mid] {
+			return false
+		}
+		seenMachines[mid] = true
+		if s.meetingHooks().JustMeNow(mid, session) {
+			return true
+		}
+		if c, ok := s.session(ctx, mid, session); ok {
+			if spaceOf(c) != "" || runSpace(c) != "" {
+				return true
+			}
+			if !(s.logicalHistory().IsLogicalOfflineRow(c) && c.Space == "" && c.Cwd == "") &&
+				!(c.Status == proto.StatusOffline && c.Space == "" && c.Cwd == "") {
+				verifiedPersonal = true
+			}
+		}
+		if del, ok, delErr := s.deletedConversation(ctx, mid, session); delErr != nil || (ok && del.Space != "") {
+			return true
+		} else if ok {
+			verifiedPersonal = true
+		}
+		return false
+	}
+	if checkMachine(machine) || checkMachine(cfg.MachineID) || checkMachine(cfg.mainRouteMachine()) || checkMachine(dirMach) {
+		return true
+	}
+	for _, d := range devices {
+		if checkMachine(d.ID) {
+			return true
+		}
+	}
+	if !verifiedPersonal {
+		// Fail closed whenever no authoritative source confirms personal space "".
+		return true
+	}
+
+	// If durable conversation categories exist, reject any conversation carrying sensitive categories
+	// (or fail closed if the category store cannot be read).
+	if st, durable := s.store().(infotag.CategoryStore); durable {
+		rctx, cancel := context.WithTimeout(ctx, infotag.StoreTimeout)
+		rows, catErr := st.InfoCategories(rctx, db.InfoCategoryConversation, []string{session})
+		cancel()
+		if catErr != nil {
+			return true
+		}
+		var cats []string
+		for _, r := range rows[session] {
+			if !r.RemovedByUser {
+				cats = append(cats, r.Category)
+			}
+		}
+		if len(cats) > 0 {
+			norm, _ := normalCategories(cats)
+			if pol := policyOf(infoUse{Categories: norm, Known: true}); pol.NoKBWrite || pol.Redact || pol.ConfirmOutbound {
+				return true
+			}
+		}
+	}
+
+	// Check every Todo (open or completed) tied to this session so a completed health/isolated
+	// task cannot bypass isolation during the daily dream pass.
+	if err := s.ensureTodosLoaded(ctx); err != nil {
+		return true
+	}
+	var related []Todo
+	s.todos.mu.RLock()
+	for _, t := range s.todos.todos {
+		if t == nil {
+			continue
+		}
+		matched := t.Origin == session || (t.Supervision != nil && t.Supervision.Supervisor == session)
+		if !matched {
+			for _, ag := range t.Agents {
+				if ag.SessionID == session {
+					matched = true
+					break
+				}
+			}
+		}
+		if matched {
+			related = append(related, *t)
+		}
+	}
+	s.todos.mu.RUnlock()
+	for _, t := range related {
+		for _, sp := range t.Spaces {
+			if strings.TrimSpace(sp.Space) != "" {
+				return true
+			}
+		}
+		if s.ownerStyleTodoBlocked(ctx, t) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Service) dreamStyleOriginSessionIsGuest(ctx context.Context, session string) bool {
+	if session == "" {
+		return true
+	}
+	isGuest, err := s.meetingSession().GuestExists(ctx, session)
+	if err != nil {
+		return true
+	}
+	return isGuest
+}
+
+func (s *Service) dreamStyleOriginSessionInfo(ctx context.Context, session string) (origin, ref string, untrusted bool) {
+	b := &s.origins
+	b.mu.Lock()
+	if !s.originsLocked(ctx) {
+		b.mu.Unlock()
+		return "", "", true
+	}
+	o := b.m[session]
+	b.mu.Unlock()
+	if o == nil {
+		return "", "", false
+	}
+	if o.Origin == OriginLarkAgent || o.Origin == OriginExtension || o.Ext != "" {
+		return o.Origin, o.Ref, true
+	}
+	return o.Origin, strings.TrimSpace(o.Ref), false
+}
+
+// memoryDreamStyleKBWriteAllowed is the memory dreaming's check before text may become part of the knowledge base:
+// the write check in ctx, the session's pending info tag and space, and the text's own info tag, failing closed.
+func (s *Service) memoryDreamStyleKBWriteAllowed(ctx context.Context, text, session string) bool {
+	if strings.TrimSpace(text) == "" {
+		return false
+	}
+	if check := kb.WriteCheckOf(ctx); check != nil {
+		if err := check(text); err != nil {
+			return false
+		}
+	}
+	if session != "" {
+		if s.infoTagWaiting.Has(session) {
+			return false
+		}
+		if space, _ := s.selfSpace(ctx, session); space != "" {
+			return false
+		}
+	}
+	// Background dreaming fails closed when info.tag fails or times out, rather than writing untagged
+	// content into the knowledge base.
+	info, tagState := s.exitUseTagged(ctx, text, "", "")
+	if tagState == privacy.TagTimedOut() {
+		return false
+	}
+	pol := policyOf(info)
+	return !pol.NoKBWrite && !pol.Redact
 }

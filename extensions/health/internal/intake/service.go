@@ -16,13 +16,23 @@ import (
 // mutations rather than inventing local state. Notifier and LegacyWater are
 // optional so status and read-only pages can be wired before those hosts.
 type Options struct {
-	Store        Store
-	Notifier     ReminderNotifier
-	LegacyWater  LegacyWater
-	Clock        healthapi.Clock
-	Location     *time.Location
-	Locale       string
-	DefaultItems []ItemID
+	Store       Store
+	Notifier    ReminderNotifier
+	LegacyWater LegacyWater
+	Clock       healthapi.Clock
+	Location    *time.Location
+	Locale      string
+	// InstallationID optionally pins notification instances at startup. The quick-action adapter also binds the
+	// manager-resolved installation on every call; a different generation revokes old occurrences.
+	InstallationID string
+	DefaultItems   []ItemID
+	// SendAllowed is the host-owned enablement/notification gate checked before
+	// every reminder round. Nil means allowed (standalone tests). A false result
+	// skips the round without consuming or failing the persisted occurrence.
+	SendAllowed func(context.Context) bool
+	// GatePollInterval overrides the suppressed-state poll interval. Production
+	// leaves it at the host-state cache interval; tests shorten it.
+	GatePollInterval time.Duration
 }
 
 // Intake is one Health intake feature. It implements healthapi.Page,
@@ -34,7 +44,10 @@ type Intake struct {
 	clock        healthapi.Clock
 	location     *time.Location
 	locale       string
+	installation string
 	defaultItems []ItemID
+	sendAllowed  func(context.Context) bool
+	gatePoll     time.Duration
 
 	commandMu sync.Mutex
 	sendMu    sync.Mutex
@@ -75,7 +88,10 @@ func New(options Options) (*Intake, error) {
 		clock:        clock,
 		location:     locationOrUTC(location),
 		locale:       locale,
+		installation: options.InstallationID,
 		defaultItems: cloneIDs(defaults),
+		sendAllowed:  options.SendAllowed,
+		gatePoll:     options.GatePollInterval,
 		wake:         make(chan struct{}, 1),
 	}, nil
 }
@@ -87,6 +103,38 @@ func NewFeature(options Options) (healthapi.Feature, error) {
 		return healthapi.Feature{}, err
 	}
 	return feature.Feature(), nil
+}
+
+// HasNotifier reports whether reminder delivery can make progress. Without
+// one, the resident schedule loop would wake for overdue occurrences and spin.
+func (in *Intake) HasNotifier() bool {
+	return in != nil && in.notifier != nil
+}
+
+// FreshRunInstance returns an independent instance with the same durable and
+// host dependencies but unused one-shot loop state. The root uses it when a
+// paused generation is resumed or reassembled; an ended Run cannot be restarted
+// through the original instance.
+func (in *Intake) FreshRunInstance() *Intake {
+	if in == nil {
+		return nil
+	}
+	return &Intake{
+		store:        in.store,
+		notifier:     in.notifier,
+		legacy:       in.legacy,
+		clock:        in.clock,
+		location:     in.location,
+		locale:       in.locale,
+		installation: in.installation,
+		defaultItems: cloneIDs(in.defaultItems),
+		// The suppression gate belongs to the host process and must survive
+		// drain/resume or extension reassembly; otherwise a fresh loop instance
+		// would send while disabled, on standby or quiet.
+		sendAllowed: in.sendAllowed,
+		gatePoll:    in.gatePoll,
+		wake:        make(chan struct{}, 1),
+	}
 }
 
 // Feature returns the registrable intake area.
@@ -232,6 +280,69 @@ func (in *Intake) Undo(ctx context.Context, id EntryID) (*Entry, bool, error) {
 	}
 	in.wakeScheduler()
 	return saved, changed, nil
+}
+
+// ListEntries returns active entries in [from, until) for a legacy-compatible
+// list command. The range and timezone are chosen by the caller; no item
+// visibility filter is applied, matching the old direct HTTP list behavior.
+func (in *Intake) ListEntries(ctx context.Context, from, until time.Time) ([]Entry, error) {
+	if in.store == nil {
+		return nil, ErrUnavailable
+	}
+	if from.IsZero() || until.IsZero() || !until.After(from) {
+		return nil, ErrInvalidEntry
+	}
+	return in.store.EntriesBetween(ctx, from, until)
+}
+
+// ChangePage is one sequence-ordered entry change page, including tombstones.
+// Next is the sequence to pass as after for the following page.
+type ChangePage struct {
+	Changes []Entry
+	Next    int64
+	HasMore bool
+}
+
+// EntryChangeStore is the narrow ordered-scan capability used by the legacy
+// compatibility feed. Stores that cannot scan by sequence fail as unavailable
+// rather than pretending that a time-range query is a change cursor.
+type EntryChangeStore interface {
+	EntryChanges(ctx context.Context, after int64, limit int) ([]Entry, error)
+}
+
+// Changes returns entries and tombstones strictly after seq. A zero after
+// starts at the beginning of the entry collection.
+func (in *Intake) Changes(ctx context.Context, after int64, limit int) (ChangePage, error) {
+	if in.store == nil {
+		return ChangePage{}, ErrUnavailable
+	}
+	if after < 0 {
+		return ChangePage{}, ErrInvalidEntry
+	}
+	if limit == 0 {
+		limit = 100
+	}
+	if limit < 1 || limit > 1000 {
+		return ChangePage{}, ErrInvalidEntry
+	}
+	store, ok := in.store.(EntryChangeStore)
+	if !ok {
+		return ChangePage{}, ErrUnavailable
+	}
+	rows, err := store.EntryChanges(ctx, after, limit+1)
+	if err != nil {
+		return ChangePage{}, err
+	}
+	page := ChangePage{Changes: []Entry{}, Next: after}
+	if len(rows) > limit {
+		page.HasMore = true
+		rows = rows[:limit]
+	}
+	if len(rows) > 0 {
+		page.Changes = rows
+		page.Next = rows[len(rows)-1].Seq
+	}
+	return page, nil
 }
 
 // Dashboard returns a bounded local-calendar view for the owner location.

@@ -11,8 +11,10 @@ import (
 	"strings"
 	"testing"
 
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/testkit"
 )
 
 // The assistant's claude has tool search on for the plain claude launcher on Anthropic's own API, as for a shell
@@ -262,7 +264,11 @@ else
   echo '{"type":"system","subtype":"background_tasks_changed","tasks":[]}'
 fi
 while IFS= read -r line; do
-  case "$line" in *'"type":"user"'*)
+  case "$line" in
+  *'"type":"control_request"'*)
+    id=$(printf '%s' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+    printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s"}}\n' "$id" ;;
+  *'"type":"user"'*)
     printf '%s\n' "$line" >> "$CLI_FAKE_DIR/user.jsonl"
     if [ "$off" = yes ] && [ ! -e "$CLI_FAKE_DIR/always-refuse" ]; then
       if [ -e "$CLI_FAKE_DIR/503-first" ] && [ ! -e "$CLI_FAKE_DIR/503-sent" ]; then
@@ -331,6 +337,52 @@ func TestToolSearchRefusalRetriesOnceWithoutToolSearch(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestToolSearchRefusalOnSupervisionTurnPreservesSupervisionIsolation(t *testing.T) {
+	f, cwd, id := toolSearchCLITest(t), t.TempDir(), ""
+	testkit.CheckToolSearchRefusalOnSupervisionTurn(t, testkit.ToolSearchSupervisionHarness{
+		StartOwner: func() error {
+			var err error
+			id, err = f.n.assistantSend(context.Background(), "", cwd, "claude", "owner message", nil, "", "", modelExecution{Model: "claude-owner", Fingerprint: "owner-fp", FollowsSetting: true})
+			if err == nil {
+				f.idle(t, id)
+			}
+			return err
+		},
+		ResetLogs: func() error {
+			for _, name := range []string{"tool-search", "user.jsonl"} {
+				if err := os.Remove(filepath.Join(f.dir, name)); err != nil && !os.IsNotExist(err) {
+					return err
+				}
+			}
+			return nil
+		},
+		Prepare: func() {
+			// The owner's first turn already refused on the default ("") endpoint and the resident process runs with
+			// tool search off, so overwrite the in-memory refusal with an unmatched sentinel endpoint and recycle the
+			// process to reproduce a fresh refusal on the supervision delivery.
+			nodeassistant.DefaultToolSearchRefusals().Note(f.n.dir, "claude", "claude-owner", "https://reset.invalid")
+			f.n.stopAssistantProcessAndForgetTasks(id)
+		},
+		SendSupervision: func() error {
+			// The manager convergence (PR #41500) delivers the conversation's own execution for existing sessions.
+			_, err := f.n.assistantSend(context.WithValue(context.Background(), supervisionDeliveryKey{}, true), id, cwd, "claude", "supervision check", nil, "", "", modelExecution{Model: "claude-owner", Fingerprint: "owner-fp", FollowsSetting: true})
+			return err
+		},
+		WaitForResendIdle: func() {
+			cliWait(t, "supervision tool-search resend", func() bool { return strings.Count(f.file("user.jsonl"), `"type":"user"`) == 2 })
+			f.idle(t, id)
+		},
+		Inspect: func() testkit.SupervisionProcState {
+			p := f.proc(id)
+			p.mu.Lock()
+			sup, off := p.model.supervision, p.toolSearch.forceOff
+			p.mu.Unlock()
+			st, _ := f.n.state.get(id)
+			return testkit.SupervisionProcState{Supervision: sup, ToolSearchOff: off, PersistedModel: st.Model, PersistedFP: st.ModelFingerprint, PersistedFollows: st.FollowsSetting, PersistedEffort: st.AppEffort}
+		},
+	})
 }
 
 // A process already started with tool search off that is refused again ends the turn on the refusal: no second resend,

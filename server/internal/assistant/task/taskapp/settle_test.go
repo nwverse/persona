@@ -37,6 +37,126 @@ func TestProvenStoppedRow(t *testing.T) {
 			want: true,
 		},
 		{
+			name: "archived unknown session with no active evidence",
+			row: proto.Session{
+				SessionID: "arch2", Status: proto.StatusUnknown, State: proto.StateUnknown,
+				Archived: true,
+			},
+			want: true,
+		},
+		{
+			name: "archived unknown session with queued input",
+			row: proto.Session{
+				SessionID: "arch3", Status: proto.StatusUnknown, State: proto.StateUnknown,
+				Archived: true, QueuedRelayed: 1,
+			},
+			want: false,
+		},
+		{
+			name: "archived unknown session awaiting a reply",
+			row: proto.Session{
+				SessionID: "arch4", Status: proto.StatusUnknown, State: proto.StateUnknown,
+				Archived: true, AwaitsReply: true,
+			},
+			want: false,
+		},
+		{
+			name: "archived unknown session with a working turn",
+			row: proto.Session{
+				SessionID: "arch5", Status: proto.StatusUnknown, State: proto.StateUnknown,
+				Archived: true, Work: &proto.WorkState{Phase: proto.WorkWorking},
+			},
+			want: false,
+		},
+		{
+			name: "archived unknown session with running child work",
+			row: proto.Session{
+				SessionID: "arch6", Status: proto.StatusUnknown, State: proto.StateUnknown,
+				Archived: true, Work: &proto.WorkState{Running: 1},
+			},
+			want: false,
+		},
+		{
+			name: "archived unknown session with undelivered input",
+			row: proto.Session{
+				SessionID: "arch7", Status: proto.StatusUnknown, State: proto.StateUnknown,
+				Archived: true, Undelivered: &[]proto.UndeliveredMessage{{State: proto.UndeliveredWaiting}},
+			},
+			want: false,
+		},
+		{
+			name: "archived unknown session with terminal attach",
+			row: proto.Session{
+				SessionID: "arch8", Status: proto.StatusUnknown, State: proto.StateUnknown,
+				Archived: true, Capabilities: &proto.SessionCapabilities{Attach: true},
+			},
+			want: false,
+		},
+		{
+			name: "archived unknown session with plugin input",
+			row: proto.Session{
+				SessionID: "arch9", Status: proto.StatusUnknown, State: proto.StateUnknown,
+				Archived: true, Capabilities: &proto.SessionCapabilities{PluginInput: true},
+			},
+			want: false,
+		},
+		{
+			name: "archived unknown session with A2A wake",
+			row: proto.Session{
+				SessionID: "arch10", Status: proto.StatusUnknown, State: proto.StateUnknown,
+				Archived: true, Capabilities: &proto.SessionCapabilities{A2AWakeOnSend: true},
+			},
+			want: false,
+		},
+		{
+			name: "archived unknown session with a running takeover",
+			row: proto.Session{
+				SessionID: "arch11", Status: proto.StatusUnknown, State: proto.StateUnknown,
+				Archived: true, Capabilities: &proto.SessionCapabilities{Takeover: &proto.CodexTakeover{Running: true}},
+			},
+			want: false,
+		},
+		{
+			name: "archived unknown session with needs-you child work",
+			row: proto.Session{
+				SessionID: "arch12", Status: proto.StatusUnknown, State: proto.StateUnknown,
+				Archived: true, Work: &proto.WorkState{NeedsYou: 1},
+			},
+			want: false,
+		},
+		{
+			name: "archived unknown session with a running workflow status",
+			row: proto.Session{
+				SessionID: "arch13", Status: proto.StatusUnknown, State: proto.StateUnknown,
+				Archived: true, Workflows: []proto.Workflow{{Status: proto.WorkflowRunning}},
+			},
+			want: false,
+		},
+		{
+			name: "archived unknown session with a pending native archive",
+			row: proto.Session{
+				SessionID: "arch14", Status: proto.StatusUnknown, State: proto.StateUnknown,
+				Archived: true, NativeArchive: &proto.NativeArchive{State: "pending"},
+			},
+			want: false,
+		},
+		{
+			name: "archived unknown session with a usage-limit reset time",
+			row: proto.Session{
+				SessionID: "arch15", Status: proto.StatusUnknown, State: proto.StateUnknown,
+				Archived: true, Work: &proto.WorkState{ResetsAt: now},
+			},
+			want: false,
+		},
+		{
+			name: "archived unknown session with a turn-error reset time",
+			row: proto.Session{
+				SessionID: "arch16", Status: proto.StatusUnknown, State: proto.StateUnknown,
+				Archived: true, TurnErrorResetsAt: &now,
+			},
+			want: false,
+		},
+		{
 			name: "node stopped terminal agent",
 			row: proto.Session{
 				SessionID: "stop1", Status: proto.StatusOffline, State: proto.StateOffline,
@@ -160,6 +280,11 @@ func TestProvenStoppedRow(t *testing.T) {
 			}
 		})
 	}
+	external := proto.Session{SessionID: "arch-external", Status: proto.StatusUnknown, Archived: true}
+	external.SetExternalTurn(true)
+	if ProvenStoppedRow(external) {
+		t.Fatal("an external active turn must keep an archived unknown row unproven")
+	}
 }
 
 func TestFormatSettleHoldersAndResumedAcceptWait(t *testing.T) {
@@ -197,14 +322,25 @@ func TestFormatSettleHoldersAndResumedAcceptWait(t *testing.T) {
 		t.Fatalf("settled parent should not be listed as settle holder: %q", holders)
 	}
 
-	// All agents stopped with an unreachable machine: refusal must NOT claim all agents stopped.
+	// All agents stopped with an unreachable machine: refusal must NOT claim all agents stopped and guides recovery.
 	wait := FormatResumedAcceptWait(len(items), func(i int) (string, string, string, bool, bool, bool, bool, proto.Session) {
 		it := items[i]
 		return it.machine, it.sid, it.title, it.listed, it.unreachable, it.settled, it.aw, it.row
 	})
 	err := StaleAcceptRefusalWithDetail("todo_1", "accepted", true, true, new(time.Now()), wait)
-	if err == nil || !strings.Contains(err.Error(), "waiting to confirm agent status") || strings.Contains(err.Error(), "all agents have stopped") || !strings.Contains(err.Error(), "box-a / Codex helper") {
+	if err == nil || !strings.Contains(err.Error(), "waiting to confirm agent status") || strings.Contains(err.Error(), "all agents have stopped") || !strings.Contains(err.Error(), "box-a / Codex helper") || !strings.Contains(err.Error(), "reconnect or re-dispatch") {
 		t.Fatalf("unexpected refusal with unreachable machine: %v", err)
+	}
+
+	// Reachable machine with an unlisted (missing) session: guides checking transcript or re-dispatching.
+	missingOnly := []item{{machine: "box-a", sid: "gone-04", title: "Gone worker", listed: false, unreachable: false, settled: false}}
+	waitMissing := FormatResumedAcceptWait(len(missingOnly), func(i int) (string, string, string, bool, bool, bool, bool, proto.Session) {
+		it := missingOnly[i]
+		return it.machine, it.sid, it.title, it.listed, it.unreachable, it.settled, it.aw, it.row
+	})
+	errMissing := StaleAcceptRefusalWithDetail("todo_1", "accepted", true, true, new(time.Now()), waitMissing)
+	if errMissing == nil || !strings.Contains(errMissing.Error(), "box-a / Gone worker (missing)") || !strings.Contains(errMissing.Error(), "check the unlisted session's transcript or re-dispatch work to a new agent") {
+		t.Fatalf("unexpected refusal for missing unlisted session: %v", errMissing)
 	}
 
 	// All agents listed and stopped with a settle holder: accept refusal says all agents stopped and names holder.
@@ -337,7 +473,7 @@ func TestTurnEndInterruptedAndSettleVeto(t *testing.T) {
 	}
 	if got := FormatResumedAcceptWaitForRound(1, func(int) (string, string, string, bool, bool, bool, bool, string, proto.Session) {
 		return "box", "s1", "Worker", true, false, true, false, "", proto.Session{Status: proto.StatusDone, State: proto.StateIdle}
-	}, true); !strings.Contains(got, "interrupted") || strings.Contains(got, "waiting for completion judgment") {
+	}, InterruptedRound); !strings.Contains(got, "interrupted") || strings.Contains(got, "waiting for completion judgment") {
 		t.Fatalf("interrupted round refusal = %q", got)
 	}
 	if got := AnnotateAbortedSubagentReply("partial"); !strings.Contains(got, "interrupted/aborted") || !strings.Contains(got, "partial") {

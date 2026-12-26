@@ -682,6 +682,11 @@ def ui_governance_failures(change):
         placement_errors, notes = ui_placement_failures(change, migrating=bool(moves))
         failures.extend(placement_errors)
 
+        # Newly ledger-retired source paths are skipped by the base-catalog host comparison below:
+        # the trusted base catalog still pins their slots, while the merge tree has deleted the source
+        # and the retirement record (validated by Catalog.losses) accounts for every locked slot.
+        retired_paths = set()
+
         # Only new registrations and edited hosts need a lookup in the merged tree.
         touched = set(change.touched)
         paths = catalogs[-1].source_paths
@@ -707,6 +712,12 @@ def ui_governance_failures(change):
             if retired_paths:
                 before.update(change.repo.blobs(change.base, sorted(retired_paths)))
                 changed.update(ui_merged(change, sorted(retired_paths)))
+            removed_paths = {entry[3] for entry in catalogs[0].entries - catalogs[1].entries
+                             if len(entry) == 6 and entry[4] in slots.ROLES}
+            missing_snapshots = removed_paths - before.keys()
+            if missing_snapshots:
+                before.update(change.repo.blobs(change.base, sorted(missing_snapshots)))
+                changed.update(ui_merged(change, sorted(missing_snapshots)))
             failures.extend(catalogs[0].losses(catalogs[1], before=before, after=changed))
             failures.extend(ui_move_failures(change, moves, owners))
             if moves and failures:
@@ -741,8 +752,12 @@ def ui_governance_failures(change):
                 scripts.update(p for p in exempt & web if p in clients)
             exact = catalog.web and web_host_guard.relevant(before, changed, catalog.web)
             if scripts or exact:
+                # Only the trusted base catalog still pins a ledger-retired path; the candidate
+                # catalog has already dropped its slots, so pass the ledger to the base pass alone.
+                pass_retired = retired_paths if i == 0 else set()
                 failures.extend(web_host_guard.check(change, catalog.web or {}, scripts, owners, catalog,
-                                                     exact=exact, extended=bool(i), moves=moves, canon=canon))
+                                                     exact=exact, extended=bool(i), moves=moves, canon=canon,
+                                                     retired_paths=pass_retired))
         for path in sorted(core):
             if path.endswith((".html", ".xml", ".json")):
                 source = moved[path][0] if path in moved else before.get(path, b"")

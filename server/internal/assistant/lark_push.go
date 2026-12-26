@@ -93,7 +93,7 @@ func (s *Service) feishuMirror(ctx context.Context, machine, session string) {
 	s.feishuMirrorChecked(ctx, machine, session, false)
 }
 func (s *Service) feishuMirrorChecked(ctx context.Context, machine, session string, quietCleared bool) {
-	if s.justMeNow(machine, session) {
+	if s.meetingHooks().JustMeNow(machine, session) {
 		return
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
@@ -195,9 +195,16 @@ func (s *Service) feishuAgentDone(machine string, sess proto.Session, head, text
 			head = strings.Replace(head, donealert.Title(sess), clip(oneLine(tab), 70), 1)
 		}
 		failed, blocked := doneAlertState(sess)
+		var storyText, taskLink string
+		if task, found := s.taskOf(ctx, s.canonical(machine), session); found {
+			story := taskWorkspaceOf(s).TaskStoryNotice(ctx, journeyTodo{t: s.withBrief(task)})
+			if story != nil && !s.askPolicyBlocked(ctx, task, &acceptAsk{Reason: text, Story: story}) {
+				storyText, taskLink = story.Text(s.botLang(ctx)), todoLink(s.webBase(ctx), task.ID)
+			}
+		}
 		return assistantwire.LarkAgentDone{
 			Head: s.agentDoneHead(ctx, machine, session, head, failed, blocked), Text: text, Place: place,
-			Secondary: secondary, ThreadTitle: label + " · " + s.machineName(machine),
+			Secondary: secondary, ThreadTitle: label + " · " + s.machineName(machine), StoryText: storyText, TaskLink: taskLink,
 			AwaitsReply: sess.AwaitsReply, Failed: failed, Blocked: blocked,
 		}, true
 	})

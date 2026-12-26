@@ -43,6 +43,10 @@ func TestPathGuard(t *testing.T) {
 	link("../.ssh", "code/keys")
 	link("repo/main.go", "code/main.go")
 	link(filepath.Join(home, "code/repo"), "repo")
+	write(".git-credentials", "secret")
+	if err := os.Link(filepath.Join(home, ".git-credentials"), filepath.Join(home, "code/notes.txt")); err != nil {
+		t.Fatal(err)
+	}
 
 	stat := n.statPaths([]string{
 		"~/Library/Mobile Documents/com~apple~CloudDocs/a.md",
@@ -55,12 +59,13 @@ func TestPathGuard(t *testing.T) {
 		"~/.persona/apns_key.p8",
 		"~/.persona/secret.key",
 		"~/code/repo/id_rsa",
+		"~/code/notes.txt", // the same file as a credential
 		"~/.persona/data/people/a.md",
 		"~/code/main.go", // a link to a file
 		"~/repo/main.go", // a link in the middle
 		"~/repo/../repo/main.go",
 	}, "")
-	want := []string{"missing", "missing", "missing", "missing", "missing", "missing", "missing", "missing", "missing", "missing", "file", "file", "file", "file"}
+	want := []string{"missing", "missing", "missing", "missing", "missing", "missing", "missing", "missing", "missing", "missing", "missing", "file", "file", "file", "file"}
 	for i, s := range stat {
 		if s.Kind != want[i] {
 			t.Errorf("%s: %s, want %s", s.Path, s.Kind, want[i])
@@ -78,6 +83,9 @@ func TestPathGuard(t *testing.T) {
 	}
 	if _, _, _, err := n.openRegular("~/.persona/hub.json", ""); !errors.Is(err, errOffLimits) {
 		t.Errorf("download hub.json: %v", err)
+	}
+	if err := (&Node{home: filepath.Join(home, "gone")}).offLimits(filepath.Join(home, ".ssh/config")); !errors.Is(err, errOffLimits) {
+		t.Errorf("a credential's name with the home unresolved: %v", err)
 	}
 	fc, err := n.readFile("main.go", filepath.Join(home, "repo"), 0, false)
 	if err != nil || fc.Text != "package main\n" || fc.Path != filepath.Join(home, "repo/main.go") {
@@ -150,19 +158,15 @@ func TestRealPathLoop(t *testing.T) {
 func TestStatPathsTimeout(t *testing.T) {
 	dir := t.TempDir()
 	_ = os.WriteFile(filepath.Join(dir, "a.go"), nil, 0o600)
-	oldTimeout, oldStat := statTimeout, statOne
-	defer func() { statTimeout, statOne = oldTimeout, oldStat }()
 	hang := make(chan struct{})
 	defer close(hang)
-	statTimeout = 100 * time.Millisecond
-	statOne = func(n *Node, asked, cwd string) PathStat {
+	start := time.Now()
+	got := (&Node{home: dir}).statPathsWith([]string{"~/stuck", "~/a.go"}, "", 100*time.Millisecond, func(n *Node, asked, cwd string) PathStat {
 		if asked == "~/stuck" {
 			<-hang
 		}
-		return oldStat(n, asked, cwd)
-	}
-	start := time.Now()
-	got := (&Node{home: dir}).statPaths([]string{"~/stuck", "~/a.go"}, "")
+		return n.statPath(asked, cwd)
+	})
 	if took := time.Since(start); took > time.Second {
 		t.Fatalf("took %s", took)
 	}

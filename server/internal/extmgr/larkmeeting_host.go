@@ -71,7 +71,8 @@ func (a larkMeetingHost) MeetingsSettingsKnown() bool {
 }
 
 func (a larkMeetingHost) Capture() recordingwire.Capture {
-	return a.h.RecordingCapture()
+	c, _ := a.h.RecordingCapture().(recordingwire.Capture)
+	return c
 }
 
 func (a larkMeetingHost) HasMeetingAudio(kind string) bool {
@@ -464,10 +465,24 @@ func (a larkMeetingHost) AskOwnerCalendarGrant(ctx context.Context, done func())
 			}
 		}
 		link, err := g.AskOwnerInBrowser(ctx, owner, redirect, larkCalendarScopeSets[:2])
-		if err == nil && done != nil {
+		if err != nil {
+			var manual interface {
+				ManualRedirect() (string, string, string)
+			}
+			if errors.As(err, &manual) {
+				redir, console, authURL := manual.ManualRedirect()
+				return "", &meetingwire.ManualRedirectError{RedirectURI: redir, ConsoleURL: console, AuthorizeURL: authURL}
+			}
+			var retryable interface{ Transient() bool }
+			if errors.As(err, &retryable) && retryable.Transient() {
+				return "", meetingwire.ErrGrantRetry
+			}
+			return "", err
+		}
+		if done != nil {
 			done()
 		}
-		return link, err
+		return link, nil
 	}
 	return "", errors.New("the owner's authorization is not available on this server")
 }

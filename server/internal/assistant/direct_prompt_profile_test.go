@@ -63,9 +63,8 @@ func TestDirectPromptProfileMainSupervisionFlow(t *testing.T) {
 // a stored true changes nothing. The model cannot raise the tier itself.
 func TestDirectPromptProfilePrepareAndContext(t *testing.T) {
 	f := claudeMDHub(Device{ID: "server", Name: "Server", Kind: "local"})
-	s := newTestService(t, f)
-	s.knowledge = newKnowledge(s, &knowledge.Options{Dir: "<hub>/data"})
-	ctx, call := t.Context(), ToolCall{MachineID: "server", SessionID: "main-1"}
+	s, ctx, call := newTestService(t, f), t.Context(), ToolCall{MachineID: "server", SessionID: "main-1"}
+	s.knowledge = newKnowledge(s, &knowledge.Options{Dir: t.TempDir()})
 	f.setSessions("server", proto.Session{SessionID: "main-1", MachineID: "server", Assistant: true}, proto.Session{SessionID: "side-1", MachineID: "server", Assistant: true})
 	setSettings(t, s, func(v *Settings) { v.Main, v.MachineID = "main-1", "server" })
 	prepared := func(policy string, direct *bool) (map[string]any, string) {
@@ -73,16 +72,19 @@ func TestDirectPromptProfilePrepareAndContext(t *testing.T) {
 		if _, err := s.prepare(ctx, "server"); err != nil {
 			t.Fatal(err)
 		}
-		md, _ := f.prepared[len(f.prepared)-1]["claude_md"].(string)
-		return f.prepared[len(f.prepared)-1], md
+		last := f.prepared[len(f.prepared)-1]
+		return last, last["claude_md"].(string)
 	}
 	on, off := true, false
-	_, guided := prepared(orchestrationGuided, nil)
-	if p, md := prepared(orchestrationGuided, &on); md != guided || p["prompt_profile"] != nil || p["supervision_reference"] != nil {
-		t.Fatal("guided with prompt_direct stored true did not prepare the standard profile")
+	p0, guided := prepared(orchestrationGuided, nil)
+	guidedRef := prompts.RenderSupervisionReference(s.settings(ctx).supervisionParts(supervisionrole.RoleMain()))
+	if p, md := prepared(orchestrationGuided, &on); p0["prompt_profile"] != nil || p0["supervision_reference"] != guidedRef || md != guided || p["prompt_profile"] != nil || p["supervision_reference"] != guidedRef {
+		t.Fatal("guided with prompt_direct unset or true did not prepare the standard profile")
 	}
-	if res := s.toolPersonaSettings(ctx, call, json.RawMessage(`{"action":"set","key":"assistant.orchestration_policy","value":"autonomous"}`)); !res.IsError || s.settings(ctx).directPromptOn() {
-		t.Fatalf("the model raised the tier: %+v", res)
+	escCtx, cancelEsc := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer cancelEsc()
+	if s.toolPersonaSettings(escCtx, call, json.RawMessage(`{"action":"set","key":"assistant.orchestration_policy","value":"autonomous"}`)); s.settings(ctx).directPromptOn() {
+		t.Fatal("the model raised the tier without owner confirmation")
 	}
 	sideBefore := s.Context(ctx, ContextParams{MachineID: "server", SessionID: "side-1"}).Text
 	_, slim := prepared(orchestrationAutonomous, &off)
@@ -103,7 +105,7 @@ func TestDirectPromptProfilePrepareAndContext(t *testing.T) {
 	if p, md := prepared(orchestrationAutonomous, &off); md != slim || p["prompt_profile"] != nil || p["supervision_reference"] != nil {
 		t.Fatal("prompt_direct = false under autonomous did not prepare the standard profile")
 	}
-	if p, md := prepared(orchestrationGuided, nil); md != guided || p["prompt_profile"] != nil || p["supervision_reference"] != nil {
+	if p, md := prepared(orchestrationGuided, nil); md != guided || p["prompt_profile"] != nil || p["supervision_reference"] != guidedRef {
 		t.Fatal("stepping down to guided did not restore the standard instructions")
 	}
 }
@@ -111,8 +113,7 @@ func TestDirectPromptProfilePrepareAndContext(t *testing.T) {
 // persona_settings reads and stores assistant.prompt_direct; get names the effective value and where it comes from.
 func TestPromptDirectSetting(t *testing.T) {
 	f := claudeMDHub(Device{ID: "server", Name: "Server", Kind: "local"})
-	s := newTestService(t, f)
-	ctx, call := t.Context(), ToolCall{MachineID: "server", SessionID: "main-1"}
+	s, ctx, call := newTestService(t, f), t.Context(), ToolCall{MachineID: "server", SessionID: "main-1"}
 	setSettings(t, s, func(v *Settings) {
 		v.Main, v.MachineID, v.OrchestrationPolicy = "main-1", "server", orchestrationAutonomous
 	})

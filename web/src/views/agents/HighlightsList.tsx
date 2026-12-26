@@ -1,7 +1,8 @@
 // Lazy-loaded Agents Highlights tab view (#18803, #18807).
 // Renders server-ranked needs_you / focused / recent_quiet groups reusing SessionRow, Section, NeedsCount, ShowMoreRow, and AgentRowMenu.
-import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { t } from "../../i18n";
+import { isOmittedBotHome } from "../../lib/agent-bot";
 import {
   cachedAgentsHighlights,
   fetchAgentsHighlights,
@@ -10,13 +11,14 @@ import {
   formatHighlightGroupTitle,
   formatHighlightReason,
   HighlightsUnsupportedError,
-  itemKey,
   lockHighlightGroupsOrder,
   resolveHighlightSession,
+  visibleHighlightSessions,
   type AgentsHighlights,
   type HighlightsGroup,
   type HighlightsItem,
 } from "../../lib/agent-highlights";
+import { sessionRowKey } from "../../lib/child-sessions";
 import { baseName } from "../../lib/format";
 import { machineWithHub } from "../../lib/mesh";
 import { useChosenManager, useKnownDefault } from "../../lib/manager-choice";
@@ -39,6 +41,8 @@ import { useSidebarRows } from "../sidebar-rows-surface";
 import { NeedsCount, ShowMoreRow } from "../SidebarSection";
 import { ListLoading } from "../../ui/ListError";
 import { spaceLabel } from "../../lib/space-name";
+import { useAgentSelection } from "../../lib/agent-selection-context";
+import { useSidebarBotHomes } from "./bot-homes";
 
 const REFRESH_THROTTLE_MS = 5_000;
 
@@ -58,6 +62,9 @@ export interface HighlightsListProps {
 function HighlightsSection({
   group,
   first,
+  expandedAll,
+  onToggleExpanded,
+  onFoldedChange,
   machines,
   liveByMachine,
   summaries,
@@ -70,6 +77,9 @@ function HighlightsSection({
 }: {
   group: HighlightsGroup;
   first: boolean;
+  expandedAll: boolean;
+  onToggleExpanded: (id: string) => void;
+  onFoldedChange: (id: string, folded: boolean) => void;
   machines: readonly Machine[];
   liveByMachine: Readonly<Record<string, readonly Session[]>>;
   summaries: readonly Session[];
@@ -81,15 +91,18 @@ function HighlightsSection({
   onRowMenu: RowMenuFn;
 }) {
   const { SessionRow } = useSidebarRows();
-  const holds = group.items.some((it) => `s:${it.machine_id}/${it.session_id}` === activeKey);
+  const holds = group.items.some((it) => sessionRowKey(it.machine_id, it.session_id) === activeKey);
   const [folded, toggleFolded] = useFolded(`highlights:${group.id}`, group.default_folded, { follow: true, holds });
-  const [expandedAll, setExpandedAll] = useState(false);
 
   const isNeedsYou = group.kind === "needs_you";
   const isFocused = group.kind === "focused";
   const canPreviewCap = isFocused && group.items.length > FOCUSED_PREVIEW_LIMIT;
   const visibleItems = canPreviewCap && !expandedAll ? group.items.slice(0, FOCUSED_PREVIEW_LIMIT) : group.items;
   const hiddenCount = group.items.length - visibleItems.length;
+
+  useLayoutEffect(() => {
+    onFoldedChange(group.id, isNeedsYou ? false : folded);
+  }, [group.id, isNeedsYou, folded, onFoldedChange]);
 
   const title = formatHighlightGroupTitle(group);
   const resolvedCount = useMemo(() => {
@@ -111,7 +124,7 @@ function HighlightsSection({
     const subline = formatHighlightReason(it, nowMs);
     return (
       <SessionRow
-        key={itemKey(it)}
+        key={k}
         s={s}
         k={k}
         reg={reg}
@@ -162,7 +175,7 @@ function HighlightsSection({
           <div data-highlights-expand>
             <ShowMoreRow
               label={expandedAll ? t("agents-highlights.show_less") : t("agents-highlights.show_more", { count: hiddenCount })}
-              onClick={() => setExpandedAll((v) => !v)}
+              onClick={() => onToggleExpanded(group.id)}
             />
           </div>
         )}
@@ -206,6 +219,7 @@ export function HighlightsList({
   const timerRef = useRef<number | null>(null);
   const nowMs = useNow(60_000, Boolean(data?.groups.length));
 
+  const selection = useAgentSelection();
   const [rowMenu, setRowMenu] = useState<{ s: Session; anchor: HTMLElement; at?: MenuAt; readSource?: () => Session | undefined } | null>(null);
   const [renaming, setRenaming] = useState<Session | null>(null);
   const [deleting, setDeleting] = useState<Session | null>(null);
@@ -280,7 +294,15 @@ export function HighlightsList({
     };
   }, [load]);
 
-  const rawGroups = data?.groups ?? [];
+  const botHomeKeys = useSidebarBotHomes(true);
+  const rawGroups = useMemo(() => {
+    const groups = data?.groups ?? [];
+    if (!botHomeKeys.size || !groups.length) return groups;
+    return groups.flatMap((g) => {
+      const items = g.items.filter((it) => !isOmittedBotHome(resolveHighlightSession(it, liveByMachine, summaries), botHomeKeys));
+      return items.length ? [{ ...g, items }] : [];
+    });
+  }, [data?.groups, botHomeKeys, liveByMachine, summaries]);
   const stabilizedGroups = useMemo(() => {
     if (engaged && lockedRef.current.length > 0) {
       return lockHighlightGroupsOrder(lockedRef.current, rawGroups);
@@ -293,6 +315,34 @@ export function HighlightsList({
     () => filterHighlightGroups(stabilizedGroups, query, liveByMachine, summaries),
     [stabilizedGroups, query, liveByMachine, summaries],
   );
+
+  const [expandedGroups, setExpandedGroups] = useState<Readonly<Record<string, boolean>>>({});
+  const [foldedGroups, setFoldedGroups] = useState<Readonly<Record<string, boolean>>>({});
+  const toggleGroupExpanded = useCallback((id: string) => {
+    setExpandedGroups((prev) => ({ ...prev, [id]: !prev[id] }));
+  }, []);
+  const reportGroupFolded = useCallback((id: string, isFolded: boolean) => {
+    setFoldedGroups((prev) => (prev[id] === isFolded ? prev : { ...prev, [id]: isFolded }));
+  }, []);
+
+  const selectionActive = Boolean(selection?.active);
+  const setVisibleSelectionSessions = selection?.setVisibleSessions;
+  const visibleSelectionSessions = useMemo(
+    (): readonly Session[] | null =>
+      selectionActive
+        ? visibleHighlightSessions(filteredGroups, foldedGroups, expandedGroups, liveByMachine, summaries)
+        : null,
+    [selectionActive, filteredGroups, foldedGroups, expandedGroups, liveByMachine, summaries],
+  );
+
+  useLayoutEffect(() => {
+    if (!setVisibleSelectionSessions) return;
+    setVisibleSelectionSessions(visibleSelectionSessions);
+  }, [setVisibleSelectionSessions, visibleSelectionSessions]);
+
+  useEffect(() => () => {
+    setVisibleSelectionSessions?.(null);
+  }, [setVisibleSelectionSessions]);
 
   const hasQuery = query.trim().length > 0;
   const offlineOrError = hubUnreachable || Boolean(error);
@@ -348,6 +398,9 @@ export function HighlightsList({
           key={g.id}
           group={g}
           first={i === 0}
+          expandedAll={Boolean(expandedGroups[g.id])}
+          onToggleExpanded={toggleGroupExpanded}
+          onFoldedChange={reportGroupFolded}
           machines={machines}
           liveByMachine={liveByMachine}
           summaries={summaries}
@@ -371,6 +424,7 @@ export function HighlightsList({
           onDelete={setDeleting}
           onLinkTodo={setLinkTarget}
           onMoveToDirection={setMoveTarget}
+          onSelectRow={selection?.enter}
         />
       )}
       {renaming && <RenameDialog open session={renaming} onClose={() => setRenaming(null)} />}

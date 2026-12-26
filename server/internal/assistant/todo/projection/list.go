@@ -15,6 +15,16 @@ import (
 // routeLinkedInteractions gives one to-do the existing card: the session's tied to-do when it lists it, else the first
 // that lists its worker. A released worker is listed only for its linked park. Non-owners keep their park, not a second ask.
 func routeLinkedInteractions(list []Facts) {
+	hasPark := false
+	for i := range list {
+		if parkEvidenceInteractionID(&list[i]) != "" {
+			hasPark = true
+			break
+		}
+	}
+	if !hasPark {
+		return
+	}
 	type sessionKey struct{ machine, session string }
 	listing := map[sessionKey][]string{}
 	for _, f := range list {
@@ -121,7 +131,6 @@ type RowVisitor func(int, assistantwire.TodoSummary, *assistantwire.TodoWait, st
 // own placement for Core Tasks. Both use the same related execution evidence.
 func VisitReadRows(list []Facts, now time.Time, ranked bool, visit, visitOwn RowVisitor) {
 	related := relateAt(list, now)
-	routeLinkedInteractions(related)
 	placed := make([]placement, len(related))
 	for i := range related {
 		placed[i] = place(&related[i], now)

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
+	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/assistant/parkwatch"
 	"github.com/nwverse/persona/server/internal/assistant/routinecheck"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
@@ -51,9 +52,9 @@ type parkWatchAsk struct {
 	recheckOnApproval    bool
 }
 
-// parkWatchAutoApproveOn is assistant.park_watch_auto_approve: off unless explicitly true.
+// parkWatchAutoApproveOn is assistant.park_watch_auto_approve: governed by the unified permission tier when set.
 func parkWatchAutoApproveOn(v Settings) bool {
-	return v.ParkWatchAutoApprove != nil && *v.ParkWatchAutoApprove
+	return dispatchcap.EffectiveParkWatchAutoApprove(v.PermissionTier, v.ParkWatchAutoApprove)
 }
 
 // parkWatchAutoApproveKey is the settings catalog key used by the log messages below.
@@ -151,7 +152,7 @@ func (s *Service) approveParkWatch(ctx context.Context, ask parkWatchAsk, w *par
 		ix.Summary = s.parkWatchSummary(ctx, ask, w, scope)
 	case !ask.Agent:
 		// No reviewer exists apart from the conversation that asked: the owner decides, as before reviewers.
-		input.WhyOwner = whyPriority
+		input.WhyOwner, input.TodoID = whyPriority, wireids.TodoID(ask.Todo.ID)
 		ix.MachineID, ix.SessionID, ix.DecisionClass = ask.Machine, ask.Session, proto.DecisionDirection
 		ix.Summary = s.parkWatchSummary(ctx, ask, w, "")
 	default:
@@ -419,13 +420,7 @@ func (s *Service) startParkWatchSweep(ctx context.Context, now time.Time) {
 	})
 }
 
-// agentParkWatchRequest admits a monitor only for the reporting agent's own task.
-type agentParkWatchRequest struct {
-	Condition parkWatch `json:"condition"`
-	Until     string    `json:"until"`
-	Wake      string    `json:"wake"`
-	Target    string    `json:"target"`
-}
+type agentParkWatchRequest = assistantwire.AgentWatchRequest
 
 func (s *Service) parkAgentWatch(ctx context.Context, t Todo, machine, session string, input agentParkWatchRequest, reason string, now time.Time) (string, error) {
 	if t.DoneAt != nil || t.Supervision == nil || taskapp.OwnerDecisionHeld(t.Supervision.state(t)) {

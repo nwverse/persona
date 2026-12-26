@@ -209,6 +209,7 @@ func MorePermissions(cur *Extension, m *Manifest) bool {
 		len(NewTools(was, m)) > 0 || len(newSecrets(was, m)) > 0 ||
 		slices.ContainsFunc(m.Topics(), func(t string) bool { return !slices.Contains(was.Topics(), t) }) ||
 		slices.ContainsFunc(m.Surfaces(), func(t string) bool { return !slices.Contains(was.Surfaces(), t) }) ||
+		len(quickActionNames(m, was)) > 0 ||
 		len(newChannels(was, m)) > 0 || len(newSendsAsUser(was, m)) > 0 || len(newOutboundSenders(was, m)) > 0 || len(newRepositoryHosts(was, m)) > 0 ||
 		len(newDeploymentVerifierScopes(was, m)) > 0 ||
 		len(newLarkTokenKinds(was, m)) > 0 ||
@@ -557,7 +558,11 @@ func (r *Registry) conflictsCandidates(m *Manifest, candidates []*Manifest) erro
 	for point, ids := range m.Contributions() {
 		for _, id := range ids {
 			if who, ok := r.reserved[point][id]; ok {
-				errs = append(errs, fmt.Errorf("%s 里的 %q 已经是 %s 的", point, id, who))
+				// The host-managed implementation owner may carry the declaration for
+				// older managers; extmgr deduplicates it against the host offer.
+				if point != "mcp_tools" || !r.hostManagedTool(m.ID, id) {
+					errs = append(errs, fmt.Errorf("%s 里的 %q 已经是 %s 的", point, id, who))
+				}
 			}
 			// UI routes, contribution switches and page state already name the owning extension.
 			// Only IDs inside that manifest must be unique (checked by Manifest.Validate).

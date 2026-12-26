@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant"
+	"github.com/nwverse/persona/server/internal/assistant/meetingbook"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -19,7 +20,6 @@ import (
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/moduleswitch"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/recordinghost"
 )
 
 type pluginTestHub struct {
@@ -87,14 +87,18 @@ func newPluginLifecycleStore() *pluginLifecycleStore {
 }
 
 func TestMeetingAndHealthPluginsDefaultOffUpgradeAndLifecycle(t *testing.T) {
-	if !recordinghost.InBuild(moduleswitch.Set{}) || !healthhost.InBuild(moduleswitch.Set{}) {
+	if !meetingbook.RecordingInBuild(moduleswitch.Set{}) || !healthhost.InBuild(moduleswitch.Set{}) {
 		t.Skip("recording and health modules must both be compiled in")
 	}
 	ctx := t.Context()
 	now := time.Now().Truncate(time.Second)
 	st := newPluginLifecycleStore()
 
-	// Seed pre-upgrade state: pending health_tell, due health scheduled task, explicit unrelated disabled choice.
+	// Seed retained Health data, a due health scheduled task, and an unrelated disabled choice without
+	// prior-manager lifecycle markers (migrations.builtin_prior_manager / extension_sandbox.seeded).
+	// This exercises the disabled/unenabled boundary where retained Health data stays read-only and
+	// scheduled tasks pause without deletion; pre-opt-in upgrade preservation with prior-manager markers
+	// is covered in TestOptInUpgradePreservesRecordingAndHealthLifecycle.
 	if _, _, err := st.InsertHealthTell(ctx, db.HealthTell{
 		ID: "tell_legacy_001", ClientID: "legacy-tell-client-1", Text: "drank 500ml water", Source: "shortcut",
 	}); err != nil {
@@ -148,12 +152,13 @@ func TestMeetingAndHealthPluginsDefaultOffUpgradeAndLifecycle(t *testing.T) {
 		return v
 	}
 
-	// 1. Fresh install & upgrade without explicit selection stay OFF even with legacy data.
+	// 1. Fresh install & stores without prior-manager markers (or with modules not enabled) keep
+	// recording and health OFF while leaving retained Health data intact and read-only.
 	freshOff := assistant.ReadModuleSwitch(ctx, &platformtest.MemStore{}, t.Logf)
-	if !slices.Contains(freshOff, recordinghost.ModuleID) || !slices.Contains(freshOff, healthhost.ModuleID) {
+	if !slices.Contains(freshOff, "recording") || !slices.Contains(freshOff, healthhost.ModuleID) {
 		t.Fatalf("fresh install ReadModuleSwitch = %v, want recording and health off", freshOff)
 	}
-	if !slices.Contains(modapi.OptInModules(), recordinghost.ModuleID) || !slices.Contains(modapi.OptInModules(), healthhost.ModuleID) {
+	if !slices.Contains(modapi.OptInModules(), "recording") || !slices.Contains(modapi.OptInModules(), healthhost.ModuleID) {
 		t.Fatalf("OptInModules = %v, want recording and health", modapi.OptInModules())
 	}
 
@@ -163,7 +168,7 @@ func TestMeetingAndHealthPluginsDefaultOffUpgradeAndLifecycle(t *testing.T) {
 		t.Fatalf("opt_in = %v", view.OptIn)
 	}
 	if slices.Contains(view.Loaded, "recording") || slices.Contains(view.Loaded, "health") || view.RestartRequired {
-		t.Fatalf("clean upgrade startup view = %+v", view)
+		t.Fatalf("unenabled startup view = %+v", view)
 	}
 	for _, tc := range []struct{ method, path, body string }{
 		{http.MethodGet, "/api/v1/recordings", ""},

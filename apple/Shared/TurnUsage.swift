@@ -343,6 +343,8 @@ private struct Seg {
     var items: [Item] = []
     var entries: [TokenUsage] = []
     var answerID: String?
+    var answerSeq: Int?
+    var answerIsText = false
     var cut = false
     var first = false
     func usage() -> TurnUsage? { entries.isEmpty ? nil : TurnUsage(entries: entries, first: first) }
@@ -405,9 +407,19 @@ private func split(_ items: [Item]) -> [Seg] {
         out[k].items.append(it)
         let own = itemUsage(it, reports: false)
         if !own.isEmpty { out[k].entries.append(contentsOf: own) }
-        // A whitespace-only reply is not the answer (the web's `text?.trim()`).
-        if it.role == "assistant", it.kind == .text, let text = it.text,
-           !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { out[k].answerID = it.id }
+        // A whitespace-only text reply is not the answer (the web's `text?.trim()`); an HTML page is (#41874).
+        // When a reply has both words and companion pages at the same seq, keep `answerID` on the words.
+        if it.hasAnswerContent {
+            if it.kind == .text {
+                out[k].answerID = it.id
+                out[k].answerSeq = it.seq
+                out[k].answerIsText = true
+            } else if !(out[k].answerIsText && out[k].answerSeq == it.seq) {
+                out[k].answerID = it.id
+                out[k].answerSeq = it.seq
+                out[k].answerIsText = false
+            }
+        }
     }
     for i in out.indices {
         let at = out[i].items.filter { !isTurnInterrupt($0) }.map(\.seq).max() ?? Int.min
@@ -522,9 +534,14 @@ private func isWake(_ it: Item) -> Bool {
     it.wake == true && (it.kind == .notice || (it.kind == .toolResult && it.task?.kind == "agent"))
 }
 
-/// The transcript's "Interrupted" notice. Its tokens belong to the exchange it stopped.
+/// The transcript's "Interrupted" notice, in English or the CJK forms the hub writes in zh-Hans and ja. Its tokens
+/// belong to the exchange it stopped.
 nonisolated func isTurnInterrupt(_ it: Item) -> Bool {
-    it.kind == .notice && it.task == nil && (it.text ?? "").contains("中断") // i18n-ignore: the transcript's interrupt notice
+    guard it.kind == .notice, it.task == nil, let text = it.text else { return false }
+    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    // U+4E2D U+65AD is the CJK interrupt word the hub sends in zh-Hans and ja; written as escapes so this source stays
+    // ASCII-only.
+    return trimmed == "Interrupted" || trimmed.contains("\u{4E2D}\u{65AD}") // i18n-ignore: transcript interrupt notices
 }
 
 private func viewFeedbackOnly(_ it: Item) -> Bool {

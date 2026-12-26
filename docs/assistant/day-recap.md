@@ -452,11 +452,19 @@ The minutes' routes serve a day recording too, so no route is added for them:
 
 ## How the hub writes the recap
 
-The recap's writer is the recording module's (`server/internal/modules/recording/writers`: `day_recap_write.go` the
-round, the notes and the push, `day_recap.go` what an upload and a confirmation do to a recap). It reaches the
-knowledge base only through the storage port (`recordingwire.Core`); reading a recap that exists (`ReadDayRecap`, the
-detail, the evening briefing) is the knowledge base's own and works without the module
-(`docs/architecture/core-and-modules.md` "Recording").
+The recap's writer lives in the recording extension (`extensions/recording/internal/recording/summarywriter` and
+`server/extensions/recording/summarywriter`: `day_recap.go` the round, the recap and the push, `day_due.go` when it is
+due, `day_notes.go` the notes, `day_repair.go` what an upload does to a recap), reading and writing through the `kbdoc`
+host seam (`recap_notes.json`, `recap.json`, and companion `recap.md`). Reading a recap that exists (`ReadDayRecap`,
+the detail, the evening briefing) is the knowledge base's own and works without the extension
+(`docs/architecture/core-and-modules.md` "Recording"). With a host that keeps no `recap_notes.json`, the notes last as
+long as the extension's process. `server/internal/modules/all/recording_parts_test.go` verifies that no answer is paid
+for twice across restarts and write failures. Note:
+
+- It does not name speakers, reads no notes made with them, and has no known meetings to give the model.
+- After a call that failed on the way it waits 2, 4, 8 minutes and so on up to 6 hours, and goes on with the other
+  recordings.
+- It has no limit for all the calls of one recap together.
 
 ### Reading as it arrives
 
@@ -625,8 +633,15 @@ The hub stores missing samples only, in any order, and returns the current union
 half-open intervals as `held` in seconds. Keep the same origin for retries. The meeting
 socket and the meeting gap uploader do not stage day audio.
 
-The first accepted upload starts one 36-hour window per recording. Further uploads never
-extend it. A consumer reads through `kb.read_recording_audio` and, after consuming all
+The first accepted upload starts one staging window per recording. It lasts 36 hours by default. Set
+`PERSONA_DAY_AUDIO_TTL` on the assistant manager to a Go duration such as `72h` and restart the manager to choose
+another length. Values from 1h through 168h are accepted; a shorter or longer syntactically valid duration is clamped
+to that range, and an unset, empty or invalid value uses the 36-hour default. Further uploads never extend the window.
+A successful upload returns the current `held` spans and `audio_until`, the window's UTC deadline in RFC3339Nano
+format; later uploads return the same deadline and older clients can ignore the added field. Each upload outcome logs
+only the recording-ID prefix, `from_sample`, body size, held-span count, HTTP status, stable error code and
+`audio_until`; audio bytes, transcript text, filesystem paths and raw error text are not logged. A consumer reads
+through `kb.read_recording_audio` and, after consuming all
 intervals, closes the recording's audio with `kb.ack_recording_audio` and the last complete
 `held` list. A changed list requires a fresh read. Acknowledgement deletes all PCM and its
 index immediately. At expiry reads stop and the next writable retention pass removes the

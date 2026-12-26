@@ -1,14 +1,14 @@
 # Engines: herdr, Herdr App, Orca, Tern, Rex, Paseo, Cindy, T3 Code
 
-**One engine per computer**: Persona sees and drives Claude Code / Codex through an engine. Each computer selects one; Agents shows live sessions only from it.
-Sessions elsewhere (other engines, ordinary terminals) appear only as "Not running" history. Default herdr preserves existing machines without an explicit choice.
-
-Exception: **"herdr + Herdr App (side by side)"**. Choose this when both classic herdr and Herdr App operate on one computer (typically local terminal herdr,
-plus Herdr App on another computer opening terminals through remote). Sessions merge; boundaries are in "Side by side" below.
+An engine hosts Agent sessions on a computer. You can enable several engines side by side, choose just one, or leave them all off.
+When several are enabled, **Agents** combines their sessions. The default engine handles new sessions unless you choose another.
+For example, **herdr + Herdr App (side by side)** enables both classic herdr and Herdr App, with classic herdr as the default.
 
 On computers with **botmux**, its sessions appear alongside the selected engine ("botmux" below). It is not an engine option and needs no selection.
 
-**Paseo**, **Cindy** and **T3 Code** are terminal-free: they run Agents through provider SDKs and runtimes, with node connected through a bridge; see `docs/integrations/paseo.md`, `server/internal/node/cindybridge.go` and "T3 Code" below.
+**Paseo**, **Cindy** and **T3 Code** run Agents without a terminal. The node connects to each through a bridge.
+Cindy's profile database fallback is read-only. Sending a message or interrupting a session requires the Cindy host API.
+See [Paseo](paseo.md), the [Cindy bridge](../../server/internal/node/agentexec/cindy/cindybridge.go) and [T3 Code](#t3-code).
 
 ## Host sets (#2576)
 
@@ -489,7 +489,7 @@ required evidence still opens the tab and leaves it open. Git worktrees, branche
   or process state cannot be verified, the terminal stays open. Older Orca runtimes without `terminal.inspectProcess` (#17039)
   cannot distinguish a shell from another program for this cleanup, so even an identified terminal is kept.
 - **Who closes a terminal**: the user (**Close** on a session, **Archive and close**, force archive of an Agent blocked on a confirmation, closing a pane or tab from the terminal list), the grace period above for a finished Agent's terminal, and a finished review's reviewer, an internal helper, which closes with its worktree copy.
-- **Checks**: `server/internal/archguard/terminal_guard_test.go` pins the manager functions that ask a node to close something, `server/internal/node/terminal_guard_test.go` the node functions that close a pane or tab; `TestHerdrStopKeepsTheTerminal`, `TestOrcaRetireKeepsTheTerminal` and `TestStartStartsHerdrFirst` cover the behavior; `TestOrcaGraceCloseOnlyAnIdleShell`, `TestOrcaFinishedTerminalsByHand`, `TestOrcaResumeInTheKeptShell` and `TestOrcaAdoptedRunIsGuarded` (`server/internal/node/hostorca_foreground_test.go`, `server/internal/node/agentexec/termhost/orcahost/foreground_test.go`) cover Orca's.
+- **Checks**: `server/internal/archguard/terminal_guard_test.go` pins the manager functions that ask a node to close something, `server/internal/node/agentexec/termhost/terminal_guard_test.go` the node functions that close a pane or tab; `TestHerdrStopKeepsTheTerminal`, `TestOrcaRetireKeepsTheTerminal` and `TestStartStartsHerdrFirst` cover the behavior; `TestOrcaGraceCloseOnlyAnIdleShell`, `TestOrcaFinishedTerminalsByHand`, `TestOrcaResumeInTheKeptShell` and `TestOrcaAdoptedRunIsGuarded` (`server/internal/node/hostorca_foreground_test.go`, `server/internal/node/agentexec/termhost/orcahost/foreground_test.go`) cover Orca's.
 
 ## Optional terminal drivers
 

@@ -2,12 +2,13 @@ package node
 
 import (
 	"net"
+	"slices"
 
 	"github.com/nwverse/persona/server/internal/node/localext"
 )
 
 // putMCPCallerCwd attests only the launch directory of a process this node owns.
-// A session name, unverified runtime row, hook cwd or tool argument cannot supply it.
+// A session name, runtime row, hook cwd or tool argument cannot supply it.
 func (n *Node) putMCPCallerCwd(c net.Conn, params map[string]any, session string) {
 	if cwd := n.mcpCallerCwd(c, session); cwd != "" {
 		params["caller_cwd"] = cwd
@@ -54,7 +55,7 @@ func (n *Node) mcpCallerCwdIn(pids []int, session string) string {
 		}
 	})
 	for _, w := range n.runtimes.allAssistantWorkers() {
-		lineageOK := runtimeWorkerLineageValid(w, parentPID)
+		lineageOK := slices.Contains(pids, w.pid) && runtimeWorkerLineageValid(w, parentPID)
 		bound := !w.closed && !w.revoked && lineageOK && n.runtimeWorkerBoundToSession(w.host, w.session)
 		roots.AddRuntimeWorker(w.pid, w.session, lineageOK, bound, func() string { return n.recordedRuntimeSessionCwd(w.session) })
 	}

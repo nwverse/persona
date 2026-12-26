@@ -114,6 +114,8 @@ B-L06 owns frame intake in `feishubot/conn.go`. The existing `botEventFrom` disp
 | B-L08 | extmgr/bots_chat.go | botEventFrom/botcard.EventMeetingInvited, botEventFrom/botcard.EventMeetingEnded | `vc.bot.meeting_invited_v1` and `vc.bot.meeting_ended_v1` require source checks and event deduplication across invite, meeting ID assignment and recovery. |
 | B-L07 | card_actions.go | botCardAction/ix, botCardAction/rd, botCardAction/accept, botCardAction/batch_decide, botCardAction/second_opinion, botCardAction/later_done, botCardAction/nop | Resolve once or honor the legacy no-op. Keep held group answers private until approved. |
 | B-L12a | card_actions.go | botCardAction/switch, botCardAction/start_form, botCardAction/start, botCardAction/stop, botCardAction/pvact | Check the active target and turn. Refuse stale stop buttons. A persona-view reply button delivers its bounded reply as the owner's message to the card's bound conversation. |
+| B-L12a | card_actions.go | botCardAction/refusal | Act only while the conversation is still stopped on a safeguards refusal. Switch the model, then send the owner's refused message again at most once per card. |
+| B-L12a | models.go | refusalChat.Claim, refusalChat.Seen, refusalChat.Read, refusalChat.Resend | The chat's side of a refusal press (botcard/refusal.go): the durable message record, the owner's message read again and sent again, without the command before its words. |
 | B-L11 | card_actions.go | botCardAction/nav, botCardAction/ib | Workbench navigation and Inbox actions consume the current projection. |
 
 B-L06 separately owns `event.lark.messages`. B-L03 commits the outbox before publication. Send only
@@ -258,7 +260,7 @@ the node's confirmation path for suspected outbound writes.
 | B-L06 | feishubot/api.go | NewHTTPStatusError, HTTPStatusError.Error, HTTPStatusError.Unwrap, HTTPStatusError.HTTPStatus, NewMissingRealtimeEndpointError, MissingRealtimeEndpointError.Error, MissingRealtimeEndpointError.ResponseKeys | Keep HTTP failures distinct from missing meeting endpoints. |
 | B-L06 | feishubot/api.go | Client.BotInfo, Client.Send, Client.SendUser, Client.Reply, Client.React, Client.Unreact | Use the active client for bot identity, sends, replies and reactions. |
 | B-L06 | feishubot/api.go | Client.ChatKind, Client.InChat | Check the destination type and the bot's membership with the active app. |
-| B-L06 | feishubot/api.go | Client.Pin, Client.Unpin, Client.Pins, Client.Recall, Client.UpdateCard, Client.Message, Client.UserName, Client.Resource | Maintain pins, read resources and update or recall the identified message. |
+| B-L06 | feishubot/api.go | Client.Pin, Client.Unpin, Client.Pins, Client.Recall, Client.UpdateCard, Client.Message, Client.MessageCardContent, Client.UserName, Client.Resource | Maintain pins, read resources and update or recall the identified message. |
 | B-L08 | feishubot/api.go | Client.BotJoin, Client.BotLeave, Client.BotEvents, Client.MeetingGet, Client.RealtimeEndpoint, Client.RealtimeEndpointAsUser | Use the reserved meeting session and its chosen audio identity. |
 | B-L06 | feishubot/api.go | flexInt64.UnmarshalJSON, flexString.UnmarshalJSON, flexID.UnmarshalJSON | Decode compatible event fields. |
 | B-L06 | feishubot/document_comment.go | Client.ReadDocumentComment, Client.ReplyDocumentComment | Read and reply to the targeted document comment through the bot client. |

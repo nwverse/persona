@@ -23,7 +23,7 @@ import {
   legacyPathForTaskPath,
   mayRetryLegacyPrefix,
   PERSONAL_ITEMS_PREFIX,
-  readAllCursorPages,
+  readCompleteCursorPages,
   taskRowToWide,
   type RouteAbsenceEvidence
 } from './TaskRouteCompat';
@@ -43,7 +43,12 @@ function personalItemRowWide(item: Record<string, Object>, manager: string): Rec
   }
   if (!Wire.text(out, 'manager')) out['manager'] = manager;
   if (!Wire.text(out, 'item_type')) out['item_type'] = 'personal';
-  if (!Wire.text(out, 'status')) out['status'] = Wire.bool(out, 'done_at') ? 'done' : 'open';
+  let status = Wire.text(out, 'status').trim().toLowerCase();
+  if (status !== 'done' && status !== 'cancelled' && status !== 'archived') {
+    if (Wire.text(out, 'done_at').trim() || Wire.bool(out, 'done_at')) status = 'done';
+    else if (Date.parse(Wire.text(out, 'someday_until')) > Date.now()) status = 'someday';
+  }
+  out['status'] = status || 'open';
   return out;
 }
 
@@ -237,7 +242,9 @@ export class HubRepository {
       p === '/api/v1/todos' || p.startsWith('/api/v1/todos/') || p.startsWith('/api/v1/todos?') ||
       p === '/api/v1/modules/personal-todos/items' || p.startsWith('/api/v1/modules/personal-todos/items/') ||
       p.startsWith('/api/v1/modules/personal-todos/items?');
-    const isDedupeGet = verb === 'GET' && isTaskFamily(path);
+    const isInboxFamily = (p: string): boolean =>
+      p === '/api/v1/inbox' || p.startsWith('/api/v1/inbox/') || p.startsWith('/api/v1/inbox?');
+    const isDedupeGet = verb === 'GET' && (isTaskFamily(path) || path === '/api/v1/inbox' || path.startsWith('/api/v1/inbox?'));
     const dedupeKey = isDedupeGet ? (verb + '\n' + path + '\n' + getHeadersSignature(headers)) : '';
     if (dedupeKey) {
       const existing = this.inFlightGets.get(dedupeKey);
@@ -246,24 +253,31 @@ export class HubRepository {
     const exec = async (): Promise<string> => {
       let responseText: string;
       try {
-        responseText = await this.transport.request(path, method, payload, op, messageRequestBytes, timeout, headers);
-      } catch (error) {
-        const evidence = error instanceof HttpFailure ? error as Object as RouteAbsenceEvidence : undefined;
-        const legacyPath = legacyPathForTaskPath(path, method);
-        if (!evidence || !legacyPath || !mayRetryLegacyPrefix(method, evidence)) {
-          if (error instanceof Error) {
-            throw error;
+        try {
+          responseText = await this.transport.request(path, method, payload, op, messageRequestBytes, timeout, headers);
+        } catch (error) {
+          const evidence = error instanceof HttpFailure ? error as Object as RouteAbsenceEvidence : undefined;
+          const legacyPath = legacyPathForTaskPath(path, method);
+          if (!evidence || !legacyPath || !mayRetryLegacyPrefix(method, evidence)) {
+            if (error instanceof Error) {
+              throw error;
+            }
+            throw HttpFailure.requestFailed(String(error));
           }
-          throw HttpFailure.requestFailed(String(error));
+          responseText = await this.transport.request(legacyPath, method, payload, op, messageRequestBytes, timeout, headers);
         }
-        responseText = await this.transport.request(legacyPath, method, payload, op, messageRequestBytes, timeout, headers);
+        return responseText;
+      } finally {
+        if (verb !== 'GET' && verb !== 'HEAD') {
+          if (isTaskFamily(path)) {
+            this.invalidateInFlightGets('/api/v1/tasks');
+            this.invalidateInFlightGets('/api/v1/todos');
+            this.invalidateInFlightGets('/api/v1/modules/personal-todos/items');
+          } else if (isInboxFamily(path)) {
+            this.invalidateInFlightGets('/api/v1/inbox');
+          }
+        }
       }
-      if (verb !== 'GET' && verb !== 'HEAD' && isTaskFamily(path)) {
-        this.invalidateInFlightGets('/api/v1/tasks');
-        this.invalidateInFlightGets('/api/v1/todos');
-        this.invalidateInFlightGets('/api/v1/modules/personal-todos/items');
-      }
-      return responseText;
     };
     if (!dedupeKey) return exec();
     const entry: InFlightGetEntry = { path, promise: exec() };
@@ -502,7 +516,7 @@ export class HubRepository {
    * list; a Core failure still throws so callers keep their error path.
    */
   async todos(): Promise<ResourceRow[]> {
-    const tasksRead = await readAllCursorPages('/api/v1/tasks', (path: string): Promise<Record<string, Object>> =>
+    const tasksRead = await readCompleteCursorPages('/api/v1/tasks', (path: string): Promise<Record<string, Object>> =>
       this.call(path));
     const coreEnvelopeIsTasks = tasksRead.pages.length > 0 && Wire.has(tasksRead.pages[0], 'tasks');
     const coreRows = tasksRead.rows.map((row: Record<string, Object>): Record<string, Object> =>
@@ -524,7 +538,7 @@ export class HubRepository {
     for (const row of coreRows) putIfAbsent(row, false);
     if (this.personalModuleProbe?.() === true) {
       try {
-        const personalRead = await readAllCursorPages(PERSONAL_ITEMS_PREFIX, (path: string): Promise<Record<string, Object>> =>
+        const personalRead = await readCompleteCursorPages(PERSONAL_ITEMS_PREFIX, (path: string): Promise<Record<string, Object>> =>
           this.call(path));
         const firstPersonal = personalRead.pages[0];
         if (firstPersonal && Wire.has(firstPersonal, 'items')) {

@@ -21,6 +21,29 @@ struct MessageBarInfo {
     var delete: MessageBarDelete? = nil
     var starItem: Item? = nil
     var showsShortcuts = true
+    /// `text` is only the start of the message: how the rest is read (`MessageMenu.withWhole`). nil: it is all here.
+    var rest: MessageRest? = nil
+
+    /// With all of its words, once read.
+    func whole(_ raw: String) -> Self {
+        var bar = self
+        if let rest { bar.text = rest.words(raw) }
+        bar.rest = nil
+        return bar
+    }
+}
+
+/// The rest of a message the hub cut for the page (`Item.fullSize`).
+struct MessageRest {
+    /// The whole text, as the transcript has it.
+    var read: () async throws -> String
+    /// The words its actions take from that text.
+    var words: (String) -> String
+
+    /// Why it could not be read, always in words: no network says so too (`Error.shown` is nil then).
+    static func failure(_ error: Error) -> String {
+        error.isOffline ? String(localized: "Can't reach the hub") : error.shown ?? error.localizedDescription
+    }
 }
 
 /// The bar's last item on a message that is only on this phone (`PendingMessage.onlyHere`, #4626), in the danger color:
@@ -49,7 +72,16 @@ extension EnvironmentValues {
 /// the next line, and every line after it wrapped differently), and in the environment it was drawn in (`environment`:
 /// the chat sets the conversation's layout, the file scope its path links need and MarkdownUI's soft breaks around its rows).
 struct MessageLift {
+    /// The rest of a message the page cut (`MessageBarInfo.rest`), while it is lifted.
+    enum Reading: Equatable {
+        case reading, failed(String), read(String)
+        /// What the bar says over its actions.
+        var shows: Bool { if case .read = self { false } else { true } }
+    }
+
+    let id = UUID()
     var bar: MessageBarInfo
+    var reading: Reading? = nil
     var frame: CGRect
     var press: CGPoint
     var preview: AnyView
@@ -211,6 +243,8 @@ struct Offers: Layout {
 extension EnvironmentValues {
     /// Inside a lifted copy (`MessageLiftLayer`), for its whole life, selecting or not.
     @Entry var liftCopy = false
+    /// The whole text of a lifted message the page cut, once read (`MessageLift.reading`).
+    @Entry var liftWhole: String? = nil
 }
 
 extension View {
@@ -838,13 +872,15 @@ private struct LiftedMessage: View {
             min(max(actions.count, 1), max(1, Int(bounds.width / Theme.Size.tapTarget)))
         } else {
             MessageActionBar.count(id: lift.bar.id, isUser: lift.bar.isUser, menu: menu, pending: lift.bar.pending,
-                                   deletes: lift.bar.delete != nil) + (translate == nil ? 0 : 1)
+                                   deletes: lift.bar.delete != nil, item: lift.bar.starItem) + (translate == nil ? 0 : 1)
         }
         // Select Messages and Star use a full row even when the owner hides the icons above them.
         let minimumColumns = selects || menuStar != nil ? 3 : 1
         let barWidth = min(MessageActionBar.width(count: max(columns, minimumColumns)), bounds.width - 2 * Theme.Space.s)
         let rows = (actions.count + columns - 1) / columns
-        let bar = CGSize(width: barWidth, height: MessageActionBar.height(selects: selects, stars: menuStar != nil, rows: rows))
+        // Read from the menu: it changes while the lifted message stays as it is.
+        let reading = menu.lift?.reading?.shows == true ? menu.lift?.reading : nil
+        let bar = CGSize(width: barWidth, height: MessageActionBar.height(selects: selects, stars: menuStar != nil, reading: reading != nil, rows: rows))
         let p = LiftLayout.place(message: message, press: lift.press.y + pad.top + above, bar: bar, bounds: bounds,
                                  margin: Theme.Space.s, gap: Theme.Space.s, trailing: lift.bar.isUser,
                                  part: lift.part != nil ? above : nil, pressInSight: Theme.Size.tapTarget)
@@ -857,13 +893,13 @@ private struct LiftedMessage: View {
             }
             #endif
             backdrop
-            preview(p, whole: message.height, screen: bounds.height)
+            preview(p, height: message.height, screen: bounds.height)
                 .frame(width: p.preview.width, height: p.preview.height)
                 .position(x: p.preview.midX, y: p.preview.midY)
             // Out of the way of the edit menu while the words are selected.
             if !selecting, !actions.isEmpty || menuStar != nil || selects {
                 MessageActionBar(id: lift.bar.id, menu: menu, width: barWidth, columns: columns,
-                                 actions: actions, starredAction: menuStar, selects: selects)
+                                 actions: actions, starredAction: menuStar, selects: selects, reading: reading)
                     .position(x: p.bar.midX, y: p.bar.midY)
                     .transition(reduceMotion ? .opacity.animation(Theme.Motion.tabFade)
                                 : .scale(scale: 0.85, anchor: p.below ? .top : .bottom).combined(with: .opacity))
@@ -879,8 +915,11 @@ private struct LiftedMessage: View {
         LiftBackdrop(tap: { if selecting { menu.endSelection() } else { menu.close() } }, close: { menu.close() })
     }
 
-    @ViewBuilder private func preview(_ p: LiftLayout.Placement, whole: CGFloat, screen: CGFloat) -> some View {
-        let cut = p.preview.height < whole - 1
+    /// The whole text of a message the page cut, once read.
+    private var whole: String? { if case .read(let text) = lift.reading { text } else { nil } }
+
+    @ViewBuilder private func preview(_ p: LiftLayout.Placement, height full: CGFloat, screen: CGFloat) -> some View {
+        let cut = p.preview.height < full - 1
         let shape = RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous)
         ScrollView(.vertical) {
             Group {
@@ -890,6 +929,7 @@ private struct LiftedMessage: View {
                 .environment(\.liftSelect, menu.inPlace)
                 .environment(\.liftPartRoom, lift.part != nil ? LiftPartRoom(part: lift.frame.height, screen: screen) : nil)
                 .environment(\.liftCopy, true)
+                .environment(\.liftWhole, whole)
                 .environment(menu)
                 .environment(from: lift.environment) // outside those: they are this copy's own
                 .frame(width: lift.frame.width, alignment: .leading)
@@ -906,7 +946,7 @@ private struct LiftedMessage: View {
         .scrollIndicators(.hidden)
         // Opens at the part that was pressed (the same place on screen). A message drawn in parts opens at its pressed
         // part (`scroll`) and moves once that part is measured (`placing`).
-        .defaultScrollAnchor(lift.part != nil ? nil : UnitPoint(x: 0, y: cut ? p.offset / max(whole - p.preview.height, 1) : 0))
+        .defaultScrollAnchor(lift.part != nil ? nil : UnitPoint(x: 0, y: cut ? p.offset / max(full - p.preview.height, 1) : 0))
         .scrollPosition($scroll)
         .onScrollPhaseChange { _, phase in scrolled.idle = phase == .idle }
         .coordinateSpace(.named(LiftPressedPart.window))

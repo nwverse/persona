@@ -42,7 +42,14 @@ type residentDeletedResponse struct {
 }
 
 type residentNowResponse struct {
-	Now []struct{} `json:"now"`
+	Now []residentNowItem `json:"now"`
+}
+
+type residentNowItem struct {
+	ID        string    `json:"id"`
+	Name      string    `json:"name"`
+	Device    string    `json:"device"`
+	StartedAt time.Time `json:"started_at"`
 }
 
 type residentDayAudioUploadResponse struct {
@@ -213,7 +220,31 @@ func (c *Component) recordingList(w http.ResponseWriter, r *http.Request, engine
 			fn(w, r)
 			return
 		}
-		apierr.WriteJSON(w, residentNowResponse{Now: []struct{}{}})
+		if c.recordingNowConnections == nil {
+			apierr.WriteCode(w, http.StatusServiceUnavailable, "recording_active_unavailable",
+				i18n.Err("assistant-space_recordings.unavailable"))
+			return
+		}
+		open, err := c.recordingNowConnections(r.Context())
+		if err != nil {
+			apierr.WriteCode(w, http.StatusServiceUnavailable, "recording_active_unavailable",
+				i18n.Err("assistant-space_recordings.unavailable"))
+			return
+		}
+		rows, err := e.Store.RecordingMetasContext(r.Context())
+		if err != nil {
+			apierr.WriteCode(w, http.StatusServiceUnavailable, "recording_active_unavailable",
+				i18n.Err("assistant-space_recordings.unavailable"))
+			return
+		}
+		active := kb.RecordingNowRows(rows, open, time.Now())
+		out := residentNowResponse{Now: make([]residentNowItem, 0, len(active))}
+		for _, rec := range active {
+			out.Now = append(out.Now, residentNowItem{
+				ID: string(rec.ID), Name: rec.Name, Device: rec.Device, StartedAt: rec.StartedAt,
+			})
+		}
+		apierr.WriteJSON(w, out)
 		return
 	}
 	kept, deletedIDs := e.RecordingSyncStates()
@@ -293,10 +324,8 @@ func (c *Component) putDayAudioUpload(w http.ResponseWriter, r *http.Request, _ 
 	}
 	// The typed broadcast keeps the legacy event value for recording clients without adding another inline
 	// map event. Embedders without a broadcast port (unit fakes) simply skip the notification.
-	if publisher, ok := c.host.(interface {
-		BroadcastEvent(ctx context.Context, ev any)
-	}); ok {
-		publisher.BroadcastEvent(r.Context(), assistantwire.SettingsChangedEvent{Type: assistantwire.RecordingDayAudioChangedEventType})
+	if c.broadcastEvent != nil {
+		c.broadcastEvent(r.Context(), assistantwire.SettingsChangedEvent{Type: assistantwire.RecordingDayAudioChangedEventType})
 	}
 	apierr.WriteJSON(w, residentDayAudioUploadResponse{DayAudioUpload: enabled})
 }

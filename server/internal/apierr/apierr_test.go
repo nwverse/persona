@@ -75,6 +75,24 @@ func TestCallNotFoundIs404(t *testing.T) {
 	}
 }
 
+func TestCallSessionImageMissingItem(t *testing.T) {
+	for _, tc := range []struct {
+		code   string
+		status int
+	}{
+		{proto.CodeNotFound, http.StatusNotFound},
+		{"", http.StatusBadGateway},
+		{"deadline", http.StatusGatewayTimeout},
+	} {
+		rec := httptest.NewRecorder()
+		err := fmt.Errorf("session.image: %w", &rpc.Error{Code: tc.code, Message: "item 5#media0 not found"})
+		body := call(t, rec, rec, err)
+		if rec.Code != tc.status || tc.code == proto.CodeNotFound && (body["code"] != tc.code || body["retryable"] != false) {
+			t.Errorf("code %q: got %d %v, want %d", tc.code, rec.Code, body, tc.status)
+		}
+	}
+}
+
 // A session's history the node can't read says why (data.reason, #11388): reason stays in the body, error is the
 // sentence for it in the request's language and detail the node's words; with no language the node's words stay the
 // error. A not_found with no or an unknown reason (an older node, a runtime's own answer, a missing file) keeps the
@@ -142,6 +160,36 @@ func TestPlainStartRefusalLocalization(t *testing.T) {
 				t.Fatalf("%s %s HTTP refusal = %v, want %q", lang, code, body, want)
 			}
 		}
+	}
+}
+
+// A start refused for its Codex wrapper script names the script in the reader's language, in the HTTP answer and in a
+// session's start_error; the same codes without a reason keep the words they had.
+func TestCodexWrapperRefusalNamesTheScript(t *testing.T) {
+	const script = "~/.local/bin/codex:3"
+	for code, reasons := range reasonKeys {
+		for reason, key := range reasons {
+			if !strings.HasPrefix(reason, "wrapper_") {
+				continue
+			}
+			for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
+				want := i18n.T(lang, key, i18n.Args{"script": script})
+				if !strings.Contains(want, script) || strings.Contains(want, "{") {
+					t.Fatalf("%s %s: %q does not name the script", lang, key, want)
+				}
+				refusal := &rpc.Error{Code: code, Message: "node words", Data: json.RawMessage(`{"delivered":"none","reason":"` + reason + `","script":"` + script + `"}`)}
+				rec := httptest.NewRecorder()
+				if body := call(t, langWriter{rec, lang}, rec, refusal); body["error"] != want || body["detail"] != refusal.Message {
+					t.Fatalf("%s %s %s: %v, want %q", lang, code, reason, body, want)
+				}
+				if got := Sentence(lang, code, map[string]any{"reason": reason, "script": script}); got != want {
+					t.Fatalf("%s %s %s: start error %q, want %q", lang, code, reason, got, want)
+				}
+			}
+		}
+	}
+	if got := Sentence(i18n.En, "codex_launcher", nil); got != "" {
+		t.Fatalf("a launcher refusal without a reason became %q", got)
 	}
 }
 
@@ -1009,6 +1057,36 @@ func TestUnresolvedModelRefusalSpeaksTheClientsLanguage(t *testing.T) {
 	}
 }
 
+func TestCodexDefaultModelUnavailableSpeaksTheClientsLanguage(t *testing.T) {
+	data := json.RawMessage(`{"delivered":"none","retryable":false,"launcher":"relay-codex"}`)
+	baseErr := &rpc.Error{
+		Code:    "codex_default_model_unavailable",
+		Message: i18n.T(i18n.ZhHans, "rpc-errors.codex_default_model_unavailable", i18n.Args{"launcher": "relay-codex"}),
+		Data:    data,
+	}
+	wrappedErr := fmt.Errorf("relay-codex (codex app-server) failed to start: %w", baseErr)
+
+	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
+		want := i18n.T(lang, "rpc-errors.codex_default_model_unavailable", i18n.Args{"launcher": "relay-codex"})
+		for name, err := range map[string]error{"direct": baseErr, "wrapped": wrappedErr} {
+			body := CallStatusBodyFor(lang, "Studio", http.StatusConflict, err)
+			if body["code"] != "codex_default_model_unavailable" || body["error"] != want ||
+				body["delivered"] != "none" || body["retryable"] != false || body["detail"] != nil {
+				t.Fatalf("%s/%s: body=%v, want error=%q", lang, name, body, want)
+			}
+		}
+		// Missing launcher metadata keeps the original message rather than leaking unexpanded placeholders.
+		fallback := CallStatusBodyFor(lang, "Studio", http.StatusConflict, &rpc.Error{
+			Code:    "codex_default_model_unavailable",
+			Message: "explicit fallback",
+		})
+		if fallback["error"] != "explicit fallback" || strings.Contains(fallback["error"].(string), "{") ||
+			fallback["delivered"] != "none" || fallback["retryable"] != false {
+			t.Fatalf("fallback %s: %v", lang, fallback)
+		}
+	}
+}
+
 type fakeNetErr struct {
 	msg     string
 	timeout bool
@@ -1193,5 +1271,79 @@ func TestTerminalUnsupportedCall(t *testing.T) {
 	if json.Unmarshal(w.Body.Bytes(), &body) != nil || w.Code != http.StatusConflict || body["code"] != "unsupported" ||
 		body["retryable"] != false || body["detail"] != "unsupported: messages only" || !strings.Contains(fmt.Sprint(body["error"]), "terminal") {
 		t.Fatalf("terminal refusal: %d %s", w.Code, w.Body)
+	}
+}
+
+func TestCallStatusNodeDisconnectCodes(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		err             error
+		wantStatus      int
+		wantCode        string
+		wantMachineName string
+		wantUserMessage string
+		wantError       string
+	}{
+		{
+			name:            "node_closed maps to 502 instead of 409",
+			err:             &rpc.Error{Code: "node_closed", Message: "connection closed"},
+			wantStatus:      http.StatusBadGateway,
+			wantCode:        "node_closed",
+			wantUserMessage: i18n.T(i18n.En, "apierr-apierr.computer_unreachable_here"),
+		},
+		{
+			name:            "machine_offline maps to 503 instead of 409",
+			err:             &rpc.Error{Code: "machine_offline", Message: "machine offline"},
+			wantStatus:      http.StatusServiceUnavailable,
+			wantCode:        "machine_offline",
+			wantUserMessage: i18n.T(i18n.En, "apierr-apierr.computer_offline_here"),
+		},
+		{
+			name:            "no_device maps to 503 instead of 409",
+			err:             &rpc.Error{Code: "no_device", Message: "no device"},
+			wantStatus:      http.StatusServiceUnavailable,
+			wantCode:        "no_device",
+			wantUserMessage: i18n.T(i18n.En, "apierr-apierr.computer_offline_here"),
+		},
+		{
+			name: "node_reconnecting with machine_name in Data maps to 503 with named user_message",
+			err: &rpc.Error{
+				Code:    "node_reconnecting",
+				Message: ErrReconnecting.Error(),
+				Data:    json.RawMessage(`{"delivered":"none","retryable":true,"machine_name":"node-alpha"}`),
+			},
+			wantStatus:      http.StatusServiceUnavailable,
+			wantCode:        "node_reconnecting",
+			wantMachineName: "node-alpha",
+			wantUserMessage: i18n.T(i18n.En, "apierr-apierr.computer_reconnecting", i18n.Args{"machine": "node-alpha"}),
+			wantError:       i18n.T(i18n.En, "rpc-errors.reconnecting"),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			Call(langWriter{rec, i18n.En}, tc.err)
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("status = %d, want %d (body: %s)", rec.Code, tc.wantStatus, rec.Body.String())
+			}
+			var body map[string]any
+			if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+				t.Fatalf("unmarshal: %v", err)
+			}
+			if body["code"] != tc.wantCode {
+				t.Fatalf("code = %v, want %q (body: %v)", body["code"], tc.wantCode, body)
+			}
+			if tc.wantMachineName != "" && body["machine_name"] != tc.wantMachineName {
+				t.Fatalf("machine_name = %v, want %q (body: %v)", body["machine_name"], tc.wantMachineName, body)
+			}
+			if tc.wantUserMessage != "" && body["user_message"] != tc.wantUserMessage {
+				t.Fatalf("user_message = %q, want %q (body: %v)", body["user_message"], tc.wantUserMessage, body)
+			}
+			if tc.wantError != "" && body["error"] != tc.wantError {
+				t.Fatalf("error = %q, want %q (body: %v)", body["error"], tc.wantError, body)
+			}
+			if body["action"] == "connect_model" {
+				t.Fatalf("disconnect error must never emit connect_model action: %v", body)
+			}
+		})
 	}
 }

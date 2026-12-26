@@ -304,12 +304,6 @@ export function summaryMetaOf(rawSummary: unknown): SummaryRawMeta {
   };
 }
 
-// interactionModeOf is the interaction mode agy recorded in a conversation's raw_summary, or undefined when there is
-// none (an older agy, a summary written before the conversation's metadata, a value that does not parse).
-export function interactionModeOf(rawSummary: unknown): number | undefined {
-  return summaryMetaOf(rawSummary).mode;
-}
-
 interface SummaryDbStat {
   id: string;
   stamp: string;
@@ -336,7 +330,7 @@ function regularFileStat(target: string, ignoreEmpty = false): SummaryDbStat {
   }
 }
 
-export function summaryFileSignature(target: string): string {
+function summaryFileSignature(target: string): string {
   return fileStat(target).stamp;
 }
 
@@ -348,6 +342,10 @@ function statSummaryDb(dbPath: string): SummaryDbStat {
 
 export function summaryStamp(dbPath: string): string {
   return statSummaryDb(dbPath).stamp;
+}
+
+export function normalizeSummaryStatus(status: RawSummaryRow["status"]): RawSummaryRow["status"] {
+  return status === "IDLE" || status === "DONE" ? "CASCADE_RUN_STATUS_IDLE" : status;
 }
 
 function shapedRow(row: RawSummaryRow): SummaryStateRow {
@@ -365,6 +363,7 @@ function shapedRow(row: RawSummaryRow): SummaryStateRow {
   // A dispatcher envelope carries a run id and named arguments. Keep neither the
   // preview nor any argument in the cache or on the wire. A title is not evidence.
   const { preview, ...summary } = row;
+  summary.status = normalizeSummaryStatus(summary.status);
   const scheduledRun = typeof preview === "string" && SCHEDULED_RUN.test(preview);
   return { ...summary, WorkspaceURIs: workspaceUris, scheduledRun };
 }

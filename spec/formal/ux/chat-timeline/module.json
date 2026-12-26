@@ -1,0 +1,344 @@
+{
+  "name": "ChatTimelineU7",
+  "spec": "ChatTimelineU7.tla",
+  "configs": {
+    "normal": "cfg/normal.cfg",
+    "fault": "cfg/fault.cfg",
+    "deadlock": "cfg/deadlock.cfg",
+    "graph": "cfg/graph.cfg"
+  },
+  "invariants": [
+    "MonotonicPlacement",
+    "UniqueInlineIds",
+    "NoCardBeforeCausalTurn",
+    "NoUnanchoredCardFlash",
+    "ClearFloorHonored",
+    "TypeOK"
+  ],
+  "required_actions": [
+    "Disconnect",
+    "Reconnect",
+    "HubEmitsFeed",
+    "DeliverWsFeed",
+    "NodeEmitsUserItem",
+    "NodeEmitsAssistantItem",
+    "DeliverWsItem",
+    "PrependTranscriptPage",
+    "PrependFeedPage",
+    "CatchUpFeed",
+    "CatchUpItems",
+    "DeliverOptimisticBubble",
+    "UserSendAccepted",
+    "EchoUserItem",
+    "ResolveAnchor",
+    "SettleFallback",
+    "ClearFloor",
+    "BranchRewind",
+    "RenderTimeline"
+  ],
+  "probes": [
+    {
+      "name": "FeedHeld",
+      "cfg": "cfg/probe_FeedHeld.cfg",
+      "invariant": "ProbeFeedHeld",
+      "target": {
+        "receivedFeed": [
+          "f1"
+        ],
+        "resolved": [],
+        "settled": [],
+        "visibleItems": [],
+        "rendered": []
+      }
+    },
+    {
+      "name": "UnanchoredHeld",
+      "cfg": "cfg/probe_UnanchoredHeld.cfg",
+      "invariant": "ProbeUnanchoredHeld",
+      "target": {
+        "receivedFeed": [
+          "f2"
+        ],
+        "resolved": [],
+        "settled": [],
+        "visibleItems": [],
+        "rendered": []
+      }
+    },
+    {
+      "name": "AnchorResolved",
+      "cfg": "cfg/probe_AnchorResolved.cfg",
+      "invariant": "ProbeAnchorResolved",
+      "target": {
+        "visibleItems": [
+          "u1"
+        ],
+        "resolved": [
+          "f1"
+        ],
+        "settled": [],
+        "rendered": [
+          "u1",
+          "f1"
+        ]
+      }
+    },
+    {
+      "name": "AssistantDelivered",
+      "cfg": "cfg/probe_AssistantDelivered.cfg",
+      "invariant": "ProbeAssistantDelivered",
+      "target": {
+        "visibleItems": [
+          "a1"
+        ],
+        "resolved": [],
+        "settled": [],
+        "rendered": [
+          "a1"
+        ]
+      }
+    },
+    {
+      "name": "SettledFallback",
+      "cfg": "cfg/probe_SettledFallback.cfg",
+      "invariant": "ProbeSettledFallback",
+      "target": {
+        "visibleItems": [
+          "u1"
+        ],
+        "resolved": [],
+        "settled": [
+          "f2"
+        ],
+        "rendered": [
+          "u1",
+          "f2"
+        ]
+      }
+    },
+    {
+      "name": "HistoryPrepended",
+      "cfg": "cfg/probe_HistoryPrepended.cfg",
+      "invariant": "ProbeHistoryPrepended",
+      "target": {
+        "visibleItems": [
+          "u1",
+          "a1",
+          "u2"
+        ],
+        "resolved": [
+          "f1"
+        ],
+        "rendered": [
+          "u1",
+          "a1",
+          "f1",
+          "u2"
+        ]
+      }
+    },
+    {
+      "name": "PrependFeedPageReached",
+      "cfg": "cfg/probe_PrependFeedPageReached.cfg",
+      "invariant": "ProbePrependFeedPageReached",
+      "target": {
+        "receivedFeed": [
+          "f1"
+        ],
+        "inboxFeed": [],
+        "missedFeed": [],
+        "visibleItems": [
+          "u1"
+        ]
+      }
+    },
+    {
+      "name": "OptimisticShown",
+      "cfg": "cfg/probe_OptimisticShown.cfg",
+      "invariant": "ProbeOptimisticShown",
+      "target": {
+        "optimistic": true,
+        "accepted": false,
+        "visibleItems": [],
+        "rendered": [
+          "opt"
+        ]
+      }
+    },
+    {
+      "name": "SendAccepted",
+      "cfg": "cfg/probe_SendAccepted.cfg",
+      "invariant": "ProbeSendAccepted",
+      "target": {
+        "optimistic": true,
+        "accepted": true,
+        "rendered": [
+          "opt"
+        ]
+      }
+    },
+    {
+      "name": "EchoReconciled",
+      "cfg": "cfg/probe_EchoReconciled.cfg",
+      "invariant": "ProbeEchoReconciled",
+      "target": {
+        "optimistic": false,
+        "accepted": false,
+        "visibleItems": [
+          "u2"
+        ],
+        "rendered": [
+          "u2"
+        ]
+      }
+    },
+    {
+      "name": "OutOfOrderConverged",
+      "cfg": "cfg/probe_OutOfOrderConverged.cfg",
+      "invariant": "ProbeOutOfOrderConverged",
+      "target": {
+        "visibleItems": [
+          "u1",
+          "a1"
+        ],
+        "resolved": [],
+        "rendered": [
+          "u1",
+          "a1"
+        ]
+      }
+    },
+    {
+      "name": "CatchUpFeedReached",
+      "cfg": "cfg/probe_CatchUpFeedReached.cfg",
+      "invariant": "ProbeCatchUpFeedReached",
+      "target": {
+        "connected": true,
+        "origin": "caught_up_feed",
+        "missedFeed": [],
+        "inboxFeed": [
+          "f1"
+        ],
+        "receivedFeed": []
+      }
+    },
+    {
+      "name": "CatchUpItemsReached",
+      "cfg": "cfg/probe_CatchUpItemsReached.cfg",
+      "invariant": "ProbeCatchUpItemsReached",
+      "target": {
+        "connected": true,
+        "origin": "caught_up_items",
+        "missedItems": [],
+        "inboxItems": [
+          "u1"
+        ],
+        "visibleItems": []
+      }
+    },
+    {
+      "name": "ClearFloorDropsOlder",
+      "cfg": "cfg/probe_ClearFloorDropsOlder.cfg",
+      "invariant": "ProbeClearFloorDropsOlder",
+      "target": {
+        "floor": 2,
+        "visibleItems": [
+          "u2"
+        ],
+        "resolved": [],
+        "settled": [],
+        "receivedFeed": [],
+        "rendered": [
+          "u2"
+        ]
+      }
+    },
+    {
+      "name": "BranchRewindReached",
+      "cfg": "cfg/probe_BranchRewindReached.cfg",
+      "invariant": "ProbeBranchRewindReached",
+      "target": {
+        "rewritten": true,
+        "visibleItems": [],
+        "rendered": []
+      }
+    },
+    {
+      "name": "BranchRewindAtomic",
+      "cfg": "cfg/probe_BranchRewindAtomic.cfg",
+      "invariant": "ProbeBranchRewindAtomic",
+      "target": {
+        "rewritten": true,
+        "visibleItems": [
+          "u1"
+        ],
+        "resolved": [
+          "f1"
+        ],
+        "rendered": [
+          "u1",
+          "f1"
+        ]
+      }
+    }
+  ],
+  "ablation": {
+    "cfg": "cfg/ablate.cfg",
+    "expect_invariant": "AllSafe"
+  },
+  "invariant_cfg": "CONSTANTS CausalAware = TRUE\nINIT Init\nNEXT Next\nINVARIANT {invariant}\nCHECK_DEADLOCK FALSE\n",
+  "mutants": [
+    {
+      "id": "M1_causal_anchor_ignored",
+      "old": "  IF c \\in res THEN AnchorTurn(c)",
+      "new": "  IF c \\in res THEN 0",
+      "target": "NoCardBeforeCausalTurn"
+    },
+    {
+      "id": "M2_unanchored_card_flashes",
+      "old": "  THEN (c \\in res \\/ c \\in set)",
+      "new": "  THEN (c \\in res \\/ c \\in set \\/ (c = \"f2\" /\\ c \\in recv))",
+      "target": "NoUnanchoredCardFlash"
+    },
+    {
+      "id": "M3_fallback_before_known_user",
+      "old": "  ELSE IF c \\in set THEN MaxUserTurn(vis)",
+      "new": "  ELSE IF c \\in set THEN 0",
+      "target": "MonotonicPlacement"
+    },
+    {
+      "id": "M4_echo_keeps_optimistic_bubble",
+      "old": "  /\\ optimistic' = FALSE /\\ accepted' = FALSE",
+      "new": "  /\\ optimistic' = TRUE /\\ accepted' = FALSE",
+      "target": "UniqueInlineIds"
+    },
+    {
+      "id": "M5_clear_floor_keeps_old_visible",
+      "old": "     /\\ visibleItems' = nv",
+      "new": "     /\\ visibleItems' = visibleItems",
+      "target": "ClearFloorHonored"
+    },
+    {
+      "id": "M6_resolved_out_of_domain",
+      "old": "  /\\ resolved' = resolved \\cup {c}",
+      "new": "  /\\ resolved' = resolved \\cup {c, \"bogus\"}",
+      "target": "TypeOK"
+    }
+  ],
+  "workers": 1,
+  "timeout": 60,
+  "java_args": [
+    "-XX:+UseParallelGC",
+    "-XX:TieredStopAtLevel=1"
+  ],
+  "traces": [
+    "traces/anchor_out_of_window_history_prepend.jsonl",
+    "traces/branch_rewind_atomic.jsonl",
+    "traces/causal_precedence_hub_skew.jsonl",
+    "traces/clear_floor_drops_older.jsonl",
+    "traces/optimistic_send_echo_reconcile.jsonl",
+    "traces/reconnect_catchup_convergence.jsonl",
+    "traces/unanchored_hold_then_settle_fallback.jsonl",
+    "traces/ws_out_of_order_converged.jsonl"
+  ]
+}

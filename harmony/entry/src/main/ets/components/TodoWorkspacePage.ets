@@ -213,12 +213,28 @@ export struct TodoWorkspacePage {
   private queuedRefresh: boolean = false;
   private openSerial: number = 0;
 
+  private resolveDerivedNavEnabled(): boolean {
+    return typeof this.model?.sidebarThreeColumnEnabled === 'function'
+      ? this.model.sidebarThreeColumnEnabled()
+      : isSidebarDerivedNavEnabled();
+  }
+
+  @Monitor('model.publicPlacementRead', 'model.legacySidebarDerivedNavServer')
+  onSidebarLayoutVariantUpdated(): void {
+    const next = this.resolveDerivedNavEnabled();
+    if (this.derivedNavEnabled !== next) {
+      this.derivedNavEnabled = next;
+      this.syncRowBindings();
+    }
+  }
+
   aboutToAppear(): void {
     this.pageAvailable = true;
-    this.derivedNavEnabled = isSidebarDerivedNavEnabled();
-    this.derivedNavUnsub = subscribeSidebarDerivedNav((enabled: boolean) => {
-      if (this.derivedNavEnabled !== enabled) {
-        this.derivedNavEnabled = enabled;
+    this.derivedNavEnabled = this.resolveDerivedNavEnabled();
+    this.derivedNavUnsub = subscribeSidebarDerivedNav(() => {
+      const next = this.resolveDerivedNavEnabled();
+      if (this.derivedNavEnabled !== next) {
+        this.derivedNavEnabled = next;
         this.syncRowBindings();
       }
     });
@@ -227,10 +243,10 @@ export struct TodoWorkspacePage {
       const scope = this.model.scope();
       this.model.captureView(SIDEBAR_DERIVED_NAV_STORAGE_KEY).read().then((raw: string) => {
         if (!this.pageAvailable || !this.model.owns(gen, scope)) return;
-        const enabled = parseSidebarDerivedNavEnabled(raw);
-        setSidebarDerivedNavEnabled(enabled);
-        if (this.derivedNavEnabled !== enabled) {
-          this.derivedNavEnabled = enabled;
+        setSidebarDerivedNavEnabled(parseSidebarDerivedNavEnabled(raw));
+        const next = this.resolveDerivedNavEnabled();
+        if (this.derivedNavEnabled !== next) {
+          this.derivedNavEnabled = next;
           this.syncRowBindings();
         }
       }).catch(() => {});
@@ -445,6 +461,9 @@ export struct TodoWorkspacePage {
     if (!this.list && ((!this.workspaceInitialized && !this.workspaceOpening) ||
       this.workspace.source !== todoWorkspaceSource(this.model, this.row?.manager))) this.applySplitRouteForRow();
     this.reconcileWorkspaceSource();
+  }
+  @Monitor('model.taskChangeRevision') tasksChanged(): void {
+    this.refreshWhenReady(true);
   }
   @Monitor('visible') visibilityChanged(): void {
     const becameVisible = !this.lastVisible && this.visible;
@@ -3504,15 +3523,18 @@ export struct TodoWorkspacePage {
         }
         if (!this.phoneList) Button({ type: ButtonType.Circle }) { SymbolGlyph(Symbols.plus).fontSize(Tokens.symbolFont).fontColor([Colors.link]) }.attributeModifier(ButtonStyles.chrome).accessibilityText(tr('add')).onClick(() => { Haptics.impactMedium(); this.workspace.startCreate(); }).id('todos.add')
       }.width('100%').padding({ left: Tokens.inset, right: Tokens.inset, top: Tokens.inset, bottom: Tokens.gap })
-      Search({value:this.workspace.search,placeholder:tr('todo_search')})
-        .textFont({size:Tokens.cappedFontVp('bodyUi', nativeEnvironment.fontScale, this.listCompact())})
-        .placeholderFont({size:Tokens.cappedFontVp('bodyUi', nativeEnvironment.fontScale, this.listCompact())})
-        .minFontScale(Tokens.typeMinScale('bodyUi'))
-        .maxFontScale(Tokens.typeMaxScale('bodyUi')).width('100%').constraintSize({minHeight:Math.max(40,Math.ceil(24*Math.min(nativeEnvironment.fontScale,Tokens.interfaceScaleFor(17)))+8)})
-        .padding({left:Tokens.page,right:Tokens.page})
-        .onFocus(() => this.setTodoSearchFocused(true))
-        .onBlur(() => this.setTodoSearchFocused(false))
-        .onChange((value:string) => this.workspace.setSearch(value)).id('todos.search')
+      Row() {
+        Search({value:this.workspace.search,placeholder:tr('todo_search')})
+          .backgroundColor(Colors.control)
+          .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: Tokens.radiusCapsule })
+          .textFont({size:Tokens.cappedFontVp('bodyUi', nativeEnvironment.fontScale, this.listCompact())})
+          .placeholderFont({size:Tokens.cappedFontVp('bodyUi', nativeEnvironment.fontScale, this.listCompact())})
+          .minFontScale(Tokens.typeMinScale('bodyUi'))
+          .maxFontScale(Tokens.typeMaxScale('bodyUi')).width('100%').constraintSize({minHeight:Math.max(40,Math.ceil(24*Math.min(nativeEnvironment.fontScale,Tokens.interfaceScaleFor(17)))+8)})
+          .onFocus(() => this.setTodoSearchFocused(true))
+          .onBlur(() => this.setTodoSearchFocused(false))
+          .onChange((value:string) => this.workspace.setSearch(value)).id('todos.search')
+      }.width('100%').padding({left:Tokens.page,right:Tokens.page})
       if (this.hiddenWaitingCount) Column({space:4}) {
         Row({space:8}) {
           SymbolGlyph(Symbols.inbox).fontSize('16vp').fontColor([Colors.needs])
@@ -3598,7 +3620,8 @@ export struct TodoWorkspacePage {
           }
         }
       }.cachedCount(this.model.listCachedCount('todos', this.env.activePaneCount)).lanes(this.todoColumns(), workspaceGridGutter(this.todoColumns()))
-        .width('100%').height('100%').padding({ left: this.todoSidePadding(), right: this.todoSidePadding(), bottom: this.batchSelection.active ? 156 : Tokens.inset })
+        .scrollBar(BarState.Off).contentEndOffset(this.batchSelection.active ? 156 : 40)
+        .width('100%').height('100%').padding({ left: this.todoSidePadding(), right: this.todoSidePadding(), bottom: 0 })
       }.layoutWeight(1).width('100%').onRefreshing(() => {
         this.refreshing = true;
         this.workspace.refresh().finally(() => { this.refreshing = false; });
@@ -4155,6 +4178,7 @@ export struct TodoWorkspacePage {
             initialTaskId: this.row?.id || '',
             initialTaskManager: this.row?.manager || '',
             directDetailOnly: !this.list,
+            externalAddAvailable: this.phoneList,
             onTitle: (title: string) => {
               if (!this.list && title) {
                 this.onTitle(title);

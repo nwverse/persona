@@ -13,6 +13,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
+	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
+	"github.com/nwverse/persona/server/internal/node/localext"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -41,7 +43,8 @@ type runtimeEndpoint interface {
 	callRuntimeTool(context.Context, *runtimeRegistry, *runtimeConn, runtimeToolCall) (any, error)
 	attestSessionOrigin(*runtimeRegistry, *runtimeConn, json.RawMessage) (any, error)
 	attestSessionGuest(*runtimeRegistry, *runtimeConn, json.RawMessage) (any, error)
-	allowRuntimeToken(string) error
+	allowRuntimeToken(*runtimeConn, string) error
+	visitorRun(context.Context, json.RawMessage) (any, error)
 	recordsLoaded() bool
 	runtimeWorkerBoundToSession(*runtimeConn, string) bool
 	foundTranscripts(map[string]string) map[string]string
@@ -76,7 +79,7 @@ func (n *Node) runtimeTools(ctx context.Context, reg *runtimeRegistry, h *runtim
 		SessionID  string `json:"session_id"`
 	}
 	_ = json.Unmarshal(params, &p)
-	if p.SessionID != "" && !reg.owns(h, p.SessionID) || h.isDaemon() && p.SessionID == "" {
+	if p.SessionID != "" && !reg.owns(h, p.SessionID) || h.isDaemon() && p.SessionID == "" || !n.runtimeMayAsk(ctx, h, p.SessionID, true) {
 		return map[string]any{"tools": []proto.Tool{}}, nil
 	}
 	isDesktop := h.isAgyDesktopRuntime()
@@ -123,7 +126,7 @@ func (n *Node) runtimeTools(ctx context.Context, reg *runtimeRegistry, h *runtim
 		filterDesktopMCPTools(&res)
 	}
 	if assistant && !p.LeaderOnly && !isGuest && !isVisitor {
-		visibility := discoveryVisibility(res)
+		visibility := localext.DiscoveryVisibility(res)
 		res.Tools = append(res.Tools, visibility.Filter(n.gateTools(), compat.MCPToolIdentity)...)
 		if h.remoteAgent() {
 			if p.SessionID == "" {
@@ -166,7 +169,7 @@ type runtimeToolCall struct {
 }
 
 func (n *Node) callRuntimeTool(ctx context.Context, reg *runtimeRegistry, h *runtimeConn, p runtimeToolCall) (any, error) {
-	p.OpID = mcpOpID(p.OpID)
+	p.OpID = runtimereg.MCPOpID(p.OpID)
 	p.Name = compat.MCPToolIdentity(p.Name)
 	if h.isAgyDesktopRuntime() {
 		if !isDesktopAllowedTool(p.Name) {
@@ -181,6 +184,9 @@ func (n *Node) callRuntimeTool(ctx context.Context, reg *runtimeRegistry, h *run
 	}
 	if h.isDaemon() && !assistantwire.IsA2ATool(p.Name) && p.Name != assistantwire.ExpandEventTool {
 		return nil, errUnsupportedForDaemons("non-A2A tools")
+	}
+	if !n.runtimeMayAsk(ctx, h, p.SessionID, true) {
+		return toolVisibilityDenied(), nil
 	}
 	// As the assistant only for one of the assistant's conversations that this runtime runs.
 	mcpGen, owned := reg.ownsGen(h, p.SessionID)
@@ -197,7 +203,8 @@ func (n *Node) callRuntimeTool(ctx context.Context, reg *runtimeRegistry, h *run
 		isGuest, _, guestKind, guestTools, _ = n.guestSessionInfo(p.SessionID, "")
 	}
 	assistant := p.Assistant && h.assistant() && owned && n.isAssistantSession(p.SessionID)
-	if isGuest && (!runtimeSessionID(p.SessionID) || !owned || !n.runtimeSupportsGuest(h) || checkGuestToolsForKind(guestKind, guestTools) != nil || !slices.Contains(guestTools, p.Name)) {
+	if isGuest && (!runtimeSessionID(p.SessionID) || !owned || !n.runtimeSupportsGuest(h) || checkGuestToolsForKind(guestKind, guestTools) != nil || !slices.Contains(guestTools, p.Name)) ||
+		!isGuest && !owned && p.SessionID != "" && (n.isRouterSession(p.SessionID) || h.agent() == piAgent && n.isVisitorSession(p.SessionID)) {
 		return toolVisibilityDenied(), nil
 	}
 	if !assistant && slices.Contains(callerTools, p.Name) && !owned {
@@ -260,6 +267,7 @@ func (n *Node) callRuntimeTool(ctx context.Context, reg *runtimeRegistry, h *run
 			params["origin"] = origin
 		}
 	}
+	n.routerMCPAttestation(p.SessionID).ApplyCallParams(params, owned && !isGuest)
 	err := n.resident.HandoverHold().CallAfterConnHold(ctx, &n.mgrEpoch, func() error { return n.peer.Call(ctx, "mcp.call", params, &res) })
 	if err == nil {
 		tvKey, serial, gen := "", 0, uint64(0)
@@ -277,7 +285,7 @@ func (n *Node) publishRuntimeList(h *runtimeConn, params json.RawMessage, list [
 		for _, s := range list {
 			id, to := s.SessionID, observedModes[s.SessionID]
 			requested := n.assistantModeOf(id)
-			if !slices.Contains(permissionModes, to) || !slices.Contains(permissionModes, requested) || !n.runtimes.owns(h, id) {
+			if !slices.Contains(proto.PermissionModes, to) || !slices.Contains(proto.PermissionModes, requested) || !n.runtimes.owns(h, id) {
 				continue
 			}
 			from, report := h.observedModes.Observe(id, requested, to,
@@ -285,7 +293,7 @@ func (n *Node) publishRuntimeList(h *runtimeConn, params json.RawMessage, list [
 			if !report {
 				continue
 			}
-			if !slices.Contains(permissionModes, from) {
+			if !slices.Contains(proto.PermissionModes, from) {
 				from = requested
 			}
 			_ = n.peer.Notify(proto.EventModeObserved, proto.ModeObservedEvent{SessionID: wireids.SessionID(id),
@@ -303,6 +311,7 @@ func (n *Node) publishRuntimeList(h *runtimeConn, params json.RawMessage, list [
 			}
 		}
 	}
+	n.noteVisitorProcesses()
 	n.observeAgySessions(h, list)
 	n.agyResumeObserve(h, list)
 	n.noteAgyProfileTurns(h, list)
@@ -557,6 +566,12 @@ func (n *Node) attestSessionGuest(reg *runtimeRegistry, h *runtimeConn, params j
 			return nil, &rpc.Error{Code: "session_conflict", Message: err.Error()}
 		}
 		return nil, &rpc.Error{Code: "invalid_worker_pid", Message: err.Error()}
+	}
+	// The companion waits for this answer before loading MCP. No registry
+	// lock is held while the manager checks and records the new session.
+	if err := rec.ConfirmVisitor(sid); err != nil {
+		reg.clearAttestedWorkerPID(h, sid, workerPID)
+		return nil, err
 	}
 	if n.state != nil {
 		if !requireFresh {

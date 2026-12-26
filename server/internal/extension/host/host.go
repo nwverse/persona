@@ -30,6 +30,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/extension/hostpressure"
+	"github.com/nwverse/persona/server/internal/extension/hostpressure/pressurewire"
 	"github.com/nwverse/persona/server/internal/extension/sandbox"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/osproc"
@@ -1162,17 +1164,21 @@ func (p *Proc) runOnce(ctx context.Context, onReset func()) (wasUp bool, _ error
 		} else {
 			peer.Limits = p.spec.RPCBounds
 		}
-		if p.spec.Handle != nil {
-			peer.OnRequest = func(ctx context.Context, method string, params json.RawMessage) (any, error) {
-				call, cancel := context.WithCancel(context.WithValue(ctx, invocationRunKey{}, InvocationRun(runCtx)))
-				stop := context.AfterFunc(runCtx, cancel)
-				defer stop()
-				defer cancel()
-				if err := runCtx.Err(); err != nil {
-					return nil, err
-				}
-				return p.spec.Handle(call, method, params)
+		peer.OnRequest = func(ctx context.Context, method string, params json.RawMessage) (any, error) {
+			if method == pressurewire.Method { // the host's own and open to every extension, like host.busy: a read-only load signal
+				return hostpressure.Current(time.Now()), nil
 			}
+			if p.spec.Handle == nil { // what the peer answers without OnRequest
+				return nil, fmt.Errorf("no handler for %s", method)
+			}
+			call, cancel := context.WithCancel(context.WithValue(ctx, invocationRunKey{}, InvocationRun(runCtx)))
+			stop := context.AfterFunc(runCtx, cancel)
+			defer stop()
+			defer cancel()
+			if err := runCtx.Err(); err != nil {
+				return nil, err
+			}
+			return p.spec.Handle(call, method, params)
 		}
 		peer.OnEvent = func(event string, params json.RawMessage) {
 			if event == extension.EventBusy { // the host's own: the hub's side never sees it
@@ -1796,9 +1802,23 @@ func (p *Proc) note(format string, args ...any) {
 
 // run tells the Observer about a run.
 func (p *Proc) run(event, detail string) {
-	if p.spec.Observe != nil {
-		p.spec.Observe.Run(event, detail)
+	if p.spec.Observe == nil {
+		return
 	}
+	p.mu.Lock()
+	generation := p.generation
+	if event == RunStart && !p.ready {
+		// A child's start event precedes initialization and the generation increment; name the run that is starting.
+		generation++
+	}
+	p.mu.Unlock()
+	if observer, ok := p.spec.Observe.(interface {
+		RunGeneration(event, detail string, generation uint64)
+	}); ok {
+		observer.RunGeneration(event, detail, generation)
+		return
+	}
+	p.spec.Observe.Run(event, detail)
 }
 
 const (

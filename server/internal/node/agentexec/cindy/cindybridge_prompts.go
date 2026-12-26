@@ -5,8 +5,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"github.com/nwverse/persona/server/internal/agentexec/agentutil"
 	"github.com/nwverse/persona/server/internal/agentjson"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agentutil"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
@@ -126,7 +126,7 @@ func (b *cindyBridge) askInteraction(ctx context.Context, key, cindyID, requestI
 func (b *cindyBridge) scheduleAskRetry(key string, ask *cindyAsk) {
 	b.mu.Lock()
 	if b.asks[key] == ask {
-		ask.retryAt = time.Now().Add(AskRetry)
+		ask.retryAt = time.Now().Add(askRetry)
 	}
 	b.mu.Unlock()
 }

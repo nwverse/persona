@@ -5,6 +5,7 @@ import (
 	"sync"
 	"time"
 
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/assistantrecovery"
 	"github.com/nwverse/persona/server/internal/node/execpolicy"
 	"github.com/nwverse/persona/server/internal/node/resident"
@@ -86,45 +87,31 @@ func (k *assistantKeeper) stopAll() {
 // exit/exec or a connection-ended Serve), so the SIGKILL fallback stop() leaves to a goroutine would be orphaned; it waits,
 // kills the groups of those past keeperStopGrace, and waits again.
 func stopAndWait(procs []*assistantProc) int {
-	var running []*assistantProc
+	var waiting []nodeassistant.W123WaitProc
 	for _, p := range procs {
 		p.stop()
 		if p.exited != nil && (p.runner != nil || p.cmd != nil && p.cmd.Process != nil) { // never started: nothing to wait for
-			running = append(running, p)
+			waiting = append(waiting, w123WaitProc{p})
 		}
 	}
-	left := waitExited(running, keeperStopGrace)
-	for _, p := range left {
-		if p.runner != nil {
-			_ = p.runner.signal(true)
-		} else {
-			_ = osproc.StopGroup(p.cmd.Process.Pid, true)
-		}
-	}
-	return len(waitExited(left, keeperKillWait))
+	return nodeassistant.W123StopAndWait(waiting, keeperStopGrace, keeperKillWait)
 }
 
-// waitExited waits up to within for every procs process to exit and returns those still running. exited closes only
-// after cmd.Wait reaps it, so a still-running process's pid/group cannot have been reused: killing the group hits no one else.
-func waitExited(procs []*assistantProc, within time.Duration) (left []*assistantProc) {
-	if len(procs) == 0 {
-		return nil
+// w123WaitProc adapts an assistant process to the extracted stop-and-wait port.
+type w123WaitProc struct{ p *assistantProc }
+
+func (w w123WaitProc) W123ExitedChan() <-chan struct{} { return w.p.exited }
+
+func (w w123WaitProc) W123Alive() bool { return w.p.alive() }
+
+func (w w123WaitProc) W123KillGroup() {
+	if w.p.runner != nil {
+		_ = w.p.runner.signal(true)
+		return
 	}
-	timer := time.NewTimer(within)
-	defer timer.Stop()
-	for i, p := range procs {
-		select {
-		case <-p.exited:
-		case <-timer.C:
-			for _, q := range procs[i:] {
-				if q.alive() {
-					left = append(left, q)
-				}
-			}
-			return left
-		}
+	if w.p.cmd != nil && w.p.cmd.Process != nil {
+		_ = osproc.StopGroup(w.p.cmd.Process.Pid, true)
 	}
-	return nil
 }
 
 type assistantKeeper struct {
@@ -287,6 +274,7 @@ func (k *assistantKeeper) adopt(n *Node) []*assistantProc {
 		if assistantAdoptBeforeInstallGate != nil {
 			assistantAdoptBeforeInstallGate(p)
 		}
+		p.runnerAdopted.Store(true) // hot takeover from the previous Node generation (#41396)
 		installed := n.installAdoptedLocked(id, p)
 		if !installed {
 			k.rememberPendingTaskStopLocked(p)
@@ -395,18 +383,19 @@ func (p *assistantProc) ownerOr(n *Node) *Node {
 func (n *Node) resumeAssistants(adopted []*assistantProc) {
 	n.persistAdoptedCodexTasks(adopted)
 	for _, p := range adopted {
+		n.deltaMu.Lock()
 		p.mu.Lock()
 		tasks := append([]string(nil), p.tasks...)
-		text := p.partial.String()
-		busy := p.busy
+		text, busy := p.partial.String(), p.busy
 		p.mu.Unlock()
+		if busy && text != "" {
+			n.notifyDelta(p.id, text)
+		}
+		n.deltaMu.Unlock()
 		if p.cx != nil {
 			p.cx.scheduleTaskSync(false)
 		} else {
 			n.rememberTasks(p.id, tasks)
-		}
-		if busy && text != "" {
-			n.emitDelta(p.id, text)
 		}
 	}
 	if len(adopted) > 0 {
@@ -434,7 +423,7 @@ func (n *Node) clearKeptStopTaskInventories() {
 	n.state.persistMu.Lock()
 	defer n.state.persistMu.Unlock()
 	n.mu.Lock()
-	if n.recoveryClosed {
+	if n.assistantState.recoveryClosed {
 		n.mu.Unlock()
 		return
 	}
@@ -456,8 +445,9 @@ func (n *Node) clearKeptStopTaskInventories() {
 // handOverAssistants leaves this Node's conversations to the next connection (Serve's end, before the next one
 // starts: attach.go waits for it) and stops what cannot be kept.
 func (n *Node) handOverAssistants() {
+	n.execution().Held().Wait() // the next connection would find the one being sent in the state still
 	n.mu.Lock()
-	n.recoveryClosed = true
+	n.assistantState.recoveryClosed = true
 	// The table was published empty at AttachWithTransport before handoff, so gap failures write this same table (#33387).
 	snapshot := n.recoveryReg().Clone()
 	recovering := make([]string, 0, len(snapshot))

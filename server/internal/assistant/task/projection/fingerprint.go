@@ -22,6 +22,35 @@ func Fingerprint(task assistantwire.TaskSummary) [32]byte {
 	return sha256.Sum256(raw)
 }
 
+// CollectFingerprints gathers per-row task fingerprints, reusing already-computed non-zero digests.
+func CollectFingerprints(n int, at func(i int) (include bool, cached [32]byte, summary assistantwire.TaskSummary)) [][32]byte {
+	views := make([][32]byte, 0, n)
+	for i := range n {
+		include, fp, summary := at(i)
+		if !include {
+			continue
+		}
+		if fp == ([32]byte{}) {
+			fp = Fingerprint(summary)
+		}
+		views = append(views, fp)
+	}
+	return views
+}
+
+// Revision is the token of a task list: instance and writes name the manager's run and its last write, settings the ones
+// that shape the list, and stale says that the views are being worked out again.
+func Revision(instance string, writes uint64, settings any, stale bool, labels map[string]string, views [][32]byte) string {
+	meta, _ := json.Marshal(struct {
+		Instance string
+		Writes   uint64
+		Settings any
+		Stale    bool
+		Labels   map[string]string
+	}{instance, writes, settings, stale, labels})
+	return RevisionDigest(meta, views)
+}
+
 // RevisionDigest builds the opaque Core task revision token from the already-encoded revision metadata and the
 // per-row fingerprints. The metadata carries the instance, write counter, settings and live direction labels; the
 // fingerprints carry the projected rows. Sorting the views keeps the token independent of map iteration.

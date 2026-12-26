@@ -12,15 +12,15 @@ type syncReader interface {
 	KBSyncIncidents(context.Context) ([]connectorwire.SyncIncident, error)
 }
 
-func NewWithSync(h Host, backend any) *Component {
-	c := New(h)
+func NewWithSync(h Host, backend any, opts ...Option) *Component {
+	c := New(h, opts...)
 	c.syncSource, _ = backend.(syncReader)
 	return c
 }
 
 func (c *Component) warnings(ctx context.Context) []map[string]any {
 	out := []map[string]any{}
-	if c.syncSource == nil || c.host.OutwardReader(ctx) || meetingtools.IsRoomScope(ctx) {
+	if _, scoped := ScopeOf(ctx); scoped || c.syncSource == nil || c.host.OutwardReader(ctx) || meetingtools.IsRoomScope(ctx) {
 		return out
 	}
 	incidents, err := c.syncSource.KBSyncIncidents(ctx)

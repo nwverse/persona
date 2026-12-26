@@ -502,6 +502,8 @@ nonisolated enum Theme {
         static let listRowSpacing: CGFloat = 5
         /// Inside a card, around its lines.
         static let cardPadding = EdgeInsets(top: 10, leading: 12, bottom: 10, trailing: 12)
+        /// Inside the recommendation pill beside a watch question choice (`WatchRecommendedTag`).
+        static let recommendedTagPadding = EdgeInsets(top: 1, leading: 5, bottom: 1, trailing: 5)
         /// Between a row's lines (kind, title, place).
         static let lineSpacing: CGFloat = 4
         static let minRowHeight: CGFloat = 44
@@ -1213,6 +1215,9 @@ nonisolated enum Theme {
         static let purple = Palette.purple
         /// System indigo.
         static let indigo = Color(light: 0x5856D6, dark: 0x5E5CE6)
+        /// A document's icon (`FileGlyph`): indigo a step brighter in dark, where the system's is under 3:1 on a sheet and
+        /// on its own tint.
+        static let document = Color(light: 0x5856D6, dark: 0x7674F4)
         /// Health's heart (the health space, docs/assistant/health.md).
         static let pink = Color(light: 0xD62E5C, dark: 0xFF6B8B)
         /// A quiet mark: a list row's tile that is information, not a place to go.
@@ -1228,6 +1233,10 @@ nonisolated enum Theme {
         /// A meeting's summary card (#6563): the four topic tints a group's cards share, by the group's place (the first
         /// group the first). They only tell groups apart: never a state's color (red, orange, green, yellow) or the AI's.
         static let minutesGroups: [Color] = [blue, teal, pink, slate]
+        /// The avatars that color tells apart (the assistants, the bots), the same on every client: an id's is at the sum of
+        /// its UTF-8 bytes modulo the five (docs/design/DESIGN_SYSTEM.md 3.8).
+        static let avatars: [Color] = [blue, green, orange, pink, indigo]
+        static func avatarIndex(_ id: String) -> Int { id.utf8.reduce(0) { $0 + Int($1) } % avatars.count }
     }
 
     /// A permission mode's tone where the Agents header shows it (#3719), by how much the agent does without asking.

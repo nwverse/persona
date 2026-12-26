@@ -11,9 +11,9 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/recordinghost"
 	"github.com/nwverse/persona/server/internal/recordingwire"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -31,11 +31,12 @@ type C5c2Base interface {
 	Session(ctx context.Context, machine, id string) (proto.Session, bool)
 	AttendeeMachine(ctx context.Context, machine string) (ours, online bool)
 	AttendeeRow(ctx context.Context, machine, id string) (proto.Session, bool, error)
+	LastSeq(ctx context.Context, machine, session string) int
 	CanonicalMachine(machine string) string
 	MainSession(ctx context.Context) (machine, session string)
 	SameMachine(a, b string) bool
 	InSpaceRecording(ctx context.Context, rawID string) bool
-	ConversationOrigins() (map[string]recordinghost.Origin, bool)
+	ConversationOrigins() (map[string]recordingwire.ConversationOrigin, bool)
 	Notify(ctx context.Context, n assistantwire.Notification) (assistantwire.NotifyResult, error)
 	NoteCard(ctx context.Context, source string, n assistantwire.Notification, res assistantwire.NotifyResult)
 	FeishuPushKeyed(ctx context.Context, machine, session, title, body, key string) error
@@ -57,6 +58,13 @@ type c5c2Deps struct {
 	JustMeMarkE func(machine, session string) (func(), error)
 	EnsureTodo  func(ctx context.Context, sourceKey, title, notes, dueDate, priorID string) (db.TodoRow, bool, bool, error)
 	PublishTodo func(ctx context.Context, row db.TodoRow) error
+	ReadTurn    func(ctx context.Context, run *channel.Run) (channel.Reading, error)
+	// EnsureRoom creates the one restricted meeting room for a recording when no origin binding exists. The root
+	// fixes machine, session identity, guest kind/tools, profile and title; the candidate supplies only the recording.
+	EnsureRoom func(ctx context.Context, recording string) (SessionRef, error)
+	RoomHost   MeetingRoomHost
+	RoomOf     func(ctx context.Context, machine, session string) (recording string, ok bool, err error)
+	GuestOf    func(ctx context.Context, machine, session string) (tools []string, ok bool, err error)
 }
 
 // C5c2Deps is the exported alias of the root dependency functions.
@@ -64,16 +72,23 @@ type C5c2Deps = c5c2Deps
 
 type c5c2Assistant struct {
 	C5c2Base
-	deps c5c2Deps
+	deps    c5c2Deps
+	uploads UploadOwnershipAuthority
 }
 
 // NewC5c2Assistant adapts an existing recording host surface to the private ports. A nil dependency keeps exactly
 // that capability at stable 503 rather than panicking.
 func NewC5c2Assistant(base C5c2Base, deps c5c2Deps) any {
+	return NewC5c2AssistantWithUploads(base, deps, nil)
+}
+
+// NewC5c2AssistantWithUploads supplies the two authoritative upload reads separately, keeping function-typed fields
+// out of the dependency record and preserving the older constructor for focused room/session tests.
+func NewC5c2AssistantWithUploads(base C5c2Base, deps c5c2Deps, uploads UploadOwnershipAuthority) any {
 	if base == nil {
 		return nil
 	}
-	return &c5c2Assistant{C5c2Base: base, deps: deps}
+	return &c5c2Assistant{C5c2Base: base, deps: deps, uploads: uploads}
 }
 
 func (a *c5c2Assistant) C5c2Models() *models.Component {
@@ -102,6 +117,20 @@ func (a *c5c2Assistant) PublishRecordingSourceTodo(ctx context.Context, row db.T
 		return ErrHostPortUnavailable
 	}
 	return a.deps.PublishTodo(ctx, row)
+}
+
+func (a *c5c2Assistant) SpaceRecordingForUpload(ctx context.Context, rawID string) (bool, error) {
+	if a.uploads == nil {
+		return false, ErrHostPortUnavailable
+	}
+	return a.uploads.SpaceRecordingForUpload(ctx, rawID)
+}
+
+func (a *c5c2Assistant) RecordingUploadDeleted(ctx context.Context, rawID string) (bool, error) {
+	if a.uploads == nil {
+		return false, ErrHostPortUnavailable
+	}
+	return a.uploads.RecordingUploadDeleted(ctx, rawID)
 }
 
 // HostC5c2Port returns the production backend for the seven private UDS methods.
@@ -153,23 +182,64 @@ func (b *c5c2Backend) PolicySnapshot(ctx context.Context, _ DomainRef) (PolicySn
 			QuietSeconds: int(policy.GuardQuiet / time.Second), LimitSeconds: int(policy.GuardLimit / time.Second),
 			AutoEnd: policy.GuardAutoEnd,
 		},
-		DebugSpeakerImport: policy.SpeakerTurnsImport,
-		RoomReadPolicy:     policy.RoomWebRead,
-		Glossary:           append([]string{}, policy.Glossary...),
-		DayStaging:         DayStagingSnapshot{WindowSeconds: 36 * 60 * 60},
+		DebugSpeakerImport:     policy.SpeakerTurnsImport,
+		RoomReadPolicy:         policy.RoomWebRead,
+		Glossary:               append([]string{}, policy.Glossary...),
+		DayStaging:             DayStagingSnapshot{WindowSeconds: 36 * 60 * 60},
+		LiveExplainerSupported: true,
+		LiveExplainerEnabled:   policy.LiveExplainerEnabled,
+		LiveExplainerContext:   policy.LiveExplainerContext,
+		PrivateAskSupported:    true,
+		PrivateAskEnabled:      policy.PrivateAskEnabled,
+		PrivateAskMode:         policy.PrivateAskMode,
 	}
 	var upload bool
-	if _, err := a.Setting(ctx, settings.RecordingDayAudioUploadKey, &upload); err != nil {
-		return PolicySnapshot{}, err
+	// Reading the separate day-audio staging row fails closed to false on error so an unrelated row failure
+	// never breaks guard, glossary, or meeting companion policy reads.
+	if _, err := a.Setting(ctx, settings.RecordingDayAudioUploadKey, &upload); err == nil {
+		out.DayStaging.UploadEnabled = upload
 	}
-	out.DayStaging.UploadEnabled = upload
 	if machine, session := a.MainSession(ctx); machine != "" && session != "" {
 		out.Main = &SessionRef{MachineID: machine, SessionID: session}
 	}
 	if out.Glossary == nil {
 		out.Glossary = []string{}
 	}
+	out.Owner = b.ownerSnapshot(ctx)
 	return out, nil
+}
+
+// recordingOwnerCore is what the recording core says of the owner.
+type recordingOwnerCore interface {
+	Zone() *time.Location
+	OutputLang(r *recordingwire.Recording) recordingwire.Language
+	WritingOwner(lang recordingwire.Language) recordingwire.Owner
+	DayRecapClock() (recordingwire.Clock, bool)
+}
+
+// ownerSnapshot is empty while the knowledge base is not open: the caller keeps what it was told last.
+func (b *c5c2Backend) ownerSnapshot(ctx context.Context) OwnerSnapshot {
+	if b.ports.knowledge == nil {
+		return OwnerSnapshot{}
+	}
+	raw, err := b.ports.RecordingCore(ctx)
+	core, ok := raw.(recordingOwnerCore)
+	if err != nil || !ok {
+		return OwnerSnapshot{}
+	}
+	return ownerSnapshotOf(core)
+}
+
+func ownerSnapshotOf(core recordingOwnerCore) OwnerSnapshot {
+	lang := core.OutputLang(&recordingwire.Recording{})
+	out := OwnerSnapshot{Name: core.WritingOwner(lang).Name, Language: string(lang)}
+	if zone := core.Zone(); zone != nil {
+		out.Zone = zone.String()
+	}
+	if at, ok := core.DayRecapClock(); ok && at.Hour >= 0 && at.Hour < 24 && at.Minute >= 0 && at.Minute < 60 { // -1: it could not be read
+		out.Evening = fmt.Sprintf("%02d:%02d", at.Hour, at.Minute)
+	}
+	return out
 }
 
 const (
@@ -183,6 +253,12 @@ func c5c2MeetingSessionID(seed, part string) string {
 	sum := sha256.Sum256([]byte("persona-meeting:" + part + ":" + strings.ToLower(seed)))
 	sum[6], sum[8] = sum[6]&0x0f|0x40, sum[8]&0x3f|0x80
 	return fmt.Sprintf("%x-%x-%x-%x-%x", sum[:4], sum[4:6], sum[6:8], sum[8:10], sum[10:16])
+}
+
+// MeetingRoomSessionID is the deterministic room identity used before the node answers a start, so a lost answer can
+// be retried without creating a second room.
+func MeetingRoomSessionID(recording string) string {
+	return c5c2MeetingSessionID(recording, "room")
 }
 
 func (b *c5c2Backend) StartBound(ctx context.Context, req StartBoundRequest) (SessionRef, error) {
@@ -221,10 +297,33 @@ func (b *c5c2Backend) StartBound(ctx context.Context, req StartBoundRequest) (Se
 		}
 		return SessionRef{MachineID: sess.MachineID, SessionID: sess.SessionID}, nil
 	case BoundModeRoom:
-		if ref, ok := b.roomTarget(ctx, a, req.DomainRef.RecordingID); ok {
-			return b.sendToBound(ctx, a, req, ref, false)
+		ref, found, readOK := originFor(a, c5c2OriginMeeting, req.DomainRef.RecordingID)
+		if !readOK {
+			return SessionRef{}, ErrHostPortUnavailable
 		}
-		return SessionRef{}, ErrBoundTargetForbidden
+		if !found {
+			assistant, ok := a.(*c5c2Assistant)
+			if !ok {
+				return SessionRef{}, ErrBoundTargetForbidden
+			}
+			switch {
+			case assistant.deps.EnsureRoom != nil:
+				ref, err = assistant.deps.EnsureRoom(ctx, req.DomainRef.RecordingID)
+			default:
+				host := assistant.deps.RoomHost
+				if host == nil {
+					return SessionRef{}, ErrBoundTargetForbidden
+				}
+				ref, err = ensureMeetingRoom(ctx, host, req.DomainRef.RecordingID)
+			}
+			if err != nil {
+				return SessionRef{}, err
+			}
+		}
+		if ref.MachineID == "" || ref.SessionID == "" {
+			return SessionRef{}, ErrBoundTargetForbidden
+		}
+		return b.sendToBound(ctx, a, req, ref, false)
 	default:
 		return SessionRef{}, ErrBoundTargetForbidden
 	}
@@ -286,8 +385,9 @@ func (b *c5c2Backend) sendToBound(ctx context.Context, a C5c2Assistant, req Star
 		}
 		undo = rollback
 	}
-	a.UserSpoke(ctx, assistantwire.SessionRef{MachineID: target.MachineID, SessionID: target.SessionID})
-	if err := a.SendOnce(ctx, target.MachineID, params); err != nil {
+	if err := b.sendBoundOnce(ctx, a, req.DomainRef.RecordingID, req.Mode, target, req.ClientMessageID, params, func() {
+		a.UserSpoke(ctx, assistantwire.SessionRef{MachineID: target.MachineID, SessionID: target.SessionID})
+	}); err != nil {
 		if c5c2NotDelivered(err) {
 			undo()
 		}
@@ -330,8 +430,13 @@ func (b *c5c2Backend) SendBound(ctx context.Context, req SendBoundRequest) (Boun
 		}
 		undo = rollback
 	}
-	a.UserSpoke(ctx, assistantwire.SessionRef{MachineID: req.Target.MachineID, SessionID: req.Target.SessionID})
-	if err := a.SendOnce(ctx, req.Target.MachineID, params); err != nil {
+	err = b.sendBoundOnce(ctx, a, req.DomainRef.RecordingID, req.Mode, req.Target, req.ClientMessageID, params, func() {
+		a.UserSpoke(ctx, assistantwire.SessionRef{MachineID: req.Target.MachineID, SessionID: req.Target.SessionID})
+	})
+	if errors.Is(err, ErrRoomTurnSendUnknown) {
+		return BoundSendResult{State: BoundDeliveryUnknown}, nil
+	}
+	if err != nil {
 		if c5c2NotDelivered(err) {
 			undo()
 			return BoundSendResult{State: BoundDeliveryNotSent}, nil

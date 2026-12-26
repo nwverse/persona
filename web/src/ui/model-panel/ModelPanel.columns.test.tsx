@@ -431,7 +431,7 @@ describe("the model panel's columns", () => {
     // the row names the model and what it takes, never the provider the left column already says
     expect(label(rows()[0])).toBe("GPT-5.5");
     expect(rows()[0].textContent).not.toContain("Claude Code");
-    expect(rows()[0].querySelector("[data-row-id]")).toBeNull(); // the id is the name, but for its letters' case
+    expect(rows()[0].querySelector("[data-row-id]")).toBeNull(); // rows never render a third-line model ID (#42079)
   });
 
   it("groups models by series (Orchestrator under Gemini, GPT-OSS under GPT) with Other for unrecognized rows in three-column mode", async () => {
@@ -563,7 +563,7 @@ describe("the model panel's columns", () => {
     ]);
   });
 
-  it("an Agent's Claude Code default entry: Default model, the model it runs now on its second line and its id under it; the effort column names that model", async () => {
+  it("an Agent's Claude Code default entry: Default model, the model it runs now on its second line and its id in tooltips; the effort column names that model", async () => {
     const list: LauncherModels = { agent: "claude", models: [
       { id: "default", name: "Default (recommended)", default: true, resolved: "claude-opus-5-5", efforts: ["low", "medium", "high"] },
       { id: "opus", name: "Opus 5.5", resolved: "claude-opus-5-5", efforts: ["low", "medium", "high"] },
@@ -576,8 +576,12 @@ describe("the model panel's columns", () => {
     const entry = rows().find((r) => r.dataset.panelRow === "model:claude\ndefault")!;
     expect(label(entry)).toBe(t("ui-modelpanel.default_row"));
     expect(entry.querySelector("[data-row-description]")?.textContent).toBe(t("ui-modelpanel.default_row_runs", { model: "Opus 5.5" }));
-    expect(entry.querySelector("[data-row-id]")?.textContent).toBe("claude-opus-5-5");
-    expect(document.body.querySelector("[data-panel-levels-model]")?.textContent).toBe("Opus 5.5");
+    expect(entry.querySelector("[data-row-id]")).toBeNull();
+    expect(entry.title).toBe("claude-opus-5-5");
+    expect(entry.querySelector<HTMLElement>(".truncate")?.title).toBe("claude-opus-5-5");
+    const levelModel = document.body.querySelector<HTMLElement>("[data-panel-levels-model]")!;
+    expect(levelModel.textContent).toBe("Opus 5.5");
+    expect(levelModel.title).toBe("Opus 5.5 (claude-opus-5-5)");
   });
 });
 
@@ -1005,5 +1009,83 @@ describe("direct API provider visual distinction", () => {
       act(() => localRoot.unmount());
       host.remove();
     }
+  });
+
+  it("disables and labels not_logged_in launchers in Space/conversation pickers while keeping authenticated gateways selectable", async () => {
+    const onPick = vi.fn(async () => true);
+    const signedOutClaude: PanelProvider = {
+      id: "claude",
+      name: "Claude Code",
+      engine: "claude",
+      models: null,
+      unavailable: "Not signed in on box",
+      notLoggedIn: true,
+    };
+    const gatewayClaude: PanelProvider = {
+      id: "gw_claude",
+      name: "RelayGate Claude",
+      engine: "claude",
+      models: [{ id: "claude-sonnet-4-6", name: "Claude Sonnet 4.6", efforts: ["medium", "high"] }],
+    };
+
+    act(() => root.render(
+      <ModelPanel
+        anchor={anchor}
+        onClose={() => {}}
+        providers={[signedOutClaude, gatewayClaude]}
+        state={{ current: null, recommended: [] }}
+        scope="assistant"
+        onPick={onPick}
+      />,
+    ));
+    await flush();
+
+    // Desktop launcher column disables signed-out native claude, badges it, and auto-focuses the healthy gateway.
+    const claudeBtn = side("claude");
+    const gwBtn = side("gw_claude");
+    expect(claudeBtn.disabled).toBe(true);
+    expect(claudeBtn.querySelector("[data-launcher-not-logged-in]")?.textContent).toBe(t("ui-modelpanel.not_logged_in"));
+    expect(gwBtn.disabled).toBe(false);
+    expect(gwBtn.getAttribute("aria-pressed")).toBe("true");
+    act(() => claudeBtn.click());
+    await flush();
+    expect(gwBtn.getAttribute("aria-pressed")).toBe("true");
+
+    // Advanced Engine x Channel view keeps the signed-out Native channel visible, disabled, and badged.
+    const toggle = document.body.querySelector<HTMLButtonElement>("[data-panel-routing-toggle]")!;
+    act(() => toggle.click());
+    await flush();
+    const nativeOption = document.body.querySelector<HTMLButtonElement>('[data-panel-axis="channel"] [data-panel-axis-option="native"]')!;
+    expect(nativeOption.disabled).toBe(true);
+    expect(nativeOption.querySelector("[data-launcher-not-logged-in]")?.textContent).toBe(t("ui-modelpanel.not_logged_in"));
+
+    // Narrow LauncherRow disables non-current signed-out launchers and renders the badge.
+    const onToggle = vi.fn();
+    act(() => root.render(<LauncherRow provider={signedOutClaude} state={{ current: null, recommended: [] }} expanded={false} frozen={false} onToggle={onToggle} />));
+    const narrowRow = host.querySelector<HTMLButtonElement>("[data-panel-launcher=claude]")!;
+    expect(narrowRow.disabled).toBe(true);
+    expect(narrowRow.querySelector("[data-launcher-not-logged-in]")?.textContent).toBe(t("ui-modelpanel.not_logged_in"));
+    act(() => narrowRow.click());
+    expect(onToggle).not.toHaveBeenCalled();
+
+    // Narrow LauncherRow keeps the existing conversation's current launcher expandable so model/effort stay readable.
+    const currentSignedOut: PanelProvider = {
+      ...signedOutClaude,
+      models: [{ id: "claude-sonnet-4-6", name: "Claude Sonnet 4.6", efforts: ["medium", "high"] }],
+    };
+    act(() => root.render(
+      <LauncherRow
+        provider={currentSignedOut}
+        state={{ current: { provider: "claude", model: "claude-sonnet-4-6", effort: "high" }, recommended: [] }}
+        expanded={false}
+        frozen={false}
+        onToggle={onToggle}
+      />,
+    ));
+    const currentRow = host.querySelector<HTMLButtonElement>("[data-panel-launcher=claude]")!;
+    expect(currentRow.disabled).toBe(false);
+    expect(currentRow.querySelector("[data-launcher-not-logged-in]")?.textContent).toBe(t("ui-modelpanel.not_logged_in"));
+    act(() => currentRow.click());
+    expect(onToggle).toHaveBeenCalledTimes(1);
   });
 });

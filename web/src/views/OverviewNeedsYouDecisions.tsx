@@ -9,10 +9,11 @@ import { acceptBrief } from "../lib/accept-brief";
 import { blockedChoice, recordedRefusal } from "../lib/answer-taken";
 import { linkedDecisionEvidence } from "../lib/home-needs-you";
 import { defaultManager, sameManager } from "../lib/manager-choice";
+import { ago } from "../lib/format";
 import { href, navigate, onLinkClick, type Route } from "../lib/router";
 import { refreshTodos, useStore } from "../lib/store";
 import { latestReview } from "../lib/supervision";
-import { askOptions, hasExecutionOffer, openAsk, type Todo } from "../lib/todos";
+import { askOptions, hasExecutionOffer, hasVisualEvidence, openAsk, type Todo } from "../lib/todos";
 import { findPRAuthReadFailure } from "../lib/delivery-verification";
 import type { Interaction } from "../lib/types";
 import { ContextView } from "../ui/ContextView";
@@ -21,6 +22,7 @@ import { Icon } from "../ui/icons";
 import { RecommendedTag } from "../ui/RecommendedTag";
 import { StatusMark } from "../ui/StatusMark";
 import { DecisionVisualEvidence } from "./assistant/DecisionVisualEvidence";
+import { EvidenceLinks } from "./assistant/EvidenceLink";
 
 function requiresDetailReview(todo: Todo): boolean {
   const ask = openAsk(todo);
@@ -42,15 +44,20 @@ function decisionDirectionName(
   todo: Todo,
   directionNames: ReadonlyMap<string, string>,
   conversations: readonly { session_id: string; title?: string }[] | undefined,
+  fallbackConversation?: string,
 ): string | undefined {
   const explicit = todo.effective_direction_name?.trim();
   if (explicit) return explicit;
-  const id = todo.effective_direction_id?.trim() || todo.direction_id?.trim() || todo.supervision?.supervisor?.trim() || todo.origin?.trim() || "";
+  const id = todo.effective_direction_id?.trim() || todo.direction_id?.trim() || todo.supervision?.supervisor?.trim() || todo.origin?.trim() || fallbackConversation?.trim() || "";
   if (!id) return undefined;
   const cached = directionNames.get(id)?.trim();
   if (cached) return cached;
   const row = conversations?.find((c) => c.session_id === id);
   return row ? conversationTitle(row as Parameters<typeof conversationTitle>[0]) : undefined;
+}
+
+function normalizedLine(value: string | undefined): string {
+  return (value ?? "").replace(/\s+/g, " ").trim();
 }
 
 function OverviewDecisionRow({ todo, interactions, recheck = false }: { todo: Todo; interactions: readonly Interaction[]; recheck?: boolean }) {
@@ -66,12 +73,14 @@ function OverviewDecisionRow({ todo, interactions, recheck = false }: { todo: To
   const ask = openAsk(todo);
   const review = latestReview(todo.supervision);
   const prAuthFailure = findPRAuthReadFailure(todo, assistantDeliveryGate);
-  const direction = decisionDirectionName(todo, directionNames, conversations);
+  const direction = decisionDirectionName(todo, directionNames, conversations, ask?.ask_conversation);
   const evidence = linkedDecisionEvidence(todo, interactions);
   const runQuestion = todo.view?.reason === "agent_asks";
-  const detail = runQuestion
+  const rawDetail = runQuestion
     ? evidence[0]?.label
     : ask?.question?.trim() || ask?.verdict?.trim() || review?.reason?.trim() || review?.note?.trim();
+  const detail = rawDetail && normalizedLine(rawDetail) !== normalizedLine(todo.title) ? rawDetail : undefined;
+  const waitingAge = ask?.asked_at && !answered ? ago(ask.asked_at) : undefined;
   const options = ask ? askOptions(ask) : [];
   const kept = blockedChoice(ask) || (refused && refused.round === ask?.asked_at ? refused.choice : "");
   const canQuickPick = !runQuestion && Boolean(ask?.asked_at && options.length > 0 && !requiresDetailReview(todo));
@@ -119,6 +128,11 @@ function OverviewDecisionRow({ todo, interactions, recheck = false }: { todo: To
                 {direction}
               </span>
             )}
+            {waitingAge && (
+              <span data-overview-decision-age className="shrink-0 whitespace-nowrap text-submeta text-ink-3" title={ask?.asked_at}>
+                {waitingAge}
+              </span>
+            )}
           </span>
           {detail && <span className="mt-0.5 block truncate text-label text-ink-2">{detail}</span>}
           {!answered && prAuthFailure && (
@@ -135,7 +149,16 @@ function OverviewDecisionRow({ todo, interactions, recheck = false }: { todo: To
           </span>
         )}
       </a>
-      {ask?.visual_evidence?.screenshots?.length ? <div className="px-3 pb-2.5"><DecisionVisualEvidence key={ask.asked_at} ask={ask} todo={todo} /></div> : null}
+      {ask && (ask.link || ask.links?.length) ? (
+        <div data-overview-decision-links className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 px-3 pb-2 pl-10.5">
+          <EvidenceLinks ask={ask} todoId={todo.id} chip="field" />
+        </div>
+      ) : !ask && (review?.link || review?.links?.length) ? (
+        <div data-overview-decision-links className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 px-3 pb-2 pl-10.5">
+          <EvidenceLinks ask={{ link: review.link, links: review.links }} todoId={todo.id} chip="field" />
+        </div>
+      ) : null}
+      {ask && hasVisualEvidence(ask) ? <div className="px-3 pb-2.5"><DecisionVisualEvidence key={ask.asked_at} ask={ask} todo={todo} /></div> : null}
       {runQuestion && evidenceCards}
       <div className="flex flex-wrap items-center gap-1.5 px-3 pb-2 pl-10.5">
         {answered ? (

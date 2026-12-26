@@ -30,6 +30,8 @@ internal class AssistantConversationPreparation(
     val tagChoices: List<String>,
     val foundChats: List<FoundChat>?,
     val searchPartial: Boolean,
+    /** The tag/preview-projected snapshot the sidebar groups were built from; navigation callbacks read it live. */
+    val previewedSnapshot: AssistantSnapshot,
 )
 
 @Composable
@@ -99,7 +101,7 @@ internal fun rememberAssistantConversationPreparation(
     }
     val searchOn = pageManagement != null && !demo && AssistantSearchFeature in LocalHubFeatures.current
     val knownChats = remember(snapshot.conversations, ended, archived, history.deleted, history.titles, history.tagEdits, history.archived, history.restoring) {
-        val listed = snapshot.conversations.filter { !it.deleted && it.key !in archived && it.key !in history.deleted }.map {
+        val listed = snapshot.conversations.filter { !it.deleted && !it.isSideChat && it.key !in archived && it.key !in history.deleted }.map {
             if (it.key in ended) it.copy(status = "offline", state = "offline") else it
         }
         history.tagged((listed + history.shownArchived(openKeys(listed))).distinctBy { it.sessionId })
@@ -109,5 +111,7 @@ internal fun rememberAssistantConversationPreparation(
         query, remember(groups) { (groups.directions + groups.pinned + groups.others).distinctBy { it.sessionId } },
         knownChats.withConversationTag(history.activeTag), searchOn, pageManagement, managerKey,
         activeTag = history.activeTag)
-    return AssistantConversationPreparation(groups, beginArrange, knownChats, tagChoices, foundChats, searchPartial)
+    return AssistantConversationPreparation(
+        groups, beginArrange, knownChats, tagChoices, foundChats, searchPartial, previewedSnapshot,
+    )
 }

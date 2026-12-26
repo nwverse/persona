@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -155,7 +156,7 @@ func TestListedSessionUnreadDeletionLedger(t *testing.T) {
 	}
 }
 
-// secret_store's caller check (secretsHost.VerifySession) reads the real ledgers itself: a running non-assistant
+// secret_store's caller check (verifySecretSession) reads the real ledgers itself: a running non-assistant
 // Agent whose conversation was deleted or archived is never a known caller, cached or node-attested (assumePresent), and
 // an unreadable deletion ledger is an error rather than the non-assistant pass decorateInventory gives.
 func TestSecretStoreVerifySessionLedgers(t *testing.T) {
@@ -165,7 +166,7 @@ func TestSecretStoreVerifySessionLedgers(t *testing.T) {
 	deleted := proto.Session{MachineID: "mac", SessionID: "agent-deleted", Agent: "codex", Status: proto.StatusWorking}
 	archived := proto.Session{MachineID: "mac", SessionID: "agent-archived", Agent: "codex", Status: proto.StatusIdle}
 	ft.d.setSessions("mac", []proto.Session{live, deleted, archived})
-	h := secretsHost{s: ft.s}
+	h := ft.s.verifySecretSession
 	resetLedger := func() {
 		ft.s.deletedConversations.mu.Lock()
 		ft.s.deletedConversations.loaded, ft.s.deletedConversations.rows = false, nil
@@ -179,12 +180,12 @@ func TestSecretStoreVerifySessionLedgers(t *testing.T) {
 	if err := ft.s.noteAgentArchive(t.Context(), archived, true); err != nil {
 		t.Fatal(err)
 	}
-	if row, found, absent, err := h.VerifySession(t.Context(), "mac", live.SessionID, false); !found || absent || err != nil || row.SessionID != live.SessionID {
+	if row, found, absent, err := h(t.Context(), "mac", live.SessionID, false); !found || absent || err != nil || row.SessionID != live.SessionID {
 		t.Fatalf("live Agent = %+v found=%v absent=%v err=%v", row, found, absent, err)
 	}
 	for _, sid := range []string{deleted.SessionID, archived.SessionID} {
 		for _, assume := range []bool{false, true} {
-			if row, found, absent, err := h.VerifySession(t.Context(), "mac", sid, assume); found || !absent || err != nil {
+			if row, found, absent, err := h(t.Context(), "mac", sid, assume); found || !absent || err != nil {
 				t.Fatalf("%s (assumePresent=%v) = %+v found=%v absent=%v err=%v, want authoritative rejection", sid, assume, row, found, absent, err)
 			}
 		}
@@ -199,7 +200,7 @@ func TestSecretStoreVerifySessionLedgers(t *testing.T) {
 	ft.st.FailKey(deletedConversationsKey, errors.New("synthetic read failure"))
 	for _, key := range []string{deletedConversationsKey, agentArchivesKey} {
 		for _, assume := range []bool{false, true} {
-			if _, found, _, err := h.VerifySession(t.Context(), "mac", live.SessionID, assume); found || err == nil {
+			if _, found, _, err := h(t.Context(), "mac", live.SessionID, assume); found || err == nil {
 				t.Fatalf("unreadable %s (assumePresent=%v): found=%v err=%v, want an error", key, assume, found, err)
 			}
 		}
@@ -553,4 +554,30 @@ func BenchmarkDeletionRowsDurable(b *testing.B) {
 	}
 	b.StopTimer()
 	b.ReportMetric(float64(st.settingReads.Load())/float64(ops), "db-reads/op")
+}
+func TestKeyedResumeBlocksConversationDeletionWhileInFlight(t *testing.T) {
+	shorten(t, &conversationDeleteDrain, 500*time.Millisecond, 2*time.Second)
+	s := newTestService(t, healthHub())
+	const id = "work-0000-0000"
+	leave, err := s.admitConversationWrite(context.Background(), map[string]any{"resume_session_id": id}, nil)
+	if err != nil || !conversationWrite(devicewire.MethodResumeSessionOnce) || !s.conversationGuard.busy(id) {
+		t.Fatalf("keyed resume admission: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- s.deleteConversation(context.Background(), "server", id) }()
+	waitFor(t, "deletion waiting on the keyed resume", func() bool {
+		s.conversationGuard.mu.Lock()
+		defer s.conversationGuard.mu.Unlock()
+		return s.conversationGuard.changed != nil
+	})
+	time.Sleep(10 * time.Millisecond) // sleep-ok: hold the deletion in its drain before the resume leaves
+	leave()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("deletion after keyed resume drained: %v", err)
+		}
+	case <-time.After(300 * time.Millisecond):
+		t.Fatal("deletion was not woken by the keyed resume leaving")
+	}
 }

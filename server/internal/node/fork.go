@@ -17,6 +17,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
+	claudedesktop "github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -175,7 +176,7 @@ func (n *Node) forkWith(ctx context.Context, id, at string, o forkOptions) (newI
 	desktop := m.surface == transcript.SurfaceDesktop || desktopEntrypoint(outside.Entrypoint)
 	var desktopCwd string
 	if desktop && outside.Cwd == "" && n.sessionScope == nil {
-		desktopCwd = readClaudeDesktopIndex(n.home).About[id].Cwd
+		desktopCwd = claudedesktop.ReadIndex(n.home).About[id].Cwd
 	}
 	cwd := claudeTranscriptCwd(src, st.Cwd, outside.Cwd, m.start, m.cwd, desktopCwd)
 	if isGuest, _, _, _, _ := n.guestSessionInfo(id, cwd); isGuest || n.isGuestTranscriptPath(src) {
@@ -221,14 +222,14 @@ func (n *Node) forkWith(ctx context.Context, id, at string, o forkOptions) (newI
 			mode, effort := n.currentModes(id, m)
 			n.state.put(newID, sessionState{Launcher: st.Launcher, Cwd: st.Cwd, Model: st.Model, ModelFingerprint: st.ModelFingerprint,
 				ModelEffort: st.ModelEffort, ConfigDir: st.ConfigDir, Origin: originAside, OriginKnown: true, SideOf: o.asideOf,
-				AppMode: mode, AppModeExplicit: mode != "", AppEffort: effort, DispatchReadonly: st.DispatchReadonly, MCPPolicy: n.forkMCPPolicy(recorded, st.MCPPolicy, st.Launcher, st.Cwd),
+				AppMode: mode, AppModeExplicit: mode != "", AppEffort: effort, DispatchReadonly: st.DispatchReadonly, BoundaryConstraints: n.sessionBoundaryConstraints(id), MCPPolicy: n.forkMCPPolicy(recorded, st.MCPPolicy, st.Launcher, st.Cwd),
 				StartedAt: time.Now().UTC()})
 		}
 		n.forkMade(newID, dst)
 		return newID, midTurn, nil
 	}
 	// Reuse the original transcript's profile, even if the computer now starts plain Claude through another one.
-	next := sessionState{Launcher: st.Launcher, Cwd: st.Cwd, Model: st.Model, ModelFingerprint: st.ModelFingerprint, ModelEffort: st.ModelEffort, Guest: st.Guest, ConfigDir: st.ConfigDir, DispatchReadonly: st.DispatchReadonly}
+	next := sessionState{Launcher: st.Launcher, Cwd: st.Cwd, Model: st.Model, ModelFingerprint: st.ModelFingerprint, ModelEffort: st.ModelEffort, Guest: st.Guest, ConfigDir: st.ConfigDir, DispatchReadonly: st.DispatchReadonly, BoundaryConstraints: n.sessionBoundaryConstraints(id)}
 	if identity.IsAssistantDir(st.Cwd) || n.isAssistantSession(id) {
 		next.Origin, next.OriginKnown = st.Origin, st.OriginKnown
 		next.SupervisionInstructions = st.SupervisionInstructions
@@ -369,7 +370,7 @@ func (n *Node) forkRuntime(ctx context.Context, s proto.Session, at string) (str
 	}
 	if n.state != nil {
 		sourceState, recorded := n.state.get(s.SessionID)
-		n.state.put(newID, sessionState{Launcher: s.Launcher, Cwd: s.Cwd, Model: s.Model, DispatchReadonly: sourceState.DispatchReadonly,
+		n.state.put(newID, sessionState{Launcher: s.Launcher, Cwd: s.Cwd, Model: s.Model, DispatchReadonly: sourceState.DispatchReadonly, BoundaryConstraints: n.sessionBoundaryConstraints(s.SessionID),
 			MCPPolicy: n.forkMCPPolicy(recorded, sourceState.MCPPolicy, s.Launcher, s.Cwd)})
 	}
 	n.forkMade(newID, dst)
@@ -440,7 +441,7 @@ func (n *Node) forkOnRuntime(ctx context.Context, h *runtimeConn, source proto.S
 			if n.state != nil {
 				n.state.put(out.ID, sessionState{Cwd: st.Cwd, Launcher: st.Launcher, Model: st.Model,
 					ModelFingerprint: st.ModelFingerprint, ModelEffort: st.ModelEffort, AppMode: st.AppMode, AppModeExplicit: st.AppModeExplicit, AppEffort: st.AppEffort,
-					DispatchReadonly: st.DispatchReadonly,
+					DispatchReadonly: st.DispatchReadonly, BoundaryConstraints: n.sessionBoundaryConstraints(source.SessionID),
 					MCPPolicy:        n.forkMCPPolicy(recorded, st.MCPPolicy, st.Launcher, st.Cwd),
 					RuntimeAssistant: true, RemoteAgent: st.RemoteAgent || h.remoteAgent(), Origin: st.Origin, OriginKnown: true, StartedAt: time.Now().UTC()})
 			}
@@ -450,15 +451,13 @@ func (n *Node) forkOnRuntime(ctx context.Context, h *runtimeConn, source proto.S
 				branch = &proto.Session{SessionID: out.ID}
 			}
 			startParams := runtimeStartParams{
-				Cwd:             firstNonEmpty(st.Cwd, source.Cwd),
-				Launcher:        firstNonEmpty(st.Launcher, source.Launcher),
-				Model:           firstNonEmpty(st.Model, source.Model),
-				Effort:          firstNonEmpty(st.ModelEffort, source.Effort),
-				PermissionMode:  st.AppMode,
-				EnforceReadonly: st.DispatchReadonly,
+				Cwd: firstNonEmpty(st.Cwd, source.Cwd), Launcher: firstNonEmpty(st.Launcher, source.Launcher),
+				Model: firstNonEmpty(st.Model, source.Model), Effort: firstNonEmpty(st.ModelEffort, source.Effort),
+				PermissionMode: st.AppMode, EnforceReadonly: st.DispatchReadonly,
 			}
 			n.recordAgyRuntimeStart(h, branch, startParams)
 			n.recordRuntimeStart(h, branch, startParams, "")
+			n.applySessionBoundaryConstraints(out.ID, n.sessionBoundaryConstraints(source.SessionID))
 			if st.RemoteAgent && n.state != nil {
 				n.state.update(out.ID, func(forked *sessionState) bool {
 					if forked.RemoteAgent {

@@ -10,9 +10,10 @@ import (
 
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/identity"
-	"github.com/nwverse/persona/server/internal/lazyre"
 	larkgate "github.com/nwverse/persona/server/internal/node/larkgate"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/secgate"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // spaceMain is PERSONA_SPACE outside any space: the assistant's main conversations and the ones beside them.
@@ -90,9 +91,9 @@ func (n *Node) assistantLarkEnvWithLease(cwd, session string, sessionScoped bool
 	defer cancel()
 	cfg := n.assistantLark(ctx)
 	basePath := os.Getenv("PATH")
-	if opGuardActive(n.dir) {
-		_ = ensureOpGuard(n.dir)
-		basePath = prependPathList(basePath, opGuardBinDir(n.dir))
+	if secgate.OpGuardActive(n.dir) {
+		_ = secgate.EnsureOpGuard(n.dir)
+		basePath = prependPathList(basePath, secgate.OpGuardBinDir(n.dir))
 	}
 	path := bin + string(os.PathListSeparator) + basePath
 	// Non-login shells may lack the CLI's install directory. Keep existing commands first.
@@ -104,7 +105,7 @@ func (n *Node) assistantLarkEnvWithLease(cwd, session string, sessionScoped bool
 	}
 	env = []string{"PATH=" + path, "PERSONA_ASSISTANT_BIN=" + bin,
 		"PERSONA_SPACE=" + space}
-	env = append(env, opGuardEnvList(n.dir)...)
+	env = append(env, secgate.OpGuardEnvList(n.dir)...)
 	if kind := n.trackKind(cwd); kind != "" {
 		env = append(env, trackKindEnv+"="+kind) // track_kind_env.go
 	}
@@ -113,14 +114,14 @@ func (n *Node) assistantLarkEnvWithLease(cwd, session string, sessionScoped bool
 	}
 	wrote := map[string]bool{}
 	for _, g := range cfg.Gates {
-		if !safeCommandName(g.Command) || g.Script == "" {
+		if !larkgate.SafeCommandName(g.Command) || g.Script == "" {
 			continue
 		}
 		script := n.gateScript(cwd, &g)
 		if script == "" {
 			continue
 		}
-		wrapper := gateCommandWrapper(g, script)
+		wrapper := larkgate.GateCommandWrapper(g, script)
 		_ = os.WriteFile(filepath.Join(bin, g.Command), []byte(wrapper), 0o755)
 		wrote[g.Command] = true
 		held := map[string]bool{} // credentials the proxy adds: not for the assistant's process
@@ -158,7 +159,7 @@ func (n *Node) assistantLarkEnvWithLease(cwd, session string, sessionScoped bool
 		slices.Sort(keys)
 		wroteBase := false
 		for _, k := range keys {
-			if held[k] || !envName.MatchString(k) || compat.ReservedEnv(k) || k == "PATH" {
+			if held[k] || !isValidEnvName(k) || compat.ReservedEnv(k) || k == "PATH" {
 				continue
 			}
 			v := g.Env[k]
@@ -169,7 +170,7 @@ func (n *Node) assistantLarkEnvWithLease(cwd, session string, sessionScoped bool
 		}
 		// The address is the process's way to the proxy even when the gate names no other environment of its own: it
 		// must not stay out just because g.Env is empty or lacks g.BaseEnv (#13540).
-		if base != "" && !wroteBase && !held[g.BaseEnv] && envName.MatchString(g.BaseEnv) && !compat.ReservedEnv(g.BaseEnv) && g.BaseEnv != "PATH" {
+		if base != "" && !wroteBase && !held[g.BaseEnv] && isValidEnvName(g.BaseEnv) && !compat.ReservedEnv(g.BaseEnv) && g.BaseEnv != "PATH" {
 			env = append(env, g.BaseEnv+"="+base)
 		}
 	}
@@ -182,17 +183,17 @@ func (n *Node) assistantLarkEnvWithLease(cwd, session string, sessionScoped bool
 			p := filepath.Join(bin, e.Name())
 			if e.Name() == "lark-cli" {
 				if e.Type().IsRegular() {
-					removeLarkCLIWrapper(p)
+					larkgate.RemoveLegacyLarkCLIWrapper(p)
 				}
 				continue
 			}
-			if b, err := os.ReadFile(p); err == nil && (strings.Contains(string(b), gateWrapperMark) || strings.Contains(string(b), legacyWrapperMark)) {
+			if b, err := os.ReadFile(p); err == nil && (strings.Contains(string(b), larkgate.GateWrapperMark) || strings.Contains(string(b), larkgate.LegacyWrapperMark)) {
 				_ = os.Remove(p)
 			}
 		}
 	}
 	if cfg.CLI != nil && cfg.CLI.Profile != "" {
-		env = append(env, larkProfileEnvName+"="+cfg.CLI.Profile)
+		env = append(env, larkgate.LarkProfileEnvName+"="+cfg.CLI.Profile)
 	}
 	name = func(id string) {
 		if id == "" {
@@ -216,13 +217,31 @@ func (n *Node) assistantLarkEnvWithLease(cwd, session string, sessionScoped bool
 	return env, release, name
 }
 
-// Only the two historical Persona headers identify a managed lark-cli script.
-func removeLarkCLIWrapper(path string) { larkgate.RemoveLegacyLarkCLIWrapper(path) }
+// hasGateUsageWrapper checks the assistant's launch directory for a wrapper
+// that handles usage before loading any extension code.
+func (n *Node) hasGateUsageWrapper(launchCwd string, g proto.CommandGate) bool {
+	script := n.gateScript(launchCwd, &g)
+	if launchCwd == "" || !larkgate.SafeCommandName(g.Command) || script == "" {
+		return false
+	}
+	body, err := larkgate.ReadSafeRegularBodyFile(filepath.Join(n.assistantBin(launchCwd), g.Command))
+	return err == nil && string(body) == larkgate.GateCommandWrapper(g, script)
+}
 
-// gateWrapperMark / legacyWrapperMark are defined with the shared wrapper rules
-// in larkgate_usage.go (W10-1d2) and re-exported from internal/node/larkgate.
-
-var envName = lazyre.New(`^[A-Z_][A-Z0-9_]*$`)
-
-// safeCommandName: a plain file name for a command on PATH.
-func safeCommandName(s string) bool { return larkgate.SafeCommandName(s) }
+// isValidEnvName reports whether s matches ^[A-Z_][A-Z0-9_]*$.
+func isValidEnvName(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' || c == '_' {
+			continue
+		}
+		if i > 0 && c >= '0' && c <= '9' {
+			continue
+		}
+		return false
+	}
+	return true
+}

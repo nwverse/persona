@@ -81,11 +81,12 @@ nonisolated enum Supervision {
         return (!silent || attention) && reply.map(showReply) == true
     }
 
-    /// Finished assistant words for the owner, as the hub's formal reply (#38608): no progress narration, heartbeat,
+    /// Finished assistant answer for the owner (words or HTML page, #38608, #41874): no progress narration, heartbeat,
     /// runtime placeholder or retrying error.
     static func isFormalReply(_ item: Item) -> Bool {
         guard isAnswerText(item), item.narration != true, item.codexHeartbeatQuiet != true, item.isError != true,
               item.modelRefusal == nil else { return false }
+        if item.kind == .visualization { return true }
         let text = (item.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         if text.hasSuffix("（正在重试）") { return false } // i18n-ignore: transcript marker
         let bare = text.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".。!！ ")) // i18n-ignore: punctuation
@@ -167,8 +168,7 @@ nonisolated enum Supervision {
     }
 
     static func isAnswerText(_ item: Item) -> Bool {
-        item.kind == .text && item.role == "assistant" &&
-            !(item.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        item.hasAnswerContent
     }
 }
 

@@ -8,7 +8,7 @@ import { glanceProgress, glanceWho, taskGlance, todoGlance, type GlanceContext, 
 import { parseCoreTaskIdleReason, parseCoreTaskPhase } from "../../lib/task-core-wire";
 import { parseTaskWaitKind, type CoreTaskWait } from "../../lib/task-wait-wire";
 import type { TodoWait } from "../../lib/todo-wait-wire";
-import type { Todo } from "../../lib/todos";
+import { failedToStart, type Todo } from "../../lib/todos";
 import type { Session } from "../../lib/types";
 import { taskWaitWords } from "./status";
 import type { TaskDetailRow } from "./types";
@@ -19,7 +19,7 @@ export interface CoreGlanceFacts extends GlanceContext {
   failure?: string;
 }
 
-type CoreGlanceTask = Partial<Pick<TaskDetailRow, "phase" | "idle" | "working" | "needs" | "done_at" | "cancelled_at" | "start_error" | "agents" | "supervision" | "plan_id">> & {
+type CoreGlanceTask = Partial<Pick<TaskDetailRow, "phase" | "idle" | "working" | "needs" | "done_at" | "cancelled_at" | "start_error" | "agents" | "supervision" | "plan_id" | "planned_run">> & {
   due_at?: string | null;
   /** As the task sends it, or in a To-dos wait's words (lib/todo-domain-wire.ts coreWaitToTodoWait). */
   wait?: CoreTaskWait | (TodoWait & Pick<CoreTaskWait, "blocked_by">) | null;
@@ -45,7 +45,7 @@ export function coreGlanceState(task: CoreGlanceTask, facts: CoreGlanceFacts): G
       return { kind: "verify" };
     case "needs_you": {
       const ask = task.needs?.kind;
-      if (task.start_error && (!ask || ask === "retry")) return failed;
+      if (task.start_error && (!ask || ask === "retry") && failedToStart(task)) return failed;
       return ask === "verify" ? { kind: "verify" } : { kind: "needs_you", ask, since: task.needs?.since };
     }
     case "working":
@@ -65,7 +65,7 @@ export function coreGlanceState(task: CoreGlanceTask, facts: CoreGlanceFacts): G
       return { kind: "waiting", begun, what: task.wait ? waitWords(task.wait, facts.now) : t("tasks-core.phase_waiting") };
     }
   }
-  if (task.start_error) return failed;
+  if (task.start_error && failedToStart(task)) return failed;
   // a newer manager's phase: the words the task lists have for it, not a task nobody started
   if (task.phase && !phase) return { kind: "waiting", begun: true, what: t("tasks-core.phase_unknown") };
   switch (task.idle && known(parseCoreTaskIdleReason(task.idle.reason))) {
@@ -83,7 +83,7 @@ export function coreGlanceState(task: CoreGlanceTask, facts: CoreGlanceFacts): G
       return off ? { kind: "offline", machine: off.name, since: off.last_seen ?? task.idle?.since } : { kind: "stopped" };
     }
   }
-  return begun ? { kind: "stopped" } : { kind: "not_started", handed: !!task.plan_id };
+  return begun ? { kind: "stopped" } : { kind: "not_started", handed: !!task.plan_id || !!task.planned_run };
 }
 
 /** The card of a Core task's detail. */
@@ -92,7 +92,7 @@ export function coreTaskGlance(task: CoreGlanceTask, criteria: readonly BriefCri
   const counted = criteria.filter((c) => c.state !== "dropped");
   const by = task.due_at ? Date.parse(task.due_at) : NaN;
   return taskGlance(state, {
-    progress: glanceProgress(task.supervision ?? undefined, facts.lead), who: glanceWho(task.agents ?? [], facts.lead, undefined, state, facts),
+    progress: glanceProgress(task.supervision ?? undefined, facts.lead), who: glanceWho(task.agents ?? [], facts.lead, undefined, state, facts, task.planned_run),
     met: counted.filter((c) => c.state === "met").length, total: counted.length, dueBy: Number.isFinite(by) ? by : undefined,
   }, facts.now);
 }

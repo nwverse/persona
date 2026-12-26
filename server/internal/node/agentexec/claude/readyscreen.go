@@ -18,28 +18,54 @@ func InputBoxVisible(screen string) bool {
 		strings.Contains(screen, "manual mode on") || strings.Contains(screen, "← for agents")
 }
 
-// TrustKeys returns the keys that select "Yes, I trust this folder" on Claude
-// Code's trust dialog.
+// TrustDialogShown reports whether the screen is Claude Code's folder/repository
+// trust prompt, including while its choices are still drawing. The question has
+// used three wordings: "Do you trust this folder?", "Trust this folder?" and the
+// newer "Trust this repository?" (whose opening T is capitalized, so the match is
+// case-insensitive). The phrase is specific enough that a banner or the input box
+// carrying the same words is still the same prompt family; TrustKeys decides
+// whether an answer is actually safe to send.
+func TrustDialogShown(screen string) bool {
+	low := strings.ToLower(screen)
+	return strings.Contains(low, "trust this folder") ||
+		strings.Contains(low, "trust this repository") ||
+		strings.Contains(low, "do you trust")
+}
+
+// TrustKeys returns the keys that select "Yes, I trust this folder/repository" on
+// Claude Code's trust dialog. The cursor walks from whichever row carries the
+// ❯ marker to the Yes choice, because the newer repository prompt opens with the
+// cursor on "No, exit" and a bare Enter would decline. It returns nil when the
+// prompt is not one of the trust dialogs or no explicit Yes choice is on screen
+// yet (fail-closed: never press Enter into an unverified choice).
 func TrustKeys(screen string) []string {
-	if !strings.Contains(screen, "trust this folder") && !strings.Contains(screen, "Do you trust") {
+	if !TrustDialogShown(screen) {
 		return nil
 	}
 	lines := strings.Split(screen, "\n")
 	cur, yes := -1, -1
 	for i, l := range lines {
 		t := strings.TrimSpace(l)
-		if strings.HasPrefix(t, "❯") {
+		// The selected row is drawn with ❯ (newer prompts) or a "> " marker
+		// followed by the option label (older captures). The last marker wins: a
+		// shell line above the box can carry one too, while the dialog's own rows
+		// are the later ones. A bare ">" shell prompt left above a half-drawn box
+		// (its own cursor has not rendered yet) is not an option cursor, and a
+		// blockquote line is not one either; with no real marker cur stays -1 and
+		// the function fails closed.
+		if strings.HasPrefix(t, "❯") || strings.HasPrefix(t, "> ") {
 			cur = i
 		}
 		if strings.Contains(t, "Yes, I trust") || strings.Contains(t, "Yes, proceed") {
 			yes = i
 		}
 	}
-	if yes < 0 {
+	if yes < 0 || cur < 0 {
+		// No explicit Yes choice, or its cursor cannot be located: do not guess.
+		// The newer prompt opens with the cursor on "No, exit", so a bare Enter (or
+		// assuming the cursor is already on Yes) would decline the trust. The
+		// polling loop looks again on the next frame; Shows keeps this a known dialog.
 		return nil
-	}
-	if cur < 0 {
-		cur = yes
 	}
 	var keys []string
 	for i := cur; i < yes; i++ {
@@ -54,10 +80,10 @@ func TrustKeys(screen string) []string {
 // ThemePickerQuestion is the first-run style picker's prompt.
 const ThemePickerQuestion = "Choose the text style that looks best with your terminal"
 
-// FirstRunKeys returns the keys that get past one of Claude Code's first-run
+// firstRunKeys returns the keys that get past one of Claude Code's first-run
 // screens the node can answer by itself: the style picker, then the security
 // notes.
-func FirstRunKeys(screen string) []string {
+func firstRunKeys(screen string) []string {
 	if keys := ThemePickerKeys(screen); keys != nil {
 		return keys
 	}
@@ -77,7 +103,7 @@ func ThemePickerKeys(screen string) []string {
 		if question < 0 {
 			continue // above the picker: the shell's own prompt may draw a ❯
 		}
-		if top < 0 && StyleChoice(l) != "" {
+		if top < 0 && styleChoice(l) != "" {
 			top = i
 		}
 		if strings.Contains(l, "❯") {
@@ -124,10 +150,10 @@ func Unframed(screen string) string {
 	return b.String()
 }
 
-// StyleChoice is the option text of one line of the picker, or "" when the line
+// styleChoice is the option text of one line of the picker, or "" when the line
 // is not one. The picker may be drawn inside a box, so the choice is found
 // anywhere in the line.
-func StyleChoice(line string) string {
+func styleChoice(line string) string {
 	t := strings.TrimSpace(strings.Trim(strings.TrimSpace(line), "│|"))
 	for i := 0; i < len(t); i++ {
 		if t[i] < '0' || t[i] > '9' {
@@ -190,10 +216,10 @@ func BypassConfirmKeys(screen string) []string {
 	return append(keys, "enter")
 }
 
-// FirstRunScreen names the first-run screen the node cannot complete on its own,
+// firstRunScreen names the first-run screen the node cannot complete on its own,
 // or "" when the screen is not one. These wait for a person, so the caller
 // reports them at once instead of polling until the timeout.
-func FirstRunScreen(screen string) string {
+func firstRunScreen(screen string) string {
 	switch {
 	case strings.Contains(screen, "WARNING: Claude Code running in Bypass Permissions mode") && strings.Contains(screen, "Yes, I accept"):
 		return "Claude Code is waiting for its first Bypass Permissions confirmation: choose default permission mode, " +
@@ -206,9 +232,9 @@ func FirstRunScreen(screen string) string {
 	return ""
 }
 
-// GoneLooks counts consecutive looks whose pane host reported the pane as gone.
+// goneLooks counts consecutive looks whose pane host reported the pane as gone.
 // gone is whether this look's error is the host's no-such-pane error.
-func GoneLooks(n int, gone bool) int {
+func goneLooks(n int, gone bool) int {
 	if gone {
 		return n + 1
 	}
@@ -226,8 +252,8 @@ func NewStalled(err error) *Stalled { return &Stalled{err: err} }
 func (e *Stalled) Error() string { return e.err.Error() }
 func (e *Stalled) Unwrap() error { return e.err }
 
-// IsStalled reports whether err is a Stalled start error.
-func IsStalled(err error) bool {
+// isStalled reports whether err is a Stalled start error.
+func isStalled(err error) bool {
 	var s *Stalled
 	return errors.As(err, &s)
 }

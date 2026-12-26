@@ -82,7 +82,7 @@ func TestDeviceRemovesAComputer(t *testing.T) {
 func TestDeviceRemoveRequiresFullPrincipal(t *testing.T) {
 	h := renameHub(t)
 	mux := http.NewServeMux()
-	h.machineRemoveRoutes(mux)
+	machineremove.RegisterRoutes(mux, h.machineRemoveDeps())
 
 	for _, tc := range []struct {
 		name string
@@ -153,19 +153,21 @@ func TestCompromisedNodeRevocationHubGuards(t *testing.T) {
 	h.trust.revocations.Add(machineremove.RevocationRecord{MachineID: "rev-ssh", RevokedBy: "admin"})
 
 	// 1. [P0 #1 Bug B + Pass 2 P2] Relayed spoofed hubRecord must NOT sync, while direct duplicate from Center DOES sync.
-	h.public.id, h.mesh.running, h.mesh.group, h.mesh.groupUnread = "hub-member", true, meshGroup{Center: "hub-center", Term: 5}, false
-	h.mesh.peers, h.mesh.records, h.mesh.seenAt, h.mesh.changed = map[string]db.Peer{"hub-rogue": {HubID: "hub-rogue"}, "hub-center": {HubID: "hub-center"}}, map[string]*hubRecord{}, map[string]time.Time{}, make(chan struct{})
+	h.public.id = "hub-member"
+	h.peerComponent().ResetFixture(true, meshGroup{Center: "hub-center", Term: 5},
+		map[string]db.Peer{"hub-rogue": {HubID: "hub-rogue"}, "hub-center": {HubID: "hub-center"}}, nil, nil)
 	rogue, centerPeer := &peerLink{HubID: "hub-rogue", Ctx: t.Context()}, &peerLink{HubID: "hub-center", Ctx: t.Context()}
-	h.mesh.links = map[string]*peerLink{"hub-rogue": rogue}
+	h.peerComponent().SetLink("hub-rogue", rogue)
 	triRec := &hubRecord{HubID: "hub-center", Center: "hub-center", Term: 5, Epoch: 99, Rev: 1, RevokedSync: true, RevokedMachines: []wireids.MachineID{"rev-link", "rev-ssh", "rev-tri"}}
 	h.meshRecord(rogue, triRec)
-	if h.mesh.records["hub-center"] == nil || h.isMachineRevoked("rev-tri", "") || !h.isMachineRevoked("rev-link", "") {
+	if h.recordOf("hub-center") == nil || h.isMachineRevoked("rev-tri", "") || !h.isMachineRevoked("rev-link", "") {
 		t.Fatal("relayed hubRecord failed to record or unexpectedly synced revocations")
 	}
-	h.mesh.links = map[string]*peerLink{"hub-center": centerPeer}
+	h.peerComponent().SetLink("hub-rogue", nil)
+	h.peerComponent().SetLink("hub-center", centerPeer)
 	h.meshRecord(centerPeer, triRec)
 	eventually(t, 3*time.Second, "direct duplicate Center hubRecord syncs rev-tri", func() bool { return h.isMachineRevoked("rev-tri", "") })
-	h.mesh.running = false
+	h.peerComponent().SetRunning(false)
 
 	// 2. [P0 #2] devicesConfigFor skips revoked machines so ShareAuthorities omits them and real PG share_machine_authorities stays retired.
 	if _, ok := h.devicesConfigFor(h.devicesOwner()).ShareAuthorities["rev-link"]; ok {
@@ -253,7 +255,7 @@ func TestCompromisedNodeRevocationHubGuards(t *testing.T) {
 	// 5. [P2 #12, #14] POST /machines/{id}/confirm rejects revoked (403) and POST /machines/{id}/revoke rejects non-full principals (403).
 	mux := http.NewServeMux()
 	h.machineTrustRoutes(mux)
-	h.machineRemoveRoutes(mux)
+	machineremove.RegisterRoutes(mux, h.machineRemoveDeps())
 	w := httptest.NewRecorder()
 	mux.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/v1/machines/rev-link/confirm", nil))
 	if w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), `"machine_revoked"`) {

@@ -89,14 +89,37 @@ class ClassificationTests(unittest.TestCase):
 
 
 class ExcludePatternTests(unittest.TestCase):
+    def test_snapshot_basename_only(self):
+        home = Path("/h/.persona")
+        patterns = pb.exclude_patterns(home, [])
+        self.assertIn("stage1-snapshot.json.gz", patterns)
+        directory = home / "extensions/demo/checkpoints"
+
+        def excluded(path):
+            return any(item.match(pattern) for item in (path, *path.parents) for pattern in patterns)
+
+        self.assertTrue(excluded(directory / "stage1-snapshot.json.gz"))
+        self.assertFalse(excluded(directory / "state.json"))
+        self.assertFalse(excluded(directory / "stage1-snapshot.json.gz.old"))
+
     def test_patterns_are_anchored_at_their_roots(self):
         home, kb = Path("/h/.persona"), Path("/srv/kb")
         lines = pb.exclude_patterns(home, [kb])
         self.assertIn("/h/.persona/bin", lines)
         self.assertIn("/h/.persona/*.log", lines)
+        self.assertIn("/h/.persona/.heavy-disk-pressure.json*", lines)
+        self.assertIn("/h/.persona/extensions/machine-tools", lines)
+        self.assertIn("/h/.persona/plugins/machine-tools", lines)
+        self.assertIn("/h/.persona/managers/*/extensions/machine-tools", lines)
+        self.assertIn("/h/.persona/managers/*/plugins/machine-tools", lines)
         self.assertIn("/h/.persona/managers/*/cache", lines)
+        for name in ("bin", "run", "*.sock", "node-attach.*", "node-spool.jsonl*", "owner-lines.json*", "report-outbox",
+                     "start-requests", "finished-terminal-tails"):
+            self.assertIn(f"/h/.persona/managers/*/{name}", lines)
         self.assertIn("/srv/kb/.search", lines)
         self.assertIn("/srv/kb/recordings/*/attachments/audio", lines)
+        self.assertIn("/srv/kb/.heavy-disk.lock", lines)
+        self.assertNotIn("/h/.persona/.heavy-disk.lock", lines)
         self.assertNotIn("/h/.persona/.search", lines)
         self.assertEqual(lines[-1], "!/h/.persona/docker/db-password")
         self.assertIn("/h/.persona/docker/*", lines)

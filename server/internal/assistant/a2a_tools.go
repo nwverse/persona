@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"slices"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/assistant/a2adirectory"
@@ -13,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/custody"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/outboundonce"
 	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
 	"github.com/nwverse/persona/server/internal/assistant/toolscope"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -44,7 +44,6 @@ func (s *Service) a2aTool(ctx context.Context, ref a2aRef, name string, args jso
 		// a2a_read: a conversation to read, as agent_read gives it; it changes no task, so nothing to deliver.
 		return proto.TextResult(text, false)
 	}
-	s.a2aSignal()
 	data, err := json.Marshal(out)
 	if err != nil {
 		return proto.TextResult(err.Error(), true)
@@ -84,6 +83,9 @@ type a2aToolArgs struct {
 }
 
 type a2aTaskView = assistantwire.A2ATaskView
+
+// a2aComputer is a row of a2a_sessions' computers (models/agent_presets.go).
+type a2aComputer = models.A2AComputer
 
 // The task projection lives with the moved engine as (*a2aTask).View; the
 // a2aTask alias is non-local, so root cannot declare another method on it.
@@ -150,27 +152,26 @@ func (s *Service) a2aToolCall(ctx context.Context, st a2aStore, cfg assistantwir
 			} else if err := s.a2aCanSendMessage(ctx, c.Ref, a.a2aRef, a.Text); err != nil {
 				return nil, err
 			}
-			var opts a2aSendOpts
-			if opts, err = s.a2aValidateSendOpts(ctx, c, a2aSendOpts{Priority: a.Priority, OwnerAuthorized: a.OwnerAuthorized, Interrupt: a.Interrupt}); err != nil {
-				return nil, err
-			}
-			if old, err := decodeA2A(st.A2ARequest(ctx, c.Owner, a.ID)); err == nil && old == nil && relaypriority.ValidA2AID(a.ID) && relaypriority.ValidA2AText(a.Text) &&
-				(a.Context == "" || relaypriority.ValidA2AID(a.Context)) && a.a2aRef != c.Ref && (launch != nil || !s.a2aTargetHiddenByPrivacy(ctx, c.Ref, a.a2aRef) && s.a2aAllowed(ctx, cfg, a.a2aRef)) {
-				// A new hand-off, not a retry of one already made (a2aStart answers those). Resolve ONCE via
-				// DraftFromA2ASend -> launch.Resolve before confirmation and persistence so a2aLaunch reuses it.
-				where := a.CWD
-				if launch != nil {
-					if err := s.resolveA2ALaunch(ctx, cfg, c.Ref, a.a2aRef, a.Context, launch); err != nil {
-						return nil, err
-					}
-					launch.Resolved.DelegatedReadScopes, err = readAccess(s).Grant(ctx, c.Ref.Machine, c.Ref.Session, toolscope.AssistantCaller(ctx), a.ReadScopes)
-					if err != nil {
-						return nil, err
-					}
-					where = models.LaunchWhere(s.lang(ctx), launch.CWD, launch.Tier, launch.Resolved)
+			opts := a2aSendOpts{Priority: a.Priority, OwnerAuthorized: a.OwnerAuthorized, Interrupt: a.Interrupt}
+			if launch == nil {
+				// Let admission resolve the peer and recognize retries before asking about a new task.
+				opts.ConfirmPeer = func(peer proto.Session) error {
+					return s.a2aConfirm(ctx, c.Ref, a.a2aRef, &peer, "", a.Text, args)
 				}
-				if err := s.a2aConfirm(ctx, c.Ref, a.a2aRef, launch != nil, where, a.Text, args); err != nil {
-					return nil, err
+			} else {
+				// Let admission validate target, recognize retries, and verify launch policy before
+				// resolving the launch plan, granting read scopes, and asking for confirmation.
+				opts.PrepareLaunch = func(dev Device, launch *a2aLaunch) error {
+					if err := s.resolveA2ALaunch(ctx, c.Ref, dev, launch); err != nil {
+						return err
+					}
+					var grantErr error
+					launch.Resolved.DelegatedReadScopes, grantErr = readAccess(s).Grant(ctx, c.Ref.Machine, c.Ref.Session, toolscope.AssistantCaller(ctx), a.ReadScopes)
+					if grantErr != nil {
+						return grantErr
+					}
+					where := models.LaunchWhere(s.lang(ctx), launch.CWD, launch.Tier, launch.Resolved)
+					return s.a2aConfirm(ctx, c.Ref, a.a2aRef, nil, where, a.Text, args)
 				}
 			}
 			t, err = s.a2aStart(ctx, st, cfg, c, a.a2aRef, a.ID, a.Context, a.Text, a.Wake == nil || *a.Wake, launch, opts)
@@ -179,29 +180,24 @@ func (s *Service) a2aToolCall(ctx context.Context, st a2aStore, cfg assistantwir
 		if v, card, err := s.answerChainCardOnA2A(ctx, st, cfg, c, a.Task, a.ID, a.Text); card {
 			return v, err // its answer to a card of the agent it started (card_route.go)
 		}
-		if t, err := s.a2aGet(ctx, st, cfg, c, a.Task); err == nil && t.Owner == c.Owner && t.State == a2aInput &&
-			relaypriority.ValidA2AID(a.ID) && relaypriority.ValidA2AText(a.Text) && !slices.ContainsFunc(t.Events, func(e a2aEvent) bool { return e.ID == a.ID }) {
-			// An answer that would be sent, not a retry of one already sent (a2aContinue).
-			if err := s.a2aCanSendMessage(ctx, c.Ref, t.Target(), a.Text); err != nil {
-				return nil, err
-			}
-			if err := s.a2aConfirm(ctx, c.Ref, t.Target(), false, "", a.Text, args); err != nil {
-				return nil, err
-			}
-		}
-		t, err = s.a2aMutate(ctx, st, cfg, c, a.Task, func(t *a2aTask) (bool, error) {
-			if t.Owner != c.Owner {
-				return false, errA2ANotFound
-			}
-			if err := s.a2aCanSendMessage(ctx, c.Ref, t.Target(), a.Text); err != nil {
-				return false, err
-			}
-			return s.a2aContinueWithPlan(ctx, t, a.ID, a.Text)
+		t, err = s.a2aContinueTask(ctx, st, cfg, c, a.Task, a.ID, a.Text, a2ahop.ContinueOpts{
+			CheckSendPolicy: true,
+			Confirm: func(target a2aRef) error {
+				return s.a2aConfirm(ctx, c.Ref, target, nil, "", a.Text, args)
+			},
 		})
 	case "a2a_report":
+		committed := false
 		t, err = s.a2aMutate(ctx, st, cfg, c, a.Task, func(t *a2aTask) (bool, error) {
-			return a2aReport(t, c.Ref, a.ID, a.State, a.Text)
+			changed, reportErr := a2aReport(t, c.Ref, a.ID, a.State, a.Text)
+			if reportErr == nil {
+				committed = changed
+			}
+			return changed, reportErr
 		})
+		if err == nil && committed {
+			s.a2aSignal()
+		}
 	case "a2a_cancel":
 		t, err = s.a2aCancelTool(ctx, st, cfg, c, a.Task, args)
 	default:
@@ -322,12 +318,13 @@ func (s *Service) convergeInterruptedA2ATask(ctx context.Context, targetMachine,
 	}
 }
 
-// a2aConfirm asks the phone before an assistant conversation hands text to another session, or to a new one in
-// folder where, through A2A (health.go confirmOutboundTo / privacy.Decide: at once when the text stays inside the
-// caller's custody boundary or needs no confirming). Other senders are not asked.
-func (s *Service) a2aConfirm(ctx context.Context, from, to a2aRef, newDescendant bool, where, text string, args json.RawMessage) error {
-	if !s.isAssistantConversation(ctx, from.Machine, from.Session) {
-		return nil
+// A peer is supplied only for a new assignment. Launches and replies on an existing task
+// keep their usual outbound privacy checks.
+func (s *Service) a2aConfirm(ctx context.Context, from, to a2aRef, peer *proto.Session, where, text string, args json.RawMessage) error {
+	if !toolscope.AssistantCaller(ctx) && !s.isAssistantConversation(ctx, from.Machine, from.Session) {
+		if row, ok := s.a2aSessionRow(ctx, from); !ok || !row.Assistant {
+			return nil
+		}
 	}
 	label := to.Machine
 	if m, ok := s.device(ctx, to.Machine); ok && m.Name != "" {
@@ -336,7 +333,21 @@ func (s *Service) a2aConfirm(ctx context.Context, from, to a2aRef, newDescendant
 	if where != "" {
 		label += " · " + where
 	}
-	ok, outcome, err := s.confirmOutboundTo(ctx, from.Machine, from.Session, to.Machine, to.Session, newDescendant, "a2a_send", text, label+"\n\n"+text, args)
+	var desktop *proto.Session
+	if peer != nil && outboundonce.IndependentDesktop(*peer) {
+		desktop = peer
+		label += " · " + firstNonEmpty(clip(oneLine(peer.Title), 100), to.Session)
+	}
+	ok, outcome, err := s.confirmOutboundHandoff(ctx, from.Machine, from.Session, to.Machine, to.Session, where != "", desktop, "a2a_send", text, label+"\n\n"+text, args)
+	if ok && peer != nil && (desktop != nil || outcome != "") {
+		// A decision may have waited while the peer changed threads or became private.
+		cfg := s.a2aConfig(ctx)
+		live, lookupErr := s.a2aSession(ctx, cfg, to)
+		if lookupErr != nil || !s.a2aAllowed(ctx, cfg, from) || s.a2aTargetHiddenByPrivacy(ctx, from, to) ||
+			!outboundonce.SameTarget(*peer, live) {
+			return errA2AUnavailable
+		}
+	}
 	if err != nil || ok {
 		return err
 	}
@@ -351,49 +362,6 @@ func (s *Service) a2aCanSendMessage(ctx context.Context, from, to a2aRef, text s
 		return err
 	}
 	return s.dispatchSendGuard(withToolCaller(ctx, from.Machine, from.Session), from.Session, to.Machine, to.Session, text)
-}
-
-func a2aReport(t *a2aTask, sender a2aRef, id, state, text string) (bool, error) {
-	if sender != t.Target() {
-		return false, errA2ANotFound
-	}
-	if !relaypriority.ValidA2AID(id) || !relaypriority.ValidA2AText(text) {
-		return false, errA2AInvalid
-	}
-	kind := "status"
-	switch state {
-	case "progress":
-		kind, state = "progress", ""
-	case a2aInput, a2aComplete, a2aFailed:
-	default:
-		return false, fmt.Errorf("%w: state must be progress, input_required, completed or failed", errA2AInvalid)
-	}
-	ev := a2aReturn(t, a2aEvent{ID: id, Kind: kind, State: state, Text: text})
-	if !slices.ContainsFunc(t.Events, func(e a2aEvent) bool { return e.ID == id }) {
-		for i := len(t.Events) - 1; i >= 0; i-- {
-			e := &t.Events[i]
-			if e.Kind != "message" {
-				continue
-			}
-			// A report from the verified recipient can arrive ahead of the send's acknowledgment.
-			if e.Delivery == a2aSending || e.Delivery == a2aUncertain {
-				e.Delivery = a2aDelivered
-				t.DiscardStaleQueueAlert()
-			}
-			if e.Delivery == a2aQueued && relaypriority.A2ATerminal(state) {
-				// A verified recipient may clear undelivered work. Do not
-				// fabricate a receipt or leave its input eligible for delivery.
-				e.Delivery = a2aDiscarded
-			} else if e.Delivery != a2aDelivered {
-				return false, fmt.Errorf("%w: request is still queued; report failed or completed to clear it", errA2AInvalid)
-			}
-			if t.State == a2aSubmitted && kind == "progress" {
-				t.Append(a2aEvent{ID: randomHex(16), Kind: "status", State: a2aWorking})
-			}
-			break
-		}
-	}
-	return a2aAppendOnce(t, ev)
 }
 
 func (s *Service) a2aInbox(ctx context.Context, st a2aStore, cfg assistantwire.A2AConfig, c a2aCaller, before string) (any, error) {
@@ -448,28 +416,14 @@ func (s *Service) a2aDiscover(ctx context.Context, cfg assistantwire.A2AConfig, 
 	return out
 }
 
-func (s *Service) resolveA2ALaunch(ctx context.Context, cfg assistantwire.A2AConfig, caller, to a2aRef, contextID string, launch *a2aLaunch) error {
-	dev, err := validateA2ALaunchTarget(s, ctx, cfg, caller, to, contextID, launch)
-	if err != nil {
-		return err
-	}
-	if !cfg.LaunchAllowed() {
-		return errA2ALaunchDisabled
-	}
-	ceiling, ceilingSource := s.callerCapabilityCeiling(ctx, caller.Machine, caller.Session)
-	launch.CallerCeiling, launch.CallerCeilingSource = ceiling, ceilingSource
-	if launch.PermissionMode != "" {
-		if launch.PermissionMode, err = s.a2aLaunchPermissionMode(ctx, caller, launch.PermissionMode); err != nil {
-			return err
-		}
-	}
+func (s *Service) resolveA2ALaunch(ctx context.Context, caller a2aRef, dev Device, launch *a2aLaunch) error {
 	callerSpace := ""
 	if row, ok := s.a2aSessionRow(ctx, caller); ok {
 		callerSpace = runSpace(row)
 	}
 	resolved, _, err := s.models().ResolveLaunch(ctx, models.LaunchResolveReq{
-		Draft:   assistantwire.LaunchDraftInput{Machine: to.Machine, Workdir: launch.CWD, Branch: launch.Branch, Preset: launch.Tier, Runtime: launch.Runtime, Channel: launch.Channel, Launcher: launch.Launcher, Model: launch.Model, Effort: launch.Effort, Speed: launch.Speed, Capability: launch.Capability, LegacyPermissionMode: launch.PermissionMode},
-		DraftFn: launchadapt.DraftFromA2ASend, EntryPoint: "a2a_send", Space: callerSpace, Target: &dev, IgnorePresetPermission: true, AllowUnlistedExplicitLauncher: true, AllowManagedAgyReadonly: true, FailClosedReadonly: true, Caller: assistantwire.LaunchCallerInput{Ceiling: ceiling, CeilingSource: ceilingSource, ParentMachine: caller.Machine, ParentSession: caller.Session, Outbound: "allowed"},
+		Draft:   assistantwire.LaunchDraftInput{Machine: dev.ID, Workdir: launch.CWD, Branch: launch.Branch, Preset: launch.Tier, Runtime: launch.Runtime, Channel: launch.Channel, Launcher: launch.Launcher, Model: launch.Model, Effort: launch.Effort, Speed: launch.Speed, Capability: launch.Capability, LegacyPermissionMode: launch.PermissionMode},
+		DraftFn: launchadapt.DraftFromA2ASend, EntryPoint: "a2a_send", Space: callerSpace, Target: &dev, IgnorePresetPermission: true, AllowUnlistedExplicitLauncher: true, AllowManagedAgyReadonly: true, FailClosedReadonly: true, Caller: assistantwire.LaunchCallerInput{Ceiling: launch.CallerCeiling, CeilingSource: launch.CallerCeilingSource, ParentMachine: caller.Machine, ParentSession: caller.Session, Outbound: "allowed"},
 	})
 	if err != nil {
 		var re *rpc.Error

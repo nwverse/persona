@@ -133,6 +133,40 @@ func TestCodexRunProviderErrors(t *testing.T) {
 	}
 }
 
+func TestCodexRunProviderRefusesPermissionBypassAndOverrides(t *testing.T) {
+	dir := t.TempDir()
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{"dangerously bypass before exec", []string{"codex", "--dangerously-bypass-approvals-and-sandbox", "exec", "-s", "read-only", "-"}},
+		{"yolo before exec", []string{"codex", "--yolo", "exec", "-s", "read-only", "-"}},
+		{"full auto before exec", []string{"codex", "--full-auto", "exec", "-s", "read-only", "-"}},
+		{"approve for me before exec", []string{"codex", "--approve-for-me", "exec", "-s", "read-only", "-"}},
+		{"sandbox short flag before exec", []string{"codex", "-s", "danger-full-access", "exec", "-s", "read-only", "-"}},
+		{"sandbox attached before exec", []string{"codex", "-sworkspace-write", "exec", "-s", "read-only", "-"}},
+		{"sandbox long equals before exec", []string{"codex", "--sandbox=danger-full-access", "exec", "-s", "read-only", "-"}},
+		{"approval policy flag before exec", []string{"codex", "-a", "on-request", "exec", "-s", "read-only", "-"}},
+		{"config sandbox_mode override", []string{"codex", "-c", "sandbox_mode=danger-full-access", "exec", "-s", "read-only", "-"}},
+		{"config approval_policy override", []string{"codex", "--config=approval_policy=never", "exec", "-s", "read-only", "-"}},
+		{"config permissions override", []string{"codex", "-cpermissions.network=allow", "exec", "-s", "read-only", "-"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, _, err := CodexRunProvider(tc.args, nil, dir); err == nil {
+				t.Fatalf("CodexRunProvider(%q) unexpectedly succeeded", tc.args)
+			}
+		})
+	}
+	// Persona's own `exec -s read-only` after the exec subcommand must remain allowed.
+	got, _, err := CodexRunProvider([]string{"codex", "-m", "example-model", "exec", "--ephemeral", "-s", "read-only", "-"}, nil, dir)
+	if err != nil {
+		t.Fatalf("safe exec -s read-only failed: %v", err)
+	}
+	if !slicesContains(got, "-s") || !slicesContains(got, "read-only") {
+		t.Fatalf("exec -s read-only was dropped: %v", got)
+	}
+}
+
 func TestCodexRunProviderDropsIgnoreUserConfig(t *testing.T) {
 	newArgs, _, err := CodexRunProvider([]string{"codex", "--ignore-user-config", "exec"}, nil, t.TempDir())
 	if err != nil {
@@ -506,3 +540,96 @@ func slicesContains(s []string, want string) bool {
 type errSentinel string
 
 func (e errSentinel) Error() string { return string(e) }
+
+func TestCodexRunProviderDefaultLayers(t *testing.T) {
+	dir := t.TempDir()
+	system := filepath.Join(dir, "system.toml")
+	user := filepath.Join(dir, "config.toml")
+	write := func(path, data string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run := func(managed bool, flags ...string) modelhttp.CodexConfigTree {
+		t.Helper()
+		args := append([]string{"codex"}, flags...)
+		_, cfg, err := codexRunProvider(append(args, "exec"), nil, dir, system, managed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cfg
+	}
+	check := func(cfg modelhttp.CodexConfigTree, id string) modelhttp.CodexConfigTree {
+		t.Helper()
+		providers, _ := cfg["model_providers"].(modelhttp.CodexConfigTree)
+		provider, _ := providers[id].(modelhttp.CodexConfigTree)
+		if len(cfg) != 2 || cfg["model_provider"] != id || len(providers) != 1 || provider == nil || provider["model_catalog_url"] != nil {
+			t.Fatalf("unexpected isolated config: %#v", cfg)
+		}
+		return provider
+	}
+	write(user, `model_provider = "relay"
+model = "ignored"
+approval_policy = "never"
+sandbox_mode = "danger-full-access"
+web_search = "live"
+[hooks]
+[agents]
+[tools]
+[mcp_servers.bad]
+command = "never"
+[model_providers.relay]
+env_key = "USER_KEY"
+requires_openai_auth = false
+[model_providers.unused]
+name = "unused"
+`)
+	if p := check(run(false), "relay"); p["requires_openai_auth"] != false || p["env_key"] != "USER_KEY" {
+		t.Fatal(p)
+	}
+	write(system, `model_provider = "system"
+[model_providers.system]
+experimental_bearer_token = "fixture"
+[model_providers.relay]
+model_catalog_url = "ignored"
+env_key = "SYSTEM_KEY"
+base_url = "https://example.com/v1"
+[profiles.work]
+model_provider = "relay"
+[profiles.work.model_providers.relay]
+env_key = "PROFILE_KEY"
+`)
+	if p := check(run(false), "relay"); p["env_key"] != "USER_KEY" || p["base_url"] != "https://example.com/v1" {
+		t.Fatal(p)
+	}
+	if len(run(true)) != 0 {
+		t.Fatal("managed launcher inherited ambient configuration")
+	}
+	if p := check(run(true, "-c", "model_provider=relay"), "relay"); p["base_url"] != nil || p["env_key"] != "USER_KEY" {
+		t.Fatal(p)
+	}
+	write(user, `profile = "work"
+[model_providers.relay.auth]
+command = "fixture"
+`)
+	if p := check(run(false), "relay"); p["env_key"] != "PROFILE_KEY" || p.Tree("auth")["command"] != "fixture" {
+		t.Fatal(p)
+	}
+	if p := check(run(false, "-c", "model_providers.relay.env_key=CLI_KEY"), "relay"); p["env_key"] != "CLI_KEY" {
+		t.Fatal(p)
+	}
+	if err := os.Remove(user); err != nil {
+		t.Fatal(err)
+	}
+	if p := check(run(false), "system"); p["experimental_bearer_token"] != "fixture" {
+		t.Fatal(p)
+	}
+	write(system, "[broken")
+	if _, _, err := codexRunProvider([]string{"codex", "exec"}, nil, dir, system, false); err == nil {
+		t.Fatal("invalid system layer silently ignored")
+	}
+	if len(run(true)) != 0 {
+		t.Fatal("managed launcher read broken system layer")
+	}
+}

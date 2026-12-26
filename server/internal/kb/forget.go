@@ -37,6 +37,7 @@ func (e *Engine) ForgetSourceWithIndex(source string, archiveSources []string, u
 			return Forgotten{}, fmt.Errorf("invalid archive source %q", name)
 		}
 	}
+	defer e.Store.bumpMutationVersion()
 	defer e.Store.SearchIndexPurge() // what is forgotten leaves the search index at its next update
 	e.Store.applyMu.Lock()
 	defer e.Store.applyMu.Unlock()
@@ -59,7 +60,7 @@ func (e *Engine) ForgetSourceWithIndex(source string, archiveSources []string, u
 	for _, c := range chats {
 		if owned(c.Connector, c.Source, c.ID) {
 			out.Chats = append(out.Chats, c.ID)
-			names[c.Name] = true
+			names[c.Name], names[LogSourcePart(c.Name)] = true, true // as written before and since LogSourcePart
 		}
 	}
 	// Old timeline lines carry a display name rather than a chat ID. A shared
@@ -67,6 +68,7 @@ func (e *Engine) ForgetSourceWithIndex(source string, archiveSources []string, u
 	for _, c := range chats {
 		if !slices.Contains(out.Chats, c.ID) {
 			delete(names, c.Name)
+			delete(names, LogSourcePart(c.Name))
 		}
 	}
 	for _, p := range e.Store.People() {
@@ -234,6 +236,8 @@ func (e *Engine) ForgetSourceWithIndex(source string, archiveSources []string, u
 		}
 		e.Store.invalidatePrompt()
 		e.Store.meta.drop(e.Store.path(KindChat, id, "meta.json"))
+		e.Store.chatFactsIdx.drop(e.Store.path(KindChat, id, "meta.json"))
+		e.Store.bumpMutationVersion() // under metaMu, like the write path: no reader sees the removal under the old version
 		forgottenChats = append(forgottenChats, id)
 	}
 	for _, id := range out.People {

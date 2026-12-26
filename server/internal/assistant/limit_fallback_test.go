@@ -448,9 +448,9 @@ func TestLimitFallbackQueuedRevalidation(t *testing.T) {
 			switch change {
 			case "meeting":
 				needsRecordingModule(t)
-				_, err := r.s.meetingTurnSent("server", id, "meeting", true)
+				_, err := r.s.meetingHooks().TurnSent(context.Background(), "server", id, "meeting", true)
 				mustDo(t, err)
-				r.s.meetingTurnStarted("server", id, true)
+				r.s.meetingHooks().TurnStarted("server", id, true)
 			case "expired", "expired while busy":
 				b.Fallback.ResetsAt = at
 				mustDo(t, r.d.PutSetting(ctx, convswitch.SwitchesKey, state))
@@ -490,7 +490,7 @@ func TestLimitFallbackQueuedRevalidation(t *testing.T) {
 				limitRow(r, id, func(row *proto.Session) {
 					row.Starting, row.Status, row.State = false, proto.StatusIdle, proto.StateIdle
 				})
-				r.s.meetingTurnUserSpoke("server", id)
+				r.s.meetingHooks().TurnUserSpoke("server", id)
 				final := conversationSwitchTestDrive(t, r.s, b.ID, map[string]string{id: convswitch.Switched})
 				if got := sends.to(target); final.Items[0].Level != level || len(got) != 1 || got[0]["client_msg_id"] != b.Fallback.ContinueID {
 					t.Fatalf("wanted one %s continuation, got %s: %+v", level, final.Items[0].Level, got)
@@ -572,6 +572,9 @@ func TestLimitFallbackLeavesWhatItShould(t *testing.T) {
 	}{
 		{name: "off", id: "main-chat", set: func(r *conversationSwitchTestRig) {
 			setSettings(t, r.s, func(cfg *Settings) { cfg.LimitFallbacks = nil })
+		}},
+		{name: "autonomous without a named backup", id: "main-chat", set: func(r *conversationSwitchTestRig) {
+			setSettings(t, r.s, func(cfg *Settings) { cfg.OrchestrationPolicy, cfg.LimitFallbacks = "autonomous", nil })
 		}},
 		{name: "resets soon", id: "main-chat", row: usageLimitTurn(time.Now().Add(5 * time.Minute))},
 		{name: "no reset known", id: "main-chat", row: func(row *proto.Session) { row.TurnErrorResetsAt, row.TurnError = nil, "usage limit" }},

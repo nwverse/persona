@@ -19,6 +19,7 @@ vi.mock("../../lib/store", () => ({ useStore: (pick: (s: unknown) => unknown) =>
 
 import OverviewOutline, { DirectionDetailOutline } from "./OverviewOutline";
 import { PinnedOutline } from "./PinnedOutline";
+import { resetOutlinePinForTest } from "./outline-pin";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -43,6 +44,7 @@ beforeAll(async () => {
 beforeEach(() => {
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   resetManagerChoice();
+  resetOutlinePinForTest();
   localStorage.clear();
   apiMock.mockReset();
   apiMock.mockImplementation(async (path: string, init?: { headers?: Record<string, string> }) => (path === OUTLINE_PATH ? outlineOf(managerOf(init)) : { changed: 1 }));
@@ -116,6 +118,7 @@ describe("outline manager scoping", () => {
     await act(async () => { release?.(); });
     expect(rows()).toEqual(["n-m3"]);
   });
+
 
   it("scopes a pinned outline to its conversation's manager and opens rows there", async () => {
     await render(<PinnedOutline conversation="dir-1" main={false} manager="m2" />);

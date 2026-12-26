@@ -319,8 +319,10 @@ func (e *Engine) Compress(ctx context.Context, c *Chat) error {
 		return err
 	}
 	owner := e.knowledgeOwner()
+	summary := e.Store.Summary(KindChat, c.ID)
 	in := prompts.RenderKBCompressInput(prompts.KBCompressInput{Language: owner.Language, Name: c.Name, Kind: c.Kind, Automated: c.Kind == "mail" && !HasPeople(c),
-		Pinned: c.Pinned, People: e.pinnedPeople(c.People), Projects: e.knownProjects(), Tags: e.TopTags(40), Summary: e.Store.Summary(KindChat, c.ID), News: news})
+		Pinned: c.Pinned, People: e.pinnedPeople(c.People), Projects: e.knownProjects(strings.Join([]string{c.Name, c.Pinned, summary, news}, "\n")),
+		Tags: e.TopTags(40), Summary: summary, News: news})
 
 	var d chatDigest
 	cctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
@@ -344,16 +346,29 @@ func (e *Engine) Compress(ctx context.Context, c *Chat) error {
 	c.OneLine = oneLine(d.OneLine)
 	imp, rel := calibrateChatScore(c, d.Importance, int(d.Relevance), now)
 	applyTags(&c.Tagging, imp, rel, d.Tags, now)
+	dirtyPeople := map[string]bool{}
+	projectLinked := map[string]bool{}
 	if HasPeople(c) {
 		for _, p := range d.Projects {
-			slug := e.evolveProject(p.Name, p.Kind, p.Aliases, p.MyRole, c, link, p.Update, timelineAt(c, w, now), now)
+			slug, linked := e.evolveProjectLinked(p.Name, p.Kind, p.Aliases, p.MyRole, c, link, p.Update, timelineAt(c, w, now), now)
 			c.Projects = addUnique(c.Projects, slug)
+			for _, pid := range linked {
+				dirtyPeople[pid] = true
+				projectLinked[pid] = true
+			}
 		}
 	}
 	for _, p := range d.People {
-		e.notePersonNote(c, p.Name, p.Note)
+		if pid, noteWritten := e.notePersonNoteWritten(c, p.Name, p.Note); noteWritten {
+			dirtyPeople[pid] = true
+		}
 	}
+	var prevImp string
+	var prevRel int
+	var prevMine bool
+	var prevTaggedAt time.Time
 	written, err := e.putCompressed(c, func(cur *Chat) {
+		prevImp, prevRel, prevMine, prevTaggedAt = cur.Importance, cur.Relevance, cur.Mine, cur.TaggedAt
 		cur.Tagging, cur.OneLine, cur.TagRev = c.Tagging, c.OneLine, tagRev
 		for _, slug := range c.Projects {
 			// A project deleted while the model ran (project_trash.go) is not linked again.
@@ -382,8 +397,11 @@ func (e *Engine) Compress(ctx context.Context, c *Chat) error {
 	// signal from their scored chats and live projects so they do not stay at relevance=0 indefinitely.
 	if c.Kind == "dm" || c.Kind == "mail" {
 		for _, pid := range c.People {
-			p, written, _ := e.Store.updatePerson(pid, false, nil, func(p *Person) bool {
+			p, personWritten, _ := e.Store.updatePerson(pid, false, nil, func(p *Person) bool {
 				if p.Locked || p.Status == "ignored" {
+					return false
+				}
+				if p.Importance == c.Importance && p.Relevance == c.Relevance && slices.Equal(p.Tags, c.Tags) && !p.TaggedAt.IsZero() {
 					return false
 				}
 				p.Importance, p.Relevance = c.Importance, c.Relevance
@@ -391,24 +409,48 @@ func (e *Engine) Compress(ctx context.Context, c *Chat) error {
 				p.TaggedAt = now
 				return true
 			})
-			if written && p != nil {
+			if personWritten && p != nil {
 				e.index(KindPerson, p.ID, p.Name, p.Tagging, p.Note, p.LastSeen)
 			}
 		}
 	} else if c.Importance != "" || c.Relevance > 0 {
+		scoreInputChanged := prevTaggedAt.IsZero() || prevImp != c.Importance || prevRel != c.Relevance || prevMine != c.Mine
 		for _, pid := range c.People {
-			e.syncDerivedPersonScore(pid, now)
+			if !scoreInputChanged && !projectLinked[pid] && fileExists(e.Store.path(KindPerson, pid, "summary.md")) {
+				continue
+			}
+			if e.syncDerivedPersonScore(pid, now) {
+				dirtyPeople[pid] = true
+			}
 		}
 	}
 	for _, pid := range c.People {
+		if c.Kind == "group" && !prevTaggedAt.IsZero() && !dirtyPeople[pid] && fileExists(e.Store.path(KindPerson, pid, "summary.md")) {
+			continue
+		}
 		e.WritePersonSummary(pid)
 	}
 	return nil
 }
 
+// derivedPersonRelevanceMinDelta suppresses minor same-tier relevance jitter on already-tagged group-only people so
+// routine group compressions do not fan out no-op meta.json and summary.md rewrites across large groups.
+const derivedPersonRelevanceMinDelta = 10
+
+func absInt(x int) int {
+	if x < 0 {
+		return -x
+	}
+	return x
+}
+
+func shouldUpdateDerivedPersonScore(p *Person, imp string, rel int) bool {
+	return p.Importance != imp || p.TaggedAt.IsZero() || absInt(p.Relevance-rel) >= derivedPersonRelevanceMinDelta
+}
+
 // syncDerivedPersonScore updates an unlocked group-only person's importance/relevance from their linked scored chats
-// and live projects when no direct DM/mail chat sets their score.
-func (e *Engine) syncDerivedPersonScore(pid string, now time.Time) {
+// and live projects when no direct DM/mail chat sets their score. It reports whether meta.json was written.
+func (e *Engine) syncDerivedPersonScore(pid string, now time.Time) bool {
 	p, written, _ := e.Store.updatePerson(pid, false, nil, func(p *Person) bool {
 		if p.Locked || p.Status == "ignored" {
 			return false
@@ -417,7 +459,7 @@ func (e *Engine) syncDerivedPersonScore(pid string, now time.Time) {
 		if !ok || fromDirect {
 			return false
 		}
-		if p.Importance == imp && p.Relevance == rel && !p.TaggedAt.IsZero() {
+		if !shouldUpdateDerivedPersonScore(p, imp, rel) {
 			return false
 		}
 		p.Importance, p.Relevance, p.TaggedAt = imp, rel, now
@@ -425,7 +467,9 @@ func (e *Engine) syncDerivedPersonScore(pid string, now time.Time) {
 	})
 	if written && p != nil {
 		e.index(KindPerson, p.ID, p.Name, p.Tagging, p.Note, p.LastSeen)
+		return true
 	}
+	return false
 }
 
 // automatedSender matches mail addresses of notifications and newsletters (only the inbox is read, so a reply of

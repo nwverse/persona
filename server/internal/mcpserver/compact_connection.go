@@ -3,7 +3,6 @@ package mcpserver
 import (
 	"context"
 	"errors"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -107,7 +106,7 @@ func (s *sotaConnection) rememberAdvertisement(snapshot toolSnapshot) {
 			used += definitionSize(tool)
 		}
 		next.Advertised = &assistantwire.SOTAClientAdvertisement{Session: wireids.SessionID(snapshot.Session), Revision: snapshot.Revision,
-			UsedBytes: used, PromotedCount: len(snapshot.Promoted)}
+			UsedBytes: used}
 	}
 	s.client.CompareAndSwap(client, &next)
 }
@@ -115,15 +114,6 @@ func (s *sotaConnection) rememberAdvertisement(snapshot toolSnapshot) {
 func sotaState(ctx context.Context) *sotaConnection {
 	s, _ := ctx.Value(sotaConnectionKey{}).(*sotaConnection)
 	return s
-}
-
-// keepsListStatic reports a client whose prompt cache keys on the exact tools/list it fetched: Antigravity
-// refetches after every list_changed, and a reordered declaration prefix discards the whole cached
-// conversation (#36669). Its searches still return the matches, called through persona_tool_call, but
-// never promote, so its list stays the startup list for the session.
-func (s *sotaConnection) keepsListStatic() bool {
-	client := s.clientBudget()
-	return client != nil && client.Client == assistantwire.CapabilityBudgetAntigravity
 }
 
 func (s *sotaConnection) budget() int {
@@ -137,15 +127,6 @@ func (s *sotaConnection) current() toolSnapshot {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.visible
-}
-
-func (s *sotaConnection) advertisedPromotions(ad toolSnapshot) []string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.base.Session == ad.Session && s.base.SOTA != nil && ad.Generation >= s.binding {
-		return ad.Promoted
-	}
-	return nil
 }
 
 func (s *sotaConnection) beginDiscovery(previous toolSnapshot) (uint64, toolSnapshot) {
@@ -172,39 +153,7 @@ func (s *sotaConnection) accept(generation uint64, next toolSnapshot) (toolSnaps
 	if next.Session != s.base.Session || (next.SOTA != nil) != (s.base.SOTA != nil) {
 		s.binding = next.Generation
 	}
-	var promotion []string
-	if next.Session == s.base.Session && next.SOTA != nil {
-		promotion = s.visible.Promoted
-	}
 	s.base = next
 	s.visible = next
-	if len(promotion) > 0 {
-		startup, discovery := s.limits()
-		s.visible = next.withPromotion(s.budget(), promotion, startup, discovery)
-	}
 	return s.visible, nil
-}
-
-type sotaPromotion struct {
-	source    toolSnapshot
-	requested []string
-	render    func([]string) map[string]any
-}
-
-// finishPromotion checks the directory under the same lock as discovery and commits only after its
-// reply is sent. A stale search still returns its results for the compatibility envelope.
-func (s *sotaConnection) finishPromotion(p sotaPromotion, send func(any) bool) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.base.SOTA == nil || p.source.Session != s.base.Session || p.source.Generation != s.base.Generation {
-		send(p.render(nil))
-		return false
-	}
-	startup, discovery := s.limits()
-	next := s.base.withPromotion(s.budget(), p.requested, startup, discovery)
-	if !send(p.render(next.Promoted)) || slices.Equal(s.visible.Promoted, next.Promoted) {
-		return false
-	}
-	s.visible = next
-	return true
 }

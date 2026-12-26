@@ -2,6 +2,7 @@ package devices
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -16,6 +17,11 @@ import (
 
 // WorkoutReport contains workout aggregates only: no route coordinates and no
 // raw HealthKit sample series beyond the optional summary heart-rate values.
+const (
+	workoutMaxHeartRateSamples = 10080
+	workoutMaxSplits           = 1000
+)
+
 type WorkoutReport struct {
 	ID            string    `json:"id"`
 	Title         string    `json:"title,omitempty"`
@@ -30,9 +36,25 @@ type WorkoutReport struct {
 	ElevationGain *float64  `json:"elevation_gain,omitempty"`
 	HeartRateAvg  *float64  `json:"heart_rate_avg,omitempty"`
 	HeartRateMax  *float64  `json:"heart_rate_max,omitempty"`
+	// HeartRate is the minute-average series; the report prompt draws its line chart from it.
+	HeartRate []WorkoutHeartRate `json:"heart_rate,omitempty"`
+	// Splits are whole-kilometre times in order; the report prompt draws its pace chart from them.
+	Splits []WorkoutSplit `json:"splits,omitempty"`
 	// Timezone is the record's IANA zone or a fixed ±HH:MM offset. When it is
 	// empty, the user's zone is used for training-day attribution.
 	Timezone string `json:"timezone,omitempty"`
+}
+
+// WorkoutHeartRate is the average heart rate over one minute of the workout, first being minute 0.
+type WorkoutHeartRate struct {
+	Minute int     `json:"minute"`
+	BPM    float64 `json:"bpm"`
+}
+
+// WorkoutSplit is the time one whole kilometre took, first being kilometre 1.
+type WorkoutSplit struct {
+	KM      int     `json:"km"`
+	Seconds float64 `json:"seconds"`
 }
 
 func validWorkoutID(id string) bool {
@@ -101,6 +123,30 @@ func (r *WorkoutReport) normalize(now time.Time) error {
 		}
 	}
 	if r.HeartRateAvg != nil && r.HeartRateMax != nil && *r.HeartRateAvg > *r.HeartRateMax {
+		return ErrInvalidQuery
+	}
+	if len(r.HeartRate) > workoutMaxHeartRateSamples {
+		return ErrInvalidQuery
+	}
+	lastMinute := -1
+	for _, point := range r.HeartRate {
+		if point.Minute <= lastMinute || point.Minute > int(r.End.Sub(r.Start).Minutes()) ||
+			point.BPM <= 0 || point.BPM > 300 || math.IsNaN(point.BPM) || math.IsInf(point.BPM, 0) {
+			return ErrInvalidQuery
+		}
+		lastMinute = point.Minute
+	}
+	if len(r.Splits) > workoutMaxSplits {
+		return ErrInvalidQuery
+	}
+	var splitTotal float64
+	for i, split := range r.Splits {
+		if split.KM != i+1 || math.IsNaN(split.Seconds) || math.IsInf(split.Seconds, 0) || split.Seconds <= 0 {
+			return ErrInvalidQuery
+		}
+		splitTotal += split.Seconds
+	}
+	if splitTotal > r.End.Sub(r.Start).Seconds()+1 {
 		return ErrInvalidQuery
 	}
 	return nil
@@ -228,6 +274,11 @@ type WorkoutReceipt struct {
 	TaskID      string      `json:"task_id"`
 	TrainingDay TrainingDay `json:"training_day"`
 	AcceptedAt  time.Time   `json:"accepted_at"`
+	// CompatRaw preserves the first legacy scheduled-workout JSON value,
+	// including heart-rate series, splits and fields this typed projection does
+	// not know. It is persisted by the record DTO but omitted from ordinary UI
+	// JSON.
+	CompatRaw json.RawMessage `json:"-"`
 }
 
 // WorkoutTask is the host-orchestration request. It has no scheduler table,
@@ -241,6 +292,10 @@ type WorkoutTask struct {
 	Activity       string
 	TrainingDay    TrainingDay
 	Report         WorkoutReport
+	// ReportDocument is the validated report JSON the host embeds in the task
+	// prompt. It is the serialized normalized report (strongly typed on both
+	// sides), carrying duration, distance, heart rate and splits.
+	ReportDocument string
 }
 
 // WorkoutTaskConfirmation is the host's answer to EnsureWorkoutTask.
@@ -255,6 +310,17 @@ type WorkoutTaskConfirmation struct {
 // outcome of a previous delivery is not known.
 type WorkoutTaskPort interface {
 	EnsureWorkoutTask(ctx context.Context, task WorkoutTask) (WorkoutTaskConfirmation, error)
+}
+
+// WorkoutTaskFunc adapts a host task-creation function.
+type WorkoutTaskFunc func(ctx context.Context, task WorkoutTask) (WorkoutTaskConfirmation, error)
+
+// EnsureWorkoutTask calls f.
+func (f WorkoutTaskFunc) EnsureWorkoutTask(ctx context.Context, task WorkoutTask) (WorkoutTaskConfirmation, error) {
+	if f == nil {
+		return WorkoutTaskConfirmation{}, ErrUnavailable
+	}
+	return f(ctx, task)
 }
 
 // WorkoutReceiptQuery pages retained receipts.
@@ -356,6 +422,10 @@ func (w *Workouts) Submit(ctx context.Context, report WorkoutReport) (WorkoutRes
 		return WorkoutResult{}, ErrUnavailable
 	}
 
+	document, err := json.Marshal(report)
+	if err != nil {
+		return WorkoutResult{}, err
+	}
 	task := WorkoutTask{
 		ID:             TaskID(report.ID),
 		IdempotencyKey: key,
@@ -364,6 +434,7 @@ func (w *Workouts) Submit(ctx context.Context, report WorkoutReport) (WorkoutRes
 		Activity:       report.Activity,
 		TrainingDay:    day,
 		Report:         report,
+		ReportDocument: string(document),
 	}
 	confirmation, err := w.tasks.EnsureWorkoutTask(ctx, task)
 	if err != nil {
@@ -393,6 +464,44 @@ func (w *Workouts) Submit(ctx context.Context, report WorkoutReport) (WorkoutRes
 		return WorkoutResult{}, err
 	}
 	return WorkoutResult{Receipt: stored, Duplicate: !created, TaskCreated: confirmation.Created && created}, nil
+}
+
+// CommitScheduled persists a legacy scheduled-workout receipt after the
+// Manager has already created its durable task. It deliberately does not call
+// the task port: a missing task ID or storage failure must never produce an
+// accepted response. raw is the first original request JSON value.
+func (w *Workouts) CommitScheduled(ctx context.Context, report WorkoutReport, taskID string, raw []byte) (WorkoutResult, error) {
+	now := w.now()
+	if err := report.normalize(now); err != nil {
+		return WorkoutResult{}, err
+	}
+	if taskID != TaskID(report.ID) {
+		return WorkoutResult{}, ErrInvalidQuery
+	}
+	day, err := TrainingDayFor(report.Start, report.Timezone, w.userZone)
+	if err != nil {
+		return WorkoutResult{}, err
+	}
+	if w.store == nil {
+		return WorkoutResult{}, ErrUnavailable
+	}
+	key := IdempotencyKey(report.ID)
+	w.submitMu.Lock()
+	defer w.submitMu.Unlock()
+	if existing, ok, err := w.store.GetWorkoutReceipt(ctx, key); err != nil {
+		return WorkoutResult{}, err
+	} else if ok {
+		return WorkoutResult{Receipt: existing, Duplicate: true}, nil
+	}
+	receipt := WorkoutReceipt{
+		Key: key, WorkoutID: report.ID, TaskID: taskID, TrainingDay: day,
+		AcceptedAt: now, CompatRaw: append(json.RawMessage(nil), raw...),
+	}
+	stored, created, err := w.store.SaveWorkoutReceipt(ctx, receipt)
+	if err != nil {
+		return WorkoutResult{}, err
+	}
+	return WorkoutResult{Receipt: stored, Duplicate: !created}, nil
 }
 
 // Reconcile looks up the original receipt before any explicit retry. It never

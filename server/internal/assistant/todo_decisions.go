@@ -13,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/agentprompt"
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
 	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"github.com/nwverse/persona/server/internal/assistant/ownerwait"
 	"github.com/nwverse/persona/server/internal/assistant/todo/visual"
@@ -477,6 +478,11 @@ func (s *Service) todoHandoffDecisionsContext(ctx context.Context, todoID string
 	return s.renderTodoDecisionsContext(ctx, todoID, s.continuationTodos(todoID))
 }
 
+const (
+	maxTodoDecisionContextRows  = 60
+	maxTodoDecisionContextBytes = 32 * 1024
+)
+
 // renderTodoDecisionsContext renders the effective decisions of ids (oldest first), globally in time order. A read
 // failure omits only that todo's decisions and is logged; the handoff still goes on with the rest.
 func (s *Service) renderTodoDecisionsContext(ctx context.Context, todoID string, ids []string) string {
@@ -502,6 +508,7 @@ func (s *Service) renderTodoDecisionsContext(ctx context.Context, todoID string,
 		}
 		return strings.Compare(a.ID, b.ID)
 	})
+	list = agentdelivery.LatestDecisions(list, maxTodoDecisionContextRows, maxTodoDecisionContextBytes)
 	todos := map[string]Todo{}
 	agents := map[[2]string]string{}
 	for _, id := range ids {
@@ -546,11 +553,7 @@ func (s *Service) renderTodoDecisionsContext(ctx context.Context, todoID string,
 	return prompts.RenderTodoDecisions(d)
 }
 
-// contextText keeps a text from closing the context block it is put in (prompts.ContextBody), and indents its later lines under the item, so a text cannot pass for a
-// decision of its own (a "\n2. Chose: …" line).
-func contextText(s string) string {
-	return strings.ReplaceAll(strings.TrimSpace(prompts.ContextBody(s)), "\n", "\n      ")
-}
+func contextText(s string) string { return prompts.ContextItem(s) }
 
 // withTodoDecisions puts the todo's and its continuation ancestors' decisions before text handed to an agent;
 // text as it is without any.

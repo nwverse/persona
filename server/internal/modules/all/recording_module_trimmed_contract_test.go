@@ -9,11 +9,12 @@ package all
 // relies on while moving the runtime into the standard extension.
 
 import (
+	"context"
 	"slices"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/meetingbook"
 	"github.com/nwverse/persona/server/internal/moduleswitch"
-	"github.com/nwverse/persona/server/internal/recordinghost"
 )
 
 // The recording module id must not be in the linked built-in list in either trimmed build.
@@ -22,19 +23,34 @@ func TestWaveC1aRecordingAbsentFromBuiltinUnderTrimTags(t *testing.T) {
 	for _, m := range Builtin() {
 		ids = append(ids, m.Info().ID)
 	}
-	if slices.Contains(ids, recordinghost.ModuleID) {
+	if slices.Contains(ids, "recording") {
 		t.Fatalf("recording module linked under a trimmed build: %v", ids)
 	}
 }
 
-// The host seam reports the module as not in this build and cannot construct a layer. This is the same false the
-// runtime switch-off produces, so the assistant registers no recording business routes (Core KB read routes stay).
+func TestRecordingC5dTrimmed(t *testing.T) {
+	store := &trimmedSelectionStore{}
+	runtime, err := meetingbook.NewConfiguredRecordingRuntime(context.Background(), false, store, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runtime.Enabled() || runtime.Ready() || store.calls != 0 {
+		t.Fatalf("trimmed build enabled recording: enabled=%v ready=%v reads=%d", runtime.Enabled(), runtime.Ready(), store.calls)
+	}
+}
+
+type trimmedSelectionStore struct{ calls int }
+
+func (s *trimmedSelectionStore) Setting(_ context.Context, _ string, out any) (bool, error) {
+	s.calls++
+	*(out.(*meetingbook.WriterSetting)) = meetingbook.WriterSetting{Mode: meetingbook.WriterCandidate}
+	return true, nil
+}
+
+// The recording extension check reports not in this build under trim tags.
 func TestWaveC1aRecordingHostSeamAbsentUnderTrimTags(t *testing.T) {
 	set := moduleswitch.Set{}
-	if recordinghost.InBuild(set) {
-		t.Fatal("recordinghost.InBuild is true with no provider in a trimmed build")
-	}
-	if layer, ok := recordinghost.New(set, nil, nil); ok || layer != nil {
-		t.Fatalf("recordinghost.New returned layer=%v ok=%v in a trimmed build", layer, ok)
+	if meetingbook.RecordingInBuild(set) {
+		t.Fatal("meetingbook.RecordingInBuild is true in a trimmed build")
 	}
 }

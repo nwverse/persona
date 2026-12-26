@@ -1,8 +1,11 @@
 package exttools
 
 import (
+	"context"
+	"slices"
 	"testing"
 
+	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -100,11 +103,19 @@ type fakeSpaceOwner struct {
 	spaceTools   map[string]bool
 }
 
-func (f *fakeSpaceOwner) ExtensionSpaceTool(name string, b SpaceBinding) bool {
-	return b.Valid() && b.Extension() == f.extension && b.Installation() == f.installation && f.spaceTools[name]
+func (f *fakeSpaceOwner) ToolOffers() Offers {
+	out := Offers{}
+	for name := range f.offered {
+		out[name] = NewOffer(wire.MCPToolAccessWrite, f.spaceTools[name], func(_ context.Context, _ SpaceCall, b SpaceBinding) bool {
+			return b.Extension() == f.extension && b.Installation() == f.installation && f.spaceTools[name]
+		})
+	}
+	return out
 }
 
-func (f *fakeSpaceOwner) ExtensionSpaceBoundTool(name string) bool { return f.spaceTools[name] }
+func (f *fakeSpaceOwner) ToolAccessIn(offers func() Offers, name string) (known, readOnly bool) {
+	return offers().Access(name)
+}
 
 func TestSpaceCallAllowedMatchesDiscoveryAndInvocation(t *testing.T) {
 	owner := &fakeSpaceOwner{
@@ -135,20 +146,21 @@ func TestSpaceCallAllowedMatchesDiscoveryAndInvocation(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			filtered := FilterSpaceTools(tools, owner, tc.assistant, tc.space, tc.known, tc.binding)
+			call := NewSpaceCall(tc.assistant, tc.space, tc.known, "", false, false)
+			filtered := FilterSpaceTools(context.Background(), slices.Clone(tools), owner, call, tc.binding)
 			listed := false
 			for _, tool := range filtered {
 				if tool.Name == "healthx_log" {
 					listed = true
 				}
-				if tool.Name == "extx_find" && tc.space != "" {
+				if tool.Name == "extx_find" && tc.assistant && tc.space != "" {
 					t.Fatalf("an unrelated extension tool survived in a space: %+v", filtered)
 				}
 			}
 			if listed != tc.allowed {
 				t.Fatalf("listing allowed=%v, want %v: %+v", listed, tc.allowed, filtered)
 			}
-			_, _, refused := BeforeSpaceCall(owner, tc.assistant, "healthx_log", tc.space, tc.known, tc.binding)
+			_, _, refused := BeforeSpaceCall(context.Background(), owner, call, "healthx_log", tc.binding)
 			if refused == tc.allowed {
 				t.Fatalf("direct call refused=%v, want allowed=%v", refused, tc.allowed)
 			}
@@ -156,10 +168,10 @@ func TestSpaceCallAllowedMatchesDiscoveryAndInvocation(t *testing.T) {
 	}
 
 	// Ordinary main tools and non-extension tools keep their existing behavior.
-	if !SpaceCallAllowed(owner, true, "extx_find", "", true, SpaceBinding{}) {
+	if !SpaceCallAllowed(context.Background(), owner, NewSpaceCall(true, "", true, "", false, false), "extx_find", SpaceBinding{}) {
 		t.Fatal("an ordinary extension tool must remain available in main")
 	}
-	if !SpaceCallAllowed(owner, true, "connector_mail", "", false, SpaceBinding{}) {
+	if !SpaceCallAllowed(context.Background(), owner, NewSpaceCall(true, "", false, "", false, false), "connector_mail", SpaceBinding{}) {
 		t.Fatal("the space boundary does not own connector tools")
 	}
 }

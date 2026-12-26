@@ -47,7 +47,7 @@ func TestUpdateCheckPreservesInstall(t *testing.T) {
 						defer u.mu.Unlock()
 						u.state, u.progress, u.errText = phase, "hub", "existing install error"
 						u.running = phase != "confirming" && phase != "before_confirm"
-						u.confirmed = u.running
+						u.confirmed.Store(u.running)
 						if phase == "before_confirm" {
 							u.state = "idle" // boot has run, but confirm has not started yet.
 						}
@@ -76,8 +76,7 @@ func TestUpdateCheckPreservesInstall(t *testing.T) {
 						}
 						return transport.RoundTrip(r)
 					})}
-					api := http.NewServeMux()
-					u.routes(api)
+					api := updateTestMux(u)
 					w := httptest.NewRecorder()
 					api.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/v1/hub/update/check", nil))
 					wantCode := http.StatusOK

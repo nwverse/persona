@@ -202,19 +202,6 @@ func TestOwned(t *testing.T) {
 	}
 }
 
-func TestPageTitle(t *testing.T) {
-	for page, want := range map[string]string{
-		`<html><head><title>Vite + React</title></head>`: "Vite + React",
-		"<TITLE lang=en>\n  My &amp; App\n</TITLE>":      "My & App",
-		`<html><body>no title</body>`:                    "",
-		"<title>" + strings.Repeat("长", 80) + "</title>": strings.Repeat("长", 60) + "…",
-	} {
-		if got := localport.PageTitle(page); got != want {
-			t.Errorf("localport.PageTitle(%.30q) = %q, want %q", page, got, want)
-		}
-	}
-}
-
 // The probe: an HTML page gives its title, a JSON API is HTTP without one, a socket speaking something else is
 // not listed, one that accepts and says nothing yet is pending, and a closed port is nothing.
 func TestProbePort(t *testing.T) {

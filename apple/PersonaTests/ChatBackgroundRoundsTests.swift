@@ -32,11 +32,12 @@ import PersonaWire
         return value
     }
 
-    private func build(_ items: [Item], background: Bool = true, main: Bool = true, relayPreference: Bool? = nil, latestNeedsAttention: Bool = false, open: Set<String> = [], active: Bool = false, pending: BackgroundFoldPending? = nil) -> [ChatLine] {
+    private func build(_ items: [Item], background: Bool = true, main: Bool = true, relayPreference: Bool? = nil, latestNeedsAttention: Bool = false, open: Set<String> = [], active: Bool = false, pending: BackgroundFoldPending? = nil,
+                       presentation: ChatLines.Presentation = .timeline) -> [ChatLine] {
         let blocks = ChatStore.rebuild(items, settled: nil).blocks
         let live = active ? blocks.last.flatMap { if case .turn(let t) = $0 { t.id } else { nil } } : nil
         return ChatLines(openWork: [], foldSupervision: true, foldBackground: background, main: main, foldRoutineRelayReplies: main && relayPreference == true, latestReplyNeedsAttention: latestNeedsAttention, openSupervision: open, active: active, activePending: pending)
-            .build(blocks, live: live)
+            .build(blocks, live: live, presentation: presentation)
     }
 
     private func toolUse(_ seq: Int, _ name: String, id: String, input: JSONValue? = nil) -> Item {
@@ -523,13 +524,18 @@ import PersonaWire
             return [relayed(seq), item(seq + 1, text: "Synthetic result"), finish,
                     toolResult(seq + 3, of: finish, text: #"{"visibility":"silent"}"#)]
         }
-        let lines = build(silentRound(1) + silentRound(5) + [relayed(9)], relayPreference: true, latestNeedsAttention: true)
+        let items = silentRound(1) + silentRound(5) + [relayed(9)]
+        let lines = build(items, relayPreference: true, latestNeedsAttention: true)
         let visible = lines.compactMap { line -> String? in
             if case .row(.assistant(let item)) = line.content { return item.id }
             return nil
         }
         #expect(visible == ["synthetic-6#0"])
-        #expect(folded(lines)?.line.holds("synthetic-2#0") == true)
+        // The other round ended silently: it is on the Background activity page, not folded in the timeline (#13167).
+        #expect(!lines.contains { $0.holds("synthetic-2#0") })
+        let activity = build(items, relayPreference: true, latestNeedsAttention: true, presentation: .backgroundActivity)
+        #expect(folded(activity)?.line.holds("synthetic-2#0") == true)
+        #expect(!activity.contains { $0.holds("synthetic-6#0") })
     }
 
     @Test func aCutOffRelayShowsItsUsualErrorCard() {
@@ -764,6 +770,46 @@ import PersonaWire
         #expect(!AppModel.backgroundFolded(placement: nil, assistant: false))
         #expect(AppModel.backgroundFolded(placement: nil, assistant: true))
         #expect(AppModel.backgroundFolded(placement: nil, assistant: nil))
+    }
+
+    @Test func pageOnlyScheduledAndSupervisedRoundsStayVisibleAndSummarizeByTitle() {
+        func pageItem(_ seq: Int, part: Int = 1, path: String = "latency.html", title: String? = "Latency by region") -> Item {
+            var value = Item(id: "synthetic-\(seq)#\(part)", seq: seq, role: "assistant", kind: .visualization, text: nil)
+            value.visualization = ReplyPage(path: path, title: title)
+            return value
+        }
+
+        let soloPage = pageItem(2)
+        #expect(Supervision.isAnswerText(soloPage))
+        #expect(Supervision.isFormalReply(soloPage))
+
+        // Page-only scheduled (daily patrol & one-shot followup) and supervised rounds stay visible under U3.
+        for opening in [scheduled(1, state: "daily"), scheduled(1, state: "once"), supervised(1)] {
+            let items = [opening, soloPage]
+            #expect(Supervision.lastFormalReply(items)?.id == soloPage.id)
+            #expect(Supervision.backgroundReply(items)?.id == soloPage.id)
+            #expect(folded(build(items, background: true)) == nil)
+            #expect(folded(build(items, background: false)) == nil)
+            #expect(build(items, background: true).contains { $0.id == soloPage.id })
+        }
+
+        // Words + page round also stays visible.
+        let words = item(2, text: "Regional latency rose.")
+        let companion = pageItem(2, part: 1)
+        #expect(folded(build([scheduled(1, state: "daily"), words, companion], background: true)) == nil)
+
+        // A page displaced by later tool work is no longer the closing formal/background reply and folds away.
+        let call = toolUse(3, "Bash", id: "bash-1")
+        let result = toolResult(4, of: call, text: "ok")
+        let displaced = [supervised(1), soloPage, call, result]
+        #expect(Supervision.lastFormalReply(displaced) == nil)
+        #expect(Supervision.backgroundReply(displaced) == nil)
+        #expect(folded(build(displaced, background: true)) != nil)
+
+        // Summaries: page-only round summarizes to its display title (or localized "Page" when untitled), while words+page keeps words.
+        #expect(ChatLines.backgroundSummary([relayed(1), soloPage], results: [:], source: nil) == "Latency by region")
+        #expect(ChatLines.backgroundSummary([relayed(1), pageItem(2, path: "", title: nil)], results: [:], source: nil) == "页面")
+        #expect(ChatLines.backgroundSummary([relayed(1), words, companion], results: [:], source: nil) == "Regional latency rose.")
     }
 
 }

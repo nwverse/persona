@@ -8,10 +8,14 @@ import { useFeed } from "../../lib/feed";
 import { sameManager } from "../../lib/manager-choice";
 import { rolePipelineStop, type RolePipeline, type RolePipelineEffectiveState, type RolePipelineState, type RolePipelineStop } from "../../lib/role-pipeline";
 import { taskSessionLookup, useStore, type State } from "../../lib/store";
-import type { RolePipelineSeatState, RolePipelineSummary, RolePipelineSummaryStage } from "../../lib/task-core-wire";
+import type { RolePipelineAttentionState, RolePipelineSeatState, RolePipelineSummary, RolePipelineSummaryStage } from "../../lib/task-core-wire";
 import { TODO_STATUS_INFO, type Todo } from "../../lib/todos";
 import { answeredLookup } from "./answered-lookup";
 import { statusOf } from "./Tasks";
+import {
+  isOpenPipelineState, rolePipelineAttention, rolePipelineAutoProcessing, rolePipelineEffectiveState, rolePipelineInConversation,
+  rolePipelineNeedsOwner, rolePipelineParked, rolePipelineVisibleInDock, type EffectiveSource,
+} from "./role-pipeline-open";
 
 /** A stage whose session stopped without a receipt, or stopped abnormally: its word and whether its tone is red
  *  (Interrupted, Didn't start) rather than orange (Usage limit, Stopped without a receipt). */
@@ -21,18 +25,45 @@ export interface StoppedStage {
   red: boolean;
 }
 
-type EffectiveSource = RolePipelineState | Pick<RolePipelineSummary, "state" | "effective_state"> | undefined;
+export {
+  isOpenPipelineState, rolePipelineAttention, rolePipelineAutoProcessing, rolePipelineEffectiveState, rolePipelineInConversation,
+  rolePipelineNeedsOwner, rolePipelineParked, rolePipelineVisibleInDock,
+};
 
-/** The server's effective state for a summary, or the raw state for an older manager that omits it. */
-export function rolePipelineEffectiveState(source: EffectiveSource): RolePipelineEffectiveState | undefined {
-  if (!source) return undefined;
-  return typeof source === "string" ? source : source.effective_state ?? source.state;
+/** The plain-language attention category shown beside a pipeline: the server's attention_state, or the older
+ *  manager's effective-state fallback. Terminal runs have no category. */
+export function rolePipelineAttentionWord(summary: Pick<RolePipelineSummary, "state" | "effective_state" | "attention_state" | "owner_action_required"> | undefined): string {
+  switch (rolePipelineAttention(summary)) {
+    case "owner_action_required": return t("role-pipeline.attention_needs_owner");
+    case "auto_processing": return t("role-pipeline.attention_auto");
+    default: return "";
+  }
 }
 
-/** True while the pipeline is an open collaboration run for conversation/dock/tray filters: everything except the
- *  settled states (completed, cancelled, task_waiting, closed). */
-export function isOpenPipelineState(state: RolePipelineEffectiveState | RolePipelineState | undefined): boolean {
-  return state !== undefined && state !== "completed" && state !== "cancelled" && state !== "task_waiting" && state !== "closed";
+/** Who is handling an automatic run and its retry progress, from the server handler, or the current stage's role
+ *  for an older manager. */
+export function rolePipelineHandlerText(summary: RolePipelineSummary | undefined, includeRole = true): string {
+  if (!summary) return "";
+  const h = summary.handler;
+  let base = "";
+  if (h?.kind === "stage_agent") base = includeRole && h.role ? t("role-pipeline.handler_stage_agent", { role: h.role }) : t("role-pipeline.handler_stage_agent_plain");
+  else if (h?.kind === "supervisor") base = t("role-pipeline.handler_supervisor");
+  else if (h?.kind === "external_wait") base = t("role-pipeline.handler_external_wait");
+  else if (h?.kind === "owner") base = t("role-pipeline.handler_owner");
+  else {
+    const stage = summary.stages[summary.current];
+    base = rolePipelineAttention(summary) === "owner_action_required"
+      ? t("role-pipeline.handler_owner")
+      : includeRole && stage?.role ? t("role-pipeline.handler_stage_agent", { role: stage.role }) : t("role-pipeline.handler_stage_agent_plain");
+  }
+  if (h && typeof h.max_retries === "number" && h.max_retries > 0) {
+    base = [base, t("role-pipeline.handler_retry_progress", { count: h.retry_count ?? 0, max: h.max_retries })].filter(Boolean).join(" · ");
+  }
+  return base;
+}
+
+export function rolePipelineAttentionValue(summary: RolePipelineSummary | undefined): RolePipelineAttentionState {
+  return rolePipelineAttention(summary);
 }
 
 /** The subtitle/status word for an effective pipeline state, using the stopped descriptor's word when present. */
@@ -193,3 +224,18 @@ export function useStoppedStages(todos: readonly Todo[]): (StoppedStage | undefi
 
 /** The raw states the legacy fallback derives a stopped descriptor from. */
 const activeState = (state: RolePipelineState | undefined) => state === "ready" || state === "running" || state === "rework";
+
+/** Pick the recovery label matching whether a blocked pipeline exhausted its rework budget at a verdict stage. */
+export function rolePipelineResumeLabelKey(source: {
+  current: number;
+  rework_rounds: number;
+  max_rework_rounds: number;
+  stages: ReadonlyArray<{ kind?: string; contract?: { verdict?: boolean } }>;
+}): "role-pipeline.resume_rework" | "role-pipeline.resume_stage" {
+  const stage = source.stages[source.current];
+  const isVerdict = stage?.contract ? Boolean(stage.contract.verdict) : (stage?.kind === "review" || stage?.kind === "verify");
+  if (isVerdict && source.rework_rounds >= source.max_rework_rounds) {
+    return "role-pipeline.resume_rework";
+  }
+  return "role-pipeline.resume_stage";
+}

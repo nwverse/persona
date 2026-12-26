@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"slices"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -19,13 +20,72 @@ func newGuestSessionID() string {
 	return id[:8] + "-" + id[8:12] + "-" + id[12:16] + "-" + id[16:20] + "-" + id[20:]
 }
 
+// GuestSessionEntry is the minimal guest-book projection needed to verify narrow DM session ownership and
+// runtime session-ID adoption without coupling larkxdm to the meetingsession package.
+type GuestSessionEntry struct {
+	machineID      string
+	kind           string
+	larkxDM        string
+	runtimeSession string
+	tools          []string
+}
+
+// NewGuestSessionEntry is the guest book's record of a session of kind on machine: the DM it answers (key), the id its
+// runtime took on ("" for none) and the tools it was given.
+func NewGuestSessionEntry(machine, kind, key, runtimeSession string, tools []string) GuestSessionEntry {
+	return GuestSessionEntry{machineID: machine, kind: kind, larkxDM: key, runtimeSession: runtimeSession, tools: tools}
+}
+
+// GuestSessionLookup reads one guest-book entry by session ID.
+type GuestSessionLookup func(id string) (GuestSessionEntry, bool)
+
 // SessionMatches reports whether a guest session belongs to the same DM key,
 // allowing either the pre-adoption placeholder id or the runtime session id.
 func SessionMatches(key, requestSession, session, kind, larkxKey, runtimeSession string) bool {
+	if session == "" || requestSession == "" {
+		return false
+	}
 	if session == requestSession {
 		return true
 	}
-	return kind == GuestKind && larkxKey == key && (runtimeSession == session || session == requestSession)
+	return kind == GuestKind && larkxKey == key && runtimeSession == session
+}
+
+// KnowsGuestSession reports whether session belongs to the same DM guest conversation as requestSession.
+// It checks both placeholder->runtime (during turn-1 before the DM record stores the runtime ID) and
+// runtime<-placeholder (on MCP callbacks where the node reports the prebound placeholder ID after adoption).
+func KnowsGuestSession(key, requestSession, session string, lookup GuestSessionLookup) bool {
+	if session == "" || requestSession == "" {
+		return false
+	}
+	if session == requestSession {
+		return true
+	}
+	if lookup == nil {
+		return false
+	}
+	if rec, ok := lookup(requestSession); ok && SessionMatches(key, requestSession, session, rec.kind, rec.larkxDM, rec.runtimeSession) {
+		return true
+	}
+	if rec, ok := lookup(session); ok && SessionMatches(key, session, requestSession, rec.kind, rec.larkxDM, rec.runtimeSession) {
+		return true
+	}
+	return false
+}
+
+// GuestRuntimeAdopted reports whether runtimeID is durably adopted onto placeholderID for this narrow DM guest,
+// verifying both the placeholder->runtime link and the mirrored runtime entry with the exact GuestTools allowlist.
+func GuestRuntimeAdopted(machine, key, placeholderID, runtimeID string, tools []string, lookup GuestSessionLookup) bool {
+	if machine == "" || key == "" || placeholderID == "" || runtimeID == "" || lookup == nil {
+		return false
+	}
+	placeholder, pOK := lookup(placeholderID)
+	runtimeRec, rOK := lookup(runtimeID)
+	return pOK && rOK &&
+		placeholder.machineID == machine && placeholder.kind == GuestKind && placeholder.larkxDM == key &&
+		placeholder.runtimeSession == runtimeID && slices.Equal(placeholder.tools, tools) &&
+		runtimeRec.machineID == machine && runtimeRec.kind == GuestKind && runtimeRec.larkxDM == key &&
+		runtimeRec.runtimeSession == "" && slices.Equal(runtimeRec.tools, tools)
 }
 
 // AuditPayload builds the metadata-only audit params for the manager.

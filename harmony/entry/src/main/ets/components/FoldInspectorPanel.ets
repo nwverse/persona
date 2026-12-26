@@ -20,6 +20,7 @@ import { MachineLimitSheet } from './MachineLimitSheet';
 import { QuotaAccountLabel } from './MachineSubscriptionCards';
 import { formatUsageAccountUse, SubscriptionAccount, SubscriptionWindow, usageProviderTitle } from '../models/MachineSubscriptionUsage';
 import type { UsageAccountUseLine } from '../models/MachineSubscriptionUsage';
+import { QuotaTileExpiry } from '../core/ResourcesCore';
 import { SessionWorkspace } from '../models/SessionWorkspace';
 import { ResourceRow, Wire } from '../models/Wire';
 import { sessionDisplayTitle } from '../core/SessionNaming';
@@ -151,6 +152,7 @@ export struct FoldInspectorPanel {
   @Local private embeddedWorkspace: SessionWorkspace | undefined = undefined;
   @Local private machineReadings: Map<string, MachineReading> = new Map();
   @Local private usageAccounts: SubscriptionAccount[] = [];
+  private quotaExpiry: QuotaTileExpiry = new QuotaTileExpiry();
   @Local private telemetryLoading: boolean = false;
   @Local private splitterDragging: boolean = false;
   @Local private liveDragWidth: number = 0;
@@ -354,6 +356,7 @@ export struct FoldInspectorPanel {
 
   aboutToAppear(): void {
     this.beginVisit();
+    this.quotaExpiry.setActive(true);
     this.followedWorkerKey = this.followedSelectionKey;
     if (this.followedWorkerKey) this.lastNonEmptyWorkerKey = this.followedWorkerKey;
     this.ensureSwarmController().mount(this.presenting && this.workbenchTab === 0);
@@ -367,6 +370,7 @@ export struct FoldInspectorPanel {
   }
 
   aboutToDisappear(): void {
+    this.quotaExpiry.setActive(false);
     // A visible panel can also be dismissed by a shortcut or its parent.
     // A temporary fold hide or same-tick shrink (below the physical three-pane budget)
     // retains intent; a late exit must not close a replacement.
@@ -558,6 +562,7 @@ export struct FoldInspectorPanel {
   connectionStateChanged(): void {
     this.telemetryRevision++;
     this.telemetryLoading = false;
+    this.quotaExpiry.clear();
     this.usageAccounts = [];
     if (!this.model.profile.id) {
       this.machineReadings = new Map();
@@ -738,7 +743,13 @@ export struct FoldInspectorPanel {
       if (rev !== this.telemetryRevision) return;
       this.machineReadings = nextReadings;
       if (nextAccounts.length > 0 || owners.length > 0) {
-        this.usageAccounts = nextAccounts;
+        const displayAt = Date.now();
+        this.usageAccounts = nextAccounts.filter((a: SubscriptionAccount) => !a.hideStaleWindows || !a.outdated(displayAt));
+        const deadlines = this.usageAccounts.filter((a: SubscriptionAccount) => a.hideStaleWindows)
+          .map((a: SubscriptionAccount) => a.staleAt);
+        this.quotaExpiry.watchDeadlines(deadlines, displayAt, (at: number) => {
+          this.usageAccounts = this.usageAccounts.filter((a: SubscriptionAccount) => !a.hideStaleWindows || !a.outdated(at));
+        });
       }
     } finally {
       if (rev === this.telemetryRevision) {
@@ -941,6 +952,8 @@ export struct FoldInspectorPanel {
           .minFontScale(Tokens.typeMinScale('label'))
           .maxFontScale(Tokens.typeMaxScale('label'))
           .fontColor(Colors.secondary)
+          .constraintSize({ maxWidth: '48%' })
+          .flexShrink(1)
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
         Text(value)
@@ -1064,7 +1077,7 @@ export struct FoldInspectorPanel {
           .fontColor(this.workbenchTab === index ? Colors.ink : Colors.secondary)
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
-        if (this.showShortcutHints && !this.isCompactPane) {
+        if (this.showShortcutHints && !this.isCompactPane && this.env.fontScale < 1.3) {
           Text('⌘' + String(index + 1))
             .fontSize(Tokens.cappedFontVp('badge', this.env.fontScale, this.isCompactPane))
             .fontFamily('monospace')

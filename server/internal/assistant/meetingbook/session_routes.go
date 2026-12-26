@@ -232,6 +232,13 @@ type recordingKBDocErrorWire struct {
 }
 
 func writeRecordingKBDocError(w http.ResponseWriter, err error) {
+	// A tombstone is more specific than the kbdoc CodeNotFound carried by the
+	// same error. Classify it before the ordinary code switch so deletion never
+	// collapses into a creatable missing record.
+	if errors.Is(err, kb.ErrRecordingDeleted) {
+		writeDomainBridgeError(w, http.StatusGone, "recording_deleted", "recording was deleted")
+		return
+	}
 	code := kbdoc.ErrorCodeOf(err)
 	status := http.StatusServiceUnavailable
 	message := "knowledge base is unavailable"
@@ -268,7 +275,7 @@ const recordingAuxMost = 16 << 20
 
 func recordingAuxFile(raw string) (recordingwire.File, bool) {
 	switch recordingwire.File(raw) {
-	case recordingwire.FileLive, recordingwire.FileHubSegments, recordingwire.FileSpeakerTurns:
+	case recordingwire.FileLive, recordingwire.FileHubSegments, recordingwire.FileSpeakerTurns, recordingwire.FileRecapNotes:
 		return recordingwire.File(raw), true
 	default:
 		return "", false
@@ -306,7 +313,7 @@ func recordingAuxIDAndFile(rawID, rawFile string) (recordingwire.ID, recordingwi
 	}
 	file, ok := recordingAuxFile(rawFile)
 	if !ok {
-		return "", "", &kbdoc.Error{Code: kbdoc.CodeInvalidParams, Field: "file", Message: "must be live.json, hub_segments.json or speaker_turns.json"}
+		return "", "", &kbdoc.Error{Code: kbdoc.CodeInvalidParams, Field: "file", Message: "must be live.json, hub_segments.json, speaker_turns.json or recap_notes.json"}
 	}
 	return id, file, nil
 }
@@ -327,12 +334,17 @@ type recordingDayAudioCore interface {
 	Now() time.Time
 }
 
-func recordingAuxExists(core recordingAuxCore, id recordingwire.ID) bool {
+// recordingAuxExists resolves the recording before an auxiliary-file operation.
+// A tombstone stays a deletion error; only a genuinely absent record becomes
+// the ordinary kbdoc not-found classification.
+func recordingAuxExists(core recordingAuxCore, id recordingwire.ID) error {
 	if core.Tombstoned(id) {
-		return false
+		return recordingwire.ErrRecordingDeleted
 	}
-	_, ok := core.Recording(id)
-	return ok
+	if _, ok := core.Recording(id); !ok {
+		return &kbdoc.Error{Code: kbdoc.CodeNotFound, Field: "domain_id", Message: "recording was not found"}
+	}
+	return nil
 }
 
 func recordingFileSHA(data []byte) string {
@@ -387,13 +399,20 @@ func (b *sessionRouteHost) handleRecordingAuxRead(w http.ResponseWriter, r *http
 		writeRecordingKBDocError(w, &kbdoc.Error{Code: kbdoc.CodeUnavailable, Message: "current knowledge base does not support recording files"})
 		return
 	}
-	if !recordingAuxExists(core, id) {
-		writeRecordingKBDocError(w, &kbdoc.Error{Code: kbdoc.CodeNotFound, Field: "domain_id", Message: "recording was not found"})
+	if err := recordingAuxExists(core, id); err != nil {
+		writeRecordingKBDocError(w, err)
 		return
 	}
 	locks := core.Locks()
 	locks.FilesRead.Lock()
 	defer locks.FilesRead.Unlock()
+	// Delete publishes its tombstone before waiting for the files lock. Recheck
+	// after acquiring the read side so a delete that raced the first lookup is
+	// still reported as gone, never as a missing optional file.
+	if core.Tombstoned(id) {
+		writeRecordingKBDocError(w, recordingwire.ErrRecordingDeleted)
+		return
+	}
 	f, err := os.Open(core.Path(id, file))
 	if errors.Is(err, os.ErrNotExist) {
 		writeSessionResult(w, http.StatusOK, recordingAuxReadResponse{})
@@ -443,8 +462,8 @@ func (b *sessionRouteHost) handleRecordingAuxWrite(w http.ResponseWriter, r *htt
 		writeRecordingKBDocError(w, &kbdoc.Error{Code: kbdoc.CodeUnavailable, Message: "knowledge base is read-only"})
 		return
 	}
-	if !recordingAuxExists(core, id) {
-		writeRecordingKBDocError(w, &kbdoc.Error{Code: kbdoc.CodeNotFound, Field: "domain_id", Message: "recording was not found"})
+	if err := recordingAuxExists(core, id); err != nil {
+		writeRecordingKBDocError(w, err)
 		return
 	}
 	locks := core.Locks()
@@ -453,7 +472,7 @@ func (b *sessionRouteHost) handleRecordingAuxWrite(w http.ResponseWriter, r *htt
 		locks.Files.Unlock()
 		switch {
 		case errors.Is(err, recordingwire.ErrRecordingDeleted):
-			writeRecordingKBDocError(w, &kbdoc.Error{Code: kbdoc.CodeNotFound, Field: "domain_id", Message: "recording was not found"})
+			writeRecordingKBDocError(w, err)
 		case errors.Is(err, recordingwire.ErrTranscriptExpired):
 			writeRecordingKBDocError(w, &kbdoc.Error{Code: kbdoc.CodeConflict, Field: "domain_id", Message: "recording transcript has expired"})
 		default:
@@ -494,8 +513,12 @@ func (b *sessionRouteHost) handleRecordingAuxWrite(w http.ResponseWriter, r *htt
 		parts = []recordingwire.MeetingPart{recordingwire.MeetingPartTranscription}
 	case recordingwire.FileSpeakerTurns:
 		parts = []recordingwire.MeetingPart{recordingwire.MeetingPartSpeakers}
+	case recordingwire.FileRecapNotes:
+		parts = nil // the writer's own: no client shows them
 	}
-	core.MeetingChanged(id, parts)
+	if parts != nil {
+		core.MeetingChanged(id, parts)
+	}
 	writeSessionResult(w, http.StatusOK, recordingAuxWriteResponse{SHA256: recordingFileSHA(req.Data), Bytes: len(req.Data)})
 }
 

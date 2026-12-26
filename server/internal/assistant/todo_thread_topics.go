@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/decisionformat"
 	"github.com/nwverse/persona/server/internal/assistant/threadguard"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/larkhost"
@@ -44,7 +45,7 @@ func (s *Service) decisionInserted(ctx context.Context, row db.TodoDecisionRow) 
 	}
 	s.parkDecided(context.WithoutCancel(ctx), row)
 	if postable(row) && !threadguard.Suppressed(ctx) {
-		s.postThreadEvent(ctx, row.TodoID, row.SourceMachine, row.SourceSession, larkhost.ThreadEvent{Kind: larkhost.ThreadDecision, Text: decisionLine(row)})
+		s.postThreadEvent(ctx, row.TodoID, row.SourceMachine, row.SourceSession, larkhost.ThreadEvent{Kind: larkhost.ThreadDecision, Text: decisionformat.Line(row.Question, row.Choice)})
 	}
 }
 
@@ -54,7 +55,7 @@ type threadPolicy struct {
 }
 
 func (p TrackPolicy) blocksThread() bool                     { return p.Redact || p.ConfirmOutbound }
-func (p threadPolicy) JustMe(m, sid string) bool             { return p.s.justMeNow(m, sid) }
+func (p threadPolicy) JustMe(m, sid string) bool             { return p.s.meetingHooks().JustMeNow(m, sid) }
 func (p threadPolicy) IxSensitive(ix proto.Interaction) bool { return p.s.ixSensitive(p.ctx, ix) }
 func (p threadPolicy) SessionSpaceBlocked(m, sid string) bool {
 	return p.s.sessionSpacePolicyBlocked(p.ctx, m, sid)

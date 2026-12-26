@@ -87,6 +87,9 @@ func (f *liveModeUpdateFake) DropModeRestart(string, string) bool { return false
 func (f *liveModeUpdateFake) InputTurn(context.Context, string) (func(), error) {
 	return func() {}, nil
 }
+func (f *liveModeUpdateFake) DeferTerminalMode(context.Context, string, string, string, bool) (string, error) {
+	return "", nil
+}
 func (f *liveModeUpdateFake) TakeModesInput(string) func() { return func() {} }
 func (f *liveModeUpdateFake) DriveModes(string) func()     { return func() {} }
 func (f *liveModeUpdateFake) TuiSetMode(_ context.Context, _, _, mode string) (bool, error) {
@@ -160,7 +163,7 @@ func TestUpdateModesLiveAgentCapturesPrePlanBeforeFollow(t *testing.T) {
 		}
 	}
 
-	patch := NewStoppedSettingsPatch(proto.ModePlan, "", "", "", 123, "acceptEdits", "", "")
+	patch := newStoppedSettingsPatch(proto.ModePlan, "", "", "", 123, "acceptEdits", "", "")
 	if patch.PrevMode() != "acceptEdits" {
 		t.Fatalf("StoppedSettingsPatch.PrevMode() = %q, want acceptEdits", patch.PrevMode())
 	}

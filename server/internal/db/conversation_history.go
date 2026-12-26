@@ -354,6 +354,11 @@ func (d *DB) PutConversationPage(ctx context.Context, p ConversationPage) error 
 				return err
 			}
 		}
+		if generationChanged || changed || p.Tail || p.ClearFloorSeq != nil {
+			if err := reconcileReactionsTx(ctx, tx, p, generationChanged, navClearFloor); err != nil {
+				return err
+			}
+		}
 		raw, err := json.Marshal(ranges)
 		if err != nil {
 			return err
@@ -436,40 +441,11 @@ func (d *DB) ConversationItems(ctx context.Context, machine, session, history st
 	}
 	// Large callers may request thousands of bodies. Bound the extra raw
 	// buffer per snapshot and advance only across whole source lines.
-	const batchLimit = 256
 	query := conversationItemsQuery(newest)
 	var checkpoint string
-	var out []logwire.Item
-	for len(out) < limit {
-		n := min(batchLimit, limit-len(out))
-		batch, err := d.readConversationPage(ctx, machine, session, history, &checkpoint, query, machine, session, history, after, through, n)
-		if err != nil {
-			return nil, err
-		}
-		if len(out) == 0 && (len(batch) < n || len(batch) >= limit) {
-			return batch, nil
-		}
-		if newest {
-			slices.Reverse(batch)
-		}
-		out = append(out, batch...)
-		if len(batch) < n {
-			break
-		}
-		last := batch[len(batch)-1].Item.Seq
-		if newest {
-			through = last - 1
-		} else {
-			after = last
-		}
-		if through <= after {
-			break
-		}
-	}
-	if newest {
-		slices.Reverse(out)
-	}
-	return out, ctx.Err()
+	return logread.ReadBatches(ctx, after, through, limit, newest, func(after, through, n int) ([]logwire.Item, error) {
+		return d.readConversationPage(ctx, machine, session, history, &checkpoint, query, machine, session, history, after, through, n)
+	})
 }
 
 // readConversationPage holds the snapshot just for the checkpoint and the
@@ -490,7 +466,7 @@ func (d *DB) readConversationPage(ctx context.Context, machine, session, history
 			return ErrConversationHistoryChanged
 		}
 		*checkpoint = version
-		rows, err := tx.Query(ctx, query, args...)
+		rows, err := tx.Query(ctx, logread.HistoryPageSQL(ctx, query), args...)
 		if err != nil {
 			return err
 		}

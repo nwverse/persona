@@ -105,7 +105,7 @@ func (c *Component) readLauncherAgent(ctx context.Context, machine, name string)
 	if AssistantKind(name) != "" {
 		return name
 	}
-	if m, managed := c.ManagedNamed(ctx, name); managed {
+	if m, managed := c.ManagedOn(ctx, machine, name); managed {
 		return m.AgentType()
 	}
 	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
@@ -128,7 +128,7 @@ func (c *Component) LauncherRuntimeSource(ctx context.Context, machine, name str
 	if name == "" || proto.IsExternalLauncher(name) {
 		return ""
 	}
-	if _, managed := c.ManagedNamed(ctx, name); managed {
+	if _, managed := c.ManagedOn(ctx, machine, name); managed {
 		return ""
 	}
 	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
@@ -146,4 +146,46 @@ func (c *Component) LauncherRuntimeSource(ctx context.Context, machine, name str
 		}
 	}
 	return ""
+}
+
+// VisitorStartLauncher resolves the route and the node capabilities needed to keep a visitor start. For a runtime that
+// takes the id it is given it answers that runtime as the agent.
+func (c *Component) VisitorStartLauncher(ctx context.Context, machine, name, engine string, old, piStart, binding bool, announced func(capability string) bool) (string, string, bool) {
+	if name == "pi" || name == "pi-web" {
+		if piStart && !old {
+			picker, known, err := c.PickerLaunchersKnown(ctx, machine, "")
+			if err == nil && known {
+				for _, l := range picker {
+					if l.Name == name && !l.RemoteAgent && cmp.Or(l.AgentType, l.Agent) == "pi" &&
+						(name == "pi" && MachineSource(l.Source) || name == "pi-web" && l.Source == "pi-files" && l.Assistant) {
+						return "pi", engine, true
+					}
+				}
+			}
+		}
+		return "", engine, true
+	}
+	agent := c.LauncherAgent(ctx, machine, name)
+	if agent != "agy" {
+		source := c.LauncherRuntimeSource(ctx, machine, name)
+		if capability := proto.VisitorRuntimeCapability(source); capability != "" {
+			return source, engine, old || !announced(capability)
+		}
+		own := name == ClaudeDesktopLauncher || proto.IsExternalLauncher(name) || source != ""
+		if own && proto.RuntimeTakesSessionID(agent) {
+			agent = "" // another runtime of that agent (a user's own server): it takes no id, whatever the computer can do
+		}
+		return agent, engine, old || own
+	}
+	if !old && binding && !proto.IsExternalLauncher(name) {
+		list, _, known, err := c.MachineLaunchersOn(ctx, machine, "")
+		if err == nil && known {
+			for _, l := range list {
+				if l.Name == name {
+					return agent, engine, l.Agent != "agy" || !l.BuiltinCompanion || !l.Assistant || !l.GuestIsolation || l.RemoteAgent
+				}
+			}
+		}
+	}
+	return agent, engine, true
 }

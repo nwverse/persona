@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/modelhttp/sourceproxy"
+	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
@@ -97,33 +99,21 @@ func (n *Node) runtimeStartOn(ctx context.Context, h *runtimeConn, p runtimeStar
 	if h.quarantined() {
 		return nil, nil, runtimeextras.ErrRuntimeQuarantined(h.label())
 	}
-	if p.Resume != "" || p.SessionID != "" || p.Visitor {
-		if err := n.awaitStateLoaded(ctx); err != nil {
-			return nil, nil, err
-		}
+	visitor, checkErr := n.checkAgentVisitor(ctx, p.Resume, p.SessionID, p.Cwd, p.Visitor)
+	if checkErr != nil {
+		return nil, nil, checkErr
 	}
-	if p.Visitor && p.Resume != "" && !n.isVisitorSession(p.Resume) {
+	piStart := visitor && p.Resume == "" && (p.Launcher == "pi-web" || p.Launcher == piAgent || h.agent() == piAgent)
+	if piStart && (!h.canPreparePiVisitor(p.Launcher) || p.Prompt != "" || len(p.Images) > 0) {
 		return nil, nil, nodekit.ErrVisitorMismatch
 	}
-	visitor := (p.Resume == "" && p.Visitor) || n.isVisitorSession(p.Resume) || n.isVisitorSession(p.SessionID)
 	visitorIsolated := visitor && n.runtimeSupportsGuest(h)
+	if err := nodekit.VisitorRefused(ctx, visitor, visitorIsolated, h.agent() == agyAgent, p.Resume != "" || piStart); err != nil {
+		return nil, nil, err
+	}
 	before := n.sessionsBefore(visitor)
 	if visitorIsolated {
 		p.PermissionMode, p.EnforceReadonly, p.Orchestrator = proto.ModeDefault, false, nil
-	}
-	if isGuest, isRoom, _, _, _ := n.guestSessionInfo(p.Resume, p.Cwd); isGuest {
-		if isRoom {
-			return nil, nil, errRoomRecord
-		}
-		return nil, nil, errGuestAgent
-	}
-	if p.SessionID != "" {
-		if isGuest, isRoom, _, _, _ := n.guestSessionInfo(p.SessionID, p.Cwd); isGuest {
-			if isRoom {
-				return nil, nil, errRoomRecord
-			}
-			return nil, nil, errGuestAgent
-		}
 	}
 	if h.agent() == agyAgent && (p.EnforceReadonly || (p.Resume != "" && n.isDispatchReadonly(p.Resume))) {
 		_, isDiscoveredWrapper := discoveredAgyWrapperEnv(p.Launcher)
@@ -250,12 +240,19 @@ func (n *Node) runtimeStartOn(ctx context.Context, h *runtimeConn, p runtimeStar
 	if visitorIsolated {
 		visitorTools := n.visitorRuntimeToolsFor(ctx, cmp.Or(p.Resume, p.SessionID), false)
 		pendingGuest = n.beginRuntimeGuestPolicy(h, params, guestVisitor, visitorTools, cmp.Or(p.Launcher, agyAgent), p.Cwd, guestVisitorAgentRoom, p.Resume, true)
+		pendingGuest.SetVisitorBinding(nodekit.ConfirmVisitor(ctx, n.peer))
 		defer n.runtimes.abortGuestStart(pendingGuest)
 	}
 	// A workspace retry relies on the durable launch receipt. Keep its lock
 	// briefly after cancellation so a crossed success or refusal can settle it.
 	grace := runtimeextras.BackendStartGrace(localws.LaunchFrom(ctx) != nil)
+	defer n.runtimes.underWay.Begin(h.id(), p.SessionID)()
+	answered, err := n.startVisitorAs(ctx, h, before, p.SessionID, p.Cwd, p.Launcher)
+	if err != nil {
+		return nil, nil, err
+	}
 	if err := h.peer.CallWithCancelGrace(ctx, "session.start", params, &res, grace); err != nil {
+		_ = answered("", err)
 		n.abortUnattestedGuest(ctx, h, pendingGuest, "")
 		if startScope != "" && startSID != p.SessionID && startSID != p.Resume {
 			n.existingSourceProxy().ReleaseScope(startScope)
@@ -279,8 +276,16 @@ func (n *Node) runtimeStartOn(ctx context.Context, h *runtimeConn, p runtimeStar
 		}
 		_ = json.Unmarshal(res.Session, &row)
 	}
+	if err := answered(s.SessionID, nil); err != nil {
+		return nil, nil, err
+	}
 	if visitorIsolated {
 		if err := n.verifyAttestedGuestStart(ctx, h, pendingGuest, s, ""); err != nil {
+			return nil, nil, err
+		}
+	}
+	if piStart {
+		if err := n.claimVisitor(before, s.SessionID, sessionState{}); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -333,7 +338,8 @@ func (n *Node) runtimeStartOn(ctx context.Context, h *runtimeConn, p runtimeStar
 	if p.Prompt != "" && started.SessionID != "" && p.SessionID == "" {
 		n.ttft.armIfUnarmedOwned(n.runtimeTrackKey(h, startGen, started.SessionID), h.serial, startGen, sentAt, "")
 	}
-	return started, cleanInstead(res.Instead), nil
+	instead := runtimereg.CleanInstead(res.Instead, func(effort string) bool { return validModes("", effort) == nil }, maxLauncherText)
+	return started, instead, nil
 }
 
 // recordAgyRuntimeStart persists an explicit permission mode chosen when Persona starts a non-assistant Antigravity
@@ -514,12 +520,13 @@ func (n *Node) listStartedAtGenWith(h *runtimeConn, startGen uint64, started pro
 		h.transcripts[s.SessionID] = transcript
 	}
 	h.mu.Unlock()
+	b.recordProcessesLocked(h, sessions)
 	b.recomputeOwners()
 	h.mu.Lock()
 	if h.hello.Caps.Assistant && h.hello.Caps.RemoteAgent {
 		b.markRemoteLocked(s.SessionID)
 	}
-	if startedHere(s) { // not while it is only starting: a takeover that fails leaves the session this machine's (#8130)
+	if runtimereg.StartedHere(s) { // not while it is only starting: a takeover that fails leaves the session this machine's (#8130)
 		b.remember(h, s.SessionID, time.Now())
 	}
 	h.mu.Unlock()
@@ -548,7 +555,7 @@ func (n *Node) listStartedAtGenWith(h *runtimeConn, startGen uint64, started pro
 	if onAccepted != nil {
 		onAccepted(&s)
 	}
-	awaitList(n.publishSessionsSoon())
+	nodeassistant.AwaitList(n.publishSessionsSoon(), listPushWait)
 	return &s, nil
 }
 

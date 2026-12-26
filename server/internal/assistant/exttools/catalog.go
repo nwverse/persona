@@ -10,8 +10,64 @@ import (
 	"slices"
 	"sync"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
+
+// PrepareDiscoveryReply attaches reply metadata and reports whether the caller
+// requested only catalog metadata, in which case no tool projection is needed.
+func PrepareDiscoveryReply(out map[string]any, q assistantwire.MCPToolsQuery) bool {
+	out["op_id_dedup"] = true
+	if !q.WithVisibility {
+		delete(out, "tool_visibility")
+	}
+	if q.CatalogOnly {
+		delete(out, "tools")
+	}
+	return q.CatalogOnly
+}
+
+// EagerCatalogDigest fingerprints only the tools a folded runtime advertises without DeferLoading: the scene's eager
+// core plus fixed meta-tools. Deferred-only changes leave it stable, while a change to an advertised tool moves it.
+// It returns "" when no eager tool exists or canonicalization fails.
+func EagerCatalogDigest(marked []proto.Tool) string {
+	eager := make([]proto.Tool, 0, len(marked))
+	for _, tool := range marked {
+		if !tool.DeferLoading {
+			eager = append(eager, tool)
+		}
+	}
+	digest, err := CatalogDigest(eager)
+	if err != nil {
+		return ""
+	}
+	return digest
+}
+
+// SetEagerCatalogDigest records the advertised-surface digest for a catalog-only assistant reply. The digest is of
+// the eager tools, not the pre-fold catalog, so deferred-only updates leave it stable (#41245).
+func SetEagerCatalogDigest(out map[string]any, q assistantwire.MCPToolsQuery, marked []proto.Tool, assistant, guest bool) {
+	if !q.CatalogOnly || !assistant || guest {
+		return
+	}
+	if digest := EagerCatalogDigest(marked); digest != "" {
+		out["catalog_digest"] = digest
+	}
+}
+
+// FinalizeCatalogOnly records the eager surface digest of a folded assistant reply and then strips its tools for a
+// catalog-only query. The "folding" marker is set only on the folded path, whose out["tools"] are the marked list.
+func FinalizeCatalogOnly(out map[string]any, q assistantwire.MCPToolsQuery, assistant, guest bool) {
+	if !q.CatalogOnly {
+		return
+	}
+	if folded, _ := out["folding"].(bool); folded {
+		if tools, ok := out["tools"].([]proto.Tool); ok {
+			SetEagerCatalogDigest(out, q, tools, assistant, guest)
+		}
+	}
+	PrepareDiscoveryReply(out, q)
+}
 
 // CatalogDigest fingerprints the visible list before runtime-specific folding.
 // Canonicalize raw schemas without rounding numeric constraints through float64.
@@ -90,6 +146,7 @@ func catalogKey(tools []proto.Tool) [sha256.Size]byte {
 			}
 		}
 		h.Write([]byte{flags})
+		text(string(tool.Access))
 	}
 	var key [sha256.Size]byte
 	h.Sum(key[:0])

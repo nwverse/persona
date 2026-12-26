@@ -82,9 +82,12 @@ func TestAgySpaceFirstToolsBeforeSessionPublicationResolvesSceneSpace(t *testing
 	discover := func(callerCwd string) assistantwire.MCPToolsReply {
 		t.Helper()
 		params := map[string]any{
-			"session_id":      sid,
-			"assistant":       true,
-			"with_visibility": true,
+			"session_id":              sid,
+			"assistant":               true,
+			"with_visibility":         true,
+			"with_sota_surface":       true,
+			"with_sota_surface_scene": true,
+			"sota_client":             map[string]any{"client": "antigravity", "budget_bytes": 26_000},
 		}
 		if callerCwd != "" {
 			params["caller_cwd"] = callerCwd
@@ -102,8 +105,8 @@ func TestAgySpaceFirstToolsBeforeSessionPublicationResolvesSceneSpace(t *testing
 			t.Fatal(err)
 		}
 		var reply assistantwire.MCPToolsReply
-		if err := json.Unmarshal(body, &reply); err != nil {
-			t.Fatal(err)
+		if err := json.Unmarshal(body, &reply); err != nil || reply.Error != "" {
+			t.Fatalf("discovery reply = %s (decode error=%v)", body, err)
 		}
 		return reply
 	}
@@ -142,7 +145,7 @@ func TestAgySpaceFirstToolsBeforeSessionPublicationResolvesSceneSpace(t *testing
 	if _, ok := findTool(ordinaryReply.Tools, "space_state_update"); ok {
 		t.Fatal("empty caller_cwd unexpectedly exposed space_state_update")
 	}
-	if dec, ok := findTool(ordinaryReply.Tools, "decisions_query"); ok && !dec.DeferLoading {
-		t.Fatal("empty caller_cwd kept decisions_query direct instead of folding it as SceneOrdinary")
+	if dec, ok := findTool(ordinaryReply.Tools, "decisions_query"); !ok || !dec.DeferLoading {
+		t.Fatalf("ordinary discovery must include deferred decisions_query (present=%v, tool=%+v)", ok, dec)
 	}
 }

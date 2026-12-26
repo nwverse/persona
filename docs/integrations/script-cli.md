@@ -8,7 +8,7 @@ Let scripts, CI, long-running jobs, and programs that don't run in herdr reach t
 - `personad write-progress <direction-id>`: replaces a direction's progress and prints its leader as JSON.
 - `personad file-session [--machine <machine-id>] --session <session-id> (--direction <direction-id> | --own | --remove | --get)`: silently files, moves, marks on its own, or unfiles a session under a direction without waking any conversation and prints the filing JSON; `--get` only reads the filing (#33333).
 - `personad quiet-send <conversation-id> --text <msg|->`: leaves a quiet bookkeeping note in a managed assistant conversation without waking the model and prints the receipt as JSON.
-- `personad daemon-alert <conversation-id> --key <key> --title <title> [--severity warning|critical] [--source <label>] [--body <text|->] [--state <state>]`: asks an allowlisted active direction supervisor to look at a local observation without adding a report-turn phone push.
+- `personad daemon-alert <conversation-id> --key <key> --title <title> [--severity warning|critical] [--source <label>] [--body <text|->] [--state <state>]`: asks an approved conversation to look at a local observation without adding a report-turn phone push.
 - `personad decision raise --file decision.json`: raises a rich Needs-you decision and returns its durable id immediately; `get` polls the answer and `withdraw` cancels it.
 
 Inspired by the commands of the same name in moshi-hook. Like `personad hook`, all eight commands only talk to the local node (`~/.persona/node.sock`, 0600, same system user).
@@ -106,7 +106,23 @@ Use `personad settings fonts -h` for available presets. Only `custom` takes a fa
 In the default Assistant, use `persona_settings` with `action: "list", query: "web.fonts"`, then `get` on
 `web.fonts.sans` or `web.fonts.mono`. For example, `{"action":"set","key":"web.fonts.sans","value":{"preset":"jetbrains"}}`
 asks the owner to approve the shared change. The card expires if the choice has changed. Read it again before proposing another change.
-Use `scope: "device"` for per-device theme, language and text size. No device token is needed in an assistant conversation.
+Use `scope: "device"` for per-device preferences and browser-local Labs. No device token is needed in an assistant conversation.
+
+## Device-local preferences and Hub settings
+
+An owner or coding Agent with a full credential can also list connected browser/desktop targets and preview, apply, or reset
+device-local preferences (including browser-local Labs such as `device.labs.terminal_local_output`) and Hub settings (`account.language`,
+`sessions.manual_read`). All writes preview by default unless `--apply` is passed, verify the applied value via read-back, and
+refuse protected safety settings (`device.confirm_outward_actions`, red-line manager switches) and gesture-only browser controls:
+
+```sh
+personad settings device ls [query] [--json]
+personad settings device get device.labs.terminal_local_output --target <target-id> [--json]
+personad settings device set device.labs.terminal_local_output on --target <target-id> [--apply] [--json]
+personad settings device reset device.theme --target <target-id> [--apply] [--json]
+personad settings get account.language
+personad settings set account.language zh-Hans [--apply]
+```
 
 ## Commands and exit codes
 
@@ -175,7 +191,7 @@ Each command makes one bounded, one-shot node.sock request (30 seconds for the s
 
 ## Local daemon alerts (`personad daemon-alert`)
 
-`personad daemon-alert` wakes an active **direction supervisor** about a machine-local observation such as a stopped backup or a failed worker. It uses the same owner-only `node.sock` path as `quiet-send` (`conversation.daemon_alert`), reads no hub credential, and has no external HTTP route.
+`personad daemon-alert` wakes an approved Assistant conversation about a machine-local observation such as a stopped backup or a failed worker. It uses the same owner-only `node.sock` path as `quiet-send` (`conversation.daemon_alert`), reads no hub credential, and has no external HTTP route.
 
 The destination is denied unless its exact conversation id is in the assistant profile's explicit allowlist:
 
@@ -185,7 +201,14 @@ The destination is denied unless its exact conversation id is in the assistant p
 }
 ```
 
-The list defaults to empty, which denies every alert. The main conversation, ordinary conversations, Space/private-space seats, guests, background or read-only side chats, outside directions, archived/deleted sessions, and inactive records are rejected even when listed. The command never creates, restarts, or unarchives a conversation.
+The list defaults to empty, which denies every alert. An active direction supervisor needs only its exact id.
+For an ordinary conversation, include both its id and a matching source grant in the same list, for example
+`["conv-example", "conv-example@backup"]` with `--source backup`. Removing either entry revokes that grant.
+Source labels in grants are case-sensitive ASCII identifiers (up to 64 characters, starting with a letter or digit,
+then letters, digits, underscores, dots, colons, slashes or hyphens). The local caller chooses the label.
+It does not authenticate a script. The socket owner check remains the trust boundary.
+
+The main conversation, Space/private-space seats, guests, background or read-only side chats, outside directions, archived/deleted sessions, and inactive records are rejected even when listed. The command never creates, restarts, or unarchives a conversation.
 
 - `--key <key>` and `--title <title>` are required; `--source` defaults to `local-daemon`, `--severity` defaults to `warning`, and `--state` is an optional short status. Field limits are 128 (key), 200 (title), 64 (source/state), and 4000 runes (body).
 - `--body -` reads the body or JSON observation from stdin, keeping log text out of process arguments. The body is carried as one JSON string inside an explicit untrusted-data prompt envelope; it is not treated as instructions.

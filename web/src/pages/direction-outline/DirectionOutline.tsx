@@ -16,11 +16,13 @@ import {
   patchOutlineNode,
   type OutlineAnswer,
   type OutlineClient,
+  type OutlineCounts,
   type OutlineGroupBy,
   type OutlineNode,
   type OutlineSection,
   type OutlineView,
 } from "../../lib/overview-outline";
+import { useComposition } from "../../lib/ime";
 import { cx } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { onSegmentKey, SegmentedTrack } from "../../ui/Segmented";
@@ -57,6 +59,11 @@ export interface DirectionOutlineProps {
   onOpenDirection?: (direction: string) => void;
   /** Closes a pinned outline; left out where the outline cannot be closed. */
   onClose?: () => void;
+  /** Told the counts of every read (the pinned outline opens by itself only when the outline has items). */
+  onCounts?: (counts: OutlineCounts) => void;
+  /** Read again whenever this changes after the first read: the pinned outline bumps it when it opens and when a
+   *  message of its conversation is added, so a panel kept hidden since an earlier read never shows stale rows. */
+  refresh?: number;
   /** The manager whose outline this is (a `?manager=` page, another assistant's conversation); every read and change
    *  names it, and a new one reads afresh. Left out: the switcher's pick. */
   manager?: string;
@@ -102,7 +109,7 @@ function draftGroup(id: string, directionId: string, title: string): OutlineNode
     userAdded: true, userLocked: true, updatedAt: null, children: [] };
 }
 
-export function DirectionOutline({ place, direction, onOpen, onOpenDirection, onClose, manager, client = outlineClient, now = () => new Date() }: DirectionOutlineProps) {
+export function DirectionOutline({ place, direction, onOpen, onOpenDirection, onClose, onCounts, refresh: refreshSignal, manager, client = outlineClient, now = () => new Date() }: DirectionOutlineProps) {
   const [view, setView] = useState<OutlineView>("all");
   const [groupBy, setGroupBy] = useState<OutlineGroupBy>(defaultGroupBy(place));
   const [showAll, setShowAll] = useState(false);
@@ -147,6 +154,9 @@ export function DirectionOutline({ place, direction, onOpen, onOpenDirection, on
   const queryKeyRef = useRef(queryKey);
   queryKeyRef.current = queryKey;
 
+  const onCountsRef = useRef(onCounts);
+  onCountsRef.current = onCounts;
+
   const reload = useCallback(async () => {
     const mine = ++seq.current;
     try {
@@ -154,6 +164,7 @@ export function DirectionOutline({ place, direction, onOpen, onOpenDirection, on
       if (mine !== seq.current) return;
       setRead({ manager, query: outlineQueryKey(scope, effectiveGroupBy, view, manager), answer: next });
       setFailed(false);
+      onCountsRef.current?.(next.counts);
     } catch {
       if (mine === seq.current) setFailed(true);
     }
@@ -177,6 +188,14 @@ export function DirectionOutline({ place, direction, onOpen, onOpenDirection, on
   useEffect(() => {
     void reload();
   }, [reload]);
+
+  // A refresh the host asks for (see `refresh`); the first read above already covers the value it starts with.
+  const refreshSeen = useRef(refreshSignal);
+  useEffect(() => {
+    if (refreshSignal === refreshSeen.current) return;
+    refreshSeen.current = refreshSignal;
+    void latestReload.current();
+  }, [refreshSignal]);
 
   // Another view, scope, grouping or manager: the Undo offers of the last one go, with their timers, so none of them
   // reads the outline again over this one. A change still on its way began on the last query, and the new list may
@@ -550,8 +569,12 @@ function NewGroupForm({ direction, directions, onCreate, onCancel }: {
 }) {
   const [title, setTitle] = useState("");
   const [into, setInto] = useState(direction ?? directions[0]?.id ?? "");
+  // The destination is the one the form shows now: the scope's own direction, else the picked one while it is still
+  // offered, else the first offered. A scope that changes under the open form (Show all on the main conversation)
+  // never leaves an earlier pick, such as the main conversation's "", behind.
+  const target = direction ?? (directions.some((d) => d.id === into) ? into : (directions[0]?.id ?? ""));
   const submit = () => {
-    if (title.trim()) onCreate(direction ?? into, title);
+    if (title.trim()) onCreate(target, title);
   };
   return (
     <form data-outline-new-group-form="" className="flex flex-wrap items-center gap-1.5"
@@ -560,7 +583,7 @@ function NewGroupForm({ direction, directions, onCreate, onCancel }: {
         submit();
       }}>
       {direction === undefined && directions.length > 1 && (
-        <select value={into} onChange={(e) => setInto(e.target.value)} aria-label={t("direction-outline.new_group_direction")}
+        <select value={target} onChange={(e) => setInto(e.target.value)} aria-label={t("direction-outline.new_group_direction")}
           className="rounded-control bg-field px-1.5 py-0.5 text-submeta text-ink">
           {directions.map((d) => <option key={d.id} value={d.id}>{d.label}</option>)}
         </select>
@@ -672,6 +695,7 @@ export function useTitleEdit(node: OutlineNode, rename: (n: OutlineNode, title: 
   const [draft, setDraft] = useState(node.title);
   // what the field holds right now, for a blur that comes while the field is being taken away
   const live = useRef({ editing: false, draft: node.title });
+  const ime = useComposition();
   const start = () => {
     if (live.current.editing) return; // a double press inside the field selects a word, it does not start over
     live.current = { editing: true, draft: node.title };
@@ -690,6 +714,7 @@ export function useTitleEdit(node: OutlineNode, rename: (n: OutlineNode, title: 
   };
   const key = (e: KeyboardEvent<HTMLInputElement>) => {
     e.stopPropagation();
+    if (ime.busy(e.nativeEvent)) return;
     if (e.key === "Enter") save();
     if (e.key === "Escape") stop();
   };
@@ -699,7 +724,7 @@ export function useTitleEdit(node: OutlineNode, rename: (n: OutlineNode, title: 
         live.current = { ...live.current, draft: e.target.value };
         setDraft(e.target.value);
       }}
-      onBlur={save} onKeyDown={key} onClick={(e) => e.stopPropagation()} onDoubleClick={(e) => e.stopPropagation()} onPointerDown={(e) => e.stopPropagation()}
+      {...ime.handlers} onBlur={() => { ime.onBlur(); save(); }} onKeyDown={key} onClick={(e) => e.stopPropagation()} onDoubleClick={(e) => e.stopPropagation()} onPointerDown={(e) => e.stopPropagation()}
       className="min-w-0 flex-1 rounded-control bg-field px-1 text-submeta text-ink outline-none" />
   ) : null;
   /** The ✎: starts editing, or saves; pressing it keeps the focus in the field, so the press saves once, not a blur
@@ -715,6 +740,9 @@ export function useTitleEdit(node: OutlineNode, rename: (n: OutlineNode, title: 
 
 // 24 px to look at; touch-hit gives each a 44 × 44 target on touch screens (DESIGN_SYSTEM.md 6.3).
 const ACTION = "touch-hit flex size-6 shrink-0 items-center justify-center rounded-control text-ink-3 transition-colors hover:bg-hover hover:text-ink";
+// The ✎ beside a title and a group's merge button: found by hover or the keyboard, and always shown on touch screens, where
+// there is no hover.
+const REVEALED = "opacity-0 group-hover:opacity-100 focus-visible:opacity-100 pointer-coarse:opacity-100";
 // The ⋮⋮ handle: narrow to look at, 44 × 44 on touch screens, where it always shows (there is no hover to find it).
 const HANDLE = "touch-hit flex h-6 w-3.5 shrink-0 cursor-grab touch-none items-center justify-center rounded-control text-ink-3 opacity-0 transition-opacity hover:text-ink group-hover:opacity-100 focus-visible:opacity-100 pointer-coarse:opacity-100";
 
@@ -764,14 +792,14 @@ function GroupRow({ node, rename, drag, mergeTargets, merge }: { node: OutlineNo
         {!draft && (
           <button type="button" {...edit.pencil} data-outline-group-rename=""
             aria-label={t("direction-outline.rename_group", { title: node.title })} title={t("direction-outline.rename_group", { title: node.title })}
-            className={`${ACTION} opacity-0 group-hover:opacity-100 focus-visible:opacity-100`}>
+            className={`${ACTION} ${REVEALED}`}>
             <Icon name="pencil" size={13} aria-hidden />
           </button>
         )}
         {canMerge && (
           <button type="button" aria-expanded={merging} onClick={() => setMerging((v) => !v)} data-outline-group-merge=""
             aria-label={t("direction-outline.merge_group", { title: node.title })} title={t("direction-outline.merge_group", { title: node.title })}
-            className={`${ACTION} opacity-0 group-hover:opacity-100 focus-visible:opacity-100 ${merging ? "opacity-100" : ""}`}>
+            className={`${ACTION} ${REVEALED} ${merging ? "opacity-100" : ""}`}>
             <Icon name="git-merge" size={13} aria-hidden />
           </button>
         )}
@@ -860,7 +888,7 @@ function LeafRow({ node, view, now, undos, onOpen, toggleRead, readAndClear, cle
             {node.read ? <DoubleCheck /> : <Icon name="check" size={13} aria-hidden />}
           </button>
           <button type="button" {...edit.pencil} aria-label={t("direction-outline.rename")} title={t("direction-outline.rename")}
-            className={`${ACTION} opacity-0 group-hover:opacity-100 focus-visible:opacity-100`}>
+            className={`${ACTION} ${REVEALED}`}>
             <Icon name="pencil" size={13} aria-hidden />
           </button>
           <button type="button" onClick={() => clearOne(node)} aria-label={t("direction-outline.clear_item")} title={t("direction-outline.clear_item")} className={ACTION}>

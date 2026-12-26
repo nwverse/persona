@@ -1,10 +1,52 @@
 package assistant
 
 import (
+	"context"
 	"reflect"
-	"slices"
-	"strings"
+	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/task/gates"
 )
+
+func (s *Service) openTaskPlansForSession(ctx context.Context, session string) []time.Time {
+	plans, _ := s.conversationPlans(ctx, session)
+	out := make([]time.Time, 0, len(plans))
+	for _, p := range plans {
+		if s.planAwaitsOwnerStart(ctx, p) {
+			out = append(out, p.CreatedAt)
+		}
+	}
+	return out
+}
+
+func (s *Service) openPlanIDsForSession(ctx context.Context, _ string, session string) []string {
+	plans, _ := s.conversationPlans(ctx, session)
+	out := make([]string, 0, len(plans))
+	for _, p := range plans {
+		if p != nil && p.ID != "" && s.planAwaitsOwnerStart(ctx, p) {
+			out = append(out, p.ID)
+		}
+	}
+	return out
+}
+
+func (s *Service) planAwaitsOwnerStart(ctx context.Context, p *TaskPlan) bool {
+	if p == nil || p.State != planOpen {
+		return false
+	}
+	orchestrates := s.supervisionRoleOf(ctx, p.Conversation).IsLeader() || (s.isMain(ctx, p.Conversation) && !s.mainPlansWait)
+	return gates.PlanAwaitsOwnerStart(orchestrates, s.selfPolicy(ctx, p.Conversation).ConfirmOutbound, len(p.Tasks),
+		func(i int) bool { return p.Tasks[i].Skipped || p.Tasks[i].CoveredBy != nil },
+		func(i int) bool {
+			t := p.Tasks[i]
+			return t.TodoID != "" || t.OwnerStarted || t.automaticStartFailed || t.Parent != ""
+		},
+		func(i int) bool {
+			t := p.Tasks[i]
+			return t.ConfirmOutbound == nil || *t.ConfirmOutbound || len(t.MemoryTopic) > 0 || t.RequestGate != "" || t.continuationNeedsOwner(true)
+		},
+		func(i int) string { return p.Tasks[i].OwnerStep })
+}
 
 // The owner's own kinds of step a planned task can declare (PlanTask.OwnerStep): what keeps a plan waiting for the
 // owner's Start when its supervisor releases it. Kinds 4, 3 and 5 of the six the owner decides (card_layers.go).
@@ -14,50 +56,16 @@ const (
 	ownerStepIrreversible = "irreversible"
 )
 
-func validOwnerStep(step string) bool {
-	switch step {
-	case "", ownerStepMoney, ownerStepOutward, ownerStepIrreversible:
-		return true
-	}
-	return false
-}
+func validOwnerStep(step string) bool { return gates.ValidOwnerStep(step) }
 
-// planOwnerStep gives irreversible work priority in a batch, then uses the first declared owner step.
 func planOwnerStep(tasks []PlanTask) string {
-	step := ""
-	for _, t := range tasks {
-		if t.OwnerStep == ownerStepIrreversible {
-			return ownerStepIrreversible
-		}
-		if step == "" {
-			step = t.OwnerStep
-		}
-	}
-	return step
+	return gates.PickOwnerStep(len(tasks), func(i int) string { return tasks[i].OwnerStep })
 }
 
-// irreversibleScopeChanged checks the work and its target after applying a Start edit. It also rejects edits
-// to the brief, whose scope fields a normal Start does not apply.
 func irreversibleScopeChanged(before, after, edit PlanTask) bool {
-	goal := strings.TrimSpace(edit.Goal)
-	return before.Title != after.Title || before.Prompt != after.Prompt || before.Machine != after.Machine ||
-		before.Cwd != after.Cwd || before.MachinePolicy != after.MachinePolicy || before.Permission != after.Permission ||
-		!reflect.DeepEqual(before.Workspace, after.Workspace) ||
-		(goal != "" && goal != before.Goal) ||
-		(edit.DoneWhen != nil && !slices.Equal(before.DoneWhen, edit.DoneWhen)) ||
-		(edit.OutOfBounds != nil && !slices.Equal(before.OutOfBounds, edit.OutOfBounds))
+	sameCore := before.Title == after.Title && before.Prompt == after.Prompt && before.Machine == after.Machine &&
+		before.Cwd == after.Cwd && before.MachinePolicy == after.MachinePolicy && before.Permission == after.Permission
+	return gates.IrreversibleEditChanged(sameCore, reflect.DeepEqual(before.Workspace, after.Workspace), before.Goal, edit.Goal, before.DoneWhen, edit.DoneWhen, before.OutOfBounds, edit.OutOfBounds, before.BoundaryConstraints, edit.BoundaryConstraints)
 }
 
-// planCardSource is the card ledger's source for a plan waiting for Start: the owner step it waits for, or the plain
-// plan card (none of the six) when it waits for something else.
-func planCardSource(step string) string {
-	switch step {
-	case ownerStepMoney:
-		return cardPlanMoney
-	case ownerStepOutward:
-		return cardPlanOutward
-	case ownerStepIrreversible:
-		return cardPlanIrreversible
-	}
-	return cardPlanWaiting
-}
+func planCardSource(step string) string { return gates.PlanCardSource(step) }

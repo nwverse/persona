@@ -8,6 +8,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/launchhook"
+	"github.com/nwverse/persona/server/internal/node/localext"
 	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -17,7 +18,7 @@ func readonlyReportArgs(binary string) []string { return readonlyreport.Args(bin
 func (n *Node) readonlyReportsReasonOn(goos, launcher string, argv []string, mode string) string {
 	managed, _ := n.managedLauncher(launcher)
 	return readonlyreport.UnavailableReason(goos, codexModeIsReadOnly(mode), n.bin,
-		codexOnRemote(argv), codexOnRemote(managed.Args), launchhook.Configured(os.Environ()))
+		codexOnRemote(argv) || n.codexScriptRemote(launcher, argv), codexOnRemote(managed.Args), launchhook.Configured(os.Environ()))
 }
 
 func (n *Node) readonlyRegistryLocked() *readonlyreport.Registry {
@@ -108,7 +109,7 @@ func (h readonlyReportHost) Check(token, kind string) (readonlyreport.GrantView,
 }
 
 func (h readonlyReportHost) Discover(ctx context.Context, input json.RawMessage, session string, guest bool) (assistantwire.MCPToolsReply, error) {
-	params := mcpToolsParams(input, session, false, guest)
+	params := localext.Query(input, session, false, guest)
 	params.ToolSet = assistantwire.ReadonlyReportsToolSet
 	return h.n.discoverMCP(ctx, params)
 }

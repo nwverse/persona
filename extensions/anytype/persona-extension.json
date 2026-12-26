@@ -2,7 +2,7 @@
   "manifest_version": 1,
   "id": "anytype",
   "name": "Anytype 知识库",
-  "version": "0.1.10",
+  "version": "0.1.11",
   "icon": "assets/icon.png",
   "description": "在 Persona 里读取本地 Anytype 知识库：浏览空间、搜索对象、阅读页面正文；在指定空间创建 Markdown 页面前在手机上确认。API key 加密存在 hub，默认只连本机 Anytype API，不启动桌面应用，不删除对象。",
   "publisher": "nwverse",
@@ -28,7 +28,7 @@
   "configuration": {
     "type": "object",
     "properties": {
-      "instance_url": {"type": "string", "title": "Anytype API 地址", "description": "默认 http://127.0.0.1:31009；远程 headless 实例必须使用 HTTPS", "format": "uri", "default": "http://127.0.0.1:31009"}
+      "instance_url": {"type": "string", "title": "Anytype API 地址", "description": "默认 http://127.0.0.1:31009；远程 headless 实例必须使用 HTTPS", "format": "uri"}
     }
   },
   "secrets": [{
@@ -36,5 +36,5 @@
     "description": "在 Anytype 桌面设置的 API Keys 中创建；只作为 Bearer 令牌发往配置的本地或 headless API",
     "required": true
   }],
-  "permissions": {"network": []}
+  "permissions": {"network": ["config:instance_url"]}
 }

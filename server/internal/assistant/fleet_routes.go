@@ -13,10 +13,12 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/actionbatchhost"
+	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
 	"github.com/nwverse/persona/server/internal/assistant/fleetview"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
+	"github.com/nwverse/persona/server/internal/assistant/toolscope"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/db"
@@ -93,7 +95,7 @@ func (s *Service) fleetHandler(next http.Handler) http.Handler {
 					// A client without the queued receipt would close the card on any 2xx.
 					apierr.WriteCode(w, http.StatusConflict, "answer_queued", i18n.Err("assistant-codex_delivery.queued"))
 				}
-			case errors.Is(err, errCodexTerminalReview), errors.Is(err, errCodexTerminalOnly):
+			case cardanswer.IsReadOnly(err):
 				apierr.WriteCode(w, http.StatusConflict, "terminal_only", err)
 			case errors.Is(err, errNativeQuestionUnavailable):
 				apierr.WriteCode(w, http.StatusConflict, "question_source_unavailable", i18n.Err("assistant-codex_delivery.unavailable_source"))
@@ -184,7 +186,13 @@ func (s *Service) fleetHandler(next http.Handler) http.Handler {
 		apierr.WriteJSON(w, map[string]any{"ok": true, "recorded": recorded})
 	})
 	mux.Handle("/", next)
-	return mux
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/v1/interactions/") {
+			s.serveTold(w, r, mux.ServeHTTP) // the rest is a run's own words, or next's, which does so itself
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
 }
 
 // writeEnded answers a resolve of an ended interaction: 200 with already when already resolved (or same dismiss/cancel),
@@ -572,4 +580,27 @@ func (s *Service) channelClarifyAt(ctx context.Context, ch, id, text, clientMsgI
 		return nil, err
 	}
 	return map[string]any{"ok": true, "pending": true}, nil
+}
+
+func (s *Service) reactionGate() toolscope.ReactionEligibility {
+	return toolscope.ReactionEligibility{
+		Visitor: s.visitor, Aside: s.asideAuthority, InboxModel: s.isInboxModelCall,
+		Guest: s.guestOf, IsRoom: s.isRoom, Session: s.session, MeetingRoomCwd: isMeetingRoomCwd,
+		VisibilityRole: s.toolVisibilityRole, FoldingScene: s.toolFoldingScene,
+	}
+}
+
+func (s *Service) reactions() agentdelivery.Reactions {
+	gate := s.reactionGate()
+	return agentdelivery.Reactions{
+		Store: func() any { return s.currentStore() }, Session: s.session, Call: s.call, Log: s.logf, NotSent: sendNotTaken,
+		Eligible: func(ctx context.Context, m, id string) bool { _, _, ok := gate.Allowed(ctx, m, id, ""); return ok },
+		Broadcast: func(ctx context.Context, m, id, h string, rev int64) {
+			s.conversationEvent(ctx, id, map[string]any{"type": "assistant_message_reactions", "machine_id": m, "session_id": id, "history": h, "revision": rev})
+		},
+		Silent: func(ctx context.Context, m, id string) { s.conversationAttention().TrackReaction(ctx, m, id) },
+		Prepare: func(ctx context.Context, m, id string, p map[string]any) error {
+			return s.models().ApplyRelay(ctx, m, id, s.conversationModelPurpose(ctx, m, id), false, s.supervisionRoleOf(ctx, id).IsLeader(), p)
+		},
+	}
 }

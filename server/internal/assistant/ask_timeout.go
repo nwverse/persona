@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -22,17 +23,13 @@ import (
 // or a decision of theirs. Tool approvals, plans, terminal dialogs, forms, the assistant's own questions, a question in
 // a turn the owner started and the owner's decisions never go on this way.
 //
-// The deadline is the card's own: created_at plus the setting, or questionTimeoutLead before the card expires when that
+// The deadline is the card's own: created_at plus the setting, or askround.QuestionTimeoutLead before the card expires when that
 // comes first (a Claude Code hook card goes back to the terminal when it expires, and a dialog there is not answered
 // so). Both are kept with the card, which a restart restores (restoreInteractions), so the first check after a restart
 // answers what came due meanwhile. An answer given first wins: resolve claims the card under the fleet lock.
 
 // maxQuestionTimeoutMinutes bounds assistant.question_timeout_minutes (a day).
 const maxQuestionTimeoutMinutes = 1440
-
-// questionTimeoutLead is how long before its card's own expiry a question is answered at the latest: more than one
-// check apart (expireLoop, every 30 seconds), so the card does not expire first.
-var questionTimeoutLead = time.Minute
 
 // questionTimeoutRecheck is how soon a due question whose turn could not be read is looked at again.
 var questionTimeoutRecheck = 5 * time.Minute
@@ -47,21 +44,6 @@ func questionTimeoutMinutesOf(v Settings) int {
 		return 0
 	}
 	return *v.QuestionTimeoutMinutes
-}
-
-// questionDeadline is when question ix, given timeout, is answered: timeout after it was asked, or questionTimeoutLead
-// before its card expires when that is sooner. false for a card with no real time it was asked.
-func questionDeadline(ix proto.Interaction, timeout time.Duration) (time.Time, bool) {
-	if ix.CreatedAt.Unix() <= 0 {
-		return time.Time{}, false // a zero or epoch time is not when it was asked: never overdue by it
-	}
-	at := ix.CreatedAt.Add(timeout)
-	if !ix.ExpiresAt.IsZero() {
-		if last := ix.ExpiresAt.Add(-questionTimeoutLead); last.Before(at) {
-			at = last
-		}
-	}
-	return at, true
 }
 
 // timeoutQuestionLocked: pending p is an Agent's question that goes on when nobody answers it, by the card alone
@@ -122,7 +104,7 @@ func (s *Service) questionTimeoutTick(now time.Time) {
 		if minutes == 0 || !s.timeoutQuestionLocked(p) {
 			continue
 		}
-		if at, ok := questionDeadline(p.ix, time.Duration(minutes)*time.Minute); ok && !now.Before(at) {
+		if at, ok := askround.QuestionDeadline(p.ix, time.Duration(minutes)*time.Minute); ok && !now.Before(at) {
 			d := due{ix: p.ix, at: at}
 			if p.route != nil {
 				d.todo = p.route.todo

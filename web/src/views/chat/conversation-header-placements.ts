@@ -30,6 +30,7 @@ export const CONVERSATION_NEW_SEGMENT = "core/conversation.new-segment" satisfie
 export const CONVERSATION_CLEAR = "core/conversation.clear" satisfies WebUIPlacementEntryID;
 export const CONVERSATION_NEW_MAIN = "core/conversation.new-main" satisfies WebUIPlacementEntryID;
 export const CONVERSATION_PIN = "core/conversation.pin" satisfies WebUIPlacementEntryID;
+export const CONVERSATION_GROUP = "core/conversation.group" satisfies WebUIPlacementEntryID;
 export const CONVERSATION_MUTE = "core/conversation.mute" satisfies WebUIPlacementEntryID;
 export const CONVERSATION_GIT = "core/conversation.git" satisfies WebUIPlacementEntryID;
 export const CONVERSATION_REVIEW_CHANGES = "core/conversation.review-changes" satisfies WebUIPlacementEntryID;
@@ -38,6 +39,7 @@ export const CONVERSATION_DELETE = "core/conversation.delete" satisfies WebUIPla
 export const CONVERSATION_MOVE_DIRECTION = "core/conversation.move-direction" satisfies WebUIPlacementEntryID;
 export const CONVERSATION_BACKGROUND_ACTIVITY = "core/conversation.background-activity" satisfies WebUIPlacementEntryID;
 export const CONVERSATION_DIRECTION_HANDOFF = "core/conversation.direction-handoff" satisfies WebUIPlacementEntryID;
+export const CONVERSATION_REWIND_LIST = "core/conversation.rewind-list" satisfies WebUIPlacementEntryID;
 export const CONVERSATION_CHAT_WIDTH = "core/conversation.chat-width" satisfies WebUIPlacementEntryID;
 export const chatWidthControl = onDemand(() => import("./ChatWidthToggle"));
 
@@ -63,6 +65,7 @@ export const conversationHeaderPlacementBinding = {
     [CONVERSATION_CLEAR]: [() => t("assistant-assistantchat.clear"), "retry"],
     [CONVERSATION_NEW_MAIN]: [() => t("assistant-assistantchat.new_main_ellipsis"), "repeat"],
     [CONVERSATION_PIN]: [() => t("chat-chatview.pin"), "pin"],
+    [CONVERSATION_GROUP]: [() => t("chat-chatview.tag_group"), "tag"],
     [CONVERSATION_MUTE]: [() => t("chat-chatview.mute"), "bellOff"],
     [CONVERSATION_GIT]: [() => "Git", "git"],
     [CONVERSATION_REVIEW_CHANGES]: [() => t("chat-chatview.review_changes"), "pullRequest"],
@@ -71,6 +74,7 @@ export const conversationHeaderPlacementBinding = {
     [CONVERSATION_MOVE_DIRECTION]: [() => t("agentmenus.move_to_direction"), "folder"],
     [CONVERSATION_BACKGROUND_ACTIVITY]: [() => t("chat-chatview.background_activity"), "list"],
     [CONVERSATION_DIRECTION_HANDOFF]: [() => t("assistant-assistantchat.direction_handoff_ellipsis"), "arrowLeftRight"],
+    [CONVERSATION_REWIND_LIST]: [() => t("chat-rewind-list.menu"), "undo"],
     [CONVERSATION_CHAT_WIDTH]: [() => chatWidthControl.now()?.chatWidthLabel() ?? t("common.loading"), "columns"],
   },
 } as const;
@@ -109,8 +113,10 @@ export function isHeaderPlacementID(id: string): id is PlacementID {
  */
 function bundledHeaderVisibility(id: PlacementID, formFactor: UIPlacementFormFactor): UIPlacementVisibility {
   switch (id) {
+    case CONVERSATION_REWIND_LIST:
     case CONVERSATION_DIRECTION_HANDOFF:
     case CONVERSATION_CHAT_WIDTH:
+    case CONVERSATION_GROUP:
     case CONVERSATION_AUTO_RENAME:
       return "hidden";
     case CONVERSATION_TASKS:
@@ -151,7 +157,12 @@ export interface ChatHeaderPlacement {
   onSelect: (id: PlacementID) => void;
 }
 
-export interface ChatHeaderAction {
+interface HeaderMenuTrigger {
+  children?: import("../../ui/menu-model").MenuItem["children"];
+  buttonRef?: React.Ref<HTMLButtonElement>;
+}
+
+export interface ChatHeaderAction extends HeaderMenuTrigger {
   key: PlacementID;
   /** Menu item key used inside ChatView's grouped Agent/Assistant menus (defaults to `key`). */
   menuKey?: string;
@@ -172,6 +183,9 @@ export interface ChatHeaderAction {
   disabled?: boolean;
   danger?: boolean;
   detail?: string;
+  confirm?: string;
+  confirmDetail?: string;
+  inline?: boolean;
   testId?: string;
   tooltip?: { text: string; testId?: string };
   attentionDot?: { title?: string; terminalWaits?: boolean };
@@ -185,7 +199,7 @@ export interface ChatHeaderAction {
   onSelect: () => void;
 }
 
-export interface ChatHeaderOfferedAction {
+export interface ChatHeaderOfferedAction extends HeaderMenuTrigger {
   id: PlacementID;
   menuKey?: string;
   label?: string;
@@ -199,6 +213,9 @@ export interface ChatHeaderOfferedAction {
   disabled?: boolean;
   danger?: boolean;
   detail?: string;
+  confirm?: string;
+  confirmDetail?: string;
+  inline?: boolean;
   testId?: string;
   tooltip?: { text: string; testId?: string };
   attentionDot?: { title?: string; terminalWaits?: boolean };

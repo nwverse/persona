@@ -570,7 +570,7 @@
     },
     {
       "name": "schedules",
-      "value": "计划任务"
+      "value": "定时任务"
     },
     {
       "name": "extensions",
@@ -1698,7 +1698,7 @@
     },
     {
       "name": "assistant_feed_permission_default",
-      "value": "默认权限"
+      "value": "逐项确认"
     },
     {
       "name": "assistant_feed_permission_acceptEdits",

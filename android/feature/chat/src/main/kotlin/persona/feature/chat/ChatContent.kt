@@ -16,6 +16,8 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.text
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.semantics.contentDescription
@@ -392,8 +394,10 @@ internal fun CodeText(text: String, language: String = "", syntax: Boolean = fal
         language = language,
         enabledForBlock = bar && syntax && !streaming,
     )
+    // a tap on a reply's code copies it as Copy does (#34241); not while the message is in Select, whose taps select
+    val tapCopies = !LocalSelectionAbove.current
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp.dense)) {
-        if (bar) CodeBody(preview, language, colour) {
+        if (bar) CodeBody(preview, language, colour, onTap = if (tapCopies) ({ copy(text, null) }) else null) {
             CodeBar(
                 language = language,
                 onCopy = { copy(text, null) },
@@ -437,14 +441,16 @@ internal fun CodeText(text: String, language: String = "", syntax: Boolean = fal
 /** True where messages are drawn into a picture (Share's card, [MessageShareCard]): code blocks lose their Copy bar and "Show all". */
 internal val LocalInPicture = staticCompositionLocalOf { false }
 
-/** A code block's code: links in it tappable, coloured by [language] when [colour]; [header] inside its box, on top. */
+/** A code block's code: links in it tappable, coloured by [language] when [colour]; [header] inside its box, on top;
+ *  [onTap] for a tap on the code that nothing in it took. */
 @Composable
-private fun CodeBody(preview: String, language: String, colour: Boolean, header: (@Composable () -> Unit)? = null) {
+private fun CodeBody(preview: String, language: String, colour: Boolean, onTap: (() -> Unit)? = null,
+    header: (@Composable () -> Unit)? = null) {
     val palette = PersonaTheme.palette
     val hasLinks = remember(preview) { ChatLinks.matches(preview).isNotEmpty() }
     val base = if (hasLinks) chatLinkAnnotations(preview) else AnnotatedString(preview)
     val styled = if (colour) remember(base, language, palette) { CodeSyntax.highlight(base, language, palette) } else base
-    JCodeBlock(styled, scrollHorizontally = hasLinks, header = header)
+    JCodeBlock(styled, scrollHorizontally = hasLinks, header = header, onTap = onTap)
 }
 
 internal data class ChatImage(val session: SessionKey, val item: Item)
@@ -648,6 +654,7 @@ internal fun ChatLineContent(
             }
             "thinking" -> if (!style.hidesThoughts()) ThoughtContent(line.row.item?.text.orEmpty(), line.id, style.collapseThoughts)
             "image" -> line.row.item?.item?.let { ChatPicture(session, it, loader) }
+            "visualization" -> line.row.item?.item?.let { ReplyPageCard(it) }
             "recap" -> line.row.item?.item?.let { RecapLine(listOf(it)) }
             else -> line.row.item?.item?.refusal?.let { RefusalNotice(it) }
                 ?: line.row.item?.compaction?.let { WrappingTimelineMark(it.label.text()) }
@@ -726,12 +733,17 @@ internal fun ChatLineContent(
             }
             val workingLabel = if (style == ChatRenderStyle.Assistant && line.live && !waits && working > 0)
                 pluralStringResource(R.plurals.chat_work_subagents_working, working, working) else null
-            val now by rememberNow(1_000, enabled = line.live && !waits)
-            WorkGroup(workSummary(res, line, recordedDuration, now.takeIf { line.live }, waiting = waits, names = LocalToolNames.current,
-                awaitingSteps = awaitingApprovalSteps), line.open,
+            val names = LocalToolNames.current
+            val configuration = androidx.compose.ui.platform.LocalConfiguration.current
+            val summary = if (line.live && !waits) {
+                val label = remember(line.steps, names, configuration) { runningWorkLabel(res, line.steps, names) }
+                val seconds = if (line.start == null) null else line.elapsedSeconds(rememberNow(1_000).value)
+                label.at(res, seconds)
+            } else workLineLabel(res, line, recordedDuration, waiting = waits, names = names, awaitingSteps = awaitingApprovalSteps)
+            WorkGroup(summary.words, line.open,
                 { onToggle(line.id) }, running = line.live && !waits,
-                trailing = if (workingLabel != null) ({ Text(workingLabel) }) else null,
-                spokenTrailing = workingLabel,
+                trailing = if (workingLabel != null) ({ WorkingCount(workingLabel, working) }) else null,
+                spokenTrailing = workingLabel, summaryEnd = summary.end,
                 onTerminal = onTerminal?.takeIf { ChatTerminalPlaces.onWorkLine(line.live, PersonaTheme.style) },
                 terminalLabel = stringResource(R.string.chat_screen_open_terminal)) {}
             if (!line.live && !LocalInPicture.current) {
@@ -762,6 +774,25 @@ internal fun ChatLineContent(
 /** Persona's thoughts stay expandable inside the work line across every style (Glass, Brief, Board). */
 @Composable
 private fun ChatRenderStyle.hidesThoughts(): Boolean = false
+
+/** Preserve the full spoken count and shorten only the visual label that would otherwise truncate. */
+@Composable
+internal fun WorkingCount(label: String, count: Int) {
+    val short = stringResource(R.string.chat_overview_subagents_running_count, count)
+    androidx.compose.ui.layout.Layout(
+        modifier = Modifier.clearAndSetSemantics { text = AnnotatedString(label) },
+        content = {
+            Text(label, maxLines = 1, softWrap = false)
+            Text(short, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+        },
+    ) { children, constraints ->
+        val limit = minOf(Tokens.Size.box120.roundToPx(), constraints.maxWidth / 2)
+        val full = children.first().maxIntrinsicWidth(constraints.maxHeight) <= limit
+        val chosen = if (full) children.first() else children.last()
+        val value = chosen.measure(constraints.copy(maxWidth = limit))
+        layout(value.width, value.height) { value.placeRelative(0, 0) }
+    }
+}
 
 /**
  * Whether a compact work fold has any step that would render when expanded.

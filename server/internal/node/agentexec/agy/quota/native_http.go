@@ -1,6 +1,7 @@
 package quota
 
 import (
+	"bufio"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -9,17 +10,19 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const (
 	// NativeService is the ConnectRPC service prefix served by agy's local language server.
 	NativeService = "/exa.language_server_pb.LanguageServerService/"
-	// ServerTokenEnv is the environment variable agy's language server reads its CSRF token from.
-	ServerTokenEnv = "ANTIGRAVITY_SERVER_CSRF_TOKEN"
+	// StatusTimeout bounds a single local GetUserStatus HTTP probe.
+	StatusTimeout = 1500 * time.Millisecond
+	// serverTokenEnv is the environment variable agy's language server reads its CSRF token from.
+	serverTokenEnv = "ANTIGRAVITY_SERVER_CSRF_TOKEN"
 )
 
 // NewCSRFToken returns a fresh 256-bit hex token for a private `agy acp` child's local language server.
@@ -36,32 +39,85 @@ func NewCSRFToken() (string, error) {
 func WithServerTokenEnv(env []string, token string) []string {
 	out := make([]string, 0, len(env)+1)
 	for _, kv := range env {
-		if k, _, ok := strings.Cut(kv, "="); ok && (k == ServerTokenEnv || (runtime.GOOS == "windows" && strings.EqualFold(k, ServerTokenEnv))) {
+		if k, _, ok := strings.Cut(kv, "="); ok && (k == serverTokenEnv || (runtime.GOOS == "windows" && strings.EqualFold(k, serverTokenEnv))) {
 			continue
 		}
 		out = append(out, kv)
 	}
-	return append(out, ServerTokenEnv+"="+token)
+	return append(out, serverTokenEnv+"="+token)
 }
 
-// LaunchDirChildPID reads the childPid recorded in dir/.persona-owner, or 0 when absent or invalid.
-func LaunchDirChildPID(dir string) int {
-	path := filepath.Join(dir, ".persona-owner")
-	info, err := os.Lstat(path)
-	if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > 1024 {
-		return 0
+// WaitHTTPPort polls path for up to one second until agy's native log reports its local HTTP port.
+func WaitHTTPPort(ctx context.Context, path string) int {
+	ctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	tick := time.NewTicker(50 * time.Millisecond)
+	defer tick.Stop()
+	for ctx.Err() == nil {
+		if f, err := os.Open(path); err == nil {
+			raw, err := io.ReadAll(io.LimitReader(f, 1<<20))
+			_ = f.Close()
+			if err == nil {
+				if port := httpPort(raw); port != 0 {
+					return port
+				}
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return 0
+		case <-tick.C:
+		}
 	}
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return 0
+	return 0
+}
+
+type acpParams struct {
+	ProtocolVersion    int               `json:"protocolVersion,omitempty"`
+	ClientCapabilities *struct{}         `json:"clientCapabilities,omitempty"`
+	ClientInfo         map[string]string `json:"clientInfo,omitempty"`
+}
+
+// ProbeACP starts the native service only after negotiating ACP version 1.
+func ProbeACP(out *json.Encoder, lines *bufio.Scanner) bool {
+	init := acpParams{
+		ProtocolVersion: 1, ClientCapabilities: &struct{}{},
+		ClientInfo: map[string]string{"name": "persona", "version": "0.1.0"},
 	}
-	var owner struct {
-		ChildPID int `json:"childPid"`
+	return acpCall(out, lines, 1, "initialize", init) && acpCall(out, lines, 2, "session/list", acpParams{})
+}
+
+// Skip shell startup output and unrelated notifications until the matching reply.
+func acpCall(out *json.Encoder, lines *bufio.Scanner, id int, method string, params acpParams) bool {
+	request := struct {
+		JSONRPC string    `json:"jsonrpc"`
+		ID      int       `json:"id"`
+		Method  string    `json:"method"`
+		Params  acpParams `json:"params"`
+	}{"2.0", id, method, params}
+	if err := out.Encode(request); err != nil {
+		return false
 	}
-	if json.Unmarshal(raw, &owner) != nil || owner.ChildPID <= 0 {
-		return 0
+	for lines.Scan() {
+		var reply struct {
+			ID     int             `json:"id"`
+			Result json.RawMessage `json:"result"`
+			Error  json.RawMessage `json:"error"`
+		}
+		if json.Unmarshal(lines.Bytes(), &reply) == nil && reply.ID == id && (reply.Result != nil || reply.Error != nil) {
+			if reply.Result == nil || reply.Error != nil {
+				return false
+			}
+			if method == "initialize" {
+				var init struct {
+					ProtocolVersion int `json:"protocolVersion"`
+				}
+				return json.Unmarshal(reply.Result, &init) == nil && init.ProtocolVersion == 1
+			}
+			return true
+		}
 	}
-	return owner.ChildPID
+	return false
 }
 
 // NativeHTTPClient returns a loopback HTTP client with keep-alives and redirects disabled.
@@ -103,4 +159,15 @@ func ReadNativeJSON(ctx context.Context, client *http.Client, port int, csrfToke
 		return nil, errors.New("Antigravity native response exceeds size limit")
 	}
 	return payload, nil
+}
+
+// QueryUserStatusPort calls GetUserStatus on the local language server and parses its identity facts.
+func QueryUserStatusPort(ctx context.Context, client *http.Client, port int, csrfToken string) (userStatus, bool) {
+	ctx, cancel := context.WithTimeout(ctx, StatusTimeout)
+	defer cancel()
+	payload, err := ReadNativeJSON(ctx, client, port, csrfToken, "GetUserStatus", `{"metadata":{}}`, 64<<10)
+	if err != nil {
+		return userStatus{}, false
+	}
+	return ParseUserStatusJSON(payload)
 }

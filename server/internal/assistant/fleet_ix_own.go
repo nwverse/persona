@@ -21,7 +21,7 @@ import (
 // answerQuestion answers as an assistant; self is the trusted conversation ("" for an automatic delegate).
 func (s *Service) answerQuestion(ctx context.Context, machine, session, id string, answers map[string]string, reason, self string) (bool, bool, error) {
 	if strings.HasPrefix(id, "orcaitem_") {
-		return false, false, fmt.Errorf("interaction %s is an Orca item only the owner can answer, in Orca", id)
+		return false, false, fmt.Errorf("interaction %s is an Orca bot's question, which only the owner can answer", id)
 	}
 	ix, ok := s.pendingIx(id)
 	if !ok {
@@ -298,23 +298,4 @@ func (s *Service) deliverAnswers() {
 			s.logf("assistant: answer %s: %v", a.act.InteractionID, err)
 		}
 	}
-}
-
-// notePreparedEndedLocked records that prepared approval p's card left the pending map (s.fleet.mu held), and forgets
-// records older than askAgainAfter.
-func (s *Service) notePreparedEndedLocked(p *pending) {
-	if p == nil || p.prepared == nil {
-		return
-	}
-	now := time.Now()
-	f := &s.fleet
-	if f.preparedEnded == nil {
-		f.preparedEnded = map[string]time.Time{}
-	}
-	for id, at := range f.preparedEnded {
-		if now.Sub(at) >= askAgainAfter {
-			delete(f.preparedEnded, id)
-		}
-	}
-	f.preparedEnded[p.ix.ID] = now
 }

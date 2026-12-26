@@ -18,6 +18,7 @@ import type {
   TaskTitle,
   TaskWritten,
   UnknownCoreTaskPhase,
+  TaskPlannedRun,
 } from "../../lib/task-core-wire";
 import type {
   TaskExternalRun,
@@ -379,10 +380,11 @@ export interface TaskStartFailure {
 }
 
 /** Full detail row returned inside GET /api/v1/tasks/{id} (`taskDetails.task`). */
-export interface TaskDetailRow extends Omit<TaskSummary, "done_at" | "cancelled_at" | "seen_at"> {
+export interface TaskDetailRow extends Omit<TaskSummary, "done_at" | "cancelled_at" | "seen_at" | "origin" | "supervisor"> {
   notes: string;
   created_at: string;
   origin?: string;
+  supervisor?: string;
   plan_id?: string;
   done_at: string | null;
   done_by?: string;
@@ -397,6 +399,8 @@ export interface TaskDetailRow extends Omit<TaskSummary, "done_at" | "cancelled_
   start_failure?: TaskStartFailure | null;
   /** The other launchers of its computer a Retry may start it with ("Use … instead", #10365). */
   retry_with?: string[];
+  /** Who its plan names while no Agent has worked on it (#38647); absent otherwise, and from an older manager. */
+  planned_run?: TaskPlannedRun;
   quiet: boolean;
   agents: TodoAgent[];
   images?: TodoImage[];

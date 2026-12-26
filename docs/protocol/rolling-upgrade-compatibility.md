@@ -4,18 +4,27 @@
 
 ## Client protocol 2 (#30273)
 
-`client_protocol = 2` means the client no longer depends on the legacy `todos_v2`, `integrations_v2` or
-`settings_v2` wire fields. It handles runtime admission refusals and asks for confirmation before a Hub upgrade
-that would disconnect clients. Web, Android, HarmonyOS, iOS and native macOS all advertise protocol 2.
-The Apple declarations are in [RequestClientMetadata.swift](../../apple/Shared/RequestClientMetadata.swift)
-and [HubCompatibility.swift](../../apple/Mac/Sources/PersonaMacKit/HubCompatibility.swift).
+The [Hub policy](../../server/internal/proto/features_protocol.go) advertises `Protocol = 1` and requires
+`MinClientProtocol = 2`. [App admission](../../server/internal/upgrade/hub_checks.go) rejects a client
+that declares protocol 1 or omits either `client_protocol` or `min_hub_protocol`. For these clients,
+[the Hub](../../server/internal/hub/http.go) returns `409 app_too_old` on ordinary HTTP requests subject to admission.
+On the app WebSocket it sends a rejection hello and error, then closes with a policy violation.
+Recovery routes and Link connections have separate admission rules.
 
-`min_hub_protocol = 1` keeps these clients compatible with an N-1 Hub. The Hub still advertises `Protocol = 1`.
-The verified stable bridge `v0.20.0` carries protocol 2 on all five clients; the release that retires the legacy
-server shells therefore sets `MinClientProtocol = 2` and pins `recommended_bridge` to `v0.20.0`. A client that
-declares protocol 1 or omits the declaration is refused with `409 app_too_old`; protocol 2 is admitted. The
-database read/write generation floors and cutover declarations are unchanged and must not be raised in the same
-release.
+Protocol 2 meets the floor. It removed the dependency on the legacy `todos_v2`, `integrations_v2` and
+`settings_v2` fields and introduced admission handling and confirmation before a disconnecting Hub upgrade.
+
+The current clients declare `client_protocol = 3` and `min_hub_protocol = 1`. Check the declarations in
+[Web](../../web/src/lib/early-contract.ts),
+[Android](../../android/core/contracts/src/main/kotlin/persona/core/contracts/api/HubNotice.kt),
+[HarmonyOS](../../harmony/entry/src/main/ets/core/HubCompat.ts),
+[iOS](../../apple/Shared/RequestClientMetadata.swift) and
+[native macOS](../../apple/Mac/Sources/PersonaMacKit/HubCompatibility.swift).
+
+The [recommended bridge](../../server/internal/upgrade/candidate.go) remains `v0.20.0`. That stable release
+carries protocol 2 on all five clients. The [release policy](../../server/internal/upgrade/release_policy.go)
+forbids raising a client minimum in the same release as a higher database read or write minimum or a stricter
+cutover requirement.
 
 ## Retirement checks
 
@@ -29,8 +38,8 @@ UPGRADE_AUDIT_MIN_CLIENT=2 go test -count=1 -v ./internal/upgrade -run '^TestRet
 go test -count=1 ./internal/upgrade -run '^TestRetirementGuards$'
 ```
 
-The second command forecasts a higher minimum. Both checks enforce the compiled policy. A protocol 2
-forecast still requires a verified stable bridge, five-client coverage and evidence for historical versions
+The second command explicitly sets the [read-only forecast](../../server/internal/upgrade/retirement_test.go)
+to 2, which matches the current minimum. A protocol 2 forecast requires a verified stable bridge, five-client coverage and evidence for historical versions
 and external consumers. The two `expected_*` write checks also depend on their respective flag retirements.
 Keep the six `todos_v2_*` preferences, channel revision checks, saved Labs values and rollback decoding
 under `keep`. A provider can specify a Go type, field and exact count to distinguish a response from storage.
@@ -148,6 +157,15 @@ read wins over that older response. Keep this compatibility path while older man
 | runtime package names | `jarvis-{dsh,pi,paseo}-runtime` | `persona-…` | Accept the old ID for the same package contents | Use the old ID when querying an old node |
 
 The baseline `/api/v1/…` entry points, ordinary WebSocket `type` values and node/manager RPC methods are not renamed wholesale because of the product-name switch; new business capabilities still follow their own negotiation rules. The protocol version was not raised by this compatibility layer. Native identities such as registered Bundle IDs and system controls/Intents are recorded by the previous tracker's #6152 and the previous tracker's #6192; this checklist does not substitute server tests for their system-upgrade evidence.
+
+### Local launchers (#4406)
+
+A managed launcher with `local: true` is the computer's own CLI: no gateway, no key (`docs/integrations/launchers.md` "This computer's CLI").
+
+- **Old node, new manager.** A node that does not announce `local_launchers_v1` would ignore `local` and start the entry as a gateway launcher with no gateway, so the manager never sends it one and refuses its uses there with `node_outdated`. Nor is the computer's shell launcher of the same name run in its place.
+- **New node, old manager.** An old manager sends no `local`; nothing changes.
+- **Old clients.** They send neither `local` nor `program` when they edit a launcher, so both are kept.
+- **Going back to an older manager.** It does not know `local` and would treat the record as a gateway launcher. Delete local registrations first.
 
 ### Unified integrations and channel settings
 
@@ -417,6 +435,19 @@ Registration and historical recognition are separate: transcript readers, task c
 continue accepting `mcp__persona__*` and `mcp__jarvis__*` forever. Extension namespaces and their permission rules are
 unchanged. Guest allow lists remain restricted to their configured tools; namespace selection grants no extra tools.
 
+### Rewinds stored with the session (#40310)
+
+The session-state row gains `pending_rewind_anchor`, `pending_rewind_cut_uuid`, `pending_rewind_reset`, `pending_rewind_cut`, `rewind_cuts`
+and `rewind_held`, kept in the session's existing settings value: no table changes. A manager that stores them answers `state.load` with
+`keeps_rewinds: true`.
+
+| Mix | What happens |
+|---|---|
+| New node, older manager | The manager drops the fields, so a restarted node would show the rewound turns again and lose the messages that wait to go in again. The node therefore does not offer `rewind_any_point`, refuses the preview, takes only the owner's own messages as a target and does not stop a running turn. A pending rewind to one's own message is still forgotten when the node restarts before the next message, as before. |
+| Older node, new manager | The manager stores the fields the node sends. An older node that knows none of them leaves them out, which clears them: it cannot apply them, and a stale rewind must not come back later. |
+| Older node (from before `report_cut`), new manager | Its answer names only the point it cut at, or nothing. The branch begins at that point, or at the one asked for, and may miss the last lines of a turn that was stopped. |
+| Manager upgraded while the node stays connected | The node asks for `state.load` on the new connection and offers `rewind_any_point` from then on; what it still holds in memory is stored with its next `state.put`. |
+
 ### Agent third-party MCP exposure rollout (#29958)
 
 The Agent MCP exposure policy is node-local: it adds no session-start field, node capability or hub feature, so an old hub with a new Node and a new hub with an old Node keep their existing RPC contract. A new Node enforces the configured policy only on native Claude Code terminal starts. An old Node ignores the policy file and continues inheriting user/project MCP registrations; a new Node talking to an old hub still protects a newly started session because the decision needs no hub data.
@@ -495,6 +526,17 @@ when the manager first saw the orphan, reset by a restart.
 | Older manager, new client | No `idle` arrives: the phase alone, as before. |
 | Manager restart | `idle.since` and `orphaned.since` are read from stored facts, so a restart does not move them; what nothing stored says stays absent. |
 
+### Waiting tasks' cards beside the task list (#39368)
+
+`GET /api/v1/tasks?cards=waiting` adds `cards` to the answer ([todos.md](../assistant/todos.md), "Core Task read API").
+No capability names it: a reader looks at what came.
+
+| Pair | Behavior |
+| --- | --- |
+| New hub and manager, new web | The waiting rows are drawn from the cards; no detail is read to fill in the list. |
+| Older hub or manager, new web | The unknown parameter is ignored and no card comes: the web reads the details of up to 30 waiting tasks, as before. In a merged list only the older manager's tasks are read so. |
+| New hub and manager, older web, iPhone or Android | They do not ask, and the answer is the one they had. |
+
 ### Why a working task works and what a needs-you task asks (#38669)
 
 Core Task summaries add two optional objects beside `idle`: `working: {reason, since?}` on a working task (`starting`,
@@ -509,6 +551,19 @@ Agent is starting is still `working`.
 | Older manager, new client | Neither arrives: the phase alone, as before. |
 | Older hub, new manager | The hub's merged list (`internal/hub/federation`) decodes each manager's rows into its own type, so it drops `working` and `needs` until it is updated: the phase alone, as before. |
 | A new ask kind in the To-dos view | The manager leaves `needs` out until `CoreTaskNeedsKind` lists the kind; a test holds the two lists equal. |
+
+### Who a task's plan names before an Agent works on it (#38647)
+
+`GET /api/v1/tasks/{id}` adds an optional `planned_run: {machine_id, runtime, model?}` to the task
+(`schema/wire/task-core.schema.json`, `TaskPlannedRun`): the launch the manager resolved when it made the plan. Only the
+detail has it. The list would need one more read of the plans, and neither page that says it draws it from a list.
+
+| Pair | Behavior |
+| --- | --- |
+| New manager, new client | A task nobody has started says who will do it: the Agent, its model when the plan names one, and the computer. |
+| New manager, older client | `planned_run` is an unknown optional key and is ignored. |
+| Older manager, new client | It does not arrive: the page says only why the task has not started. The web side panel still reads a plan it has loaded. |
+| An extension's token | It is not sent. |
 
 ### When the owner last looked and whose subtask a task is (#39005)
 
@@ -585,6 +640,18 @@ public client API or the Inbox/guest policy.
 | Older manager, new node | Both fields are absent, so the node retains the legacy `AppMode` / in-memory / transcript precedence and built-in `bypassPermissions` fallback. |
 | Non-Claude launcher | The manager omits the resume default and the node keeps legacy `AppMode` / in-memory / transcript precedence, even when the declared mode list contains that default. An explicit generic `permission_mode` follows its existing path. |
 | Legacy Claude state without `app_mode_explicit` | Its `AppMode` is treated as inherited when a current manager supplies a default. An explicit choice made after the upgrade persists with the marker and wins thereafter. |
+
+### Unified four-tier permission configuration (`permission_tier`, #41305 / #41534)
+
+`permission_tier` (`default` | `acceptEdits` | `auto` | `bypassPermissions`) and `permission_tier_explicit` (`bool`, omitted when false) are additive fields on `GET`/`PUT`/`PATCH /api/v1/assistant` (with `permission_tier` also projected on `GET /api/v1/model-config` once configured), backed by the single policy authority in `server/internal/assistant/dispatchcap/tier_policy.go` and `persona_settings` key `assistant.permission_tier`. All existing fields (`default_permission_mode`, `orchestration_policy`, `confirm_autonomous`, `auto_approve_reversible_settings`, `park_watch_auto_approve`, `cursor_default_permission_mode`, `agent.new`, per-purpose and per-role `permission_mode`) remain accepted and projected for backward compatibility.
+
+| Pair or state | What happens |
+| --- | --- |
+| New manager, new Web | Settings → Permissions renders the single four-tier permission selector (with owner confirmation modal for Full access) and hides duplicate purpose/role/reversible switches; unconfigured fresh installs allow explicitly saving any tier (including `default`) so Agent and Cursor defaults immediately align; Settings → Automation links legacy `#orchestration-policy` and `#park-watch-auto-approve` rows to Permissions; Cursor launcher detail reflects the global tier (`acceptEdits` supported natively, `auto` falls back safely to `default`). |
+| New manager, older client (Web, iOS, Android, HarmonyOS) | Older clients ignore `permission_tier` and keep reading/writing `default_permission_mode`, `orchestration_policy`, `auto_approve_reversible_settings`, `park_watch_auto_approve`, and `cursor_default_permission_mode`. Legacy values (`plan`, `guided`, `model_led`) normalize safely to `default` without silent escalation; `acceptEdits` maps 1:1 to `acceptEdits`; a legacy downgrade to `guided` keeps `permission_tier` and persisted fields in sync; once an explicit `permission_tier` is saved, escalating to `bypassPermissions` requires `confirm_autonomous: true`. |
+| Older manager, new Web | `permission_tier` is absent on responses, so the new Web falls back cleanly to its existing legacy controls without breaking older managers. |
+| New manager, older node | Nodes still receive standard `permission_mode`, `default_permission_mode`, `inbox_permission_mode`, and `node.configure` (`cursor_default_permission_mode`), mapped deterministically via `dispatchcap.MapTierForAgent`. No node protocol floor change is required. |
+| Manager rollback | Writing `permission_tier` (or transitioning an active explicit tier through a legacy write) keeps `default_permission_mode`, `orchestration_policy`, `auto_approve_reversible_settings`, and `park_watch_auto_approve` persisted in sync, so rolling back to an older manager preserves the owner's chosen posture. |
 
 ### Node connection lanes (#10660)
 
@@ -1190,6 +1257,50 @@ going offline and a hub restart (D10 and D13 of `docs/plans/plan-derived-counts.
 | New node with older backup watchdog (disk drift) | Because the watchdog process is launched from the backup binary on disk, `BeginDrain` both marks `draining: true` in the marker and slides `deadline` forward while the draining resident is alive, so even an older backup binary that ignores `draining` never rolls back a live draining resident. Adopted external binaries (#15708) refresh only their adoption deadline and never create a backup or watchdog. |
 | Older client and new hub | `deploy_phase: "draining"` is an optional string alongside `deploying: true`; clients that do not know `"draining"` keep treating the machine as actively deploying until completion. |
 
+## Which turn runs a third-party message (`session.turn`, `duplicate`, #34444)
+
+Two additive node fields feed the manager's external-data taint (`server/internal/assistant/autonomy/taint`), with no
+capability, protocol version, table or migration. A node event `session.turn` (`nodeproto.EventSessionTurn`) says which
+message a conversation's turn runs, from a runtime that says so (headless Claude Code's `command_lifecycle`):
+`{session_id, client_msg_id?, once_id?, process, turn, joined?}` when turn `turn` of the process `process` opens with an
+input, or takes one in (`joined`), and `{session_id, process, turn, ended: true}` when it ends. The node numbers each
+process's turns in the order the process prints its lines, so an end that arrives late, or comes from another process
+of the same conversation, ends no newer turn's mark; an end that numbers no turn ends none. `{session_id,
+client_msg_id?, once_id?, held: true}` says a message the node held behind a turn for a compaction, or sent after a
+compaction ran, goes in now. `{session_id, client_msg_id?, once_id?, queued: true}` says a runtime took a message sent
+to it (`session.send`, from any runtime and any sender: an app's message too) as queued behind its running turn. For
+an app's message the node answered `queued`, as a node too old to report it would not, the hub tells the machine's
+manager (the one `session.user_spoke` goes to) in a hub → assistant event of its own, `session.input_queued
+{machine_id, session_id, client_msg_id?, once_id?, text?}` (`text` only for a message with neither id), never through
+`devices.notify`, which goes on to the node; the manager takes it as that node's `session.turn`. The
+`assistant.send` answer to a repeat under a `once_id` (made per conversation: the same id sent to another conversation
+is a new message), which replays its first send's receipt, carries `duplicate: true`. Where the node does not report
+which message each turn runs, the manager keeps a place in the line for each input with no third-party content: sent
+while a turn is seen running, when it is sent; sent while none is, when the node answers it `queued: true`
+(`assistant.send`, `session.send_once`, whose answer the hub passes on as the node gave it) or reports it queued,
+where its send stood (an input it knows no send of ahead of the line's first mark). That answer or report comes over
+another connection than the session list, so it may come after turn starts took the marks of messages sent after the
+input: the last mark they took comes back to the head of the line, from the turn that runs still or from one that
+ended. Until it comes, and for good where it never does, a third-party message's own turn can run without its mark.
+Only an answer saying the input was not queued takes a place out before a turn start takes it. A repeat's answer
+(`duplicate`, or the hub's `sent_before` for an id it sent already) is about its first send, which may still wait: the
+place stays unless it says that one was not queued. A held input's place goes to the head of the line when the node
+says it goes in. The same text sent again with no id is another input, and the answers to its sends come in the order
+they went. A place marks
+nothing: it carries no content taint. The queue a session row shows
+(`Session.Queued`) only keeps a mark: a turn end while it shows an input queued (within two hours) gives the mark back,
+and a shorter queue ends only the places behind the line's last mark, never one ahead of a mark.
+
+| Pair | Behavior |
+| --- | --- |
+| New node, new manager | A third-party message's mark goes to the turn the node says runs it, not to the turn at the head of the line, and ends with that turn's reported end; a held message's mark goes to the turn after the node writes it; an input the node reports queued keeps a place ahead of a third-party message sent after it; a repeat answered as a duplicate taints one turn at most. |
+| New node, older manager | The older manager ignores `session.turn` (its node-event switch has no case for it) and `duplicate` (an unknown answer field), and moves marks by the session list as before. |
+| Older node, new manager | No `session.turn` comes from the node and no answer says `duplicate`; the places of inputs sent while a turn is seen running, the `queued` answers the manager's own sends get, the hub's reports of the app's messages answered `queued` and the shown queue still keep a third-party message's mark for its own turn. An input no answer says is queued, sent while no turn is seen running, gets no place. |
+| New node, older hub | The node's own `queued` reports place the app's messages it names by id; one with no id gets no place (an older hub sends no `session.input_queued`). |
+| Older node, older hub, new manager | No word of an app's message or a once-only send answered `queued` reaches the manager (an older hub sends no `session.input_queued` and answers `session.send_once` with `{}`): such an input, sent while no turn is seen running, gets no place, as before. |
+| New hub, older manager | The older manager ignores `session.input_queued` (its hub-event switch has no case for it) and reads no `queued` from a `session.send_once` answer, as before. |
+| Node runtime that does not report its turns (Codex, interactive Claude Code, runtimes on the runtime socket, terminal panes) | Sends only `queued` and `held` reports (a Claude Code pane's send its transcript shows queued, an Antigravity CLI pane's its screen shows queued); its conversations' marks move by the session list, the places and the shown queue. A runtime that queues input without saying so (a Codex in a terminal pane with no app-server route) leaves an input sent while no turn is seen running without a place. |
+
 ## Withdrawn messages (`withdrawn`, #24231)
 
 A message Claude Code took back before answering it (`docs/protocol/protocol.md` "Withdrawn messages") changes three
@@ -1243,7 +1354,7 @@ Both the node (`nodeproto.Announced`) and the devices manager (`NodeInfoQuery.Ma
 | New manager and older node | The node does not read `manager_features` for patches and writes whole lists as before; the manager takes them as before and keeps their rows unused. |
 | Older manager and new node | The manager does not announce `session_list_patch_v1`, so the node writes whole `sessions.changed` lists, byte for byte as before, and never `sessions.patch`. |
 
-On the independent manager-to-hub hop (#24003), the hub's `manager.hello` answer advertises `sessions_patch: true`. A capable manager sends a whole `fleet.sessions` for each machine after the handshake, then uses `fleet.sessions_patch` for changes against that list. `fleet.sessions_resync` restarts that machine's stream with a whole list. An older hub omits the flag, and an older manager ignores it. Either pair uses whole `fleet.sessions`. The hub takes the rebuilt list through its whole-list path for every client and keeps `fleet.archived` separate.
+On the independent manager-to-hub hop (#24003), the hub's `manager.hello` answer advertises `sessions_patch: true`. A capable manager sends a whole `fleet.sessions` for each machine after the handshake, then uses `fleet.sessions_patch` for changes against that list. `fleet.sessions_resync` restarts that machine's stream with a whole list. An older hub omits the flag, and an older manager ignores it. Either pair uses whole `fleet.sessions`. `todos_told: true` in the same answer says that the hub reads which to-dos extensions may be told of: to a hub without it the manager sends the lists and patches it sent before, and with an older manager no to-do is named to an extension. The hub takes the rebuilt list through its whole-list path for every client and keeps `fleet.archived` separate.
 
 ### The owner's close while an Agent still runs (#25811)
 

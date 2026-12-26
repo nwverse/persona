@@ -13,7 +13,7 @@ import { startCompare } from "../../lib/compare-runner";
 import { withContexts } from "../../lib/context-xml";
 import { useScopedMachines } from "../../lib/current-assistant";
 import { CODEX_APP_SOURCE, projectsFolder, startsInDesktopApp } from "../../lib/desktop-start";
-import { safeDraftRemove, safeDraftWrite, type DraftImage } from "../../lib/drafts";
+import type { DraftImage } from "../../lib/drafts";
 import { currentHosts, engineName, startHosts } from "../../lib/engines";
 import { isWindowsDriveRoot, normalizeWindowsFolder, orderRecentFolders, pathBreadcrumbs } from "../../lib/folder-picker";
 import { baseName, shortPath } from "../../lib/format";
@@ -30,7 +30,7 @@ import { machinePath } from "../../lib/machine-route";
 import { defaultManager, otherManager, stampedHeaders, useKnownDefault } from "../../lib/manager-choice";
 import { modelPurpose, modelSummary, type ModelBinding } from "../../lib/model-config";
 import type { ModelPickerIntent } from "../../lib/model-switch";
-import { browserStartKeys, launchAgent, presetPrompt, type NewAgentPreset } from "../../lib/new-agent";
+import { browserStartKeys, launchAgent, type NewAgentPreset } from "../../lib/new-agent";
 import { formatFollowDetail, resolveFollowBinding, resolvedStartModel } from "../../lib/new-agent-follow";
 import { hostListChoice, hostListKey, listedHost } from "../../lib/new-agent-host";
 import { choiceCarries, type ModelChoice } from "../../lib/new-agent-panel";
@@ -52,7 +52,6 @@ import {
   setupKey, setupTime, type RecentCard, type RecentSetup,
 } from "../../lib/recent-setups";
 import { navigate } from "../../lib/router";
-import { useStagedNewAgentLab } from "../../lib/staged-new-agent-lab";
 import { effortTitle, modeTitle, permissionModes } from "../../lib/session-actions";
 import { readModels } from "../../lib/session-models";
 import { startSpeedOptions, startSpeedTier } from "../../lib/session-speed";
@@ -82,9 +81,6 @@ import { ExecutionCheck } from "../../views/execution/ExecutionCheck";
 import { LauncherBlockedHelp } from "../../views/LauncherBlockedHelp";
 import { useAddComputer } from "../../views/machines/AddComputerEntry";
 import { NewAgentModel, useModelList } from "../../views/NewAgentModel";
-import {
-  ProjectDocumentContext, projectDocumentText, type ProjectDocumentSnapshot,
-} from "../../views/NewAgentProjectDocument";
 import { OrchestratorPickers } from "../../views/settings/OrchestratorPickers";
 import { AnchoredPopover } from "./AnchoredPopover";
 import { FolderSelector, type DirsSnapshot, type DriveRoot } from "./FolderPopover";
@@ -93,7 +89,6 @@ import {
   AGENTS_LAUNCH_EMPTY_START,
   AGENTS_LAUNCH_ENGINE_HOST,
   AGENTS_LAUNCH_MACHINE,
-  AGENTS_LAUNCH_PROJECT_DOCUMENT,
   AGENTS_LAUNCH_WORKSPACE,
   AGENTS_LAUNCH_WORKTREE,
   projectAgentsLaunchBar,
@@ -103,10 +98,8 @@ import { MachineRecommendationStrip, MachineSelector, type MachineChipOption } f
 import { MoreOptionsSelector } from "./MoreOptionsPopover";
 import { PermissionModeControl } from "./PermissionModeControl";
 import { RecentSetupsGrid } from "./RecentSetupsGrid";
-import { useDispatchMachineResources } from "./useDispatchResources";
-
-// The terminal engines a project document's start goes to as its first message.
-const PROJECT_DOCUMENT_HOSTS = new Set(["herdr", "herdr-core", "orca", "tern", "rex"]);
+import { useAutoComputer } from "./useAutoComputer";
+import { useFirstMessageDraft } from "./useFirstMessageDraft";
 
 const ForwardGroupBar = lazyPage(() => import("../../views/chat/ForwardGroup").then((m) => m.ForwardGroupBar));
 
@@ -137,11 +130,6 @@ export interface StagedNewAgentPageProps {
 }
 
 export function StagedNewAgentRoute(props: StagedNewAgentPageProps) {
-  const enabled = useStagedNewAgentLab();
-  useEffect(() => {
-    if (!enabled) navigate({ name: "agent-list" }, true);
-  }, [enabled]);
-  if (!enabled) return null;
   return <StagedNewAgentPage {...props} />;
 }
 
@@ -231,10 +219,12 @@ export function StagedNewAgentPage({
   const [defaultOpens, setDefaultOpens] = useState<DefaultOpens | undefined>();
   const presetModeRestore = useRef<{ mode: string; providerMode: string } | null>(null);
   const chooseMode = (next: string) => {
+    holdAuto();
     presetModeRestore.current = null;
     setMode(next);
   };
   const chooseProviderMode = (next: string) => {
+    holdAuto();
     presetModeRestore.current = null;
     setProviderMode(next);
   };
@@ -257,6 +247,7 @@ export function StagedNewAgentPage({
   useEffect(() => () => clearTimeout(typing.current), []);
 
   const typeCwd = (text: string) => {
+    holdAuto();
     pickCwd(text);
     setFolderView("browse");
     clearTimeout(typing.current);
@@ -274,6 +265,7 @@ export function StagedNewAgentPage({
   const navigateFolder = (dir: string) => {
     clearTimeout(typing.current);
     const next = windowsMachine ? normalizeWindowsFolder(dir) : dir;
+    holdAuto();
     pickCwd(next);
     setBrowse(next);
     setDrivesView(false);
@@ -298,8 +290,7 @@ export function StagedNewAgentPage({
   };
 
   const [loadingDirs, setLoadingDirs] = useState(false);
-  const [prompt, setPrompt] = useState(() => localStorage.getItem("draft:new-agent") ?? "");
-  const [projectDocument, setProjectDocument] = useState<{ snapshot: ProjectDocumentSnapshot; owner: string; manager: string } | null>(null);
+  const { prompt, revision: promptRevision, open: openDraft, type: typePrompt, clearSent: clearSentPrompt } = useFirstMessageDraft(preset);
   const keys = useMemo(browserStartKeys, []);
   const [attachments, setAttachments] = useState<LocalAttachment[]>([]);
   const [forwards, setForwards] = useState<ContextRef[]>([]);
@@ -307,8 +298,6 @@ export function StagedNewAgentPage({
   const fileInput = useRef<HTMLInputElement>(null);
   const submitted = useRef(false);
   const preparation = useRef<AbortController | null>(null);
-  const documentPreparation = useRef<AbortController | null>(null);
-  const promptRevision = useRef(0);
   const credential = useSyncExternalStore(subscribeCredentialOwner, credentialOwner, credentialOwner);
   const knownDefault = useKnownDefault();
   const pickedMachine = machines.find((m) => m.id === mid);
@@ -320,18 +309,35 @@ export function StagedNewAgentPage({
   const manager = pickedMachine?.manager || knownDefault || defaultManager();
   const purposeManager = otherManager(pickedMachine?.manager);
   const dispatchHeaders = useMemo(() => stampedHeaders(purposeManager), [purposeManager]);
-  const dispatchState = useDispatchMachineResources({ enabled: active && !none, headers: dispatchHeaders });
-  const dispatchData = dispatchState.data;
-  const dispatchRecs = dispatchData?.recommendations;
-  const autoTargetId = dispatchData?.auto_machine_id && online.some((m) => m.id === dispatchData.auto_machine_id)
-    ? dispatchData.auto_machine_id
-    : "";
+  // Auto asks for the launcher this start runs. Never the default a computer's own list names: it can differ from one
+  // computer to the next, and Auto would go back and forth between them. The last one asked for stays while the next
+  // computer's launchers are read, when the form holds none.
+  const [newAgentLauncher, setNewAgentLauncher] = useState<string>();
+  const askedLauncher = useRef<string | undefined>(undefined);
+  if (askedLauncher.current === undefined || (launchersOf === mid && !loadingModels)) {
+    askedLauncher.current = (explicitRoute ? agySpecAccount(executionRoute) : unified && launcher) || newAgentLauncher;
+  }
+  const [autoStaysOn, setAutoStaysOn] = useState("");
+  /** The computer was changed by the person, not by Auto (choosing Auto, or the link to its computer, is the person's). */
+  const changedByHand = useRef(false);
+  /** Something was chosen for this computer: Auto, whose answer can take seconds, no longer leaves it. */
+  const holdAuto = () => { if (autoMachine) setAutoStaysOn(mid); };
+  const { state: dispatchState, recommendations: dispatchRecs, best: bestMachineId, target: autoTargetId } = useAutoComputer({
+    enabled: active && !none, launcher: askedLauncher.current, headers: dispatchHeaders, scope: `${credential}|${purposeManager ?? ""}`,
+    online, stayOn: autoMachine && autoStaysOn === mid ? mid : "",
+  });
 
   const setMid = (next: string) => {
+    changedByHand.current = true;
     if (next === AUTO_MACHINE) {
       autoMachineRef.current = true;
       setAutoMachine(true);
-      if (autoTargetId) setRawMid(autoTargetId);
+      if (bestMachineId) {
+        // the one the choice named: leaving an Antigravity account behind clears the launcher, and the best for the next
+        // question could be a third computer
+        setAutoStaysOn(bestMachineId);
+        setRawMid(bestMachineId);
+      }
       return;
     }
     autoMachineRef.current = false;
@@ -351,12 +357,10 @@ export function StagedNewAgentPage({
   const retirePreparation = () => {
     const previous = preparation.current;
     preparation.current = null;
-    documentPreparation.current = null;
     previous?.abort();
   };
   const dismiss = () => {
     retirePreparation();
-    setProjectDocument(null);
     submitted.current = true;
     onClose?.();
   };
@@ -392,7 +396,6 @@ export function StagedNewAgentPage({
   const attachmentsRef = useRef(attachments);
   attachmentsRef.current = attachments;
   const handleModelPanelOpenChange = useCallback((isOpen: boolean) => {
-    setModelPanelOpen(isOpen);
     if (isOpen) setOpenPopover(null);
   }, []);
   const placements = usePublicUIPlacements();
@@ -419,6 +422,7 @@ export function StagedNewAgentPage({
       setConfirmedAccount(undefined);
       touched.current = false;
       carrying.current = null;
+      setAutoStaysOn("");
       readThisTime.current.clear();
       return;
     }
@@ -453,9 +457,6 @@ export function StagedNewAgentPage({
     setWtError("");
     return retirePreparation;
   }, [active, preset, presetRev, mid, cwd, cwdPicked, workspace, manager, credential, targetOnline]);
-  useLayoutEffect(() => {
-    if (!active) setProjectDocument(null);
-  }, [active]);
 
   const enginePicked = workspacePicked && (workspace?.host === "paseo" || workspace?.host === "orca");
   const pickedEngine = enginePicked ? workspace?.host : undefined;
@@ -483,7 +484,12 @@ export function StagedNewAgentPage({
     setInWorktree(false);
     setRepo(null);
   };
+  const chooseHost = (next: string) => {
+    holdAuto();
+    setHost(next);
+  };
   const pickWorkspace = (w: HostWorkspace) => {
+    holdAuto();
     retirePreparation();
     presetCwd.current = null;
     setWorkspace(workspaceTarget(w, catalog.owner, catalog.manager));
@@ -529,6 +535,7 @@ export function StagedNewAgentPage({
     setTier(null);
     setDropped(null);
     setHelpFor("");
+    openDraft(preset);
     if (!preset) {
       autoMachineRef.current = true;
       setAutoMachine(true);
@@ -541,10 +548,6 @@ export function StagedNewAgentPage({
     if (!preset.workspace && !preset.machineId) {
       autoMachineRef.current = true;
       setAutoMachine(true);
-    }
-    if (preset.prompt) {
-      promptRevision.current++;
-      setPrompt((draft) => presetPrompt(preset.prompt, draft));
     }
     setForwards(preset.forwards?.length ? preset.forwards : []);
     if (preset.images?.length) {
@@ -585,10 +588,6 @@ export function StagedNewAgentPage({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [active, preset, presetRev]);
 
-  useEffect(() => {
-    if (prompt) safeDraftWrite("draft:new-agent", () => localStorage.setItem("draft:new-agent", prompt));
-    else safeDraftRemove("draft:new-agent");
-  }, [prompt]);
   useEffect(() => () => releaseAttachments(attachmentsRef.current), []);
 
   const addFiles = (files: FileList | File[]) => {
@@ -608,12 +607,17 @@ export function StagedNewAgentPage({
 
   useLayoutEffect(() => {
     if (active && autoMachine && autoTargetId && !workspace && !preset?.workspace && !preset?.machineId && !presetCwd.current && autoTargetId !== mid) {
+      changedByHand.current = false;
+      if (autoStaysOn === mid) setAutoStaysOn(autoTargetId); // the pick went along: no further move takes it away
       setRawMid(autoTargetId);
     }
   }, [active, autoMachine, autoTargetId, mid, workspace, preset]);
 
   const restoreLauncher = (machine: string, card: RecentSetup | null, ls: Launcher[], effective: ModelBinding | null, carry: ModelChoice | null = null) => {
     if (!card && carry && usesAgyAccount(carry)) {
+      if (!ls.some((l) => isAgyAccount(l.name)) && !isAgyAccount(pickerLauncher("", effective ?? {}))) {
+        setDropped({ name: launcherTitle(carry.launcher || agySpecAccount(carry) || "agy", [...ls, ...providerNames]), computer: machines.find((m) => m.id === machine)?.name ?? machine });
+      }
       setLauncher("");
       setModel("");
       setEffort("");
@@ -648,7 +652,9 @@ export function StagedNewAgentPage({
     shownMid.current = mid;
     const prior = hostCarry.current ?? choiceNow.current;
     const effectivePrior = prior.launcher || prior.channel ? prior : { ...prior, launcher: previousLauncher.current };
-    const carry = before && before !== mid ? (carrying.current ?? (usesAgyAccount(effectivePrior) ? effectivePrior : touched.current ? prior : null)) : null;
+    // Auto leaving a computer before anything was picked opens the next one as it opens by itself: no account to ask about
+    const agyLeft = usesAgyAccount(effectivePrior) && (usesAgyAccount(prior) || changedByHand.current);
+    const carry = before && before !== mid ? (carrying.current ?? (agyLeft ? effectivePrior : touched.current ? prior : null)) : null;
     if (carry && usesAgyAccount(carry)) {
       setAccountIntent({ intent: "switch-account", launcher: "agy", model: carry.model });
     } else if (preset?.machineId === mid && preset.accountIntent) {
@@ -676,19 +682,21 @@ export function StagedNewAgentPage({
       const { signal } = controller;
       setUnread(null);
       setLoadingModels(true);
-      Promise.all([
-        machineLaunchers(mid, { host: firstListHost || undefined, signal }),
-        modelPurpose("agent.new", purposeManager).catch((e) => {
-          if (e instanceof ApiError && e.status === 404) return null;
-          throw e;
-        }),
-      ])
+      const purpose = modelPurpose("agent.new", purposeManager).catch((e) => {
+        if (e instanceof ApiError && e.status === 404) return null;
+        throw e;
+      });
+      const expect = (name: string) => { if (!signal.aborted) setNewAgentLauncher(name); };
+      purpose.then((config) => expect(pickerLauncher("", config?.purpose.effective ?? {})), () => expect(""));
+      Promise.all([machineLaunchers(mid, { host: firstListHost || undefined, signal }), purpose])
         .then(([r, config]) => {
           if (signal.aborted) return;
           const ls = r.launchers ?? [];
           const hasUnified = config !== null || Boolean(r.default);
           const effective = hasUnified ? resolveFollowBinding(r.default, config ? (config.purpose.effective ?? {}) : null) : null;
           setLaunchers(ls);
+          // no Antigravity account here: none to pick, and nothing to open the model panel for
+          if (preset?.machineId !== mid || !preset.accountIntent) setAccountIntent((intent) => (ls.some((l) => isAgyAccount(l.name)) ? intent : undefined));
           setSkipped(r.unavailable ?? []);
           setTiers(r.tiers ?? []);
           setDefaultOpens(r.default_opens);
@@ -860,6 +868,7 @@ export function StagedNewAgentPage({
 
   const pickModel = (c: ModelChoice, tierPreset: PickerTier | null = null) => {
     touched.current = true;
+    holdAuto();
     carrying.current = null;
     hostCarry.current = null;
     setHelpFor("");
@@ -944,32 +953,6 @@ export function StagedNewAgentPage({
 
   const codex = agent === "codex";
   const needsFirst = codex && (desktopStart || listEntry?.prompt_optional !== true);
-  const documentHost = opensIn ?? hostDefault;
-  const documentAgent = listEntry?.agent_type || listEntry?.agent || agent;
-  const [modelPanelOpen, setModelPanelOpen] = useState(false);
-  const documentScope = picked && listEntry && !loadingModels && !workspace && !desktopStart
-    && documentAgent === agent && (agent === "claude" || codex) && PROJECT_DOCUMENT_HOSTS.has(documentHost)
-    ? JSON.stringify([credential, manager, mid, documentHost, listLauncher, agent]) : null;
-  const stableDocumentScope = useRef<string | null>(documentScope);
-  if (!modelPanelOpen) stableDocumentScope.current = documentScope;
-  const displayedDocumentScope = modelPanelOpen ? stableDocumentScope.current : documentScope;
-  const documentContextCurrent = !projectDocument || (projectDocument.owner === credential && projectDocument.manager === manager);
-  useLayoutEffect(() => {
-    if (!documentPreparation.current) return;
-    retirePreparation();
-    submitted.current = false;
-    setWtBusy(false);
-    setWtError("");
-  }, [documentScope]);
-  const documentBlock = useMemo(() => (projectDocument ? projectDocumentText(projectDocument.snapshot) : ""), [projectDocument]);
-  const documentMessage = useMemo(() => {
-    if (!documentBlock) return "";
-    const draft = forwards.length ? withContexts(forwards, prompt, attachments.some((file) => file.mime.startsWith("image/"))) : prompt.trim();
-    return draft ? `${draft}\n\n${documentBlock}` : documentBlock;
-  }, [documentBlock, forwards, prompt, attachments]);
-  let documentBlocked: string | null = null;
-  if (projectDocument && !documentContextCurrent) documentBlocked = t("newagent.project_document_changed_connection");
-  else if (projectDocument && !documentScope) documentBlocked = t("newagent.project_document_unsupported");
 
   const runs = launchersOf === mid ? listLauncher : "";
   const exactLauncher = explicitRoute ? agySpecAccount(executionRoute) : launcher;
@@ -1205,7 +1188,7 @@ export function StagedNewAgentPage({
   const defaultList = useModelList(active ? mid : "", defaultRuns, startCatalogHost(defaultEntry, opensIn, startHost)).list;
   const followDetail = formatFollowDetail(unified ? configured : null, defaultRuns, defaultList, names) || modelDefault;
   const ultracodeBlocked = ultracodeShown ? startBlocked(picked?.claude_version) : "";
-  const orcaChat = launchersOf === mid && !desktopStart && !projectDocument ? opensAsOrcaChat(defaultOpens, {
+  const orcaChat = launchersOf === mid && !desktopStart ? opensAsOrcaChat(defaultOpens, {
     launcher, tier: Boolean(tier), model, host: opensIn, mode: claudeModes ? effectiveClaudeMode : "",
     ultracode: ultracodeShown && !ultracodeBlocked && ultracode, serviceTier: fasterServiceTier,
   }) : null;
@@ -1244,6 +1227,7 @@ export function StagedNewAgentPage({
       pendingSetup.current = setup;
       setMid(setup.machine);
     } else {
+      setMid(setup.machine); // it names this computer: Auto must not leave it for another that runs its launcher too
       setCwd(setup.cwd);
       setCwdPicked(Boolean(setup.cwd));
       setCwdAuto(mid, "manual");
@@ -1279,11 +1263,8 @@ export function StagedNewAgentPage({
     directoryBlocked,
     waitingForDefaultFolder: cwdAutoStage !== "manual" && (loadingDirs || dirsSettledFor !== mid),
     resolvingFolder,
-    documentBlocked: Boolean(documentBlocked),
-    documentContextCurrent,
     needsFirst,
-    hasPrompt: Boolean(prompt.trim() || (preset?.continuation && forwards.length)),
-    hasProjectDocument: Boolean(projectDocument),
+    hasPrompt: Boolean(prompt.trim() || forwards.length),
   });
   const startBlockerText = startBlocker ? t(startBlocker.key, { machine: pickedMachine?.name || mid }) : "";
   const advancedBlockerField: AdvancedBlockerField | null = (!startBlocker?.transient ? startBlocker?.advancedField : undefined) ?? (wtError ? "worktree" : null);
@@ -1352,36 +1333,25 @@ export function StagedNewAgentPage({
   const activeAutoSummary = formatRecommendationSummary(activeAutoRec);
   const selectedRec = dispatchRecs?.find((r) => r.machine_id === mid);
   const selectedRecSummary = formatRecommendationSummary(selectedRec);
-  const showMachineRecommendation = Boolean(
-    !(workspace && !workspacePicked)
-    && (dispatchState.status === "loading" || dispatchState.status === "error" || dispatchData !== null),
-  );
+  const showMachineRecommendation = !(workspace && !workspacePicked);
 
-  const clearSentPrompt = (revision: number) => {
-    if (promptRevision.current !== revision) return;
-    // Navigating to the new conversation can unmount the page before the persistence effect runs.
-    safeDraftRemove("draft:new-agent");
-    setPrompt("");
-  };
   const start = (opts?: { empty?: boolean }) => {
     const emptyLaunch = Boolean(opts?.empty);
     if (!active || submitted.current || startBlocker || !online.some((m) => m.id === mid)) return;
     if (emptyLaunch ? needsFirst || runCount > 1 : !hasComposerContent) return;
-    if (!emptyLaunch && (documentBlocked || (projectDocument && (projectDocument.owner !== credentialOwner()
-      || projectDocument.manager !== (getState().machines.find((m) => m.id === mid)?.manager || defaultManager()))))) return;
     if (workspace && (workspace.owner !== credentialOwner()
       || workspace.manager !== (getState().machines.find((m) => m.id === mid)?.manager || defaultManager()))) return;
     submitted.current = true;
+    holdAuto();
     const controller = new AbortController();
     preparation.current = controller;
-    documentPreparation.current = !emptyLaunch && projectDocument ? controller : null;
     const owner = credentialOwner();
     const token = getToken();
     const revision = promptRevision.current;
     const onStarted = preset?.onStarted;
     const sent = emptyLaunch
       ? ""
-      : (documentMessage || (forwards.length ? withContexts(forwards, prompt, attachments.some((a) => a.mime.startsWith("image/"))) : prompt.trim()));
+      : (forwards.length ? withContexts(forwards, prompt, attachments.some((a) => a.mime.startsWith("image/"))) : prompt.trim());
     const snapshot = { text: sent, attachments: emptyLaunch ? [] : [...attachments] };
     const current = () => preparation.current === controller && !controller.signal.aborted && owner === credentialOwner()
       && getState().machines.some((m) => m.id === mid && m.online)
@@ -1408,17 +1378,15 @@ export function StagedNewAgentPage({
       : undefined;
     const launcherDefaultEffort = agent === "agy" && !startIsOrchestrator && !!launcher && !picks.effort;
     const serviceTier = fasterServiceTier;
-    const useDoc = !emptyLaunch && projectDocument;
     const target = {
       ...(explicitRoute ? executionRoute : {}),
-      launcher: explicitRoute ? "" : useDoc || desktopStart || fasterServiceTier || explicitSpeed ? listLauncher : launcher,
+      launcher: explicitRoute ? "" : desktopStart || fasterServiceTier || explicitSpeed ? listLauncher : launcher,
       ...picks,
       ...(startIsOrchestrator ? { effort: undefined, orchestrator: startOrchestrator } : explicitRoute ? { model: model || undefined, effort: effort || undefined } : {}),
       serviceTier,
-      nameHint: useDoc ? `${useDoc.snapshot.project}/${useDoc.snapshot.document} r${useDoc.snapshot.revision}` : undefined,
       launcherDefaultEffort: launcherDefaultEffort || undefined,
       permissionMode: permissionMode || undefined,
-      host: useDoc ? documentHost : opensIn,
+      host: opensIn,
       ultracode: ultra,
       ...(codex ? { agentType: "codex", inlinePrompt: true } : inline),
     };
@@ -1487,7 +1455,6 @@ export function StagedNewAgentPage({
         .finally(() => {
           if (!current()) return;
           preparation.current = null;
-          documentPreparation.current = null;
           setWtBusy(false);
         });
       return;
@@ -1496,6 +1463,44 @@ export function StagedNewAgentPage({
   };
 
   if (!active) return null;
+
+  const hasStagedHeader = forwards.length > 0 || Boolean(continuationTodo) || attachments.length > 0;
+  // what goes with the first message, over its box; without a computer, over the line that says so
+  const stagedHeader = hasStagedHeader && (
+    <div className="flex flex-col gap-1.5 px-1 pt-0.5">
+      {forwards.length > 0 && (
+        <div data-new-agent-forward>
+          {forwards.length > 1
+            ? (
+                <Suspense fallback={null}>
+                  <ForwardGroupBar forwards={forwards} onRemove={() => setForwards([])} />
+                </Suspense>
+              )
+            : (
+                <ForwardBar
+                  forward={forwards[0].kind === "context" ? { ...forwards[0], attrs: { author: forwards[0].title } } : forwards[0]}
+                  onRemove={() => setForwards([])}
+                />
+              )}
+        </div>
+      )}
+      {continuationTodo && (
+        <p data-new-agent-continuation-todo className="flex min-w-0 items-start gap-1.5 rounded-control bg-inset px-2.5 py-1.5 text-meta text-ink-2 shadow-hairline">
+          <Icon name="todo" size={14} className="mt-0.5 shrink-0 text-ink-3" />
+          <span className="min-w-0 break-words">{t("chat-chatview.todo_label", { title: continuationTodo.title })}</span>
+        </p>
+      )}
+      {attachments.length > 0 && (
+        <ViewableAttachmentTray
+          attachments={attachments}
+          onRemove={(id) => {
+            releaseAttachments(attachments.filter((a) => a.id === id));
+            setAttachments((current) => current.filter((a) => a.id !== id));
+          }}
+        />
+      )}
+    </div>
+  );
 
   if (none) {
     return (
@@ -1506,7 +1511,8 @@ export function StagedNewAgentPage({
               <IconButton icon="sidebar" label={t("app.sidebar")} onClick={onToggleSidebar} className="lg:hidden" />
             )}
           </header>
-          <div className="flex min-h-0 flex-1 flex-col items-center justify-center overflow-y-auto px-4 pb-12 sm:px-7">
+          <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-4 overflow-y-auto px-4 pb-12 sm:px-7">
+            {hasStagedHeader && <div className="w-full max-w-md">{stagedHeader}</div>}
             <div
               data-testid="new-agent-no-computer"
               className="flex w-full max-w-md flex-col items-center gap-4 rounded-card border border-line bg-surface px-6 py-8 text-center shadow-card"
@@ -1531,13 +1537,11 @@ export function StagedNewAgentPage({
   }
 
   const workspaceLocked = Boolean(workspace && !workspacePicked);
-  const hasComposerContent = Boolean(prompt.trim() || attachments.length > 0 || forwards.length > 0 || projectDocument);
+  const hasComposerContent = Boolean(prompt.trim() || attachments.length > 0 || forwards.length > 0);
   const showQuickEmptyStart = !hasComposerContent && !needsFirst && !startBlocker && runCount === 1;
-  const hasStagedHeader = forwards.length > 0 || Boolean(continuationTodo) || attachments.length > 0 || Boolean(projectDocument);
 
   const canWorktree = worktreeOffered && !desktopScratch;
   const canHosts = !desktopStart && !workspace && hosts.length > 1;
-  const canProjectDoc = Boolean(displayedDocumentScope || projectDocument);
 
   // Fail-closed reachability overrides: hiding a launch-bar control in the UI Console must never
   // deadlock Start when a blocker requires fixing that field, a preset targets a workspace, or an
@@ -1599,8 +1603,8 @@ export function StagedNewAgentPage({
       autoMachine={autoMachine}
       showAutoChoice={showAutoChoice}
       autoTargetName={autoTargetName}
-      hubFallback={Boolean(dispatchData?.hub_fallback)}
       selectedRec={selectedRec}
+      headroomSummary={showAutoChoice && autoMachine ? activeAutoSummary : selectedRecSummary}
       workspaceLocked={workspaceLocked}
       onSelectMachine={(nextId) => {
         if (workspacePicked) clearWorkspace();
@@ -1678,7 +1682,7 @@ export function StagedNewAgentPage({
             disabled={wtBusy}
             title={t("newagent.quick_empty_start_hint")}
             onClick={() => start({ empty: true })}
-            className="touch-hit inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full border border-line bg-surface px-2.5 text-label font-medium whitespace-nowrap text-ink-2 transition-colors duration-150 enabled:hover:border-line-strong enabled:hover:bg-hover enabled:hover:text-ink disabled:opacity-45"
+            className="touch-hit inline-flex h-7 shrink-0 items-center gap-1.5 rounded-lg px-2 text-label font-medium whitespace-nowrap text-ink-2 transition-colors duration-150 enabled:hover:bg-hover enabled:hover:text-ink disabled:opacity-45"
           >
             <Icon name="terminal" size={13} stroke={2} className="shrink-0 text-ink-3" />
             <span>{t("newagent.quick_empty_start")}</span>
@@ -1694,12 +1698,12 @@ export function StagedNewAgentPage({
             title={t("newagent.worktree_hint")}
             onClick={() => setInWorktree((on) => !on)}
             className={cx(
-              "touch-hit inline-flex h-8 max-w-44 shrink-0 items-center gap-1.5 rounded-full border px-2.5 text-label font-medium whitespace-nowrap transition-colors duration-150",
+              "touch-hit inline-flex h-7 max-w-44 shrink-0 items-center gap-1.5 rounded-lg px-2 text-label font-medium whitespace-nowrap transition-colors duration-150",
               worktreeHighlighted
-                ? "border-red bg-surface text-red"
+                ? "bg-surface text-red ring-1 ring-red"
                 : inWorktree
-                  ? "border-accent/40 bg-accent-tint text-accent-ink hover:border-accent"
-                  : "border-line bg-surface text-ink-2 hover:border-line-strong hover:bg-hover hover:text-ink",
+                  ? "bg-accent-tint/80 text-accent-ink hover:bg-accent-tint"
+                  : "text-ink-2 hover:bg-hover hover:text-ink",
             )}
           >
             <Icon name="branch" size={12} stroke={2.2} className="shrink-0" />
@@ -1718,10 +1722,12 @@ export function StagedNewAgentPage({
               aria-expanded={openPopover === "runs"}
               onClick={() => setOpenPopover((p) => (p === "runs" ? null : "runs"))}
               className={cx(
-                "touch-hit inline-flex h-8 shrink-0 items-center gap-1 rounded-full border px-2.5 text-label font-medium whitespace-nowrap transition-colors duration-150",
+                "touch-hit inline-flex h-7 shrink-0 items-center gap-1 rounded-lg px-2 text-label font-medium whitespace-nowrap transition-colors duration-150",
                 runCount > 1
-                  ? "border-accent/40 bg-accent-tint text-accent-ink hover:border-accent"
-                  : "border-line bg-surface text-ink-2 hover:border-line-strong hover:bg-hover hover:text-ink",
+                  ? "bg-accent-tint/80 text-accent-ink hover:bg-accent-tint"
+                  : openPopover === "runs"
+                    ? "bg-hover text-ink"
+                    : "text-ink-2 hover:bg-hover hover:text-ink",
               )}
             >
               <Icon name="layers" size={12} stroke={2.2} className="shrink-0" />
@@ -1775,13 +1781,15 @@ export function StagedNewAgentPage({
               aria-expanded={openPopover === "host"}
               onClick={() => setOpenPopover((p) => (p === "host" ? null : "host"))}
               className={cx(
-                "touch-hit inline-flex h-8 shrink-0 items-center gap-1 rounded-full border px-2.5 text-label font-medium whitespace-nowrap transition-colors duration-150",
+                "touch-hit inline-flex h-7 shrink-0 items-center gap-1 rounded-lg px-2 text-label font-medium whitespace-nowrap transition-colors duration-150",
                 host && host !== hostDefault
-                  ? "border-line-strong bg-field text-ink hover:bg-hover"
-                  : "border-line bg-surface text-ink-2 hover:border-line-strong hover:bg-hover hover:text-ink",
+                  ? "bg-accent-tint/80 text-accent-ink hover:bg-accent-tint"
+                  : openPopover === "host"
+                    ? "bg-hover text-ink"
+                    : "text-ink-2 hover:bg-hover hover:text-ink",
               )}
             >
-              <Icon name="terminal" size={12} stroke={2} className="shrink-0 text-ink-3" />
+              <Icon name="terminal" size={12} stroke={2} className={cx("shrink-0", host && host !== hostDefault ? "" : "text-ink-3")} />
               <span>{engineName(host || hostDefault, picked)}</span>
               <Icon name="chevron" size={12} stroke={2.2} className="shrink-0 text-ink-3" />
             </button>
@@ -1801,7 +1809,7 @@ export function StagedNewAgentPage({
                     type="button"
                     role="radio"
                     aria-checked={(host || hostDefault) === h}
-                    onClick={() => { setHost(h); setOpenPopover(null); }}
+                    onClick={() => { chooseHost(h); setOpenPopover(null); }}
                     className={cx(
                       "h-7 rounded-control px-2.5 text-label whitespace-nowrap transition-colors",
                       (host || hostDefault) === h ? "bg-ink text-surface" : "bg-surface text-ink-2 shadow-btn hover:bg-hover hover:text-ink",
@@ -1815,52 +1823,11 @@ export function StagedNewAgentPage({
             </AnchoredPopover>
           </>
         ) : null;
-      case AGENTS_LAUNCH_PROJECT_DOCUMENT:
-        return canProjectDoc ? (
-          <button
-            type="button"
-            data-testid="new-agent-doc-pill"
-            data-ui-placement={AGENTS_LAUNCH_PROJECT_DOCUMENT}
-            onClick={() => setOpenPopover((p) => (p === "more" ? null : "more"))}
-            className={cx(
-              "touch-hit inline-flex h-8 max-w-44 shrink-0 items-center gap-1 rounded-full border px-2.5 text-label font-medium whitespace-nowrap transition-colors duration-150",
-              projectDocument
-                ? "border-accent/40 bg-accent-tint text-accent-ink hover:border-accent"
-                : "border-line bg-surface text-ink-2 hover:border-line-strong hover:bg-hover hover:text-ink",
-            )}
-          >
-            <Icon name="file-text" size={12} stroke={2} className="shrink-0" />
-            <span className="truncate">{projectDocument ? projectDocument.snapshot.document : t("newagent.project_document_use")}</span>
-          </button>
-        ) : null;
     }
   };
 
-  // When a promoted Project Document pill is clicked, include the picker inside MoreOptionsPopover.
-  const moreOrderForPopover: AgentsLaunchBarControlID[] =
-    pinnedSet.has(AGENTS_LAUNCH_PROJECT_DOCUMENT) && !effectiveMore.includes(AGENTS_LAUNCH_PROJECT_DOCUMENT)
-      ? [...effectiveMore, AGENTS_LAUNCH_PROJECT_DOCUMENT]
-      : effectiveMore;
-
   return (
-    <ProjectDocumentContext value={{
-      open: active,
-      scope: displayedDocumentScope,
-      busy: wtBusy,
-      attached: projectDocument?.snapshot ?? null,
-      blocked: documentBlocked,
-      onAttach: (snapshot) => {
-        if (!active || !documentScope || submitted.current || credential !== credentialOwner()) return;
-        setProjectDocument((current) => current ?? { snapshot, owner: credential, manager });
-        setOpenPopover(null);
-        firstMessage.current?.focus({ preventScroll: true });
-      },
-      onRemove: () => {
-        if (submitted.current) return;
-        setProjectDocument(null);
-        firstMessage.current?.focus({ preventScroll: true });
-      },
-    }}>
+    <>
       <div data-testid="new-agent-page" className="flex h-full min-w-0 flex-col bg-page">
         {/* Minimal top header matching PersonaAssistant / ChatView */}
         <header className="flex h-14 shrink-0 items-center gap-2 px-3 sm:px-4">
@@ -1872,11 +1839,11 @@ export function StagedNewAgentPage({
         {/* Centered scrollable empty-state stage */}
         <div ref={stageScrollRef} data-new-agent-scroll className="flex min-h-0 flex-1 flex-col overflow-y-auto [overflow-anchor:none]">
           <div
-            className="mx-auto my-auto flex w-full max-w-168 shrink-0 flex-col items-center gap-6 px-4 pt-6 pb-[10vh]"
+            className="mx-auto my-auto flex w-full max-w-168 shrink-0 flex-col items-center gap-5 px-4 pt-6 pb-[10vh]"
             style={{ animation: `fade-up 160ms ${EASE} backwards` }}
           >
             <div className="flex flex-col items-center text-center">
-              <span className="mb-3.5 flex size-12 items-center justify-center rounded-card border border-line bg-surface text-ink shadow-card">
+              <span className="mb-3 flex size-11 items-center justify-center rounded-2xl bg-field/70 text-ink-2">
                 <Icon name="agent" size={22} stroke={1.8} />
               </span>
               <h1 className="text-xl font-semibold tracking-tight text-ink">
@@ -1899,62 +1866,14 @@ export function StagedNewAgentPage({
             onDragLeave={(e) => { if (!e.currentTarget.contains(e.relatedTarget as Node)) setDragging(false); }}
             onDrop={(e) => { e.preventDefault(); setDragging(false); addFiles(e.dataTransfer.files); }}
           >
-            {hasStagedHeader && (
-              <div className="flex flex-col gap-1.5 px-1 pt-0.5">
-                {forwards.length > 0 && (
-                  <div data-new-agent-forward>
-                    {forwards.length > 1
-                      ? (
-                          <Suspense fallback={null}>
-                            <ForwardGroupBar forwards={forwards} onRemove={() => setForwards([])} />
-                          </Suspense>
-                        )
-                      : (
-                          <ForwardBar
-                            forward={forwards[0].kind === "context" ? { ...forwards[0], attrs: { author: forwards[0].title } } : forwards[0]}
-                            onRemove={() => setForwards([])}
-                          />
-                        )}
-                  </div>
-                )}
-                {continuationTodo && (
-                  <p data-new-agent-continuation-todo className="flex min-w-0 items-start gap-1.5 rounded-control bg-inset px-2.5 py-1.5 text-meta text-ink-2 shadow-hairline">
-                    <Icon name="todo" size={14} className="mt-0.5 shrink-0 text-ink-3" />
-                    <span className="min-w-0 break-words">{t("chat-chatview.todo_label", { title: continuationTodo.title })}</span>
-                  </p>
-                )}
-                {attachments.length > 0 && (
-                  <ViewableAttachmentTray
-                    attachments={attachments}
-                    onRemove={(id) => {
-                      releaseAttachments(attachments.filter((a) => a.id === id));
-                      setAttachments((current) => current.filter((a) => a.id !== id));
-                    }}
-                  />
-                )}
-                {projectDocument && (
-                  <div className="flex min-w-0 flex-col gap-1 rounded-control bg-inset px-2.5 py-1.5 shadow-hairline">
-                    <div className="flex flex-wrap items-center justify-between gap-x-2">
-                      <div className="min-w-0 text-submeta text-ink-2 [overflow-wrap:anywhere]">
-                        <div className="font-medium text-ink">{t("newagent.project_document_attached")}</div>
-                        {t("newagent.project_document_source", projectDocument.snapshot)}
-                      </div>
-                      <Button tone="quiet" className="touch-hit" disabled={wtBusy} onClick={() => setProjectDocument(null)}>
-                        {t("newagent.project_document_remove")}
-                      </Button>
-                    </div>
-                    {documentBlocked && <p role="status" className="text-submeta text-ink-2">{documentBlocked}</p>}
-                  </div>
-                )}
-              </div>
-            )}
+            {stagedHeader}
 
             <textarea
               ref={firstMessage}
               data-composer-input
               autoFocus={typeof document === "undefined" || !document.documentElement.classList.contains("is-spatial")}
               value={prompt}
-              onChange={(e) => { promptRevision.current++; setPrompt(e.target.value); }}
+              onChange={(e) => typePrompt(e.target.value)}
               onPaste={(e) => { if (e.clipboardData.files.length) { e.preventDefault(); addFiles(e.clipboardData.files); } }}
               onKeyDown={(e) => {
                 if (e.nativeEvent.isComposing || e.keyCode === 229) return;
@@ -2035,6 +1954,7 @@ export function StagedNewAgentPage({
                       onRetry={launchersFailed ? retryLaunchers : undefined}
                       choice={{ launcher, model, effort, ...(explicitRoute ? executionRoute : {}) }}
                       runs={runs}
+                      expected={newAgentLauncher}
                       configured={unified ? configured : null}
                       tiers={tiers}
                       unavailable={skipped}
@@ -2102,30 +2022,10 @@ export function StagedNewAgentPage({
             </div>
           </div>
 
-          {showMachineRecommendation && (
-            <MachineRecommendationStrip
-              dispatchState={dispatchState}
-              showAutoChoice={showAutoChoice}
-              autoMachine={autoMachine}
-              autoTargetId={autoTargetId}
-              autoTargetName={autoTargetName}
-              mid={mid}
-              activeAutoSummary={activeAutoSummary}
-              selectedRec={selectedRec}
-              selectedRecSummary={selectedRecSummary}
-              workspaceLocked={workspaceLocked}
-              onSelectAuto={() => {
-                if (workspacePicked) clearWorkspace();
-                resetDriveChoices();
-                setMid(AUTO_MACHINE);
-              }}
-            />
-          )}
-
           {/* Pre-session Config Strip governed by core/agents.launch-bar */}
           <div
             data-testid="new-agent-config-strip"
-            className="flex flex-wrap items-center gap-1.5"
+            className="flex flex-wrap items-center gap-1 px-0.5"
           >
             {effectivePinned.filter((id) => id !== AGENTS_LAUNCH_EMPTY_START).map((id) => (
               <Fragment key={id}>{renderPinnedControl(id)}</Fragment>
@@ -2141,7 +2041,7 @@ export function StagedNewAgentPage({
               triggerRef={moreTriggerRef}
               onToggle={() => setOpenPopover((p) => (p === "more" ? null : "more"))}
               onClose={() => setOpenPopover(null)}
-              moreOrder={moreOrderForPopover}
+              moreOrder={effectiveMore}
               pinnedSet={pinnedSet}
               picked={picked}
               machineLabel={machineLabel}
@@ -2173,12 +2073,7 @@ export function StagedNewAgentPage({
               hosts={hosts}
               host={host}
               hostDefault={hostDefault}
-              setHost={setHost}
-              efforts={efforts}
-              effort={effort}
-              onEffortChange={(nextEffort) => pickModel({ launcher, model, effort: nextEffort, ...(explicitRoute ? executionRoute : {}) })}
-              attachedDocument={projectDocument?.snapshot ?? null}
-              hasDocumentScope={Boolean(displayedDocumentScope)}
+              setHost={chooseHost}
               extensionSlot={newAgentSlots.slot}
             />
 
@@ -2188,6 +2083,25 @@ export function StagedNewAgentPage({
               </div>
             )}
           </div>
+
+          {showMachineRecommendation && (
+            <MachineRecommendationStrip
+              dispatchState={dispatchState}
+              showAutoChoice={showAutoChoice}
+              autoMachine={autoMachine}
+              autoTargetId={bestMachineId}
+              autoTargetName={resolveAutoMachineName(bestMachineId, undefined, dispatchRecs, machines)}
+              mid={mid}
+              selectedRec={selectedRec}
+              selectedRecSummary={selectedRecSummary}
+              workspaceLocked={workspaceLocked}
+              onSelectAuto={() => {
+                if (workspacePicked) clearWorkspace();
+                resetDriveChoices();
+                setMid(AUTO_MACHINE);
+              }}
+            />
+          )}
 
           {/* Below-composer status, notes, orchestrator pickers, and execution checks */}
           {(startBlocker || desktopScratch || presetUnavailable || (presetProject && !desktopProjectId)) && (
@@ -2306,6 +2220,7 @@ export function StagedNewAgentPage({
 
           <div data-testid="new-agent-execution" className="empty:hidden">
             <ExecutionCheck
+              compact
               machine={mid}
               launcher={runs}
               runtime={explicitRoute ? executionRoute.runtime : undefined}
@@ -2348,7 +2263,7 @@ export function StagedNewAgentPage({
         </div>
       </div>
       {adding.dialog}
-    </ProjectDocumentContext>
+    </>
   );
 }
 

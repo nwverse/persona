@@ -296,7 +296,7 @@ func (s *Service) publishSourceTodo(ctx context.Context, row db.TodoRow) error {
 	}
 	s.todos.mu.Lock()
 	if s.todos.todos[row.ID] == nil {
-		s.addTodoRowLocked(*current)
+		s.addTodoRowLocked(ctx, *current)
 	}
 	s.todos.mu.Unlock()
 	s.todosChanged(ctx)
@@ -310,7 +310,7 @@ func (s *Service) putPersonalTodo(ctx context.Context, store personalTodoCreator
 	}
 	s.todos.mu.Lock()
 	defer s.todos.mu.Unlock()
-	return s.addTodoRowLocked(row), nil
+	return s.addTodoRowLocked(ctx, row), nil
 }
 
 func (p personalTodoPort) Edit(ctx context.Context, id modapi.PersonalTodoID, in modapi.PersonalTodoEdit) (modapi.PersonalTodo, error) {
@@ -431,7 +431,7 @@ func personalTodoError(err error) error {
 	switch {
 	case errors.Is(err, db.ErrTodoNotFound):
 		return modapi.ErrPersonalTodoNotFound
-	case errors.Is(err, db.ErrTodoCompleted), errors.Is(err, errOutsideDecisionPending):
+	case errors.Is(err, db.ErrTodoCompleted), errors.Is(err, errOutsideDecisionPending), errors.Is(err, db.ErrCatchupInProgress):
 		return fmt.Errorf("%w: %w", modapi.ErrPersonalTodoConflict, err)
 	default:
 		return err

@@ -71,6 +71,7 @@ type windowState struct {
 	resetsAt         time.Time
 	calls            int64
 	inflightCalls    int64
+	inflightGen      uint64
 	modelCalls       int64
 	agentRuns        int64
 	inputTokens      int64
@@ -293,6 +294,8 @@ func (l *Limiter) BeginModelCall(ctx context.Context, model, route string) (func
 	}
 	dailyStart := l.daily.periodStart
 	monthlyStart := l.monthly.periodStart
+	dailyInflightGen := l.daily.inflightGen
+	monthlyInflightGen := l.monthly.inflightGen
 	l.daily.inflightCalls++
 	l.monthly.inflightCalls++
 	l.mu.Unlock()
@@ -307,10 +310,10 @@ func (l *Limiter) BeginModelCall(ctx context.Context, model, route string) (func
 			l.mu.Lock()
 			now := l.now()
 			l.rolloverLocked(now)
-			if l.daily.periodStart.Equal(dailyStart) && l.daily.inflightCalls > 0 {
+			if l.daily.periodStart.Equal(dailyStart) && l.daily.inflightGen == dailyInflightGen && l.daily.inflightCalls > 0 {
 				l.daily.inflightCalls--
 			}
-			if l.monthly.periodStart.Equal(monthlyStart) && l.monthly.inflightCalls > 0 {
+			if l.monthly.periodStart.Equal(monthlyStart) && l.monthly.inflightGen == monthlyInflightGen && l.monthly.inflightCalls > 0 {
 				l.monthly.inflightCalls--
 			}
 			var postNotices []assistantwire.SpendingCapNotice
@@ -721,7 +724,7 @@ func (l *Limiter) rolloverLocked(now time.Time) {
 }
 
 func (l *Limiter) resetWindowLocked(w *windowState, start, end time.Time) {
-	name, resetGen, dirtyGen := w.name, w.resetGen, w.dirtyGen
+	name, resetGen, dirtyGen, inflightGen := w.name, w.resetGen, w.dirtyGen, w.inflightGen+1
 	*w = windowState{
 		name:         name,
 		periodStart:  start,
@@ -729,6 +732,7 @@ func (l *Limiter) resetWindowLocked(w *windowState, start, end time.Time) {
 		resetGen:     resetGen,
 		dirtyGen:     dirtyGen,
 		persistedGen: dirtyGen,
+		inflightGen:  inflightGen,
 	}
 }
 

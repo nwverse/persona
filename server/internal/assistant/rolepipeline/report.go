@@ -2,6 +2,8 @@ package rolepipeline
 
 import (
 	"context"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -37,8 +39,27 @@ func HandleReport(ctx context.Context, h PersonalHost, machine, session, kind, h
 	if err != nil {
 		return ReportOutcome{Note: "Collaboration pipeline: could not read its state: " + err.Error(), Handled: true, Refused: true}
 	}
-	if p == nil || (p.State != assistantwire.RolePipelineRunning && p.State != assistantwire.RolePipelineStateRework) {
+	if p == nil {
 		return ReportOutcome{}
+	}
+	if p.State == assistantwire.RolePipelinePendingReview && kind == upReportDone && FinalPassed(p) {
+		in, err := reportReceipt(p, machine, session, kind, head, artifactRef, verdict, summary, findings, evidence)
+		if err == nil && matchesFinalReport(p, in) {
+			// The receipt already committed. Only retry the guarded supervision write.
+			decision := assistantwire.RolePipelineDecision{Accepted: true, WaitReview: true, State: p.State, NextStage: p.Current}
+			return followUpReport(ctx, h, p, decision, in.SeatRole, now)
+		}
+		return ReportOutcome{}
+	}
+	receiptEscalated := p.State == assistantwire.RolePipelineNeedsUser && p.ReceiptNudge != nil && p.ReceiptNudge.Escalated &&
+		p.ReceiptNudge.StageIndex == p.Current && p.ReceiptNudge.Round == p.ReworkRounds+1
+	if p.State != assistantwire.RolePipelineRunning && p.State != assistantwire.RolePipelineStateRework && !receiptEscalated {
+		return ReportOutcome{}
+	}
+	if receiptEscalated {
+		if facts := taskFactsOf(h, ctx); facts.DecisionOpen || facts.OwnerHeld {
+			return ReportOutcome{}
+		}
 	}
 	if PersonalStage(p) {
 		return ReportOutcome{Handled: true, Refused: true, Note: "This stage is assigned to a personal Agent."}
@@ -57,6 +78,19 @@ func HandleReport(ctx context.Context, h PersonalHost, machine, session, kind, h
 			if err != nil || cur == nil {
 				return cur, err
 			}
+			if in.SeatRole != "" && !sameParallelReceiptSeat(p, cur, in.SeatRole) {
+				return nil, ErrConflict
+			}
+			if cur.State == assistantwire.RolePipelineNeedsUser && cur.ReceiptNudge != nil && cur.ReceiptNudge.Escalated &&
+				cur.ReceiptNudge.StageIndex == cur.Current && cur.ReceiptNudge.Round == cur.ReworkRounds+1 {
+				// A late receipt for a stage that escalated only because its receipt was missing is still accepted.
+				prior := cur.ReceiptNudge.PriorState
+				if prior != assistantwire.RolePipelineRunning && prior != assistantwire.RolePipelineStateRework {
+					prior = stageActiveState(cur)
+				}
+				cur.State = prior
+				cur.ReceiptNudge = nil
+			}
 			return cur, CheckTurn(cur, "")
 		},
 		func(p *assistantwire.RolePipeline, expected int64, now time.Time) (*assistantwire.RolePipeline, error) {
@@ -65,13 +99,37 @@ func HandleReport(ctx context.Context, h PersonalHost, machine, session, kind, h
 	if err != nil {
 		return ReportOutcome{Note: "Collaboration pipeline: receipt not accepted: " + err.Error(), Handled: true, Refused: true}
 	}
-	if ShouldReleaseSeats(saved, in.StageIndex, decision) {
-		for _, seat := range saved.Stages[in.StageIndex].VerifySeats {
-			if seat.MachineID != "" && seat.SessionID != "" {
-				h.Release(ctx, seat.MachineID, seat.SessionID)
-			}
+	saved = releaseRetired(ctx, h, saved, now)
+	return followUpReport(ctx, h, saved, decision, in.SeatRole, now)
+}
+
+func matchesFinalReport(p *assistantwire.RolePipeline, in assistantwire.RolePipelineReceipt) bool {
+	if p == nil || p.HandedOffToSupervisor || !p.ArchivedAt.IsZero() || p.State != assistantwire.RolePipelinePendingReview || !FinalPassed(p) || len(p.Attempts) == 0 ||
+		in.StageIndex != p.Current || in.Kind != assistantwire.RoleReceiptDone || p.Stages[p.Current].PersonalAgent != nil {
+		return false
+	}
+	a := p.Attempts[len(p.Attempts)-1]
+	role := p.Stages[p.Current].Role
+	if len(p.Stages[p.Current].ParallelRoles) > 0 {
+		role = a.Role
+		in.Findings = append(slices.Clone(in.Findings), in.Evidence...)
+		if in.SeatRole != "" && !strings.EqualFold(strings.TrimSpace(string(in.SeatRole)), string(role)) {
+			return false
 		}
 	}
-	h.Advance(ctx, saved, decision, now)
-	return OutcomeFor(decision, in.SeatRole)
+	return a.Accepted && a.Kind == in.Kind && a.StageIndex == in.StageIndex && a.Round == p.ReworkRounds+1 &&
+		a.Role == role && a.Head == strings.ToLower(strings.TrimSpace(in.Head)) && a.ArtifactRef == strings.TrimSpace(in.ArtifactRef) &&
+		a.Verdict == strings.TrimSpace(in.Verdict) && a.Summary == strings.TrimSpace(in.Summary) && slices.Equal(a.Findings, cleanRoleFindings(in.Findings))
+}
+
+func followUpReport(ctx context.Context, h PersonalHost, saved *assistantwire.RolePipeline, decision assistantwire.RolePipelineDecision, role assistantwire.CollaborationRoleSlug, now time.Time) ReportOutcome {
+	if err := h.Advance(ctx, saved, decision, now); err != nil {
+		h.Logf("task %s: follow up stage receipt: %v", saved.TodoID, err)
+		note := "The receipt was recorded, but the next stage could not be dispatched."
+		if decision.WaitReview {
+			note = "The final receipt was recorded, but the supervisor's review could not be confirmed."
+		}
+		return ReportOutcome{Handled: true, FollowUpFailed: true, Note: note}
+	}
+	return OutcomeFor(decision, role)
 }

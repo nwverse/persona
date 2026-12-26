@@ -7,9 +7,10 @@ import { test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { startFakeNode, until } from '../../runtime-sdk/testing/fake-node.js'
+import { Peer } from '../../runtime-sdk/lib/wire.js'
 import { AgyAcpClient } from '../lib/acp.js'
 import { toAgyId } from '../lib/map.js'
-import { createAgyRuntime } from '../lib/runtime.js'
+import { createAgyRuntime } from './fast-timing.mjs'
 import '../lib/prompt-order.js'
 
 const fake = fileURLToPath(new URL('./fake-acp-policy.mjs', import.meta.url))
@@ -36,6 +37,45 @@ async function fixture(t, options = {}) {
   const request = (method, session) => calls().findLast((entry) => entry.method === method && entry.params?.sessionId === toAgyId(session))
   return { node, home, runtime, assistantDir, calls, pids, start, call, request }
 }
+
+test('Assistant repeats its worker PID before the first resume with a delayed session list', { timeout: 15_000 }, async t => {
+  const { node, start, call, request, calls } = await fixture(t)
+  await until('initial inventory', () => node.last('runtime.sessions'))
+  const write = Peer.prototype.writeLine
+  const held = []
+  let inventoryBatch = false
+  let session, reported, atLoad
+  // Hold the SDK's inventory and its synchronous PID replay together. Only a
+  // separate notification after session.start can identify the worker in time.
+  t.mock.method(Peer.prototype, 'writeLine', function (line) {
+    const { event, params } = JSON.parse(line)
+    if (event === 'runtime.sessions') {
+      inventoryBatch = true
+      queueMicrotask(() => { inventoryBatch = false })
+    }
+    if (inventoryBatch && (event === 'runtime.sessions' || event === 'runtime.assistant_pids')) {
+      held.push(() => write.call(this, line))
+      return true
+    }
+    const sent = write.call(this, line)
+    if (sent && session && event === 'runtime.assistant_pids') reported = params.pids[session]
+    return sent
+  })
+  session = await start({ assistant: true, prompt: 'First input', defer_mcp: true })
+  const worker = calls().find(entry => entry.method === 'session/new').worker
+  assert.ok(worker > 0)
+  assert.equal(request('session/resume', session), undefined)
+  const load = AgyAcpClient.prototype.ensureSessionLoaded
+  t.mock.method(AgyAcpClient.prototype, 'ensureSessionLoaded', function (id, ...args) {
+    if (id === toAgyId(session) && !atLoad) atLoad = { reported, worker: this.proc?.pid }
+    return load.call(this, id, ...args)
+  })
+  await call('send', session, { assistant: true, text: 'First input' })
+  assert.deepEqual(atLoad, { reported: worker, worker })
+  assert.equal(request('session/resume', session).worker, worker)
+  assert.equal(node.last('runtime.sessions').sessions.some(row => row.session_id === session), false)
+  for (const release of held) release()
+})
 
 test('Assistant sends the user request before its live snapshot on the first and next turn', async (t) => {
   const { calls, start, call, request } = await fixture(t)

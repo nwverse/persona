@@ -12,13 +12,12 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/updateprogram"
 	"github.com/nwverse/persona/server/internal/hubedge"
-	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/procs"
 	"github.com/nwverse/persona/server/internal/update"
-	installupgrade "github.com/nwverse/persona/server/internal/upgrade"
 )
 
 // The edge keeps the public ports while hub slots start, switch and drain.
@@ -95,7 +94,7 @@ func Serve(ctx context.Context, b update.Build) error {
 	if err != nil {
 		return err
 	}
-	binary, err := runningBinary()
+	binary, err := updateprogram.RunningBinary()
 	if err != nil {
 		return err
 	}
@@ -110,9 +109,11 @@ func Serve(ctx context.Context, b update.Build) error {
 		RestoreUpdate: func(build int64, cause error) (string, bool, error) {
 			return restoreUpdateIn(update.Dir(), build, cause)
 		},
-		AdmitStart:              func(binary string) (bool, error) { return admitEdgeStart(update.Dir(), binary, 0) },
-		AdmitSwitch:             func(m hubedge.Msg) error { return admitEdgeSwitch(ctx, update.Dir(), m) },
-		ClaimActivationRollback: func(build int64, controlled bool) error { return claimEdgeRollback(update.Dir(), build, controlled) },
+		AdmitStart:  func(binary string) (bool, error) { return updateprogram.AdmitEdgeStart(update.Dir(), binary, 0) },
+		AdmitSwitch: func(m hubedge.Msg) error { return updateprogram.AdmitEdgeSwitch(ctx, update.Dir(), m) },
+		ClaimActivationRollback: func(build int64, controlled bool) error {
+			return updateprogram.ClaimEdgeRollback(update.Dir(), build, controlled)
+		},
 		ExecEdge: func(binary string, sockets []*os.File) error {
 			return osproc.ExecKeepingListeners(binary, os.Args, os.Environ(), sockets, "")
 		},
@@ -151,51 +152,7 @@ func ServeExternalEdge(ctx context.Context, b update.Build) error {
 }
 
 func restoreUpdateIn(dir string, build int64, cause error) (string, bool, error) {
-	var p update.Pending
-	ok, err := update.Load(update.PendingPath(dir), &p)
-	store := installState(dir)
-	if err != nil || !ok || (build != 0 && p.ToBuild != build) {
-		status, inspectErr := store.Inspect()
-		// Confirmation retires pending before resolving the attempt. The serving build still owns the commit.
-		if err == nil && !ok && inspectErr == nil && build != 0 && status.Phase() == installupgrade.Committed() &&
-			status.Intent().IsCutoverBuild(build) {
-			return "", false, fmt.Errorf("%w: %w", hubedge.ErrUpdateCommitted, installupgrade.ErrInstallState)
-		}
-		if inspectErr != nil || status.Phase() != installupgrade.NoAttempt() {
-			return "", false, errors.Join(installupgrade.ErrInstallState, inspectErr)
-		}
-		return "", false, err
-	}
-	if err := store.RollbackPrograms(p.ControlledAttempt, func() error { return update.RestoreAll(p) }); err != nil {
-		if p.ControlledAttempt != "" && errors.Is(err, installupgrade.ErrInstallState) {
-			if status, inspectErr := store.Inspect(); inspectErr == nil {
-				id, _ := installupgrade.ParseAttemptID(p.ControlledAttempt)
-				if status.Resolved(id) {
-					return "", false, nil
-				}
-				if matchesAttempt(status, p) && status.Phase() == installupgrade.Committed() {
-					return "", false, fmt.Errorf("%w: %w", hubedge.ErrUpdateCommitted, err)
-				}
-			}
-		}
-		log.Printf("hub edge: restore %s: %v", p.Prev, err)
-		return "", false, err
-	}
-	l := i18n.Default
-	reason := i18n.T(l, "hub-selfupdate.reason_not_confirmed")
-	if cause != nil {
-		reason = i18n.T(l, "hub-selfupdate.reason_no_takeover", i18n.Args{"error": cause.Error()})
-	}
-	if err := update.Save(update.RolledBackPath(dir), update.RolledBack{FromVersion: p.FromVersion, ToVersion: p.ToVersion,
-		ToBuild: p.ToBuild, Started: p.Started, At: time.Now(), Reason: reason, Auto: p.Auto, Development: p.Development, Backup: p.Backup}); err != nil {
-		log.Printf("hub edge: save rollback marker: %v", err)
-		return "", false, err
-	}
-	if err := os.Remove(update.PendingPath(dir)); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return "", false, err
-	}
-	update.ClearDevelopmentAdoption(dir, p)
-	return p.RunPath(), true, nil
+	return updateprogram.RestoreEdgeUpdate(dir, build, cause, log.Printf)
 }
 
 // RunSlot verifies a standby before activation and serves until its edge releases it.
@@ -233,12 +190,13 @@ func runSlot(ctx context.Context, b update.Build, slot *hubedge.Slot) error {
 		slot.Failed(err.Error())
 		return err
 	}
-	boot := newUpdater(&Hub{build: b, version: b.Version, logger: logger, slot: slot})
-	updating, err := boot.boot()
+	boot := newPreHubBoot(b, logger, slot)
+	updating, err := boot.Recover()
 	if err != nil {
 		return fail(fmt.Errorf("update recovery: %w", err))
 	}
-	cfg, err := boot.loadStartupConfig()
+	controlled := boot.ControlledBoot()
+	cfg, err := loadStartupConfig(controlled)
 	if err != nil {
 		return fail(err)
 	}
@@ -248,7 +206,7 @@ func runSlot(ctx context.Context, b update.Build, slot *hubedge.Slot) error {
 		} else if len(violations) > 0 {
 			return fail(fmt.Errorf("%w: %s", db.ErrContractMigration, violations[0].String()))
 		}
-		if boot.controlledBoot == nil {
+		if controlled == nil {
 			cctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 			err := db.RequireMigrationCompatibility(cctx, cfg.DatabaseURL, db.CurrentCompatibility(db.HubMigrationTrack()))
 			cancel()
@@ -273,7 +231,7 @@ func runSlot(ctx context.Context, b update.Build, slot *hubedge.Slot) error {
 		case <-ctx.Done():
 		}
 	}()
-	if err := runConfigured(ctx, b, cfg, updating, slot, boot.controlledBoot); err != nil {
+	if err := runConfigured(ctx, b, cfg, updating, slot, controlled); err != nil {
 		return fail(err)
 	}
 	return nil

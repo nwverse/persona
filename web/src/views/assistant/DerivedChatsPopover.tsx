@@ -7,9 +7,12 @@ import {
   conversationTasksEnabled,
   loadConversationHistoryPage,
   loadOlderClosed,
+  scopedTaskIdsForConversation,
+  subscribeScopedConversationMemberships,
   TODO_RELATED_CONVERSATION_FEATURE,
 } from "../../features/tasks/closed-history";
 import { errorText } from "../../lib/api";
+import { sessionRowKey } from "../../lib/child-sessions";
 import { t } from "../../i18n";
 import { conversationPage, spacePage } from "../../lib/conversation-page";
 import { conversationTitle } from "../../lib/conversations";
@@ -73,7 +76,7 @@ export function DerivedChatsPopover({ open, onClose, anchor, target, conversatio
   anchor: HTMLElement | null;
   target: DerivedPopoverTarget;
   conversations: Session[];
-  /** Currently open route key (`s:<mid>/<sid>`, `session:<mid>/<sid>`, or `j:<sid>`), drawn lit. */
+  /** Currently open route key (`sessionRowKey`, its `session:` form, or `j:<sid>`), drawn lit. */
   activeKey: string;
   /** Auto-close after a short debounce once a mouse pointer leaves both anchor and panel. */
   closeOnPointerLeave?: boolean;
@@ -101,6 +104,13 @@ export function DerivedChatsPopover({ open, onClose, anchor, target, conversatio
   const targetManager = isConversation ? target.conversation.manager || defaultManager() : undefined;
   const targetConversationId = isConversation ? target.conversation.session_id : "";
   const supportsRelatedFilter = useStore((s) => s.features.includes(TODO_RELATED_CONVERSATION_FEATURE));
+  // Scoped history proves memberships the narrow Core summary omits; subscribe so a page arriving after the first
+  // render adds its tasks to this conversation's derived list without rewriting any todo wire field.
+  const scopedTaskIds = useSyncExternalStore(
+    subscribeScopedConversationMemberships,
+    () => scopedTaskIdsForConversation(targetConversationId),
+    () => undefined,
+  );
   // Subscribe to roster changes so the Core capability below reacts to the first snapshot; the loader re-reads it.
   useSyncExternalStore(onRoster, currentRoster, currentRoster);
   // Either generation's server filter makes the conversation-scoped history read possible: the legacy To-dos
@@ -160,6 +170,7 @@ export function DerivedChatsPopover({ open, onClose, anchor, target, conversatio
         conversations,
         todos,
         machineNames,
+        scopedTaskIds,
       });
     }
     return resolveTaskDerived({
@@ -174,7 +185,7 @@ export function DerivedChatsPopover({ open, onClose, anchor, target, conversatio
         : undefined,
       machineNames,
     });
-  }, [target, cached, summaries, children, conversations, todos, machineNames, assistant]);
+  }, [target, cached, summaries, children, conversations, todos, machineNames, assistant, scopedTaskIds]);
 
   const hasDerived = derivedTotal > 0 || derivedTodos.length > 0;
   const showTodosSection = isConversation && derivedTodos.length > 0;
@@ -336,6 +347,7 @@ export function DerivedChatsPopover({ open, onClose, anchor, target, conversatio
     if (e.key === "Escape") {
       e.preventDefault();
       onClose();
+      if (anchor?.isConnected) anchor.focus({ preventScroll: true });
       return;
     }
     if ((e.target as HTMLElement).closest("button")) return;
@@ -356,7 +368,8 @@ export function DerivedChatsPopover({ open, onClose, anchor, target, conversatio
   const renderWorkerRow = (item: RelatedSession) => {
     const i = indexByKey.get(`w:${item.key}`) ?? -1;
     const to = workerRoute(item);
-    const current = activeKey === `s:${item.key}` || activeKey === `session:${item.key}` || activeKey === `j:${item.sid}`;
+    const rowKey = sessionRowKey(item.mid, item.sid);
+    const current = activeKey === rowKey || activeKey === `session:${rowKey.slice(2)}` || activeKey === `j:${item.sid}`;
     const machine = item.machineName || t("session-relations.unknown_machine");
     const statusText = item.state === "needs_you"
       ? t("assistant-history.derived_status_needs")

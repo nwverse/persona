@@ -2,7 +2,8 @@ import { isObject } from "./extension-ui-read";
 import { sameManager } from "./manager-choice";
 import { decisionDismissed, reviewState } from "./supervision";
 import { byTime } from "./times";
-import { isCancelled, openAsk, type Todo } from "./todos";
+import { activeDecisionLater, isCancelled, openAsk, type Todo } from "./todos";
+import { answerableDecisionAsk, hubNeedsYouSection, ownerDeliveryApproval } from "./todo-triage";
 import type { Interaction } from "./types";
 
 /** Resolve evidence through the hub's projected ask ID, within the to-do's manager. */
@@ -18,7 +19,7 @@ export function linkedDecisionEvidence(todo: Todo, interactions: readonly Intera
 
 /** Open cross-direction to-do decisions waiting on the owner (`needs_user` / decide / cannot), longest waiting first. */
 export function homeNeedsYouDecisions(todos: readonly Todo[], interactions: readonly Interaction[] = []): Todo[] {
-  return todos
+  const decisions = todos
     .filter((t) => {
       if (t.done_at || isCancelled(t) || decisionDismissed(t)) return false;
       const a = openAsk(t);
@@ -30,24 +31,41 @@ export function homeNeedsYouDecisions(todos: readonly Todo[], interactions: read
       return ok || v.reason === "owner_decides";
     })
     .sort((a, b) => byTime(decisionSinceAt(a), decisionSinceAt(b)) || a.id.localeCompare(b.id));
+  const visible = decisions.filter((t) => !activeDecisionLater(t) &&
+    (hubNeedsYouSection(t) === true || (!t.view && hubNeedsYouSection(t) === undefined)));
+  const seen = new Set(visible.map((t) => t.id));
+  const fallback = todos.filter((t) => {
+    if (seen.has(t.id) || t.done_at || isCancelled(t)) return false;
+    if (ownerDeliveryApproval(t)) return true;
+    if (hubNeedsYouSection(t) !== undefined || decisionDismissed(t) || activeDecisionLater(t)) return false;
+    const ask = openAsk(t);
+    return reviewState(t) === "needs_user" || ask?.outcome === "decide" || ask?.outcome === "cannot";
+  });
+  return [...visible, ...fallback].sort((a, b) => byTime(decisionSinceAt(a), decisionSinceAt(b)) || a.id.localeCompare(b.id))
+    .map((t) => t.ask && ownerDeliveryApproval(t) && !answerableDecisionAsk(t) ? { ...t, ask: undefined } : t);
 }
 
 /**
- * Conservative decision freshness for the Overview read model. The lifecycle source is the same server
- * projection the digest uses (lifecycle_state/expires_at); these rules only decide which visual group a
- * still-open decision belongs to. They never close, dismiss or re-title a row.
+ * Decision freshness for the Overview read model. A new hub sends the server-owned `freshness` group;
+ * this client trusts it when present so Web, digest and mobile share one rule. Older hubs fall back to the
+ * local rule below: the lifecycle `needs_recheck` state demotes an unanswered decision after 48 hours, and
+ * any owner decision waiting 7 days is demoted. These rules only decide which visual group a still-open
+ * decision belongs to. They never close, dismiss or re-title a row.
  *
  * `last_reviewed_at` is deliberately NOT read here: the lifecycle sweep stamps it on every claim/renewal of
  * ordinary unchanged work (server stale_todo.go, lifecycle/loop.go), so it is bookkeeping, not evidence that a
- * decision is still current. `needs_recheck` is likewise not a demotion: the sweep sets it on every unanswered ask
- * after its first ~24h review, and the digest scores it up, so such asks stay in the urgent group.
+ * decision is still current.
  */
-export const DECISION_REVALIDATE_AGE_MS = 14 * 24 * 60 * 60 * 1000;
+export const DECISION_REVALIDATE_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+
+/** How long a needs_recheck ask stays urgent before it folds into the revalidation group. */
+export const DECISION_NEEDS_RECHECK_MS = 48 * 60 * 60 * 1000;
 
 /** Explicit server verdicts that the decision's premise is gone (the ask expired, or its recipient is invalid). */
 const REVALIDATE_LIFECYCLE_STATES = new Set(["expired", "recipient_invalid"]);
+const DECISION_REVALIDATION_REASONS = new Set<DecisionRevalidationReason>(["lifecycle_state", "source_expired", "needs_recheck_age", "aged"]);
 
-export type DecisionRevalidationReason = "lifecycle_state" | "source_expired" | "aged";
+export type DecisionRevalidationReason = "lifecycle_state" | "source_expired" | "needs_recheck_age" | "aged";
 export type DecisionFreshnessGroup = "current" | "recheck";
 
 export interface DecisionFreshness {
@@ -77,6 +95,13 @@ export function decisionWaitingSince(todo: Todo): number | undefined {
  * decision having waited at least DECISION_REVALIDATE_AGE_MS. No lifecycle bookkeeping clock can bypass the age rule.
  */
 export function decisionFreshness(todo: Todo, now: number = Date.now()): DecisionFreshness {
+  // A new hub owns the rule and the digest uses it; only fall back when the field is absent.
+  if (todo.freshness === "recheck") {
+    const reason = (todo.freshness_reason ?? "").trim().toLowerCase() as DecisionRevalidationReason;
+    return { group: "recheck", reasons: DECISION_REVALIDATION_REASONS.has(reason) ? [reason] : [] };
+  }
+  if (todo.freshness === "current") return { group: "current", reasons: [] };
+
   const reasons: DecisionRevalidationReason[] = [];
   const state = (todo.lifecycle_state ?? "").trim().toLowerCase();
   if (REVALIDATE_LIFECYCLE_STATES.has(state)) reasons.push("lifecycle_state");
@@ -85,7 +110,11 @@ export function decisionFreshness(todo: Todo, now: number = Date.now()): Decisio
   if (expiresAt !== undefined && expiresAt <= now) reasons.push("source_expired");
 
   const since = decisionWaitingSince(todo);
-  if (since !== undefined && now - since >= DECISION_REVALIDATE_AGE_MS) reasons.push("aged");
+  if (since !== undefined) {
+    const age = now - since;
+    if (state === "needs_recheck" && age >= DECISION_NEEDS_RECHECK_MS) reasons.push("needs_recheck_age");
+    if (age >= DECISION_REVALIDATE_AGE_MS) reasons.push("aged");
+  }
 
   return { group: reasons.length > 0 ? "recheck" : "current", reasons };
 }

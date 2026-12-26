@@ -26,8 +26,8 @@ var toolNames = []string{"search_knowledge", "kb_get", "todo_list", "schedule_li
 var readTools = []string{"search_knowledge", "kb_get", "todo_list", "schedule_list", "list_agents"}
 
 // controlTools are the bound conversation's controls (#33179), in place of the "Status:" / "Stop:" / "Answer:" marks a
-// delegation starts with (send.go, which still reads them): get_status reads its live state (not gated), stop_target
-// stops its turn and answer_card answers its question (both behind the gate, as their marks are).
+// delegation starts with (send.go, which still reads them): get_status reads its live state and stop_target stops its
+// turn (neither gated: one reads, the other can be undone), answer_card answers its question (behind the gate).
 var controlTools = []string{"get_status", "stop_target", "answer_card"}
 
 // boundTools are a call bound to a conversation's (protocol 2): the quick tools that only read, the conversation's
@@ -71,9 +71,9 @@ func toolDecls(names []string, meeting bool, language ...string) []toolDecl {
 	return out
 }
 
-// runTool runs one of the hub tools (ask_persona is the conversation's: it answers later) and returns what the model
-// is told, in language l.
-func runTool(ctx context.Context, hub *hubClient, l i18n.Lang, name, args string) string {
+// hubTool runs one of the hub tools (ask_persona is the conversation's: it answers later) and returns what the model
+// is told, in language l; doubt: it sent something that may or may not have got there (sendFailure's unknown).
+func hubTool(ctx context.Context, hub *hubClient, l i18n.Lang, name, args string) (out string, doubt bool) {
 	res := prompts.VoiceToolResult{Lang: string(l), Tool: name}
 	var in struct {
 		Query     string `json:"query"`
@@ -85,14 +85,14 @@ func runTool(ctx context.Context, hub *hubClient, l i18n.Lang, name, args string
 	}
 	if strings.TrimSpace(args) != "" && json.Unmarshal([]byte(args), &in) != nil {
 		if slices.Contains([]string{"kb_get", "todo_list", "schedule_list"}, name) {
-			return prompts.RenderVoiceReadResult(prompts.VoiceReadResult{Tool: name, Code: "bad_args"})
+			return prompts.RenderVoiceReadResult(prompts.VoiceReadResult{Tool: name, Code: "bad_args"}), false
 		}
 		res.Code = "bad_args"
-		return prompts.RenderVoiceToolResult(res)
+		return prompts.RenderVoiceToolResult(res), false
 	}
 	switch name {
 	case "kb_get", "todo_list", "schedule_list":
-		return readTool(ctx, hub, name, strings.TrimSpace(in.Kind), strings.TrimSpace(in.ID), strings.TrimSpace(in.Query))
+		return readTool(ctx, hub, name, strings.TrimSpace(in.Kind), strings.TrimSpace(in.ID), strings.TrimSpace(in.Query)), false
 	case "search_knowledge":
 		if strings.TrimSpace(in.Query) == "" {
 			res.Code = "bad_args"
@@ -133,13 +133,8 @@ func runTool(ctx context.Context, hub *hubClient, l i18n.Lang, name, args string
 				return ix.MachineID == in.MachineID && ix.SessionID == in.SessionID &&
 					slices.Contains(approvalCards, ix.Kind) && requiresScreenConfirm(ix)
 			}) {
-				return prompts.RenderVoiceRefused(prompts.VoiceRefused{
-					Lang:   string(l),
-					Code:   "failed",
-					Task:   task,
-					Reason: i18n.T(l, "voice-session.outbound_approval_on_screen"),
-					Agent:  true,
-				})
+				return prompts.RenderVoiceRefused(prompts.VoiceRefused{Lang: string(l), Code: "failed", Task: task,
+					Reason: i18n.T(l, "voice-session.outbound_approval_on_screen"), Agent: true}), false
 			}
 		}
 		// As long as a send to the main conversation may take (sendTimeout): an agent that is offline is resumed first.
@@ -150,12 +145,12 @@ func runTool(ctx context.Context, hub *hubClient, l i18n.Lang, name, args string
 		if err != nil {
 			code, reason := sendFailure(maybeSent(err))
 			reason, _ = localizeVoiceHubError(l, reason)
-			return prompts.RenderVoiceRefused(prompts.VoiceRefused{Lang: string(l), Code: code, Task: task, Reason: reason, Agent: true})
+			return prompts.RenderVoiceRefused(prompts.VoiceRefused{Lang: string(l), Code: code, Task: task, Reason: reason, Agent: true}), code == "unknown"
 		}
 	default:
 		res.Code = "unknown_tool"
 	}
-	return prompts.RenderVoiceToolResult(res)
+	return prompts.RenderVoiceToolResult(res), false
 }
 
 // oneLine is s with its runs of white space (newlines too) as one space.
@@ -208,12 +203,11 @@ func readTool(ctx context.Context, hub *hubClient, name, kind, id, query string)
 			var meta struct{ Name, Title, Content string }
 			_ = json.Unmarshal(d.Meta, &meta)
 			kind = firstNonEmpty(d.Kind, kind)
-			title := firstNonEmpty(meta.Name, meta.Title, d.ID, id)
 			// These entries store their body in meta.content. Chats and recordings use recent.
 			if slices.Contains([]string{"docs", "meetings", "events"}, kind) {
 				d.Recent = cmp.Or(strings.TrimSpace(meta.Content), d.Recent)
 			}
-			res.Entry = &prompts.VoiceEntry{Kind: kind, Title: clipRunes(oneLine(title), 120),
+			res.Entry = &prompts.VoiceEntry{Kind: kind, Title: clipRunes(oneLine(firstNonEmpty(meta.Name, meta.Title, d.ID, id)), 120),
 				Summary: clipRunes(oneLine(d.Summary), 600), Text: clipRunes(d.Recent, readRunes)}
 		}
 	case "todo_list":
@@ -234,16 +228,8 @@ func readTool(ctx context.Context, hub *hubClient, name, kind, id, query string)
 			res.Code, res.Reason = "failed", hubReason(err)
 			break
 		}
-		var matched []followup
-		for _, f := range list {
-			if len(matched) == listMost {
-				break
-			}
-			if t := strings.TrimSpace(f.Title); t != "" {
-				f.Title = t
-				matched = append(matched, f)
-			}
-		}
+		list = slices.DeleteFunc(list, func(f followup) bool { return strings.TrimSpace(f.Title) == "" })
+		matched := list[:min(len(list), listMost)]
 		var loc *time.Location
 		if slices.ContainsFunc(matched, func(f followup) bool { return !f.At.IsZero() }) {
 			loc = hub.userLocation(ctx)
@@ -255,12 +241,7 @@ func readTool(ctx context.Context, hub *hubClient, name, kind, id, query string)
 	return prompts.RenderVoiceReadResult(res)
 }
 
-// voiceTodos are at most most of todos (open, newest first) whose title has every word of query ("" all), as the
-// voice model is told them, with due times formatted in loc (the owner's time zone, or explicit UTC when nil).
-func voiceTodos(todos []todoRow, query string, most int, loc *time.Location) []prompts.VoiceTodo {
-	return formatVoiceTodos(filterVoiceTodos(todos, query, most), loc)
-}
-
+// filterVoiceTodos are at most most of todos (open, newest first) whose title has every word of query ("" all).
 func filterVoiceTodos(todos []todoRow, query string, most int) []todoRow {
 	words := strings.Fields(strings.ToLower(query))
 	var out []todoRow
@@ -277,6 +258,7 @@ func filterVoiceTodos(todos []todoRow, query string, most int) []todoRow {
 	return out
 }
 
+// formatVoiceTodos are todos as the voice model is told them, due times in loc (the owner's zone, or UTC when nil).
 func formatVoiceTodos(todos []todoRow, loc *time.Location) []prompts.VoiceTodo {
 	var out []prompts.VoiceTodo
 	for _, t := range todos {

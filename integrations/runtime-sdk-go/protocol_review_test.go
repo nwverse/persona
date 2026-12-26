@@ -482,3 +482,69 @@ func TestSessionItemsFromSeqNilOmittedAndZeroEmitted(t *testing.T) {
 		t.Fatalf("Ptr(4) must emit from_seq:4, got %s", positive)
 	}
 }
+
+func TestRouterIsolationProtocolFieldsRoundTrip(t *testing.T) {
+	hello := HelloRequest{
+		Runtime: "router-capable-driver",
+		Caps:    HelloCaps{Start: true, Send: true, Assistant: true, RouterIsolation: true},
+	}
+	rawHello, err := json.Marshal(hello)
+	if err != nil {
+		t.Fatalf("marshal hello: %v", err)
+	}
+	if !bytes.Contains(rawHello, []byte(`"router_isolation":true`)) {
+		t.Fatalf("HelloCaps.RouterIsolation missing on wire: %s", rawHello)
+	}
+
+	var sendReq SendRequest
+	const rawSend = `{"session_id":"rt-1","text":"triage","assistant":true,"session_profile":"router","builtin_tools":[]}`
+	if err := json.Unmarshal([]byte(rawSend), &sendReq); err != nil {
+		t.Fatalf("unmarshal router SendRequest: %v", err)
+	}
+	if sendReq.SessionProfile != "router" || sendReq.BuiltinTools == nil || len(sendReq.BuiltinTools) != 0 {
+		t.Fatalf("router SendRequest decoded = (%q, %#v), want (router, [])", sendReq.SessionProfile, sendReq.BuiltinTools)
+	}
+
+	sendRes := SendResult{OK: true, PermissionMode: DriverPermissionModeDefault, RouterIsolated: true}
+	rawRes, err := json.Marshal(sendRes)
+	if err != nil {
+		t.Fatalf("marshal SendResult: %v", err)
+	}
+	if !bytes.Contains(rawRes, []byte(`"router_isolated":true`)) || !bytes.Contains(rawRes, []byte(`"permission_mode":"default"`)) {
+		t.Fatalf("SendResult missing router confirmation fields: %s", rawRes)
+	}
+
+	row := SessionRow{SessionID: "rt-1", PermissionMode: DriverPermissionModeDefault, RouterIsolated: true}
+	rawRow, err := json.Marshal(row)
+	if err != nil {
+		t.Fatalf("marshal SessionRow: %v", err)
+	}
+	if !bytes.Contains(rawRow, []byte(`"router_isolated":true`)) {
+		t.Fatalf("SessionRow missing router_isolated: %s", rawRow)
+	}
+}
+
+func TestChannelSpecMigrateJSONRoundTrip(t *testing.T) {
+	spec := ChannelSpec{ID: "native", AuthMode: "gemini-api-key", Migrate: true}
+	raw, err := json.Marshal(spec)
+	if err != nil {
+		t.Fatalf("marshal ChannelSpec: %v", err)
+	}
+	if !bytes.Contains(raw, []byte(`"migrate":true`)) {
+		t.Fatalf("ChannelSpec.Migrate missing on wire: %s", raw)
+	}
+	var req SendRequest
+	if err := json.Unmarshal([]byte(`{"session_id":"agy-1","text":"hi","channel":`+string(raw)+`}`), &req); err != nil {
+		t.Fatalf("unmarshal SendRequest: %v", err)
+	}
+	if req.Channel == nil || req.Channel.ID != "native" || req.Channel.AuthMode != "gemini-api-key" || !req.Channel.Migrate {
+		t.Fatalf("decoded ChannelSpec = %+v", req.Channel)
+	}
+	plain, err := json.Marshal(ChannelSpec{ID: "native", AuthMode: "oauth"})
+	if err != nil {
+		t.Fatalf("marshal plain ChannelSpec: %v", err)
+	}
+	if bytes.Contains(plain, []byte(`"migrate"`)) {
+		t.Fatalf("plain ChannelSpec must omit migrate: %s", plain)
+	}
+}

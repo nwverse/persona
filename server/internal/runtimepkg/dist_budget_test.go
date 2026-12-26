@@ -820,7 +820,45 @@ func TestDistBudget(t *testing.T) {
 	// `integrations/antigravity/lib/{map,runtime}.js` (#37345) added 1,489 B packed and #37937
 	// (`integrations/opencode/lib/models.js`) added 107 B; main measures 561,062 B at 95fb910e9a.
 	// Raise the ceiling to the exact measured size (#37912).
-	const budget = 561_062
+	// Kiro's supervision policy channel (`caps.supervision_policy`: per-session policy agents in
+	// `integrations/kiro/lib/policy.js`, with `acp.js` and `runtime.js`) adds 3,738 B packed
+	// (553,298 B at a20eca250d -> 557,036 B, measured with Go 1.27.5), under the unchanged 561,062 B ceiling.
+	// Main then went over that ceiling by itself: it measured 561,060 B at 98cb5771e8, and folded MCP tool search
+	// in `integrations/antigravity/mcp-proxy.mjs` (#40035, +21 B), runtime-sdk paging that keeps tool images out of
+	// the user turn count (#40057, +11 B) and the Kiro companion's exit on a failed start (#40058, +1 B) bring it to
+	// 561,093 B at bb74745b52. Renaming and closing Kiro sessions and check_idle waiting for starts
+	// (`integrations/kiro/lib/runtime.js`, +684 B) and dropping an ambiguous `file_path` from Kiro write cards
+	// (`integrations/kiro/lib/items.js`, +71 B) and keeping sub-agents out of Kiro assistant conversations
+	// (`integrations/kiro/lib/{agentcopy,policy,runtime}.js`, +390 B) add 1,145 B, for 562,238 B measured with
+	// Go 1.27.5.
+	// Raise the ceiling to the exact measured size.
+	// That ceiling held 63 B more than #40119's squash merge a137f06f2a packs to (562,175 B), and main still
+	// measures 562,175 B at 2326a8a8e3. Capping the workers Kiro starts to read history after a companion
+	// restart (`integrations/kiro/lib/runtime.js`) adds 509 B, for 562,684 B measured with Go 1.27.5.
+	// Main measures 562,677 B at a48515867a. Keeping each Kiro session's permission mode across a companion
+	// restart (`integrations/kiro/lib/{identity,runtime}.js`) adds 290 B, for 562,967 B measured with Go 1.27.5.
+	// Antigravity MCP preload recovery (`integrations/antigravity/{src,lib}/acp.js`, #40043) adds 1,236 B
+	// on top of main (562,677 B at 9de8fcf187, ceiling 562,684 B from #40271), for 563,913 B measured
+	// with Go 1.27.4. Together with the Kiro increase, the combined allowance is 564,203 B; raised in its own
+	// change per docs/operations/release.md.
+	// Antigravity autonomous-wake restart recovery (`integrations/antigravity/lib/runtime.js`) records a live
+	// owner for wake turns, clears it when a wake completes, is stopped or archived, and releases it when an
+	// automatic refusal follow-up fails before a new turn starts; the extra owner/retirement logic adds 76 B
+	// packed on top of main (564,191 B at 4b5119f8b5), for 564,267 B measured with Go 1.27.1.
+	// Isolating temporary supervision models and effort (#40944) adds 2,799 B to the packed Antigravity
+	// runtime and 2,988 B to OpenCode. Measured separately against main at 33eb01cca2 (564,243 B),
+	// the two changes add 5,787 B in total, for 570,030 B measured on Linux with Go 1.27.1.
+	// Explicit native Antigravity sign-in migration (OAuth <-> Gemini API key) with atomic channel persistence,
+	// setup-failure rollback, and definite non-delivery channel_mismatch receipts (`integrations/antigravity/{src,lib}/pool.js`,
+	// `lib/runtime.js`, #36259) adds 420 B packed over main at ff58105f3e (570,029 B -> 570,449 B, measured on
+	// Linux with Go 1.27.3).
+	// The parts are zstd instead of gzip (#41626): 566,409 B at 005e33a6db become 520,321 B. Lower the ceiling to 535,000 B,
+	// which leaves about 14 KB, so that a fix of a few hundred bytes needs no other change first. It only goes down.
+	// Retiring the temporary supervision model chain (#40944; #41268 PR 7) removes the Antigravity and OpenCode
+	// borrowed-model switch/restore, dirty-state and BORROWED_MODEL_CONTEXT machinery. Main measures 520,805 B at
+	// 671c26f025b under zstd, and this change measures 515,847 B on Linux with Go 1.27.3, a net 4,958 B decrease,
+	// so the ceiling drops to the measured size.
+	const budget = 515_847
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {

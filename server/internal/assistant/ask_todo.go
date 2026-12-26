@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
@@ -72,7 +71,7 @@ func (s *Service) questionTodo(ctx context.Context, ix proto.Interaction, notes 
 	id := askTodoID(ix)
 	questions := askround.Questions(ix)
 	var deadline *askround.Deadline
-	if d, ok := askDeadlineOf(ix); ok {
+	if d, ok := askround.DeadlineOf(ix); ok {
 		deadline = &d
 	}
 	rec := askround.TodoRecord(ix, questions, questionOwnerSource(ix), deadline)
@@ -122,6 +121,16 @@ func (s *Service) keepAskTodo(ctx context.Context, rec askTodo) error {
 // askTodoOf is the record of to-do id when it came from a question.
 func (s *Service) askTodoOf(ctx context.Context, id string) (askTodo, bool) {
 	return askround.FindAskTodoRecord(ctx, s, &s.askTodos, id)
+}
+
+// AskTodoStillOpen reports whether question-to-do id is still open for the ask-todo book's retention;
+// known=false when the to-do store could not be read so callers keep the record conservatively.
+func (s *Service) AskTodoStillOpen(ctx context.Context, id string) (open, known bool) {
+	if s.ensureTodosLoaded(ctx) != nil {
+		return true, false
+	}
+	t, ok := s.todoNow(id)
+	return ok && t.DoneAt == nil && t.CancelledAt == nil, true
 }
 
 // claimAskTodo claims the telling of to-do id's question (answered: the owner's call, else that it was dropped), written
@@ -343,18 +352,27 @@ func (s *Service) userWroteSince(ctx context.Context, machine, session string, a
 
 // snapshotAsked are the open to-dos that came from questions, for the live snapshot, the oldest first.
 func (s *Service) snapshotAsked(ctx context.Context) []prompts.SnapshotAsked {
-	b := &s.askTodos
-	b.Lock()
-	if !s.loadAskTodosLocked(ctx) {
-		b.Unlock()
-		return nil
-	}
-	list := slices.Clone(b.List())
-	b.Unlock()
-	return askround.SnapshotLines(list, s.location(ctx), time.Now(), askSnapshotMax,
+	lines, _ := s.snapshotAskedLines(ctx, askSnapshotMax, true)
+	return lines
+}
+
+// snapshotAskedWithTotal is every open ask question and its total, for the shared snapshot cache; each
+// viewer applies privacy filtering before selecting bounded slots so hidden askers cannot hide others.
+func (s *Service) snapshotAskedWithTotal(ctx context.Context) ([]prompts.SnapshotAsked, int) {
+	return s.snapshotAskedLines(ctx, 0, true)
+}
+
+// snapshotAskedLines returns up to max snapshot lines (0: every eligible open question) and the total.
+func (s *Service) snapshotAskedLines(ctx context.Context, max int, withUserSince bool) ([]prompts.SnapshotAsked, int) {
+	now := time.Now()
+	return askround.SnapshotAskTodoBook(ctx, s, &s.askTodos, s.location(ctx), now, max,
 		func(id string) bool { t, ok := s.todoNow(id); return ok && t.DoneAt == nil },
 		func(a askTodo) bool {
-			return s.userWroteSince(ctx, string(a.MachineID), string(a.SessionID), a.AskedAt)
+			return withUserSince && s.userWroteSince(ctx, string(a.MachineID), string(a.SessionID), a.AskedAt)
+		},
+		func(a askTodo) bool {
+			t, ok := s.todoNow(string(a.TodoID))
+			return ok && askround.SnapshotNeedsRecheck(string(t.LifecycleState), a.AskedAt, now)
 		})
 }
 

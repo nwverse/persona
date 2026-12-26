@@ -111,8 +111,7 @@ nonisolated final class SupervisionActivity: Sendable {
         self.status = status
         self.sourceConversation = sourceConversation
         self.modelName = modelName
-        let injected = Injected.of(item)
-        let raw = injected?.detail.flatMap { $0.isEmpty ? nil : $0 } ?? item.text ?? injected?.line ?? ""
+        let raw = Self.raw(item)
         prompt = Self.read(raw)
         let context = ContextRef.parse(raw)
         rawText = context.rest
@@ -127,6 +126,20 @@ nonisolated final class SupervisionActivity: Sendable {
         } else {
             title = String(localized: "Check progress [Supervision Activity]")
         }
+    }
+
+    private static func raw(_ item: Item) -> String {
+        let injected = Injected.of(item)
+        return injected?.detail.flatMap { $0.isEmpty ? nil : $0 } ?? item.text ?? injected?.line ?? ""
+    }
+
+    /// `rawText` once the rest of a message the page cut is read.
+    static func rawText(of item: Item, full: String) -> String {
+        var whole = item
+        whole.text = full
+        whole.fullSize = nil
+        whole.injected = nil
+        return ContextRef.parse(raw(whole)).rest
     }
 
     init(round input: SupervisionActivity, status: Status, modelName: String?, summary: String?) {

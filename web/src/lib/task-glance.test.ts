@@ -71,6 +71,40 @@ describe("the same state says the same words in the side panel and on the Tasks 
     }
   });
 
+  it("keeps a completed round visible when the detail retains a follow-up start error (#39513)", () => {
+    const got = page({ start_error: "readonly_unsupported", idle: { reason: "finished" } });
+    expect(got.state).toBe("finished");
+    expect(got.status.tone).toBe("success");
+    expect(page({ start_error: "launcher_missing", idle: { reason: "start_failed" } }).state).toBe("start_failed");
+  });
+
+  it("does not turn a legacy follow-up failure timestamp into a completed glance", () => {
+    const got = panel({
+      start_error: "readonly_unsupported",
+      done_at: iso(1),
+      agents: [agent],
+      ...view("finished_unseen", { phase: "ready", section: "just_finished" }),
+    }, { status: "follow_up" });
+    expect(got.state).toBe("finished");
+  });
+
+  it("keeps a needs-you prior round when no ask accompanies the retained start error", () => {
+    const got = page({ phase: "needs_you", start_error: "readonly_unsupported", agents: [agent] });
+    expect(got.state).toBe("needs_you");
+    expect(got.status.text).not.toContain("没启动起来");
+    expect(page({ phase: "needs_you", needs: { kind: "retry" }, start_error: "refused" }).state).toBe("start_failed");
+  });
+
+  it("keeps a legacy needs_you initial failure summary without prior-round evidence", () => {
+    for (const needs of [undefined, { kind: "retry" as const }]) {
+      const got = page({ phase: "needs_you", needs, start_error: "launcher_missing" }, { failure: "The launcher is unavailable" });
+      expect(got.state).toBe("start_failed");
+      expect(got.status.text).toBe("没启动起来：The launcher is unavailable");
+    }
+    expect(page({ phase: "needs_you", start_error: "launcher_missing", failed_start_superseded: true }).state).toBe("needs_you");
+    expect(page({ phase: "needs_you", needs: { kind: "question" }, start_error: "launcher_missing" }).state).toBe("needs_you");
+  });
+
   it("completed and cancelled say when, and have no deadline", () => {
     const at = iso(60);
     for (const got of [panel({ done_at: at, due_at: iso(120) }), page({ phase: "done", done_at: at, due_at: iso(120) })]) {
@@ -129,6 +163,19 @@ describe("what the card leaves out rather than guess", () => {
   ])("names the folder of %s", (cwd, folder) => {
     expect(page({ phase: "working", agents: [{ ...agent, cwd }] }).who?.folder).toBe(folder);
   });
+  it("names who will do it from the task itself, the same on both pages", () => {
+    const detail = { phase: "idle", idle: { reason: "not_started" }, planned_run: { machine_id: "m2", runtime: "claude", model: "claude-sonnet-4-5" } } as Partial<TaskDetailRow>;
+    const who = page(detail).who;
+    expect(who).toMatchObject({ runtime: "Claude Code", machine: "Office Linux", offline: true, planned: "will" });
+    expect(who?.model).toBeTruthy();
+    const row = coreDetailRow({ id: "t1", manager: "assistant", title: "Refund API", updated_at: iso(5), created_at: iso(600), notes: "", quiet: false, agents: [], done_at: null, ...detail } as TaskDetailRow)!;
+    expect(rowGlance(row, { now: NOW, machines, session: () => undefined, status: "not_started" }).who).toEqual(who);
+    // no model named: none written; the start failed: who was to do it; an Agent works on it: that Agent; an older manager: nobody
+    expect(page({ planned_run: { machine_id: "m1" as never, runtime: "codex" as never } }).who).toMatchObject({ runtime: "Codex", model: undefined });
+    expect(page({ ...detail, phase: "needs_you", needs: { kind: "retry" }, start_error: "refused" }).who?.planned).toBe("was");
+    expect(page({ ...detail, agents: [agent] }).who?.planned).toBeUndefined();
+    expect(page({ phase: "idle", idle: { reason: "not_started" }, plan_id: "p1" }).who).toBeUndefined();
+  });
   it("names nobody to come on a closed task, though its plan did", () => {
     expect(panel({ done_at: iso(5) }, { planned }).who).toBeUndefined();
     expect(panel({ cancelled_at: iso(5) }, { planned }).who).toBeUndefined();
@@ -172,7 +219,7 @@ describe("what the card leaves out rather than guess", () => {
 
   it("an older manager's phase alone reads plainly", () => {
     expect(page({ phase: "working", agents: [agent] }).status.text).toBe("正在做");
-    expect(page({ phase: "needs_you", agents: [agent] }).status.text).toBe("等你处理");
+    expect(page({ phase: "needs_you", agents: [agent] }).status.text).toBe("需要你");
     expect(page({ phase: "waiting", agents: [agent] }).status.text).not.toContain("没开始");
   });
 });

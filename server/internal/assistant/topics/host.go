@@ -33,13 +33,14 @@ import (
 
 // Host is what the topics take from the rest of the assistant: the platform's base and routes, and what they ask of
 // the other parts, each the root Service's member it names (docs/server/architecture.md "The assistant root
-// package"). The root's topics_wire.go implements it.
+// package"). kernel/assembly's topics Host adapter implements it.
 type Host interface {
 	platform.Base
 	platform.Routes
 
-	// AssistantID is the assistant's own id, which a topic's source link names (Service.id).
-	AssistantID() string
+	// ConversationLink is the assistant's link to a conversation, which a topic's source link extends
+	// (logicalhistory.Component.ConversationLink).
+	ConversationLink(session, machine string) string
 	// AutoOn says whether the topics are organized after settled turns (Service.conversationTopicsAutoOn).
 	AutoOn(ctx context.Context) bool
 	// ContextOn says whether the open topics go into <persona-context> and compaction recovery

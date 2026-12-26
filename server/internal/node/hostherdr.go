@@ -3,7 +3,6 @@ package node
 import (
 	"context"
 	"strings"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
@@ -24,13 +23,12 @@ type herdrHost struct {
 	c *herdr.Client
 }
 
-// herdrSessions / herdrSession / herdrRoute / herdrSupportCache are the moved
-// named-session tracker, its session, a resolved route and the support cache.
+// herdrSessions / herdrSession / herdrRoute are the moved named-session
+// tracker, its session and a resolved route.
 type (
-	herdrSessions     = classic.Sessions
-	herdrSession      = classic.Session
-	herdrRoute        = classic.Route
-	herdrSupportCache = classic.SupportCache
+	herdrSessions = classic.Sessions
+	herdrSession  = classic.Session
+	herdrRoute    = classic.Route
 )
 
 var (
@@ -99,14 +97,6 @@ const (
 // herdrAgentEnv tells herdr which agent a pane runs.
 const herdrAgentEnv = classic.HerdrAgentEnv
 
-// Shared support caches: pointers to the classic singletons so node tests seed
-// the same cache the Host probes.
-var (
-	observeSupport  = classic.ObserveSupport
-	controlSupport  = classic.ControlSupport
-	worktreeSupport = classic.WorktreeSupport
-)
-
 // errNoSuchSession is the sentinel for an id naming a session this node does
 // not drive.
 var errNoSuchSession = classic.ErrNoSuchSession
@@ -147,25 +137,9 @@ func herdrProcessName(p herdr.Process) string { return classic.HerdrProcessName(
 
 func herdrPaneError(err error) error { return classic.HerdrPaneError(err) }
 
-func normalizeHerdrAgent(name string) string { return classic.NormalizeHerdrAgent(name) }
-
-func herdrUnnamedKey(k string) (string, bool) { return classic.HerdrUnnamedKey(k) }
-
-func shellPromptHelper(cmd string) bool { return classic.ShellPromptHelper(cmd) }
-
-func sameSocket(a, b string) bool { return classic.SameSocket(a, b) }
-
-func isLastTabCloseError(err error) bool { return classic.IsLastTabCloseError(err) }
-
 func layoutOf(ctx context.Context, c *herdr.Client, session string) (*host.Layout, error) {
 	return classic.LayoutOf(ctx, c, session)
 }
-
-func waitUntil(ctx context.Context, done <-chan struct{}, until time.Time) {
-	classic.WaitUntil(ctx, done, until)
-}
-
-func subscriptions(panes []string) []herdr.Subscription { return classic.Subscriptions(panes) }
 
 func newHerdrSessions(own *herdr.Client, logf func(format string, args ...any)) *herdrSessions {
 	return classic.NewSessions(own, logf)

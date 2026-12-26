@@ -112,6 +112,36 @@ class GuardTests(unittest.TestCase):
         self.write(new, source)
         self.assertEqual(self.run_guard("--base", base)[0], 0)
 
+    def retire_a_host(self):
+        """A registered host whose slot is dropped with a retirement record, its file still there; the base commit."""
+        path = "apple/PersonaWatch/OldPanel.swift"
+        self.write(path, "struct OldPanel {}")
+        data = json.loads((self.root / slots.PATH).read_bytes())
+        row = dict(client="watchos", surface="tools", adapter="swiftui", binding={path: {"containers": ["OldPanel"]}})
+        data["slots"].append(row)
+        self.write(slots.PATH, json.dumps(data))
+        self.git("init", "-qb", "main")
+        base = self.commit("Register the watch host")
+        self.git("switch", "-qc", "change")
+        data["slots"].remove(row)
+        data.setdefault("retirements", []).append(dict(
+            path=path, issue="#1", reason="The old panel was removed with its page.",
+            slots=[dict(client="watchos", surface="tools", adapter="swiftui", role="containers", symbol="OldPanel")]))
+        self.write(slots.PATH, json.dumps(data))
+        return path, base
+
+    def test_a_retirement_passes_once_its_file_is_gone_from_the_merge_base(self):
+        path, base = self.retire_a_host()
+        (self.root / path).unlink()
+        self.assertEqual(self.run_guard("--base", base)[0], 0, self.run_guard("--base", base)[1])
+
+    def test_a_retirement_is_refused_while_its_file_is_there(self):
+        _, base = self.retire_a_host()
+        status, output = self.run_guard("--base", base)
+        self.assertEqual(status, 1)
+        self.assertIn("source still exists in the merge", output)
+        self.assertIn("removed managed slot watchos / tools", output)
+
     def test_page_controls_are_incremental_only(self):
         self.write("web/package-lock.json", (ROOT / "web/package-lock.json").read_text(encoding="utf-8"))
         self.git("init", "-qb", "main")
@@ -210,6 +240,29 @@ class GuardTests(unittest.TestCase):
                 self.assertIn(old, sources[path])
                 problems = ratchet.parity_failures({**sources, path: sources[path].replace(old, new, 1)})
                 self.assertTrue(any(scope in problem and entry in problem for problem in problems), problems)
+
+    def test_web_entry_comments_do_not_hide_the_next_declaration(self):
+        path = "web/src/views/tasks/tasks-direction-okr-placements.ts"
+        source = (ROOT / path).read_text(encoding="utf-8")
+        entry = "module/task-workspace/direction-okr-collection"
+        target = "    [TASKS_DIRECTION_OKR_COLLECTION]:"
+        self.assertEqual(source.count(target), 1)
+        commented = source.replace(
+            target,
+            "    // Comment inside an entries block must not break raw web_runtime parsing (#41902).\n" + target,
+            1,
+        )
+        declarations = list(parity.web_runtime({path: commented}, "regular"))
+        self.assertIn((entry, "hidden"),
+                      [(entry_id, default.default_visibility)
+                       for region, entry_id, default in declarations
+                       if region == "core/tasks.direction-okr"])
+
+        changed = commented.replace('"hidden" as UIPlacementVisibility',
+                                    '"pinned" as UIPlacementVisibility')
+        sources = {p: (ROOT / p).read_text(encoding="utf-8") for p in ratchet.parity_paths(ROOT)}
+        problems = ratchet.parity_failures({**sources, path: changed})
+        self.assertTrue(any(entry in problem and "pinned" in problem for problem in problems), problems)
 
     def test_scoped_model_binding_must_match_the_behavior_matrix(self):
         self.replace_catalog('"core/composer.model", pinned, "web", "android", "harmony", "ios"',
@@ -1043,8 +1096,11 @@ class RegionBudgetTests(unittest.TestCase):
         self.assertEqual(low.scopes["web:regular"], 1)
 
     def test_parse_accepts_the_repository_manifest(self):
-        table = budgets.parse((ROOT / budgets.PATH).read_bytes())
-        self.assertEqual(len(table.regions), 68)
+        data = (ROOT / budgets.PATH).read_bytes()
+        table = budgets.parse(data)
+        # Compare every row and independently pin the current manifest size.
+        self.assertEqual(len(table.regions), 70)
+        self.assertEqual(sorted(table.regions), sorted(row["region"] for row in json.loads(data)["regions"]))
         self.assertIsNone(budgets.parse(None).budget_for("core/x", "web:compact"))
 
     def test_parse_rejects_malformed_and_illegal_manifests(self):

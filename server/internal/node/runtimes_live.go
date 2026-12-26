@@ -4,16 +4,9 @@ import (
 	"encoding/json"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
 	"github.com/nwverse/persona/server/internal/proto"
-)
-
-const (
-	maxRuntimeLiveVerbRunes       = runtimereg.MaxLiveVerbRunes
-	maxRuntimeLiveRetryErrorRunes = runtimereg.MaxLiveRetryErrorRunes
-	// liveAtMillis formats timestamps with millisecond precision so Web token-rate
-	// measuring uses the runtime's generation clock even when nanoseconds happen to be 0.
-	liveAtMillis = runtimereg.LiveAtMillis
 )
 
 // runtimeLiveEntry tracks the last live status pushed to the hub for a watched runtime session.
@@ -35,14 +28,10 @@ func (n *Node) runtimeLiveEvent(h *runtimeConn, params json.RawMessage) {
 	if !n.runtimes.owns(h, p.SessionID) || n.livePane(p.SessionID) != "" {
 		return
 	}
-	sanitized := sanitizeRuntimeLive(p.Live, time.Now())
+	sanitized := runtimereg.SanitizeLive(p.Live, time.Now())
 	if out, send := n.runtimes.setLive(h, p.SessionID, sanitized); send {
 		n.pushLive(p.SessionID, out)
 	}
-}
-
-func sanitizeRuntimeLive(in *proto.SessionLive, now time.Time) *proto.SessionLive {
-	return runtimereg.SanitizeLive(in, now)
 }
 
 // setLive records a runtime's live status for a watched working session and reports whether the hub should be notified.
@@ -73,7 +62,7 @@ func (b *runtimeRegistry) setLive(h *runtimeConn, id string, live *proto.Session
 	if !watched || !hasRow || row.Status != proto.StatusWorking {
 		return nil, false
 	}
-	if prev, ok := b.live[id]; ok && prev.host == h && sameLive(prev.live, live) {
+	if prev, ok := b.live[id]; ok && prev.host == h && claude.SameLive(prev.live, live) {
 		return nil, false
 	}
 	if b.live == nil {

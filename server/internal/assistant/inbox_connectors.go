@@ -788,7 +788,7 @@ func (s *Service) inboxPresence(r *http.Request) *assistantwire.InboxStoredSourc
 func (s *Service) inboxStoredSources(ctx context.Context) (assistantwire.InboxStoredSources, bool) {
 	b := &s.inbox
 	b.mu.Lock()
-	out, cached := b.listMemo.current.Sources(len(b.items))
+	out, cached := b.listMemo.Sources(len(b.items))
 	if !cached {
 		for _, it := range b.items {
 			inboxview.IncludeSource(&out, it.Source)

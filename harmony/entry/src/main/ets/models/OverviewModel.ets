@@ -10,10 +10,12 @@ import { parseUsageHoursResponse } from '../core/TokenUsage';
 import type { UsageHoursResponse } from '../core/TokenUsage';
 import {
   parseMetricsMachines,
+  QuotaTileExpiry,
   parseResourcesQuotaAccounts
 } from '../core/ResourcesCore';
 import type {
   ResourcesFleetMachineInput,
+  ResourcesQuotaTileSummary,
   ResourcesQuotaAccountInput
 } from '../core/ResourcesCore';
 import {
@@ -37,7 +39,7 @@ import {
   mergeOverviewTodoPages,
   mergeOverviewTodoRows
 } from '../core/OverviewCore';
-import { readAllCursorPages } from './TaskRouteCompat';
+import { readAllCursorPages, readCompleteCursorPages } from './TaskRouteCompat';
 import type {
   FleetCpuTrendSeries,
   OverviewAttentionMetricsData,
@@ -77,8 +79,14 @@ function overviewPersonalTodosEnabled(client: ClientModel): boolean {
   return isDefault && (client.features || []).includes('module.personal-todos');
 }
 
+interface SystemMeetingsReadResult {
+  meetings: OverviewRawMeeting[];
+  ok: boolean;
+}
+
 @ObservedV2
 export class OverviewModel {
+  readonly quotaExpiry: QuotaTileExpiry = new QuotaTileExpiry();
   @Trace loading: boolean = false;
   @Trace greetingPeriod: OverviewGreetingPeriod = greetingPeriodForHour(new Date().getHours());
   @Trace openTodosCount: number = 0;
@@ -98,6 +106,7 @@ export class OverviewModel {
   private loadedScope: string = '';
 
   reset(): void {
+    this.quotaExpiry.clear();
     this.loadRevision++;
     this.loadedScope = '';
     this.loading = false;
@@ -117,26 +126,17 @@ export class OverviewModel {
   }
 
   private cachedTodosFromClient(client: ClientModel): OverviewRawTodo[] {
-    const out: OverviewRawTodo[] = [];
+    const rows: Record<string, Object>[] = [];
     for (const row of client.todos) {
       if (!row.id || !row.title) continue;
       const d = row.data();
-      const status = (row.state || Wire.text(d, 'status', 'open')).trim().toLowerCase();
-      const dueStr = Wire.text(d, 'due_at', Wire.text(d, 'due_date'));
-      const dueParsed = dueStr ? Date.parse(dueStr) : Number.NaN;
-      out.push({
-        id: row.id,
-        title: row.title,
-        subtitle: row.detail || Wire.text(d, 'summary'),
-        status,
-        needsYou: Wire.bool(d, 'needs_you') || status === 'waiting_user' || status === 'pending_review',
-        dueAtMs: Number.isFinite(dueParsed) ? dueParsed : null,
-        allDay: Wire.bool(d, 'all_day') || (/^\d{4}-\d{2}-\d{2}$/.test(dueStr.trim()) && !Wire.has(d, 'due_at')),
-        updatedAtMs: 0,
-        urgent: Wire.bool(d, 'urgent') || Wire.text(d, 'priority') === 'high'
-      });
+      d['id'] = row.id;
+      d['title'] = row.title;
+      if (row.state) d['status'] = row.state;
+      if (row.detail) d['summary'] = row.detail;
+      rows.push(d);
     }
-    return out;
+    return parseOverviewTodosList(rows);
   }
 
   private cachedInteractionsFromClient(client: ClientModel): OverviewRawInteraction[] {
@@ -160,16 +160,18 @@ export class OverviewModel {
     return out;
   }
 
-  private async readSystemMeetings(hostContext: common.Context | undefined): Promise<OverviewRawMeeting[]> {
-    if (!hostContext || !NativeCalendarEvents.hasReadPermission()) return [];
+  private async readSystemMeetings(
+    hostContext: common.Context | undefined
+  ): Promise<SystemMeetingsReadResult> {
+    if (!hostContext) return { meetings: [], ok: true };
     try {
       const start = new Date();
       start.setHours(0, 0, 0, 0);
       const end = new Date(start.getTime());
       end.setHours(23, 59, 59, 999);
-      const events = await NativeCalendarEvents.readEvents(hostContext, start.getTime(), end.getTime());
+      const result = await NativeCalendarEvents.readEventsChecked(hostContext, start.getTime(), end.getTime());
       const out: OverviewRawMeeting[] = [];
-      for (const ev of events) {
+      for (const ev of result.events) {
         if (!ev.title) continue;
         out.push({
           id: ev.id,
@@ -180,9 +182,9 @@ export class OverviewModel {
           allDay: ev.allDay
         });
       }
-      return out;
+      return { meetings: out, ok: result.ok };
     } catch (_) {
-      return [];
+      return { meetings: [], ok: false };
     }
   }
 
@@ -229,6 +231,7 @@ export class OverviewModel {
     this.greetingPeriod = greetingPeriodForHour(new Date().getHours());
 
     if (client.demo) {
+      this.quotaExpiry.clear();
       const demo = createDemoOverviewSnapshot();
       this.openTodosCount = demo.openTodosCount;
       this.computers = demo.computers;
@@ -290,6 +293,7 @@ export class OverviewModel {
     let quotaAccounts: ResourcesQuotaAccountInput[] = [];
     let windowsOk = false;
     let liveTodos: OverviewRawTodo[] = cachedTodos;
+    let openCount: number | undefined;
     let todosOk = false;
     let liveInteractions: OverviewRawInteraction[] = cachedInteractions;
     let interactionsOk = false;
@@ -442,15 +446,21 @@ export class OverviewModel {
         const tasksRead = await readAllCursorPages('/api/v1/tasks', (path: string): Promise<Record<string, Object>> =>
           client.repo().call(path, 'GET'));
         if (!stillCurrent()) return;
+        const first = tasksRead.pages[0];
+        const coreOpen = Wire.number(Wire.object(first, 'counts'), 'open', -1);
+        if (Wire.has(first, 'tasks') && Number.isSafeInteger(coreOpen) && coreOpen >= 0) openCount = coreOpen;
+        if (tasksRead.capped) return;
         let mergedRaw: OverviewRawTodo[] = parseOverviewTodosList(mergeOverviewTodoPages(tasksRead.pages));
         if (overviewPersonalTodosEnabled(client)) {
           try {
-            const personalRead = await readAllCursorPages('/api/v1/modules/personal-todos/items',
+            const personalRead = await readCompleteCursorPages('/api/v1/modules/personal-todos/items',
               (path: string): Promise<Record<string, Object>> => client.repo().call(path, 'GET'));
             if (stillCurrent() && personalRead.pages.length > 0 &&
               (Wire.has(personalRead.pages[0], 'items') || Wire.has(personalRead.pages[0], 'todos'))) {
               const personalRows = parseOverviewTodosList(mergeOverviewTodoPages(personalRead.pages));
+              const coreSize = mergedRaw.length;
               mergedRaw = mergeOverviewTodoRows(mergedRaw, personalRows);
+              if (openCount !== undefined) openCount += countOpenOverviewTodos(mergedRaw.slice(coreSize));
             }
           } catch (_) {
             // Module off / 403 / 500: Overview keeps the Core rows; the strict transport already retried absence.
@@ -484,8 +494,9 @@ export class OverviewModel {
     })();
 
     const calendarAndRecordingsTask = (async (): Promise<void> => {
-      const meetings: OverviewRawMeeting[] = await this.readSystemMeetings(hostContext);
-      let loaded = true;
+      const calendarRead = await this.readSystemMeetings(hostContext);
+      const meetings: OverviewRawMeeting[] = calendarRead.meetings;
+      let loaded = calendarRead.ok;
       try {
         const rawRec = await client.repo().call('/api/v1/recordings?now=1', 'GET');
         if (stillCurrent()) {
@@ -500,9 +511,15 @@ export class OverviewModel {
               allDay: false
             });
           }
+          loaded = calendarRead.ok;
         }
-      } catch (_) {
-        if (meetings.length === 0) loaded = false;
+      } catch (err) {
+        const unsupported = isOverviewEndpointUnsupportedStatus(this.extractHttpStatus(err as Object));
+        if (unsupported) {
+          loaded = calendarRead.ok;
+        } else if (meetings.length === 0) {
+          loaded = false;
+        }
       }
       if (stillCurrent()) {
         liveMeetings = meetings;
@@ -572,10 +589,16 @@ export class OverviewModel {
       : this.computers;
     this.computers = computersSummary;
 
+    const quotaNow = Date.now();
+    if (hoursOk || windowsOk) {
+      this.quotaExpiry.watch(quotaAccounts, quotaNow, (tile: ResourcesQuotaTileSummary | null) => {
+        this.tokens = { today: this.tokens.today, tightestQuota: tile };
+      });
+    }
     if (hoursOk) {
-      this.tokens = buildOverviewTokensSummary(hoursResp, computersSummary.fleet, quotaAccounts, Date.now());
+      this.tokens = buildOverviewTokensSummary(hoursResp, computersSummary.fleet, quotaAccounts, quotaNow);
     } else if (windowsOk) {
-      const fallback = buildOverviewTokensSummary(null, computersSummary.fleet, quotaAccounts, Date.now());
+      const fallback = buildOverviewTokensSummary(null, computersSummary.fleet, quotaAccounts, quotaNow);
       if (this.tokens.today.source === 'pace' || this.tokens.today.source === 'hours') {
         this.tokens = { today: this.tokens.today, tightestQuota: fallback.tightestQuota };
       } else {
@@ -589,8 +612,8 @@ export class OverviewModel {
     this.knowledge = nextKnowledge;
     this.knowledgeLoaded = nextKnowledgeLoaded;
     this.knowledgeError = nextKnowledgeError;
-    if (todosOk || this.lastLoadedMs === 0) {
-      this.openTodosCount = countOpenOverviewTodos(liveTodos);
+    if (openCount !== undefined || todosOk || this.lastLoadedMs === 0) {
+      this.openTodosCount = openCount ?? countOpenOverviewTodos(liveTodos);
     }
     if (todosOk || interactionsOk || this.lastLoadedMs === 0) {
       this.needsYou = buildOverviewNeedsYouItems(liveInteractions, liveTodos, 6);

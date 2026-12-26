@@ -11,10 +11,14 @@ import (
 // process instead of on the shared daemon (codex-rs tui daemon_startup.rs).
 var ConfigFlags = []string{"-c", "--config", "-p", "--profile", "--enable", "--disable", "--oss", "--strict-config", "--no-daemon"}
 
-// OnRemote reports whether argv selects a remote app-server.
+// OnRemote reports whether argv selects or authenticates a remote app-server.
 func OnRemote(argv []string) bool {
 	for _, w := range argv {
-		if w == "--remote" || strings.HasPrefix(w, "--remote=") {
+		if w == "--" {
+			break
+		}
+		if w == "--remote" || strings.HasPrefix(w, "--remote=") ||
+			w == "--remote-auth-token-env" || strings.HasPrefix(w, "--remote-auth-token-env=") {
 			return true
 		}
 	}
@@ -86,7 +90,7 @@ func HasModelOrProfile(argv []string, valueFlags map[string]bool) bool {
 		if strings.HasPrefix(a, "--") {
 			flag, val, attached = strings.Cut(a, "=")
 		} else if len(a) > 2 {
-			flag, val, attached = a[:2], a[2:], true
+			flag, val, attached = a[:2], strings.TrimPrefix(a[2:], "="), true
 		}
 		if !attached && valueFlags[flag] && i+1 < len(argv) {
 			i++

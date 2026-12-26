@@ -28,7 +28,6 @@ type PipelineStoreHost interface {
 	Store() PipelineStore
 	Cached(todoID string) *assistantwire.RolePipeline
 	SetCached(todoID string, p *assistantwire.RolePipeline)
-	PutCachedIfAbsent(todoID string, p *assistantwire.RolePipeline)
 	DropCached(todoID string)
 	SaveCached(ctx context.Context, p *assistantwire.RolePipeline, expected int64) (*assistantwire.RolePipeline, error)
 	ScheduleTimeout(ctx context.Context, todoID string, p *assistantwire.RolePipeline)
@@ -69,13 +68,7 @@ func LoadMissing(ctx context.Context, h PipelineStoreHost, ids []string) map[str
 			continue
 		}
 		p.Revision = row.Revision
-		loaded[row.TodoID] = Clone(&p)
-	}
-	if len(loaded) == 0 {
-		return loaded
-	}
-	for id, p := range loaded {
-		h.PutCachedIfAbsent(id, p)
+		loaded[row.TodoID] = cacheLoaded(ctx, h, row.TodoID, &p)
 	}
 	return loaded
 }
@@ -88,28 +81,22 @@ func Load(ctx context.Context, h PipelineStoreHost, todoID string) (*assistantwi
 	if p := h.Cached(todoID); p != nil {
 		return p, nil
 	}
-	st := h.Store()
-	if st == nil {
-		return nil, nil
-	}
-	row, err := st.TodoRolePipeline(ctx, todoID)
-	if errors.Is(err, db.ErrTodoRolePipelineNotFound) {
-		return nil, nil
-	}
-	if err != nil {
+	p, err := loadStoredPipeline(ctx, h.Store(), todoID)
+	if err != nil || p == nil {
 		return nil, err
 	}
-	var p assistantwire.RolePipeline
-	if err := json.Unmarshal(row.Pipeline, &p); err != nil {
-		return nil, err
+	return cacheLoaded(ctx, h, todoID, p), nil
+}
+
+// A concurrent writer may have published a newer row, and scheduling can settle overdue seats synchronously.
+func cacheLoaded(ctx context.Context, h PipelineStoreHost, todoID string, p *assistantwire.RolePipeline) *assistantwire.RolePipeline {
+	h.SetCached(todoID, p)
+	current := h.Cached(todoID)
+	if current != nil && ParallelStageActive(current, current.Current) {
+		h.ScheduleTimeout(ctx, todoID, current)
+		return h.Cached(todoID)
 	}
-	p.Revision = row.Revision
-	h.SetCached(todoID, &p)
-	h.ScheduleTimeout(ctx, todoID, &p)
-	if fresh := h.Cached(todoID); fresh != nil {
-		return fresh, nil
-	}
-	return &p, nil
+	return current
 }
 
 // LoadReadOnly reads the pipeline snapshot without writing the cache, scheduling a seat timer or settling overdue
@@ -121,7 +108,12 @@ func LoadReadOnly(ctx context.Context, h PipelineStoreHost, todoID string) (*ass
 	if p := h.Cached(todoID); p != nil {
 		return p, nil
 	}
-	st := h.Store()
+	return loadStoredPipeline(ctx, h.Store(), todoID)
+}
+
+// loadStoredPipeline bypasses the manager cache. Callers that require a
+// confirmed absence must supply a live store and check the returned error.
+func loadStoredPipeline(ctx context.Context, st PipelineStore, todoID string) (*assistantwire.RolePipeline, error) {
 	if st == nil {
 		return nil, nil
 	}
@@ -131,6 +123,9 @@ func LoadReadOnly(ctx context.Context, h PipelineStoreHost, todoID string) (*ass
 	}
 	if err != nil {
 		return nil, err
+	}
+	if row == nil {
+		return nil, errors.New("pipeline read returned neither a row nor a not-found result")
 	}
 	var p assistantwire.RolePipeline
 	if err := json.Unmarshal(row.Pipeline, &p); err != nil {
@@ -149,12 +144,12 @@ func Save(ctx context.Context, h PipelineStoreHost, p *assistantwire.RolePipelin
 			return nil, err
 		}
 		row, err := st.PutTodoRolePipeline(ctx, string(p.TodoID), data, expected, now)
-		if errors.Is(err, db.ErrTodoRolePipelineConflict) {
-			// The cached copy is behind the stored document; the caller retries from a fresh read.
-			h.DropCached(string(p.TodoID))
-			return nil, ErrConflict
-		}
 		if err != nil {
+			// Any failed write leaves the cached copy uncertain; drop it so the next read reloads the stored row.
+			h.DropCached(string(p.TodoID))
+			if errors.Is(err, db.ErrTodoRolePipelineConflict) {
+				return nil, ErrConflict
+			}
 			return nil, err
 		}
 		p.Revision = row.Revision
@@ -169,6 +164,88 @@ func Save(ctx context.Context, h PipelineStoreHost, p *assistantwire.RolePipelin
 	h.SetCached(string(p.TodoID), p)
 	h.Changed(ctx)
 	return Clone(p), nil
+}
+
+// ErrTargetSessionNotLinked reports that the target session is no longer actively linked to the open task
+// (or its link generation changed) at the atomic send-commit boundary.
+var ErrTargetSessionNotLinked = errors.New("target Agent session is no longer linked to this task")
+
+// SaveIfAgentLinked commits the pipeline CAS while verifying active task-agent ownership (and generation) in the
+// same database transaction when the store supports it. Callers holding a task membership write lock notify Changed
+// after releasing that lock.
+func SaveIfAgentLinked(ctx context.Context, h PipelineStoreHost, p *assistantwire.RolePipeline, expected int64,
+	machine, session string, linkedAt, now time.Time) (*assistantwire.RolePipeline, error) {
+	p.UpdatedAt = now
+	if st := h.Store(); st != nil {
+		data, err := json.Marshal(p)
+		if err != nil {
+			return nil, err
+		}
+		var row *db.TodoRolePipelineRow
+		if guarded, ok := st.(interface {
+			PutTodoRolePipelineIfAgentLinked(context.Context, string, string, string, time.Time, json.RawMessage, int64, time.Time) (*db.TodoRolePipelineRow, error)
+		}); ok {
+			row, err = guarded.PutTodoRolePipelineIfAgentLinked(ctx, string(p.TodoID), machine, session, linkedAt, data, expected, now)
+		} else {
+			row, err = st.PutTodoRolePipeline(ctx, string(p.TodoID), data, expected, now)
+		}
+		if errors.Is(err, db.ErrTodoAgentNotLinked) || errors.Is(err, db.ErrTodoNotFound) {
+			return nil, ErrTargetSessionNotLinked
+		}
+		if errors.Is(err, db.ErrTodoRolePipelineConflict) {
+			h.DropCached(string(p.TodoID))
+			return nil, ErrConflict
+		}
+		if err != nil {
+			return nil, err
+		}
+		p.Revision = row.Revision
+		h.SetCached(string(p.TodoID), p)
+		return Clone(p), nil
+	}
+	return h.SaveCached(ctx, p, expected)
+}
+
+// ActiveLinkTime returns the link timestamp of the first matching active entry.
+func ActiveLinkTime[T any](items []T, match func(T) (time.Time, bool)) (time.Time, bool) {
+	for _, item := range items {
+		if at, ok := match(item); ok {
+			return at, true
+		}
+	}
+	return time.Time{}, false
+}
+
+// CommitIfTargetLinked runs target ownership verification and conditional pipeline CAS under the caller's task
+// membership write lock, firing onChanged only after releasing that lock.
+func CommitIfTargetLinked(ctx context.Context, h PipelineStoreHost, lock, unlock func(),
+	verify func() (time.Time, bool, bool), p *assistantwire.RolePipeline, expected int64,
+	machine, session string, linkedAt, now time.Time, onChanged func(context.Context)) (*assistantwire.RolePipeline, error) {
+	lock()
+	at, owned, known := verify()
+	if !known || !owned || !linkedAt.IsZero() && !SameLinkTime(at, linkedAt) {
+		unlock()
+		return nil, ErrTargetSessionNotLinked
+	}
+	saved, err := SaveIfAgentLinked(ctx, h, p, expected, machine, session, linkedAt, now)
+	unlock()
+	if err == nil && onChanged != nil {
+		onChanged(ctx)
+	}
+	return saved, err
+}
+
+// ReleaseMatching releases every matching producer item and joins all errors.
+func ReleaseMatching[T any](items []T, match func(T) bool, release func(T) error) error {
+	var errs []error
+	for _, item := range items {
+		if match(item) {
+			if err := release(item); err != nil {
+				errs = append(errs, err)
+			}
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // Delete removes a to-do's pipeline row and cached copy.

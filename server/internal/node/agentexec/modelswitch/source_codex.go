@@ -54,6 +54,14 @@ func SourceSession(source modelhttp.Source, id string) modelhttp.Source {
 	return source.Safe()
 }
 
+// ProcessSource is the part of a model source that changes how a process behaves: the role, and the routine whose tool
+// scope it runs under. The to-do, the purpose and the session only attribute spend, and the manager re-derives the
+// to-do from its links on every send, so letting them into a process or turn key made a same-model, same-effort
+// send fail the live switch and restart the process for nothing.
+func ProcessSource(source modelhttp.Source) modelhttp.Source {
+	return modelhttp.Source{Role: source.Role, Routine: source.Routine}
+}
+
 // ResolveAssistantModelSource returns explicit.Safe() when Role is set, or falls back to AssistantModelSource.
 func ResolveAssistantModelSource(explicit modelhttp.Source, isMain, strict bool, origin string) modelhttp.Source {
 	if explicit.Role != "" {
@@ -67,7 +75,7 @@ func AssistantModelSource(isMain, strict bool, origin string) modelhttp.Source {
 	role := "main"
 	switch {
 	case isMain:
-	case origin == OriginInbox:
+	case origin == originInbox:
 		role = "background"
 	case strict:
 		role = "routine"
@@ -77,12 +85,15 @@ func AssistantModelSource(isMain, strict bool, origin string) modelhttp.Source {
 	return modelhttp.Source{Role: role}
 }
 
-// OriginInbox is the inbox origin class whose tools differ from ordinary chat.
-const OriginInbox = "inbox"
+// originInbox is the inbox origin class whose tools differ from ordinary chat.
+const originInbox = "inbox"
+
+// OriginInbox is the inbox origin class used by assistant-package callers.
+const OriginInbox = originInbox
 
 // AssistantOriginToolPolicy is the only origin distinction that changes a process's built-in tools.
 func AssistantOriginToolPolicy(origin string) string {
-	if origin == OriginInbox {
+	if origin == originInbox {
 		return origin
 	}
 	return ""
@@ -186,6 +197,3 @@ func CodexBareKey(key string) bool {
 
 func envValue(env []string, k string) string { return modelhttp.CodexEnvValue(env, k) }
 func envNames(env []string) []string         { return modelhttp.CodexEnvNames(env) }
-
-// TomlString JSON-quotes a string for TOML inline tables.
-func TomlString(s string) string { return modelhttp.CodexTomlString(s) }

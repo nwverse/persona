@@ -17,20 +17,36 @@ import (
 func Summary(manager assistantwire.TaskManagerID, facts *todoview.Facts, view assistantwire.TodoSummary,
 	wait *assistantwire.TodoWait, gate bool,
 ) assistantwire.TaskSummary {
+	return summary(manager, facts, view, wait, gate, time.Time{})
+}
+
+// SummaryAt is Summary with the decision freshness group worked out at now on the summary wire.
+func SummaryAt(manager assistantwire.TaskManagerID, facts *todoview.Facts, view assistantwire.TodoSummary,
+	wait *assistantwire.TodoWait, gate bool, now time.Time,
+) assistantwire.TaskSummary {
+	return summary(manager, facts, view, wait, gate, now)
+}
+
+func summary(manager assistantwire.TaskManagerID, facts *todoview.Facts, view assistantwire.TodoSummary,
+	wait *assistantwire.TodoWait, gate bool, now time.Time,
+) assistantwire.TaskSummary {
 	phase := phaseOf(facts, view)
 	task := assistantwire.TaskSummary{
 		ID: assistantwire.TaskID(facts.ID), Manager: manager, Title: assistantwire.TaskTitle(facts.Title),
 		UpdatedAt: facts.UpdatedAt.UTC(), Phase: phase,
-		CreatedAt: utcTime(facts.CreatedAt), DoneAt: utcPtr(facts.DoneAt), CancelledAt: utcPtr(cancelledAtOf(facts, phase)),
+		CreatedAt: utcTime(facts.CreatedAt), DoneAt: utcPtr(doneAtOf(facts, phase)), CancelledAt: utcPtr(cancelledAtOf(facts, phase)),
 		DueAt: utcPtr(facts.DueAt), Project: facts.Project,
 		SeenAt: utcPtr(facts.SeenAt), PartOf: assistantwire.TaskID(facts.PartOf),
 		EffectiveDirectionID:   wireids.ConversationID(facts.EffectiveDirectionID),
 		EffectiveDirectionName: facts.EffectiveDirectionName,
+		Origin:                 wireids.ConversationID(facts.Origin),
+		Supervisor:             supervisorOf(facts),
 		AskPending:             facts.Ask != nil,
 		Quiet:                  facts.Quiet,
 		Priority:               priorityOf(facts.Priority),
+		CloseGuard:             view.CloseGuard,
 	}
-	if facts.StartError != "" {
+	if startFailed(facts) {
 		task.FailedStartSuperseded = assistantwire.FailedStartSupersededFalse
 		if facts.Superseded {
 			task.FailedStartSuperseded = assistantwire.FailedStartSupersededTrue
@@ -46,7 +62,20 @@ func Summary(manager assistantwire.TaskManagerID, facts *todoview.Facts, view as
 	case assistantwire.CoreTaskPhaseNeedsYou:
 		task.Needs = needsOf(view)
 	}
+	if !now.IsZero() {
+		if group, reason, ok := todoview.DecisionFreshnessAt(facts, now); ok {
+			task.Freshness, task.FreshnessReason = string(group), reason
+		}
+	}
 	return task
+}
+
+// supervisorOf reports the conversation supervising the task, or the empty id when none does.
+func supervisorOf(facts *todoview.Facts) wireids.ConversationID {
+	if facts.Supervision == nil {
+		return ""
+	}
+	return wireids.ConversationID(facts.Supervision.Supervisor)
 }
 
 // WithoutEffectiveDirections returns summary with the board-resolved direction pair removed. The Core list route
@@ -57,15 +86,6 @@ func WithoutEffectiveDirections(summary assistantwire.TaskSummary) assistantwire
 	summary.EffectiveDirectionID = ""
 	summary.EffectiveDirectionName = ""
 	return summary
-}
-
-// KeepShown clears each of parents, the ids by which a task names its parent, unless shown says the reader is shown it.
-func KeepShown(shown func(id string) bool, parents ...*string) {
-	for _, parent := range parents {
-		if *parent != "" && !shown(*parent) {
-			*parent = ""
-		}
-	}
 }
 
 // ShownTo is what a reader of rows, the tasks it may see, gets of each one's summary. The owner's apps get it whole. An
@@ -102,6 +122,20 @@ func utcPtr(at *time.Time) time.Time {
 		return time.Time{}
 	}
 	return at.UTC()
+}
+
+// doneAtOf keeps stored done_at only for closed/cancelled tasks and active initial failed starts.
+// Follow-up retry start failures after a prior agent round (and retries that already moved to
+// queued or running) stay open on the Core wire without failed_start_superseded=false, so omitting
+// FailTodo's done_at prevents Core TaskSummary consumers from classifying them as closed history.
+func doneAtOf(facts *todoview.Facts, phase assistantwire.CoreTaskPhase) *time.Time {
+	if facts.DoneAt == nil {
+		return nil
+	}
+	if phase == assistantwire.CoreTaskPhaseDone || phase == assistantwire.CoreTaskPhaseCancelled || startFailed(facts) {
+		return facts.DoneAt
+	}
+	return nil
 }
 
 // cancelledAtOf normalizes the cancellation timestamp the same boundary rule formatTodo applies: a cancellation whose
@@ -217,7 +251,30 @@ func needsOf(view assistantwire.TodoSummary) *assistantwire.CoreTaskNeeds {
 	return &assistantwire.CoreTaskNeeds{Kind: kind, Since: utcTime(view.Since)}
 }
 
+// BriefingHoldReleased reports whether the manager's projected view has already released a briefing-held decision
+// (for example, once the Can wait SLA elapses) so Core detail rows without a legacy view do not keep Ask.ForBriefing true.
+func BriefingHoldReleased(view *assistantwire.TodoSummary) bool {
+	return view != nil && view.Section == assistantwire.TodoListSectionNeedsYou && view.Reason == assistantwire.TodoReasonOwnerDecides
+}
+
+// ReleaseBriefingHold returns a shallow copy of ask with its briefing-hold flag cleared when view has already released
+// a briefing-held decision; otherwise it returns ask unchanged.
+func ReleaseBriefingHold[T any](ask *T, forBriefing func(*T) *bool, view *assistantwire.TodoSummary) *T {
+	if ask == nil || !BriefingHoldReleased(view) {
+		return ask
+	}
+	if held := forBriefing(ask); held == nil || !*held {
+		return ask
+	}
+	cp := *ask
+	*forBriefing(&cp) = false
+	return &cp
+}
+
 func startFailed(f *todoview.Facts) bool {
+	if f.HasPriorAgentRound() {
+		return false
+	}
 	if f.Canonical != nil {
 		return f.Canonical.ExecutionState == "start_failed"
 	}
@@ -271,7 +328,7 @@ func waitOf(wait *assistantwire.TodoWait, gate bool) *assistantwire.CoreTaskWait
 		kind = assistantwire.TaskWaitKindExternal
 	}
 	return &assistantwire.CoreTaskWait{
-		Kind: kind, Reason: assistantwire.TaskWaitReason(wait.Reason), WakeAt: wait.WakeAt, Until: wait.Until,
+		Kind: kind, Reason: assistantwire.TaskWaitReason(wait.Reason), WakeAt: utcTime(wait.WakeAt), Until: utcTime(wait.Until), Since: utcTime(wait.Since),
 	}
 }
 
@@ -298,4 +355,26 @@ func ExternalRun(run *assistantwire.TodoExternalRun) *assistantwire.TaskExternal
 		Status: assistantwire.TaskExternalRunStatus(run.Status), UpdatedAt: run.UpdatedAt,
 		Summary: assistantwire.TaskExternalRunSummary(run.Summary), URL: assistantwire.TaskExternalRunURL(run.URL),
 	}
+}
+
+// ApplyPipelineAttention folds an owner-action-required collaboration pipeline into the task's unified "needs you"
+// phase, so a blocked, escalated or failed pipeline surfaces where every client already looks for the owner's action.
+func ApplyPipelineAttention(task *assistantwire.TaskSummary, rp *assistantwire.RolePipelineSummary) {
+	if task == nil || rp == nil || rp.OwnerActionRequired == nil || !*rp.OwnerActionRequired {
+		return
+	}
+	if task.Phase == assistantwire.CoreTaskPhaseDone || task.Phase == assistantwire.CoreTaskPhaseCancelled {
+		return
+	}
+	if task.Phase == assistantwire.CoreTaskPhaseNeedsYou && task.Needs != nil {
+		return
+	}
+	task.Phase = assistantwire.CoreTaskPhaseNeedsYou
+	task.Wait, task.Idle, task.Working = nil, nil, nil
+	kind := assistantwire.CoreTaskNeedsKindDecision
+	switch rp.EffectiveState {
+	case assistantwire.RolePipelineEffectiveStateFailed, assistantwire.RolePipelineEffectiveStateInterrupted:
+		kind = assistantwire.CoreTaskNeedsKindRetry
+	}
+	task.Needs = &assistantwire.CoreTaskNeeds{Kind: kind, Since: utcTime(rp.UpdatedAt)}
 }

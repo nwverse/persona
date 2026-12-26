@@ -62,7 +62,59 @@ func (h handlerHost) EndedLark(ix proto.Interaction, how string, inChat bool) {
 func (h handlerHost) EndedChannel(ix proto.Interaction, inChat bool) {
 	h.s.channelInteractionEnded(ix, inChat)
 }
-func (h handlerHost) BoardChanged() { h.s.boardChanged() }
+func (h handlerHost) BoardChanged()                { h.s.boardChanged() }
+func (h handlerHost) Canonical(m string) string    { return h.s.canonical(m) }
+func (h handlerHost) SameMachine(a, b string) bool { return h.s.sameMachine(a, b) }
+func (h handlerHost) ReadNodeSession(m, sid string) (bool, bool, bool) {
+	row, found, err := h.s.readNodeSession(m, sid)
+	return row.StartedByPersona, found, err != nil
+}
+func (h handlerHost) HasSubagentLaunch(ctx context.Context, m, sid string) bool {
+	_, ok := h.s.lookupSubagentLink(ctx, m, sid)
+	return ok
+}
+func (h handlerHost) ReadCustodyLaunch(ctx context.Context, m, sid string) (bool, bool, string) {
+	st := h.s.custodyStore()
+	if st == nil {
+		return false, false, ""
+	}
+	row, err := st.Custody(ctx, m, sid)
+	if err != nil || row == nil {
+		return false, false, ""
+	}
+	return true, len(row.ResolvedLaunch) > 0, row.Origin
+}
+func (h handlerHost) ReadStartOrigin(ctx context.Context, m, sid string) (bool, bool, bool, bool) {
+	o, known := h.s.originOf(ctx, sid)
+	if !known || o == nil {
+		return false, false, false, false
+	}
+	return true, o.By == originByStart, o.Visitor, o.MachineID == "" || h.s.sameMachine(m, o.MachineID)
+}
+func (h handlerHost) StartingAssistant(m, sid string) bool {
+	return h.s.startingAssistants.HasExact(m, sid)
+}
+func (h handlerHost) NodeOwnedFallback(m, sid string) bool {
+	h.s.chans.mu.Lock()
+	defer h.s.chans.mu.Unlock()
+	return h.s.chans.mem.NodeOwned(m, sid)
+}
+func (h handlerHost) PersonaCardsActive(ctx context.Context) bool {
+	f, ready := h.s.chat().Features(ctx)
+	return ready && f.Cards && f.PersonaCards && !f.AllCards
+}
+func (h handlerHost) ObserveSessionsOwned(m string, list []proto.Session) []proto.Interaction {
+	h.s.chans.mu.Lock()
+	defer h.s.chans.mu.Unlock()
+	h.s.chans.mem.UpdateNodeOwned(h.s.canonical(m), list)
+	return h.s.chans.mem.TakeOwnershipCandidatesForSessions(m, list, h.s.sameMachine)
+}
+func (h handlerHost) TakeOwnershipSession(m, sid string) []proto.Interaction {
+	h.s.chans.mu.Lock()
+	defer h.s.chans.mu.Unlock()
+	return h.s.chans.mem.TakeOwnershipCandidatesForSession(m, sid, h.s.sameMachine)
+}
+func (h handlerHost) ReannounceLark(ix proto.Interaction) { go h.s.larkModule().AskAnnounced(ix) }
 
 func (s *Service) ChannelUnbound(_ context.Context, p ChannelUnbound) error {
 	if p.Channel == "" {
@@ -112,23 +164,25 @@ func (s *Service) channelReplyTools(ctx context.Context, machine, session string
 	return localizedMCPTools(toolsNamed([]string{channelroute.ReplyTool}), s.toolLanguage(ctx)), nil
 }
 func (s *Service) toolChannelReply(ctx context.Context, machine, session string, args json.RawMessage) (string, error) {
-	if ctx.Value(asideCallerKey{}) != nil {
-		session = ""
-	}
 	anchors, err := s.channelAnchors(ctx)
 	if err != nil {
 		return "", err
 	}
-	machine = s.canonical(machine)
-	return anchors.SendReply(machine, session, args, func(original assistantwire.ChannelAnchor, id string, reply channel.SendParams) error {
-		current := func() bool {
+	return channelpace.SendChannelReply(anchors, s.canonical(machine), session, ctx.Value(asideCallerKey{}) != nil, args,
+		func(m, sid, id string, orig assistantwire.ChannelAnchor) bool {
 			s.chans.mu.Lock()
 			defer s.chans.mu.Unlock()
-			anchor, ok := s.chans.st.ChannelAnchor.Resolve(machine, session, id)
-			return s.chans.stLoaded && ok && anchor == original
-		}
-		return s.channelSendFrom(ctx, original.Contribution, reply, "", proto.ToneCardRef{}, current)
-	})
+			a, ok := s.chans.st.ChannelAnchor.Resolve(m, sid, id)
+			return s.chans.stLoaded && ok && a == orig
+		},
+		func(c string, reply channel.SendParams, cur func() bool) error {
+			return s.channelSendFrom(ctx, c, reply, "", proto.ToneCardRef{}, cur)
+		},
+		func(c, replyTo string) {
+			s.chans.mu.Lock()
+			s.chans.mem.NoteReplied(c, replyTo, s.chans.clock())
+			s.chans.mu.Unlock()
+		})
 }
 func (s *Service) InteractionAnnounced(_ context.Context, p InteractionAnnounced) {
 	c := &s.chans

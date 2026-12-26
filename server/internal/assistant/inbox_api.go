@@ -52,7 +52,6 @@ func (s *Service) inboxRoutes() {
 	s.inboxHandoffRoutes()
 	s.inboxHistoryRoutes()
 	s.inboxTaskLinkRoutes()
-	s.inboxtranslate().Routes()
 	s.inboxScopeRoutes()
 	s.inboxSourceRoutes()
 	inboxrun.NewHTTP(s.Store(), inboxrun.NewCardStore(s.CreateAutomationCard, s.AutomationCardOutcome)).Register(s)
@@ -105,7 +104,7 @@ func (s *Service) inboxRoutes() {
 		}
 		if ok && c.Source == "larkx" {
 			cutoff := time.Now().Add(-inboxKeepDone)
-			b.larkDuplicates(cutoff, b.listedDoneCut(cutoff, true), true).link(&c)
+			linkLarkDuplicate(b.larkDuplicates(cutoff, b.listedDoneCut(cutoff, true), true), &c)
 		}
 		b.mu.Unlock()
 		if !ok { // a done item of the history memory no longer holds (inbox_history.go)
@@ -304,18 +303,16 @@ func writeInboxFiltered(
 	if !ok {
 		return
 	}
+	r, collected := inboxview.StartList(r)
 	items, asOf := s.inboxListWhere(all, func(it *InboxItem) bool {
 		if (omitFolded && !it.keepWithoutFoldedNoise()) || (filtered && !filter.Matches(it.Source, it.SourceLabel)) {
 			return false
 		}
 		return !aiVisible || inboxVisibilityAllowedLocked(&s.inbox, it, visCfg, providerAllowed)
 	})
+	collected(len(items))
 	if lean {
-		for i := range items {
-			if l := leanListed(&items[i]); l != nil {
-				items[i] = *l
-			}
-		}
+		inboxview.ReplaceItems(items, leanListed)
 	}
 	if s.projectInboxItems(w, r, items) {
 		apierr.WriteJSON(w, inboxListResponse{AsOf: asOf, Items: items, Triage: s.inboxTriage(), AIVisible: aiVisible})
@@ -473,12 +470,12 @@ func (s *Service) inboxListWhere(all bool, keep func(*InboxItem) bool) ([]InboxI
 	duplicates := b.larkDuplicates(cutoff, cut, all)
 	out := make([]InboxItem, 0, len(b.items))
 	for _, it := range b.items {
-		if duplicates.hidden[it.ID] || !inboxShows(it, cutoff, cut, all) || keep != nil && !keep(it) {
+		if duplicates.Hidden(it.ID) || !inboxShows(it, cutoff, cut, all) || keep != nil && !keep(it) {
 			continue
 		}
 		it.arrived(now)
 		item := it.listed()
-		duplicates.link(&item)
+		linkLarkDuplicate(duplicates, &item)
 		out = append(out, item)
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -492,44 +489,17 @@ func (s *Service) setInboxDone(ctx context.Context, id string, done, dismiss boo
 		s.restoreInbox(ctx, []string{id}) // done past inboxForget: its row comes back to be reopened (inbox_history.go)
 	}
 	b := &s.inbox
-	b.mu.Lock()
-	it, ok := b.items[id]
-	if !ok {
-		b.mu.Unlock()
-		return InboxItem{}, errNoInboxItem
+	w, err := b.stageDone(id, done, dismiss, time.Now())
+	if err != nil {
+		return InboxItem{}, err
 	}
-	w := b.beginFiling(it, time.Now(), doneByOf(dismiss))
-	if done {
-		if it.open() {
-			b.file(it, w.now, w.why)
-			w.close = true
-		} else {
-			// Another filing may still be waiting on storage. Taking over its marker also takes over the closure;
-			// an item already durably filed keeps its handling as before.
-			if w.previousWrite != nil && w.previousWrite.close {
-				// This is another attempt while the earlier filing is uncommitted, with its own chain entry.
-				b.file(it, w.now, w.why)
-				w.close = true
-			} else {
-				it.done(w.now, w.why)
-			}
-		}
-	} else {
-		it.DoneAt, it.DoneBy = nil, ""
-	}
-	b.settleFiling(w)
-	b.mu.Unlock()
-	failed := s.saveInboxFilings(ctx, []*inboxFiling{w})
-	if failed[id] {
+	if failed := s.saveInboxFilings(ctx, []*inboxFiling{w}); failed[id] {
 		return InboxItem{}, errInboxNotPersisted
 	}
 	if done {
 		settleInboxSpawnedTodos(ctx, s, id, inboxcontext.TriggerArchived)
 	}
-	b.mu.Lock()
-	out := it.listed()
-	b.mu.Unlock()
-	return out, nil
+	return b.snapshotListedOf(w.it), nil
 }
 
 // ---- what the hub asks of the inbox ----
@@ -539,6 +509,7 @@ func (s *Service) InboxItemJSON(ctx context.Context, id string) (json.RawMessage
 	if s.inboxReady(ctx) != nil {
 		return nil, false
 	}
+	s.syncInboxMainHandoff(ctx)
 	b := &s.inbox
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -639,7 +610,9 @@ func (s *Service) writeInboxSince(w http.ResponseWriter, r *http.Request, shape 
 	shape.owner, shape.lang = fullRole(r), inboxResponseLang(w, r).Or(i18n.Default)
 	shape.read = inboxview.StartRead(since == "0" && shape.all && !shape.lean && !shape.omitFolded && r.URL.Query().Get("first") == "50")
 	var hints inboxview.Hints
+	r, collected := inboxview.StartList(r)
 	raws, ids, asOf, ok := s.inboxListBytes(shape, true, &hints)
+	collected(len(raws))
 	if !inboxListMemoOn || !ok {
 		s.writeInboxList(w, r, shape.all, shape.omitFolded)
 		return

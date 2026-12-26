@@ -133,9 +133,9 @@ type ConditionalSwitch struct {
 }
 
 type switchAuthorization struct {
-	target                          models.ConversationExecution
-	listed, reset, fresh, autoFresh bool
-	offline                         *ConversationSwitchMachineFallback
+	target                                          models.ConversationExecution
+	listed, reset, fresh, autoFresh, followsDefault bool
+	offline                                         *ConversationSwitchMachineFallback
 }
 
 func (item ConversationSwitchItem) conditional(batch *ConversationSwitchBatch, source SwitchSnapshot, decl models.ExecDecl) ConditionalSwitch {
@@ -148,7 +148,7 @@ func (item ConversationSwitchItem) conditional(batch *ConversationSwitchBatch, s
 		before: item.Before, automaticReturn: batch.FirstTurn && batch.RestoreOf != "",
 		candidate: decl.NormalExecution(target),
 		authorization: switchAuthorization{target: target, listed: item.ListedPick, reset: item.ResetPick,
-			fresh: item.FreshSegment, autoFresh: batch.AutoFresh != nil, offline: batch.MachineFallback},
+			fresh: item.FreshSegment, autoFresh: batch.AutoFresh != nil, followsDefault: batch.AutoFresh != nil && batch.AutoFresh.FollowsDefault, offline: batch.MachineFallback},
 	}
 }
 
@@ -159,7 +159,7 @@ var errChanged = errors.New("the conversation changed independently; its newer s
 func (q ConditionalSwitch) Operation() OperationKey { return q.key }
 
 func offlineRow(ref assistantwire.SessionRef, e models.ConversationExecution) proto.Session {
-	return proto.Session{MachineID: ref.MachineID, SessionID: ref.SessionID, Assistant: true,
+	return proto.Session{MachineID: ref.MachineID, SessionID: ref.SessionID, Assistant: true, LogicalPlaceholder: true,
 		Launcher: e.Launcher, Model: e.Model, Effort: e.Effort, PermissionMode: e.PermissionMode}
 }
 
@@ -234,7 +234,7 @@ func (q ConditionalSwitch) Handoff() LogicalSwitchRequest {
 	}
 	return LogicalSwitchRequest{ExpectedPickRevision: revision, OperationID: q.key.id, ExpectedEpoch: q.key.epoch, MachineID: t.Machine,
 		Runtime: t.Runtime, Channel: t.Channel, Launcher: t.Launcher, Model: t.Model, Effort: t.Effort, PermissionMode: t.PermissionMode,
-		AllowOfflineSource: a.offline != nil, MachineFallback: a.offline, AutoFreshSegment: a.autoFresh}
+		AllowOfflineSource: a.offline != nil, MachineFallback: a.offline, AutoFreshSegment: a.autoFresh, FollowsDefault: a.followsDefault}
 }
 
 // Receipt is a projection of one operation, never its stored request or private handoff.
@@ -265,8 +265,8 @@ func (s SwitchSnapshot) canCancel(k OperationKey) bool {
 		s.epoch == k.epoch && r.id == k.id && s.segment == r.sourceSegment
 }
 
-func Started(id, phase string, epoch int64) *Receipt {
-	return &Receipt{id: id, phase: phase, epoch: epoch, level: models.SwitchHandoff}
+func Started(id, phase string, epoch int64) Receipt {
+	return Receipt{id: id, phase: phase, epoch: epoch, level: models.SwitchHandoff}
 }
 
 func (k OperationKey) CancelLost() Receipt {
@@ -276,31 +276,31 @@ func (k OperationKey) CancelLost() Receipt {
 // ReplayNewSegment compares only the original rotation intent. The store
 // scopes the operation to the public machine and conversation. The target
 // execution was selected by the manager and can change after activation.
-func (p LogicalSwitchRequest) ReplayNewSegment(old *db.ConversationSwitch) (*Receipt, error) {
+func (p LogicalSwitchRequest) ReplayNewSegment(old *db.ConversationSwitch) (Receipt, error) {
 	var saved LogicalSwitchRequest
 	if json.Unmarshal(old.Request, &saved) != nil || !saved.FreshSegment || !saved.Carry.Valid() {
-		return nil, db.ErrConversationEpoch
+		return Receipt{}, db.ErrConversationEpoch
 	}
 	intent := LogicalSwitchRequest{OperationID: saved.OperationID, ExpectedEpoch: saved.ExpectedEpoch, FreshSegment: true, Carry: saved.Carry}
 	if p != intent {
-		return nil, db.ErrConversationEpoch
+		return Receipt{}, db.ErrConversationEpoch
 	}
 	return Started(old.OperationID, old.Phase, 0), nil
 }
 
 // Replay compares the exact durable request. Older clients omit the manager-resolved profile.
 // As on the original API, a replay returns the operation phase without a new epoch.
-func (p LogicalSwitchRequest) Replay(old *db.ConversationSwitch) (*Receipt, error) {
+func (p LogicalSwitchRequest) Replay(old *db.ConversationSwitch) (Receipt, error) {
 	var saved LogicalSwitchRequest
 	if p.ConfigDir == "" && json.Unmarshal(old.Request, &saved) == nil {
 		p.ConfigDir = saved.ConfigDir
 	}
 	raw, err := json.Marshal(p)
 	if err != nil {
-		return nil, err
+		return Receipt{}, err
 	}
 	if !bytes.Equal(raw, old.Request) {
-		return nil, db.ErrConversationEpoch
+		return Receipt{}, db.ErrConversationEpoch
 	}
 	return Started(old.OperationID, old.Phase, 0), nil
 }

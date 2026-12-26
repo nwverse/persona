@@ -11,7 +11,7 @@ import persona.core.contracts.Session
  * does carry (the model, the effort, `model_pick`) is the summary's.
  */
 fun Session.keepingDetails(old: Session?): Session {
-    if (waiting == null || old == null || old.key != key) return this
+    if (waiting == null || old == null || old.unlisted || old.key != key) return this
     return copy(
         launcher = launcher ?: old.launcher,
         requestedModel = requestedModel ?: old.requestedModel,
@@ -45,5 +45,8 @@ fun Session.keepingDetails(old: Session?): Session {
         startErrorCode = startErrorCode ?: old.startErrorCode.takeIf { startError == old.startError },
         startErrorArgs = if (startErrorCode != null) startErrorArgs else old.startErrorArgs.takeIf { startError == old.startError },
         undelivered = undelivered ?: old.undelivered,
+        tags = tags ?: old.tags,
+        channels = channels.ifEmpty { old.channels },
+        guest = guest || old.guest,
     )
 }

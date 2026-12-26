@@ -24,11 +24,14 @@ type MemoryStore struct {
 
 	workouts     map[string]WorkoutReceipt
 	workoutOrder []string
+
+	selectedDevice string
 }
 
 var (
-	_ TellStore    = (*MemoryStore)(nil)
-	_ WorkoutStore = (*MemoryStore)(nil)
+	_ TellStore            = (*MemoryStore)(nil)
+	_ WorkoutStore         = (*MemoryStore)(nil)
+	_ DeviceSelectionStore = (*MemoryStore)(nil)
 )
 
 // NewMemoryStore returns an empty reference store.
@@ -47,6 +50,32 @@ func contextErr(ctx context.Context) error {
 	return ctx.Err()
 }
 
+// LoadSelectedDevice returns the process-local durable-in-spirit binding used
+// by tests and standalone wiring.
+func (s *MemoryStore) LoadSelectedDevice(ctx context.Context) (string, error) {
+	if err := contextErr(ctx); err != nil {
+		return "", err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.selectedDevice, nil
+}
+
+// SaveSelectedDevice persists the explicit binding in this memory store.
+func (s *MemoryStore) SaveSelectedDevice(ctx context.Context, deviceID string) error {
+	if err := contextErr(ctx); err != nil {
+		return err
+	}
+	deviceID = strings.TrimSpace(deviceID)
+	if deviceID != "" && !validRoutingValue(deviceID, 128) {
+		return ErrInvalidQuery
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.selectedDevice = deviceID
+	return nil
+}
+
 // CreateTell persists a new received entry or returns the existing entry for
 // the same installation and client ID.
 func (s *MemoryStore) CreateTell(ctx context.Context, tell Tell) (Tell, bool, error) {
@@ -57,7 +86,11 @@ func (s *MemoryStore) CreateTell(ctx context.Context, tell Tell) (Tell, bool, er
 	defer s.mu.Unlock()
 	key := tellIdempotencyKey(tell.InstallationID, tell.ClientID)
 	if id, ok := s.byClient[key]; ok {
-		return s.tells[id], false, nil
+		existing := s.tells[id]
+		if existing.Text != tell.Text || existing.Source != tell.Source {
+			return Tell{}, false, ErrConflict
+		}
+		return existing, false, nil
 	}
 	if _, exists := s.tells[tell.ID]; exists {
 		return Tell{}, false, ErrConflict
@@ -76,6 +109,21 @@ func (s *MemoryStore) GetTell(ctx context.Context, id string) (Tell, bool, error
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	tell, ok := s.tells[id]
+	return tell, ok, nil
+}
+
+// GetTellByClient returns the operation behind a stable client id inside one installation.
+func (s *MemoryStore) GetTellByClient(ctx context.Context, installationID, clientID string) (Tell, bool, error) {
+	if err := contextErr(ctx); err != nil {
+		return Tell{}, false, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	id, ok := s.byClient[tellIdempotencyKey(installationID, clientID)]
+	if !ok {
+		return Tell{}, false, nil
+	}
 	tell, ok := s.tells[id]
 	return tell, ok, nil
 }
@@ -115,6 +163,8 @@ func (s *MemoryStore) TellCounts(ctx context.Context) (TellCounts, error) {
 			counts.Delivered++
 		case TellExecuted:
 			counts.Executed++
+		case TellFailed:
+			counts.Failed++
 		}
 	}
 	return counts, nil
@@ -189,10 +239,37 @@ func (s *MemoryStore) RecordTellAttempt(ctx context.Context, id, failure string,
 	}
 	if tell.State == TellReceived {
 		tell.Attempts++
+		tell.LastAttemptAt = at
 		tell.LastFailure = failure
 		s.tells[id] = tell
 	}
 	return tell, nil
+}
+
+// MarkTellFailed terminally preserves an exhausted or expired received tell.
+// Repeating the terminal transition is idempotent; delivered and executed rows
+// never move backwards.
+func (s *MemoryStore) MarkTellFailed(ctx context.Context, id, reason string, _ time.Time) (Tell, error) {
+	if err := contextErr(ctx); err != nil {
+		return Tell{}, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tell, ok := s.tells[id]
+	if !ok {
+		return Tell{}, ErrNotFound
+	}
+	switch tell.State {
+	case TellFailed:
+		return tell, nil
+	case TellReceived:
+		tell.State = TellFailed
+		tell.LastFailure = reason
+		s.tells[id] = tell
+		return tell, nil
+	default:
+		return Tell{}, ErrInvalidTransition
+	}
 }
 
 // GetWorkoutReceipt returns one deterministic receipt.

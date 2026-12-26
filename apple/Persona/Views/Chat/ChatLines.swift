@@ -52,7 +52,26 @@ struct ChatLines {
                 guard stripped != text else { return lines }
                 var out = lines
                 if stripped.isEmpty, item.fullSize == nil {
-                    out.remove(at: index)
+                    let removed = out.remove(at: index)
+                    for i in out.indices where out[i].pageOwnerID == item.id {
+                        out[i].pageOwnerID = nil
+                    }
+                    #if os(iOS)
+                    if let receipt = removed.questionRead {
+                        let remaining = out.indices.filter { out[$0].questionRead == receipt && out[$0].questionReadPart != nil }
+                        if remaining.isEmpty {
+                            for i in out.indices where out[i].questionRead == receipt {
+                                out[i].questionRead = nil
+                                out[i].questionReadSpan = nil
+                            }
+                        } else {
+                            let span: ChatQuestionReadSpan? = remaining.count > 1
+                                ? ChatQuestionReadSpan(firstID: out[remaining[0]].id, lastID: out[remaining[remaining.count - 1]].id)
+                                : nil
+                            for i in remaining { out[i].questionReadSpan = span }
+                        }
+                    }
+                    #endif
                 } else {
                     var shown = item
                     shown.text = stripped
@@ -467,7 +486,8 @@ struct ChatLines {
                 if let summary = prose(candidate), summary != source?.name { return summary }
             }
         }
-        return prose(Supervision.backgroundReply(items)?.text)
+        let reply = Supervision.backgroundReply(items).map { $0.companionAnswerText(in: items) ?? $0 }
+        return prose(reply?.answerSummaryText)
     }
 
     /// Where a line starts an input: its transcript entry, and the input itself when the line is its text. A message's
@@ -613,8 +633,25 @@ struct ChatLines {
                     let needsAttention = latestReplyNeedsAttention && k == segments.count - 1
                         && blockIndex == blocks.count - 1 && following == nil
                     let holdsNarration = minimalReplies && live && !needsAttention
-                    let last = live && (streaming || holdsNarration) ? nil
-                        : seg.rows.lastIndex { if case .assistant = $0 { true } else { false } }
+                    let lastAnswer = live && (streaming || holdsNarration) ? nil : seg.rows.lastIndex(where: \.isAnswer)
+                    // Prefer the text row immediately preceding any trailing pages as `last` (so words+page keeps words
+                    // as `tail`, while a page-only answer leaves `last == nil` and uses `finalAnswerRows`, #41874).
+                    let last: Int?
+                    if let answerIndex = lastAnswer {
+                        if case .assistant = seg.rows[answerIndex] {
+                            last = answerIndex
+                        } else {
+                            var cursor = answerIndex
+                            while cursor > 0, case .page = seg.rows[cursor - 1] { cursor -= 1 }
+                            if cursor > 0, case .assistant = seg.rows[cursor - 1] {
+                                last = cursor - 1
+                            } else {
+                                last = nil
+                            }
+                        }
+                    } else {
+                        last = nil
+                    }
                     var tail = last
                     // An interrupted minimal reply keeps its narration in the trace too.
                     if let index = last, (minimalReplies && !needsAttention) || isOpen("w-" + anchor, live: live) {
@@ -625,19 +662,46 @@ struct ChatLines {
                             tail = nil
                         }
                     }
+                    // The contiguous answer rows at the end of the segment (final text + trailing pages, or trailing
+                    // page-only answer). Earlier pages before tool work stay outside this range.
+                    let finalAnswerRows: ClosedRange<Int>?
+                    if let answerIndex = lastAnswer {
+                        if let tail {
+                            var start = tail
+                            if case .assistant(let tailItem) = seg.rows[tail] {
+                                while start > 0, case .page(let p) = seg.rows[start - 1],
+                                      p.role == tailItem.role, p.seq == tailItem.seq {
+                                    start -= 1
+                                }
+                            }
+                            finalAnswerRows = start...answerIndex
+                        } else if last == nil {
+                            var start = answerIndex
+                            while start > 0, case .page = seg.rows[start - 1] { start -= 1 }
+                            finalAnswerRows = start...answerIndex
+                        } else {
+                            finalAnswerRows = nil
+                        }
+                    } else {
+                        finalAnswerRows = nil
+                    }
                     // Only an idle compaction with no later work belongs after the answer. A running turn's
                     // latest narration is not its final answer, and tools can follow it before compaction.
-                    let idleCompaction = !live && last.map { index in
+                    let idleCompaction = !live && lastAnswer.map { index in
                         seg.rows.dropFirst(index + 1).allSatisfy { row in
                             if case .notice(let item) = row { return item.compact != nil }
                             return false
                         }
                     } == true
                     let after = Set(seg.rows.indices.filter { n in
-                        guard idleCompaction, let l = last, n > l, case .notice(let i) = seg.rows[n] else { return false }
+                        guard idleCompaction, let l = lastAnswer, n > l, case .notice(let i) = seg.rows[n] else { return false }
                         return i.compact != nil
                     })
                     let work = seg.rows.enumerated().filter { $0.offset != tail && !after.contains($0.offset) }.map(\.element)
+                    // An HTML page a reply shows is part of the answer, never folded into the work (super rule 2): one shown
+                    // on the way stands before the last words, one of the last words after them, as on Android.
+                    let pages = seg.rows.indices.filter { if case .page = seg.rows[$0] { true } else { false } }
+                    let words = last ?? seg.rows.endIndex
                     let allItems = Self.workItems(work)
                     let activity = activityLines(allItems)
                     let items = activity.work
@@ -655,8 +719,9 @@ struct ChatLines {
                         let line = ChatLine.work(id: "w-" + anchor, items: items, live: live,
                                                  start: seg.user?.firstTS ?? (k == 0 ? wokeAt : nil) ?? seg.rows.first?.firstTS ?? t.startedAt,
                                                  end: Self.workEnd(ending) ?? seg.rows.last?.lastTS)
-                        if minimalReplies, !live, !needsAttention,
-                           let tail, APIErrorInfo.parse(seg.rows[tail].errorCandidate?.text) == nil {
+                        let hasFinalAnswer = tail != nil || (finalAnswerRows != nil && idleCompaction)
+                        if minimalReplies, !live, !needsAttention, hasFinalAnswer,
+                           APIErrorInfo.parse(tail.flatMap { seg.rows[$0].errorCandidate?.text }) == nil {
                             workBelowReply = line
                         } else {
                             out.insert(line, at: workIndex)
@@ -666,25 +731,61 @@ struct ChatLines {
                     // stays as items arrive so the row updates in place while the turn runs.
                     out += Self.viewed("vi-" + anchor, allItems)
                     out += Self.toolViews("tv-" + anchor, allItems)
-                    if let tail {
-                        out.append(.row(seg.rows[tail]))
+                    let tailItem = tail.flatMap { seg.rows[$0].answerItem }
+                    #if os(iOS)
+                    var answerLineIndices: [Int] = []
+                    #endif
+                    func appendPage(at rowIndex: Int) {
+                        var line = ChatLine.row(seg.rows[rowIndex])
+                        if let tailItem, case .page(let page) = seg.rows[rowIndex],
+                           page.role == tailItem.role, page.seq == tailItem.seq {
+                            line.pageOwnerID = tailItem.id
+                        }
+                        let outIndex = out.count
+                        out.append(line)
                         #if os(iOS)
-                        if idleCompaction, case .assistant(let answer) = seg.rows[tail],
-                           let input = seg.user?.userInput ?? photos.first,
-                           let receipt = ChatQuestionReadTarget(inputID: input.id, answeredAt: answer.ts) {
-                            out[inputLine].questionRead = receipt
-                            out[out.count - 1].questionRead = receipt
+                        if let finalAnswerRows, finalAnswerRows.contains(rowIndex) {
+                            answerLineIndices.append(outIndex)
                         }
                         #endif
-                        if includeTurnChanges, processLayout?.shows(.turnChanges) != false, !live, idleCompaction,
-                           seg.user != nil || seg.rows.first?.userInput != nil,
-                           !(k == segments.count - 1 && !t.trailing.isEmpty),
-                           case .assistant(let answer) = seg.rows[tail],
-                           APIErrorInfo.parse(answer.text) == nil,
-                           let changes = TurnChanges.of(items, cwd: turnChangesCwd) {
-                            let id = "tc-" + (seg.user?.id ?? seg.rows.first?.userInput?.id ?? answer.id)
-                            out.append(.turnChanges(id: id, changes: changes))
+                    }
+                    for rowIndex in pages where rowIndex < words { appendPage(at: rowIndex) }
+                    if let tail {
+                        let outIndex = out.count
+                        out.append(.row(seg.rows[tail]))
+                        #if os(iOS)
+                        if let finalAnswerRows, finalAnswerRows.contains(tail) {
+                            answerLineIndices.append(outIndex)
                         }
+                        #endif
+                    }
+                    for rowIndex in pages where rowIndex > words { appendPage(at: rowIndex) }
+                    #if os(iOS)
+                    if idleCompaction, let finalAnswerRows, !answerLineIndices.isEmpty,
+                       let input = seg.user?.userInput ?? photos.first {
+                        let answeredAt = seg.rows[finalAnswerRows].reversed().compactMap { $0.answerItem?.ts }.first
+                        if let receipt = ChatQuestionReadTarget(inputID: input.id, answeredAt: answeredAt) {
+                            out[inputLine].questionRead = receipt
+                            let span: ChatQuestionReadSpan? = answerLineIndices.count > 1
+                                ? ChatQuestionReadSpan(firstID: out[answerLineIndices[0]].id,
+                                                       lastID: out[answerLineIndices[answerLineIndices.count - 1]].id)
+                                : nil
+                            for outIndex in answerLineIndices {
+                                out[outIndex].questionRead = receipt
+                                out[outIndex].questionReadSpan = span
+                            }
+                        }
+                    }
+                    #endif
+                    if let finalAnswer = tail ?? (idleCompaction ? lastAnswer : nil),
+                       includeTurnChanges, processLayout?.shows(.turnChanges) != false, !live, idleCompaction,
+                       seg.user != nil || seg.rows.first?.userInput != nil,
+                       !(k == segments.count - 1 && !t.trailing.isEmpty),
+                       let answer = seg.rows[finalAnswer].answerItem,
+                       APIErrorInfo.parse(tail.flatMap { seg.rows[$0].errorCandidate?.text }) == nil,
+                       let changes = TurnChanges.of(items, cwd: turnChangesCwd) {
+                        let id = "tc-" + (seg.user?.id ?? seg.rows.first?.userInput?.id ?? answer.id)
+                        out.append(.turnChanges(id: id, changes: changes))
                     }
                     if let workBelowReply { out.append(workBelowReply) }
                     if processLayout != nil {
@@ -767,8 +868,18 @@ struct ChatLines {
         out.reserveCapacity(lines.count)
         #if os(iOS)
         var receiptInput: Int?
+        var clearedReceipts: Set<ChatQuestionReadTarget> = []
         #endif
-        for line in lines {
+        for original in lines {
+            #if os(iOS)
+            var line = original
+            if let receipt = line.questionRead, clearedReceipts.contains(receipt) {
+                line.questionRead = nil
+                line.questionReadSpan = nil
+            }
+            #else
+            let line = original
+            #endif
             guard case .row(let r) = line.content, let item = r.errorCandidate, let info = APIErrorInfo.parse(item.text) else {
                 #if os(iOS)
                 if line.questionRead != nil, line.questionReadPart == nil { receiptInput = out.count }
@@ -778,9 +889,11 @@ struct ChatLines {
             }
             #if os(iOS)
             // A model error replaces the answer. Its input is no longer an eligible jump target.
-            if let receipt = line.questionRead, let receiptInput, out.indices.contains(receiptInput),
-               out[receiptInput].questionRead == receipt {
-                out[receiptInput].questionRead = nil
+            if let receipt = line.questionRead {
+                clearedReceipts.insert(receipt)
+                if let receiptInput, out.indices.contains(receiptInput), out[receiptInput].questionRead == receipt {
+                    out[receiptInput].questionRead = nil
+                }
             }
             #endif
             if let last = out.lastIndex(where: { if case .apiError = $0.content { true } else { false } }),
@@ -1178,7 +1291,7 @@ struct ChatLines {
             }
             if !inStretch { stretch = c.id }
             inStretch = true
-            // A subagent's card is a line of its own (or in a grid), a plan's line has its bar under it.
+            // Keep subagent cards and tappable plan rows out of grouped tool runs.
             if foldsIntoRun(c), !SubagentCard.isAgent(c), c.id != planCallID,
                !(collaborationRoles && CollaborationCall.handle(c) != nil),
                ToolPresentation.baseName(c.name) != "TodoWrite" {
@@ -1260,9 +1373,10 @@ struct ChatLines {
         return (work, collaboration, workOffset)
     }
 
-    /// ChatStore leaves the hub's localized English interruption in the exchange's ordered rows.
+    /// ChatStore leaves the hub's localized English interruption in the exchange's ordered rows; the CJK notices
+    /// arrive as trailing rows. Both forms are the transcript's interrupt notice (`isTurnInterrupt`).
     private static func isEnglishInterrupt(_ row: ChatRow) -> Bool {
-        if case .notice(let item) = row { return item.task == nil && item.text == "Interrupted" } // i18n-ignore: transcript marker
+        if case .notice(let item) = row { return item.modelRefusal == nil && isTurnInterrupt(item) }
         return false
     }
 
@@ -1894,7 +2008,7 @@ enum ChatStackRow: Identifiable {
                 return true
             case .row(.user(let item)):
                 return !line.hidesPrompt && !(item.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            case .row(.recap):
+            case .row(.recap), .row(.page):
                 return true
             case .row(.image(let item)):
                 return item.image != nil

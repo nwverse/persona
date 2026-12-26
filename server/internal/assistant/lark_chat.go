@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/channelpace"
 	"github.com/nwverse/persona/server/internal/assistant/devicelist"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistant/models"
@@ -308,6 +309,11 @@ func (h larkHost) SessionModelCatalog(ctx context.Context, q assistantwire.ChatM
 }
 
 func (h larkHost) SwitchSessionModel(ctx context.Context, q assistantwire.ChatModelSwitchReq) (assistantwire.ChatModelSwitchResult, error) {
+	// The chat journal and launcher inventory use the live computer. The
+	// switch resolves the registered root separately for its durable operation.
+	if d := h.s.logicalHistory().PhysicalDevices(); d != nil {
+		q.Target.MachineID = d.Canonical(q.Target.MachineID)
+	}
 	return h.s.convswitch().ChatSwitch(ctx, q)
 }
 
@@ -337,6 +343,9 @@ func (h larkHost) AskSensitive(ctx context.Context, ix proto.Interaction) bool {
 
 func (h larkHost) AskDirect(ctx context.Context, ix proto.Interaction) bool {
 	return h.s.nonMainAssistantPermission(ctx, ix)
+}
+func (h larkHost) AskPersonaStarted(ctx context.Context, ix proto.Interaction) bool {
+	return channelpace.PersonaStarted(ctx, handlerHost{h.s}, ix)
 }
 
 func (h larkHost) AskState(id string) (ended, pending bool) { return h.s.ixState(id) }

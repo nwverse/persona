@@ -224,11 +224,12 @@ func sameAgyIdleThresholds(n *Node) {
 	})
 }
 
-// agyIdleReadyNow is agyIdleReady with the thresholds the node holds row's session to.
+// agyIdleReadyNow is IdleCompactor.Ready with the thresholds the node holds row's session to.
 func agyIdleReadyNow(n *Node, h *runtimeConn, row proto.Session, now time.Time) (time.Duration, bool) {
-	limits := n.agyIdleLimits(n.agyIdleCompactionPolicy(), row.SessionID, false)
-	match := n.agyIdleReady(h, row, limits, now, true)
-	return match.idleFor, match.threshold != 0
+	host := agyIdleHost{n}
+	limits := n.agyIdle.Limits(host, n.agyIdleCompactionPolicy(), row.SessionID, false)
+	match := n.agyIdle.Ready(host, idleCompactHostOf(h), row, limits, now, true)
+	return match.IdleFor(), match.Threshold() != 0
 }
 
 func pushAgyRow(t *testing.T, n *Node, host *fakeRuntime, rows ...proto.Session) {
@@ -247,9 +248,7 @@ func pushAgyRow(t *testing.T, n *Node, host *fakeRuntime, rows ...proto.Session)
 
 func setAgyIdleClock(n *Node, start time.Time) *testAgyClock {
 	c := &testAgyClock{now: start}
-	n.agyIdleMu.Lock()
-	n.agyIdleClock = c.get
-	n.agyIdleMu.Unlock()
+	n.agyIdle.SetClock(c.get)
 	return c
 }
 
@@ -388,6 +387,9 @@ func agyScaleID(i int) string { return fmt.Sprintf("%08x-0000-4000-8000-%012x", 
 
 func setupFakeAgyWarm(t *testing.T, extraEnv map[string]string) *fakeAgyWarmFixture {
 	t.Helper()
+	prevKeychain := agyWarmKeychain
+	agyWarmKeychain = func(context.Context) string { return "keychain:none" }
+	t.Cleanup(func() { agyWarmKeychain = prevKeychain })
 	sh := loginShellProgram()
 	if sh == "" {
 		t.Skip("no supported login shell")
@@ -442,15 +444,9 @@ func setupFakeAgyWarm(t *testing.T, extraEnv map[string]string) *fakeAgyWarmFixt
 		probeCache.Unlock()
 	})
 	realAgy := filepath.Join(home, ".gemini", "antigravity-cli")
-	if err := os.MkdirAll(realAgy, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(realAgy, "antigravity-oauth-token"), []byte("tok-v1"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(realAgy, "settings.json"), []byte(`{"modelProvider":"oauth"}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	mkdir(t, realAgy)
+	writeFile(t, filepath.Join(realAgy, "antigravity-oauth-token"), "tok-v1")
+	writeFile(t, filepath.Join(realAgy, "settings.json"), `{"modelProvider":"oauth"}`)
 	n := &Node{home: home, dir: filepath.Join(home, ".persona"), logger: log.New(io.Discard, "", 0)}
 	t.Cleanup(n.closeAgyModelRunPool)
 	return &fakeAgyWarmFixture{

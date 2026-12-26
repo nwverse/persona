@@ -6,7 +6,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/nwverse/persona/server/internal/assistant/channelpace"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -36,7 +35,7 @@ func TestDeclarativeMentionChannelPurposeSendToolsAndOverrides(t *testing.T) {
 		ChatKind:      channel.ChatKindTopic,
 		TopicID:       "t200",
 		Text:          "check build status",
-		ModelOverride: &channel.ModelOverride{Launcher: "claude", Model: "claude-sonnet-4", Effort: "high"},
+		ModelOverride: &channelModelOverride{Launcher: "claude", Model: "claude-sonnet-4", Effort: "high"},
 	}
 	binding, resolvedView, err := s.threadBindingForTest(context.Background(), "chatmention", firstMsg)
 	if err != nil {
@@ -119,26 +118,6 @@ func TestDeclarativeMentionChannelPurposeSendToolsAndOverrides(t *testing.T) {
 	}
 }
 
-func TestReceiveMessageValidatesPurposeAndTargetOverride(t *testing.T) {
-	good := `{"id":"m1","owner":true,"text":"hi","purpose":"lark.agent","model_override":{"model":" opus ","effort":" high "},"target_override":{"kind":"main"}}`
-	m, err := channelpace.ReceiveMessage(json.RawMessage(good))
-	if err != nil {
-		t.Fatalf("valid payload rejected: %v", err)
-	}
-	if m.Purpose != "lark.agent" || m.ModelOverride == nil || m.ModelOverride.Model != "opus" || m.ModelOverride.Effort != "high" || m.TargetOverride == nil || m.TargetOverride.Kind != channel.TargetMain {
-		t.Fatalf("unexpected normalized message: %#v", m)
-	}
-	for _, raw := range []string{
-		`{"id":"m2","owner":true,"text":"hi","purpose":"invalid.purpose"}`,
-		`{"id":"m3","owner":true,"text":"hi","target_override":{"kind":"agent"}}`,
-		`{"id":"m4","owner":true,"text":"hi","target_override":{"kind":"conversation"}}`,
-	} {
-		if _, err := channelpace.ReceiveMessage(json.RawMessage(raw)); err == nil {
-			t.Errorf("expected error for %s", raw)
-		}
-	}
-}
-
 func TestModelOverrideForwardedOnExistingSessionSend(t *testing.T) {
 	s, f, _ := channelServiceForKind(t, channel.KindMention)
 	f.sessions["server"] = []proto.Session{{MachineID: "server", SessionID: "existing-1", Assistant: true}}
@@ -159,7 +138,7 @@ func TestModelOverrideForwardedOnExistingSessionSend(t *testing.T) {
 		Owner:          &owner,
 		Text:           "continue with opus",
 		TargetOverride: &channel.Target{Kind: channel.TargetConversation, MachineID: "server", SessionID: "existing-1"},
-		ModelOverride:  &channel.ModelOverride{Launcher: "claude", Model: "claude-opus-4", Effort: "xhigh"},
+		ModelOverride:  &channelModelOverride{Launcher: "claude", Model: "claude-opus-4", Effort: "xhigh"},
 	})
 	if err != nil {
 		t.Fatalf("prepareChannelTurn existing: %v", err)

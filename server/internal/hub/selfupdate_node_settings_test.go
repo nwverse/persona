@@ -26,8 +26,7 @@ import (
 
 func nodePolicyRequest(t *testing.T, u *updater, method, body string) *httptest.ResponseRecorder {
 	t.Helper()
-	mux := http.NewServeMux()
-	u.routes(mux)
+	mux := updateTestMux(u)
 	path := "/api/v1/hub/update"
 	if method == http.MethodPut {
 		path += "/settings"
@@ -74,7 +73,7 @@ func TestNodePolicySettingsPersistenceAndFallback(t *testing.T) {
 		if _, err := st.Setting(context.Background(), updateSettingsKey, &saved); err != nil {
 			t.Fatal(err)
 		}
-		if saved.AutoUpdateNodes == nil || *saved.AutoUpdateNodes != enabled || saved.auto() != original.auto() ||
+		if saved.AutoUpdateNodes == nil || *saved.AutoUpdateNodes != enabled || saved.AutoEnabled() != original.AutoEnabled() ||
 			!reflect.DeepEqual(saved.History, original.History) || !reflect.DeepEqual(saved.Bad, original.Bad) {
 			t.Fatalf("persisted state changed unrelated settings: %+v", saved)
 		}

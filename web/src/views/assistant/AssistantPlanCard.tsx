@@ -850,13 +850,7 @@ function PlanTaskRow({ n, planId, taskIndex, conversation, open, task, permissio
       } else if (recData) {
         if (recData.auto_machine_id) {
           const autoRec = recData.recommendations.find((r) => r.machine_id === recData.auto_machine_id);
-          const detail = recData.auto_reason.trim() || formatRecommendationSummary(autoRec);
-          if (recData.hub_fallback) {
-            placementTone = "warn";
-            placementNote = detail || t("assistant-tasks.plan_machine_hub_fallback", { name: autoName });
-          } else {
-            placementNote = detail;
-          }
+          placementNote = recData.auto_reason.trim() || formatRecommendationSummary(autoRec);
         } else {
           placementTone = "warn";
           placementNote = t("assistant-tasks.plan_machine_no_match");
@@ -898,7 +892,7 @@ function PlanTaskRow({ n, planId, taskIndex, conversation, open, task, permissio
           </span>
         ))}
         <span data-plan-task-permission className={cx("inline-flex h-6 items-center rounded-full px-2 text-label", permission?.reason ? "bg-orange-tint text-orange" : task.readonly ? "bg-accent-tint text-accent" : "bg-field text-ink-2")}>
-          {task.readonly ? t("assistant-tasks.readonly") : permission?.source === "native" ? t("assistant-tasks.plan_permission_native") : permissionMode ? agentApprovalModeTitle(permissionMode) : t("assistant-tasks.perm_default")}
+          {task.readonly ? t("assistant-tasks.readonly") : permission?.source === "native" ? t("assistant-tasks.plan_permission_native") : permissionMode ? agentApprovalModeTitle(permissionMode) : t("assistant-tasks.perm_inherited")}
         </span>
         {ultra && <UltracodeChip on={ultra.on} blocked={ultra.blocked} usesDefault={ultra.usesDefault} disabled={busy} onChange={onUltra} />}
       </div>

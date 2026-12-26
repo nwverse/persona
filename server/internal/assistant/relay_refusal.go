@@ -2,13 +2,16 @@ package assistant
 
 import (
 	"context"
+	"github.com/nwverse/persona/server/internal/assistant/safetyrefusal"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/keptwatch"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	"github.com/nwverse/persona/server/internal/assistant/undeliveredbg"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -46,6 +49,10 @@ func sendNotTaken(err error) bool {
 }
 
 var relayErrCode = supervisequeue.ErrorCode
+
+func viewActionRetryable(lang i18n.Lang, err error) (bool, string) {
+	return undeliveredbg.ViewActionRetryable(lang, err, ErrNoDevice, relayErrCode, logicalSwitchingReason, CodeMachineOffline, time.Now().UTC())
+}
 
 // roleChangeBusy is the node's specific refusal to replace a still-working process after its task-follow-up role
 // changed. Other busy codes (compaction, an adapter, a hand-over) keep their ordinary retry behavior.
@@ -244,6 +251,55 @@ func (s *Service) reportSupervisionUnconfirmed(ctx context.Context, machine, to 
 	}
 	s.publish(ctx)
 }
+
+// refusalCloses reports whether automatic messages wait outside conversation id on machine (safetyrefusal).
+func (s *Service) refusalCloses(ctx context.Context, machine, id string) bool {
+	return !s.relays.refusals.Resumed(id) && s.refused(ctx, machine, id)
+}
+func (s *Service) refusalClosesRow(machine string, c proto.Session) bool {
+	return !s.relays.refusals.Resumed(c.SessionID) && s.refusedRow(machine, c)
+}
+func (s *Service) refused(ctx context.Context, machine, id string) bool {
+	c, ok := s.nodeSession(machine, id) // what the node said last; the hub's copy of the row may be older
+	if s.devs == nil {
+		c, ok = s.session(ctx, machine, id)
+	}
+	return ok && s.refusedRow(machine, c)
+}
+func (s *Service) refusedRow(machine string, c proto.Session) bool {
+	c.TurnErrorCode = sessionTurnErrorCode(c)
+	return safetyrefusal.Refused(c) && (c.Assistant || s.listedAssistant(machine, c.SessionID))
+}
+
+// refusalStops is refusalCloses for a message that wants in now: the owner is told once that messages wait there.
+func (s *Service) refusalStops(ctx context.Context, machine, id string) bool {
+	closed := s.refusalCloses(ctx, machine, id)
+	if closed {
+		s.tellRefusal(machine, id)
+	}
+	return closed
+}
+func (s *Service) tellRefusal(machine, id string) {
+	b := &s.relays
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	loaded := s.relayLocked(context.Background())
+	next, newly := safetyrefusal.MarkTold(b.st.SetupNotified, id)
+	if !loaded || !newly {
+		return
+	}
+	b.st.SetupNotified = next
+	s.saveRelayBestEffortLocked()
+	go func() {
+		s.reportRelaySetupHeld(s.runCtx(), machine, id, safetyrefusal.NoticeCode, nil)
+		s.publish(s.runCtx())
+	}()
+}
+
+// fromPerson reports whether msg carries what a person said or decided, so the closed gate (safetyrefusal) lets it through.
+func (msg relayMsg) fromPerson() bool {
+	return msg.Quote != nil || msg.Tool == askAnswerTool && safetyrefusal.FromPerson(msg.ApprovalResultMarker, msg.Text)
+}
 func relayRefusedBody(tool, code string) string {
 	return supervisequeue.RefusedBodyKey(tool, superviseTool, code, supervisionRefusalCode(code))
 }
@@ -306,6 +362,12 @@ func (s *Service) quietNoticeRefused(ctx context.Context, msg relayMsg) {
 	}
 }
 
+// unroutedCard: p is a pending card no supervisor route holds that a refused notice may stand for. An internal question
+// the owner was never told of is not one: it waits in the app without ringing, and must not hide the card that is.
+func unroutedCard(p *pending) bool {
+	return p != nil && !p.claimed && p.route == nil && !p.ix.Delegating && (p.told || !cardpolicy.InternalQuestion(p.ix))
+}
+
 // pendingUnroutedIx returns a still-pending card that is neither claimed nor held by a supervisor route.
 func (s *Service) pendingUnroutedIx(id string) (proto.Interaction, bool) {
 	if id == "" {
@@ -314,7 +376,7 @@ func (s *Service) pendingUnroutedIx(id string) (proto.Interaction, bool) {
 	s.fleet.mu.Lock()
 	defer s.fleet.mu.Unlock()
 	p := s.fleet.interactions[id]
-	if p == nil || p.claimed || p.route != nil || p.ix.Delegating {
+	if !unroutedCard(p) {
 		return proto.Interaction{}, false
 	}
 	return p.ix, true
@@ -337,7 +399,7 @@ func (s *Service) newestUnroutedTaskCard(t Todo) (proto.Interaction, bool) {
 	s.fleet.mu.Lock()
 	defer s.fleet.mu.Unlock()
 	for _, p := range s.fleet.interactions {
-		if p == nil || p.claimed || p.route != nil || p.ix.Delegating {
+		if !unroutedCard(p) {
 			continue
 		}
 		if !want[p.ix.MachineID][p.ix.SessionID] {

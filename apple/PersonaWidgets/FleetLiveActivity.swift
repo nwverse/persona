@@ -307,7 +307,7 @@ struct FleetActionRow: View {
     var item: FleetState.Item
 
     var body: some View {
-        if let id = item.interaction {
+        if let id = item.interaction, !id.isEmpty {
             HStack(spacing: 10) {
                 switch item.kind {
                 // Deny / View: the system's neutral fill with primary words (white on gray was 1.6:1 on a light lock

@@ -307,9 +307,11 @@ type SnapshotAsked struct {
 	// AskerMachine/Asker are the asking conversation (not shown); Mine: the snapshot is that conversation's, the one that
 	// judges whether the question was answered or overtaken (#18759). UserSince: the owner wrote in the asking
 	// conversation after it was asked; Irreversible: asked as a decision that cannot be undone, so closing it takes the
-	// owner's confirmation.
+	// owner's confirmation. NeedsRecheck: the lifecycle sweep marked it for revalidation; Outward: an outward
+	// verification question the asker may retire directly with evidence after 24h.
 	AskerMachine, Asker           string
 	Mine, UserSince, Irreversible bool
+	NeedsRecheck, Outward         bool
 }
 
 // SnapshotRoutine is a daily scheduled task (morning brief, evening brief…): its rule, and how its last run went (LastAt zero: it never
@@ -438,6 +440,9 @@ type Snapshot struct {
 	Language           string
 	CollaborationRoles bool
 	Roles              []SnapshotRole
+	// BriefingHints is the compact direct-profile view of roles with a non-default briefing style: one short line
+	// only, so autonomous/direct conversations see brief: outcome/guided without the full role catalog.
+	BriefingHints      []BriefingHint
 	DefaultRole        string // effective role for dispatch without a tier
 	SourceSyncHeading  string
 	SourceSync         []string
@@ -494,8 +499,9 @@ type Snapshot struct {
 	// node would report as "no longer there" (an empty window is the same, no line).
 	NotifiedUnavailable bool
 	// Asked: the assistant's ask_user questions nobody answered in time, now to-dos waiting for the user's call (#1617),
-	// oldest first.
-	Asked []SnapshotAsked
+	// oldest first; AskedTotal is all of them when the snapshot lists only a bounded selection.
+	Asked      []SnapshotAsked
+	AskedTotal int
 	// Unaccepted: deployed tasks the user has not passed yet (their "Please verify" ask, with a Lark card or without) (#2768), and
 	// supervised tasks' conclusions the user has not answered (#1226), oldest first; the morning briefing brings them up again.
 	Unaccepted      []SnapshotAccept
@@ -718,7 +724,11 @@ func FormerMorningRoutines() []string {
 	}
 }
 func FormerEveningRoutines() []string {
-	return []string{render("assistant/routine_evening_former1", nil), render("assistant/routine_evening_former2", nil)}
+	return []string{
+		render("assistant/routine_evening_former1", nil),
+		render("assistant/routine_evening_former2", nil),
+		compat.FormerEveningRoutine3(),
+	}
 }
 
 // RenderLostTasks tells an assistant conversation that a restart stopped its background tasks (assistant/lost_tasks).
@@ -1485,6 +1495,7 @@ func RenderTodoDirection(d DirectionNotes) string {
 // SegmentHandoff continues the same logical conversation on a new engine.
 type SegmentHandoff struct {
 	Previous          EngineHandoffTranscript
+	Older             []EngineHandoffTranscript
 	Language          string
 	FromLauncher      string
 	FromModel         string

@@ -3,6 +3,7 @@ package curate
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"sort"
@@ -18,6 +19,7 @@ import (
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/speaker"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/voice"
+	"github.com/nwverse/persona/sdk/go/wire"
 )
 
 // Speaker attribution (design 3.2), the intersection list (5.7) and the attribution checks (U8, K16), wired into
@@ -49,13 +51,26 @@ func (c *Curator) whoC() *whoCache {
 func (c *Curator) speakerOwner(ctx context.Context) speaker.Owner {
 	w := c.whoC()
 	w.mu.Lock()
-	defer w.mu.Unlock()
 	if !w.ownerAt.IsZero() && time.Since(w.ownerAt) < 5*time.Minute {
-		return w.owner
+		owner := w.owner
+		w.mu.Unlock()
+		return owner
 	}
-	o, _ := c.Src.Owner(ctx)
-	w.owner, w.ownerAt = speaker.OwnerOf(o, c.Config().OwnerAliases), time.Now()
-	return w.owner
+	w.mu.Unlock()
+
+	src := c.src(ctx)
+	if src == nil {
+		return speaker.OwnerOf(wire.KBOwner{}, c.Config().OwnerAliases)
+	}
+	o, err := src.Owner(ctx)
+	if err != nil {
+		return speaker.OwnerOf(wire.KBOwner{}, c.Config().OwnerAliases)
+	}
+	owner := speaker.OwnerOf(o, c.Config().OwnerAliases)
+	w.mu.Lock()
+	w.owner, w.ownerAt = owner, time.Now()
+	w.mu.Unlock()
+	return owner
 }
 
 // fullMembers: a unit with at most this many members has every member's whole entry read (aliases, accounts); a
@@ -66,44 +81,72 @@ const fullMembers = 400
 // members are a unit's members as resolution needs them.
 func (c *Curator) members(ctx context.Context, ids []string, full bool) []speaker.Person {
 	w := c.whoC()
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if !full && !w.listed {
-		w.names = map[string]string{}
-		if es, err := c.Src.List(ctx, "people"); err == nil {
-			for _, e := range es {
-				w.names[e.ID] = e.Name
+	src := c.src(ctx)
+	if !full {
+		w.mu.Lock()
+		needList := !w.listed
+		w.mu.Unlock()
+		if needList && src != nil {
+			if es, err := src.List(ctx, "people"); err == nil {
+				names := make(map[string]string, len(es))
+				for _, e := range es {
+					names[e.ID] = e.Name
+				}
+				w.mu.Lock()
+				w.names = names
+				w.listed = true
+				w.mu.Unlock()
+			} else if errors.Is(err, ErrDailyStage1ReadTimeout) || (ctx != nil && ctx.Err() != nil) {
+				return nil
 			}
 		}
-		w.listed = true
 	}
 	out := make([]speaker.Person, 0, len(ids))
 	for _, id := range ids {
+		w.mu.Lock()
 		if p, ok := w.details[id]; ok {
+			w.mu.Unlock()
 			out = append(out, p)
 			continue
 		}
 		if !full {
-			out = append(out, speaker.Person{ID: id, Name: w.names[id]})
+			name := w.names[id]
+			w.mu.Unlock()
+			out = append(out, speaker.Person{ID: id, Name: name})
 			continue
 		}
+		w.mu.Unlock()
+
 		p := speaker.Person{ID: id}
-		if d, err := c.Src.Get(ctx, "people", id); err == nil {
-			m := kbsrc.DecodeMeta(d)
-			p.Name, p.Aliases = m.Name, m.Aliases
-			var extra struct {
-				SourceID string   `json:"source_id"`
-				Handles  []string `json:"handles"`
-			}
-			_ = json.Unmarshal(d.Meta, &extra)
-			if extra.SourceID != "" {
-				p.Handles = append(p.Handles, strings.ToLower(extra.SourceID))
-			}
-			for _, h := range extra.Handles {
-				p.Handles = append(p.Handles, strings.ToLower(h))
-			}
+		if src == nil {
+			out = append(out, p)
+			continue
 		}
+		d, err := src.Get(ctx, "people", id)
+		if err != nil {
+			if errors.Is(err, ErrDailyStage1ReadTimeout) || (ctx != nil && ctx.Err() != nil) {
+				return out
+			}
+			// Never cache failed reads.
+			out = append(out, p)
+			continue
+		}
+		m := kbsrc.DecodeMeta(d)
+		p.Name, p.Aliases = m.Name, m.Aliases
+		var extra struct {
+			SourceID string   `json:"source_id"`
+			Handles  []string `json:"handles"`
+		}
+		_ = json.Unmarshal(d.Meta, &extra)
+		if extra.SourceID != "" {
+			p.Handles = append(p.Handles, strings.ToLower(extra.SourceID))
+		}
+		for _, h := range extra.Handles {
+			p.Handles = append(p.Handles, strings.ToLower(h))
+		}
+		w.mu.Lock()
 		w.details[id] = p
+		w.mu.Unlock()
 		out = append(out, p)
 	}
 	return out
@@ -139,6 +182,10 @@ func (c *Curator) attribute(ctx context.Context, u *Unit) {
 	r := speaker.Resolve(su, o)
 	u.Who, u.WhoWhy = r.Who, r.Why
 	u.SelfOff = speaker.SelfOff(su, o)
+	if u.Entity == "docs" && len(r.Authority) > 0 {
+		// An authored document's own lines are the user's direct statements.
+		u.WhoAuthority, u.WhoReportedBy = r.Authority, r.ReportedBy
+	}
 }
 
 // unitSource is a unit's connector: lark, mail, wechat, github, persona…; recordings and documents by kind.
@@ -169,8 +216,17 @@ func (c *Curator) observeContacts(ctx context.Context, day string, units []Unit)
 	cur := s.Cursors[contactsCursor]
 	if cur == "" && len(contacts) == 0 {
 		for d := addDays(day, -contactsWarmup); d < day; d = addDays(d, 1) {
+			if ctx != nil && ctx.Err() != nil {
+				return
+			}
+			if stage1TrackerErr(ctx) != nil {
+				return
+			}
 			us, err := c.unitsReadOnly(ctx, d)
 			if err != nil {
+				if errors.Is(err, ErrDailyStage1ReadTimeout) || (ctx != nil && ctx.Err() != nil) {
+					return
+				}
 				c.logf("contacts warm-up %s: %v", d, err)
 				continue
 			}
@@ -178,8 +234,28 @@ func (c *Curator) observeContacts(ctx context.Context, day string, units []Unit)
 		}
 		cur = addDays(day, -1)
 	}
+	c.observeContactsForDay(day, units, c.ownerNames(ctx))
+}
+
+// replayContacts restores the current day's contact and commitment side effects
+// from frozen admitted units. It deliberately skips the historical warm-up and
+// the owner lookup so a resumed pass issues no extra knowledge-base RPC.
+func (c *Curator) replayContacts(day string, units []Unit, owner []string) {
+	if c == nil || c.St == nil || c.St.S == nil {
+		return
+	}
+	c.observeContactsForDay(day, units, owner)
+}
+
+func (c *Curator) observeContactsForDay(day string, units []Unit, owner []string) {
+	s := c.St.S
+	contacts := c.St.MutateContacts()
+	if s.Cursors == nil {
+		s.Cursors = map[string]string{}
+	}
+	cur := s.Cursors[contactsCursor]
 	if day > cur {
-		people.Observe(contacts, day, c.contactUnits(units), c.ownerNames(ctx))
+		people.Observe(contacts, day, c.contactUnits(units), owner)
 		s.Cursors[contactsCursor] = day
 	}
 	people.Commitments(contacts, s.Entries, func(who string) string { return c.personName(speaker.PersonID(who)) })

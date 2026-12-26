@@ -47,7 +47,12 @@ func (r Registry) CheckStartup(policy db.CompatibilityPolicy, release HubPolicy,
 	if !ledger.Fresh() && target != startupTarget(live, from) {
 		return db.ErrMigrationPrerequisite
 	}
-	if target-live > 1 {
+	healthClaimed := policy.Track == db.ManagerMigrationTrack() && db.HealthAuthorityClaimedReceipts(ledger.Receipts(policy.Track))
+	if healthClaimed && live == db.HealthAuthorityDataGeneration && target == live {
+		policy = db.HealthAuthorityCompatibility(policy)
+		return checkWriteWindow(policy, live, ledger.ClassifyAt)
+	}
+	if target-live > 1 || healthClaimed {
 		_, err := r.ResolveMigrationRange(policy, from, ledger)
 		return err
 	}
@@ -68,6 +73,13 @@ func (r Registry) checkCandidateStartup(policy db.CompatibilityPolicy, from, tar
 	receipts := make([]db.MigrationReceipt, len(ledger.Receipts))
 	for i, receipt := range ledger.Receipts {
 		receipts[i] = db.MigrationReceipt{Track: policy.Track, Generation: receipt.Generation, UnitID: receipt.Unit}
+	}
+	if live == db.HealthAuthorityDataGeneration && target == live &&
+		policy.Track == db.ManagerMigrationTrack() && db.HealthAuthorityClaimedReceipts(receipts) {
+		// Only the owner-confirmed generation-3 terminal state bypasses an executable upgrade step. Later targets
+		// use the ordinary range resolver, including a one-hop generation-4 target, so its receipts and units bind.
+		policy = db.HealthAuthorityCompatibility(policy)
+		return checkWriteWindow(policy, live, ledger.ClassifyAt)
 	}
 	_, err := r.resolveMigrationRange(policy, from, live, ledger.Fresh, receipts, ledger.ClassifyAt)
 	return err
@@ -167,19 +179,26 @@ func (r Registry) resolveSteps(track db.MigrationTrack, receipts []db.MigrationR
 	}
 
 	live := int64(db.BaselineGeneration)
-	for i, receipt := range receipts {
-		// A legacy fresh installation replaces only the initial prefix.
-		if i == 0 && receipt.IsFreshInstallReceipt() {
+	if track == db.ManagerMigrationTrack() && db.HealthAuthorityClaimedReceipts(receipts) {
+		// The exact Health prefix consists of the optional generation-2 Manager cutover and the owner-confirmed
+		// generation-3 marker. Neither is a pending executable unit. Every other receipt history takes the ordinary
+		// validation loop below.
+		live = db.HealthAuthorityDataGeneration
+	} else {
+		for i, receipt := range receipts {
+			// A legacy fresh installation replaces only the initial prefix.
+			if i == 0 && receipt.IsFreshInstallReceipt() {
+				live = receipt.Generation
+				continue
+			}
+			if receipt.Generation != live+1 {
+				return nil, fmt.Errorf("%w: expected %s receipt for generation %d, got %d", db.ErrMigrationPrerequisite, track, live+1, receipt.Generation)
+			}
+			if byID[receipt.UnitID] != live {
+				return nil, fmt.Errorf("%w: invalid %s unit ID %q for generation %d", db.ErrMigrationPrerequisite, track, receipt.UnitID, receipt.Generation)
+			}
 			live = receipt.Generation
-			continue
 		}
-		if receipt.Generation != live+1 {
-			return nil, fmt.Errorf("%w: expected %s receipt for generation %d, got %d", db.ErrMigrationPrerequisite, track, live+1, receipt.Generation)
-		}
-		if byID[receipt.UnitID] != live {
-			return nil, fmt.Errorf("%w: invalid %s unit ID %q for generation %d", db.ErrMigrationPrerequisite, track, receipt.UnitID, receipt.Generation)
-		}
-		live = receipt.Generation
 	}
 
 	var steps []MigrationUnit
