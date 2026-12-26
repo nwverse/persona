@@ -520,7 +520,7 @@ func (d *DB) ReviewTodo(ctx context.Context, id, reason string, accepted bool, a
 			return err
 		}
 		if closed && notice != nil {
-			if err := insertFeed(ctx, tx, *notice); err != nil {
+			if err := insertFeedCausal(ctx, tx, notice); err != nil {
 				return err
 			}
 		}

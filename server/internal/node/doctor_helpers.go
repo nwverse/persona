@@ -8,54 +8,31 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// The node root keeps the historical unexported spelling of a few diagnostic
-// constants and pure helpers for its retained white-box tests and neighboring
-// files. The implementations live in machineops/doctor.
-
-const doctorDialTimeout = doctor.DoctorDialTimeout
+// The node root keeps the unexported helpers still referenced by baseline-pinned
+// or out-of-slice root tests and neighboring wiring. Implementations live in
+// machineops/doctor.
 
 func shorten(s string, n int) string { return doctor.Shorten(s, n) }
 
 func shellFirstWord(cmd string) string { return doctor.ShellFirstWord(cmd) }
 
-func checkNodeSocketIn(ctx context.Context, path string, lang i18n.Lang) DoctorCheck {
-	return doctor.CheckNodeSocketIn(ctx, path, lang)
-}
-
-func checkRuntimeSocketIn(ctx context.Context, path string, lang i18n.Lang) DoctorCheck {
-	return doctor.CheckRuntimeSocketIn(ctx, path, lang)
-}
-
-// checkGenerated is the white-box entry point retained for node tests.
 func checkGenerated(opts DoctorOptions) []DoctorCheck {
 	ensureDoctorPorts(&opts)
 	return doctor.CheckGenerated(opts)
 }
 
-// checkCommandPaths is the legacy default-language entry point.
-func checkCommandPaths(dir string) DoctorCheck {
-	return doctor.CheckCommandPathsIn(dir, i18n.Default)
-}
-
-// checkAgentSandbox is the legacy default-language entry point with the root
-// machine ports.
 func checkAgentSandbox(dir string) DoctorCheck {
 	return doctor.CheckAgentSandbox(dir, i18n.Default, agentSandboxOn, agentSandboxProbe, sandboxStatusPort)
 }
 
-// legacyAgyLaunchAgentCheck is the stable check name retained for node tests.
-const legacyAgyLaunchAgentCheck = doctor.LegacyAgyLaunchAgentCheck
-
-func checkLegacyAgyLaunchAgents(opts DoctorOptions) (DoctorCheck, bool) {
-	return doctor.CheckLegacyAgyLaunchAgents(opts)
+func extensionHookOwner(dataDir, program string) string {
+	return doctor.ExtensionHookOwner(dataDir, program, func(root, id string) bool {
+		return (&pluginHost{dir: root}).owns(id)
+	})
 }
 
 func checkGlobalPermissionHooksIn(configDir, dataDir string, lang i18n.Lang) DoctorCheck {
 	return doctor.CheckGlobalPermissionHooksIn(configDir, dataDir, lang, extensionHookOwner)
-}
-
-func checkAgentSandboxIn(dir string, lang i18n.Lang) DoctorCheck {
-	return doctor.CheckAgentSandbox(dir, lang, agentSandboxOn, agentSandboxProbe, sandboxStatusPort)
 }
 
 // sandboxStatusPort adapts the root's richer persisted record to the doctor shape.

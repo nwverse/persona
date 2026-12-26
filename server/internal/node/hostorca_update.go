@@ -1,11 +1,13 @@
 package node
 
+import "github.com/nwverse/persona/server/internal/node/machineops/doctor"
+
 func (orcaLocal) ResumeThread(pid int) (string, error) {
 	argv, err := orcaUpdateArgv(pid)
 	if err != nil {
 		return "", err
 	}
-	_, thread := updateRemoteResume(argv)
+	_, thread := doctor.UpdateRemoteResume(argv)
 	return thread, nil
 }
 

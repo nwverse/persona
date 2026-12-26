@@ -63,6 +63,8 @@ data class AgentListSettings(
     val hideAgentIntroducedUnreadHubs: Set<String?> = emptySet(),
     /** Per-visit inline override inside Unread to temporarily reveal hidden agent-introduced sessions. */
     val revealAgentIntroducedUnread: Boolean = false,
+    /** Bot Home Chats currently covered by the visible Bots section, left out of every list group and count (#42034). */
+    val coveredBotHomes: Set<SessionKey> = emptySet(),
 ) {
     fun hidesAgentIntroducedUnread(session: persona.core.contracts.Session): Boolean =
         !revealAgentIntroducedUnread && (hideAgentIntroducedUnread ||
@@ -323,7 +325,8 @@ private fun AgentListSettings.admitsWords(s: persona.core.contracts.Session, que
  * subtask among them needs one of them above it to hang under ([codexTaskForest]).
  */
 fun AgentListSettings.draws(row: AgentSession, pins: AgentPreferences): Boolean =
-    row.id in pins.sessions || row.isLive || nativePinned(row.session) || includeCodexHistory && row.session.isCodexTask
+    !row.session.isCoveredBotHome(coveredBotHomes) &&
+        (row.id in pins.sessions || row.isLive || nativePinned(row.session) || includeCodexHistory && row.session.isCodexTask)
 
 fun buildAgentList(
     sessions: List<AgentSession>, machines: List<Machine> = emptyList(),
@@ -372,7 +375,8 @@ fun buildFlatAgentList(
     val roots = foldRows(sessions, settings.hierarchy)
     val query = settings.query.takeIf(String::isNotEmpty)?.let { AgentQuery.parse(it) }
     val scoped = roots.filter {
-        settings.scopeAdmits(it.session, query, pins, machineNames, settings.now) &&
+        !it.session.isCoveredBotHome(settings.coveredBotHomes) &&
+            settings.scopeAdmits(it.session, query, pins, machineNames, settings.now) &&
             !(settings.hideBotmux && it.session.isBotmux)
     }
     val base = scoped.filter { settings.admitsWords(it.session, query, pins, machineNames, settings.now) }
@@ -488,7 +492,8 @@ fun buildFlatAgentList(
                 (w.inRepositoryCatalog || w.isPinnedOrcaWorktree) && (settings.machineFilter.isEmpty() || w.machineId == settings.machineFilter) &&
                     ((!quick && settings.query.isEmpty()) || w.repoWorkspaceKey in shownWorkspaces)
             }
-            val knownRows = roots.filter { !it.session.assistant && !it.session.archived }.groupBy { it.session.machineId }
+            val knownRows = roots.filter { !it.session.assistant && !it.session.archived && !it.session.isCoveredBotHome(settings.coveredBotHomes) }
+                .groupBy { it.session.machineId }
             val known = machines + (live.map { it.session.machineId } + catalog.map { it.machineId }).distinct()
                 .filter { id -> machines.none { it.id == id } }.map { Machine(it, "") }
             val machineGroups = known.sortedBy { !it.online }.mapNotNull { machine ->

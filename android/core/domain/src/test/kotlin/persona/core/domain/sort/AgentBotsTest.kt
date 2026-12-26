@@ -6,6 +6,16 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import persona.core.contracts.Direction
+import persona.core.contracts.DirectionAgent
+import persona.core.contracts.DirectionTask
+import persona.core.contracts.DirectionTree
+import persona.core.contracts.Machine
+import persona.core.contracts.Session
+import persona.core.contracts.SessionBot
+import persona.core.contracts.SessionKey
+import persona.core.contracts.Todo
+import persona.core.contracts.TodoAgent
 import persona.core.contracts.api.AgentBot
 import persona.core.contracts.api.AgentBotStatus
 
@@ -83,6 +93,136 @@ class AgentBotsTest {
         val session = asking.copy(agent = "paseo", agentLabel = "My Grok").asSession
         assertEquals("studio/chat-Research bot", session.key.path)
         assertEquals("My Grok", session.agentLabel)
-        assertEquals("bot_mybot:endpoint", working.copy(sessionId = null).asSession.sessionId)
+        assertEquals("bot_mybot:endpoint", working.copy(sessionId = null).asSession.asSessionIdForTest())
+    }
+
+    private fun Session.asSessionIdForTest() = sessionId
+
+    @Test fun coveredBotHomesFollowTheBotsSectionAndNeverHideUnreachableChats() {
+        val noChat = bot("Ghost", machine = "studio").copy(sessionId = null)
+        val bots = listOf(asking, working, paused, away, noChat)
+        assertEquals(
+            setOf(SessionKey("studio", "chat-Research bot"), SessionKey("studio", "chat-mybot"),
+                SessionKey("laptop", "chat-晨报机器人"), SessionKey("laptop", "chat-Old bot")), // i18n-ignore: a bot's own name
+            coveredBotHomesForList(bots, AgentListSettings(now = now)),
+        )
+        // Computer filter narrows coverage to bots shown for that computer.
+        assertEquals(
+            setOf(SessionKey("laptop", "chat-晨报机器人"), SessionKey("laptop", "chat-Old bot")), // i18n-ignore: a bot's own name
+            coveredBotHomesForList(bots, AgentListSettings(machineFilter = "laptop", now = now)),
+        )
+        // Needs you only covers bots that wait for you; Working/Unread keep All's covered bots so they never reappear under a quick filter.
+        assertEquals(
+            setOf(SessionKey("studio", "chat-Research bot"), SessionKey("laptop", "chat-晨报机器人")), // i18n-ignore: a bot's own name
+            coveredBotHomesForList(bots, AgentListSettings(quick = AgentQuickFilter.NeedsYou, now = now)),
+        )
+        for (filter in listOf(AgentQuickFilter.Working, AgentQuickFilter.Unread, AgentQuickFilter.BackgroundWaiting, AgentQuickFilter.Terminal, AgentQuickFilter.Feishu)) {
+            assertEquals(
+                filter.name,
+                coveredBotHomesForList(bots, AgentListSettings(quick = AgentQuickFilter.All, now = now)),
+                coveredBotHomesForList(bots, AgentListSettings(quick = filter, now = now)),
+            )
+        }
+        // A search that hides a bot from the Bots section leaves its Home Chat uncovered so search still finds it.
+        assertEquals(emptySet<SessionKey>(), coveredBotHomesForList(bots, AgentListSettings(query = "project:bots", now = now)))
+        assertEquals(emptySet<SessionKey>(), coveredBotHomesForList(bots, AgentListSettings(query = "special-message-word", now = now)))
+        assertEquals(
+            setOf(SessionKey("studio", "chat-mybot")),
+            coveredBotHomesForList(bots, AgentListSettings(query = "mybot", now = now)),
+        )
+
+        val homeSession = Session("studio", "chat-mybot", bot = SessionBot("b1", "mybot", home = true))
+        val nonHomeSession = Session("studio", "chat-mybot", bot = SessionBot("b1", "mybot", home = false))
+        val legacySession = Session("studio", "chat-mybot", bot = null)
+        val covered = setOf(SessionKey("studio", "chat-mybot"))
+        assertTrue(homeSession.isCoveredBotHome(covered))
+        assertFalse(homeSession.isCoveredBotHome(emptySet()))
+        assertFalse(nonHomeSession.isCoveredBotHome(covered))
+        assertFalse(legacySession.isCoveredBotHome(covered))
+    }
+
+    @Test fun searchFieldsIncludeBotNameEvenWhenTitleDiffers() {
+        val renamed = Session("studio", "chat-review", title = "Daily digest", bot = SessionBot("b1", "Reviewer", home = true))
+        assertTrue(AgentQuery.parse("reviewer").admits(renamed, pinned = false, machineName = "Studio", now = now))
+    }
+
+    @Test fun coveredBotHomeChatsAreOmittedAcrossEveryGroupingPinsCountsAndEmptyGroups() {
+        val machines = listOf(Machine("studio", "Mac Studio", online = true), Machine("laptop", "Laptop", online = true))
+        val botHomeWorking = AgentSession(Session(
+            "studio", "chat-mybot", title = "mybot", state = "working", agent = "claude",
+            cwd = "/home/example/bots/mybot", repoRoot = "/home/example/bots/mybot", worktree = "/home/example/bots/mybot",
+            spaceId = "sp-bot", spaceName = "mybot-space", spaceKind = "orca",
+            bot = SessionBot("b-mybot", "mybot", home = true), updatedAt = now.toString(),
+        ))
+        val botHomeNeedsYou = AgentSession(Session(
+            "laptop", "chat-ask", title = "Ask Bot", state = "needs_you", agent = "codex",
+            cwd = "/home/example/bots/ask", repoRoot = "/home/example/bots/ask", worktree = "/home/example/bots/ask",
+            spaceId = "sp-ask", spaceName = "ask-space", spaceKind = "orca",
+            bot = SessionBot("b-ask", "Ask Bot", home = true), updatedAt = now.minusSeconds(30).toString(),
+        ))
+        val botHomeSideRun = AgentSession(Session(
+            "studio", "bg-run-1", title = "Look around", state = "unread", agent = "claude",
+            cwd = "/home/example/bots/mybot", foldedUnder = "chat-mybot",
+            bot = SessionBot("b-mybot", "mybot", home = false), updatedAt = now.minusSeconds(10).toString(),
+        ))
+        val botNonHome = AgentSession(Session(
+            "studio", "chat-side", title = "Manual Bot Chat", state = "unread", agent = "claude",
+            cwd = "/home/example/site", repoRoot = "/home/example/site", worktree = "/home/example/site",
+            spaceId = "sp-site", spaceName = "site", spaceKind = "orca",
+            bot = SessionBot("b-mybot", "mybot", home = false), updatedAt = now.minusSeconds(40).toString(),
+        ))
+        val ordinary = AgentSession(Session(
+            "studio", "work-1", title = "Fix login", state = "working", agent = "claude",
+            cwd = "/home/example/site", repoRoot = "/home/example/site", worktree = "/home/example/site",
+            spaceId = "sp-site", spaceName = "site", spaceKind = "orca",
+            updatedAt = now.minusSeconds(20).toString(),
+        ))
+        val allSessions = listOf(botHomeWorking, botHomeNeedsYou, botHomeSideRun, botNonHome, ordinary)
+        val covered = setOf(botHomeWorking.session.key, botHomeNeedsYou.session.key)
+        val pins = AgentPreferences(sessions = listOf(botHomeWorking.id))
+        val todos = listOf(Todo(id = "t1", title = "Bot todo", agents = listOf(TodoAgent("studio", "chat-mybot"))))
+        val directions = DirectionTree(directions = listOf(Direction("d1", "Ops", tasks = listOf(
+            DirectionTask("t1", "Bot todo", agents = listOf(DirectionAgent("studio", "chat-mybot"))),
+        ))))
+
+        for (grouping in listOf(
+            AgentGrouping.Repo, AgentGrouping.MachineSpace, AgentGrouping.State, AgentGrouping.Todo,
+            AgentGrouping.Machine, AgentGrouping.App, AgentGrouping.Recent, AgentGrouping.Direction, AgentGrouping.Space,
+        )) {
+            val result = buildAgentList(
+                allSessions, machines, pins = pins,
+                settings = AgentListSettings(grouping = grouping, now = now, coveredBotHomes = covered, hierarchy = true),
+                todos = todos, directions = directions,
+            )
+            val ids = result.groups.flatMap { it.rows }.map { it.id }.toSet()
+            assertFalse("${grouping.name}: covered working bot home omitted", botHomeWorking.id in ids)
+            assertFalse("${grouping.name}: covered needs-you bot home omitted", botHomeNeedsYou.id in ids)
+            assertFalse("${grouping.name}: folded bot side run stays folded, never orphaned", botHomeSideRun.id in ids)
+            assertTrue("${grouping.name}: non-home bot chat kept", botNonHome.id in ids)
+            assertTrue("${grouping.name}: ordinary session kept", ordinary.id in ids)
+            assertFalse("${grouping.name}: empty Pinned section omitted", result.groups.any { it.id == "pinned" })
+            assertFalse("${grouping.name}: empty laptop computer omitted", result.machines.any { it.machine.id == "laptop" })
+            assertFalse("${grouping.name}: empty laptop group omitted", result.groups.any { it.id == "machine/laptop" })
+            assertFalse("${grouping.name}: empty bot repo/space omitted", result.groups.any { "mybot" in it.id || "ask" in it.id })
+            assertFalse("${grouping.name}: empty bot todo omitted", result.groups.any { it.id == "todo/t1" })
+            assertFalse("${grouping.name}: empty bot direction omitted", result.groups.any { it.id == "direction/d1" })
+            assertEquals("${grouping.name}: Working count excludes covered bot", 1, result.counts[AgentQuickFilter.Working])
+            assertEquals("${grouping.name}: NeedsYou count excludes covered bot", 0, result.counts[AgentQuickFilter.NeedsYou])
+            assertEquals("${grouping.name}: Unread count keeps non-home bot", 1, result.counts[AgentQuickFilter.Unread])
+        }
+
+        // With coveredBotHomes empty (section hidden), both Home Chats and their folders/computer/counts are back.
+        val shownAll = buildAgentList(
+            allSessions, machines, pins = pins,
+            settings = AgentListSettings(grouping = AgentGrouping.Repo, now = now, coveredBotHomes = emptySet(), hierarchy = true),
+        )
+        val shownIds = shownAll.groups.flatMap { it.rows }.map { it.id }.toSet()
+        assertTrue(botHomeWorking.id in shownIds)
+        assertTrue(botHomeNeedsYou.id in shownIds)
+        assertFalse("folded run stays folded under Home Chat", botHomeSideRun.id in shownIds)
+        assertTrue(shownAll.groups.any { it.id == "pinned" })
+        assertTrue(shownAll.machines.any { it.machine.id == "laptop" })
+        assertEquals(2, shownAll.counts[AgentQuickFilter.Working])
+        assertEquals(1, shownAll.counts[AgentQuickFilter.NeedsYou])
     }
 }

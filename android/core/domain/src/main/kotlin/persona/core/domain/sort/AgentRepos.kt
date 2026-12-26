@@ -243,7 +243,7 @@ fun agentRepos(
     val orcaPins = workspaces.filter { it.isPinnedOrcaWorktree }.distinctBy { it.repoWorkspaceKey }
     val projected = (inferredAgentRepos(assigned[null].orEmpty(), homes, orcaPins) + paseo + herdr)
         .groupBy { it.id }.values.map { same ->
-            val heading = same.firstOrNull { it.worktrees.any { tree -> tree.workspace != null } } ?: same.first()
+            val heading = same.firstOrNull { it.worktrees.any { tree -> tree.workspace?.inRepositoryCatalog == true } } ?: same.first()
             if (same.size == 1) heading else heading.copy(
                 worktrees = same.flatMap { it.worktrees }.sortedWith(worktreeOrder), apart = same.all { it.apart },
             )
@@ -301,12 +301,23 @@ internal fun Session.paseoWorkspaceKey(): Pair<String, String>? = workspaceId?.t
  */
 private fun inferredAgentRepos(rows: List<AgentSession>, homes: Map<String, String?>,
                                orcaPins: List<AgentWorkspace> = emptyList()): List<AgentRepo> {
-    val pinByWorktree = orcaPins.associateBy { it.machineId to it.sourceId }
-    val pinByPath = orcaPins.associateBy { it.machineId to it.cwd.trimEnd('/') }
+    val pinByWorktree = orcaPins.associateBy { it.repoWorkspaceKey }
+    val pinByPath = orcaPins.groupBy { it.machineId to it.cwd.trimEnd('/') }
+    // A path is only a fallback for older rows without an identity. Never move the pin to another
+    // workspace at that path, or lend it again at its old path if a session already names it.
+    val named = if (orcaPins.isEmpty()) emptySet() else rows.mapNotNullTo(mutableSetOf()) { row ->
+        row.session.repoWorkspaceKey()?.takeIf { it in pinByWorktree }
+    }
     val lent = mutableSetOf<AgentWorkspace>()
-    fun pinOf(machine: String, path: String, inTree: List<AgentSession>): NativePin? =
-        (inTree.firstNotNullOfOrNull { m -> m.session.orcaWorktree?.let { pinByWorktree[machine to it] } }
-            ?: pinByPath[machine to path])?.also { lent += it }?.nativePin
+    fun pinOf(machine: String, path: String, inTree: List<AgentSession>): NativePin? {
+        if (orcaPins.isEmpty()) return null
+        val exact = inTree.firstNotNullOfOrNull { it.session.repoWorkspaceKey()?.let(pinByWorktree::get) }
+        val pin = exact ?: pinByPath[machine to path]?.singleOrNull()?.takeIf { candidate ->
+            candidate.repoWorkspaceKey !in named && inTree.none { it.session.repoWorkspaceKey() != null }
+        } ?: return null
+        lent += pin
+        return pin.nativePin
+    }
     val repos = rows.groupBy { it.session.machineId to it.place.repo }.map { (key, members) ->
         val (machine, repo) = key
         val place = members.first().place
@@ -325,13 +336,19 @@ private fun inferredAgentRepos(rows: List<AgentSession>, homes: Map<String, Stri
         val apart = members.all { knownRepo(it.session) == null && apartRepository(it.session.cwd, homes[machine]) == repo }
         AgentRepo("repo/$machine/$repo", machine, name, repo, trees, apart = apart)
     }
+    val usedTreeIds = mutableSetOf<String>()
+    if (lent.size < orcaPins.size) repos.forEach { repo -> repo.worktrees.mapTo(usedTreeIds) { it.id } }
     val empty = orcaPins.filter { it !in lent }.map { w ->
         val path = w.cwd.trimEnd('/')
         val repo = w.projectPath?.trimEnd('/')?.takeIf(String::isNotBlank) ?: repoOf(path).repo
         val name = baseName(repo).ifEmpty { UnnamedRepo }
         val branch = w.branch?.takeIf(String::isNotBlank)
-        val tree = AgentWorktree(inferredTreeID(w.machineId, repo, path), branch ?: if (path == repo) name else baseName(path), path,
-            w.isMain ?: (path == repo), emptyList(), branch, detached = w.workspaceKind == "git" && branch == null, pin = w.nativePin)
+        // Keep the saved path-based fold key unless another worktree already occupies it.
+        val key = inferredTreeID(w.machineId, repo, path)
+        val id = if (usedTreeIds.add(key)) key else "tree/catalog/${w.machineId}/orca/${w.sourceId}"
+        val label = w.title.takeIf(String::isNotBlank) ?: branch ?: if (path == repo) name else baseName(path)
+        val tree = AgentWorktree(id, label, path, w.isMain ?: (path == repo), emptyList(), branch,
+            detached = w.workspaceKind == "git" && branch == null, workspace = w, pin = w.nativePin)
         AgentRepo("repo/${w.machineId}/$repo", w.machineId, name, repo, listOf(tree))
     }
     return (repos + empty).sortedWith(compareBy<AgentRepo, Pair<String, String>>(byName) { it.name to it.path }.thenBy { it.machineId })

@@ -175,16 +175,16 @@ func TestSwitchedConversationWithoutItsLauncher(t *testing.T) {
 		"a substitute has the asked model":   {segmentCase: segmentCase{listed: []string{"same"}, def: "same", model: "m-gone", asked: "m-kept", substitutes: []string{"same"}}, want: "same", model: "m-kept", note: "same"},
 		"the default is another agent":       {segmentCase: segmentCase{listed: []string{"other", "same"}, def: "other", model: "m-kept", substitutes: []string{"same"}}, want: "same", model: "m-kept", note: "same"},
 		"substitutes that can't go on":       {segmentCase: segmentCase{listed: []string{"other", "adapter", "same"}, def: "same", model: "m-kept", substitutes: []string{"own", "missing", "other", "adapter", "same"}}, want: "same", model: "m-kept", note: "same"},
-		"only substitutes that can't go on":  {segmentCase: segmentCase{listed: []string{"other", "adapter", "same"}, def: "same", model: "m", substitutes: []string{"other", "adapter"}}, refusal: "assistant-start.launcher_no_substitute"},
-		"none configured":                    {segmentCase: segmentCase{listed: []string{"same"}, def: "same", model: "m"}, refusal: "assistant-start.launcher_no_substitute"},
-		"none configured, a model asked":     {segmentCase: segmentCase{listed: []string{"same"}, def: "same", model: "m", asked: "m-kept"}, refusal: "assistant-start.launcher_no_substitute"},
-		"none configured, no model pinned":   {segmentCase: segmentCase{listed: []string{"same"}, def: "same"}, refusal: "assistant-start.launcher_no_substitute"},
-		"none, the default another agent":    {segmentCase: segmentCase{listed: []string{"other"}, def: "other", model: "m"}, refusal: "assistant-start.launcher_no_substitute"},
+		"only substitutes that can't go on":  {segmentCase: segmentCase{listed: []string{"other", "adapter", "same"}, def: "same", model: "m", substitutes: []string{"other", "adapter"}}, refusal: "assistant-start.launcher_no_substitute_own"},
+		"none configured":                    {segmentCase: segmentCase{listed: []string{"same"}, def: "same", model: "m"}, refusal: "assistant-start.launcher_no_substitute_own"},
+		"none configured, a model asked":     {segmentCase: segmentCase{listed: []string{"same"}, def: "same", model: "m", asked: "m-kept"}, refusal: "assistant-start.launcher_no_substitute_own"},
+		"none configured, no model pinned":   {segmentCase: segmentCase{listed: []string{"same"}, def: "same"}, refusal: "assistant-start.launcher_no_substitute_own"},
+		"none, the default another agent":    {segmentCase: segmentCase{listed: []string{"other"}, def: "other", model: "m"}, refusal: "assistant-start.launcher_no_substitute_own"},
 		"the managed launchers unread":       {segmentCase: segmentCase{listed: []string{"same"}, managed: []string{"own"}, def: "same", model: "m", substitutes: []string{"same"}, unread: true}, want: "own"},
 		"there, but can't run the assistant": {segmentCase: segmentCase{listed: []string{"own", "same"}, def: "other", model: "m-kept", substitutes: []string{"same"}, unfit: true}, want: "same", model: "m-kept", note: "same"},
 		"the same without a substitute":      {segmentCase: segmentCase{listed: []string{"own", "same"}, def: "same", model: "m", unfit: true}, want: "own"},  // the send refuses it itself
 		"a switch is on its way":             {segmentCase: segmentCase{listed: []string{"same"}, def: "same", model: "m", moving: "preparing"}, want: "own"}, // it waits in the queue
-		"a switch is done":                   {segmentCase: segmentCase{listed: []string{"same"}, def: "same", model: "m", moving: "active"}, refusal: "assistant-start.launcher_no_substitute"},
+		"a switch is done":                   {segmentCase: segmentCase{listed: []string{"same"}, def: "same", model: "m", moving: "active"}, refusal: "assistant-start.launcher_no_substitute_own"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			ctx, note := WithLauncherNote(t.Context())
@@ -275,8 +275,12 @@ func TestSwitchedConversationTakesWhatStandsInForTheDefault(t *testing.T) {
 			got, p, err := tc.send(ctx, tc.component(t))
 			if tc.want == "" {
 				var refusal *i18n.Message
-				if !errors.As(err, &refusal) || refusal.Key != "assistant-start.launcher_no_substitute" {
-					t.Fatalf("on %q with %v (%v), want a refusal", got, p, err)
+				key := "assistant-start.launcher_no_substitute"
+				if !tc.follows || tc.pinned || tc.model != "" {
+					key = "assistant-start.launcher_no_substitute_own"
+				}
+				if !errors.As(err, &refusal) || refusal.Key != key {
+					t.Fatalf("on %q with %v (%v), want the refusal %s", got, p, err, key)
 				}
 				return
 			}
@@ -287,6 +291,38 @@ func TestSwitchedConversationTakesWhatStandsInForTheDefault(t *testing.T) {
 				t.Errorf("note %q, want one naming %q", *note, tc.note)
 			}
 		})
+	}
+}
+
+// A launcher that comes back while the message waits, but can't run the assistant now, gives way to a substitute like one
+// that was there so from the start; for a queued message, which only looks once more, as well.
+func TestLauncherThatComesBackUnfitGivesWay(t *testing.T) {
+	shortenM7(t, &launcherRecoverySecond, 20*time.Second) // it is back at the first look
+	shortenM7(t, &launcherRecoveryPoll, time.Millisecond)
+	for _, queued := range []bool{false, true} {
+		tc := segmentCase{listed: []string{"same"}, def: "other", model: "m-kept", substitutes: []string{"same"}}
+		c := tc.component(t)
+		if _, err := c.PickerLaunchers(t.Context(), "server"); err != nil { // the list it is missing from is read
+			t.Fatal(err)
+		}
+		f := c.host.(segmentHost).serviceHost
+		f.mu.Lock()
+		f.launcherList = append(f.launcherList, proto.Launcher{Name: "own", Agent: "claude", Source: "adapter"}) // a runtime without the capability
+		f.mu.Unlock()
+		ctx := t.Context()
+		if queued {
+			ctx = context.WithValue(ctx, recoveryWaitedKey{}, true)
+		}
+		if got, p, err := tc.send(ctx, c); err != nil || got != "same" {
+			t.Errorf("queued %v: on %q with %v (%v), want the substitute same", queued, got, p, err)
+		}
+		f.mu.Lock()
+		if !slices.ContainsFunc(f.calls, func(call assistantwire.DeviceCall) bool {
+			return call.Method == assistantwire.DeviceLaunchersList && strings.Contains(string(call.Params), `"refresh":true`)
+		}) {
+			t.Errorf("queued %v: it was there from the start, nothing looked again", queued)
+		}
+		f.mu.Unlock()
 	}
 }
 
@@ -394,29 +430,37 @@ func TestSwitchedConversationRunsOnlyOnWhatTheOwnerChose(t *testing.T) {
 			ran:         rapid.SampledFrom([]string{"", "own", "same", "same2"}).Draw(rt, "ran"),
 			unread:      rapid.Bool().Draw(rt, "unread"),
 			pinned:      rapid.Bool().Draw(rt, "pinned"),
+			unfit:       rapid.Bool().Draw(rt, "unfit"),
 		}
+		there := slices.Contains(tc.listed, "own")
 		canGoOn := func(n string) bool { return strings.HasPrefix(n, "same") && slices.Contains(tc.listed, n) }
 		standIn := tc.def // what a conversation that never switched runs on
-		if !slices.Contains(tc.listed, tc.def) && slices.Contains(tc.listed, tc.backup) {
+		if (!slices.Contains(tc.listed, tc.def) || tc.def == "own" && tc.unfit) && slices.Contains(tc.listed, tc.backup) {
 			standIn = tc.backup
 		}
 		follows := tc.follows && !tc.pinned && tc.model == ""
 		want := "" // refused
 		switch i := slices.IndexFunc(tc.substitutes, canGoOn); {
-		case tc.unread || slices.Contains(tc.listed, "own"):
+		case tc.unread || there && !tc.unfit:
 			want = "own"
 		case follows && tc.asked == "" && tc.def == "own" && canGoOn(standIn):
 			want = standIn
 		case i >= 0:
 			want = tc.substitutes[i]
+		case there:
+			want = "own" // the send itself refuses it
 		case follows && canGoOn(standIn):
 			want = standIn
 		}
 		got, p, err := tc.send(t.Context(), tc.component(t))
 		if want == "" {
 			var refusal *i18n.Message
-			if !errors.As(err, &refusal) || refusal.Key != "assistant-start.launcher_no_substitute" {
-				rt.Fatalf("%+v: on %q with %v (%v), want a refusal", tc, got, p, err)
+			key := "assistant-start.launcher_no_substitute_own"
+			if follows {
+				key = "assistant-start.launcher_no_substitute"
+			}
+			if !errors.As(err, &refusal) || refusal.Key != key {
+				rt.Fatalf("%+v: on %q with %v (%v), want the refusal %s", tc, got, p, err, key)
 			}
 		} else if err != nil || got != want || p["launcher"] != want {
 			rt.Fatalf("%+v: on %q with %v (%v), want %s", tc, got, p, err, want)

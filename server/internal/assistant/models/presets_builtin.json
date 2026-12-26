@@ -131,6 +131,7 @@
   },
   {
     "id": "builtin/volcengine",
+    "group": "volcengine",
     "name": "Volcengine Ark",
     "region": "cn",
     "kind": "launcher",
@@ -153,6 +154,7 @@
   },
   {
     "id": "builtin/volcengine-coding",
+    "group": "volcengine",
     "name": "Volcengine Ark Coding Plan",
     "region": "cn",
     "kind": "launcher",
@@ -184,6 +186,7 @@
   },
   {
     "id": "builtin/volcengine-agent",
+    "group": "volcengine",
     "name": "Volcengine Ark Agent Plan",
     "region": "cn",
     "kind": "launcher",

@@ -9,6 +9,7 @@ vi.hoisted(() => {
   window.matchMedia ??= ((query: string) => ({ matches: false, media: query, onchange: null, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {}, dispatchEvent: () => false })) as typeof window.matchMedia;
 });
 import { initI18n, t } from "../../i18n";
+import { refreshAgentSessions, resetAgents, type AgentSession } from "../../lib/agents";
 import { getState } from "../../lib/store";
 import type { Session } from "../../lib/types";
 import { CollabGroupModal, seatCandidates } from "./CollabGroupModal";
@@ -57,6 +58,7 @@ afterEach(async () => {
   act(() => root.unmount());
   host.remove();
   Object.assign(state, before);
+  resetAgents();
   vi.useRealTimers();
   await initI18n("zh-Hans");
 });
@@ -108,5 +110,150 @@ describe("the Collab group's seat picker and the hub's search", () => {
 
     const offlineBot = seatCandidates([], { mac: [botHome, plain] }, [{ ...sendableBot, canSend: false }]);
     expect(offlineBot.map((c) => c.key)).toEqual(["coding:mac/home-1", "coding:mac/work-1"]);
+  });
+
+  it("retains the initial bot.home coding candidate (including slash ids) without duplicating its ensemble seat (#42034)", () => {
+    const botHome1: Session = {
+      ...agent("home/1", "Release home", 2),
+      bot: { id: "bot_1", name: "Release bot", home: true },
+    };
+    const botHome2: Session = {
+      ...agent("home-2", "Review home", 3),
+      bot: { id: "bot_2", name: "Review bot", home: true },
+    };
+    const sendableBot1: AgentSession = {
+      id: "bot_1:endpoint",
+      source: "bot_1",
+      sessionKey: "endpoint",
+      provider: "bot",
+      title: "Release bot",
+      canSend: true,
+      unreadCount: 0,
+      rankTimeMs: Date.now(),
+      bot: { machineId: "mac", sessionId: "home/1", status: "idle" },
+    };
+    const sendableBot2: AgentSession = {
+      id: "bot_2:endpoint",
+      source: "bot_2",
+      sessionKey: "endpoint",
+      provider: "bot",
+      title: "Review bot",
+      canSend: true,
+      unreadCount: 0,
+      rankTimeMs: Date.now(),
+      bot: { machineId: "mac", sessionId: "home-2", status: "idle" },
+    };
+
+    const kept = seatCandidates([], { mac: [botHome1, botHome2] }, [sendableBot1, sendableBot2], [], "coding:mac/home/1");
+    expect(kept.map((c) => c.key)).toEqual(["coding:mac/home/1", "ensemble:bot_2:endpoint"]);
+  });
+
+  it("keeps the initial bot.home coding member valid and creatable as coding_a2a when personal bots are loaded (#42034)", async () => {
+    const botHome: Session = {
+      ...agent("home-1", "Release home", 2),
+      bot: { id: "bot_1", name: "Release bot", home: true },
+    };
+    const sendableBot: AgentSession = {
+      id: "bot_1:endpoint",
+      source: "bot_1",
+      sessionKey: "endpoint",
+      provider: "bot",
+      title: "Release bot",
+      canSend: true,
+      unreadCount: 0,
+      rankTimeMs: Date.now(),
+      bot: { machineId: "mac", sessionId: "home-1", status: "idle" },
+    };
+    const createdBodies: unknown[] = [];
+    api.mockImplementation(async (path: string, init?: RequestInit & { json?: unknown }) => {
+      const url = new URL(path, "http://hub.invalid");
+      if (url.pathname === "/agents/sessions") return { sessions: [sendableBot] };
+      if (url.pathname === "/agents") return { sources: [{ source: "bot_1", enabled: true }] };
+      if (url.pathname === "/collab/groups" && init?.method === "POST") {
+        createdBodies.push(init.json);
+        return { group: { id: "grp_bot_home" } };
+      }
+      if (url.pathname === "/sessions" && url.searchParams.has("search")) return page([botHome]);
+      return new Promise(() => {});
+    });
+    Object.assign(state, { sessions: { mac: [botHome] }, sessionSummaries: [] });
+
+    // Preload personal agents (the case where personal bots are already in memory before the modal opens).
+    await act(async () => { await refreshAgentSessions(); });
+    const onCreated = vi.fn();
+    act(() => root.render(<CollabGroupModal open initialMemberKey="coding:mac/home-1" onClose={() => {}} onCreated={onCreated} />));
+
+    // Initial member stays valid (no unavailable alert), appears once in the picker as coding:mac/home-1, and allows chair role.
+    expect(candidates()).toEqual(["coding:mac/home-1"]);
+    expect(document.body.textContent).not.toContain(t("messages.collab_member_unavailable"));
+    const roleSelect = document.querySelector<HTMLSelectElement>('[data-collab-selected="coding:mac/home-1"] select')!;
+    expect(roleSelect.disabled).toBe(false);
+    expect(roleSelect.querySelector<HTMLOptionElement>('option[value="architect"]')!.disabled).toBe(false);
+
+    // Entering a group name enables Create and sends the same coding_a2a member payload as before #42082.
+    const nameInput = document.querySelector<HTMLInputElement>(`input[placeholder="${t("messages.collab_group_name_placeholder")}"]`)!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(nameInput, "Release desk");
+      nameInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const createBtn = [...document.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === t("messages.collab_create"))!;
+    expect(createBtn.disabled).toBe(false);
+    await act(async () => createBtn.click());
+    expect(onCreated).toHaveBeenCalledWith("grp_bot_home");
+    expect(createdBodies).toEqual([{
+      name: "Release desk",
+      topic: undefined,
+      members: [{
+        participant_id: "member1",
+        display_name: "Release home",
+        role: "member",
+        kind: "coding_agent",
+        binding: { endpoint_kind: "coding_a2a", agent_ref: { machine: "mac", session: "home-1" } },
+      }],
+    }]);
+  });
+
+  it("keeps the initial bot.home coding member and its assigned chair role when personal bots load after open (#42034)", async () => {
+    const botHome: Session = {
+      ...agent("home-1", "Release home", 2),
+      bot: { id: "bot_1", name: "Release bot", home: true },
+    };
+    const sendableBot: AgentSession = {
+      id: "bot_1:endpoint",
+      source: "bot_1",
+      sessionKey: "endpoint",
+      provider: "bot",
+      title: "Release bot",
+      canSend: true,
+      unreadCount: 0,
+      rankTimeMs: Date.now(),
+      bot: { machineId: "mac", sessionId: "home-1", status: "idle" },
+    };
+    let resolveSessions!: (value: { sessions: AgentSession[] }) => void;
+    api.mockImplementation((path: string) => {
+      const url = new URL(path, "http://hub.invalid");
+      if (url.pathname === "/agents/sessions") return new Promise((r) => { resolveSessions = r; });
+      if (url.pathname === "/agents") return Promise.resolve({ sources: [{ source: "bot_1", enabled: true }] });
+      return new Promise(() => {});
+    });
+    Object.assign(state, { sessions: { mac: [botHome] }, sessionSummaries: [] });
+
+    // Open before personal agents have loaded, then assign the chair (architect) seat.
+    act(() => root.render(<CollabGroupModal open initialMemberKey="coding:mac/home-1" onClose={() => {}} onCreated={() => {}} />));
+    const roleSelect = document.querySelector<HTMLSelectElement>('[data-collab-selected="coding:mac/home-1"] select')!;
+    await act(async () => {
+      roleSelect.value = "architect";
+      roleSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(roleSelect.value).toBe("architect");
+
+    // Personal bots finish loading: the initial coding seat stays valid, keeps architect, and never turns stale.
+    await act(async () => {
+      resolveSessions({ sessions: [sendableBot] });
+      await Promise.resolve();
+    });
+    expect(candidates()).toEqual(["coding:mac/home-1"]);
+    expect(document.body.textContent).not.toContain(t("messages.collab_member_unavailable"));
+    expect(document.querySelector<HTMLSelectElement>('[data-collab-selected="coding:mac/home-1"] select')!.value).toBe("architect");
   });
 });

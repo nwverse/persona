@@ -434,16 +434,18 @@ func (s *Service) serveInteractionHistory(w http.ResponseWriter, r *http.Request
 var errNoSuchConversation = i18n.Err("hub-deleted_sessions.unknown")
 
 type feedClearWindow struct {
-	at     *time.Time
-	now    time.Time
-	before bool
+	at                    *time.Time
+	seq                   *int
+	clearEpoch, beforeSeq int64
+	now                   time.Time
+	before                bool
 }
 
 type feedClearWindowKey struct{}
 
 func (s *Service) feedClearWindow(ctx context.Context, conversation string, before bool, now time.Time) (feedClearWindow, error) {
-	at, err := feedwindow.ClearFloorAt(ctx, s.store(), s.settings(ctx).MachineID, conversation)
-	return feedClearWindow{at: at, now: now, before: at != nil && before}, err
+	at, seq, clearEpoch, beforeSeq, err := feedwindow.ClearWindow(ctx, s.store(), s.settings(ctx).MachineID, conversation)
+	return feedClearWindow{at: at, seq: seq, clearEpoch: clearEpoch, beforeSeq: beforeSeq, now: now, before: at != nil && before}, err
 }
 
 // pagedFeed is a page of the conversation's feed (feed.Component.Page) in the clear window tasks.go's route puts in
