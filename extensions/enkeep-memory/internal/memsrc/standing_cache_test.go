@@ -444,6 +444,139 @@ func TestStandingCache_InvalidationDuringBuildOrBeforeInstallNeverServesOldData(
 	}
 }
 
+// TestStandingCache_InvalidationSkipsInstall verifies that when
+// ClearPagePoolCache runs while R1 is paused in standingSF, R1 does not install
+// its pre-invalidation result into standingCache after resuming.
+func TestStandingCache_InvalidationSkipsInstall(t *testing.T) {
+	ClearPagePoolCache()
+	t.Cleanup(ClearPagePoolCache)
+
+	st := makeStandingTestState(4, "skip-install")
+	paused := make(chan struct{})
+	resume := make(chan struct{})
+	var once sync.Once
+	restore := SetStandingBuildHooksForTest(func() {
+		once.Do(func() {
+			close(paused)
+			<-resume
+		})
+	}, nil)
+	defer restore()
+
+	r1Done := make(chan error, 1)
+	go func() {
+		_, err := StandingEntriesWithContext(context.Background(), st, nil, nil, Params{
+			AsOfDay:         "2026-12-25",
+			ResidentBytes:   4096,
+			StandingProfile: StandingProfileLegacy,
+		})
+		r1Done <- err
+	}()
+
+	select {
+	case <-paused:
+	case <-time.After(3 * time.Second):
+		close(resume)
+		t.Fatal("R1 did not pause inside standing build")
+	}
+
+	ClearPagePoolCache()
+	close(resume)
+	if err := <-r1Done; err != nil {
+		t.Fatalf("R1 failed: %v", err)
+	}
+
+	standingCache.mu.RLock()
+	gotSt := standingCache.st
+	gotSlots := len(standingCache.slots)
+	standingCache.mu.RUnlock()
+	if gotSt != nil || gotSlots != 0 {
+		t.Fatalf("expected standingCache to stay empty after invalidation during R1 build, got st_non_nil=%t slots=%d", gotSt != nil, gotSlots)
+	}
+	if _, standingRetained, _ := CacheRetained(); standingRetained {
+		t.Fatal("CacheRetained reported standingState=true after invalidation during R1 build")
+	}
+}
+
+// TestStandingCache_InvalidationPreventsCoalescingOnSameSnapshot verifies that
+// after ClearPagePoolCache runs while R1 is still paused, a concurrent R2 with
+// the exact same *store.State pointer and Params starts its own build instead
+// of coalescing onto R1's stale in-flight singleflight call.
+func TestStandingCache_InvalidationPreventsCoalescingOnSameSnapshot(t *testing.T) {
+	ClearPagePoolCache()
+	t.Cleanup(ClearPagePoolCache)
+
+	st := makeStandingTestState(4, "no-coalesce")
+	params := Params{
+		AsOfDay:         "2026-12-25",
+		ResidentBytes:   4096,
+		StandingProfile: StandingProfileLegacy,
+	}
+
+	r1Paused := make(chan struct{})
+	r1Release := make(chan struct{})
+	var blockedFirst atomic.Bool
+	restore := SetStandingBuildHooksForTest(func() {
+		// Use atomic CAS rather than sync.Once so R2 never blocks on R1's hook.
+		if blockedFirst.CompareAndSwap(false, true) {
+			close(r1Paused)
+			<-r1Release
+		}
+	}, nil)
+	defer restore()
+
+	r1Done := make(chan error, 1)
+	go func() {
+		_, err := StandingEntriesWithContext(context.Background(), st, nil, nil, params)
+		r1Done <- err
+	}()
+
+	select {
+	case <-r1Paused:
+	case <-time.After(3 * time.Second):
+		close(r1Release)
+		t.Fatal("R1 did not pause inside standing build")
+	}
+
+	buildsBeforeR2 := standingBuilds.Load()
+	ClearPagePoolCache()
+
+	// R1 is still blocked; R2 uses the exact same st pointer and params and must
+	// start a separate build without waiting for R1.
+	r2Done := make(chan error, 1)
+	go func() {
+		_, err := StandingEntriesWithContext(context.Background(), st, nil, nil, params)
+		r2Done <- err
+	}()
+
+	select {
+	case err := <-r2Done:
+		if err != nil {
+			close(r1Release)
+			<-r1Done
+			t.Fatalf("R2 failed: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		close(r1Release)
+		<-r1Done
+		t.Fatal("R2 coalesced onto paused pre-invalidation R1 instead of starting its own build")
+	}
+
+	if got := standingBuilds.Load() - buildsBeforeR2; got != 1 {
+		close(r1Release)
+		<-r1Done
+		t.Fatalf("expected R2 to perform 1 independent build while R1 remained paused, got delta=%d", got)
+	}
+
+	close(r1Release)
+	if err := <-r1Done; err != nil {
+		t.Fatalf("R1 failed: %v", err)
+	}
+	if got := standingBuilds.Load() - buildsBeforeR2; got != 2 {
+		t.Fatalf("expected R1+R2 to execute 2 separate builds total, got delta=%d", got)
+	}
+}
+
 // TestCacheDiagLogs_ColdSlowBuildAndSlowWaitContentFree verifies that cold
 // builds, slow builds, and slow waits emit diagnostic logs containing only
 // categories, numbers, and durations without leaking any entry text.
@@ -517,4 +650,166 @@ func TestCacheDiagLogs_ColdSlowBuildAndSlowWaitContentFree(t *testing.T) {
 		t.Fatalf("missing expected diag logs (poolBuild=%t standingBuild=%t poolWait=%t standingWait=%t):\n%s",
 			sawPoolBuild, sawStandingBuild, sawPoolWait, sawStandingWait, strings.Join(snapshot, "\n"))
 	}
+}
+
+// TestCacheDiagLogs_NonColdSlowBuildAndFastSilent verifies that non-cold pool
+// and standing builds emit logs when exceeding the slow-build threshold and
+// stay silent when fast.
+func TestCacheDiagLogs_NonColdSlowBuildAndFastSilent(t *testing.T) {
+	// Default thresholds remain 2s wait / 500ms build.
+	if w, b := diagThresholds(); w != 2*time.Second || b != 500*time.Millisecond {
+		t.Fatalf("default diagThresholds() = (%v, %v), want (2s, 500ms)", w, b)
+	}
+
+	withDiagSink := func(t *testing.T, slowWait, slowBuild time.Duration) (reset func(), snapshot func() []string) {
+		t.Helper()
+		var mu sync.Mutex
+		var lines []string
+		cacheDiag.mu.Lock()
+		prevLogf := cacheDiag.logf
+		prevWait, prevBuild := cacheDiag.slowWait, cacheDiag.slowBuild
+		cacheDiag.logf = func(format string, args ...any) {
+			mu.Lock()
+			lines = append(lines, fmt.Sprintf(format, args...))
+			mu.Unlock()
+		}
+		cacheDiag.slowWait = slowWait
+		cacheDiag.slowBuild = slowBuild
+		cacheDiag.mu.Unlock()
+		t.Cleanup(func() {
+			cacheDiag.mu.Lock()
+			cacheDiag.logf = prevLogf
+			cacheDiag.slowWait = prevWait
+			cacheDiag.slowBuild = prevBuild
+			cacheDiag.mu.Unlock()
+		})
+		return func() {
+				mu.Lock()
+				lines = nil
+				mu.Unlock()
+			}, func() []string {
+				mu.Lock()
+				defer mu.Unlock()
+				return append([]string(nil), lines...)
+			}
+	}
+
+	t.Run("non_cold_slow_pool_build", func(t *testing.T) {
+		ClearPagePoolCache()
+		t.Cleanup(ClearPagePoolCache)
+
+		st := makeStandingTestState(4, "non-cold-pool")
+		clearLogs, getLogs := withDiagSink(t, 10*time.Second, 15*time.Millisecond)
+
+		// Warm poolBase with 4K so the subsequent 16K view build reuses existingBase (coldBuild == false).
+		if _, _, err := HubPageWithContext(context.Background(), st, nil, nil, Params{
+			Contribution:  "memory",
+			Limit:         50,
+			AsOfDay:       "2026-12-25",
+			ResidentBytes: 4096,
+		}); err != nil {
+			t.Fatalf("warm 4K HubPageWithContext: %v", err)
+		}
+		clearLogs()
+
+		// Delay inside standingSet's onBuild hook so pagePoolViewCtx's elapsed time
+		// exceeds slowBuild while coldBuild == false.
+		var once sync.Once
+		restore := SetStandingBuildHooksForTest(func() {
+			once.Do(func() { time.Sleep(30 * time.Millisecond) })
+		}, nil)
+		defer restore()
+
+		if _, _, err := HubPageWithContext(context.Background(), st, nil, nil, Params{
+			Contribution:  "memory",
+			Limit:         50,
+			AsOfDay:       "2026-12-25",
+			ResidentBytes: 16384,
+		}); err != nil {
+			t.Fatalf("non-cold 16K HubPageWithContext: %v", err)
+		}
+
+		got := getLogs()
+		found := false
+		for _, line := range got {
+			if strings.Contains(line, "memsrc: pool build: cold=false") {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("expected non-cold slow pool build log (cold=false), got:\n%s", strings.Join(got, "\n"))
+		}
+	})
+
+	t.Run("non_cold_slow_standing_build", func(t *testing.T) {
+		ClearPagePoolCache()
+		t.Cleanup(ClearPagePoolCache)
+
+		st := makeStandingTestState(4, "non-cold-standing")
+		clearLogs, getLogs := withDiagSink(t, 10*time.Second, 1*time.Nanosecond)
+
+		// Warm 4K standing slot so the subsequent 16K standing build has coldBuild == false.
+		if _, err := StandingEntriesWithContext(context.Background(), st, nil, nil, Params{
+			AsOfDay:         "2026-12-25",
+			ResidentBytes:   4096,
+			StandingProfile: StandingProfileLegacy,
+		}); err != nil {
+			t.Fatalf("warm 4K StandingEntriesWithContext: %v", err)
+		}
+		clearLogs()
+
+		if _, err := StandingEntriesWithContext(context.Background(), st, nil, nil, Params{
+			AsOfDay:         "2026-12-25",
+			ResidentBytes:   16384,
+			StandingProfile: StandingProfileLegacy,
+		}); err != nil {
+			t.Fatalf("non-cold 16K StandingEntriesWithContext: %v", err)
+		}
+
+		got := getLogs()
+		found := false
+		for _, line := range got {
+			if strings.Contains(line, "memsrc: standing build: cold=false") {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("expected non-cold slow standing build log (cold=false), got:\n%s", strings.Join(got, "\n"))
+		}
+	})
+
+	t.Run("non_cold_fast_builds_silent", func(t *testing.T) {
+		ClearPagePoolCache()
+		t.Cleanup(ClearPagePoolCache)
+
+		st := makeStandingTestState(4, "non-cold-fast")
+		clearLogs, getLogs := withDiagSink(t, 10*time.Second, 10*time.Second)
+
+		// Warm both poolBase and standingCache with 4K.
+		if _, _, err := HubPageWithContext(context.Background(), st, nil, nil, Params{
+			Contribution:  "memory",
+			Limit:         50,
+			AsOfDay:       "2026-12-25",
+			ResidentBytes: 4096,
+		}); err != nil {
+			t.Fatalf("warm 4K HubPageWithContext: %v", err)
+		}
+		clearLogs()
+
+		// Non-cold 16K build finishes well below 10s slowBuild/slowWait -> must emit zero logs.
+		if _, _, err := HubPageWithContext(context.Background(), st, nil, nil, Params{
+			Contribution:  "memory",
+			Limit:         50,
+			AsOfDay:       "2026-12-25",
+			ResidentBytes: 16384,
+		}); err != nil {
+			t.Fatalf("fast non-cold 16K HubPageWithContext: %v", err)
+		}
+
+		if got := getLogs(); len(got) != 0 {
+			t.Fatalf("expected zero logs for fast non-cold builds, got:\n%s", strings.Join(got, "\n"))
+		}
+	})
 }

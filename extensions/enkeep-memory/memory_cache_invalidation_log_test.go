@@ -243,6 +243,7 @@ func TestStandingCache_AppMarkWrongDeleteAndSnapshotSwitchDuringBuild(t *testing
 				}
 
 				// Perform the real user/app operation while R1 is paused inside standing build.
+				genBefore := a.memCacheGeneration()
 				st.Lock()
 				switch op {
 				case "mark_wrong":
@@ -267,6 +268,10 @@ func TestStandingCache_AppMarkWrongDeleteAndSnapshotSwitchDuringBuild(t *testing
 				}
 				a.c.Publish()
 				st.Unlock()
+				if a.memCacheGeneration() <= genBefore {
+					close(resume)
+					t.Fatalf("%s Publish did not advance memCacheGeneration (%d -> %d)", op, genBefore, a.memCacheGeneration())
+				}
 
 				close(resume)
 				r1Res := <-r1Done
