@@ -1,3 +1,4 @@
 The owner handed you the collaboration pipeline for task task_booking ("Check the itinerary"). Continue it in place at stage 2/3 (stage_index=1, stage_id=check_dates, role=@review).
 The owner added "Check the return date."
+To settle this stage yourself, do its work first, then call task_review(todo_id="task_booking", verdict="stage", stage={"stage_index":1,"round":1,"verdict":"pass" or "changes","reviewed":"what you looked at","head":"0123456789abcdef0123456789abcdef01234567","findings":["only with changes: what to fix"]}). It is recorded as your result, not @review's, and the pipeline goes on. The task itself still needs its own review at the end.
 Reply in 日本語 unless the user requests another language.

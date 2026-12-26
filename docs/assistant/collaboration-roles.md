@@ -165,6 +165,15 @@ commit the implementing stage reported. A receipt is accepted only when the stag
 non-final stage advances the pipeline and the next stage's prompt is sent to the agent already working the task. The
 final review's `pass` moves the pipeline to `pending_review`; nothing is inferred from an agent merely stopping.
 
+The task's supervisor hands in the result itself for a stage that never started (no Agent on the computer could take
+it, `not_started` on its blocked attempt), or for a pipeline that was handed to it: `task_review(verdict="stage",
+stage={stage_index, round, verdict, reviewed, head?, artifact_ref?, findings?})`. Only the conversation that supervises
+the task now may, only for the current stage and round, and under the stage's own contract; a stage an Agent has is
+reported by that Agent. `reviewed` says what was looked at and becomes the attempt's summary, and the attempt names the
+`supervisor` instead of passing for the stage role's work. A parallel stage is answered as a whole. A refusal changes
+nothing, and the same result sent twice is recorded once. While its supervisor has a pipeline, the pipeline no longer
+holds back the task's own review.
+
 A review's `changes` sends the work back to the previous stage, at most `max_rework_rounds` times, carrying the review's
 findings, the commit and the summary. At the cap, or on a blocked report, the pipeline moves to `needs_user`.
 `task_review(verdict="rework")` on an active read-only review or verify stage follows the same orchestration path: it

@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/deliveryverify"
 	"github.com/nwverse/persona/server/internal/assistant/reqbody"
 	"github.com/nwverse/persona/server/internal/assistant/reworkescalation"
+	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/toolscope"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -794,37 +795,31 @@ func (s *Service) leaderTaskReview(ctx context.Context, machine, session string,
 // and no other task is reachable: it is the leader's direct worker (its ledger names this leader) or nothing.
 func (s *Service) leaderReview(ctx context.Context, lead TodoAgent, args json.RawMessage) (string, error) {
 	var a struct {
-		TodoID           string                          `json:"todo_id"`
-		Verdict          string                          `json:"verdict"`
-		ReworkKind       string                          `json:"rework_kind"`
-		QualityDefect    bool                            `json:"quality_defect"`
-		Checks           []ReviewCheck                   `json:"checks"`
-		Note             string                          `json:"note"`
-		Reason           string                          `json:"reason"`
-		Headline         string                          `json:"headline"`
-		Options          []DecisionOption                `json:"options"`
-		Recommend        string                          `json:"recommend"`
-		Findings         *findingReview                  `json:"findings_review"`
-		AutoReviewWaiver *assistantwire.AutoReviewWaiver `json:"auto_review_waiver"`
+		TodoID           string                                 `json:"todo_id"`
+		Verdict          string                                 `json:"verdict"`
+		ReworkKind       string                                 `json:"rework_kind"`
+		QualityDefect    bool                                   `json:"quality_defect"`
+		Checks           []ReviewCheck                          `json:"checks"`
+		Note             string                                 `json:"note"`
+		Reason           string                                 `json:"reason"`
+		Headline         string                                 `json:"headline"`
+		Options          []DecisionOption                       `json:"options"`
+		Recommend        string                                 `json:"recommend"`
+		Findings         *findingReview                         `json:"findings_review"`
+		AutoReviewWaiver *assistantwire.AutoReviewWaiver        `json:"auto_review_waiver"`
+		StageResult      *assistantwire.RolePipelineStageResult `json:"stage"`
 	}
 	if err := reqbody.DecodeTaskArgsWithAlias(args, &a, "todo_id", "id", ""); err != nil {
-		return "", reqbody.FormatTaskArgsError("a task leader's task_review takes only the fields its schema lists", err, "todo_id*, verdict*, rework_kind, quality_defect, checks, note, headline, reason, recommend, options, findings_review")
+		return "", reqbody.FormatTaskArgsError("a task leader's task_review takes only the fields its schema lists", err, "todo_id*, verdict*, rework_kind, quality_defect, checks, note, headline, reason, recommend, options, findings_review, stage")
 	}
 	a.Note = strings.TrimSpace(a.Note)
 	a.ReworkKind = strings.TrimSpace(a.ReworkKind)
-	switch a.Verdict {
-	case reviewAccepted, reviewRework, reviewNeedsUser, reviewCancelled, reviewFindings:
-	default:
-		return "", errors.New("verdict must be accepted, rework, needs_user, cancelled or findings")
-	}
-	if err := taskapp.ValidateReworkClassification(a.Verdict, a.ReworkKind, a.QualityDefect); err != nil {
+	unmet := slices.ContainsFunc(a.Checks, func(c ReviewCheck) bool { return !c.Met })
+	if err := taskapp.ValidateLeaderVerdict(a.Verdict, a.ReworkKind, a.Note, a.QualityDefect, unmet); err != nil {
 		return "", err
 	}
 	if err := codereview.NormalizeAutoReviewWaiver(a.Verdict, a.AutoReviewWaiver); err != nil {
 		return "", err
-	}
-	if a.Verdict == reviewRework && a.Note == "" && !slices.ContainsFunc(a.Checks, func(c ReviewCheck) bool { return !c.Met }) {
-		return "", errors.New("rework: say what is missing (a check that is not met, or note)")
 	}
 	t, ok := s.todoNow(strings.TrimSpace(a.TodoID))
 	if !ok {
@@ -832,6 +827,9 @@ func (s *Service) leaderReview(ctx context.Context, lead TodoAgent, args json.Ra
 	}
 	if cur, supervised, reachable := s.leaderSupervisor(t); !supervised || !reachable || cur.MachineID != lead.MachineID || cur.SessionID != lead.SessionID {
 		return "", fmt.Errorf("task %s is not one of your workers: you review the workers you handed out with task_plan, nothing else", t.ID)
+	}
+	if a.Verdict == taskapp.ReviewStageResult {
+		return rolepipeline.SupervisorResult(ctx, s.rolePipelineManagerHost(), t.ID, lead.SessionID, a.StageResult, time.Now())
 	}
 	if len(a.Options) > 0 {
 		if a.Verdict != reviewNeedsUser {

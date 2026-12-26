@@ -20,6 +20,12 @@
 - `withdraw_needs_user` (accepted only, task in `needs_user`): the supervisor or main withdraws the ask and closes silently, with no card or push.
 - A start may opt into idle-tab cleanup after an accepted `done` unless `user_check`; report tabs as closed, skipped or pending, and never close tabs yourself. Replace stopped Agents with `agent_start`.
 
+## `stage`
+
+- Settles the current stage of the task's collaboration pipeline, never the task. For a stage that did not start (for example, no read-only Agent on its computer), or one handed to you. A stage an Agent has is reported by that Agent.
+- Do the stage's work first. `stage`: `stage_index` and `round` as the handoff message gives them (a refusal names the current ones), `verdict` (`pass`, or for a review also `changes` with `findings`), `reviewed` (what you looked at; kept with the result), and `head` or `artifact_ref` when the stage's contract asks for one. A review names the exact commit it reviewed.
+- It is recorded as yours, not the stage role's. The next stage starts, `changes` goes back to the earlier stage, and after the last stage the task waits for its usual review.
+
 ## `rework`
 
 - `note` holds concrete instructions for the Agent, in the owner's language.
