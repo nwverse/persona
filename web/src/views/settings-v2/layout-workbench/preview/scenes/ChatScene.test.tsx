@@ -208,3 +208,58 @@ it("counts adopted footer pins before context filtering and exempts unadopted de
   expect(partialFooter.querySelector('[data-ui-placement="core/message.turn-usage"]')).not.toBeNull();
   await initI18n("zh-Hans");
 });
+
+it("keeps all task-tray capsules visible in ChatScene even when a saved limit is present", async () => {
+  const { initI18n } = await import("../../../../../i18n");
+  await initI18n("en");
+  const scope = uIPlacementScope("web:regular");
+  const regionId = uIPlacementRegionID("core/conversation.task-tray");
+  const binding = { hosts: ["web"] };
+  const capsuleIds = [
+    "core/conversation.task-tray-needs",
+    "core/conversation.task-tray-running",
+    "core/conversation.task-tray-verify",
+    "core/conversation.task-tray-finished",
+  ];
+  for (const limit of [0, 1]) {
+    const bucket: UIPlacementBucket = {
+      scope,
+      region_id: regionId,
+      limit,
+      entries: [
+        { id: uIPlacementID("core/conversation.task-tray-bar"), binding, visibility: "pinned" },
+        ...capsuleIds.map((id) => ({ id: uIPlacementID(id), binding, visibility: "pinned" as const })),
+      ],
+    };
+    const source: PublicPlacements = {
+      layout: {
+        owner: { kind: "hub_public", hub_scope: "test", manager_id: uIPlacementManagerID("owner") },
+        revision: uIPlacementRevision(`rev-tray-${limit}`),
+        baseline: [bucket],
+        overrides: [],
+      },
+      effective: [bucket],
+      recommendation: { digest: "tray-rec", baseline: [bucket] },
+    };
+    const { regionsById } = withNavigationPreferences(createWorkbenchProjection(source)(scope, "regular"), [], false);
+    expect(regionsById.get(regionId)?.region.limitConfig).toBeUndefined();
+    const scene = document.createElement("div");
+    scene.innerHTML = renderToStaticMarkup(
+      <ChatScene
+        formFactor="regular"
+        chatLogicalWidth={820}
+        regionsById={regionsById}
+        activeRegionId={regionId}
+        focusedItemId={null}
+        showHidden={false}
+        onSelectZone={vi.fn()}
+        onSelectItem={vi.fn()}
+      />,
+    );
+    const tray = scene.querySelector<HTMLElement>('[data-uil-slot="core/conversation.task-tray"]')!;
+    for (const id of capsuleIds) {
+      expect(tray.querySelector(`[data-ui-placement="${id}"]`), `limit=${limit} ${id}`).not.toBeNull();
+    }
+  }
+  await initI18n("zh-Hans");
+});

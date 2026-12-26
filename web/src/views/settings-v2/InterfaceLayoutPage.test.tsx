@@ -4864,4 +4864,51 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     expect(selectedBar.textContent).toContain(t("settings-ui-layout.item_header_tasks_desc"));
   });
 
+  it("hides limit controls on Web for surfaces without a More menu while keeping Harmony and Agents directory limits", async () => {
+    const snapshot = makeSnapshot({ withSecondEntry: true });
+    for (const regionId of [
+      "core/conversation.task-tray",
+      "core/inbox.list-toolbar",
+      "core/tasks.board-toolbar",
+      "core/overview.header",
+    ]) {
+      snapshot.layout.overrides.push({
+        region_id: uIPlacementRegionID(regionId),
+        scope: uIPlacementScope("web:regular"),
+        limit: 1,
+      });
+    }
+    const { patches } = await seedLivePlacements(snapshot);
+    await act(async () => root.render(<InterfaceLayoutPage />));
+    await flush(12);
+
+    // Web scope: the four no-More regions show no limit stepper and never clear saved limits.
+    for (const regionId of [
+      "core/conversation.task-tray",
+      "core/inbox.list-toolbar",
+      "core/tasks.board-toolbar",
+      "core/overview.header",
+    ]) {
+      expect(host.querySelector(`[data-testid="uil-limit-${regionId}"]`), `${regionId}@web:regular`).toBeNull();
+    }
+    expect(host.querySelector('[data-testid="uil-limit-core/agents.directory-actions"]')).not.toBeNull();
+    expect(patches).toHaveLength(0);
+
+    // Switch editing scope to HarmonyOS compact: inbox.list-toolbar and tasks.board-toolbar retain limit controls.
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-testid="uil-scope-trigger"]')!.click();
+    });
+    await flush();
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-scope-value="harmony:compact"]')!.click();
+    });
+    await flush(10);
+
+    expect(host.querySelector('[data-testid="uil-limit-core/inbox.list-toolbar"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="uil-limit-core/tasks.board-toolbar"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="uil-limit-core/conversation.task-tray"]')).toBeNull();
+    expect(host.querySelector('[data-testid="uil-limit-core/overview.header"]')).toBeNull();
+    expect(patches).toHaveLength(0);
+  });
+
 });

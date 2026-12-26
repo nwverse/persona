@@ -499,7 +499,7 @@ export function ChatScene({
   const taskTrayCapsules = shown(taskTrayBarEntry)
     ? chatTaskTrayRegion.items.filter(
         (e) => e.item.id !== "core/conversation.task-tray-bar" && shown(e),
-      ).slice(0, chatTaskTrayRegion.limit ?? undefined).filter(
+      ).filter(
         (e) => taskTrayExpanded || PRIMARY_TRAY_IDS.has(e.item.id) || focusedItemId === e.item.id,
       )
     : [];
