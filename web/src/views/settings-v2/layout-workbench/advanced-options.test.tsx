@@ -14,9 +14,10 @@ vi.hoisted(() => {
 import { initI18n } from "../../../i18n";
 import { loadPages } from "../../../lib/lazy-page";
 import * as client from "../../../lib/ui-placements-client";
+import { COMPACT_FOCUS_PRESET_ID } from "../../../lib/ui-placements-edits";
 import {
   uIPlacementID, uIPlacementManagerID, uIPlacementRegionID, uIPlacementRevision, uIPlacementScope, uIPlacementVariantID,
-  type UIPlacementBucket,
+  type UIPlacementBucket, type UIPlacementPlan,
 } from "../../../lib/ui-placements-wire";
 import { resetSidebarRowDisplay, setSidebarRowDisplayOption } from "../../../lib/sidebar-display";
 import { isAdvancedItem, isAdvancedScene, WORKBENCH_REGIONS, type WorkbenchItemDef } from "../interface-layout-catalog";
@@ -500,15 +501,32 @@ describe("plans and writes", () => {
   const lastOps = () => (patch.mock.calls.at(-1) as [{ operations: unknown[] }])[0].operations;
   const opsOf = async (run: () => void) => { patch.mockClear(); await act(async () => run()); await flush(2); expect(patch).toHaveBeenCalledTimes(1); return lastOps(); };
 
+  /** What the server would answer: it plans the complete layout and knows nothing of the switch. */
+  const serverPlan = (source: UIPlacementPlan["source"]): UIPlacementPlan => ({
+    owner: snapshot().layout.owner, revision: uIPlacementRevision("r1"), scope: REGULAR, source, plan_digest: "p1",
+    changes: [["core/conversation.header", TASKS], [CHROME, "core/conversation.goal-bar"], [TRAY, "core/conversation.task-tray-needs"]].map(([region, id]) => ({
+      key: `${region}:${id}:visibility`, region_id: uIPlacementRegionID(region!), id: uIPlacementID(id!), leaf: "visibility", write_scope: REGULAR,
+      target: { visibility: "pinned" }, state: "update",
+    })),
+  });
+
   async function everything(on: boolean) {
     localStorage.setItem(KEY, on ? "1" : "0");
+    const state = snapshot();
+    state.recommendation.presets = [{ id: COMPACT_FOCUS_PRESET_ID, overrides: [] }];
+    vi.mocked(client.usePublicUIPlacements).mockReturnValue(state);
+    vi.spyOn(client, "usePublicUIPlacementsCapabilities").mockReturnValue({ ...client.publicPlacementsCapabilities(), planV1: true });
+    vi.spyOn(client, "fetchPublicUIPlacementPlan").mockImplementation(async ({ source }) => serverPlan(source));
     await harness();
     expect(controller.navigation.advancedOptions).toBe(on);
     await act(async () => controller.navigation.setPendingCopyTarget(uIPlacementScope("web:compact")));
     const shown = (id: string) => controller.layout.shownRegionsById.get(id)!;
+    await act(async () => controller.preset.expand());
+    await flush(2);
     const out = {
-      overall: controller.overallAdoption.plan,
-      preset: controller.preset.plan,
+      overall: controller.overallAdoption.serverPlan,
+      summary: controller.overallAdoption.serverSummary,
+      preset: controller.preset.serverPlan,
       restore: controller.restore.resetPlan,
       copy: controller.copyDiff.plan,
       canReset: [PROCESS, SIDEBAR, CHROME].map((id) => controller.status.canResetRegion(shown(id))),
@@ -524,7 +542,8 @@ describe("plans and writes", () => {
     const on = await everything(true);
     expect(off).toEqual(on);
     // And they do cover the advanced controls.
-    for (const part of [off.overall, off.restore, off.copy]) expect(JSON.stringify(part)).toContain("core/conversation.task-tray-");
+    expect(off.summary?.totalChanges).toBe(3);
+    for (const part of [off.overall, off.preset, off.restore, off.copy]) expect(JSON.stringify(part)).toContain("core/conversation.task-tray-");
     expect(JSON.stringify(off.overall)).toContain("core/conversation.goal-bar");
     expect(JSON.stringify(off.resetSidebar)).toContain(TIMESTAMP);
     expect(off.canReset).toEqual([true, true, false]);
