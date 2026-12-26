@@ -91,6 +91,19 @@
   }
 }
 
+/* "Advanced options": its words and the shared switch. */
+.uil-advanced-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 30px;
+  color: var(--ink-2);
+  font-size: var(--text-label);
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
 /* Unified Single-Row Bar Triggers */
 .uil-locate-wrap {
   position: relative;

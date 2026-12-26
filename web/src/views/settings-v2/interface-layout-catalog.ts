@@ -99,6 +99,8 @@ export interface WorkbenchItemDef {
   menuOnly?: boolean;
   formFactors?: readonly UIPlacementFormFactor[];
   management?: WorkbenchManagementLink;
+  /** Rarely adjusted: the workbench shows it only with "Advanced options" on. Display only, writes always cover it. */
+  advanced?: boolean;
 }
 
 export interface WorkbenchRegionDef {
@@ -394,6 +396,7 @@ export const WORKBENCH_REGIONS: readonly WorkbenchRegionDef[] = [
       },
       {
         id: "core/navigation.conversation-direction-todos",
+        advanced: true,
         titleKey: "settings-ui-layout.item_sidebar_conv_direction_todos",
         descKey: "settings-ui-layout.item_sidebar_conv_direction_todos_desc",
         icon: "todo",
@@ -401,6 +404,7 @@ export const WORKBENCH_REGIONS: readonly WorkbenchRegionDef[] = [
       },
       {
         id: "core/navigation.conversation-direction-details",
+        advanced: true,
         titleKey: "settings-ui-layout.item_sidebar_conv_direction_details",
         descKey: "settings-ui-layout.item_sidebar_conv_direction_details_desc",
         icon: "arrowUpRight",
@@ -408,6 +412,7 @@ export const WORKBENCH_REGIONS: readonly WorkbenchRegionDef[] = [
       },
       {
         id: "core/navigation.conversation-row-todo-tag",
+        advanced: true,
         titleKey: "settings-ui-layout.item_sidebar_conv_row_todo_tag",
         descKey: "settings-ui-layout.item_sidebar_conv_row_todo_tag_desc",
         icon: "todo",
@@ -415,6 +420,7 @@ export const WORKBENCH_REGIONS: readonly WorkbenchRegionDef[] = [
       },
       {
         id: "core/navigation.conversation-row-machine",
+        advanced: true,
         titleKey: "settings-ui-layout.item_sidebar_conv_row_machine",
         descKey: "settings-ui-layout.item_sidebar_conv_row_machine_desc",
         icon: "machine",
@@ -422,6 +428,7 @@ export const WORKBENCH_REGIONS: readonly WorkbenchRegionDef[] = [
       },
       {
         id: "core/navigation.conversation-row-origin",
+        advanced: true,
         titleKey: "settings-ui-layout.item_sidebar_conv_row_origin",
         descKey: "settings-ui-layout.item_sidebar_conv_row_origin_desc",
         icon: "fork",
@@ -429,6 +436,7 @@ export const WORKBENCH_REGIONS: readonly WorkbenchRegionDef[] = [
       },
       {
         id: "core/navigation.conversation-row-timestamp",
+        advanced: true,
         titleKey: "settings-ui-layout.item_sidebar_conv_row_timestamp",
         descKey: "settings-ui-layout.item_sidebar_conv_row_timestamp_desc",
         icon: "clock",
@@ -436,6 +444,7 @@ export const WORKBENCH_REGIONS: readonly WorkbenchRegionDef[] = [
       },
       {
         id: "core/navigation.conversation-row-secondary-hints",
+        advanced: true,
         titleKey: "settings-ui-layout.item_sidebar_conv_row_secondary_hints",
         descKey: "settings-ui-layout.item_sidebar_conv_row_secondary_hints_desc",
         icon: "info",
@@ -443,6 +452,7 @@ export const WORKBENCH_REGIONS: readonly WorkbenchRegionDef[] = [
       },
       {
         id: "core/navigation.conversation-row-direction-badge",
+        advanced: true,
         titleKey: "settings-ui-layout.item_sidebar_conv_row_direction_badge",
         descKey: "settings-ui-layout.item_sidebar_conv_row_direction_badge_desc",
         icon: "target",
@@ -1097,9 +1107,9 @@ export const WORKBENCH_REGIONS: readonly WorkbenchRegionDef[] = [
       { id: "core/conversation.relation-bar", titleKey: "settings-ui-layout.item_chrome_relation_bar", descKey: "settings-ui-layout.item_chrome_relation_bar_desc", icon: "branch", defaultVisibility: "pinned" },
       { id: "core/conversation.topics-bar", titleKey: "settings-ui-layout.item_chrome_topics_bar", descKey: "settings-ui-layout.item_chrome_topics_bar_desc", icon: "tag", defaultVisibility: "pinned" },
       { id: "core/conversation.pinned-anchor-bar", titleKey: "settings-ui-layout.item_chrome_pinned_anchor", descKey: "settings-ui-layout.item_chrome_pinned_anchor_desc", icon: "pin", defaultVisibility: "pinned" },
-      { id: "core/conversation.goal-bar", titleKey: "settings-ui-layout.item_chrome_goal_bar", descKey: "settings-ui-layout.item_chrome_goal_bar_desc", icon: "target", defaultVisibility: "pinned" },
-      { id: "core/conversation.running-status-bar", titleKey: "settings-ui-layout.item_chrome_running_status", descKey: "settings-ui-layout.item_chrome_running_status_desc", icon: "sparkles", defaultVisibility: "pinned" },
-      { id: "core/conversation.queue-strip", titleKey: "settings-ui-layout.item_chrome_queue_strip", descKey: "settings-ui-layout.item_chrome_queue_strip_desc", icon: "clock", defaultVisibility: "pinned" },
+      { id: "core/conversation.goal-bar", titleKey: "settings-ui-layout.item_chrome_goal_bar", descKey: "settings-ui-layout.item_chrome_goal_bar_desc", icon: "target", defaultVisibility: "pinned", advanced: true },
+      { id: "core/conversation.running-status-bar", titleKey: "settings-ui-layout.item_chrome_running_status", descKey: "settings-ui-layout.item_chrome_running_status_desc", icon: "sparkles", defaultVisibility: "pinned", advanced: true },
+      { id: "core/conversation.queue-strip", titleKey: "settings-ui-layout.item_chrome_queue_strip", descKey: "settings-ui-layout.item_chrome_queue_strip_desc", icon: "clock", defaultVisibility: "pinned", advanced: true },
       { id: "core/conversation.question-outline", titleKey: "settings-ui-layout.item_chrome_question_outline", descKey: "settings-ui-layout.item_chrome_question_outline_desc", icon: "list", defaultVisibility: "hidden" },
     ],
   },
@@ -1117,15 +1127,15 @@ export const WORKBENCH_REGIONS: readonly WorkbenchRegionDef[] = [
       { id: "default", titleKey: "settings-ui-layout.variant_task_tray_default", descKey: "settings-ui-layout.variant_task_tray_default_desc", thumb: "standard" },
     ],
     items: [
-      { id: "core/conversation.task-tray-bar", titleKey: "settings-ui-layout.item_tray_bar", descKey: "settings-ui-layout.item_tray_bar_desc", icon: "layers", defaultVisibility: "pinned" },
-      { id: "core/conversation.task-tray-needs", titleKey: "lib-state-labels.needs_you", descKey: "settings-ui-layout.item_tray_needs_desc", icon: "flag", defaultVisibility: "pinned" },
-      { id: "core/conversation.task-tray-running", titleKey: "settings-ui-layout.item_tray_running", descKey: "settings-ui-layout.item_tray_running_desc", icon: "activity", defaultVisibility: "pinned" },
-      { id: "core/conversation.task-tray-verify", titleKey: "settings-ui-layout.item_tray_verify", descKey: "settings-ui-layout.item_tray_verify_desc", icon: "check", defaultVisibility: "pinned" },
-      { id: "core/conversation.task-tray-parked", titleKey: "settings-ui-layout.item_tray_parked", descKey: "settings-ui-layout.item_tray_parked_desc", icon: "clock", defaultVisibility: "pinned" },
-      { id: "core/conversation.task-tray-review", titleKey: "settings-ui-layout.item_tray_review", descKey: "settings-ui-layout.item_tray_review_desc", icon: "eye", defaultVisibility: "pinned" },
-      { id: "core/conversation.task-tray-finished", titleKey: "settings-ui-layout.item_tray_finished", descKey: "settings-ui-layout.item_tray_finished_desc", icon: "check", defaultVisibility: "pinned" },
-      { id: "core/conversation.task-tray-wrapup", titleKey: "settings-ui-layout.item_tray_wrapup", descKey: "settings-ui-layout.item_tray_wrapup_desc", icon: "inbox", defaultVisibility: "pinned" },
-      { id: "core/conversation.task-tray-summary", titleKey: "settings-ui-layout.item_tray_summary", descKey: "settings-ui-layout.item_tray_summary_desc", icon: "sparkles", defaultVisibility: "pinned" },
+      { id: "core/conversation.task-tray-bar", titleKey: "settings-ui-layout.item_tray_bar", descKey: "settings-ui-layout.item_tray_bar_desc", icon: "layers", defaultVisibility: "pinned", advanced: true },
+      { id: "core/conversation.task-tray-needs", titleKey: "lib-state-labels.needs_you", descKey: "settings-ui-layout.item_tray_needs_desc", icon: "flag", defaultVisibility: "pinned", advanced: true },
+      { id: "core/conversation.task-tray-running", titleKey: "settings-ui-layout.item_tray_running", descKey: "settings-ui-layout.item_tray_running_desc", icon: "activity", defaultVisibility: "pinned", advanced: true },
+      { id: "core/conversation.task-tray-verify", titleKey: "settings-ui-layout.item_tray_verify", descKey: "settings-ui-layout.item_tray_verify_desc", icon: "check", defaultVisibility: "pinned", advanced: true },
+      { id: "core/conversation.task-tray-parked", titleKey: "settings-ui-layout.item_tray_parked", descKey: "settings-ui-layout.item_tray_parked_desc", icon: "clock", defaultVisibility: "pinned", advanced: true },
+      { id: "core/conversation.task-tray-review", titleKey: "settings-ui-layout.item_tray_review", descKey: "settings-ui-layout.item_tray_review_desc", icon: "eye", defaultVisibility: "pinned", advanced: true },
+      { id: "core/conversation.task-tray-finished", titleKey: "settings-ui-layout.item_tray_finished", descKey: "settings-ui-layout.item_tray_finished_desc", icon: "check", defaultVisibility: "pinned", advanced: true },
+      { id: "core/conversation.task-tray-wrapup", titleKey: "settings-ui-layout.item_tray_wrapup", descKey: "settings-ui-layout.item_tray_wrapup_desc", icon: "inbox", defaultVisibility: "pinned", advanced: true },
+      { id: "core/conversation.task-tray-summary", titleKey: "settings-ui-layout.item_tray_summary", descKey: "settings-ui-layout.item_tray_summary_desc", icon: "sparkles", defaultVisibility: "pinned", advanced: true },
     ],
   },
   {
@@ -1153,10 +1163,11 @@ export const WORKBENCH_REGIONS: readonly WorkbenchRegionDef[] = [
           route: { category: "automation", anchor: "background-folded" },
         },
       },
-      { id: "core/message.thinking-block", titleKey: "settings-ui-layout.item_process_thinking", descKey: "settings-ui-layout.item_process_thinking_desc", icon: "light", defaultVisibility: "pinned" },
-      { id: "core/message.work-steps", titleKey: "settings-ui-layout.item_process_work_steps", descKey: "settings-ui-layout.item_process_work_steps_desc", icon: "tool", defaultVisibility: "pinned" },
+      { id: "core/message.thinking-block", titleKey: "settings-ui-layout.item_process_thinking", descKey: "settings-ui-layout.item_process_thinking_desc", icon: "light", defaultVisibility: "pinned", advanced: true },
+      { id: "core/message.work-steps", titleKey: "settings-ui-layout.item_process_work_steps", descKey: "settings-ui-layout.item_process_work_steps_desc", icon: "tool", defaultVisibility: "pinned", advanced: true },
       {
         id: "core/message.answer-body",
+        advanced: true,
         visibilityLocked: true,
         protectedReasonKey: "settings-ui-layout.protected_answer_body_reason",
         titleKey: "settings-ui-layout.item_process_answer_body",
@@ -1164,8 +1175,8 @@ export const WORKBENCH_REGIONS: readonly WorkbenchRegionDef[] = [
         icon: "chat",
         defaultVisibility: "pinned",
       },
-      { id: "core/message.turn-sources", titleKey: "settings-ui-layout.item_process_turn_sources", descKey: "settings-ui-layout.item_process_turn_sources_desc", icon: "web", defaultVisibility: "pinned" },
-      { id: "core/message.turn-changes", titleKey: "settings-ui-layout.item_process_turn_changes", descKey: "settings-ui-layout.item_process_turn_changes_desc", icon: "file", defaultVisibility: "pinned" },
+      { id: "core/message.turn-sources", titleKey: "settings-ui-layout.item_process_turn_sources", descKey: "settings-ui-layout.item_process_turn_sources_desc", icon: "web", defaultVisibility: "pinned", advanced: true },
+      { id: "core/message.turn-changes", titleKey: "settings-ui-layout.item_process_turn_changes", descKey: "settings-ui-layout.item_process_turn_changes_desc", icon: "file", defaultVisibility: "pinned", advanced: true },
     ],
   },
   {
@@ -2503,4 +2514,11 @@ export function getWorkbenchRegion(id: string): WorkbenchRegionDef | undefined {
 
 export function getWorkbenchItem(id: string): { region: WorkbenchRegionDef; item: WorkbenchItemDef } | undefined {
   return ITEM_LOOKUP.get(id);
+}
+
+/** True for an advanced control, or for a region that has nothing but advanced controls. */
+export function isAdvancedTarget(regionId: string, itemId?: string | null): boolean {
+  if (itemId) return Boolean(getWorkbenchItem(itemId)?.item.advanced);
+  const items = getWorkbenchRegion(regionId)?.items;
+  return Boolean(items?.length && items.every((item) => item.advanced));
 }

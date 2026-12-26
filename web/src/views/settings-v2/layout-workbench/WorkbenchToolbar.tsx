@@ -2,10 +2,11 @@
 // Unified 3-in-1 Device/Scope selector (with Preview-Only section), compact Scene selector (12 scenes),
 // integrated Search + Region Directory, unified Layout Tools menu (Preset / Copy / History / Restore),
 // Fullscreen toggle, and conditional Scope Mismatch strip (hidden when editing matches preview).
-import { Suspense, useState } from "react";
+import { Suspense, useRef, useState } from "react";
 import { t } from "../../../i18n";
 import { lazyPage } from "../../../lib/lazy-page";
 import { uIPlacementScope, type UIPlacementScope } from "../../../lib/ui-placements-wire";
+import { Switch } from "../../../ui/atoms";
 import { Icon, type IconName } from "../../../ui/icons";
 import { setTheme } from "../../theme";
 import type { WorkbenchScene } from "../interface-layout-catalog";
@@ -112,6 +113,8 @@ export function WorkbenchToolbar({
     setInspectorOpen,
     showHidden,
     setShowHidden,
+    advancedOptions,
+    setAdvancedOptions,
   } = navigation;
   const {
     toggleMenu,
@@ -130,7 +133,11 @@ export function WorkbenchToolbar({
     restoreOpen,
     restoreAlignRight,
   } = navigation.toolbar;
-  const { assistantName, totalHiddenCount, regionsById } = layout;
+  const { assistantName, totalHiddenCount, regionsById, customizedAdvancedCount } = layout;
+  const advancedRef = useRef<HTMLLabelElement>(null);
+  const advancedLabel = customizedAdvancedCount > 0
+    ? t("settings-ui-layout.advanced_options_customized", { count: customizedAdvancedCount })
+    : t("settings-ui-layout.advanced_options");
   const {
     resetPlan,
     openRestoreDialog,
@@ -448,6 +455,22 @@ export function WorkbenchToolbar({
         </div>
 
         <div className="uil-topbar-primary-right">
+          {/* Rarely adjusted controls: shown in the workbench only while this is on */}
+          <label ref={advancedRef} className="uil-advanced-toggle" title={t("settings-ui-layout.advanced_options_hint")}>
+            <span className="uil-advanced-label">{advancedLabel}</span>
+            <Switch
+              on={advancedOptions}
+              label={advancedLabel}
+              title={t("settings-ui-layout.advanced_options_hint")}
+              testId="uil-advanced-toggle"
+              onChange={(on) => {
+                setAdvancedOptions(on);
+                // The selected control and its popover may leave with this: keep the focus here.
+                advancedRef.current?.querySelector("button")?.focus({ preventScroll: true });
+              }}
+            />
+          </label>
+
           {/* 4. Unified Layout Tools Menu (Compact Focus / Copy to… / History / Restore defaults) */}
           <div className="uil-locate-wrap" ref={toolsRef}>
             <button

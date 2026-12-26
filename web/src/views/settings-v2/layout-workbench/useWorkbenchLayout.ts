@@ -31,7 +31,7 @@ export interface PendingPublicPreview {
 }
 
 export function useWorkbenchLayout(
-  { formFactor, effectiveScope, activeRegionId, feedFilter }: WorkbenchNavigation,
+  { formFactor, effectiveScope, activeRegionId, feedFilter, advancedOptions }: WorkbenchNavigation,
   pendingPreviews: readonly PendingPublicPreview[] = [],
 ) {
   const snapshot = usePublicUIPlacements();
@@ -93,10 +93,12 @@ export function useWorkbenchLayout(
   );
   const projected = projectScope(effectiveScope, formFactor);
   const projection = useMemo(
-    () => withNavigationPreferences(projected, overviewPrefs, sidebarNavModified, localDirectionBadge),
-    [projected, overviewPrefs, sidebarNavModified, localDirectionBadge],
+    () => withNavigationPreferences(projected, overviewPrefs, sidebarNavModified, localDirectionBadge, advancedOptions),
+    [projected, overviewPrefs, sidebarNavModified, localDirectionBadge, advancedOptions],
   );
-  const { resolvedRegions, visibleRegions, regionsById, overviewModified } = projection;
+  const {
+    resolvedRegions, regionsById, searchableRegions, visibleRegions, shownRegionsById, customizedAdvancedCount, overviewModified,
+  } = projection;
   const activeResolved = projection.activeRegion(activeRegionId);
   const activeRegion = activeResolved.region;
 
@@ -120,7 +122,7 @@ export function useWorkbenchLayout(
     [privateResolved.modified, visibleRegions],
   );
 
-  const feedDomains = useMemo(() => selectFeedDomains(resolvedRegions, feedFilter), [feedFilter, resolvedRegions]);
+  const feedDomains = useMemo(() => selectFeedDomains(visibleRegions, feedFilter), [feedFilter, visibleRegions]);
 
   const showPrivateSavedPromptsInFeed =
     feedFilter === "all" ||
@@ -132,7 +134,7 @@ export function useWorkbenchLayout(
     snapshot, displaySnapshot, privateSnapshot, sidebarPrefs, overviewPrefs, shownManagerId, assistantName,
     formFactor, effectiveScope, explicitPatchScope, readOnlyReason, privateReadOnlyReason,
     publicWritable, privateWritable, sidebarNavModified, overviewModified,
-    resolvedRegions, visibleRegions, regionsById, activeResolved, activeRegion, privateResolved, previewPinnedSavedPrompts,
+    resolvedRegions, regionsById, searchableRegions, visibleRegions, shownRegionsById, customizedAdvancedCount, activeResolved, activeRegion, privateResolved, previewPinnedSavedPrompts,
     totalHiddenCount, modifiedRegionCount, feedDomains, showPrivateSavedPromptsInFeed, isEntryAvailable,
   };
 }

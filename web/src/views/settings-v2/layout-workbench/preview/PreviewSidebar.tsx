@@ -1133,7 +1133,8 @@ export function PreviewSidebar({
                   return null;
                 })}
 
-                {localRowMaskCount > 0 && (
+                {/* The masked details are all advanced options: say nothing about them while those are off. */}
+                {localRowMaskCount > 0 && convRowTimestampEntry && (
                   <div className="uil-preview-local-row-mask" data-testid="uil-preview-local-row-mask">
                     <Icon name="monitor" size={11} className="shrink-0 text-ink-3" />
                     <span className="min-w-0 flex-1 truncate">

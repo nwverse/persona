@@ -524,6 +524,16 @@ export function ChatScene({
   const verticalProcessBlocks = visibleProcessBlocks.filter(
     (e) => e.item.id !== "core/message.background-activity",
   );
+  const answerBodyEntry = entryOf(messageProcessBlocksRegion, "core/message.answer-body");
+  const answerBody = (
+    <div className="flex flex-col gap-1.5 text-meta leading-relaxed text-ink">
+      <p className="m-0">{t("settings-ui-layout.sample_assistant_lead")}</p>
+      <ul className="m-0 flex flex-col gap-1 pl-4">
+        <li>{t("settings-ui-layout.sample_assistant_bullet_1")}</li>
+        <li>{t("settings-ui-layout.sample_assistant_bullet_2")}</li>
+      </ul>
+    </div>
+  );
 
   return (
     <div className="uil-real-main-col">
@@ -723,7 +733,7 @@ export function ChatScene({
                   </span>
                 </button>
               )}
-              <div
+              {verticalProcessBlocks.length > 0 && <div
                 className="flex flex-col gap-2"
                 data-testid="uil-preview-process-blocks"
                 data-process-block-order={verticalProcessBlocks.map((e) => e.item.id).join(",")}
@@ -782,13 +792,7 @@ export function ChatScene({
                         data-ui-focused={focused ? "true" : undefined}
                         onClick={pickItem("core/message.process-blocks", id)}
                       >
-                        <div className="flex flex-col gap-1.5 text-meta leading-relaxed text-ink">
-                          <p className="m-0">{t("settings-ui-layout.sample_assistant_lead")}</p>
-                          <ul className="m-0 flex flex-col gap-1 pl-4">
-                            <li>{t("settings-ui-layout.sample_assistant_bullet_1")}</li>
-                            <li>{t("settings-ui-layout.sample_assistant_bullet_2")}</li>
-                          </ul>
-                        </div>
+                        {answerBody}
                       </div>
                     );
                   }
@@ -843,8 +847,10 @@ export function ChatScene({
                   }
                   return null;
                 })}
-              </div>
+              </div>}
             </PreviewZone>
+            {/* Advanced options off: a plain reply, so the message actions below keep their context. Not a control. */}
+            {!answerBodyEntry && <div data-testid="uil-preview-plain-reply">{answerBody}</div>}
 
             {/* Approval & Action Cards (host-protected surface using real WorkGroupHeaderView + Button atoms) */}
             <PreviewZone
