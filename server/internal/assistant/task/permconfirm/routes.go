@@ -21,6 +21,7 @@ type planStartInput[T any] struct {
 	Permissions         []assistantwire.TaskPermissionPreview `json:"permissions"`
 	StartReadyOnly      bool                                  `json:"start_ready_only"`
 	ConfirmUnverified   []int                                 `json:"confirm_unverified"` // rows the owner starts although unverified (OwnerConfirmedSource)
+	Settle              bool                                  `json:"settle"`             // a preview that waits for what the card was shown without (Checks.Preview)
 }
 
 type planPermissionErrorBody struct {
@@ -53,14 +54,14 @@ func HandlePreview[T any](
 	r *http.Request,
 	fullRole func(*http.Request) bool,
 	ownerCtx func(context.Context) context.Context,
-	run func(ctx context.Context, planID string, edits []T, skipIndices, allowOverlapIndices []int) (assistantwire.PlanPermissionReview, error),
+	run func(ctx context.Context, planID string, edits []T, skipIndices, allowOverlapIndices []int, settle bool) (assistantwire.PlanPermissionReview, error),
 	writeErr func(http.ResponseWriter, *http.Request, error),
 ) {
 	in, ok := readPlanStart[T](w, r, fullRole)
 	if !ok {
 		return
 	}
-	review, err := run(ownerCtx(r.Context()), r.PathValue("id"), in.Tasks, in.SkipIndices, in.AllowOverlapIndices)
+	review, err := run(ownerCtx(r.Context()), r.PathValue("id"), in.Tasks, in.SkipIndices, in.AllowOverlapIndices, in.Settle)
 	if err != nil {
 		writeErr(w, r, err)
 		return

@@ -770,6 +770,11 @@ func CheckConfirmedReview(submitted, fresh []assistantwire.TaskPermissionPreview
 	return nil
 }
 
+// Changed refuses a plan start because review is what its card says now.
+func Changed(review PlanReview) error {
+	return &planPermissionConflict{review: review.review}
+}
+
 // ConflictReview extracts the fresh PlanPermissionReview when err is a permission preview conflict.
 func ConflictReview(err error) (*assistantwire.PlanPermissionReview, bool) {
 	var conflict *planPermissionConflict

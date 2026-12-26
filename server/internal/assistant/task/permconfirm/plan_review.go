@@ -4,10 +4,13 @@ import (
 	"errors"
 	"net/http"
 
+	"golang.org/x/sync/errgroup"
+
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/task/planproposal"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // PlanReview is the internal review result including stage zero snapshots for pipelines.
@@ -28,8 +31,13 @@ func (r PlanReview) InitialStage(i int) (assistantwire.RolePipelineStage, bool) 
 	return stage, ok
 }
 
+// tasksAtOnce is how many tasks of a plan are reviewed at the same time, so that several on one slow computer do not
+// each add their waiting.
+const tasksAtOnce = 8
+
 // BuildPlanReview runs permission review across all eligible tasks of a plan, preserving
-// stable task indices and propagating blocked_dependency across after/part_of links.
+// stable task indices and propagating blocked_dependency across after/part_of links. reviewOne is called for several
+// tasks at once.
 func BuildPlanReview[T any](
 	tasks []T,
 	skipIndices, allowOverlapIndices []int,
@@ -53,6 +61,9 @@ func BuildPlanReview[T any](
 	partOfs := make([]string, len(tasks))
 	reservedIDs := make([]string, len(tasks))
 	reuseIDs := make([]string, len(tasks))
+	stages, errs := make([]*assistantwire.RolePipelineStage, len(tasks)), make([]error, len(tasks))
+	var reviews errgroup.Group
+	reviews.SetLimit(tasksAtOnce)
 	for i, task := range tasks {
 		afters[i] = aftersOf(task)
 		partOfs[i] = partOfOf(task)
@@ -62,9 +73,20 @@ func BuildPlanReview[T any](
 			out.review.Permissions[i] = assistantwire.TaskPermissionPreview{AllowedModes: []string{}}
 			continue
 		}
-		preview, stage, err := reviewOne(i, task)
-		if err != nil {
-			return out, err
+		reviews.Go(func() error {
+			defer rpc.CatchHandlerPanic("the review of a task", &errs[i])
+			preview, stage, err := reviewOne(i, task)
+			if preview.AllowedModes == nil {
+				preview.AllowedModes = []string{}
+			}
+			out.review.Permissions[i], stages[i], errs[i] = preview, stage, err
+			return nil
+		})
+	}
+	_ = reviews.Wait()
+	for i, stage := range stages {
+		if errs[i] != nil {
+			return out, errs[i]
 		}
 		if stage != nil {
 			if out.initialStages == nil {
@@ -72,10 +94,6 @@ func BuildPlanReview[T any](
 			}
 			out.initialStages[i] = *stage
 		}
-		if preview.AllowedModes == nil {
-			preview.AllowedModes = []string{}
-		}
-		out.review.Permissions[i] = preview
 	}
 	out.review.ReadyCount, out.review.BlockedCount = BlockDependents(out.review.Permissions, afters, partOfs, reservedIDs, reuseIDs)
 	for i := range out.review.Permissions { // the server says why a row is unverified and which the owner may confirm

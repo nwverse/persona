@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/launcherkey"
+	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -292,8 +293,9 @@ func (c *Component) OwnService(ctx context.Context, machine, agent string) proto
 	cctx, cancel := context.WithTimeout(ctx, wait)
 	defer cancel()
 	if err := c.host.Call(cctx, machine, DeviceLaunchersOwnService, map[string]any{"agent": agent}, &st); err != nil {
-		if wait < ownServiceWait && cctx.Err() != nil {
-			return previous // a picker giving up early must not replace or renew the cached answer
+		cut := ctx.Err() != nil || cctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) // by a check, before this wait was over
+		if wait < ownServiceWait && cctx.Err() != nil || platform.InCheck(ctx) && cut {
+			return previous // a picker or a check giving up early must not replace or renew the cached answer
 		}
 		st = proto.OwnServiceState{Agent: agent}
 	}

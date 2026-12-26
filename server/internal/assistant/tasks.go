@@ -22,6 +22,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/feedwindow"
 	"github.com/nwverse/persona/server/internal/assistant/managedworkspace"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
 	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
 	"github.com/nwverse/persona/server/internal/assistant/task/planproposal"
@@ -34,6 +35,7 @@ import (
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/softfail"
 	"github.com/nwverse/persona/server/internal/stoploss"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
@@ -581,6 +583,7 @@ type tasksState struct {
 	planEdits  cardLocks
 	planStarts cardLocks
 	reviews    cardLocks
+	checks     permconfirm.Checks // the checks of open Start cards
 	// trustMu serializes the read-modify-writes of tasks.trust (trustKinds, forgetTrust), so that two plans
 	// remembered at once, or a forget racing a remember, do not drop each other's kinds.
 	trustMu sync.Mutex
@@ -1196,148 +1199,14 @@ func trustedTask(covered func(key string) bool, t PlanTask) bool {
 // repoLookup bounds asking a machine which repository a task's directory is in.
 const repoLookup = 5 * time.Second
 
-const (
-	// taskDirCacheTTL bounds reuse of structural directory/repository metadata across placement, plan, start, and admission.
-	taskDirCacheTTL        = 10 * time.Second
-	taskDirCacheMaxEntries = 256
-)
-
-type taskCacheEntry[T any] struct {
-	val T
-	exp time.Time
-}
-
-type taskCacheFlight[T any] struct {
-	done     chan struct{}
-	waiters  int
-	cancel   context.CancelFunc
-	cacheKey string
-	val      T
-	err      error
-}
-
-// taskMetaCache coalesces concurrent identical node metadata RPCs and caches bounded positive answers for taskDirCacheTTL.
-// Errors and uncacheable results are never stored. Canceling one waiter does not abort a flight shared with live peers,
-// while canceling the final waiter aborts the underlying RPC promptly.
-type taskMetaCache[T any] struct {
-	mu       sync.Mutex
-	entries  map[string]taskCacheEntry[T]
-	inFlight map[string]*taskCacheFlight[T]
-}
-
-func (c *taskMetaCache[T]) putLocked(now time.Time, key string, val T, aliases func(T) []string) {
-	c.putAtLocked(now, now.Add(taskDirCacheTTL), key, val, aliases)
-}
-
-func (c *taskMetaCache[T]) putAtLocked(now, exp time.Time, key string, val T, aliases func(T) []string) {
-	if c.entries == nil {
-		c.entries = map[string]taskCacheEntry[T]{}
-	}
-	keys := []string{key}
-	if aliases != nil {
-		for _, alias := range aliases(val) {
-			if alias != "" && alias != key {
-				keys = append(keys, alias)
-			}
-		}
-	}
-	if len(c.entries)+len(keys) > taskDirCacheMaxEntries {
-		for k, e := range c.entries {
-			if !now.Before(e.exp) {
-				delete(c.entries, k)
-			}
-		}
-		if len(c.entries)+len(keys) > taskDirCacheMaxEntries {
-			clear(c.entries)
-		}
-	}
-	for _, k := range keys {
-		c.entries[k] = taskCacheEntry[T]{val: val, exp: exp}
-	}
-}
-
-func (c *taskMetaCache[T]) getOrFetch(
-	ctx context.Context,
-	now func() time.Time,
-	flightKey, cacheKey string,
-	timeout time.Duration,
-	cacheable func(T) bool,
-	aliases func(T) []string,
-	fetch func(context.Context) (T, error),
-) (T, error) {
-	var zero T
-	if err := ctx.Err(); err != nil {
-		return zero, err
-	}
-	ts := now()
-	c.mu.Lock()
-	if cacheKey != "" {
-		if e, ok := c.entries[cacheKey]; ok {
-			if ts.Before(e.exp) {
-				c.mu.Unlock()
-				return e.val, nil
-			}
-			delete(c.entries, cacheKey)
-		}
-	}
-	f, joined := c.inFlight[flightKey]
-	if joined {
-		f.waiters++
-		c.mu.Unlock()
-	} else {
-		callCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
-		f = &taskCacheFlight[T]{done: make(chan struct{}), waiters: 1, cancel: cancel, cacheKey: cacheKey}
-		if c.inFlight == nil {
-			c.inFlight = map[string]*taskCacheFlight[T]{}
-		}
-		c.inFlight[flightKey] = f
-		c.mu.Unlock()
-		go func() {
-			defer cancel()
-			val, err := fetch(callCtx)
-			cancel()
-			c.mu.Lock()
-			f.val, f.err = val, err
-			if err == nil && cacheKey != "" && (cacheable == nil || cacheable(val)) {
-				c.putLocked(now(), cacheKey, val, aliases)
-			}
-			if c.inFlight[flightKey] == f {
-				delete(c.inFlight, flightKey)
-			}
-			c.mu.Unlock()
-			close(f.done)
-		}()
-	}
-
-	select {
-	case <-f.done:
-		if f.err == nil && cacheKey != "" && cacheKey != f.cacheKey && (cacheable == nil || cacheable(f.val)) {
-			c.mu.Lock()
-			c.putLocked(now(), cacheKey, f.val, aliases)
-			c.mu.Unlock()
-		}
-		return f.val, f.err
-	case <-ctx.Done():
-		c.mu.Lock()
-		f.waiters--
-		last := f.waiters == 0
-		if last && c.inFlight[flightKey] == f {
-			delete(c.inFlight, flightKey)
-		}
-		cancel := f.cancel
-		c.mu.Unlock()
-		if last {
-			cancel()
-		}
-		return zero, ctx.Err()
-	}
-}
+// folderLookup bounds asking it what a task's directory is, where the task cannot start without the answer.
+const folderLookup = 12 * time.Second
 
 type taskDirRPCCache struct {
 	now       func() time.Time // tests override to advance cache expiry deterministically
-	dirStatus taskMetaCache[string]
-	worktree  taskMetaCache[proto.WorktreeStatus]
-	workspace taskMetaCache[proto.Workspace]
+	dirStatus platform.AnswerCache[string]
+	worktree  platform.AnswerCache[proto.WorktreeStatus]
+	workspace platform.AnswerCache[proto.Workspace]
 }
 
 func (s *Service) taskMetaNow() time.Time {
@@ -1352,32 +1221,57 @@ func taskDirCacheKey(machine, dir string) string { return planproposal.TaskDirCa
 // taskWorktreeStatus queries structural repository identity (Path, Worktree, Root) for dir on machine with short-TTL
 // caching and in-flight singleflight deduplication. Mutable worktree fields (dirty, unmerged, branch) are never cached.
 func (s *Service) taskWorktreeStatus(ctx context.Context, machine, dir string, timeout time.Duration) (proto.WorktreeStatus, error) {
+	return taskFolder(ctx, s, &s.tasks.dirMeta.worktree, timeout, machine, dir, "worktree.status", map[string]any{"cwd": dir}, structureOfStatus,
+		planproposal.CacheableWorktreeStatus, func(st proto.WorktreeStatus) string { return st.Path }, func(a, b proto.WorktreeStatus) bool { return a == b })
+}
+
+// taskFolder asks machine about dir through cache, with ctx's check if there is one. keep is what is kept of an answer, if
+// it is good for more than the one who asked; place is the folder it speaks of, which it answers for too. A start's check
+// that goes by a kept answer has it asked once more, and is refused when it is no longer the same (permconfirm.Again).
+func taskFolder[T any](ctx context.Context, s *Service, cache *platform.AnswerCache[T], timeout time.Duration, machine, dir, method string, params map[string]any,
+	keep func(T) T, good func(T) bool, place func(T) string, same func(a, b T) bool) (T, error) {
 	key := taskDirCacheKey(machine, dir)
-	return s.tasks.dirMeta.worktree.getOrFetch(
-		ctx,
-		s.taskMetaNow,
-		key,
-		key,
-		timeout,
-		planproposal.CacheableWorktreeStatus,
-		func(st proto.WorktreeStatus) []string {
-			if st.Path != "" && proto.NodeAbs(st.Path) {
-				return []string{taskDirCacheKey(machine, st.Path)}
+	ask := func(ctx context.Context) (T, error) {
+		var raw T
+		if err := s.call(ctx, machine, method, params, &raw); err != nil {
+			return *new(T), err
+		}
+		return keep(raw), nil
+	}
+	since, known := cache.Since(s.taskMetaNow(), key)
+	if !known {
+		since, known = platform.Kept(ctx, machine, method, params)
+	}
+	used, err := cache.GetOrFetch(ctx, s.taskMetaNow, key, key, timeout, good,
+		func(answer T) []string {
+			if at := place(answer); good(answer) && proto.NodeAbs(at) {
+				return []string{taskDirCacheKey(machine, at)}
 			}
 			return nil
 		},
-		func(callCtx context.Context) (proto.WorktreeStatus, error) {
-			var st proto.WorktreeStatus
-			if err := s.call(callCtx, machine, "worktree.status", map[string]any{"cwd": dir}, &st); err != nil {
-				return proto.WorktreeStatus{}, err
+		func(ctx context.Context) (T, error) {
+			answer, err := ask(ctx)
+			if err == nil && !good(answer) {
+				platform.Forget(ctx, machine, method, params) // the next check asks again
 			}
-			return proto.WorktreeStatus{
-				Path:     st.Path,
-				Worktree: st.Worktree,
-				Root:     st.Root,
-			}, nil
-		},
-	)
+			return answer, err
+		})
+	if known && err == nil {
+		permconfirm.AskAgain(ctx, method+" "+key, since, func(start context.Context) (changed bool, err error) {
+			start, cancel := context.WithTimeout(start, repoLookup)
+			defer cancel()
+			now, err := ask(start)
+			if err != nil && (start.Err() != nil || errors.Is(err, context.DeadlineExceeded)) || err == nil && same(used, now) {
+				return false, err // it did not say in time, or says the same
+			}
+			cache.Drop(key)
+			if platform.Forget(ctx, machine, method, params); err == nil && good(now) {
+				platform.Renew(ctx, machine, method, params, now)
+			}
+			return true, err // a folder that is gone is an error
+		})
+	}
+	return used, err
 }
 
 // aliasTaskWorktreeStatus records aliasDir under srcDir's existing cached worktree identity without extending its TTL.
@@ -1389,14 +1283,7 @@ func (s *Service) aliasTaskWorktreeStatus(machine, srcDir, aliasDir string) {
 	if srcKey == aliasKey {
 		return
 	}
-	now := s.taskMetaNow()
-	s.tasks.dirMeta.worktree.mu.Lock()
-	defer s.tasks.dirMeta.worktree.mu.Unlock()
-	src, ok := s.tasks.dirMeta.worktree.entries[srcKey]
-	if !ok || !now.Before(src.exp) {
-		return
-	}
-	s.tasks.dirMeta.worktree.putAtLocked(now, src.exp, aliasKey, src.val, nil)
+	s.tasks.dirMeta.worktree.Alias(s.taskMetaNow(), srcKey, aliasKey)
 }
 
 // resolveTaskRepo sets t.Repo from what t's machine says of the folder t runs in (taskRunDir; worktree.status, which
@@ -1422,6 +1309,52 @@ func (s *Service) resolveTaskRepo(ctx context.Context, t *PlanTask) {
 		st = &got
 	}
 	t.Repo = repoOfStatus(*st)
+}
+
+// askReposAhead asks which repositories a plan's tasks run in while the check of its start goes on, which does not need to
+// know that of a task in place. The answers are kept for resolveTaskRepo. silent: the task's folder was asked about in
+// vain for as long as resolveTaskRepo would, so there is no use in doing it again right after.
+func (s *Service) askReposAhead(ctx context.Context, tasks, edits []PlanTask) (silent func(PlanTask) bool) {
+	var mu sync.Mutex
+	missed := map[string]bool{}
+	for i, t := range tasks {
+		if i < len(edits) {
+			t.Machine, t.Cwd = cmp.Or(edits[i].Machine, t.Machine), cmp.Or(edits[i].Cwd, t.Cwd)
+		}
+		if t.Skipped || t.Machine == "" || t.Cwd == "" || t.scratchWorkspace() || t.spaceWorkspace() {
+			continue
+		}
+		go func() {
+			var err error
+			defer func() {
+				if err != nil {
+					s.logf("tasks: asking ahead for the repository of %s on %s: %v", taskRunDir(t), t.Machine, err)
+				}
+			}()
+			defer rpc.CatchHandlerPanic("asking ahead for a task's repository", &err)
+			if !s.placeTask(ctx, &t) {
+				return
+			}
+			wait, cancel := context.WithTimeout(ctx, repoLookup)
+			defer cancel()
+			// The check may join this read for a task whose folder it does need, and has more time for it.
+			if _, err = s.taskWorktreeStatus(wait, t.Machine, taskRunDir(t), folderLookup); errors.Is(err, context.DeadlineExceeded) {
+				mu.Lock()
+				defer mu.Unlock()
+				missed[taskDirCacheKey(t.Machine, taskRunDir(t))] = true
+			}
+		}()
+	}
+	return func(t PlanTask) bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return missed[taskDirCacheKey(t.Machine, taskRunDir(t))]
+	}
+}
+
+// structureOfStatus is what is kept of st: which repository a folder is in, and nothing that a commit changes.
+func structureOfStatus(st proto.WorktreeStatus) proto.WorktreeStatus {
+	return proto.WorktreeStatus{Path: st.Path, Worktree: st.Worktree, Root: st.Root}
 }
 
 func repoOfStatus(st proto.WorktreeStatus) string { return planproposal.RepoOfStatus(st) }

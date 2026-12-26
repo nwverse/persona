@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { t } from "../../i18n";
+import { formatList, t } from "../../i18n";
 import { agentApprovalModeTitle } from "../../lib/agent-permission-copy";
 import type { PlanPermissionPreview, PlanStartOptions, PlanTask, TaskPermissionPreview, TaskPlan } from "../../lib/feed";
 import { previewPlanPermissions } from "../../lib/feed-actions";
@@ -7,8 +7,12 @@ import { Button } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { permissionSourceText } from "./ExecutionPermission";
 
+/** How long a check runs before the card says which computer it waits for. */
+const SLOW_CHECK_MS = 3_000;
+
 export function usePlanPermissionPreview(plan: TaskPlan, selection: string | null) {
   const [attempt, setAttempt] = useState(0);
+  const [slow, setSlow] = useState("");
   const [result, setResult] = useState<{ key: string; preview?: PlanPermissionPreview }>({ key: "" });
   const { id, conversation, manager, state } = plan;
   const key = JSON.stringify([manager, conversation, id, state, selection, attempt]);
@@ -16,17 +20,29 @@ export function usePlanPermissionPreview(plan: TaskPlan, selection: string | nul
     if (!selection) return;
     const [edits, options] = JSON.parse(selection) as [Partial<PlanTask>[] | undefined, PlanStartOptions | undefined];
     const request = new AbortController();
-    void previewPlanPermissions({ id, conversation, manager }, edits ?? undefined, options ?? undefined, request.signal).then(
-      (preview) => { if (!request.signal.aborted) setResult({ key, preview }); },
-      () => { if (!request.signal.aborted) setResult({ key }); },
-    );
-    return () => request.abort();
+    const check = (settle: boolean) => previewPlanPermissions({ id, conversation, manager }, edits ?? undefined, options ?? undefined, request.signal, settle);
+    const show = (preview?: PlanPermissionPreview) => { if (!request.signal.aborted) setResult({ key, preview }); };
+    const timer = setTimeout(() => setSlow(key), SLOW_CHECK_MS);
+    void check(false).then((preview) => {
+      show(preview);
+      // Shown and startable as it is known now. What a computer has still to say may name another launcher.
+      if (preview.unsettled && !request.signal.aborted) check(true).then(show, () => {});
+    }, () => show()).finally(() => clearTimeout(timer));
+    return () => { clearTimeout(timer); request.abort(); };
   }, [key, id, conversation, manager, selection]);
   return {
     preview: result.key === key ? result.preview : undefined,
     error: Boolean(selection && result.key === key && !result.preview),
+    slow: slow === key && result.key !== key,
     retry: () => setAttempt((value) => value + 1),
   };
+}
+
+/** What Start says while the check runs: after a few seconds, which computers it waits for. */
+export function planCheckingText(slow: boolean, computers: string[]): string {
+  const names = [...new Set(computers.filter(Boolean))];
+  if (!slow || names.length === 0 || names.length > 2) return t("assistant-tasks.plan_permission_checking");
+  return t("assistant-tasks.plan_permission_waiting", { names: formatList(names) });
 }
 
 export function PlanPermissionNotice({ preview, error, changed, retry }: { preview?: PlanPermissionPreview; error: boolean; changed: boolean; retry: () => void }) {
@@ -36,8 +52,15 @@ export function PlanPermissionNotice({ preview, error, changed, retry }: { previ
       <Button size="sm" tone="quiet" onClick={retry}>{t("assistant-tasks.plan_permission_check_retry")}</Button>
     </div>
   );
-  if (!preview?.blocked_count && !changed) return null;
-  return (
+  const unanswered = preview?.unanswered?.length ? (
+    <div role="status" data-plan-permission-unanswered className="flex flex-wrap items-center justify-between gap-2 rounded-control bg-orange-tint px-3 py-2 text-label text-orange">
+      {t(preview.ready_count > 0 ? "assistant-tasks.plan_permission_unanswered_ready" : "assistant-tasks.plan_permission_unanswered", { names: formatList(preview.unanswered) })}
+      <Button size="sm" tone="quiet" onClick={retry}>{t("assistant-tasks.plan_permission_check_retry")}</Button>
+    </div>
+  ) : null;
+  if (!preview?.blocked_count && !changed) return unanswered;
+  return <>
+    {unanswered}
     <div role="status" data-plan-permission-summary className="flex items-start gap-2 rounded-control bg-orange-tint px-3 py-2.5 text-label text-orange">
       <Icon name="info" size={14} className="mt-0.5 shrink-0" />
       <div className="flex flex-col gap-0.5">
@@ -48,7 +71,7 @@ export function PlanPermissionNotice({ preview, error, changed, retry }: { previ
         </>}
       </div>
     </div>
-  );
+  </>;
 }
 
 /** The owner's own confirmation of a row whose permission is unverified (owner_confirmable): confirm starts it, or in a

@@ -223,4 +223,75 @@ describe("why an unverified row can't start", () => {
     expect(newer).toContain("无法在 Mac 上确认所选权限");
     expect(newer).toContain("点「调整启动设置」选好电脑");
   });
+
+  it("names the computer it waits for after three seconds, and what did not answer in the end", async () => {
+    vi.useFakeTimers();
+    try {
+      let answer: (value: PlanPermissionPreview) => void = () => {};
+      previewPlanPermissions.mockReturnValueOnce(new Promise((resolve) => { answer = resolve; }));
+      await render(plan);
+      expect(primary()?.textContent).toBe("正在检查启动权限…");
+      await act(async () => vi.advanceTimersByTime(2_999));
+      expect(primary()?.textContent).toBe("正在检查启动权限…");
+      await act(async () => vi.advanceTimersByTime(1));
+      expect(primary()?.textContent).toBe("正在等 Mac和Linux 回答…");
+      expect(primary()?.disabled).toBe(true);
+      await act(async () => answer({ ...mixed, unanswered: ["Linux"] }));
+      expect(host.querySelector("[data-plan-permission-unanswered]")?.textContent).toContain("Linux 这会儿答得慢，先按已知的来，现在可以开始。");
+      expect(primary()?.disabled).toBe(false);
+      previewPlanPermissions.mockResolvedValue({ ...mixed, permissions: mixed.permissions.map((row) => ({ ...row, reason: "unverified" })), blocked_count: 2, ready_count: 0, unanswered: ["Linux"] });
+      await act(async () => host.querySelector<HTMLButtonElement>("[data-plan-permission-unanswered] button")?.click());
+      expect(host.querySelector("[data-plan-permission-unanswered]")?.textContent).toContain("Linux 这会儿答得慢，没查完。");
+      expect(primary()?.disabled ?? true).toBe(true);
+      expect(previewPlanPermissions).toHaveBeenCalledTimes(2);
+      previewPlanPermissions.mockResolvedValue({ ...mixed, blocked_count: 0, ready_count: 2 });
+      await act(async () => host.querySelector<HTMLButtonElement>("[data-plan-permission-unanswered] button")?.click());
+      expect(previewPlanPermissions).toHaveBeenCalledTimes(3);
+      expect(host.querySelector("[data-plan-permission-unanswered]")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("can start as it is known now, and changes by itself when the rest comes", async () => {
+    let answer: (value: PlanPermissionPreview) => void = () => {};
+    const known = { permissions: [makePreview({ requested: "default", effective: "default", machine: "mac", launcher: "claude", revision: "one" })], ready_count: 1, blocked_count: 0 };
+    const single = { ...plan, tasks: plan.tasks.slice(0, 1) };
+    previewPlanPermissions.mockResolvedValueOnce({ ...known, unsettled: true });
+    previewPlanPermissions.mockReturnValueOnce(new Promise((resolve) => { answer = resolve; }));
+    await render(single);
+    expect(previewPlanPermissions.mock.calls.map((call) => call[4])).toEqual([false, true]);
+    expect(primary()?.disabled).toBe(false);
+    const settled = { ...known, permissions: [makePreview({ requested: "default", effective: "default", machine: "mac", launcher: "codex", revision: "two" })] };
+    await act(async () => answer(settled));
+    await clickStart();
+    expect(startPlan).toHaveBeenCalledExactlyOnceWith(single, false, undefined, false, { permissions: settled.permissions, startReadyOnly: false });
+    expect(previewPlanPermissions).toHaveBeenCalledTimes(2);
+  });
+
+  it("drops a late answer to an earlier choice", async () => {
+    let late: (value: PlanPermissionPreview) => void = () => {};
+    const row = (launcher: string, revision: string) => makePreview({ requested: "default", effective: "default", machine: "mac", launcher, revision });
+    const single = { ...plan, tasks: plan.tasks.slice(0, 1) };
+    previewPlanPermissions.mockResolvedValueOnce({ permissions: [row("claude", "one")], ready_count: 1, blocked_count: 0, unsettled: true });
+    previewPlanPermissions.mockReturnValueOnce(new Promise((resolve) => { late = resolve; }));
+    await render(single);
+    const signal = previewPlanPermissions.mock.calls[1]![3] as AbortSignal;
+    expect(signal.aborted).toBe(false);
+    const other = { permissions: [row("claude", "three")], ready_count: 1, blocked_count: 0 };
+    previewPlanPermissions.mockResolvedValue(other);
+    await render({ ...single, id: "another plan" });
+    expect(signal.aborted).toBe(true);
+    await act(async () => late({ permissions: [row("codex", "two")], ready_count: 1, blocked_count: 0 }));
+    await clickStart();
+    expect(startPlan.mock.calls[0]![4]).toEqual({ permissions: other.permissions, startReadyOnly: false });
+  });
+
+  it("keeps the card when the rest does not come", async () => {
+    previewPlanPermissions.mockResolvedValueOnce({ ...mixed, unsettled: true });
+    previewPlanPermissions.mockRejectedValueOnce(new ApiError(503, "offline"));
+    await render(plan);
+    expect(host.querySelector("[data-plan-permission-summary]")?.textContent).toContain("1 项可启动 · 1 项待处理");
+    expect(primary()?.disabled).toBe(false);
+  });
 });

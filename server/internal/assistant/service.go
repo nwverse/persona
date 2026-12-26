@@ -60,6 +60,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/ownerwords/source"
 	"github.com/nwverse/persona/server/internal/assistant/parkwatch"
 	"github.com/nwverse/persona/server/internal/assistant/phonetools"
+	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/promisecheck"
 	"github.com/nwverse/persona/server/internal/assistant/promisecheck/promisecheckadapt"
 	"github.com/nwverse/persona/server/internal/assistant/pushgrade"
@@ -1091,6 +1092,9 @@ func (s *Service) lang(ctx context.Context) i18n.Lang {
 
 // call is a DeviceCall whose answer is read into out (nil: not read).
 func (s *Service) call(ctx context.Context, device, method string, params, out any) error {
+	if asked, err := platform.Ask(ctx, device, method, params, out, s.call); asked {
+		return err
+	}
 	var pass *safetyrefusal.Pass
 	if method == DeviceAssistantSend || a2aDeliveryMethod(method) { // first, so that a message that has to wait leaves nothing written
 		var err error
@@ -1574,6 +1578,11 @@ func (s *Service) devices(ctx context.Context) []Device {
 func (s *Service) device(ctx context.Context, id string) (Device, bool) {
 	d, ok, _ := s.deviceWithErr(ctx, id)
 	return d, ok
+}
+
+func (s *Service) deviceName(ctx context.Context, id string) string {
+	d, _ := s.device(ctx, id)
+	return cmp.Or(d.Name, id)
 }
 
 // startParams are what a new conversation starts with.

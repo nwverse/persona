@@ -13,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/launcherlist"
+	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -795,10 +796,10 @@ func (s *Component) LauncherModelSet(ctx context.Context, machine, launcher stri
 		return set
 	}
 	c.CacheMu.Unlock()
-	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	cctx, cancel := platform.Extra(ctx, 10*time.Second)
 	defer cancel()
 	res, err := s.AskLauncherModels(cctx, machine, launcher, false)
-	if err != nil {
+	if err != nil || cutShort(ctx, cctx) { // an extension that adds models may have been left out
 		return nil
 	}
 	set := map[string]bool{}
@@ -967,7 +968,9 @@ func (s *Component) AskLauncherModels(ctx context.Context, machine, name string,
 			}
 		}
 	}
-	s.cacheLauncherModelRows(ctx, machine, name, res.Models, started)
+	if !platform.InCheck(ctx) || ctx.Err() == nil { // a check may have gone on before every extension had answered
+		s.cacheLauncherModelRows(ctx, machine, name, res.Models, started)
+	}
 	s.cacheLauncherLocalDefault(ctx, machine, name, res.Agent, res.LocalDefault)
 	return res, nil
 }
@@ -1096,7 +1099,7 @@ func (c *Component) LauncherModelRows(ctx context.Context, machine, name string,
 	if host, _ := ctx.Value(LauncherModelHostKey{}).(string); host != "" {
 		params["host"] = host
 	}
-	if err := c.host.Call(ctx, machine, assistantwire.DeviceLaunchersModels, c.launcherParams(ctx, machine, name, params), &res); err != nil {
+	if err := c.host.Call(c.asOfNow(ctx, machine), machine, assistantwire.DeviceLaunchersModels, c.launcherParams(ctx, machine, name, params), &res); err != nil {
 		return res, err
 	}
 	if res.Models == nil {
@@ -1267,7 +1270,7 @@ func (c *Component) fetchLauncherListRaw(ctx context.Context, machine, host stri
 		params["host"] = host
 	}
 	var raw json.RawMessage
-	if err := c.host.Call(ctx, machine, assistantwire.DeviceLaunchersList, params, &raw); err != nil {
+	if err := c.host.Call(c.asOfNow(ctx, machine), machine, assistantwire.DeviceLaunchersList, params, &raw); err != nil {
 		return nil, err
 	}
 	if len(raw) == 0 {

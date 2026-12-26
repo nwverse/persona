@@ -867,7 +867,7 @@ func (p *Peer) call(ctx context.Context, method string, params, out any, grace t
 			return ErrDropped
 		}
 	}
-	if p.Cancels[method] && (writing != nil || lineDelivered(writeErr)) {
+	if (p.Cancels[method] || ctx.Value(endsWithCallerKey{}) != nil) && (writing != nil || lineDelivered(writeErr)) {
 		var sent chan time.Time
 		if grace > 0 && p.LineWritten != nil {
 			sent = make(chan time.Time, 1)
@@ -1123,6 +1123,13 @@ func await[T any](ctx context.Context, closed <-chan struct{}, ready <-chan T) (
 
 type replyKey struct{}
 type afterDispatchedKey struct{}
+type endsWithCallerKey struct{}
+
+// EndsWithCaller makes a Call with the context tell the remote handler when its caller gives up, as a method in Cancels
+// does: for one read among a method's calls. A peer that does not know the event finishes the call as before.
+func EndsWithCaller(ctx context.Context) context.Context {
+	return context.WithValue(ctx, endsWithCallerKey{}, true)
+}
 
 // WithAfterDispatched attaches a callback invoked once immediately after an outbound Call writes its
 // request frame to the peer (or before Call returns on earlier failure), without waiting for the reply.
