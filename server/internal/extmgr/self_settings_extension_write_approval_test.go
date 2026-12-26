@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"os"
@@ -13,6 +14,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"pgregory.net/rapid"
 
 	"github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
@@ -427,6 +430,290 @@ func TestSelfSettingsExtensionWriteApprovalStaleAfterReinstall(t *testing.T) {
 	if !h.extensions.skipWriteApproval(ctx, h.extensions.reg.Snapshot("mcptest")) {
 		t.Fatal("fresh card did not enable skip_write_approval on reinstalled generation")
 	}
+}
+
+// TestSelfSettingsExtensionWriteApprovalDurableSurvivesPostgresMicrosecondReload pins the regression where
+// plugins.installed_at / plugins.updated_at carry sub-microsecond nanoseconds in memory at install time,
+// while Postgres timestamptz stores and reloads them at microsecond precision. A valid durable approval
+// created before a manager restart must still match and apply after reloading the truncated rows.
+func TestSelfSettingsExtensionWriteApprovalDurableSurvivesPostgresMicrosecondReload(t *testing.T) {
+	h, store := extensionTestHub(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	installMCPToolsExtension(t, h)
+	orig := h.extensions.reg.Snapshot("mcptest")
+	if orig == nil {
+		t.Fatal("mcptest not installed")
+	}
+
+	// Capture a durable approval card created while in-memory timestamps still have nanosecond precision.
+	var capturedDurable *approval.Durable
+	h.opts.AskPrepared = func(_ context.Context, _ proto.Interaction, op approval.Operation) (approval.Outcome, error) {
+		capturedDurable = op.Durable
+		return approval.Outcome{Text: op.Unanswered}, nil
+	}
+	if _, err := h.toolPersonaSettings(ctx, "server", "s1", json.RawMessage(`{"action":"set","key":"extension.mcptest.skip_write_approval","value":true}`)); err != nil {
+		t.Fatalf("create durable card: %v", err)
+	}
+	if capturedDurable == nil {
+		t.Fatal("expected durable setting approval")
+	}
+
+	// Simulate Postgres timestamptz persistence (microsecond truncation + cleared transient PackageDigest)
+	// and reload into a fresh registry on the same manager, as happens across a manager restart.
+	store.mu.Lock()
+	row := store.rows["mcptest"]
+	row.InstalledAt = row.InstalledAt.UTC().Truncate(time.Microsecond)
+	row.UpdatedAt = row.UpdatedAt.UTC().Truncate(time.Microsecond)
+	row.PackageDigest = ""
+	store.rows["mcptest"] = row
+	store.mu.Unlock()
+
+	reloadedReg := extension.NewRegistry(h.extensions.root, store, nil, 0)
+	if err := reloadedReg.Load(ctx); err != nil {
+		t.Fatalf("reload registry: %v", err)
+	}
+	h.extensions.reg = reloadedReg
+	h.extensions.writeApprovals.mu.Lock()
+	h.extensions.writeApprovals.loaded = false
+	h.extensions.writeApprovals.settings = writeApprovalSettings{}
+	h.extensions.writeApprovals.mu.Unlock()
+
+	reloaded := h.extensions.reg.Snapshot("mcptest")
+	if reloaded == nil {
+		t.Fatal("mcptest missing after reload")
+	}
+	if writeApprovalInstallGeneration(reloaded) != writeApprovalInstallGeneration(orig) {
+		t.Fatalf("generation drifted across Postgres microsecond reload: before=%q after=%q",
+			writeApprovalInstallGeneration(orig), writeApprovalInstallGeneration(reloaded))
+	}
+
+	// Replaying the durable owner approval after restart must succeed and bind SkipGenerations.
+	allow := true
+	out, err := h.executeDurableSetting(ctx, *capturedDurable, proto.Resolution{Allow: &allow})
+	if err != nil || !strings.Contains(out, "non-outward write tools now skip per-call approval cards") {
+		t.Fatalf("durable replay after microsecond reload failed: out=%q err=%v", out, err)
+	}
+	if !h.extensions.skipWriteApproval(ctx, h.extensions.reg.Snapshot("mcptest")) {
+		t.Fatal("skip_write_approval not enabled after valid post-reload durable replay")
+	}
+}
+
+// TestSelfSettingsExtensionWriteApprovalConcurrentReinstallInterleaving verifies both layers of atomicity:
+// (1) if an extension is uninstalled and reinstalled after setExtensionWriteApproval's initial snapshot check
+//
+//	but before setWriteApprovalForGeneration commits PutSetting, the guarded write rejects with ErrStale;
+//
+// (2) even if a delayed write carrying the old generation token had already been persisted in Skip +
+//
+//	SkipGenerations, skipWriteApproval fails closed (false) for the reinstalled generation.
+func TestSelfSettingsExtensionWriteApprovalConcurrentReinstallInterleaving(t *testing.T) {
+	h, store := extensionTestHub(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	installMCPToolsExtension(t, h)
+	first := h.extensions.reg.Snapshot("mcptest")
+	if first == nil {
+		t.Fatal("mcptest not installed")
+	}
+
+	// Layer 1: uninstall + reinstall interleaves right before PutSetting inside setWriteApprovalForGeneration.
+	interleaved := false
+	h.extensions.writeApprovals.mu.Lock()
+	h.extensions.writeApprovals.beforeSave = func() {
+		if interleaved {
+			return
+		}
+		interleaved = true
+		// Detach OnChange forgetWriteApproval temporarily so the race specifically tests the case where
+		// uninstall saw no skip key to forget and reinstalled before the delayed write commits.
+		prevOnChange := h.extensions.reg.OnChange
+		h.extensions.reg.OnChange = nil
+		defer func() { h.extensions.reg.OnChange = prevOnChange }()
+		if err := h.extensions.reg.Uninstall(ctx, "mcptest", true, "owner"); err != nil {
+			t.Errorf("interleaved Uninstall: %v", err)
+			return
+		}
+		for !time.Now().UTC().Truncate(time.Microsecond).After(first.Record.InstalledAt) {
+			runtime.Gosched()
+		}
+		installMCPToolsExtension(t, h)
+	}
+	h.extensions.writeApprovals.mu.Unlock()
+	t.Cleanup(func() {
+		h.extensions.writeApprovals.mu.Lock()
+		h.extensions.writeApprovals.beforeSave = nil
+		h.extensions.writeApprovals.mu.Unlock()
+	})
+
+	h.opts.AskPrepared = func(ctx context.Context, _ proto.Interaction, op approval.Operation) (approval.Outcome, error) {
+		allow := true
+		text, err := op.Apply(ctx, proto.Resolution{Allow: &allow})
+		return approval.Outcome{Text: text}, err
+	}
+	_, err := h.toolPersonaSettings(ctx, "server", "s1", json.RawMessage(`{"action":"set","key":"extension.mcptest.skip_write_approval","value":true}`))
+	if !errors.Is(err, approval.ErrStale) {
+		t.Fatalf("interleaved reinstall during save: err = %v, want approval.ErrStale", err)
+	}
+	if !interleaved {
+		t.Fatal("beforeSave interleaving hook did not run")
+	}
+	reinstalled := h.extensions.reg.Snapshot("mcptest")
+	if h.extensions.skipWriteApproval(ctx, reinstalled) {
+		t.Fatal("interleaved stale write enabled skip_write_approval on reinstalled generation")
+	}
+
+	// Layer 2: even if a persisted settings row contains Skip[key]=true pinned to the OLD generation token,
+	// skipWriteApproval fails closed (false) for the reinstalled generation, while still honoring legacy
+	// rows that have no SkipGenerations entry (rolling-upgrade compatibility).
+	oldToken := writeApprovalInstallToken(first)
+	if err := store.PutSetting(ctx, extensionWriteApprovalKey, writeApprovalSettings{
+		Skip:            map[string]bool{reinstalled.Record.StorageKey(): true},
+		SkipGenerations: map[string]string{reinstalled.Record.StorageKey(): oldToken},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h.extensions.writeApprovals.mu.Lock()
+	h.extensions.writeApprovals.loaded = false
+	h.extensions.writeApprovals.settings = writeApprovalSettings{}
+	h.extensions.writeApprovals.mu.Unlock()
+	if h.extensions.skipWriteApproval(ctx, reinstalled) {
+		t.Fatal("skipWriteApproval accepted Skip entry pinned to a previous install generation")
+	}
+	// Legacy setting without SkipGenerations continues to work for rolling upgrades.
+	if err := store.PutSetting(ctx, extensionWriteApprovalKey, writeApprovalSettings{
+		Skip: map[string]bool{reinstalled.Record.StorageKey(): true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h.extensions.writeApprovals.mu.Lock()
+	h.extensions.writeApprovals.loaded = false
+	h.extensions.writeApprovals.settings = writeApprovalSettings{}
+	h.extensions.writeApprovals.mu.Unlock()
+	if !h.extensions.skipWriteApproval(ctx, reinstalled) {
+		t.Fatal("legacy Skip setting without SkipGenerations should remain compatible")
+	}
+}
+
+// TestWriteApprovalGenerationFencingProperty exercises arbitrary sequences of reinstall, upgrade/rollback,
+// unrelated record revisions (config/enable bumps), and Postgres microsecond reloads using pgregory.net/rapid,
+// verifying that:
+//   - a proposal digest matches if and only if the persisted generation (StorageKey, Source, Version,
+//     microsecond-truncated InstalledAt and UpdatedAt) is unchanged;
+//   - a Postgres microsecond reload never breaks a valid proposal digest or persisted SkipGenerations token;
+//   - any uninstall/reinstall invalidates both pending proposals and persisted generation-pinned skip tokens.
+func TestWriteApprovalGenerationFencingProperty(t *testing.T) {
+	rapid.Check(t, func(rt *rapid.T) {
+		baseSec := rapid.Int64Range(1_700_000_000, 1_900_000_000).Draw(rt, "base_sec")
+		initUsec := rapid.Int64Range(0, 999_999).Draw(rt, "init_usec")
+		initNsec := rapid.Int64Range(0, 999).Draw(rt, "init_nsec")
+		storageID := rapid.StringMatching(`ext-[a-z0-9]{1,8}`).Draw(rt, "storage_id")
+
+		makeExt := func(source, version, pkgDigest string, installedAt, updatedAt time.Time) *extension.Extension {
+			return &extension.Extension{
+				Record: extension.Record{
+					ID:            storageID,
+					StorageID:     storageID,
+					Source:        source,
+					Version:       version,
+					PackageDigest: pkgDigest,
+					InstalledAt:   installedAt,
+					UpdatedAt:     updatedAt,
+				},
+			}
+		}
+
+		installedAt := time.Unix(baseSec, initUsec*1000+initNsec).UTC()
+		updatedAt := installedAt
+		source := extension.SourceInstalled
+		versionIdx := 1
+		version := fmt.Sprintf("1.%d.0", versionIdx)
+		pkgDigest := "sha256:gen0"
+		cur := makeExt(source, version, pkgDigest, installedAt, updatedAt)
+
+		// Capture a pending approval card's generation & persisted skip token for the initial generation.
+		cardGen := writeApprovalInstallGeneration(cur)
+		cardDigest := settingProposalDigest("extension."+storageID+".skip_write_approval", "set", cardGen+"\x00false", cardGen+"\x00true")
+		pinnedSettings := writeApprovalSettings{
+			Skip:            map[string]bool{storageID: true},
+			SkipGenerations: map[string]string{storageID: writeApprovalInstallToken(cur)},
+		}
+
+		// Track whether the extension has ever diverged from the card's exact generation or install slot.
+		reinstalled := false
+		upgradedOrRolledBack := false
+		revisionChanged := false
+
+		steps := rapid.IntRange(1, 16).Draw(rt, "steps")
+		for step := 0; step < steps; step++ {
+			action := rapid.SampledFrom([]string{
+				"postgres_reload",
+				"reinstall_same_version",
+				"upgrade",
+				"rollback",
+				"config_revision",
+				"package_digest_only",
+			}).Draw(rt, fmt.Sprintf("step_%d", step))
+
+			switch action {
+			case "postgres_reload":
+				// Postgres timestamptz truncates to microseconds and does not persist PackageDigest.
+				installedAt = installedAt.UTC().Truncate(time.Microsecond)
+				updatedAt = updatedAt.UTC().Truncate(time.Microsecond)
+				pkgDigest = ""
+			case "reinstall_same_version":
+				deltaUsec := rapid.Int64Range(1, 5_000_000).Draw(rt, fmt.Sprintf("reinstall_delta_%d", step))
+				extraNsec := rapid.Int64Range(0, 999).Draw(rt, fmt.Sprintf("reinstall_nsec_%d", step))
+				installedAt = installedAt.Truncate(time.Microsecond).Add(time.Duration(deltaUsec)*time.Microsecond + time.Duration(extraNsec))
+				updatedAt = installedAt
+				reinstalled = true
+				revisionChanged = true
+			case "upgrade":
+				versionIdx++
+				version = fmt.Sprintf("1.%d.0", versionIdx)
+				deltaUsec := rapid.Int64Range(1, 1_000_000).Draw(rt, fmt.Sprintf("upgrade_delta_%d", step))
+				updatedAt = updatedAt.Truncate(time.Microsecond).Add(time.Duration(deltaUsec) * time.Microsecond)
+				pkgDigest = fmt.Sprintf("sha256:v%d", versionIdx)
+				upgradedOrRolledBack = true
+				revisionChanged = true
+			case "rollback":
+				if versionIdx > 1 {
+					versionIdx--
+					version = fmt.Sprintf("1.%d.0", versionIdx)
+				}
+				deltaUsec := rapid.Int64Range(1, 1_000_000).Draw(rt, fmt.Sprintf("rollback_delta_%d", step))
+				updatedAt = updatedAt.Truncate(time.Microsecond).Add(time.Duration(deltaUsec) * time.Microsecond)
+				upgradedOrRolledBack = true
+				revisionChanged = true
+			case "config_revision":
+				// Unrelated record mutation (e.g., config edit or enable/disable) advances UpdatedAt while keeping InstalledAt.
+				deltaUsec := rapid.Int64Range(1, 1_000_000).Draw(rt, fmt.Sprintf("rev_delta_%d", step))
+				updatedAt = updatedAt.Truncate(time.Microsecond).Add(time.Duration(deltaUsec) * time.Microsecond)
+				revisionChanged = true
+			case "package_digest_only":
+				// Transient non-persisted PackageDigest mutation must not drift a reload-stable generation.
+				pkgDigest = fmt.Sprintf("sha256:transient_%d", step)
+			}
+
+			cur = makeExt(source, version, pkgDigest, installedAt, updatedAt)
+			curGen := writeApprovalInstallGeneration(cur)
+			curDigest := settingProposalDigest("extension."+storageID+".skip_write_approval", "set", curGen+"\x00false", curGen+"\x00true")
+
+			cardStillValid := !reinstalled && !upgradedOrRolledBack && !revisionChanged
+			if (curGen == cardGen) != cardStillValid || (curDigest == cardDigest) != cardStillValid {
+				rt.Fatalf("step %d (%s): generation match=%v digest match=%v, want %v (reinstalled=%v upgraded=%v revChanged=%v)",
+					step, action, curGen == cardGen, curDigest == cardDigest, cardStillValid, reinstalled, upgradedOrRolledBack, revisionChanged)
+			}
+
+			// Persisted generation-pinned skip preference survives reloads, config revisions, and in-place upgrades
+			// within the same install slot, and MUST fail closed once uninstalled and reinstalled.
+			if got := pinnedSettings.skipEnabledFor(cur); got != !reinstalled {
+				rt.Fatalf("step %d (%s): skipEnabledFor=%v, want %v (reinstalled=%v)", step, action, got, !reinstalled, reinstalled)
+			}
+		}
+	})
 }
 
 func TestExtensionWriteApprovalCLICommand(t *testing.T) {
