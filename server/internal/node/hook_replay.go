@@ -9,12 +9,9 @@ import (
 
 func (n *Node) replay() *hooks.Replay {
 	return hooks.NewReplay(n.peer, &n.ahead, &n.questions, n.ownPane, n.observeReplay, n.notifyCall, n.logf).
-		WithControlBarrier(n.stopLoss.ControlReady(), n.allowKept)
-}
-
-// allowKept: the user has not stopped what a kept event or notification is about.
-func (n *Node) allowKept(kind string, req sockRequest) bool {
-	return n.stopLoss.AllowSpoolInput(kind, req.Input, n.lookupStopLossSession)
+		WithControlBarrier(n.stopLoss.ControlReady(), func(kind string, req sockRequest) bool {
+			return n.stopLoss.AllowSpoolInput(kind, req.Input, n.lookupStopLossSession)
+		})
 }
 
 func (n *Node) replaySpool(ctx context.Context, sp *hooks.Spool) bool {

@@ -69,7 +69,7 @@ type notice struct {
 	sp    *Spool
 	entry spoolEntry
 	call  func(context.Context) (nodeclient.NotifyReply, error)
-	allow func(kind string, req nodeclient.Request) bool // false: the user stopped what it is about (Replay.allowEntry)
+	allow func(kind string, req nodeclient.Request) bool // false: the user stopped what it is about (Replay.Allows)
 	away  chan struct{}                                  // closed when the manager first cannot take it now
 	done  chan nodeclient.NotifyReply
 
@@ -162,7 +162,7 @@ func (n *notice) giveUp(cancel context.CancelFunc, why error) nodeclient.NotifyR
 // So is, of one the command was told is kept, a failure on this side, and a refusal, SpoolTriesMost times in all.
 func (n *notice) handOver(ctx context.Context, peer link) nodeclient.NotifyReply {
 	for tries, i := 0, 0; ; i++ {
-		if i > 0 && !n.allow("notify", n.entry.Request) {
+		if i > 0 && !ended(peer, nil) && !n.allow("notify", n.entry.Request) { // after the end, the next connection's replay asks
 			return n.stopped()
 		}
 		rep, err := n.call(context.WithValue(ctx, liveKey{}, i))

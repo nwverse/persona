@@ -90,7 +90,7 @@ func (n *Replay) Run(ctx context.Context, sp *Spool, replayed chan struct{}, sta
 		switch {
 		case time.Since(e.At) > SpoolMaxAge:
 			stale++
-		case n.allowEntry != nil && !n.allowEntry(e.Kind, e.Request):
+		case !n.Allows(e.Kind, e.Request):
 			blocked++
 		case e.Kind == "hook" && n.ahead.Behind(e):
 			n.replayQuestion(e) // stale news is dropped, but a resumed hook still needs its exact question state
@@ -271,6 +271,11 @@ func SleepContext(ctx context.Context, d time.Duration) bool {
 	}
 }
 
+// Allows: the user has not stopped what an event or notification that was kept is about.
+func (n *Replay) Allows(kind string, req nodeclient.Request) bool {
+	return n.allowEntry == nil || n.allowEntry(kind, req)
+}
+
 // RetryNotifications tries again, on this connection, the notifications its replay kept, and one that the connection
 // before put in the spool after the replay had looked: after each wait of ReplayRetryAfter (the last one repeating),
 // until none is left or the connection ends. Refusals count, so one goes
@@ -309,7 +314,7 @@ func (n *Replay) RetryNotificationsOnce(ctx context.Context, sp *Spool) (again b
 			done.add(e.ID)
 			continue
 		}
-		if n.allowEntry != nil && !n.allowEntry(e.Kind, e.Request) {
+		if !n.Allows(e.Kind, e.Request) {
 			n.logf("spool: notification %s blocked by stop-loss, dropped unsent", e.ID)
 			done.add(e.ID)
 			continue

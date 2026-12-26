@@ -7,8 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strings"
-	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -17,7 +15,10 @@ import (
 
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/nodeproto"
+	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/stoploss"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 const never = time.Duration(-1)
@@ -367,36 +368,62 @@ func TestReplayLeavesANotificationToItsOwnCall(t *testing.T) {
 	}
 }
 
-// A notification that waits for its next try is not sent any more once the user stopped what it is about, as a replay
-// does not send it either.
+// A notification that waits for its next try is not sent any more once the user stopped everything on the computer. The
+// first try is made whatever was stopped. When the connection ends first, the notification is left to the next one's
+// replay, which asks what is stopped by then.
 func TestAStoppedNotificationIsNotTriedAgain(t *testing.T) {
-	for _, stop := range []bool{false, true} {
-		synctest.Test(t, func(t *testing.T) {
-			sp := OpenSpool(filepath.Join(t.TempDir(), SpoolFile))
-			link := &runLink{start: time.Now(), run: noticeRun{lost: never, resumed: never, ended: never}, done: make(chan struct{})}
-			var o Observer
-			var stopped atomic.Bool
-			tries := 0
-			rep := o.Notify(t.Context(), link, sp, nodeclient.Request{Input: json.RawMessage(`{"title":"t","todo_id":"one"}`)},
-				func(context.Context, nodeclient.Request, string) (nodeclient.NotifyReply, error) {
-					if tries++; tries == 1 {
-						return nodeclient.NotifyReply{}, &rpc.Error{Code: nodeproto.ErrHubAway}
-					}
-					return nodeclient.NotifyReply{Sent: true}, nil
-				}, func(kind string, req nodeclient.Request) bool {
-					if kind != "notify" || !strings.Contains(string(req.Input), "one") {
-						t.Errorf("asked about %s %s", kind, req.Input)
-					}
-					return !stopped.Load()
-				})
-			if !rep.Queued || len(sp.Load()) != 1 {
-				t.Fatalf("%+v, %d kept", rep, len(sp.Load()))
-			}
-			stopped.Store(stop)
-			o.Wait(time.Hour)
-			if want := map[bool]int{false: 2, true: 1}[stop]; tries != want || len(sp.Load()) != 0 {
-				t.Errorf("stopped %t: %d tries, %d still kept", stop, tries, len(sp.Load()))
-			}
+	for name, tc := range map[string]struct {
+		before, after bool // stopped before the first try, after it
+		ends          bool // the connection, before the next try
+		tries, kept   int
+	}{
+		"not stopped":                       {false, false, false, 2, 0},
+		"stopped after it was kept":         {false, true, false, 1, 0},
+		"stopped before":                    {true, true, false, 1, 0},
+		"stopped, and the connection ended": {false, true, true, 2, 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var state stoploss.NodeState
+				state.Reset()
+				state.ObserveManagerSync(true)
+				stop := func(revision int64) {
+					state.ApplyStateLoad(&proto.StopLossSnapshot{Revision: revision, MachineID: wireids.MachineID("box"), Directives: []proto.StopLossDirective{
+						{ID: "sl-all", Scope: proto.StopLossScopeMachine, Target: "*", Action: proto.StopLossActionCancel, State: proto.StopLossStateActive, Revision: revision},
+					}})
+				}
+				if tc.before {
+					stop(1)
+				}
+				sp := OpenSpool(filepath.Join(t.TempDir(), SpoolFile))
+				link := &runLink{start: time.Now(), run: noticeRun{lost: never, resumed: never, ended: never}, done: make(chan struct{})}
+				var o Observer
+				tries := 0
+				input, _ := json.Marshal(nodeclient.NotifyRequest{Title: "Build done"})
+				rep := o.Notify(t.Context(), link, sp, nodeclient.Request{Kind: "notify", Input: input},
+					func(context.Context, nodeclient.Request, string) (nodeclient.NotifyReply, error) {
+						if tries++; tries == 1 {
+							return nodeclient.NotifyReply{}, &rpc.Error{Code: nodeproto.ErrHubAway}
+						}
+						if link.over() {
+							return nodeclient.NotifyReply{}, rpc.ErrClosed
+						}
+						return nodeclient.NotifyReply{Sent: true}, nil
+					}, func(kind string, req nodeclient.Request) bool { return state.AllowSpoolInput(kind, req.Input, nil) })
+				if !rep.Queued || len(sp.Load()) != 1 {
+					t.Fatalf("%+v, %d kept", rep, len(sp.Load()))
+				}
+				if tc.after {
+					stop(2)
+				}
+				if tc.ends {
+					close(link.done)
+				}
+				o.Wait(time.Hour)
+				if tries != tc.tries || len(sp.Load()) != tc.kept {
+					t.Errorf("%d tries, %d still kept; want %d, %d", tries, len(sp.Load()), tc.tries, tc.kept)
+				}
+			})
 		})
 	}
 }
