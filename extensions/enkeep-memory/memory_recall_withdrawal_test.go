@@ -1228,6 +1228,114 @@ func TestRecallWithdrawal_StaleDerivedDoesNotOverwriteAfterInvalidation(t *testi
 	}
 }
 
+// Regression: rules/pitfalls backed solely by bot-role evidence (regardless of
+// casing/whitespace) must be treated as AssistantOnly and excluded across all
+// four recall triggers; once a user self-evidence item is present alongside the
+// bot evidence, they become recallable as usual.
+func TestRecallWithdrawal_BotOnlyEvidenceBlockedUntilUserSelfAdded(t *testing.T) {
+	makeState := func(includeUserSelf bool) *store.State {
+		wfEvs := []entry.Evidence{
+			{Role: " Bot ", Day: "2026-12-10"},
+			{Role: "bot", Day: "2026-12-16"},
+		}
+		tpEvs := []entry.Evidence{
+			{Role: " BOT ", Day: "2026-12-11"},
+			{Role: "bot", Day: "2026-12-17"},
+		}
+		if includeUserSelf {
+			wfEvs = append(wfEvs, entry.Evidence{Role: "user", Who: entry.WhoSelf, Day: "2026-12-18"})
+			tpEvs = append(tpEvs, entry.Evidence{Role: "user", Who: entry.WhoSelf, Day: "2026-12-18"})
+		}
+		return &store.State{
+			Entries: map[string]*entry.Entry{
+				"wf-bot-only": {
+					ID: "wf-bot-only", Facet: entry.Workflow, Status: entry.Stable, Domain: entry.Work,
+					TaskType: "incident_debug", TaskHint: "staging rollout checklist", WorkflowKind: "action_flow",
+					Steps:      []string{"check staging pod logs", "verify canary metrics before rollout"},
+					ActiveDays: []string{"2026-12-10", "2026-12-16"},
+					Sessions:   2,
+					Count:      3,
+					Last:       "2026-12-24",
+					Updated:    "2026-12-24T09:00:00Z",
+					Evidence:   wfEvs,
+				},
+				"tp-bot-only": {
+					ID: "tp-bot-only", Facet: entry.Tools, Status: entry.Stable, Domain: entry.Work,
+					Object:     "cli:kubectl",
+					Pitfall:    "context deadline exceeded during cluster rollout",
+					Fix:        "verify kubeconfig context before retrying rollout",
+					ActiveDays: []string{"2026-12-11", "2026-12-17"},
+					Sessions:   2,
+					Count:      3,
+					Last:       "2026-12-24",
+					Updated:    "2026-12-24T09:00:00Z",
+					Evidence:   tpEvs,
+				},
+			},
+		}
+	}
+
+	// Phase 1: bot-only evidence -> must NOT be returned across all four triggers.
+	a, _, c, _ := newWithdrawalTestApp(t, makeState(false))
+	a.rebuildRecallIndexAfterPublish(c.Live.Snapshot().State)
+
+	if resp := callMemoryRecallTest(t, a, memsrc.RecallRequest{
+		SessionID: "bot-only-1", Trigger: memsrc.RecallTriggerTurnOpen,
+		Domain: "work", TaskType: "incident_debug", Query: "staging rollout checklist",
+	}); recallHasID(resp, "wf-bot-only") {
+		t.Fatalf("turn_open must not return bot-only rule, got %+v", resp.Items)
+	}
+	if resp := callMemoryRecallTest(t, a, memsrc.RecallRequest{
+		SessionID: "bot-only-2", Trigger: memsrc.RecallTriggerPhaseShift,
+		Domain: "work", TaskType: "incident_debug", Query: "verify canary metrics before rollout",
+	}); recallHasID(resp, "wf-bot-only") {
+		t.Fatalf("phase_shift must not return bot-only rule, got %+v", resp.Items)
+	}
+	if resp := callMemoryRecallTest(t, a, memsrc.RecallRequest{
+		SessionID: "bot-only-3", Trigger: memsrc.RecallTriggerMissRetry,
+		Domain: "work", TaskType: "incident_debug", Query: "staging rollout checklist",
+		ItemIDs: []string{"wf-bot-only"},
+	}); recallHasID(resp, "wf-bot-only") {
+		t.Fatalf("miss_retry must not return bot-only rule, got %+v", resp.Items)
+	}
+	if resp := callMemoryRecallTest(t, a, memsrc.RecallRequest{
+		SessionID: "bot-only-4", Trigger: memsrc.RecallTriggerToolError,
+		Domain: "work", ToolScopes: []string{"cli:kubectl"}, ErrorSig: "context_deadline_exceeded_during_cluster_rollout",
+	}); recallHasID(resp, "tp-bot-only") {
+		t.Fatalf("tool_error must not return bot-only pitfall, got %+v", resp.Items)
+	}
+
+	// Phase 2: add user self evidence alongside bot evidence -> all four triggers must return them.
+	a2, _, c2, _ := newWithdrawalTestApp(t, makeState(true))
+	a2.rebuildRecallIndexAfterPublish(c2.Live.Snapshot().State)
+
+	if resp := callMemoryRecallTest(t, a2, memsrc.RecallRequest{
+		SessionID: "bot-plus-user-1", Trigger: memsrc.RecallTriggerTurnOpen,
+		Domain: "work", TaskType: "incident_debug", Query: "staging rollout checklist",
+	}); !recallHasID(resp, "wf-bot-only") {
+		t.Fatalf("turn_open must return rule once user self evidence is added, got %+v", resp.Items)
+	}
+	if resp := callMemoryRecallTest(t, a2, memsrc.RecallRequest{
+		SessionID: "bot-plus-user-2", Trigger: memsrc.RecallTriggerPhaseShift,
+		Domain: "work", TaskType: "incident_debug", Query: "verify canary metrics before rollout",
+	}); !recallHasID(resp, "wf-bot-only") {
+		t.Fatalf("phase_shift must return rule once user self evidence is added, got %+v", resp.Items)
+	}
+	if resp := callMemoryRecallTest(t, a2, memsrc.RecallRequest{
+		SessionID: "bot-plus-user-3", Trigger: memsrc.RecallTriggerMissRetry,
+		Domain: "work", TaskType: "incident_debug", Query: "staging rollout checklist",
+		ItemIDs: []string{"wf-bot-only"},
+	}); !recallHasID(resp, "wf-bot-only") {
+		t.Fatalf("miss_retry must return rule once user self evidence is added, got %+v", resp.Items)
+	}
+	if resp := callMemoryRecallTest(t, a2, memsrc.RecallRequest{
+		SessionID: "bot-plus-user-4", Trigger: memsrc.RecallTriggerToolError,
+		Domain: "work", ToolScopes: []string{"cli:kubectl"}, ErrorSig: "context_deadline_exceeded_during_cluster_rollout",
+	}); !recallHasID(resp, "tp-bot-only") {
+		t.Fatalf("tool_error must return pitfall once user self evidence is added, got %+v", resp.Items)
+	}
+}
+
 func build60kBenchmarkFixture(b *testing.B) (*store.State, RecallProjectionInputs, *recallSnapshotDerived, *memsrc.RecallIndex) {
 	b.Helper()
 	const totalEntries = 60000
